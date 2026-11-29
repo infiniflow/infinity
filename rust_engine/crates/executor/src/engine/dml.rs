@@ -2476,19 +2476,27 @@ impl Engine {
                         .await;
                 }));
             }
+            // Every task is awaited before a panic leaves this function: the
+            // caller's unwind (`ImportStaging::drop` during an import) runs
+            // rollback, which does not wait for a detached publish. Resuming as
+            // soon as one task fails would let the rest keep writing postings
+            // for rows the statement never committed.
+            let mut panic: Option<Box<dyn std::any::Any + Send>> = None;
             for task in tasks {
                 // A panicking publish must not be swallowed: the serial path
                 // unwinds into the insert, so the parallel one has to as well,
                 // or the insert reports success with an index missing part of
-                // the batch. A cancelled task is different - it means the
-                // scheduler is shutting this work down - and it is already
-                // logged where the abort happens; report it and continue so one
-                // cancelled index does not mask the others' outcome.
+                // the batch. Only the first panic is kept - the others come from
+                // the same failure. A cancelled task means the scheduler is
+                // shutting this work down and is not a failure of the insert.
                 if let Err(err) = task.await {
-                    if err.is_panic() {
-                        std::panic::resume_unwind(err.into_panic());
+                    if err.is_panic() && panic.is_none() {
+                        panic = Some(err.into_panic());
                     }
                 }
+            }
+            if let Some(payload) = panic {
+                std::panic::resume_unwind(payload);
             }
             return;
         }
@@ -2607,7 +2615,7 @@ impl Engine {
                             .collect::<Vec<_>>()
                     })
                     .await
-                    .unwrap_or_default();
+                    .expect("text analysis must not fail the publish");
                     for (slot, doc) in analyzed {
                         if let Some(cell) = slots.get_mut(slot) {
                             *cell = Some(doc);

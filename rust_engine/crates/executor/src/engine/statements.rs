@@ -6439,7 +6439,16 @@ impl Engine {
         let column = columns
             .get(crate::engine::state::fulltext_column(filter)?)?
             .clone();
-        let catalog = self.index_catalog(table, &columns);
+        // The analyzer is what the index stores, so the query tree has to hold
+        // its analyzed terms: a standard analyzer stores the stem `famili` for
+        // `families`, and a lookup for the raw `family` finds neither. The
+        // indexed-scan path does this at its own push-down; skipping it here
+        // made the mask answer fewer rows than the scan and the row evaluator.
+        // The analyzed form of the query, as the indexed scan builds it: the
+        // evaluator's query tree must hold the terms the index itself stores,
+        // not the words as written.
+        let mut catalog = self.index_catalog(table, &columns);
+        catalog.fulltext_terms = self.fulltext_query_terms(table, &columns, filter);
         let pushed = planner::index_scan::FilterExpressionPushDown::push_down_to_index_scan(
             filter, &catalog,
         )

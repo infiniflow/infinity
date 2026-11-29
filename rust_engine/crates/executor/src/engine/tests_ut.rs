@@ -5665,8 +5665,11 @@ mod tests {
 
         // `1 = 0` admits nothing, so the mask must exist and be empty - not the
         // full-text row set with the constant silently dropped.
-        let mask = e.columnar_mask_rows("cf", &[&both]).await;
-        let admitted: Vec<u64> = mask.map(|m| m.iter().collect()).unwrap_or_default();
+        let mask = e
+            .columnar_mask_rows("cf", &[&both])
+            .await
+            .expect("a constant-false conjunct must still yield a candidate mask");
+        let admitted: Vec<u64> = mask.iter().collect();
         assert!(
             admitted.is_empty(),
             "1 = 0 must admit nothing, got {admitted:?}"
@@ -5732,6 +5735,57 @@ mod tests {
             let mut got: Vec<u64> = mask.expect("mask").iter().collect();
             got.sort_unstable();
             assert_eq!(got, row_path, "query {query:?} opts {opts:?}");
+        }
+    }
+
+    /// The mask must analyze a `filter_fulltext` query exactly as `MATCH TEXT`
+    /// does, so the two never disagree on which rows a term keeps.
+    ///
+    /// The analyzer emits the word and its stem at one offset and the query
+    /// keeps the shorter (the earlier on a tie), so `families` folds to
+    /// `famili` while `family` stays `family` - which is why the two spellings
+    /// do not answer the same documents here. What matters for the mask is that
+    /// it reaches the same rows as the indexed scan, whatever the analyzer
+    /// decides.
+    #[tokio::test]
+    async fn fulltext_mask_agrees_with_match_text_on_analyzed_terms() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE st (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO st VALUES (1,'two families here'),(2,'unrelated');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX st_ft ON st (body) USING FULLTEXT WITH (analyzer='standard');")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let schema = e.table_schema("st").unwrap();
+        let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
+        for word in ["families", "famili", "family", "unrelated"] {
+            let fulltext = Expr::FullText(pos("body"), word.into(), String::new());
+            let mut mask: Vec<u64> = e
+                .columnar_mask_rows("st", &[&fulltext])
+                .await
+                .expect("mask")
+                .iter()
+                .collect();
+            mask.sort_unstable();
+            let mut matched = int_ids(
+                &e,
+                &format!("SELECT id FROM st SEARCH MATCH TEXT ('body','{word}','topn=10');"),
+            )
+            .await;
+            matched.sort_unstable();
+            assert_eq!(
+                mask.len(),
+                matched.len(),
+                "mask and MATCH TEXT disagree on {word:?}"
+            );
         }
     }
 

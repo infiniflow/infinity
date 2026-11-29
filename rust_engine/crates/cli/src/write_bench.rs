@@ -228,26 +228,36 @@ pub async fn run(dir: &Path, rows: usize, batch: usize, lang: &str, shapes: &str
         // sines per row, which is input generation rather than engine work;
         // building the next batch between two timed inserts keeps that cost out
         // of the rate and the core figure without holding every batch at once.
+        // CPU is sampled around each insert, not once around the loop: the
+        // generation between two inserts is this process's CPU too, and a
+        // single outer pair would count it as engine work. Each interval is a
+        // whole batch of inserts, so the clock tick granularity (~10 ms) is
+        // small next to it.
         let mut next = batch_rows(0, batch.min(rows), text);
-        let c0 = cpu_seconds();
         let mut wall = 0.0f64;
+        let mut cpu = 0.0f64;
+        let mut cpu_known = true;
         let mut i = 0usize;
         while i < rows {
             let n = next.len();
             let qualified = format!("default_db.{table}");
             let current = std::mem::take(&mut next);
             i += n;
+            let c0 = cpu_seconds();
             let started = Instant::now();
             e.insert_literals(&qualified, Some(&cols), current).await?;
             wall += started.elapsed().as_secs_f64();
+            match (c0, cpu_seconds()) {
+                (Some(a), Some(b)) => cpu += b - a,
+                _ => cpu_known = false,
+            }
             if i < rows {
                 next = batch_rows(i, batch.min(rows - i), text);
             }
         }
-        let cpu = match (c0, cpu_seconds()) {
-            (Some(a), Some(b)) => b - a,
-            _ => 0.0,
-        };
+        if !cpu_known {
+            cpu = 0.0;
+        }
         let cores = if cpu > 0.0 {
             format!("{:.2}", cpu / wall)
         } else {
