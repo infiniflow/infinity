@@ -17335,6 +17335,84 @@ mod tests {
         );
     }
 
+    /// A chunk record whose file is gone is treated as a **gap**, not as
+    /// coverage.
+    ///
+    /// The open path reads the records, so a deleted file used to make the index
+    /// look complete while the rows it named were unreadable - the query then
+    /// had neither a chunk nor a tail (`docs/checkpoint.md` §7.4).
+    #[tokio::test]
+    async fn a_missing_chunk_file_is_recovered_as_a_gap() {
+        let dir = tempdir().unwrap();
+        let key;
+        let removed;
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE mc (id INT, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            e.execute(
+                "INSERT INTO mc VALUES (1,[0.0,0.0,0.0,0.0]), (2,[1.0,0.0,0.0,0.0]), \
+                 (3,[0.0,1.0,0.0,0.0]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX mc_i ON mc (v) USING HNSW;")
+                .await
+                .unwrap();
+            // A checkpoint writes the blocks; the chunk needs a dump.
+            e.dump_index_transaction("mc", "mc_i").await.unwrap();
+            key = e.table_key("default_db.mc");
+            removed = e
+                .index_files("mc", "mc_i")
+                .into_iter()
+                .find(|path| path.to_string_lossy().ends_with(".idx"))
+                .expect("the index published a chunk");
+        }
+        // The record stays; only the bytes are gone.
+        std::fs::remove_file(&removed).unwrap();
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let got = rows(
+            &e,
+            "SELECT id FROM mc SEARCH MATCH VECTOR (v, [1.0,0.0,0.0,0.0], 'float', 'l2', 3);",
+        )
+        .await;
+        assert_eq!(
+            got.len(),
+            3,
+            "every row answers even though its chunk file is gone"
+        );
+
+        // The record itself survived - only the pruning hides it, which is what
+        // turns "covered" into "a gap the recovery fills".
+        let meta = e
+            .storage
+            .catalog
+            .get_table_by_name("default_db.mc")
+            .unwrap()
+            .unwrap();
+        let index_id = e.index_position("default_db.mc", "mc_i").unwrap() as u64;
+        let records = catalog::layout::read_index_chunks(
+            e.storage.catalog.store().as_ref(),
+            &e.database_id_of("default_db.mc").to_string(),
+            &meta.id.to_string(),
+            &index_id.to_string(),
+        )
+        .unwrap();
+        assert!(!records.is_empty(), "the record outlived its file");
+        let pruned = e.readable_chunks("mc", index_id, records);
+        assert!(
+            pruned.iter().all(|(_, entries)| entries.is_empty()),
+            "the unreadable record no longer claims coverage"
+        );
+        let _ = key;
+    }
+
     /// The acceptance shape of `docs/checkpoint.md` §8.2 item 2: one table, all
     /// six index kinds, a row written after the checkpoint, and a stop with no
     /// shutdown dump. Every kind has to answer that row after the restart.

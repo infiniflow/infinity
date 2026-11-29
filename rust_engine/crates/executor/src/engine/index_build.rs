@@ -480,6 +480,12 @@ impl Engine {
                 &table_meta.id.to_string(),
                 &meta.id.to_string(),
             )?;
+            // A record can outlive its file - a manual delete, an inode the
+            // filesystem lost, a `Cleanup` that ran between the record and the
+            // unlink. The coverage below is computed from the records, so such a
+            // record would make the index look complete while the rows it named
+            // are unreadable, leaving the query with neither a chunk nor a tail.
+            let chunks = self.readable_chunks(&table, meta.id, chunks);
             let covered = merge_covered_ranges(&chunks);
             // The rows themselves decide whether anything is missing: a span
             // holds every slot it covers, deleted ones included, so counting
@@ -685,6 +691,60 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// The chunk records whose file is actually on disk.
+    ///
+    /// Every gap computation in [`Self::recover_mem_index`] reads the
+    /// **records**, so a record that outlives its file makes an index look
+    /// complete while the rows it named are unreadable - and a query then has
+    /// neither a chunk nor a tail to answer them from
+    /// (`docs/checkpoint.md` §7.4). Treating such a record as absent turns that
+    /// into what every kind already handles: a gap that lands in the tail.
+    ///
+    /// Only records with an empty `base_name` are checked. Those are the ones
+    /// whose file is `chunk_{id}.idx` under the segment directory; a full-text
+    /// chunk names four files after `base_name` (`.dic`/`.pos`/`.len`/`.ok`) and
+    /// has its own recovery path, so guessing at its shape here would turn a
+    /// harmless rename into a rebuild of the whole index.
+    pub(crate) fn readable_chunks(
+        &self,
+        table: &str,
+        index_id: u64,
+        chunks: Vec<catalog::layout::SegmentIndex>,
+    ) -> Vec<catalog::layout::SegmentIndex> {
+        let qualified = self.qualified_table(table);
+        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
+            return chunks;
+        };
+        let root = self.blocks_root().join(format!(
+            "db_{}/tbl_{}",
+            self.database_id_of(&qualified),
+            meta.id
+        ));
+        let mut out = Vec::with_capacity(chunks.len());
+        for (segment, entries) in chunks {
+            let dir = root.join(format!("idx_{index_id}/seg_{segment}"));
+            let kept: Vec<(u64, catalog::layout::ChunkInfo)> = entries
+                .into_iter()
+                .filter(|(chunk_id, info)| {
+                    if !info.base_name.is_empty() {
+                        return true;
+                    }
+                    let path = dir.join(format!("chunk_{chunk_id}.idx"));
+                    if path.exists() {
+                        return true;
+                    }
+                    eprintln!(
+                        "recover: {qualified} index {index_id} segment {segment} chunk \
+                         {chunk_id} has a record but no file; treating it as a gap"
+                    );
+                    false
+                })
+                .collect();
+            out.push((segment, kept));
+        }
+        out
     }
 
     pub(crate) fn build_index(&self, table: &str, column: &str) -> Result<()> {
