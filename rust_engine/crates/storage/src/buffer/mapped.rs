@@ -728,17 +728,22 @@ fn resident_from_snapshot(map: &Mmap, ranges: Option<&Vec<(usize, usize, usize)>
 /// What `resident_from_snapshot` needs from `smaps`, per platform.
 ///
 /// Linux parses the file once for the whole pass, so the pass hands the parsed
-/// ranges down. Everywhere else there is no `smaps` and the helper asks the
-/// platform directly, so the source is `()` - naming both through one function
-/// keeps the call site free of `#[cfg]`, which is not allowed in expression
-/// position.
+/// ranges down. Everywhere else there is no `smaps`, the source is `None` and the
+/// helper asks the platform directly. Both arms return the **same type**, which
+/// is what lets the call site be `#[cfg]`-free (`#[cfg]` is not allowed in
+/// expression position anyway).
 #[cfg(target_os = "linux")]
 fn per_mapping_rss_source() -> Option<Vec<(usize, usize, usize)>> {
     lin_smaps_ranges()
 }
 
 #[cfg(not(target_os = "linux"))]
-fn per_mapping_rss_source() -> () {}
+fn per_mapping_rss_source() -> Option<Vec<(usize, usize, usize)>> {
+    // No `smaps` here: `resident_from_snapshot` falls through to the platform
+    // probe when the ranges are absent. Returning the **same type** as the Linux
+    // arm is what keeps the call site's `as_ref()` valid on every target.
+    None
+}
 
 #[cfg(not(target_os = "linux"))]
 fn resident_from_snapshot(map: &Mmap, _unused: ()) -> usize {
