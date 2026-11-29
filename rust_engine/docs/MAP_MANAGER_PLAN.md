@@ -785,8 +785,10 @@ index    压缩 / 优化 / 清理                (表级 gate)
 
 | 情形 | 行为 |
 |---|---|
-| `memory_usage() > memory_low()`（且配置了上限） | 排到低水位；忽略退避、忽略 round cap |
+| `memory_usage() > memory_middle()`（且配置了上限、账本非空） | 排到 `memory_low()`；忽略退避、忽略 round cap |
 | 否则 | 排到 `unsealed_memory_quota / 2`；遵守退避与 cap |
+
+**触发与目标用两个水位**：`memory_middle()`（`HIGH_PERCENT` / cgroup `memory.high`）是紧急档的起点，`memory_low()`（`LOW_PERCENT`，即 70%）是它的终点。最初两者都用 `low`，于是紧急档反而成了常态——受管进程上任何过了配额目标的账本也都在 `low` 之上，那条"忽略退避与 cap"的路径几乎每个 tick 都在跑，而它本该是例外。
 
 调用方只决定"要不要调"，而这个决定集中在 `unsealed_drain_due()`：
 

@@ -743,6 +743,23 @@ impl super::Engine {
         watermarks(ceiling.bytes, cgroup_high()).0
     }
 
+    /// The middle watermark (`high`): where an emergency drain **starts**.
+    ///
+    /// Separate from [`Self::memory_low`], which is where it **stops**. Using
+    /// one figure for both meant the branch that drains to the low watermark
+    /// also triggered at it, so the only pass that ignores the retry backoff and
+    /// the round cap sat one full band above the level it was meant to answer -
+    /// the governor would drain an ordinary over-target ledger hard, and then
+    /// still call itself an emergency at a usage it had already decided was
+    /// fine.
+    pub(crate) fn memory_middle(&self) -> u64 {
+        let ceiling = self.memory_ceiling();
+        if ceiling.bytes == 0 {
+            return 0;
+        }
+        watermarks(ceiling.bytes, cgroup_high()).1
+    }
+
     /// Unmaps idle mappings the process no longer needs, until `want` bytes are
     /// released or nothing idle is left.
     ///

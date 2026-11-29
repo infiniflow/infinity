@@ -148,16 +148,24 @@ impl Engine {
     /// can push the total back up, so an incremental count would drift.
     pub(crate) async fn reclaim_unsealed_memory(&self) -> usize {
         let _guard = self.context.unsealed_reclaim_lock.lock().await;
-        // Under pressure: the low watermark is the target, the retry gate is
-        // not a reason to wait, and the round cap does not apply. This is the
-        // shape `reclaim_unsealed_under_pressure` had, now one branch.
+        // Under pressure: **starts at the middle watermark and stops at the
+        // low one**. The retry gate is not a reason to wait and the round cap
+        // does not apply - this is the shape `reclaim_unsealed_under_pressure`
+        // had, now one branch.
+        //
+        // Two figures, not one. Triggering at the low watermark made the
+        // emergency branch the ordinary case: any ledger past the quota target
+        // would also cross `low` on a governed process, so a pass that is
+        // supposed to be exceptional ran on nearly every tick, ignoring the
+        // backoff and the cap. `high` is where a pressure pass already starts
+        // elsewhere in the governor, so this is the same line.
         //
         // The test is "a ceiling governs this process", not "`low != 0`": a
-        // ceiling of a few bytes rounds its low watermark down to zero, and
-        // that is exactly the tightest ceiling there is - a `low == 0` guard
-        // skipped it. An **ungoverned** process (no ceiling at all) must skip
-        // the branch instead: its `low` is zero too, and draining to zero on
-        // every pass would ignore both the backoff and the quota target.
+        // ceiling of a few bytes rounds both watermarks down to zero, and that
+        // is exactly the tightest ceiling there is - a zero guard skipped it. An
+        // **ungoverned** process (no ceiling at all) must skip the branch
+        // instead: its watermarks are zero too, and draining to zero on every
+        // pass would ignore both the backoff and the quota target.
         //
         // `budget_bytes() != 0` is part of the condition, as it was in the
         // function this branch came from: the stop check is "the process is
@@ -167,7 +175,10 @@ impl Engine {
         // be visited (its unsealed figure is zero, but it is a real candidate
         // because its pages are resident).
         let low = self.memory_low();
-        if self.memory_ceiling().bytes != 0 && self.budget_bytes() != 0 && self.memory_usage() > low
+        let middle = self.memory_middle();
+        if self.memory_ceiling().bytes != 0
+            && self.budget_bytes() != 0
+            && self.memory_usage() > middle
         {
             return self
                 .reclaim_unsealed_until(true, || {

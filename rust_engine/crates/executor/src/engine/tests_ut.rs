@@ -20106,6 +20106,36 @@ mod tests {
         );
     }
 
+    /// The emergency branch starts at the **middle** watermark, not the low one.
+    ///
+    /// Two figures on purpose: `high` is where a pressure pass starts and `low`
+    /// is where it stops. With one figure the emergency branch (the one that
+    /// ignores the retry backoff and the round cap) was the *ordinary* case -
+    /// any ledger the quota half wanted drained also sat above `low` on a
+    /// governed process, so the exceptional path ran on nearly every pass.
+    ///
+    /// Measured on the watermarks themselves rather than through a drain: the
+    /// branch's trigger is a comparison, and asserting it directly says which
+    /// line moved instead of leaving a behaviour difference to infer.
+    #[tokio::test]
+    async fn a_pressure_drain_starts_at_the_middle_watermark() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        // 100 GiB: `low` is 70 GiB and `mid` 80 GiB, so a usage anywhere in the
+        // band between them can tell the two apart.
+        let ceiling: u64 = 100 * 1024 * 1024 * 1024;
+        e.set_memory_limit(ceiling);
+        let (low, middle) = (e.memory_low(), e.memory_middle());
+        assert_eq!(low, ceiling * crate::memory::LOW_PERCENT / 100);
+        assert_eq!(middle, ceiling * crate::memory::HIGH_PERCENT / 100);
+        assert!(
+            middle > low,
+            "the two watermarks must be distinct: low={low} mid={middle}"
+        );
+    }
+
     /// The cap bounds **attempts**, not successes.
     ///
     /// A stale unsealed mark (a dump that released nothing and left the mark
