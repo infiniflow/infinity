@@ -5568,6 +5568,125 @@ mod tests {
         assert_eq!(regular.len(), 2);
     }
 
+    /// A vector search whose filter mixes a secondary predicate with
+    /// `filter_fulltext` must still build a candidate mask.
+    ///
+    /// `columnar_filter::predicate_mask` has no `Expr::FullText` arm, so before
+    /// this test's fix the whole mask came back `None` and the search fell back
+    /// to the exact scan: correct rows, but every live row materialised - the
+    /// compound-filter latency that did not improve when the pre-search row
+    /// fetches were removed. The assertion is on the mask itself, because the
+    /// returned rows are the same either way.
+    #[tokio::test]
+    async fn fulltext_conjunct_still_yields_a_candidate_mask() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cm (id INT, avail INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO cm VALUES (1,1,'alpha chemical'),(2,1,'beta'),\
+             (3,0,'alpha'),(4,1,'gamma chemical');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX cm_ft ON cm (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX cm_av ON cm (avail) USING SECONDARY;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let schema = e.table_schema("cm").unwrap();
+        let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
+        let cmp = |col: &str, v: i64| {
+            Expr::Cmp(
+                Box::new(Expr::Column(pos(col))),
+                parser::CmpOp::Eq,
+                Box::new(Expr::Literal(Value::Int(v))),
+            )
+        };
+        let fulltext = Expr::FullText(pos("body"), "alpha".into(), String::new());
+        let both = Expr::And(Box::new(cmp("avail", 1)), Box::new(fulltext));
+
+        // The mask now exists, and admits exactly the rows both conjuncts keep:
+        // id 1 (`avail=1` and `alpha`) - not 2 (no `alpha`), not 3 (`avail=0`).
+        let mask = e
+            .columnar_mask_rows("cm", &[&both])
+            .await
+            .expect("a fulltext conjunct must not defeat the whole mask");
+        let mut admitted: Vec<u64> = mask.iter().collect();
+        admitted.sort_unstable();
+        // Row 0 is `(1,1,'alpha chemical')`: the only one both conjuncts keep.
+        assert_eq!(admitted, vec![0]);
+
+        // And the same predicate through the full SELECT path keeps that row
+        // and drops the other three.
+        let got = ids_of(&e, "cm", "avail = 1 AND filter_fulltext('body','alpha')").await;
+        assert_eq!(got, vec![1]);
+    }
+
+    /// The full-text conjunct's row set must agree with what the row path
+    /// computes for the same predicate, including `operator=and` and a term
+    /// that matches nothing.
+    #[tokio::test]
+    async fn fulltext_conjunct_agrees_with_the_row_path() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fr (id INT, avail INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO fr VALUES (1,1,'harmful chemical'),(2,1,'chemical inert'),\
+             (3,0,'harmful'),(4,1,'unrelated text'),(5,0,'harmful chemical');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX fr_ft ON fr (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fr_av ON fr (avail) USING SECONDARY;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let schema = e.table_schema("fr").unwrap();
+        let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
+        for (query, opts) in [
+            ("harmful", ""),
+            ("harmful chemical", "operator=and"),
+            ("nosuchterm", ""),
+        ] {
+            let fulltext = Expr::FullText(pos("body"), query.into(), opts.into());
+            let both = Expr::And(
+                Box::new(Expr::Cmp(
+                    Box::new(Expr::Column(pos("avail"))),
+                    parser::CmpOp::Eq,
+                    Box::new(Expr::Literal(Value::Int(1))),
+                )),
+                Box::new(fulltext),
+            );
+            let mask = e.columnar_mask_rows("fr", &[&both]).await;
+            // The row path over the same predicate, independent of the mask.
+            let row_path: Vec<u64> = e
+                .fetch_rows_with_ids("fr")
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|(_, row)| row[pos("avail")] == Value::Int(1) && both.eval_predicate(row))
+                .map(|(seq, _)| seq as u64)
+                .collect();
+            let mut got: Vec<u64> = mask.expect("mask").iter().collect();
+            got.sort_unstable();
+            assert_eq!(got, row_path, "query {query:?} opts {opts:?}");
+        }
+    }
+
     /// The index filter answers a term from the column's postings
     /// (`ColumnIndexReader::Lookup` in the reference), not from "every row".
     /// Before the port it returned every position for a term index, so the
