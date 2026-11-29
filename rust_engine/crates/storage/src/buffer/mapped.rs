@@ -817,8 +817,11 @@ fn resident_of(map: &Mmap) -> usize {
     const PROC_PIDREGIONINFO: c_int = 7;
     let pid = std::process::id() as pid_t;
     let page = crate::page_size();
-    let start = map.as_ptr() as usize;
-    let end = start.saturating_add(map.len());
+    let page_u64 = page as u64;
+    // `u64` throughout: the region fields are `u64`, and a `usize` cursor would
+    // need a cast at every comparison on the 64-bit targets this runs on.
+    let start = map.as_ptr() as u64;
+    let end = start.saturating_add(map.len() as u64);
     let mut cursor = start;
     let mut total = 0usize;
     let mut any = false;
@@ -830,7 +833,7 @@ fn resident_of(map: &Mmap) -> usize {
             libc::proc_pidinfo(
                 pid,
                 PROC_PIDREGIONINFO,
-                cursor as u64,
+                cursor,
                 &mut info as *mut _ as *mut c_void,
                 std::mem::size_of::<ProcRegionInfo>() as c_int,
             )
@@ -848,7 +851,7 @@ fn resident_of(map: &Mmap) -> usize {
         let next = info
             .pri_address
             .saturating_add(info.pri_size)
-            .max(cursor.saturating_add(page));
+            .max(cursor.saturating_add(page_u64));
         if next <= cursor {
             break;
         }
