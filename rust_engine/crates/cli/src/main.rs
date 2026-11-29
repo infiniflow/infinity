@@ -30,6 +30,7 @@
 
 mod config;
 mod fulltext_bench;
+mod write_bench;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -87,6 +88,7 @@ const SUBCOMMANDS: &[&str] = &[
     "smoke",
     "import-csv",
     "bench",
+    "write-bench",
     "knn-bench",
     "fulltext-bench",
     "conformance",
@@ -842,6 +844,16 @@ async fn run(args: &[String]) -> common::Result<()> {
         // the query half of the CI benchmark (`knn_query_benchmark`), run in
         // process so the numbers are the engine's and not the wire's. The table
         // defaults to `sift`; pass `gist` for the 960-dimension GIST table.
+        "write-bench" => {
+            // `infinity write-bench <dir> [rows] [batch] [lang] [shapes]`.
+            // In-process on purpose: a wire client's rate is min(engine,
+            // client), and the question here is the engine's.
+            let rows: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(20_000);
+            let batch: usize = args.get(3).and_then(|s| s.parse().ok()).unwrap_or(64);
+            let lang = args.get(4).cloned().unwrap_or_else(|| "en".into());
+            let shapes = args.get(5).cloned().unwrap_or_else(|| "all-shapes".into());
+            write_bench::run(&dir, rows, batch.max(1), &lang, &shapes).await
+        }
         "knn-bench" => {
             let query_path = args
                 .get(2)

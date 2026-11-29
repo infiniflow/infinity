@@ -1261,6 +1261,119 @@ mod tests {
         );
     }
 
+    /// One batch, several full-text indexes, all of them complete.
+    ///
+    /// The batch's columns are published concurrently now (one task per index,
+    /// each with its own lock, `dir_gate` and chunk files) instead of one after
+    /// another. Parallelism must not cost correctness: every index has to hold
+    /// exactly the rows the batch carried, and each row must still answer from
+    /// its own column. The failure this guards against is a fan-out that hands
+    /// one task another column's terms - the terms are per column, and the
+    /// pre-computed path is the one every ordinary INSERT takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn several_text_indexes_are_published_completely_in_one_batch() {
+        let dir = tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE multi_ft (id INTEGER, a VARCHAR, b VARCHAR, c VARCHAR)")
+            .await
+            .unwrap();
+        for col in ["a", "b", "c"] {
+            e.execute(&format!(
+                "CREATE INDEX mf_{col} ON multi_ft ({col}) USING FULLTEXT WITH (analyzer='rag-coarse');"
+            ))
+            .await
+            .unwrap();
+        }
+        // Distinct vocabulary per column, so a task that took the wrong column's
+        // terms answers nothing for the word its own column holds.
+        let mut values = Vec::new();
+        for i in 0..400 {
+            values.push(format!(
+                "({i}, 'alpha{i} shared', 'beta{i} shared', 'gamma{i} shared')"
+            ));
+        }
+        e.execute(&format!(
+            "INSERT INTO multi_ft VALUES {};",
+            values.join(", ")
+        ))
+        .await
+        .unwrap();
+
+        for (col, word) in [("a", "alpha"), ("b", "beta"), ("c", "gamma")] {
+            let rows = rows(
+                &e,
+                &format!("SELECT id FROM multi_ft SEARCH MATCH TEXT ({col}, '{word}17', 10);"),
+            )
+            .await;
+            assert_eq!(rows, vec![vec!["17".to_string()]], "{col} lost its own row");
+        }
+        // And the shared term answers from every index.
+        for col in ["a", "b", "c"] {
+            let rows = rows(
+                &e,
+                &format!("SELECT id FROM multi_ft SEARCH MATCH TEXT ({col}, 'shared', 1000);"),
+            )
+            .await;
+            assert_eq!(rows.len(), 400, "{col} is short of the batch");
+        }
+    }
+
+    /// Two analyzers on **one** column both receive the batch.
+    ///
+    /// RAGFlow's `content` carries `rag-coarse` and `rag-fine` together, so the
+    /// fan-out's prepared-terms hand-off has to give the second index its own
+    /// copy of the same column's terms. Taking the column out by name would
+    /// starve whichever index ran second, and the loss would be silent: the
+    /// index still exists, still answers, and simply misses the rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_analyzers_on_one_column_both_get_the_batch() {
+        let dir = tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE dup_body (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        for (name, analyzer) in [("dup_coarse", "rag-coarse"), ("dup_fine", "rag-fine")] {
+            e.execute(&format!(
+                "CREATE INDEX {name} ON dup_body (body) USING FULLTEXT WITH (analyzer='{analyzer}');"
+            ))
+            .await
+            .unwrap();
+        }
+        let mut values = Vec::new();
+        for i in 0..200 {
+            values.push(format!("({i}, 'harmful chemical social custom row{i}')"));
+        }
+        e.execute(&format!(
+            "INSERT INTO dup_body VALUES {};",
+            values.join(", ")
+        ))
+        .await
+        .unwrap();
+
+        // Both the record's own query path and the filter form have to see every
+        // row; a starved index answers a prefix of them.
+        let direct = rows(
+            &e,
+            "SELECT id FROM dup_body SEARCH MATCH TEXT (body, 'chemical', 1000);",
+        )
+        .await;
+        assert_eq!(direct.len(), 200, "the MATCH path is short");
+        let filtered = rows(
+            &e,
+            "SELECT id FROM dup_body WHERE filter_fulltext('body', 'chemical');",
+        )
+        .await;
+        assert_eq!(filtered.len(), 200, "the filter path is short");
+    }
+
     /// The parallel gate's shape: writers keep appending while the optimizer
     /// compacts, and the reader asks for three rows only. Every query must
     /// return three fetchable rows - a retired id in the postings eats a slot.
