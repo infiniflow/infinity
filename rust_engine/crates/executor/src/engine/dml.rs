@@ -2444,11 +2444,18 @@ impl Engine {
                 }
             }
             let mut tasks = Vec::with_capacity(indexes.len());
+            // `spawn_task` runs on the runtime and does **not** inherit the
+            // task-local session, and `active_session()` treats "inside a task
+            // with no binding" as "belongs to no session" rather than falling
+            // back to the pool thread's. A bare name would then resolve against
+            // `current_db` instead of the writer's own database, so qualify it
+            // here, where the session is still visible.
+            let qualified = self.table_key(table);
             for (index_id, column, shared) in indexes {
                 let owned = std::sync::Arc::clone(&owned);
                 let column = column.clone();
                 let schema = schema.to_vec();
-                let table = table.to_string();
+                let table = qualified.clone();
                 let engine = self.engine_handle().expect("checked above");
                 let prepared = prepared_by_index.remove(&index_id);
                 tasks.push(crate::scheduler::scheduler().spawn_task(async move {
@@ -2470,7 +2477,18 @@ impl Engine {
                 }));
             }
             for task in tasks {
-                let _ = task.await;
+                // A panicking publish must not be swallowed: the serial path
+                // unwinds into the insert, so the parallel one has to as well,
+                // or the insert reports success with an index missing part of
+                // the batch. A cancelled task is different - it means the
+                // scheduler is shutting this work down - and it is already
+                // logged where the abort happens; report it and continue so one
+                // cancelled index does not mask the others' outcome.
+                if let Err(err) = task.await {
+                    if err.is_panic() {
+                        std::panic::resume_unwind(err.into_panic());
+                    }
+                }
             }
             return;
         }
@@ -2553,23 +2571,50 @@ impl Engine {
                 // publishes it would then overlap this one.
                 let first_row = run[0].0 as u64;
                 let ticket = PublishTicket::announce(shared.as_ref(), first_row);
-                let prepared: Vec<PreparedDoc> = run
-                    .iter()
-                    .filter_map(|(seq, cells)| {
-                        // Terms tokenised before the table's gate was taken.
-                        if let Some(pre) = prepared.as_mut() {
-                            if let Some((terms, cost)) = pre.take(index_id, &column, *seq) {
-                                return Some(PreparedDoc {
-                                    seq: *seq as u64,
-                                    terms,
-                                    cost,
-                                });
-                            }
+                // Split the run into rows whose terms were tokenised before the
+                // gate was taken and rows whose text still has to be analysed.
+                // The leftover analysis is pure CPU over up to `TEXT_BATCH_ROWS`
+                // documents, so it runs as one blocking job instead of holding
+                // an async worker (`AGENTS.md` §7.10).
+                let mut slots: Vec<Option<PreparedDoc>> = Vec::with_capacity(run.len());
+                let mut to_analyse: Vec<(usize, u64, String)> = Vec::new();
+                for (seq, cells) in run {
+                    // Terms tokenised before the table's gate was taken.
+                    if let Some(pre) = prepared.as_mut() {
+                        if let Some((terms, cost)) = pre.take(index_id, &column, *seq) {
+                            slots.push(Some(PreparedDoc {
+                                seq: *seq as u64,
+                                terms,
+                                cost,
+                            }));
+                            continue;
                         }
-                        let text = cells.get(ci)?;
-                        Some(prepare_doc(*seq as u64, text, &tokenizer))
+                    }
+                    match cells.get(ci) {
+                        Some(text) => {
+                            to_analyse.push((slots.len(), *seq as u64, text.clone()));
+                            slots.push(None);
+                        }
+                        None => slots.push(None),
+                    }
+                }
+                if !to_analyse.is_empty() {
+                    let tokenizer = tokenizer.clone();
+                    let analyzed = tokio::task::spawn_blocking(move || {
+                        to_analyse
+                            .into_iter()
+                            .map(|(slot, seq, text)| (slot, prepare_doc(seq, &text, &tokenizer)))
+                            .collect::<Vec<_>>()
                     })
-                    .collect();
+                    .await
+                    .unwrap_or_default();
+                    for (slot, doc) in analyzed {
+                        if let Some(cell) = slots.get_mut(slot) {
+                            *cell = Some(doc);
+                        }
+                    }
+                }
+                let prepared: Vec<PreparedDoc> = slots.into_iter().flatten().collect();
                 if prepared.is_empty() {
                     return;
                 }
@@ -2626,7 +2671,14 @@ impl Engine {
                     // `ft_{base_row_id}` name (`Engine::with_text_dir_gate`).
                     Self::with_text_dir_gate(&shared, async {
                         crate::engine::state::seal_text_index_gated(&shared).await;
-                        self.record_sealed_text_chunks(table, &column).await;
+                        // Only this index's own chunks. The recorder is reached
+                        // under this index's gate, but a column-wide record
+                        // would drain a sibling index's `unrecorded` queue too:
+                        // that catalog write would then run under the wrong
+                        // gate, and the sibling could release its gate and be
+                        // rebuilt from a catalog missing a finished chunk.
+                        self.record_sealed_text_chunks_of_at(table, index_id, None)
+                            .await;
                     })
                     .await;
                 }

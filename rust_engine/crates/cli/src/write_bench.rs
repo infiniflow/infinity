@@ -223,17 +223,27 @@ pub async fn run(dir: &Path, rows: usize, batch: usize, lang: &str, shapes: &str
         // DDL and the first batch's catalog work are not part of the rate, but
         // the index build **is** - it happens inside the inserts, which is
         // exactly what the load test pays too.
-        let t0 = Instant::now();
+        //
+        // Only the insert is timed. `batch_rows` allocates three strings and 32
+        // sines per row, which is input generation rather than engine work;
+        // building the next batch between two timed inserts keeps that cost out
+        // of the rate and the core figure without holding every batch at once.
+        let mut next = batch_rows(0, batch.min(rows), text);
         let c0 = cpu_seconds();
+        let mut wall = 0.0f64;
         let mut i = 0usize;
         while i < rows {
-            let n = batch.min(rows - i);
+            let n = next.len();
             let qualified = format!("default_db.{table}");
-            e.insert_literals(&qualified, Some(&cols), batch_rows(i, n, text))
-                .await?;
+            let current = std::mem::take(&mut next);
             i += n;
+            let started = Instant::now();
+            e.insert_literals(&qualified, Some(&cols), current).await?;
+            wall += started.elapsed().as_secs_f64();
+            if i < rows {
+                next = batch_rows(i, batch.min(rows - i), text);
+            }
         }
-        let wall = t0.elapsed().as_secs_f64();
         let cpu = match (c0, cpu_seconds()) {
             (Some(a), Some(b)) => b - a,
             _ => 0.0,

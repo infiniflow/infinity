@@ -6347,9 +6347,24 @@ impl Engine {
         wanted.sort_unstable();
         wanted.dedup();
         if wanted.is_empty() {
-            return admitted.map(|rows| {
-                common::RowMask::from_rows(rows.into_iter().collect::<common::RowBitmap>())
-            });
+            // Nothing to project, but that is only an answer when there is
+            // nothing left to evaluate either: `filter_fulltext(…) AND 1 = 0`
+            // names no column and still admits no row. Evaluating the remaining
+            // conjuncts is what keeps the constant honest; a mask that dropped
+            // it admits every row, and a search trusts the mask without a
+            // residual check.
+            //
+            // A conjunct that reads no column cannot read a row: evaluate it
+            // against an empty one. A constant admits either every row or none.
+            if other_filters
+                .iter()
+                .all(|filter| filter.eval_predicate(&[]))
+            {
+                return admitted.map(|rows| {
+                    common::RowMask::from_rows(rows.into_iter().collect::<common::RowBitmap>())
+                });
+            }
+            return Some(common::RowMask::from_rows(Default::default()));
         }
         // A column the mask cannot read exactly must not be guessed at: a
         // hidden `#_row_id` (past the catalog's columns) or a vector/tensor
@@ -6440,28 +6455,43 @@ impl Engine {
             .text_index_with_tokenizer(table, &column, tokenizer)
             .await
             .ok()?;
-        // `RowFulltextProvider::postings` answers with positions into its `rows`
-        // and maps each through `row_ids` to a storage id. Handing it the live
-        // population as `rows` - one placeholder cell per row, and the row id
-        // beside it - makes the returned positions index the same population
-        // the scan reads, so no text is decoded and the answer is exactly the
-        // one the scan-side index filter would produce.
+        // A writer holding the column invalidates this whole answer, and the
+        // `FulltextIndex` trait cannot report it: `postings` returns positions
+        // only. `RowFulltextProvider` falls back to `local_hit` on a busy index,
+        // which reads each row's text - and the rows here are placeholders with
+        // no text, so every one of them would read as "no match". A busy index
+        // would therefore become a confident empty answer, silently dropping
+        // rows the filter must keep.
         //
-        // The ids come from the block layer's own live set (blocks plus the
-        // append buffer, tombstones removed), not from a full row read of the
-        // table: materialising every row here is exactly the cost this mask
-        // exists to avoid.
+        // Hold the read lock across the whole evaluation instead: a writer then
+        // waits rather than being mistaken for an empty result. The guard cannot
+        // cross an `await`, and none of the evaluation below awaits.
+        let guard = match index.try_read() {
+            Ok(guard) => guard,
+            // Busy: leave it to the exact scan, which reads the rows' text.
+            Err(_) => return None,
+        };
+        if guard.tokenizer != tokenizer {
+            return None;
+        }
+        // The live population, from the block layer's own set (blocks plus the
+        // append buffer, tombstones removed) - not a full row read of the table,
+        // which is exactly the cost this mask exists to avoid.
         let mut live: Vec<usize> = self.live_row_ids(table).into_iter().collect();
         live.sort_unstable();
-        let cells: Vec<Vec<Value>> = vec![Vec::new(); live.len()];
-        let provider = crate::engine::state::RowFulltextProvider {
-            rows: &cells,
-            column: 0,
-            row_ids: Some(&live),
-            index: Some(&(index, tokenizer)),
-            substring: false,
+        let position: std::collections::HashMap<usize, u32> = live
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect();
+        // Drive the same query tree the plain scan's evaluator would, over a
+        // provider whose postings are answered from the guard held above: the
+        // provider's own lookup would `try_read` again and, on a miss, fall back
+        // to per-row text this mask does not decode.
+        let provider = LockedFulltext {
+            guard: &guard,
+            position: &position,
         };
-        // Drive the same query tree the plain scan's evaluator would.
         let ctx =
             planner::index_scan::IndexEvalContext::new(live.len() as u32).with_fulltext(&provider);
         let mask = evaluator.evaluate(&ctx).ok()?;
@@ -13359,6 +13389,37 @@ fn query_field_qualifiers(query: &str) -> Vec<&str> {
         out.push(field);
     }
     out
+}
+
+/// [`planner::index_scan::FulltextIndex`] answered from a `TextIndex` the
+/// caller already holds a read guard on.
+///
+/// `RowFulltextProvider` opens the index itself and, on a writer holding it,
+/// falls back to matching each row's text - which needs the text column
+/// decoded. A caller that only has row ids (the candidate-mask path) cannot
+/// afford that and must not turn a busy index into "nothing matches"; it holds
+/// the guard and passes it here instead.
+struct LockedFulltext<'a> {
+    guard: &'a crate::engine::TextIndex,
+    /// `row id -> position in live`. A posting names a storage row id, so it
+    /// has to be mapped back to the position the evaluator speaks in.
+    position: &'a std::collections::HashMap<usize, u32>,
+}
+
+impl planner::index_scan::FulltextIndex for LockedFulltext<'_> {
+    fn postings(&self, term: &str) -> Vec<u32> {
+        let merged = self.guard.merge(&[term.to_string()]);
+        let Some(list) = merged.postings.get(term) else {
+            return Vec::new();
+        };
+        let mut out: Vec<u32> = list
+            .iter()
+            .filter_map(|(doc, _)| self.position.get(&(*doc as usize)).copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
 }
 
 /// Splits a top-level conjunction into its conjuncts, leaving anything that is

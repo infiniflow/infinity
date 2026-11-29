@@ -5629,6 +5629,54 @@ mod tests {
         assert_eq!(got, vec![1]);
     }
 
+    /// A column-free conjunct in an `AND` with `filter_fulltext` must still be
+    /// evaluated.
+    ///
+    /// `collect_columns` names no column for `1 = 0`, so the "nothing to
+    /// project" branch returned the full-text row set alone - and `1 = 0` then
+    /// admitted every row instead of none. Search consumers trust the mask
+    /// without a residual check, so the query answered rows it must not.
+    #[tokio::test]
+    async fn column_free_conjunct_is_not_dropped_next_to_fulltext() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cf (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO cf VALUES (1,'alpha'),(2,'alpha beta');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX cf_ft ON cf (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let schema = e.table_schema("cf").unwrap();
+        let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
+        let never = Expr::Cmp(
+            Box::new(Expr::Literal(Value::Int(1))),
+            parser::CmpOp::Eq,
+            Box::new(Expr::Literal(Value::Int(0))),
+        );
+        let fulltext = Expr::FullText(pos("body"), "alpha".into(), String::new());
+        let both = Expr::And(Box::new(never), Box::new(fulltext));
+
+        // `1 = 0` admits nothing, so the mask must exist and be empty - not the
+        // full-text row set with the constant silently dropped.
+        let mask = e.columnar_mask_rows("cf", &[&both]).await;
+        let admitted: Vec<u64> = mask.map(|m| m.iter().collect()).unwrap_or_default();
+        assert!(
+            admitted.is_empty(),
+            "1 = 0 must admit nothing, got {admitted:?}"
+        );
+
+        // And the statement path agrees.
+        let got = ids_of(&e, "cf", "1 = 0 AND filter_fulltext('body','alpha')").await;
+        assert!(got.is_empty(), "1 = 0 must admit nothing, got {got:?}");
+    }
+
     /// The full-text conjunct's row set must agree with what the row path
     /// computes for the same predicate, including `operator=and` and a term
     /// that matches nothing.
