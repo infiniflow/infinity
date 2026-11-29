@@ -19741,6 +19741,15 @@ mod tests {
         );
     }
 
+    /// A table whose only footprint is its mappings is a reclaim candidate.
+    ///
+    /// Only on platforms that can report **per-table residency**: the candidate
+    /// scan ranks a table by `mapped_bytes_by_table`, and Windows reports zero by
+    /// design (`storage::mapped::resident_of` explains why an apportioned estimate
+    /// was rejected). A table with nothing unsealed and no reported mapped bytes
+    /// has no footprint to rank, so the round below cannot select it there - the
+    /// limitation is the platform's accounting, not this lever.
+    #[cfg(not(windows))]
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // the guard serialises the *whole* test
     async fn a_table_that_only_holds_mappings_is_still_a_candidate() {

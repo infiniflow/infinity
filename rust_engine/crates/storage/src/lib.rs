@@ -50,6 +50,7 @@ pub fn page_size() -> usize {
 }
 
 #[cfg(windows)]
+#[allow(unsafe_code)] // the crate denies it; this probe calls `GetSystemInfo`
 pub fn page_size() -> usize {
     use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
     // SAFETY: `info` is a local the API fills in; it has no other requirement.

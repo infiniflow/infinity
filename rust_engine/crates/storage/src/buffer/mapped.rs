@@ -755,16 +755,20 @@ fn resident_from_snapshot(map: &Mmap, _ranges: Option<&Vec<(usize, usize, usize)
     resident_of(map)
 }
 
-/// `proc_regioninfo` from `<libproc.h>`, up to `pri_pages_resident`.
+/// `proc_regioninfo` from `<sys/proc_info.h>` - the whole struct, in Apple's
+/// declared order.
 ///
-/// Only the leading fields are declared. `proc_pidinfo` fills the whole struct
-/// and this prefix is enough to read the one figure needed. The layout is a
-/// stable public ABI - it is what `vmmap` reads - and `repr(C)` states it rather
-/// than relying on field-order luck.
+/// The field order is the ABI, so it is spelled out rather than guessed at. It
+/// matters: `pri_offset` sits right after `pri_flags` and `pri_address` /
+/// `pri_size` are the **last** two members, so an abbreviated version that put
+/// them earlier would decode `pri_pages_resident` out of `pri_ref_count` and read
+/// unrelated words as the region's bounds - which is exactly the mistake this
+/// declaration had before it was checked against
+/// `apple-oss-distributions/xnu:bsd/sys/proc_info.h`.
 ///
-/// `Default` is written by hand: the tail is a fixed byte array so the buffer
-/// the kernel writes into is the struct's own size, and an array that long has
-/// no derived `Default`.
+/// The trailing four words are declared so `proc_pidinfo` writes into a buffer
+/// the size it expects; the walk below reads only `pri_pages_resident`,
+/// `pri_address` and `pri_size`.
 #[cfg(target_os = "macos")]
 #[repr(C)]
 struct ProcRegionInfo {
@@ -772,39 +776,56 @@ struct ProcRegionInfo {
     pri_max_protection: u32,
     pri_inheritance: u32,
     pri_flags: u32,
-    /// Start of the region in the address space - what the walk advances by.
-    pri_address: u64,
-    /// The region's length in bytes.
-    pri_size: u64,
-    /// The region's offset in its backing file. **Not** an address; a walk that
-    /// advanced by this would visit an unrelated region and could loop.
     pri_offset: u64,
     pri_behavior: u32,
     pri_user_wired_count: u32,
     pri_user_tag: u32,
     /// Pages of this region that are resident - the figure wanted here.
     pri_pages_resident: u32,
-    /// The rest of the kernel's struct, never read. Kept so the buffer passed to
-    /// `proc_pidinfo` is at least as large as the call writes.
-    _rest: [u8; 128],
+    pri_pages_shared_now_private: u32,
+    pri_pages_swapped_out: u32,
+    pri_pages_dirtied: u32,
+    pri_ref_count: u32,
+    pri_shadow_depth: u32,
+    pri_share_mode: u32,
+    pri_private_pages_resident: u32,
+    pri_shared_pages_resident: u32,
+    pri_obj_id: u32,
+    pri_depth: u32,
+    /// Start of the region in the address space - what the walk advances by.
+    pri_address: u64,
+    /// The region's length in bytes.
+    pri_size: u64,
 }
 
 #[cfg(target_os = "macos")]
 impl Default for ProcRegionInfo {
     fn default() -> Self {
+        // Hand-written: `[u8; 128]` had no `Default`, and now the struct is all
+        // scalars anyway - `mem::zeroed` is not needed and the crate denies
+        // `unsafe_code` outside the calls that genuinely need it.
         Self {
             pri_protection: 0,
             pri_max_protection: 0,
             pri_inheritance: 0,
             pri_flags: 0,
-            pri_address: 0,
-            pri_size: 0,
             pri_offset: 0,
             pri_behavior: 0,
             pri_user_wired_count: 0,
             pri_user_tag: 0,
             pri_pages_resident: 0,
-            _rest: [0; 128],
+            pri_pages_shared_now_private: 0,
+            pri_pages_swapped_out: 0,
+            pri_pages_dirtied: 0,
+            pri_ref_count: 0,
+            pri_shadow_depth: 0,
+            pri_share_mode: 0,
+            pri_private_pages_resident: 0,
+            pri_shared_pages_resident: 0,
+            pri_obj_id: 0,
+            pri_depth: 0,
+            pri_address: 0,
+            pri_size: 0,
         }
     }
 }
