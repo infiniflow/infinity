@@ -266,10 +266,13 @@ impl Engine {
         // piece (the JSON forms). CSV streams, and so does every binary vector
         // format: a 3.8 GB fvecs read with `std::fs::read` held the bytes, the
         // text rows, the published values and the append buffer at once.
-        let whole_file = |path: &std::path::Path| -> Option<Vec<u8>> { std::fs::read(path).ok() };
-        // Missing fixtures stay a statement-level success with no rows.
+        let whole_file = |path: &std::path::Path| -> Result<Vec<u8>> {
+            std::fs::read(path).map_err(|e| Error::io(path, e))
+        };
         // The binary formats parse into the same literal rows the CSV path
-        // builds, then commit them the same way.
+        // builds, then commit them the same way. A file that cannot be opened
+        // is an error here just as it is on the CSV path - an empty import
+        // would make a missing fixture look like an empty file.
         let elem_width = match format.as_deref() {
             Some("FVECS") => Some(4usize),
             Some("BVECS") => Some(1usize),
@@ -281,12 +284,7 @@ impl Engine {
                 .await;
         }
         let rows = match format.as_deref() {
-            Some("CSR") => Some(self.csr_sparse_rows(
-                table,
-                &whole_file(&resolved).ok_or_else(|| {
-                    Error::Invalid(format!("cannot read '{}'", resolved.display()))
-                })?,
-            )?),
+            Some("CSR") => Some(self.csr_sparse_rows(table, &whole_file(&resolved)?)?),
             Some("PARQUET") => Some(self.parquet_rows(table, &resolved)?),
             _ => None,
         };
@@ -309,9 +307,10 @@ impl Engine {
         // `FORMAT JSONL` (one object per line) and `FORMAT JSON` (one array)
         // are small in practice; the CSV path streams.
         if format_of("JSONL") || format_of("JSON") {
-            let Some(bytes_in) = whole_file(&resolved) else {
-                return Ok(QueryResult::Inserted { count: 0 });
-            };
+            // Same rule as CSV: an unreadable file is an error, not an empty
+            // import (the reference fails the statement). The `Error::io` keeps
+            // the original cause - a permission error is not a missing file.
+            let bytes_in = whole_file(&resolved)?;
             let text = String::from_utf8_lossy(&bytes_in).into_owned();
             if format_of("JSONL") {
                 return self
@@ -330,10 +329,15 @@ impl Engine {
         // and the statement's own commit work needs the same runtime. The
         // buffer is `tokio::io::BufReader`, so a slow disk yields the worker
         // between batches instead of parking it.
-        let file = match tokio::fs::File::open(&resolved).await {
-            Ok(f) => f,
-            Err(_) => return Ok(QueryResult::Inserted { count: 0 }),
-        };
+        // The reference fails the statement when it cannot open the file
+        // (`PhysicalImport::NewImportCSV`: `fopen` NULL -> `UnrecoverableError`).
+        // Reporting an empty import instead hid a missing fixture behind an
+        // empty table, which is indistinguishable from "the file had no rows":
+        // three `.slt` files reported a *query mismatch* when the only problem
+        // was that their 20k-row CSV had not been generated.
+        let file = tokio::fs::File::open(&resolved)
+            .await
+            .map_err(|e| Error::io(&resolved, e))?;
         let mut reader = tokio::io::BufReader::new(file);
         let mut total = 0usize;
         // The statement's own segment cursor (`ApplySegmentIDs`): the table's
@@ -1145,21 +1149,12 @@ impl Engine {
             )));
         }
         let declared = type_dim(&types[0]).unwrap_or(0);
-        let file = match std::fs::File::open(path) {
-            Ok(f) => f,
-            // A missing fixture is a statement-level success with no rows,
-            // like the CSV path.
-            Err(_) => {
-                return Ok(BinaryVectorReader {
-                    inner: None,
-                    declared,
-                    elem_width,
-                    path: path.to_path_buf(),
-                })
-            }
-        };
+        // The reference fails the statement when the file cannot be opened
+        // (`PhysicalImport::NewImportFVECS`: `fopen` NULL -> error). An empty
+        // import here made a missing fixture look like an empty file.
+        let file = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
         Ok(BinaryVectorReader {
-            inner: Some(std::io::BufReader::with_capacity(1 << 20, file)),
+            inner: std::io::BufReader::with_capacity(1 << 20, file),
             declared,
             elem_width,
             path: path.to_path_buf(),
@@ -1611,10 +1606,9 @@ fn slot_to_cell_text(types: &[String], slots: &[Option<Vec<u8>>]) -> String {
 /// One record at a time out of an `fvecs`/`bvecs` file.
 ///
 /// The caller stages a batch, commits its block and asks for the next one, so
-/// the whole file is never resident. `inner` is `None` when the file does not
-/// exist: the reference treats a missing fixture as an empty import.
+/// the whole file is never resident.
 pub(crate) struct BinaryVectorReader {
-    inner: Option<std::io::BufReader<std::fs::File>>,
+    inner: std::io::BufReader<std::fs::File>,
     declared: usize,
     elem_width: usize,
     path: std::path::PathBuf,
@@ -1635,9 +1629,7 @@ impl BinaryVectorReader {
             elem_width,
             path,
         } = self;
-        let Some(reader) = inner.as_mut() else {
-            return Ok(None);
-        };
+        let reader = inner;
         let mut header = [0u8; 4];
         match reader.read_exact(&mut header) {
             Ok(()) => {}

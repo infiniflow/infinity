@@ -1755,6 +1755,51 @@ mod tests {
         );
     }
 
+    /// A `COPY` whose file cannot be opened **fails the statement**.
+    ///
+    /// The reference fails it too (`PhysicalImport::NewImportCSV`: `fopen` NULL
+    /// -> `UnrecoverableError`), and reporting an empty import instead is worse
+    /// than it sounds: a missing fixture then produces an empty table, which is
+    /// indistinguishable from "the file had no rows". Three `.slt` files
+    /// reported a *query mismatch* for exactly this reason - their 20k-row CSV
+    /// had not been generated - so a broken environment looked like a broken
+    /// engine.
+    ///
+    /// All three open paths are covered: the streamed CSV, the whole-file JSON
+    /// forms, and the binary vector reader.
+    #[tokio::test]
+    async fn copy_of_an_unreadable_file_is_an_error() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cu (id INTEGER)").await.unwrap();
+        e.execute("CREATE TABLE cv (v EMBEDDING(FLOAT, 4))")
+            .await
+            .unwrap();
+        let absent = dir.path().join("definitely_absent.csv");
+        for (table, opts) in [
+            ("cu", "DELIMITER ',', FORMAT CSV"),
+            ("cu", "FORMAT JSONL"),
+            ("cv", "FORMAT fvecs"),
+        ] {
+            let sql = format!("COPY {table} FROM '{}' WITH ({opts});", absent.display());
+            let err = e
+                .execute(&sql)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{sql} was silently accepted"));
+            let text = format!("{err}");
+            assert!(
+                text.contains("definitely_absent") || text.to_lowercase().contains("no such file"),
+                "the error has to name the file: {text}"
+            );
+        }
+        // And nothing was committed by the failed statements.
+        assert_eq!(e.row_count("cu").unwrap(), 0);
+        assert_eq!(e.row_count("cv").unwrap(), 0);
+    }
+
     /// `CompactionProcessor::NewNotifyCompact`: the periodic trigger visits
     /// every table and merges the four segments `NewCompactionAlg` picks.
     #[tokio::test]
