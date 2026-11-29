@@ -160,6 +160,13 @@ fn batch_rows(start: usize, n: usize, text: &str) -> Vec<Vec<Literal>> {
 }
 
 pub async fn run(dir: &Path, rows: usize, batch: usize, lang: &str, shapes: &str) -> Result<()> {
+    // An empty run has no interval to divide by, so the rate would print `NaN`.
+    // It also measures nothing, so refuse it rather than reporting a figure.
+    if rows == 0 {
+        return Err(common::Error::Invalid(
+            "write-bench: rows must be greater than 0".into(),
+        ));
+    }
     // Same startup the server performs. Without `start_background_tasks` the
     // engine has **no bottom pool**, and every commit's index work runs inline
     // on the statement's own thread (`run_commit_bottom`'s fallback): a run
