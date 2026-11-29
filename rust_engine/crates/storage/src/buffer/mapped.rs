@@ -746,7 +746,12 @@ fn per_mapping_rss_source() -> Option<Vec<(usize, usize, usize)>> {
 }
 
 #[cfg(not(target_os = "linux"))]
-fn resident_from_snapshot(map: &Mmap, _unused: ()) -> usize {
+fn resident_from_snapshot(map: &Mmap, _ranges: Option<&Vec<(usize, usize, usize)>>) -> usize {
+    // The ranges are always `None` here (`per_mapping_rss_source` has no `smaps`
+    // to parse), and the parameter is typed as it is on Linux so the one call
+    // site does not need a `cfg` - `#[cfg]` is not allowed in expression
+    // position, and a differing signature is what the previous two attempts got
+    // wrong.
     resident_of(map)
 }
 
@@ -767,6 +772,12 @@ struct ProcRegionInfo {
     pri_max_protection: u32,
     pri_inheritance: u32,
     pri_flags: u32,
+    /// Start of the region in the address space - what the walk advances by.
+    pri_address: u64,
+    /// The region's length in bytes.
+    pri_size: u64,
+    /// The region's offset in its backing file. **Not** an address; a walk that
+    /// advanced by this would visit an unrelated region and could loop.
     pri_offset: u64,
     pri_behavior: u32,
     pri_user_wired_count: u32,
@@ -786,6 +797,8 @@ impl Default for ProcRegionInfo {
             pri_max_protection: 0,
             pri_inheritance: 0,
             pri_flags: 0,
+            pri_address: 0,
+            pri_size: 0,
             pri_offset: 0,
             pri_behavior: 0,
             pri_user_wired_count: 0,
@@ -825,11 +838,17 @@ fn resident_of(map: &Mmap) -> usize {
         if written <= 0 {
             break;
         }
-        // `pri_offset` is the region's start address in this struct's ABI.
-        let len = (info.pri_offset as usize).max(page);
+        // Advance to the **end of this region**. `pri_offset` is where the
+        // region starts inside its backing file, not an address, so a walk that
+        // advanced by it would jump somewhere unrelated and could revisit the
+        // same region; `pri_address`/`pri_size` are its place in the address
+        // space, which is what the cursor tracks.
         total += info.pri_pages_resident as usize * page;
         any = true;
-        let next = cursor.saturating_add(len);
+        let next = info
+            .pri_address
+            .saturating_add(info.pri_size)
+            .max(cursor.saturating_add(page));
         if next <= cursor {
             break;
         }

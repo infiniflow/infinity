@@ -19775,15 +19775,17 @@ mod tests {
             .map(|entry| entry.unsealed_bytes())
             .unwrap_or(0);
         assert_eq!(unsealed, 0, "the table holds nothing unsealed");
-        let table_id = e
-            .storage
-            .catalog
-            .get_table_by_name("default_db.om")
-            .unwrap()
-            .unwrap()
-            .id;
-        let mapped_before = storage::mapped::mapped_bytes_of(table_id);
-        assert!(mapped_before > 0, "the read left a mapping");
+        // The table has a mapping and nothing else. `buffer_objects` is the
+        // engine's own view of the symbols it holds, which is what this test is
+        // about; `mapped_bytes_of` would be the other question ("how many of its
+        // pages are resident") and its answer is per-platform: macOS reports it
+        // from `proc_pidinfo`, which a sandboxed CI process may refuse, and
+        // Windows reports 0 by design.
+        assert_eq!(
+            e.buffer_objects().len(),
+            1,
+            "the read left one block symbol for this table"
+        );
 
         // The stats pass must see it as a candidate rather than dropping it for
         // having no unsealed data. Both budgets are set: the round only starts
