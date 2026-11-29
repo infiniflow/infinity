@@ -1091,6 +1091,21 @@ pub(crate) fn render_column_default(def: Option<&String>, type_text: &str) -> St
     }
 }
 
+/// The knobs `SHOW CONFIGS` reports when the config file named none of them.
+///
+/// This is the one list of queryable knobs: `server`'s `CONFIG_KEYS` and the
+/// CLI's `Config::config_values` both derive from it, so a knob cannot be
+/// settable in one place and invisible in the other. The order is the
+/// reference's alphabetical one, which is also what `BTreeMap` renders.
+pub const QUERYABLE_CONFIG_KEYS: [&str; 6] = [
+    "cache_result_capacity",
+    "checkpoint_interval",
+    "cleanup_interval",
+    "log_level",
+    "result_cache",
+    "wal_flush",
+];
+
 /// Rejects an out-of-range or malformed value for a **known** config key
 /// (unknown keys are tolerated). Mirrors the C++ `Config` range checks
 /// (`src/unit_test/main/config_ut.cpp::TestOutofRangeValues`): config values are
@@ -1112,12 +1127,35 @@ pub(crate) fn invalid_config_value(key: &str, value: &str) -> Option<String> {
                 "invalid value '{value}' for cache_result_capacity (expected a positive integer)"
             )),
         },
-        "CHECKPOINT_INTERVAL" => match value.parse::<u64>() {
-            Ok(_) => None,
-            Err(_) => Some(format!(
-                "invalid value '{value}' for CHECKPOINT_INTERVAL (expected a non-negative integer)"
-            )),
-        },
+        "CHECKPOINT_INTERVAL" | "CLEANUP_INTERVAL" | "OPTIMIZE_INTERVAL" => {
+            match value.parse::<u64>() {
+                Ok(_) => None,
+                Err(_) => Some(format!(
+                    "invalid value '{value}' for {} (expected a non-negative integer)",
+                    key.to_ascii_uppercase()
+                )),
+            }
+        }
+        // `wal_flush` has a fixed vocabulary and is reported back verbatim, so a
+        // value outside it would be stored and echoed as if it were real: `SET
+        // CONFIG wal_flush bogus` used to leave `"wal_flush":"bogus"` in the
+        // response. It is not a runtime knob in this port (the commit path reads
+        // the transaction manager, not this map), which is why it is validated
+        // here rather than applied - see `Engine::config_get`.
+        "WAL_FLUSH" => txn::WalFlush::parse(value).err(),
+        "LOG_LEVEL" => matches!(
+            value.to_ascii_lowercase().as_str(),
+            "trace" | "debug" | "info" | "warning" | "error" | "critical"
+        )
+        .then_some(())
+        .map_or_else(
+            || {
+                Some(format!(
+                    "invalid value '{value}' for log_level (expected trace|debug|info|warning|error|critical)"
+                ))
+            },
+            |()| None,
+        ),
         _ => None,
     }
 }
@@ -1126,6 +1164,23 @@ pub(crate) fn invalid_config_value(key: &str, value: &str) -> Option<String> {
 /// whole-table `SELECT *` retains (and clones on each hit) hundreds of MB.
 pub(crate) fn cacheable_result(res: &QueryResult) -> bool {
     matches!(res, QueryResult::Rows { rows, .. } if rows.len() <= 4096)
+}
+
+/// True when a statement is a search: a `SELECT` carrying a `SEARCH` clause.
+///
+/// These are the reads the memory governor admits like writes. The distinction
+/// is allocation shape, not cost: a search builds a `top-k` heap and a candidate
+/// set per statement, which the reclaim ladder cannot see and cannot free, while
+/// a plain `SELECT` is bounded by the table and by its `LIMIT` and is what an
+/// operator reads the engine with when memory is already tight.
+pub(crate) fn is_search(stmt: &Statement) -> bool {
+    matches!(
+        stmt,
+        Statement::Select {
+            search: Some(_),
+            ..
+        }
+    )
 }
 
 /// True when a statement can change data or metadata and therefore invalidates
@@ -3771,43 +3826,6 @@ pub(crate) type SharedTextIndex = Arc<tokio::sync::RwLock<TextIndex>>;
 /// The in-memory form of a vector index: the rows written since the last dump.
 /// The reference keeps one `HnswIndexInMem` per segment; a query searches this
 /// segment and merges it with the sealed (on-disk) ones.
-/// Bounds how many full-table scans (full-text or vector) run at once. Each
-/// such scan materialises a large share of the table, so several concurrent
-/// readers can exhaust the process's memory even when a single query fits.
-pub(crate) struct ScanGate {
-    /// `limit` permits; taking one is an `await`, so a waiting scan yields its
-    /// task instead of parking a thread.
-    sem: tokio::sync::Semaphore,
-}
-
-impl ScanGate {
-    pub(crate) fn new(limit: usize) -> Self {
-        Self {
-            sem: tokio::sync::Semaphore::new(limit.max(1)),
-        }
-    }
-
-    /// Waits for a scan slot. The returned guard releases it on drop.
-    pub(crate) async fn enter(&self) -> ScanSlot<'_> {
-        let permit = self
-            .sem
-            .acquire()
-            .await
-            .expect("a scan gate's semaphore is never closed");
-        ScanSlot {
-            gate: self,
-            _permit: permit,
-        }
-    }
-}
-
-/// One scan slot, released when it is dropped.
-pub(crate) struct ScanSlot<'a> {
-    #[allow(dead_code)] // holds the lifetime of the gate the permit belongs to
-    gate: &'a ScanGate,
-    _permit: tokio::sync::SemaphorePermit<'a>,
-}
-
 /// One multi-vector index: the chunks it published (row ids, plus the EMVB
 /// prefilter for an uncoded column) and the memory tail holding rows inserted
 /// since the last dump.
@@ -5187,27 +5205,28 @@ impl SparseIndex {
         }
     }
 
-    /// Top-k over sealed chunks and the memory tail, skipping tombstones.
-    /// `options` is the query's `alpha` / `beta` / `use_tail`
-    /// (`BMPUtil::ParseBmpSearchOptions`).
+    /// Top-k over sealed chunks and the memory tail, skipping tombstones and
+    /// applying `allowed` when provided. `options` is the query's `alpha` /
+    /// `beta` / `use_tail` (`BMPUtil::ParseBmpSearchOptions`).
     pub(crate) fn search(
         &self,
         query: &[(i32, f32)],
         k: usize,
         dead: &common::RowBitmap,
         options: index::sparse::BmpSearchOptions,
+        allowed: Option<&common::RowMask>,
     ) -> Vec<(u64, f32)> {
         let mut hits: Vec<(u64, f32)> = Vec::new();
         for (segment, reader) in &self.sealed {
-            // Ask for enough candidates that tombstoned rows cannot starve the
-            // top-k; `search` clamps to the chunk's document count. The on-disk
-            // reader runs the same `BMPAlgBase::SearchKnn` (`alpha`, `beta`,
-            // `use_tail`) as the in-memory one.
-            for (row, score) in reader.search(query, k + dead.len() as usize, options) {
+            // Filter tombstones and `allowed` inside the BMP search so
+            // excluded rows never occupy top-k slots or skew `alpha` early
+            // stopping.
+            for (row, score) in reader.search_filtered(query, k, options, |row| {
                 let seq = (segment << 32) | u64::from(row as u32);
-                if !dead.contains(seq) {
-                    hits.push((seq, score));
-                }
+                !dead.contains(seq) && allowed.is_none_or(|mask| mask.contains(seq))
+            }) {
+                let seq = (segment << 32) | u64::from(row as u32);
+                hits.push((seq, score));
             }
         }
         // The memory segment is the reference's in-memory `BMPAlg`: rebuild it
@@ -5234,14 +5253,24 @@ impl SparseIndex {
             });
         }
         if let Some(tail) = guard.as_ref() {
-            // The memory index is a `BMPAlg` too, so `use_tail`/`beta` apply to
-            // its own unsealed tail exactly as `bmp_search` does in the
-            // reference.
-            for (doc, score) in tail.alg.search_knn(&qv, k + dead.len() as usize, options) {
+            // The memory index is a `BMPAlg` too, so `use_tail`/`beta` and
+            // `search_knn_filtered` apply to its own unsealed tail exactly as
+            // `bmp_search` does in the reference.
+            let tail_allowed: Option<Vec<bool>> =
+                (allowed.is_some() || !dead.is_empty()).then(|| {
+                    tail.seqs
+                        .iter()
+                        .map(|seq| {
+                            !dead.contains(*seq) && allowed.is_none_or(|mask| mask.contains(*seq))
+                        })
+                        .collect()
+                });
+            for (doc, score) in
+                tail.alg
+                    .search_knn_filtered(&qv, k, options, tail_allowed.as_deref())
+            {
                 if let Some(seq) = tail.seqs.get(doc) {
-                    if !dead.contains(*seq) {
-                        hits.push((*seq, score));
-                    }
+                    hits.push((*seq, score));
                 }
             }
         }
@@ -5460,7 +5489,7 @@ impl Default for TableEntry {
     fn default() -> Self {
         Self {
             write_batches: 0,
-            importing: 0,
+            staging_imports: 0,
             block_rows: None,
             pending_rows: Default::default(),
             staged_import_blocks: Default::default(),
@@ -5469,6 +5498,7 @@ impl Default for TableEntry {
             unsealed_marks: Default::default(),
             last_attempt_ts: 0,
             dump_failures: 0,
+            last_access_ts: 0,
             row_counter: None,
             append_totals: None,
             append_ts: None,
@@ -5505,16 +5535,21 @@ impl Default for TableEntry {
             mirror_dirty: false,
             mirror_epoch: 0,
             mirror_rows: None,
-            row_cache: None,
         }
     }
 }
 
 impl TableEntry {
-    /// An `IMPORT` holds this table's indexes: the append-path dump triggers
-    /// are suppressed until it commits (see [`TableEntry::importing`]).
-    pub(crate) fn import_in_flight(&self) -> bool {
-        self.importing > 0
+    /// An `IMPORT` is staging rows into this table (see
+    /// [`TableEntry::staging_imports`]).
+    ///
+    /// This is deliberately narrower than "the table has unsealed rows": a
+    /// staging import has already committed, so `table_has_unsealed` is true for
+    /// it too - but its rows belong to a segment it is still filling, and a
+    /// chunk sealed now would split that segment's coverage. The two states are
+    /// orthogonal and only this one means "do not seal yet".
+    pub(crate) fn has_staging_import(&self) -> bool {
+        self.staging_imports > 0
     }
 
     /// Appends rows to the append buffer, keeping it **ordered by row id**.
@@ -5758,7 +5793,11 @@ impl TableEntry {
 pub(crate) struct TableEntry {
     /// Number of write batches (`COPY`/`INSERT`) seen by this process.
     pub(crate) write_batches: usize,
-    /// Set while an `IMPORT` transaction is staging rows and has not committed.
+    /// Set while an `IMPORT` is staging rows into this table.
+    ///
+    /// "Staging", not "uncommitted": the rows are durable, but the import is
+    /// still filling the segment, so an index chunk sealed now would cut it at
+    /// a batch boundary.
     ///
     /// `NewTxn::Import` never consults the memory-index tracer: the rows go into
     /// the segment's blocks and `PopulateIndex` writes one chunk per index per
@@ -5772,7 +5811,14 @@ pub(crate) struct TableEntry {
     ///
     /// Only the **append** triggers are suppressed; the rows are still fed to
     /// every index tail, so `populate_import_indexes` sees them.
-    pub(crate) importing: usize,
+    ///
+    /// A count, not a flag: two `COPY`s can overlap on one table, and the first
+    /// to finish must not clear the other's marker.
+    ///
+    /// Reclaim does **not** consult this: a staging import's committed rows are
+    /// dumped like any other (see `reclaim_unsealed_until`). Only the index
+    /// seal does, because that is the operation the segment shape constrains.
+    pub(crate) staging_imports: usize,
     /// Row ids the C++ block mirror was written from, in block order.
     ///
     /// The mirror is a snapshot: rows appended after it was written are read
@@ -5860,6 +5906,22 @@ pub(crate) struct TableEntry {
     /// Row ids deleted since the table was created (`dellog:{table}`), loaded
     /// on first use.
     pub(crate) deleted_ids: Option<Vec<u64>>,
+    /// When this table was last read or written, on the engine's committed
+    /// clock (`TxnManager::current_ts`).
+    ///
+    /// The age arm of the reclaim fusion (`docs/MAP_MANAGER_PLAN.md` §6
+    /// decision 4): a table nobody has touched in a long time is the first one a
+    /// reclaim round should take, and the size arm alone would keep picking a
+    /// large table that is in active use.
+    ///
+    /// A **committed** ts, not the accessing transaction's own: that one is not
+    /// published until its commit lands, so a write would stamp a time no other
+    /// reader can compare against, and a rolled-back one would stamp a time that
+    /// never existed. `current_ts` is the newest commit this process has
+    /// finished, which is exactly the clock `now_ts - last_access` is measured
+    /// against. Monotonic, so a statement that reads an older snapshot after a
+    /// newer one cannot move it backwards.
+    pub(crate) last_access_ts: u64,
     /// [`Self::deleted_ids`] as a bitmap, so a single row's tombstone is one
     /// container lookup instead of a linear scan of the journal.
     ///
@@ -6026,10 +6088,6 @@ pub(crate) struct TableEntry {
     /// count is what tells "everything else is already on disk" apart from
     /// "another transaction reserved ids that are not".
     pub(crate) mirror_rows: Option<u64>,
-    /// Decoded rows of a **scalar-only** table (the reference's in-memory
-    /// `DataBlock`s). Served by `fetch_rows_with_ids` while it covers every
-    /// live row; any mutation that rewrites rows drops it.
-    pub(crate) row_cache: Option<RowCache>,
 }
 
 /// One segment of a table: its id and the highest row offset ever allocated.
@@ -6379,14 +6437,6 @@ impl PendingRows {
     }
 }
 
-/// A table's decoded rows, bounded by [`ROW_CACHE_BUDGET_BYTES`].
-pub(crate) struct RowCache {
-    pub(crate) rows: Vec<(usize, Vec<Value>)>,
-    pub(crate) bytes: usize,
-}
-
-pub(crate) const ROW_CACHE_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-
 thread_local! {
     /// [`READ_TS`] for a **pool thread**.
     ///
@@ -6504,44 +6554,28 @@ pub(crate) fn value_bytes(v: &Value) -> usize {
     }
 }
 
-impl RowCache {
-    pub(crate) fn push(&mut self, seq: usize, row: Vec<Value>) {
-        self.bytes += 24 + row.iter().map(value_bytes).sum::<usize>();
-        self.rows.push((seq, row));
-    }
-}
-
-/// Only scalar columns are cached: array/tensor/sparse cells have several
-/// textual representations, so their decoded form is not stable enough to
-/// reuse across write and scan paths.
-pub(crate) fn scalar_only(types: &[String]) -> bool {
-    types.iter().all(|t| {
-        let t = t.trim().to_ascii_uppercase();
-        !is_blob_type(&t)
-            && !t.contains("ARRAY")
-            && (t.starts_with("INT")
-                || t.starts_with("BIGINT")
-                || t.starts_with("SMALLINT")
-                || t.starts_with("TINYINT")
-                || t.starts_with("FLOAT")
-                || t.starts_with("DOUBLE")
-                || t.starts_with("REAL")
-                || t.starts_with("VARCHAR")
-                || t.starts_with("BOOL"))
-    })
-}
-
-/// The process's shared map of sealed blocks, bounded by the buffer budget.
+/// `BlockId` → the block's symbol object, and the rewrite generation per id.
 ///
-/// A sealed block's files never change, so one mapping can serve every reader
-/// in the process - but "can be shared" is not "must stay mapped". A table
-/// larger than the budget would otherwise keep one mapping per block for the
-/// life of the process: address space that never shrinks, plus a resident page
-/// for every page ever read. The reference bounds the same structure with its
-/// buffer manager's LRU; here the entry *is* the mapping, so evicting it
-/// unmaps the block and that is what actually gives the memory back. Readers
-/// already holding the `Arc` keep reading their mapping: the file is immutable
-/// and only the cache's reference goes away.
+/// **This is not a mapping cache.** A `MappedBlock` holds `MappedFile`
+/// handles, whose mapping lifetime, dedup and reclaim belong to
+/// `storage::mapped` (`docs/MAP_MANAGER_PLAN.md` §3.0): that layer keys by
+/// `(dev, ino)`, holds one VMA per file and decides what to give back, per
+/// table. What is left here is the part only the engine can answer - *which
+/// block object is `BlockId`* - and the part only the write path can answer -
+/// *has this id been rewritten since a reader started opening it*.
+///
+/// The two layers cannot be one: a `BlockId` maps to **two inodes at once**
+/// while a rewrite is in flight. A reader that started before it holds the old
+/// `MappedBlock` (old inode) while a new reader needs the new one, so the
+/// mapping table has both objects and this map has only the newest symbol. A
+/// table keyed by `BlockId` cannot express that, which is the whole reason
+/// `generations` exists.
+///
+/// So an entry leaves for exactly two reasons: its block was rewritten or
+/// deleted (`remove` / `retain_table`), or nothing. There is no budget and no
+/// clock hand - unmapping is a reclaim decision about a *table*, made one layer
+/// down, and the address space an idle block holds is already bounded there by
+/// `IDLE_MAPPING_LIMIT`.
 pub(crate) struct BlockMapCache {
     entries: std::collections::HashMap<storage::format::BlockId, CachedBlock>,
     /// One counter per block that has ever been rewritten, bumped **after** the
@@ -6554,28 +6588,14 @@ pub(crate) struct BlockMapCache {
     /// writes - from being cached and served forever. Without it a rewrite
     /// could be invisible to the live process until the next restart, while the
     /// files on disk were already correct.
+    ///
+    /// It matters **more** now that entries are no longer evicted: a bad entry
+    /// used to live until the next eviction, and there are no more evictions.
     generations: std::collections::HashMap<storage::format::BlockId, u64>,
-    /// Insertion order, the clock hand's track: eviction walks it from the
-    /// front, giving an entry that was used since its last visit a second
-    /// chance (CLOCK). A full sort by timestamp on every eviction would be
-    /// `O(n log n)` per block on a table larger than the budget - the scan this
-    /// cache exists to serve would then be quadratic.
-    order: std::collections::VecDeque<storage::format::BlockId>,
-    /// Sum of the entries' charges (mapped bytes plus the heap the decoded
-    /// `version` costs), kept in step with every insert/remove so a budget check
-    /// is one load, not a walk.
-    bytes: usize,
 }
 
 struct CachedBlock {
     block: Arc<MappedBlock>,
-    /// Set by [`BlockMapCache::get`]; cleared when the clock hand passes it.
-    referenced: bool,
-    /// What this entry is charged to the budget: [`MappedBlock::bytes`] plus
-    /// [`MappedBlock::heap_bytes`]. The version's `deleted` array alone is
-    /// 64 KiB per block, so charging the mapping's length only would let the
-    /// heap grow to a multiple of the budget.
-    charge: usize,
 }
 
 impl BlockMapCache {
@@ -6583,8 +6603,6 @@ impl BlockMapCache {
         Self {
             entries: std::collections::HashMap::new(),
             generations: std::collections::HashMap::new(),
-            order: std::collections::VecDeque::new(),
-            bytes: 0,
         }
     }
 
@@ -6594,8 +6612,8 @@ impl BlockMapCache {
         self.generations.get(id).copied().unwrap_or(0)
     }
 
-    /// Marks `id` as rewritten: bumps its generation and drops the mapping the
-    /// cache holds, so the next read maps the files the write just landed.
+    /// Marks `id` as rewritten: bumps its generation and drops the symbol the
+    /// cache holds, so the next read resolves the files the write just landed.
     ///
     /// Called **after** the files are written: a reader that opened the
     /// directory while the write was in flight discovers the bump when it tries
@@ -6608,146 +6626,58 @@ impl BlockMapCache {
         next
     }
 
-    /// The mapping for `id`, marked as used since the clock hand last passed.
+    /// The symbol for `id`, if the process already holds one.
     pub(crate) fn get(&mut self, id: &storage::format::BlockId) -> Option<Arc<MappedBlock>> {
-        let entry = self.entries.get_mut(id)?;
-        entry.referenced = true;
-        Some(entry.block.clone())
+        self.entries.get(id).map(|entry| entry.block.clone())
     }
 
-    /// Installs `block` unless another reader got there first (one mapping per
-    /// block), then evicts down to `budget`. Returns the mapping the process
-    /// keeps - which is `block` itself when it was evicted immediately (a
-    /// budget smaller than the block), so the caller always has a valid handle.
+    /// Installs `block` unless another reader got there first, and returns the
+    /// symbol the process keeps.
+    ///
+    /// First writer wins because both readers opened the same inode: the
+    /// second `Arc` would wrap the same mapping a second time, and two symbols
+    /// for one block would diverge on the next `retain_table`. The caller's own
+    /// `block` is still valid when it loses - it just is not the one cached.
     pub(crate) fn insert(
         &mut self,
         id: storage::format::BlockId,
         block: Arc<MappedBlock>,
-        budget: usize,
     ) -> Arc<MappedBlock> {
-        if let Some(existing) = self.entries.get_mut(&id) {
-            existing.referenced = true;
-            return existing.block.clone();
-        }
-        let charge = block.bytes() + block.heap_bytes();
-        self.bytes += charge;
-        self.entries.insert(
-            id,
-            CachedBlock {
-                block: block.clone(),
-                referenced: false,
-                charge,
-            },
-        );
-        self.order.push_back(id);
-        self.shrink_to(budget);
-        // A block dropped by name (`drop_block_map` on a rewrite) leaves its id
-        // on the track; compact once the stale entries outnumber the live ones
-        // so the hand never walks a mostly-dead queue.
-        if self.order.len() > 2 * self.entries.len() + 64 {
-            self.order.retain(|id| self.entries.contains_key(id));
-        }
-        match self.entries.get(&id) {
-            Some(entry) => entry.block.clone(),
-            None => block,
-        }
-    }
-
-    /// Evicts entries until `want` bytes have been dropped, returning how many
-    /// the cache no longer holds.
-    pub(crate) fn shrink_by(&mut self, want: usize) -> usize {
-        if want == 0 {
-            return 0;
-        }
-        let before = self.bytes;
-        let target = before.saturating_sub(want);
-        self.shrink_to(target);
-        before - self.bytes
-    }
-
-    /// Evicts down to a (new) budget, returning what the cache gave up.
-    ///
-    /// A budget that shrinks has to be applied at once: the blocks mapped while
-    /// the engine opened its catalog are hits from then on, and a hit never
-    /// inserts, so waiting for the next miss would leave the old, larger
-    /// footprint resident indefinitely.
-    pub(crate) fn trim_to(&mut self, budget: usize) -> usize {
-        let before = self.bytes;
-        self.shrink_to(budget);
-        before - self.bytes
-    }
-
-    /// Drops entries until the cache covers at most `budget` bytes.
-    fn shrink_to(&mut self, budget: usize) {
-        while self.bytes > budget {
-            if !self.evict_one() {
-                // Every entry was given its second chance and re-queued; the
-                // next round evicts the ones the hand now finds unreferenced.
-                if !self.evict_one() {
-                    break;
-                }
+        match self.entries.entry(id) {
+            std::collections::hash_map::Entry::Occupied(existing) => existing.get().block.clone(),
+            std::collections::hash_map::Entry::Vacant(slot) => {
+                slot.insert(CachedBlock {
+                    block: block.clone(),
+                });
+                block
             }
         }
-    }
-
-    /// One turn of the clock hand: pops entries from the front, re-queues the
-    /// ones used since their last turn, and removes the first stale one.
-    fn evict_one(&mut self) -> bool {
-        let turns = self.order.len();
-        for _ in 0..turns {
-            let Some(id) = self.order.pop_front() else {
-                return false;
-            };
-            match self.entries.get_mut(&id) {
-                // A stale order entry: the mapping was dropped by name.
-                None => continue,
-                Some(entry) if entry.referenced => {
-                    entry.referenced = false;
-                    self.order.push_back(id);
-                }
-                Some(_) => {
-                    self.remove(&id);
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     pub(crate) fn remove(&mut self, id: &storage::format::BlockId) -> Option<Arc<MappedBlock>> {
-        let entry = self.entries.remove(id)?;
-        self.bytes -= entry.charge;
-        Some(entry.block)
+        self.entries.remove(id).map(|entry| entry.block)
     }
 
-    /// Drops every mapping of one table: its block files were rewritten,
-    /// compacted or deleted, so the mappings no longer describe them.
+    /// Drops every symbol of one table: its block files were rewritten,
+    /// compacted or deleted, so the ids no longer name the same blocks.
+    ///
+    /// The underlying mappings are released separately, by the table-level
+    /// reclaim one layer down (`storage::mapped::unmap_idle_of`) - a symbol
+    /// going away does not have to unmap anything, it only means the next read
+    /// resolves the block again.
     pub(crate) fn retain_table(&mut self, table_id: u64) {
-        let stale: Vec<storage::format::BlockId> = self
-            .entries
-            .keys()
-            .filter(|id| id.table_id == table_id)
-            .copied()
-            .collect();
-        for id in stale {
-            self.remove(&id);
-        }
+        self.entries.retain(|id, _| id.table_id != table_id);
         // A table that is being dropped (or rebuilt under new block ids) has no
         // generation worth remembering.
         self.generations.retain(|id, _| id.table_id != table_id);
-        // Keep the hand's track from filling with ids that no longer resolve.
-        self.order.retain(|id| self.entries.contains_key(id));
     }
 
+    /// How many block symbols the process holds. Read by tests and by nothing
+    /// on the hot path - `SHOW BUFFERS` reports the mapping count instead
+    /// (`docs/MAP_MANAGER_PLAN.md` §3.2).
+    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.entries.len()
-    }
-
-    /// Bytes the cache is charged for - the mappings plus the heap their
-    /// decoded versions occupy. This is the number `buffer_pool_usage` reports
-    /// against the budget.
-    pub(crate) fn bytes(&self) -> usize {
-        self.bytes
     }
 
     pub(crate) fn blocks(&self) -> impl Iterator<Item = &Arc<MappedBlock>> {
@@ -6761,10 +6691,11 @@ impl BlockMapCache {
 /// configuration, buffer manager and service handles. `Engine` composes it
 /// instead of owning these fields directly.
 pub(crate) struct Context {
-    /// One mapping per sealed block, shared by every reader in the process and
-    /// bounded by [`Self::buffer_budget`]. An entry goes when the block is
-    /// rewritten or deleted (`Engine::drop_block_maps`) or when it is the least
-    /// recently used one under pressure ([`BlockMapCache::shrink_to`]).
+    /// `BlockId` → the block's symbol object, plus the rewrite generation per
+    /// id. Not a mapping cache: the mappings behind it are owned and bounded by
+    /// `storage::mapped` (`docs/MAP_MANAGER_PLAN.md` §3.0). An entry goes when
+    /// the block is rewritten or its table is dropped or rebuilt
+    /// (`Engine::drop_block_maps`); there is no budget eviction.
     pub(crate) block_maps: Mutex<BlockMapCache>,
     /// The budget the block mappings and the decoded HNSW chunks are each held
     /// to (`memindex_memory_quota` for the dump trigger is separate). Built in
@@ -6782,7 +6713,7 @@ pub(crate) struct Context {
     /// `[buffer] unsealed_memory_quota`, in bytes. `0` disables the periodic
     /// quota trigger.
     pub(crate) unsealed_memory_quota: std::sync::atomic::AtomicU64,
-    /// Serialises `reclaim_unsealed` rounds (both periodic and RSS-pressure
+    /// Serialises `reclaim_unsealed_memory` rounds (both periodic and RSS-pressure
     /// triggered) so concurrent writers do not dump the same tables twice.
     pub(crate) unsealed_reclaim_lock: tokio::sync::Mutex<()>,
     /// Process RSS ceiling (`0` = unset). The cleanup pass reads it and, when
@@ -6845,13 +6776,22 @@ pub(crate) struct Context {
     /// other tables' bottom gates from inside its own table's bottom half - the
     /// cross-table cycle the block drain documents - and it would put a block
     /// write plus an index dump on the statement's latency. It only raises this
-    /// flag; the trigger loop's next tick runs the same `reclaim_unsealed` the
+    /// flag; the trigger loop's next tick runs the same `reclaim_unsealed_memory` the
     /// periodic sweep runs, so there is one drain and one place that performs
     /// it.
     pub(crate) unsealed_reclaim_requested: std::sync::atomic::AtomicBool,
     /// `[buffer] unsealed_reclaim_interval` in milliseconds: how often the
     /// staleness sweep runs. `0` disables that path.
     pub(crate) unsealed_reclaim_interval: std::sync::atomic::AtomicU64,
+    /// When an interval-driven drain last ran, in monotonic milliseconds.
+    ///
+    /// Zero means "never", so the first pass after start-up is due at once -
+    /// which is what an idle engine that already holds rows needs. Kept in the
+    /// shared context rather than in the chain loop so every pass shares one
+    /// clock: a drain the pressure path or the write path asked for counts as
+    /// the interval's run too, and the next tick does not drain again for no
+    /// reason.
+    pub(crate) unsealed_drained_at: std::sync::atomic::AtomicU64,
     /// `[buffer] unsealed_max_tables_per_round`: how many tables one round may
     /// dump. `0` means unlimited.
     pub(crate) unsealed_max_tables_per_round: std::sync::atomic::AtomicUsize,
@@ -6871,8 +6811,6 @@ pub(crate) struct Context {
     /// Object store backing the C++-format data files (`storage_type =
     /// "minio"`). `None` keeps everything on the local disk.
     pub(crate) object_store: Mutex<Option<Arc<storage::s3::S3Client>>>,
-    /// Concurrency limit for full-table text/vector scans.
-    pub(crate) scan_gate: ScanGate,
     /// The decoded HNSW chunk budget (built in at 8 GiB; the reference's
     /// `[buffer] buffer_manager_size` is accepted but ignored). Loaded graphs
     /// beyond it are evicted, and a scan that no longer sees full label
@@ -7114,6 +7052,13 @@ pub(crate) fn process_rss_bytes() -> u64 {
     // 4 KiB is the page size of every Linux target this engine builds for.
     pages * 4096
 }
+
+/// The process's resident memory, split where the platform publishes a split.
+///
+/// The implementation lives in `storage`, next to the other platform probes
+/// (`page_size`, `physical_memory_bytes`); this re-export keeps the call sites
+/// in the engine reading familiarly.
+pub(crate) use storage::process_rss_split;
 
 /// Anonymous (heap) resident bytes on Linux, `None` where the split is not
 /// exposed.
@@ -7426,30 +7371,6 @@ pub(crate) async fn run_bottom(
         }
         engine.bump_writes(table);
         engine.note_live_rows(table, append.rows.len() as isize);
-        // The frame's rows are already decoded (`buffer_attributed_rows` took
-        // them), so the cache takes them as they are - no second parse. They are
-        // narrowed to the column's storage width first: `Literal::Int(300)` in
-        // a TINYINT column is stored as 44 by the block encoder, and a cache
-        // that kept 300 answered a latest-state read differently from the file.
-        let coercions: Vec<crate::blocks::engine::Coercion> = engine
-            .column_types(table)
-            .unwrap_or_default()
-            .iter()
-            .map(|ty| crate::blocks::engine::coercion_of(ty))
-            .collect();
-        let replay_rows: Vec<(usize, Vec<Value>)> = append
-            .rows
-            .iter()
-            .enumerate()
-            .map(|(k, row)| {
-                let values: Vec<Value> = row.iter().map(Value::from_literal).collect();
-                (
-                    append.seq_at(k),
-                    crate::blocks::engine::coerce_row(&values, &coercions),
-                )
-            })
-            .collect();
-        engine.note_row_cache(table, &replay_rows);
     }
     // A delete is a mark in the block version (`DeleteInBlock`): the rows keep
     // their index entries, which a reader drops by the version (or the delete
@@ -7826,7 +7747,6 @@ impl<'a> EngineTxn<'a> {
             *delete_counts.entry(table.clone()).or_default() += 1;
         }
         for (table, count) in &delete_counts {
-            self.engine.invalidate_row_cache(table);
             self.engine.note_live_rows(table, -(*count as isize));
         }
         // Same-table bottom halves take their turn in commit order; different
@@ -8310,6 +8230,10 @@ pub struct EngineOptions {
     /// C++ `[storage] snapshot_dir`. `None` puts snapshots under the data
     /// root, which is what an engine opened on a temporary directory wants.
     pub snapshot_dir: Option<std::path::PathBuf>,
+    /// C++ `[storage] catalog_dir`. `None` puts the catalog at `<dir>/catalog`,
+    /// the relative position the reference uses when the setting is left at its
+    /// default; an absolute path in the config overrides it.
+    pub catalog_dir: Option<std::path::PathBuf>,
 }
 
 impl Default for EngineOptions {
@@ -8319,6 +8243,7 @@ impl Default for EngineOptions {
             exchange_capacity: 4,
             object_dir: None,
             snapshot_dir: None,
+            catalog_dir: None,
         }
     }
 }
@@ -10309,30 +10234,6 @@ pub(crate) fn tokenize_index_text(s: &str, tokenizer: &TextTokenizer) -> Vec<Str
         .into_iter()
         .map(|t| t.text)
         .collect()
-}
-
-/// Index-side tokens **with their position**. The C++ analyzer emits a token's
-/// original and its stem at the same offset (`common_analyzer_impl.cpp`
-/// re-uses `offset_` for both), so both share a position; `offset_` itself
-/// advances once per raw token. Phrase queries need this.
-/// Feeds `(term, position)` for the terms this column indexes, borrowing the
-/// term text so the caller can intern it without a `String` per term.
-///
-/// The dictionary-driven analyzers and the delimiter fields still produce a
-/// whole `Vec` (they are not on the hot path); the standard analyzer streams.
-pub(crate) fn for_each_index_term(
-    text: &str,
-    tokenizer: &TextTokenizer,
-    mut f: impl FnMut(&str, u32, u16),
-) {
-    let streamed = tokenizer.for_each_term(text, &mut |term: analyzer::TermView| {
-        f(term.text, term.word_offset, term.payload)
-    });
-    if !streamed {
-        for (term, pos, payload) in tokenize_index_terms(text, tokenizer) {
-            f(&term, pos, payload);
-        }
-    }
 }
 
 /// `(term, position, payload)`. The payload is `Term::payload_`

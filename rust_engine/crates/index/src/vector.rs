@@ -303,18 +303,153 @@ thread_local! {
 /// `GetVec(i) = ptr + i * dim`; a `Vec<Vec<f32>>` costs a pointer chase and a
 /// separate allocation per vertex, and the distance kernels walk two of them
 /// per comparison.
+/// A `f32` window into a mapping that outlives the index.
+///
+/// ## Why this is not a borrowed slice
+///
+/// The obvious shape is `&'a [f32]`, and it does not work here for a structural
+/// reason: an index is shared by `Arc<Store>` across build tasks
+/// (`parallel_build::SharedBuild`) and held for the segment's lifetime by
+/// `HnswIndexInMem`. Every one of those would need the lifetime, and so would
+/// every function that names an index - roughly seventy sites - to express "this
+/// index reads out of a file it does not own".
+///
+/// `Arc` states the same thing without the parameter: the owner keeps the pages
+/// mapped for exactly as long as the pointer is reachable, and a refcount is the
+/// whole cost. It is the standard answer for a self-referential struct whose
+/// referent is heap-shared.
+///
+/// ## Safety
+///
+/// Established at construction (`PlainVecs::from_borrowed`), preserved here:
+///
+/// * `owner` outlives every use of `ptr`, because `ptr` is only read through
+///   `&self` and dropping `self` drops `owner` in the same step.
+/// * The bytes behind `ptr` are immutable: a publisher renames a new chunk file
+///   over the old one rather than writing in place, so a reader never sees a
+///   mutation. This is the same guarantee `storage::buffer::MappedFile` relies
+///   on for every block it serves.
+/// * `ptr`/`len` came from `bytemuck::try_cast_slice`, so the alignment and the
+///   element count were checked; `len` is how many `f32` the cast produced.
+#[derive(Clone)]
+#[allow(unsafe_code)]
+struct MappedFloats {
+    /// Holds the mapping open. Never read, and that is the point: dropping it
+    /// would unmap the pages `ptr` points at, so it exists purely for its Drop.
+    _owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    ptr: *const f32,
+    len: usize,
+}
+
+impl std::fmt::Debug for MappedFloats {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // The owner is a type-erased mapping; what a reader wants here is the
+        // shape, not the bytes.
+        f.debug_struct("MappedFloats")
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+#[allow(unsafe_code)]
+impl MappedFloats {
+    fn as_slice(&self) -> &[f32] {
+        // SAFETY: see the type's note - `owner` is alive for `&self`, the bytes
+        // are immutable, and `ptr`/`len` were validated by `bytemuck` when this
+        // value was built.
+        unsafe { std::slice::from_raw_parts(self.ptr, self.len) }
+    }
+}
+
+// SAFETY: the only shared state is `owner` (already `Send + Sync`) and the
+// pointer, whose referent is immutable and kept alive by that owner. Sending or
+// sharing the window cannot invalidate it.
+#[allow(unsafe_code)]
+unsafe impl Send for MappedFloats {}
+#[allow(unsafe_code)]
+unsafe impl Sync for MappedFloats {}
+
+/// Owned or mapped storage for a plain index's vectors.
+///
+/// The mapped variant is the point: a chunk stores the `f32`s as their
+/// little-endian bytes, and `bytemuck` can hand back the same memory as `&[f32]`
+/// when the offset is aligned (it is - `header + store_meta` is 40). Decoding
+/// them into a `Vec<f32>` instead duplicated the whole vector region in the
+/// heap on every load.
+#[derive(Clone, Debug)]
+enum PlainData {
+    Owned(Vec<f32>),
+    /// `owner` keeps the mapping alive; `ptr`/`len` are the same bytes as
+    /// `f32`, checked once by `bytemuck` at construction.
+    Mapped(MappedFloats),
+}
+
+impl Default for PlainData {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl PlainData {
+    fn as_slice(&self) -> &[f32] {
+        match self {
+            Self::Owned(v) => v,
+            Self::Mapped(v) => v.as_slice(),
+        }
+    }
+
+    fn to_mut(&mut self) -> &mut Vec<f32> {
+        match self {
+            Self::Owned(v) => v,
+            // A mapped buffer is never pushed to (it is loaded read-only), and
+            // copying it on the way to being mutable is the only correct
+            // answer if that ever changes.
+            Self::Mapped(v) => {
+                *self = Self::Owned(v.as_slice().to_vec());
+                match self {
+                    Self::Owned(owned) => owned,
+                    Self::Mapped(_) => unreachable!("just replaced"),
+                }
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct PlainVecs {
     dims: usize,
-    data: Vec<f32>,
+    data: PlainData,
 }
 
 impl PlainVecs {
     fn new(dims: usize) -> Self {
         Self {
             dims,
-            data: Vec::new(),
+            data: PlainData::default(),
         }
+    }
+
+    /// The vectors of a chunk, taken from the mapping itself when one is
+    /// supplied.
+    ///
+    /// With `backing`, `flat` points into bytes that `backing` keeps alive, so
+    /// the store holds a pointer and a refcount instead of a copy. Without it
+    /// (the unit-test entry points, which pass a `&[u8]` with no owner) the
+    /// floats are copied - correctness first, and those callers are small.
+    fn from_borrowed(
+        dims: usize,
+        flat: &[f32],
+        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+    ) -> Self {
+        let data = match backing {
+            Some(owner) => PlainData::Mapped(MappedFloats {
+                _owner: owner,
+                ptr: flat.as_ptr(),
+                len: flat.len(),
+            }),
+            None => PlainData::Owned(flat.to_vec()),
+        };
+        Self { dims, data }
     }
 
     fn from_rows(dims: usize, rows: Vec<Vec<f32>>) -> Self {
@@ -322,20 +457,27 @@ impl PlainVecs {
         for row in rows {
             data.extend_from_slice(&row);
         }
-        Self { dims, data }
+        Self {
+            dims,
+            data: PlainData::Owned(data),
+        }
     }
 
     fn len(&self) -> usize {
         if self.dims == 0 {
             0
         } else {
-            self.data.len().checked_div(self.dims).unwrap_or(0)
+            self.data
+                .as_slice()
+                .len()
+                .checked_div(self.dims)
+                .unwrap_or(0)
         }
     }
 
     fn push(&mut self, v: &[f32]) {
         debug_assert_eq!(v.len(), self.dims);
-        self.data.extend_from_slice(v);
+        self.data.to_mut().extend_from_slice(v);
     }
 
     /// `GetVec`: the `dims` floats of vertex `i`, or `None` past the end.
@@ -348,7 +490,7 @@ impl PlainVecs {
     fn get(&self, i: usize) -> Option<&[f32]> {
         let start = i.checked_mul(self.dims)?;
         let end = start.checked_add(self.dims)?;
-        self.data.get(start..end)
+        self.data.as_slice().get(start..end)
     }
 }
 
@@ -540,7 +682,7 @@ impl Store {
             Store::Lvq(store) => match (store.record(a), store.record(b)) {
                 // Borrow both records: `query_at` clones the whole i8 code, and
                 // this runs once per candidate comparison.
-                (Some(q), Some(v)) => store.distance_between(q, v),
+                (Some(q), Some(v)) => store.distance_between(&q, &v),
                 _ => f32::MAX,
             },
             Store::Rabitq(store) => store
@@ -574,7 +716,7 @@ impl Store {
 
     fn mem_bytes(&self) -> usize {
         match self {
-            Store::Plain { data, .. } => data.data.capacity() * 4,
+            Store::Plain { data, .. } => data.data.as_slice().len() * 4,
             Store::Lvq(store) => store.len() * store.record_size() + store.mean().len() * 8 + 64,
             Store::Rabitq(store) => {
                 store.len() * store.record_size() + store.dim() * store.dim() * 4 + 4 * store.dim()
@@ -631,28 +773,217 @@ impl Store {
 }
 
 /// Flat CSR-like adjacency list for one layer of an immutable/loaded graph.
+/// A loaded graph's adjacency: the chunk's graph region, read in place.
+///
+/// The region is `layer_sum(u64) | vertex records | upper-layer records`, and a
+/// vertex's neighbour range follows from its record offset and the strides. So
+/// this holds the mapping and those few numbers, and `get` casts the range out
+/// of the bytes - no `Vec<Vec<u32>>` of offsets, no `Vec<Vec<u32>>` of
+/// neighbours, nothing to copy. The adjacency is 534 MB on the L scenario.
+///
+/// A building graph keeps its neighbours in `Vec<u32>` behind a lock instead
+/// (`HnswIndex::links`); the two are kept apart because only the loaded one can
+/// be read-only.
+pub struct MappedGraph {
+    backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    /// Offset of the graph region inside the mapping.
+    region_at: usize,
+    /// `sizeof(VertexL0) + 4 * mmax0`.
+    l0_stride: usize,
+    /// `sizeof(VertexLX) + 4 * mmax`.
+    lx_stride: usize,
+    /// Offset of the first upper-layer record **within the region**.
+    upper_at: usize,
+    vertex_count: usize,
+    max_layer: usize,
+}
+
+impl MappedGraph {
+    /// A geometry that names no records, for a caller that only wants the
+    /// vectors out of a chunk.
+    pub fn empty() -> Self {
+        Self {
+            backing: std::sync::Arc::new(Vec::<u8>::new()),
+            region_at: 0,
+            l0_stride: 0,
+            lx_stride: 0,
+            upper_at: 0,
+            vertex_count: 0,
+            max_layer: 0,
+        }
+    }
+
+    /// A window over a chunk's graph region, which starts at `region_at` in
+    /// `backing`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+        region_at: usize,
+        l0_stride: usize,
+        lx_stride: usize,
+        upper_at: usize,
+        vertex_count: usize,
+        max_layer: usize,
+    ) -> Self {
+        Self {
+            backing,
+            region_at,
+            l0_stride,
+            lx_stride,
+            upper_at,
+            vertex_count,
+            max_layer,
+        }
+    }
+
+    pub fn vertex_count(&self) -> usize {
+        self.vertex_count
+    }
+
+    pub fn max_layer(&self) -> usize {
+        self.max_layer
+    }
+
+    /// How many layers above level 0 `node` appears in, read from its level-0
+    /// record.
+    ///
+    /// The count is the first `i32` of that record (`GraphGeometry`'s layout:
+    /// `count` then `layers_p`, then the ids), so it is available without
+    /// decoding anything - which is what lets a loaded index answer `level_of`
+    /// without a per-node `Vec`.
+    fn layer_count(&self, node: usize) -> usize {
+        let bytes = self.bytes();
+        let Some(record) = node.checked_mul(self.l0_stride) else {
+            return 0;
+        };
+        let at = 8 + record;
+        let Some(raw) = bytes.get(at..at + 4) else {
+            return 0;
+        };
+        i32::from_le_bytes(raw.try_into().expect("4 bytes")).max(0) as usize
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.backing.as_ref().as_ref()[self.region_at..]
+    }
+
+    /// `GetNeighbors` for one vertex and layer, borrowed from the mapping.
+    ///
+    /// Level 0 and the upper layers have the same record shape - an `i32` count
+    /// then that many `u32` ids - so one routine covers both; only the record
+    /// offset differs.
+    fn get(&self, layer: usize, node: usize) -> Option<&[u32]> {
+        let bytes = self.bytes();
+        let record = if layer == 0 {
+            8 + node.checked_mul(self.l0_stride)?
+        } else {
+            let at = 8 + node.checked_mul(self.l0_stride)?;
+            let layer_count =
+                i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?).max(0) as usize;
+            if layer > layer_count {
+                return None;
+            }
+            let layers_p =
+                u64::from_le_bytes(bytes.get(at + 8..at + 16)?.try_into().ok()?) as usize;
+            self.upper_at + layers_p + (layer - 1) * self.lx_stride
+        };
+        // The count sits after a 4-byte (level 0: 20-byte) header; see
+        // `encode_graph_region` for the exact layout.
+        let count_at = if layer == 0 { record + 16 } else { record };
+        let count =
+            i32::from_le_bytes(bytes.get(count_at..count_at + 4)?.try_into().ok()?).max(0) as usize;
+        let ids_at = count_at + 4;
+        let raw = bytes.get(ids_at..ids_at.checked_add(count * 4)?)?;
+        // `u32` accepts every alignment, so this cast cannot fail.
+        Some(bytemuck::cast_slice(raw))
+    }
+}
+
+/// A loaded graph's adjacency: mapped (a chunk) or owned (built in memory).
+enum GraphLinks {
+    Mapped(MappedGraph),
+    Owned(Vec<FlatLayer>),
+}
+
+impl GraphLinks {
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Mapped(_) => false,
+            Self::Owned(v) => v.is_empty(),
+        }
+    }
+
+    /// The neighbour list for `layer`/`node`, borrowed from wherever it lives.
+    fn get(&self, layer: usize, node: usize) -> Option<&[u32]> {
+        match self {
+            Self::Mapped(m) => m.get(layer, node),
+            Self::Owned(layers) => layers.get(layer).and_then(|l| l.get(node)),
+        }
+    }
+
+    fn layer_count(&self) -> usize {
+        match self {
+            Self::Mapped(m) => m.max_layer + 1,
+            Self::Owned(v) => v.len(),
+        }
+    }
+
+    /// The graph as nested lists. Only serializing needs this, and a mapped
+    /// graph is serialized by copying its region instead (see `save`).
+    fn to_nested(&self) -> Vec<Vec<Vec<usize>>> {
+        match self {
+            Self::Mapped(m) => (0..m.max_layer + 1)
+                .map(|layer| {
+                    (0..m.vertex_count)
+                        .map(|node| {
+                            m.get(layer, node)
+                                .map(|l| l.iter().map(|&n| n as usize).collect())
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                })
+                .collect(),
+            Self::Owned(layers) => layers
+                .iter()
+                .map(|l| {
+                    (0..l.len())
+                        .map(|node| {
+                            l.get(node)
+                                .map(|s| s.iter().map(|&n| n as usize).collect())
+                                .unwrap_or_default()
+                        })
+                        .collect()
+                })
+                .collect(),
+        }
+    }
+}
+
+/// A built graph's adjacency for one layer: the CSR the builder produces.
 struct FlatLayer {
-    offsets: Vec<usize>,
-    neighbors: Vec<usize>,
+    offsets: Vec<u32>,
+    neighbors: Vec<u32>,
 }
 
 impl FlatLayer {
+    /// The builder's shape: nested lists widened into the CSR. Only the builder
+    /// takes this path; a loaded chunk reads its adjacency out of the mapping.
     fn from_nested(layer: &[Vec<usize>]) -> Self {
         let total: usize = layer.iter().map(Vec::len).sum();
         let mut offsets = Vec::with_capacity(layer.len() + 1);
-        let mut neighbors = Vec::with_capacity(total);
-        offsets.push(0);
+        let mut neighbors: Vec<u32> = Vec::with_capacity(total);
+        offsets.push(0u32);
         for nbs in layer {
-            neighbors.extend_from_slice(nbs);
-            offsets.push(neighbors.len());
+            neighbors.extend(nbs.iter().map(|&n| n as u32));
+            offsets.push(neighbors.len() as u32);
         }
         Self { offsets, neighbors }
     }
 
     #[inline]
-    fn get(&self, node: usize) -> Option<&[usize]> {
-        let start = *self.offsets.get(node)?;
-        let end = *self.offsets.get(node + 1)?;
+    fn get(&self, node: usize) -> Option<&[u32]> {
+        let start = *self.offsets.get(node)? as usize;
+        let end = *self.offsets.get(node + 1)? as usize;
         self.neighbors.get(start..end)
     }
 
@@ -680,10 +1011,10 @@ pub struct HnswIndex {
     /// call - free when an index was built in one batch, and O(rows x layers)
     /// per call once a caller feeds the rows a block at a time (123 calls on
     /// SIFT 1M).
-    links: Vec<Vec<std::sync::RwLock<Vec<usize>>>>,
+    links: Vec<Vec<std::sync::RwLock<Vec<u32>>>>,
     /// Lock-free flat adjacency lists for loaded/sealed graphs (`from_store_parts`).
     /// When non-empty, `links` is empty and searches read without taking any lock.
-    flat_links: Vec<FlatLayer>,
+    flat_links: GraphLinks,
     entry: Option<usize>,
     max_level: usize,
     rng: Rng,
@@ -749,7 +1080,7 @@ impl HnswIndex {
             lsg: None,
             levels: Vec::new(),
             links: Vec::new(),
-            flat_links: Vec::new(),
+            flat_links: GraphLinks::Owned(Vec::new()),
             entry: None,
             max_level: 0,
             rng: Rng::new(0x9E37_79B9_7F4A_7C15),
@@ -856,8 +1187,20 @@ impl HnswIndex {
     }
 
     /// How many layers above level 0 `node` appears in.
+    ///
+    /// A **building** index keeps this in `levels`; a **loaded** one does not
+    /// keep it at all - the count is the first field of the vertex's level-0
+    /// record, so it is read out of the mapping. That is why a loaded chunk has
+    /// no per-node heap beyond the graph itself: `levels` is empty and this
+    /// answer costs four bytes of a page that is already resident.
     pub fn level_of(&self, node: usize) -> usize {
-        self.levels.get(node).copied().unwrap_or(0)
+        if let Some(level) = self.levels.get(node) {
+            return *level;
+        }
+        if let GraphLinks::Mapped(graph) = &self.flat_links {
+            return graph.layer_count(node);
+        }
+        0
     }
 
     /// Neighbours of `node` on `layer` (empty when absent).
@@ -867,7 +1210,9 @@ impl HnswIndex {
     /// handed out. The hot paths inside this type use [`Self::with_neighbors`]
     /// instead, which reads the list under the lock and allocates nothing.
     pub fn neighbors(&self, layer: usize, node: usize) -> Vec<usize> {
-        self.with_neighbors(layer, node, |list| list.to_vec())
+        self.with_neighbors(layer, node, |list| {
+            list.iter().map(|&n| n as usize).collect()
+        })
     }
 
     /// `GetNeighbors` with the read lock held for the span of `f`.
@@ -878,14 +1223,17 @@ impl HnswIndex {
         &self,
         layer: usize,
         node: usize,
-        f: impl FnOnce(&[usize]) -> R,
+        f: impl FnOnce(&[u32]) -> R,
     ) -> R {
         if !self.flat_links.is_empty() {
-            return match self.flat_links.get(layer).and_then(|l| l.get(node)) {
+            return match self.flat_links.get(layer, node) {
                 Some(list) => f(list),
                 None => f(&[]),
             };
         }
+        // The building graph keeps its neighbour lists as `u32` behind a lock;
+        // only this path needs a contiguous copy, and it is never the one a
+        // loaded index takes (`flat_links` is, above).
         match self.links.get(layer).and_then(|l| l.get(node)) {
             Some(cell) => {
                 let list = cell.read().unwrap_or_else(|e| e.into_inner());
@@ -917,9 +1265,10 @@ impl HnswIndex {
                 return Err(Error::Invalid(format!("entry {entry} outside 0..{n}")));
             }
         }
-        let check_node = |layer: usize, node: usize, neighbors: &[usize]| -> Result<()> {
+        let check_node = |layer: usize, node: usize, neighbors: &[u32]| -> Result<()> {
             let mut seen = HashSet::with_capacity(neighbors.len());
             for &neighbor in neighbors {
+                let neighbor = neighbor as usize;
                 if neighbor >= n {
                     return Err(Error::Invalid(format!(
                         "layer {layer} node {node} links to {neighbor} outside 0..{n}"
@@ -939,9 +1288,9 @@ impl HnswIndex {
             Ok(())
         };
         if !self.flat_links.is_empty() {
-            for (layer, flat) in self.flat_links.iter().enumerate() {
-                for node in 0..flat.len() {
-                    if let Some(neighbors) = flat.get(node) {
+            for layer in 0..self.flat_links.layer_count() {
+                for node in 0..self.store.len() {
+                    if let Some(neighbors) = self.flat_links.get(layer, node) {
                         check_node(layer, node, neighbors)?;
                     }
                 }
@@ -1000,14 +1349,18 @@ impl HnswIndex {
         }
         put_u64(&mut out, self.entry.map_or(u64::MAX, |entry| entry as u64));
         if !self.flat_links.is_empty() {
-            put_u64(&mut out, self.flat_links.len() as u64);
-            for layer in &self.flat_links {
-                put_u64(&mut out, layer.len() as u64);
-                for node in 0..layer.len() {
-                    let neighbors = layer.get(node).unwrap_or(&[]);
+            put_u64(&mut out, self.flat_links.layer_count() as u64);
+            for layer in 0..self.flat_links.layer_count() {
+                let count = match &self.flat_links {
+                    GraphLinks::Mapped(m) => m.vertex_count,
+                    GraphLinks::Owned(v) => v[layer].len(),
+                };
+                put_u64(&mut out, count as u64);
+                for node in 0..count {
+                    let neighbors = self.flat_links.get(layer, node).unwrap_or(&[]);
                     put_u64(&mut out, neighbors.len() as u64);
                     for &neighbor in neighbors {
-                        out.extend_from_slice(&(neighbor as u32).to_le_bytes());
+                        out.extend_from_slice(&neighbor.to_le_bytes());
                     }
                 }
             }
@@ -1019,7 +1372,7 @@ impl HnswIndex {
                     let neighbors = cell.read().unwrap_or_else(|e| e.into_inner());
                     put_u64(&mut out, neighbors.len() as u64);
                     for &neighbor in neighbors.iter() {
-                        out.extend_from_slice(&(neighbor as u32).to_le_bytes());
+                        out.extend_from_slice(&neighbor.to_le_bytes());
                     }
                 }
             }
@@ -1171,10 +1524,12 @@ impl HnswIndex {
                 }
             }
         }
-        let flat_links = links
-            .iter()
-            .map(|layer| FlatLayer::from_nested(layer))
-            .collect();
+        let flat_links = GraphLinks::Owned(
+            links
+                .iter()
+                .map(|layer| FlatLayer::from_nested(layer))
+                .collect(),
+        );
         Self {
             dims,
             m,
@@ -1192,19 +1547,60 @@ impl HnswIndex {
         }
     }
 
+    /// Builds the flat adjacency straight from the chunk's CSR region.
+    ///
+    /// [`Self::from_store_parts`] takes nested `Vec<Vec<Vec<usize>>>` because
+    /// the builder produces that shape; a loaded chunk already has the CSR, so
+    /// routing it through the nested form meant one `Vec` per vertex and two
+    /// copies of every neighbor. This takes the two arrays as they are.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_flat_parts(
+        dims: usize,
+        m: usize,
+        ef_search: usize,
+        store: Store,
+        levels: Vec<usize>,
+        graph: MappedGraph,
+        entry: Option<usize>,
+        max_level: usize,
+    ) -> Self {
+        Self {
+            dims,
+            m,
+            ef_construction: m * 2,
+            ef_search,
+            ml: 1.0 / (m as f64).ln(),
+            store,
+            lsg: None,
+            levels,
+            links: Vec::new(),
+            flat_links: GraphLinks::Mapped(graph),
+            entry,
+            max_level,
+            rng: Rng::new(0x9E37_79B9_7F4A_7C15),
+        }
+    }
+
     fn ensure_locked_links(&mut self) {
         if self.flat_links.is_empty() {
             return;
         }
+        // Materializes the adjacency into mutable lists: a loaded graph has to
+        // become writable before it can be appended to. This is a build-time
+        // conversion, not a load - the loaded form stays mapped until something
+        // actually writes.
         self.links = self
             .flat_links
-            .drain(..)
-            .map(|flat| {
-                (0..flat.len())
-                    .map(|node| std::sync::RwLock::new(flat.get(node).unwrap_or(&[]).to_vec()))
+            .to_nested()
+            .into_iter()
+            .map(|layer| {
+                layer
+                    .into_iter()
+                    .map(|nbs| std::sync::RwLock::new(nbs.into_iter().map(|n| n as u32).collect()))
                     .collect()
             })
             .collect();
+        self.flat_links = GraphLinks::Owned(Vec::new());
     }
 
     /// C++ `KnnHnsw::CompressToLVQ`: re-encode the stored vectors with an LVQ
@@ -1268,11 +1664,12 @@ impl HnswIndex {
                 // The buffer is already `dims` little-endian `f32`s per vertex,
                 // so the chunk's vector region is its bytes verbatim (C++
                 // `PlainVecStoreInner::Save` is one `Append` of the same span).
-                let mut out = Vec::with_capacity(data.data.len() * 4);
-                for x in &data.data {
-                    out.extend_from_slice(&x.to_le_bytes());
-                }
-                out
+                // The buffer is already `dims` little-endian `f32`s per vertex,
+                // so its bytes *are* the chunk's vector region (C++
+                // `PlainVecStoreInner::Save` is one `Append` of the same span).
+                // `bytemuck` does that reinterpretation without a per-float
+                // round trip through `to_le_bytes`.
+                bytemuck::cast_slice(data.data.as_slice()).to_vec()
             }
             Store::Lvq(store) => store.records_bytes(),
             Store::Rabitq(store) => store.records_bytes(),
@@ -1302,6 +1699,54 @@ impl HnswIndex {
         }
     }
 
+    /// The store re-encoded at the same encoding, for a test that rebuilds an
+    /// index from decoded parts. Re-encoding rather than copying keeps the
+    /// variant the caller asserted on (a `Lvq` index stays `Lvq`); production
+    /// never calls this.
+    pub fn store_reencoded(&self) -> Store {
+        let rows: Vec<Vec<f32>> = (0..self.store.len())
+            .map(|i| self.store.decompress(i))
+            .collect();
+        let metric = self.store.metric();
+        match &self.store {
+            Store::Plain { .. } => Store::Plain {
+                metric,
+                data: PlainVecs::from_rows(self.dims, rows),
+            },
+            Store::Lvq(_) => {
+                let mut s = crate::lvq::LvqStore::new(
+                    self.dims,
+                    match metric {
+                        Metric::L2 => crate::lvq::Metric::L2,
+                        Metric::Ip => crate::lvq::Metric::Ip,
+                        Metric::Cos => crate::lvq::Metric::Cos,
+                    },
+                    metric == Metric::Cos,
+                );
+                for row in &rows {
+                    s.compress(row);
+                }
+                Store::Lvq(s)
+            }
+            Store::Rabitq(_) => {
+                let mut s = crate::rabitq::RabitqStore::new(
+                    self.dims,
+                    match metric {
+                        Metric::L2 => crate::rabitq::Metric::L2,
+                        Metric::Ip => crate::rabitq::Metric::Ip,
+                        Metric::Cos => crate::rabitq::Metric::Cos,
+                    },
+                    0x5EED,
+                );
+                for row in &rows {
+                    s.compress(row);
+                }
+                Store::Rabitq(s)
+            }
+            Store::SparseIp { .. } => Store::SparseIp { data: Vec::new() },
+        }
+    }
+
     /// C++ `KnnHnsw::GetSizeInBytes` (`hnsw_alg.cppm:89`): the serialized size
     /// of the graph — the vec-store meta, the vector records, the graph
     /// records, the per-vertex levels and the labels, plus the header fields.
@@ -1312,13 +1757,12 @@ impl HnswIndex {
         let labels = self.len() * std::mem::size_of::<u64>();
         let levels = self.levels.len() * std::mem::size_of::<usize>();
         let graph: usize = if !self.flat_links.is_empty() {
-            self.flat_links
-                .iter()
+            (0..self.flat_links.layer_count())
                 .map(|layer| {
-                    (0..layer.len())
+                    (0..self.len())
                         .map(|node| {
-                            let nbs = layer.get(node).unwrap_or(&[]);
-                            std::mem::size_of::<u32>() + nbs.len() * std::mem::size_of::<u32>()
+                            let nbs = self.flat_links.get(layer, node).unwrap_or(&[]);
+                            std::mem::size_of::<u32>() + std::mem::size_of_val(nbs)
                         })
                         .sum::<usize>()
                 })
@@ -1351,9 +1795,16 @@ impl HnswIndex {
         encoding: HnswEncoding,
         meta: &[u8],
         records: &[u8],
+        // The mapping `records` points into, when there is one. Passing it lets
+        // a `Plain` store take the floats from it; `None` is the unit-test
+        // entry points, which hand over owned buffers.
+        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
         n: usize,
         levels: Vec<usize>,
-        links: Vec<Vec<Vec<usize>>>,
+        // The chunk's CSR adjacency, taken as decoded. Routing it through
+        // `Vec<Vec<Vec<usize>>>` (what a builder produces) meant one `Vec` per
+        // vertex and two copies of every neighbour on load.
+        graph: MappedGraph,
         entry: Option<usize>,
         max_level: usize,
     ) -> Option<Self> {
@@ -1362,13 +1813,18 @@ impl HnswIndex {
                 if records.len() < n * dims * 4 {
                     return None;
                 }
-                let mut flat: Vec<f32> = Vec::with_capacity(dims * n);
-                for c in records.chunks_exact(dims * 4).take(n) {
-                    flat.extend(c.as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)));
-                }
+                // Zero copy. The chunk lays the vectors out as the raw
+                // little-endian bytes of the `f32`s that were inserted, and
+                // `records` starts at `header + store_meta` = 32 + 8 = 40, which
+                // is 4-byte aligned - so the mapped bytes *are* the slice.
+                // Decoding them into a `Vec<f32>` (what this used to do)
+                // duplicated the whole vector region in the heap on every load:
+                // a 32 GiB index became 32 GiB of mapping plus 32 GiB of heap.
+                let bytes = &records[..n * dims * 4];
+                let floats: &[f32] = bytemuck::try_cast_slice(bytes).ok()?;
                 Store::Plain {
                     metric,
-                    data: PlainVecs { dims, data: flat },
+                    data: PlainVecs::from_borrowed(dims, floats, backing),
                 }
             }
             HnswEncoding::Lvq => {
@@ -1377,11 +1833,14 @@ impl HnswIndex {
                     Metric::Ip => crate::lvq::Metric::Ip,
                     Metric::Cos => crate::lvq::Metric::Cos,
                 };
+                // `backing` is moved in: the codes borrow the mapping, so the
+                // store has to keep it alive.
                 Store::Lvq(crate::lvq::LvqStore::from_parts(
                     lvq_metric,
                     metric == Metric::Cos,
                     meta,
                     records,
+                    backing,
                     n,
                 )?)
             }
@@ -1391,16 +1850,17 @@ impl HnswIndex {
                     Metric::Ip => crate::rabitq::Metric::Ip,
                     Metric::Cos => crate::rabitq::Metric::Cos,
                 };
-                Store::Rabitq(crate::rabitq::RabitqStore::from_parts(
+                Store::Rabitq(crate::rabitq::RabitqStore::from_parts_with(
                     rabitq_metric,
                     meta,
                     records,
+                    backing,
                     n,
                 )?)
             }
         };
-        Some(Self::from_store_parts(
-            dims, m, ef_search, store, None, levels, links, entry, max_level,
+        Some(Self::from_flat_parts(
+            dims, m, ef_search, store, levels, graph, entry, max_level,
         ))
     }
 
@@ -1464,12 +1924,13 @@ impl HnswIndex {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         if list.len() < max_m {
-            list.push(node);
+            list.push(node as u32);
             return;
         }
         let mut cands: Vec<(f32, usize)> = Vec::with_capacity(list.len() + 1);
         cands.push((self.distance_nodes(target, node), node));
         for &nb in list.iter() {
+            let nb = nb as usize;
             cands.push((self.distance_nodes(target, nb), nb));
         }
         let kept = self.select_neighbors_heuristic(&cands, max_m);
@@ -1477,7 +1938,7 @@ impl HnswIndex {
         // vector (as the reference's in-slab write does not) would throw that
         // capacity away and reallocate on the next prune.
         list.clear();
-        list.extend(kept.into_iter().map(|(_, n)| n));
+        list.extend(kept.into_iter().map(|(_, n)| n as u32));
     }
 
     /// `Build`: insert one vector into the graph.
@@ -1752,7 +2213,8 @@ impl HnswIndex {
             ep = neighbors[0].1;
             *self.links[l as usize][node]
                 .write()
-                .unwrap_or_else(|e| e.into_inner()) = neighbors.iter().map(|(_, n)| *n).collect();
+                .unwrap_or_else(|e| e.into_inner()) =
+                neighbors.iter().map(|(_, n)| *n as u32).collect();
             for (_, nb) in &neighbors {
                 self.connect_neighbors(*nb, node, l as usize);
             }
@@ -1771,13 +2233,14 @@ impl HnswIndex {
         let mut cur = start;
         let mut cur_d = self.distance_query(q, self_id, cur);
         if !self.flat_links.is_empty() {
-            let Some(flat_layer) = self.flat_links.get(layer) else {
+            if layer >= self.flat_links.layer_count() {
                 return cur;
-            };
+            }
             loop {
                 let mut changed = false;
-                if let Some(list) = flat_layer.get(cur) {
+                if let Some(list) = self.flat_links.get(layer, cur) {
                     for &nb in list.iter().rev() {
+                        let nb = nb as usize;
                         let d = self.distance_query(q, self_id, nb);
                         if d < cur_d {
                             cur = nb;
@@ -1796,6 +2259,7 @@ impl HnswIndex {
             if let Some(cell) = self.links.get(layer).and_then(|l| l.get(cur)) {
                 let list = cell.read().unwrap_or_else(|e| e.into_inner());
                 for &nb in list.iter().rev() {
+                    let nb = nb as usize;
                     let d = self.distance_query(q, self_id, nb);
                     if d < cur_d {
                         cur = nb;
@@ -1896,7 +2360,7 @@ impl HnswIndex {
             result.push(Cand(ep_d, ep));
         }
 
-        let flat_layer = self.flat_links.get(layer);
+        let mapped = !self.flat_links.is_empty();
         while let Some(Reverse(Cand(cd, c))) = candidate.pop() {
             // `result` is a max-heap under `CompareMax`, so its root is the
             // worst kept entry: `result_handler.GetDistance0(0)`.
@@ -1905,11 +2369,12 @@ impl HnswIndex {
                 break;
             }
             to_visit.clear();
-            if let Some(flat) = flat_layer {
-                let Some(list) = flat.get(c) else {
+            if mapped {
+                let Some(list) = self.flat_links.get(layer, c) else {
                     continue;
                 };
                 for &nb in list {
+                    let nb = nb as usize;
                     if nb < nodes && visited.visit(nb) {
                         to_visit.push(nb);
                     }
@@ -1920,6 +2385,7 @@ impl HnswIndex {
                 };
                 let list = cell.read().unwrap_or_else(|e| e.into_inner());
                 for &nb in list.iter() {
+                    let nb = nb as usize;
                     if nb < nodes && visited.visit(nb) {
                         to_visit.push(nb);
                     }
@@ -1962,10 +2428,15 @@ impl HnswIndex {
         let data = self.store.mem_bytes();
         let levels = self.levels.capacity() * std::mem::size_of::<usize>();
         let links: usize = if !self.flat_links.is_empty() {
-            self.flat_links
-                .iter()
-                .map(|layer| (layer.offsets.capacity() + layer.neighbors.capacity()) * 8)
-                .sum()
+            // A mapped graph owns nothing but its few numbers; an owned one is
+            // the builder's CSR.
+            match &self.flat_links {
+                GraphLinks::Mapped(_) => 0,
+                GraphLinks::Owned(v) => v
+                    .iter()
+                    .map(|layer| (layer.offsets.capacity() + layer.neighbors.capacity()) * 4)
+                    .sum(),
+            }
         } else {
             self.links
                 .iter()
@@ -2216,11 +2687,59 @@ pub(crate) mod chunk_file {
             }
         }
         assert_eq!(reader.pos, reader.bytes.len(), "trailing HNSW bytes");
-        HnswIndex::from_chunk_parts(
-            dims, m, ef_search, metric, encoding, &meta, &records, n, levels, links, entry,
-            max_level,
+        // The test reconstructions start from nested lists, which is the
+        // builder's shape; only a real load has a graph region to map.
+        // Decoded per encoding: the file stores each store's own record layout,
+        // so a plain `f32` decode is only right for `Plain`.
+        let store = match encoding {
+            HnswEncoding::Plain => super::Store::Plain {
+                metric,
+                data: super::PlainVecs::from_rows(
+                    dims,
+                    (0..n)
+                        .map(|i| {
+                            records[i * dims * 4..(i + 1) * dims * 4]
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|c| f32::from_le_bytes(*c))
+                                .collect()
+                        })
+                        .collect(),
+                ),
+            },
+            HnswEncoding::Lvq => super::Store::Lvq(
+                crate::lvq::LvqStore::from_parts(
+                    match metric {
+                        Metric::L2 => crate::lvq::Metric::L2,
+                        Metric::Ip => crate::lvq::Metric::Ip,
+                        Metric::Cos => crate::lvq::Metric::Cos,
+                    },
+                    metric == Metric::Cos,
+                    &meta,
+                    &records,
+                    None,
+                    n,
+                )
+                .expect("lvq store"),
+            ),
+            HnswEncoding::Rabitq => super::Store::Rabitq(
+                crate::rabitq::RabitqStore::from_parts(
+                    match metric {
+                        Metric::L2 => crate::rabitq::Metric::L2,
+                        Metric::Ip => crate::rabitq::Metric::Ip,
+                        Metric::Cos => crate::rabitq::Metric::Cos,
+                    },
+                    &meta,
+                    &records,
+                    n,
+                )
+                .expect("rabitq store"),
+            ),
+        };
+        HnswIndex::from_store_parts(
+            dims, m, ef_search, store, None, levels, links, entry, max_level,
         )
-        .expect("chunk parts")
     }
 }
 
@@ -2572,21 +3091,67 @@ mod reference_suite {
                 at[node] = index.neighbors(layer, node).to_vec();
             }
         }
-        HnswIndex::from_chunk_parts(
+        // Decoded from the bytes `store_meta_bytes`/`store_records_bytes` just
+        // produced, which is what a load does. Re-encoding the vectors instead
+        // would retrain a quantizer (RaBitQ's rotation is seeded), so the
+        // round trip has to read the file's own bytes.
+        let store = match encoding {
+            HnswEncoding::Plain => Store::Plain {
+                metric,
+                data: PlainVecs::from_rows(
+                    DIM,
+                    (0..index.len())
+                        .map(|i| {
+                            records[i * DIM * 4..(i + 1) * DIM * 4]
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|c| f32::from_le_bytes(*c))
+                                .collect()
+                        })
+                        .collect(),
+                ),
+            },
+            HnswEncoding::Lvq => Store::Lvq(
+                crate::lvq::LvqStore::from_parts(
+                    match metric {
+                        Metric::L2 => crate::lvq::Metric::L2,
+                        Metric::Ip => crate::lvq::Metric::Ip,
+                        Metric::Cos => crate::lvq::Metric::Cos,
+                    },
+                    metric == Metric::Cos,
+                    &meta,
+                    &records,
+                    None,
+                    index.len(),
+                )
+                .expect("lvq store"),
+            ),
+            HnswEncoding::Rabitq => Store::Rabitq(
+                crate::rabitq::RabitqStore::from_parts(
+                    match metric {
+                        Metric::L2 => crate::rabitq::Metric::L2,
+                        Metric::Ip => crate::rabitq::Metric::Ip,
+                        Metric::Cos => crate::rabitq::Metric::Cos,
+                    },
+                    &meta,
+                    &records,
+                    index.len(),
+                )
+                .expect("rabitq store"),
+            ),
+        };
+        HnswIndex::from_store_parts(
             DIM,
             M,
             EF_SEARCH,
-            metric,
-            encoding,
-            &meta,
-            &records,
-            index.len(),
+            store,
+            None,
             levels,
             links,
             index.entry_point(),
             max_level,
         )
-        .expect("chunk parts")
     }
 
     /// C++: `HnswAlgTest.test_lvq_3` (LVQ save/load, top-1 recall ≥ 0.95).

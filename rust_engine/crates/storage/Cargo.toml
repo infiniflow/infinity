@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 common.workspace = true
+bytemuck.workspace = true
 index.workspace = true
 lz4_flex.workspace = true
 hmac.workspace = true
@@ -27,6 +28,20 @@ rocksdb = { version = "0.25", default-features = false }
 # on a runtime worker (`AGENTS.md` §7.8). The segment writer's tests also await
 # their encode fan-out.
 tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_System_SystemInformation",
+    # `GetProcessMemoryInfo` - the resident working set, needed by
+    # `process_rss_split`.
+    "Win32_System_ProcessStatus",
+    # `GetCurrentProcess`, the pseudo-handle the call takes.
+    "Win32_System_Threading",
+    "Win32_Foundation",
+] }
 
 [dev-dependencies]
 tempfile.workspace = true

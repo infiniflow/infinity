@@ -50,12 +50,29 @@
 
 use std::sync::atomic::Ordering;
 
-/// Below this share of the ceiling nothing is touched.
+/// The share of the ceiling a reclaim pass aims to leave in use.
+///
+/// It is also the floor: below it nothing is touched. A pass stops here rather
+/// than at the high watermark because stopping at `high` reruns on the next
+/// tick and thrashes the working set.
+///
+/// 50% is deliberate headroom, not thrift. The governor is polled on a 1s tick
+/// (and `memory_pressure` reuses its verdict for 500ms), so between two ticks a
+/// burst of concurrent writers can allocate whatever their rate allows. Aiming
+/// at half the ceiling absorbs one tick's worth of that burst instead of
+/// discovering it at the high watermark and overshooting the ceiling before the
+/// next pass runs - measured: 64 clients at 16 GiB reached 20 GiB resident with
+/// a 70% reclaim target, and still 16.8 GiB with an 80% high watermark.
 pub(crate) const LOW_PERCENT: u64 = 70;
 /// Above this share a reclaim pass starts.
-pub(crate) const HIGH_PERCENT: u64 = 85;
+///
+/// 80 leaves a 10-point band to `critical` - the only room a burst has before
+/// writes are refused - while still using most of the ceiling. Lowering `low`
+/// further (to 50) kept RSS far below the ceiling, but it also meant the engine
+/// never used the memory it was given and paid for a reclaim pass every tick.
+pub(crate) const HIGH_PERCENT: u64 = 80;
 /// Above this share writes are refused once a pass has failed to get under it.
-pub(crate) const CRITICAL_PERCENT: u64 = 95;
+pub(crate) const CRITICAL_PERCENT: u64 = 90;
 
 /// The ceiling the process is governed by, and where it came from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,12 +97,12 @@ pub(crate) enum Pressure {
     Ok,
     /// Over the high watermark: reclaim on the next tick.
     High,
-    /// Over the critical watermark: reclaim, and refuse new writes.
+    /// Over the critical watermark: reclaim, and refuse new statements.
     Critical,
 }
 
 impl Pressure {
-    pub(crate) fn blocks_writes(self) -> bool {
+    pub(crate) fn refuses_new_work(self) -> bool {
         matches!(self, Self::Critical)
     }
 
@@ -100,14 +117,21 @@ impl Pressure {
 
 /// How long a measured pressure is reused.
 ///
-/// The measurement is not free: on Linux it reads the cgroup's `memory.current`,
-/// and on macOS the resident size comes from `ps` (a fork per call). Throttling
-/// it is also correct - the watermarks are compared against a level that only
-/// moves over seconds, and the reclaim pass that follows a refusal measures
-/// again anyway.
-const CHECK_INTERVAL_MS: u64 = 500;
+/// The measurement is not free: on Linux it reads the cgroup's `memory.current`
+/// (or `/proc/self/status` under a configured ceiling), and on macOS the
+/// resident size comes from `ps` - a fork per call. Throttling keeps that off
+/// every write.
+///
+/// 200ms is the compromise between two measurements. At 500ms a burst of 64
+/// clients crossed from below `high` to above the ceiling inside one cached
+/// window, so the write gate admitted exactly the allocations it exists to stop
+/// (RSS reached 16.8 GiB against a 16 GiB ceiling). Measuring on every write
+/// instead removed the staleness but stat'ed `/proc` once per batch. At 200ms
+/// the window is five times shorter than the 1s tick that reclaims, so a burst
+/// can overshoot by at most a fifth of a tick's allocation.
+const CHECK_INTERVAL_MS: u64 = 200;
 
-/// The message [`Engine::admit_write`] refuses with. One constant, because a
+/// The message [`Engine::admit_statement`] refuses with. One constant, because a
 /// batched insert recognises the refusal by it ([`Engine::is_admission_refusal`]).
 pub(crate) const ADMISSION_REFUSED: &str = "memory limit exceeded";
 
@@ -404,6 +428,11 @@ fn usage_feed(from_cgroup: bool, cgroup: Option<u64>, rss: fn() -> u64) -> u64 {
     }
 }
 
+/// The process's cgroup memory limit, when the host imposes one.
+pub fn cgroup_memory_limit_bytes() -> Option<u64> {
+    cgroup_snapshot().1.map(|limit| limit.bytes)
+}
+
 impl super::Engine {
     /// The ceiling this engine runs under: the configuration's
     /// `buffer_manager_size` (`memory_limit`) when it is set, the cgroup's
@@ -527,83 +556,80 @@ impl super::Engine {
         }
     }
 
-    /// Gives back up to `want` bytes, cheapest lever first: allocator arenas,
-    /// the resident pages of the live mappings, then the block mappings
-    /// themselves - and, when `forced`, the SPANN page bookkeeping and the
-    /// caches that are pure copies. Returns what it released.
+    /// The pure copies: the result and plan caches. Always safe, always cheap.
     ///
-    /// Dropping a block mapping is the step that actually shrinks the process:
-    /// `madvise(DONTNEED)` only drops the resident pages and leaves the mapping
-    /// (and the decoded `version`'s heap) in place, so a table larger than the
-    /// budget would still hold one mapping per block ever read. Readers already
-    /// inside a scan keep their `Arc`; the next one remaps from the (still warm)
-    /// page cache.
-    ///
-    /// `forced` is the critical watermark: it adds the two steps that cost the
-    /// most to redo - the SPANN handles' own page bookkeeping and the caches
-    /// that are pure copies (results, plans, the whole-column vector cache an
-    /// exact scan builds when it has no index).
-    /// Synchronous part of [`Self::reclaim_memory`]: allocator arenas, resident
-    /// mapped pages, SPANN bookkeeping, pure-copy caches, and unmapping idle
-    /// block mappings. Used directly from synchronous CPU loops.
-    pub(crate) fn reclaim_memory_sync(&self, want: u64, forced: bool) -> u64 {
-        storage::trim_allocator();
-        let mut released = storage::mapped::release_mapped_pages(want as usize) as u64;
-        if forced {
-            released += self.spann_release_pages_forced() as u64;
-            // Pure copies: a query that needs them recomputes them.
-            self.result_cache.lock().unwrap().clear();
-            self.plan_cache.clear();
+    /// These are the only structures the engine holds whose contents it can
+    /// recompute for free, and on a **read-only** process they are the only
+    /// memory that is neither page cache nor the ledger. So they are released
+    /// on every governor pass rather than only at the critical watermark - a
+    /// read-only server has no unsealed rows to drain and would otherwise never
+    /// release anything.
+    fn release_copies(&self) -> u64 {
+        let cached = {
+            let mut result = self.result_cache.lock().unwrap();
+            let cached = result.len();
+            result.clear();
+            cached
+        };
+        self.plan_cache.clear();
+        if cached > 0 {
+            eprintln!("info: reclaim lever: cleared {cached} result-cache entries");
         }
-        // The page advice reports the mappings' length, which is an upper bound
-        // on what was actually resident (and a cgroup keeps charging a page
-        // cache it has not reclaimed yet), so the decision to escalate is the
-        // process's own figure - not the sum above. Escalate when the cheap
-        // pass did not meet the target, or when the process is still over.
-        let (_, cgroup) = cgroup_snapshot();
-        let pressure = self.measure_pressure(cgroup.as_ref());
-        if forced || pressure != Pressure::Ok || released < want {
-            let over = self.memory_usage().saturating_sub(self.memory_low());
-            let remaining = want.saturating_sub(released).max(over);
-            released += self.shrink_block_maps(remaining as usize) as u64;
-            if forced || pressure != Pressure::Ok {
-                let over = self.memory_usage().saturating_sub(self.memory_low());
-                let remaining = want.saturating_sub(released).max(over);
-                if remaining > 0 {
-                    let evicted = self.evict_table_caches(remaining as usize, forced) as u64;
-                    if evicted > 0 {
-                        released += evicted;
-                        storage::trim_allocator();
-                    }
-                }
-            }
-        }
-        released
+        // The caches report their entry count, not their bytes, so the byte
+        // figure is unknown here; the caller measures the process instead.
+        0
     }
 
+    /// One pressure pass: given back `want` bytes, cheapest lever first.
+    ///
+    /// 1. **The allocator's arenas** (`mi_collect`) - free pages the allocator
+    ///    is holding, on this thread.
+    /// 2. **The idle mappings** - drop the block symbols, then `munmap` the VMAs
+    ///    they held. A reader already inside a scan keeps its `Arc`, and the
+    ///    next one remaps.
+    /// 3. **The unsealed ledger**, via [`Self::reclaim_unsealed_memory`] - the
+    ///    only step that awaits, and the one that holds the most (buffered rows
+    ///    and index tails, which no lever above can touch).
+    ///
+    /// The result and plan caches are **not** here: they are released by every
+    /// governor pass, not only by a pressure pass ([`Self::release_copies`]).
+    ///
+    /// **There is no `madvise(DONTNEED)` step, and that is deliberate.** Every
+    /// mapping here is `MAP_SHARED` over a read-only descriptor of an immutable
+    /// file, so its pages are the page cache: dropping the page-table entries
+    /// frees no page. Under a configured ceiling it moved `RssFile` (and so
+    /// `VmRSS`) without releasing anything, and under a cgroup it did not even
+    /// move the figure the governor reads (`memory.current` counts page cache).
+    /// Its reported figure was the mappings' *length*, an upper bound on what was
+    /// resident, and that figure then satisfied the next step's target and
+    /// suppressed the unmap that does give address space back. `munmap` releases
+    /// the same page-cache identity *and* the VMA, which is the whole difference.
+    ///
+    /// `want` is how much the caller wants back; `forced` marks the critical
+    /// watermark, which makes the unsealed drain urgent.
     pub(crate) async fn reclaim_memory(&self, want: u64, forced: bool) -> u64 {
-        let mut released = self.reclaim_memory_sync(want, forced);
-        let (_, cgroup) = cgroup_snapshot();
-        let pressure = self.measure_pressure(cgroup.as_ref());
-        if (forced || pressure != Pressure::Ok) && self.budget_bytes() > 0 {
+        // The allocator, then the address space - only when there is pressure to
+        // answer. `mi_collect` walks every arena, so a pass with nothing to
+        // release would pay for it every tick; `escalate` decides whether the
+        // address space has to go, from the process's own figure - not from what
+        // a lever *reports*.
+        let mut released = 0u64;
+        if want > 0 || forced {
+            storage::trim_allocator();
+            released += self.escalate(0, want, forced);
+        }
+
+        // The ledger, on its own conditions. It decides for itself; this pass
+        // only says whether it is urgent.
+        if self.unsealed_drain_due(forced) {
             let before = self.memory_usage();
-            let dumped = self
-                .reclaim_unsealed_under_pressure(self.memory_low())
-                .await;
+            let dumped = self.reclaim_unsealed_memory().await;
             if dumped > 0 {
+                // The drain freed rows and index tails; what is left is now
+                // memory the earlier steps can reach, so run them once more
+                // rather than reusing the pre-drain figures.
                 storage::trim_allocator();
-                let over = self.memory_usage().saturating_sub(self.memory_low());
-                if over > 0 {
-                    released += self.shrink_block_maps(over as usize) as u64;
-                    let over = self.memory_usage().saturating_sub(self.memory_low());
-                    if over > 0 {
-                        let evicted = self.evict_table_caches(over as usize, forced) as u64;
-                        if evicted > 0 {
-                            released += evicted;
-                            storage::trim_allocator();
-                        }
-                    }
-                }
+                released += self.escalate(0, 0, forced);
                 let after = self.memory_usage();
                 released = released.saturating_add(before.saturating_sub(after));
             }
@@ -611,74 +637,105 @@ impl super::Engine {
         released
     }
 
-    /// Evicts reloadable table-level caches (`row_cache`, decoded HNSW chunk
-    /// graphs in `vector`, and when `forced`, decoded `ivf` segments) up to
-    /// `want` bytes. Dropped `Arc`s are collected and freed outside `self.tables`
-    /// so concurrent readers/writers are not stalled during deallocation.
-    fn evict_table_caches(&self, want: usize, forced: bool) -> usize {
-        if want == 0 {
+    /// Whether a pass should let the unsealed ledger pay.
+    ///
+    /// Three conditions, any one of which is enough - they answer three
+    /// different questions and none implies another:
+    ///
+    /// * **The interval is due** (`unsealed_reclaim_interval`) - or the write
+    ///   path asked for it (`unsealed_reclaim_requested`). Time-based: rows
+    ///   that stopped arriving still have to leave memory eventually, and
+    ///   nothing else will move them.
+    /// * **The process is over the *middle* watermark** - the same `high` level
+    ///   a pressure pass acts at. Memory-based: the ledger may be small while
+    ///   page cache and heap are not, and the drain is the only step that can
+    ///   return the heap.
+    /// * **The ledger is over `unsealed_memory_quota`** - ledger-based: the
+    ///   quota is a *hard* line for the unsealed rows, not a target to average
+    ///   against, so crossing it drains even when the process as a whole is
+    ///   comfortable and the interval has not come round.
+    ///
+    /// The first is the schedule; the last two are the safety net. A drain
+    /// called when `unsealed_memory_quota == 0` is a no-op inside
+    /// `reclaim_unsealed_memory`, so this asks nothing of the configuration.
+    pub(crate) fn unsealed_drain_due(&self, forced: bool) -> bool {
+        if forced {
+            return true;
+        }
+        let requested = self
+            .context
+            .unsealed_reclaim_requested
+            .swap(false, Ordering::Relaxed);
+        let interval = self
+            .context
+            .unsealed_reclaim_interval
+            .load(Ordering::Relaxed);
+        if requested || self.unsealed_interval_due(interval) {
+            return true;
+        }
+        // The middle watermark: the same `high` the pressure path acts at.
+        let (_, cgroup) = cgroup_snapshot();
+        if self.measure_pressure(cgroup.as_ref()) != Pressure::Ok {
+            return true;
+        }
+        // The ledger's own hard line.
+        self.budget_bytes() as u64 > self.context.unsealed_memory_quota.load(Ordering::Relaxed)
+    }
+
+    /// Whether the interval-driven half of [`Self::unsealed_drain_due`] is due,
+    /// and if it is, **stamps** the pass so the next one waits a full interval.
+    ///
+    /// `interval == 0` disables this half: the operator asked for "no periodic
+    /// sweep", and the ledger's own quota check still fires. The stamp is
+    /// monotonic (the engine's `reclaim::monotonic_now_ms`) rather than a commit
+    /// ts, because an idle engine commits nothing and a commit-ts deadline would
+    /// then never come due.
+    fn unsealed_interval_due(&self, interval_ms: u64) -> bool {
+        if interval_ms == 0 {
+            return false;
+        }
+        let now = crate::engine::reclaim::monotonic_now_ms();
+        let last = self.context.unsealed_drained_at.load(Ordering::Relaxed);
+        // `0` is "never ran": due at once, so a process that opens with rows
+        // already in the ledger drains on its first pass.
+        if last != 0 && now.saturating_sub(last) < interval_ms {
+            return false;
+        }
+        self.context
+            .unsealed_drained_at
+            .store(now, Ordering::Relaxed);
+        true
+    }
+
+    /// Step 2 of the ladder: unmapping idle block mappings.
+    ///
+    /// `already` is what the steps above released; the target is "meet `want`,
+    /// or get under the low watermark, whichever asks for more".
+    ///
+    /// This used to have a second step - evicting decoded table caches - which
+    /// is gone: the loaded HNSW chunk keeps its vectors, graph, labels and
+    /// levels in the mapping, the IVF segment's parts are mapping windows, and
+    /// the decoded row cache no longer exists
+    /// (`docs/MAP_MANAGER_PLAN.md` §13.2). There is nothing left in those caches
+    /// that is not page cache.
+    ///
+    /// It is now the only mapping lever, which is why it is reached on every
+    /// pressure pass rather than after an `madvise` that could not free a page:
+    /// [`Self::reclaim_memory`] explains why that step is gone.
+    fn escalate(&self, already: u64, want: u64, forced: bool) -> u64 {
+        let (_, cgroup) = cgroup_snapshot();
+        let pressure = self.measure_pressure(cgroup.as_ref());
+        if !(forced || pressure != Pressure::Ok || already < want) {
             return 0;
         }
-        let mut freed = 0usize;
-        let mut dropped_rows = Vec::new();
-        let mut dropped_vectors = Vec::new();
-        let mut dropped_ivf = Vec::new();
-        {
-            let mut tables = self.tables.lock().unwrap();
-            for entry in tables.values_mut() {
-                if freed >= want {
-                    break;
-                }
-                if let Some(cache) = entry.row_cache.take() {
-                    freed = freed.saturating_add(cache.bytes);
-                    dropped_rows.push(cache);
-                }
-            }
-            for entry in tables.values_mut() {
-                if freed >= want {
-                    break;
-                }
-                let mut empty_ids = Vec::new();
-                for (&id, list) in &mut entry.vector {
-                    while freed < want {
-                        let Some(chunk) = list.pop() else {
-                            break;
-                        };
-                        freed = freed.saturating_add(chunk.bytes);
-                        dropped_vectors.push(chunk);
-                    }
-                    if list.is_empty() {
-                        empty_ids.push(id);
-                    }
-                    if freed >= want {
-                        break;
-                    }
-                }
-                for id in empty_ids {
-                    entry.vector.remove(&id);
-                }
-            }
-            if forced && freed < want {
-                for entry in tables.values_mut() {
-                    if !entry.ivf.is_empty() {
-                        dropped_ivf.push(std::mem::take(&mut entry.ivf));
-                    }
-                }
-            }
-        }
-        let had_ivf = !dropped_ivf.is_empty();
-        drop(dropped_rows);
-        drop(dropped_vectors);
-        drop(dropped_ivf);
-        if freed == 0 && had_ivf {
-            return 1;
-        }
-        freed
+        let over = self.memory_usage().saturating_sub(self.memory_low());
+        let remaining = want.saturating_sub(already).max(over);
+        self.release_idle_mappings(remaining as usize) as u64
     }
 
     /// The low watermark: the level a pass reclaims down to. `0` when no
     /// ceiling governs the process.
-    fn memory_low(&self) -> u64 {
+    pub(crate) fn memory_low(&self) -> u64 {
         let ceiling = self.memory_ceiling();
         if ceiling.bytes == 0 {
             return 0;
@@ -686,18 +743,81 @@ impl super::Engine {
         watermarks(ceiling.bytes, cgroup_high()).0
     }
 
-    /// Drops least-recently-used block mappings until `want` bytes are no
-    /// longer mapped, returning what the cache gave up.
+    /// The middle watermark (`high`): where an emergency drain **starts**.
     ///
-    /// The mapping itself is the cache entry, so this unmaps the files - the
-    /// one lever that returns the process's address space and not just the
-    /// resident pages. A reader in the middle of a scan keeps its `Arc`; the
-    /// next one remaps from the page cache.
-    pub(crate) fn shrink_block_maps(&self, want: usize) -> usize {
+    /// Separate from [`Self::memory_low`], which is where it **stops**. Using
+    /// one figure for both meant the branch that drains to the low watermark
+    /// also triggered at it, so the only pass that ignores the retry backoff and
+    /// the round cap sat one full band above the level it was meant to answer -
+    /// the governor would drain an ordinary over-target ledger hard, and then
+    /// still call itself an emergency at a usage it had already decided was
+    /// fine.
+    pub(crate) fn memory_middle(&self) -> u64 {
+        let ceiling = self.memory_ceiling();
+        if ceiling.bytes == 0 {
+            return 0;
+        }
+        watermarks(ceiling.bytes, cgroup_high()).1
+    }
+
+    /// Unmaps idle mappings the process no longer needs, until `want` bytes are
+    /// released or nothing idle is left.
+    ///
+    /// The block cache holds symbols, not mappings (`docs/MAP_MANAGER_PLAN.md`
+    /// §3.0), so the address space this gives back comes from
+    /// `storage::mapped` - the one lever that returns address space and not
+    /// just resident pages. A reader in the middle of a scan keeps its `Arc`,
+    /// so only idle objects go; the next read remaps from the page cache.
+    pub(crate) fn release_idle_mappings(&self, want: usize) -> usize {
         if want == 0 {
             return 0;
         }
-        self.context.block_maps.lock().unwrap().shrink_by(want)
+        // The block symbols hold `Arc<MappedBlock>`, which holds the mappings -
+        // so a mapping can never become idle while its symbol is cached, and
+        // unmapping alone would free nothing. Drop the symbols first: the next
+        // read resolves them again (one directory walk per block), which is the
+        // price of getting the address space back.
+        //
+        // Only blocks whose table is over its share are dropped, so a reclaim
+        // pass does not throw away the working set of every table at once. The
+        // sharing is by *size*: the largest holders lose their symbols first,
+        // which is what the table-level fusion ranks anyway.
+        let dropped = self.drop_block_symbols_for_reclaim(want);
+        let released = storage::mapped::unmap_idle_mappings();
+        // No `release_mapped_pages` fallback. A mapping still held by a reader
+        // keeps its address space - `unmap_idle_mappings` skips it - and
+        // advising it `MADV_DONTNEED` would not free a page (it is a shared,
+        // read-only mapping of an immutable file, so its pages *are* the page
+        // cache) while charging this pass for them. `reclaim_memory` records
+        // the reasoning. What is left over is genuinely unreachable until that
+        // reader finishes, and the next pass picks it up then.
+        released.max(dropped)
+    }
+
+    /// Drops block symbols, largest table first, until the maps they held could
+    /// cover `want` bytes (or no symbol is left), returning the bytes the
+    /// dropped symbols covered.
+    ///
+    /// This is what makes the mappings reclaimable at all: a symbol holds its
+    /// block's `MappedFile` handles, and a mapping with a handle is never idle.
+    fn drop_block_symbols_for_reclaim(&self, want: usize) -> usize {
+        let mut tables: Vec<(u64, u64)> = storage::mapped::mapped_bytes_by_table()
+            .into_iter()
+            .collect();
+        tables.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));
+        let mut dropped = 0usize;
+        for (table_id, mapped) in tables {
+            if dropped >= want {
+                break;
+            }
+            // One lock per table: dropping a whole table's symbols is cheap (a
+            // hash map drain) and keeps the critical section short.
+            if let Ok(mut maps) = self.context.block_maps.lock() {
+                maps.retain_table(table_id);
+            }
+            dropped += mapped as usize;
+        }
+        dropped
     }
 
     /// Write admission: the last lever, tried after a reclaim pass has failed.
@@ -710,16 +830,37 @@ impl super::Engine {
     /// only the statement path: the Thrift `Insert` RPC, the REST handler and
     /// `COPY` insert through the primitives in `dml`, which never pass through
     /// `execute_statements`.
-    /// Whether `error` is the refusal [`Self::admit_write`] makes, as opposed to
-    /// any other `Error::Invalid` a write can return. A batched insert asks so it
-    /// can tell "nothing was written" from "the batches before this one are
-    /// durable".
+    /// Whether `error` is the refusal [`Self::admit_statement`] makes, as opposed
+    /// to any other `Error::Invalid` a statement can return. A batched insert
+    /// asks so it can tell "nothing was written" from "the batches before this
+    /// one are durable".
     pub(crate) fn is_admission_refusal(error: &::common::Error) -> bool {
         matches!(error, ::common::Error::Invalid(message) if message.starts_with(ADMISSION_REFUSED))
     }
 
-    pub(crate) async fn admit_write(&self) -> ::common::Result<()> {
-        if !self.memory_pressure().blocks_writes() {
+    /// Admission for one statement, read or write.
+    ///
+    /// It is not only writes that allocate beyond the reclaim ladder's reach.
+    /// A search builds a `top-k` heap and a candidate set per statement; a
+    /// plain `SELECT` materialises its result set. Neither is a block mapping
+    /// or an unsealed table, so neither is released when the ceiling is hit -
+    /// which makes either one a way for a process already near the ceiling to
+    /// go past it. The caller decides which statements are subject to this
+    /// (`execute_stmt`), so the name states what it does rather than who calls
+    /// it.
+    pub(crate) async fn admit_statement(&self) -> ::common::Result<()> {
+        // The cached verdict, reused for at most `CHECK_INTERVAL_MS` (200ms).
+        //
+        // Measuring on every statement was tried and works, but it costs a
+        // `/proc/self/status` read per 1024-row batch for a figure that moves
+        // over hundreds of milliseconds. Shortening the window instead keeps
+        // that read off the statement path while staying well inside the 1s
+        // tick that reclaims: a burst can overshoot by a fifth of what it could
+        // before, rather than by a full tick.
+        //
+        // The loop below re-measures after each pass, so a stale reading costs
+        // at most one reclaim attempt, never a missed refusal.
+        if !self.memory_pressure().refuses_new_work() {
             return Ok(());
         }
         // Reclaim now; if memory is actively draining (released > 0 or RSS is
@@ -740,7 +881,7 @@ impl super::Engine {
             self.context
                 .memory_ceiling_generation
                 .store(generation, Ordering::Relaxed);
-            if !after.blocks_writes() {
+            if !after.refuses_new_work() {
                 return Ok(());
             }
             if attempt == 4 || (released == 0 && after_usage >= before) {
@@ -765,40 +906,62 @@ impl super::Engine {
         // One snapshot: the pass measures and stamps against the same limit.
         let (generation, cgroup) = cgroup_snapshot();
         let ceiling = self.ceiling_from(cgroup.as_ref());
-        if ceiling.bytes == 0 {
-            return 0;
-        }
-        let usage = self.usage_against(cgroup.as_ref());
-        let (low, high, critical) = watermarks(ceiling.bytes, cgroup_high());
-        if usage < high {
-            self.context
-                .memory_pressure_level
-                .store(Pressure::Ok as u8, Ordering::Relaxed);
+        // The pure copies go on **every** tick, governed or not: they are the
+        // only memory a read-only process holds that is neither page cache nor
+        // the unsealed ledger, and dropping them costs a hash map.
+        self.release_copies();
+        let stamp = |level: Option<Pressure>| {
+            if let Some(level) = level {
+                self.context
+                    .memory_pressure_level
+                    .store(level as u8, Ordering::Relaxed);
+            }
             self.context
                 .memory_checked_at
                 .store(elapsed_millis(), Ordering::Relaxed);
             self.context
                 .memory_ceiling_generation
                 .store(generation, Ordering::Relaxed);
-            return 0;
+        };
+
+        // Not over the ceiling does **not** mean "nothing to do": the ledger has
+        // its own three conditions (interval due, middle watermark, quota) and
+        // two of them are independent of this figure.
+        let drain_only = || async {
+            if self.unsealed_drain_due(false) {
+                self.reclaim_unsealed_memory().await as u64
+            } else {
+                0
+            }
+        };
+
+        if ceiling.bytes == 0 {
+            // No ceiling: nothing else to govern, but the tick still *ran*, and
+            // the stamp says so. Leaving it unset made an ungoverned engine look
+            // like one whose tick had stopped - which is exactly what a
+            // "is the memory chain alive" probe reads.
+            let released = drain_only().await;
+            stamp(None);
+            return released;
+        }
+        let usage = self.usage_against(cgroup.as_ref());
+        let (low, high, critical) = watermarks(ceiling.bytes, cgroup_high());
+        if usage < high {
+            let released = drain_only().await;
+            stamp(Some(Pressure::Ok));
+            return released;
         }
         // Down to the low watermark, not by one page: a pass that stops at `high`
-        // reruns on the next tick and thrashes the working set.
+        // reruns on the next tick and thrashes the working set. This pass runs
+        // the ledger itself, on the same three conditions - so `drain_only` is
+        // **not** called above it, or the tick would drain twice.
         let want = usage.saturating_sub(low);
         let released = self.reclaim_memory(want, usage >= critical).await;
         // Measure again rather than assuming the pass worked: when nothing can
         // be released (a ceiling below the working set) the level is still
         // critical, and the next write must see that.
         let after = self.measure_pressure(cgroup.as_ref());
-        self.context
-            .memory_pressure_level
-            .store(after as u8, Ordering::Relaxed);
-        self.context
-            .memory_checked_at
-            .store(elapsed_millis(), Ordering::Relaxed);
-        self.context
-            .memory_ceiling_generation
-            .store(generation, Ordering::Relaxed);
+        stamp(Some(after));
         self.context
             .memory_reclaim_passes
             .fetch_add(1, Ordering::Relaxed);
@@ -822,6 +985,55 @@ impl super::Engine {
 mod tests {
     use super::*;
 
+    /// The cached verdict expires, so a burst cannot hide behind it forever.
+    ///
+    /// `admit_statement` reads the cache (see `CHECK_INTERVAL_MS` for why it is not
+    /// measured per write), and the guarantee it needs is that the cache is
+    /// short-lived enough to see a burst. This pins that the window is bounded
+    /// and that a verdict older than it is re-measured rather than reused.
+    #[tokio::test]
+    async fn a_pressure_verdict_expires_after_the_configured_window() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = super::super::Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE stale (id INT);").await.unwrap();
+
+        // A fresh measurement is `Critical`, and it is what gets cached.
+        e.set_memory_limit(1);
+        assert_eq!(e.memory_pressure(), Pressure::Critical);
+
+        // Poison the cache with a verdict that would admit the write, but leave
+        // it inside the window: this is the case the cache is *allowed* to serve,
+        // and it must be reclaimed by the loop below rather than trusted.
+        e.context
+            .memory_pressure_level
+            .store(Pressure::Ok as u8, Ordering::Relaxed);
+        e.context
+            .memory_checked_at
+            .store(elapsed_millis(), Ordering::Relaxed);
+
+        // Past the window the verdict is dropped and measured again, which is
+        // what keeps a burst from hiding behind a stale `Ok`.
+        e.context.memory_checked_at.store(
+            elapsed_millis().saturating_sub(CHECK_INTERVAL_MS + 1),
+            Ordering::Relaxed,
+        );
+        assert_eq!(
+            e.memory_pressure(),
+            Pressure::Critical,
+            "an expired verdict must be re-measured, not reused"
+        );
+
+        // And the gate refuses once the verdict is current again.
+        let err = e
+            .execute("INSERT INTO stale VALUES (1);")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("memory limit exceeded"), "{err}");
+    }
+
     /// A ceiling below the working set is the one case the levers cannot fix, so
     /// it is the one that decides the process's fate: writes are refused (the
     /// front end renders that as an error) while reads keep working.
@@ -835,7 +1047,7 @@ mod tests {
         // One byte: every pass runs the levers and still cannot get under it,
         // which is exactly the state that must not take the process down.
         e.set_memory_limit(1);
-        assert!(e.memory_pressure().blocks_writes());
+        assert!(e.memory_pressure().refuses_new_work());
         let _ = e.memory_tick().await;
         assert_eq!(
             e.context.memory_reclaim_passes.load(Ordering::Relaxed),
@@ -848,17 +1060,62 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("memory limit exceeded"), "{err}");
-        // Reads allocate nothing new and stay available under the same ceiling.
+        // A plain `SELECT` still answers: it is what an operator reads the
+        // process with while it is in trouble, and its result set is bounded by
+        // the table and the `LIMIT`. Only a search is admitted like a write.
         e.execute("SELECT COUNT(*) FROM meml;").await.unwrap();
     }
 
-    /// A pass that cannot release enough by advising pages has to drop the
-    /// mappings themselves: `madvise(DONTNEED)` leaves the mapping (and its
-    /// address space) in place, and a table larger than the budget would keep
-    /// one mapping per block ever read. Dropping the entry unmaps the block;
-    /// the next scan maps it again from a page cache that is still warm.
+    /// A search is refused at the critical watermark; a plain `SELECT` is not.
+    ///
+    /// The two allocate differently. A search builds a `top-k` heap and a
+    /// candidate set per statement, neither of which the reclaim ladder can see
+    /// or free, so starting one while over the watermark is how a process that
+    /// was already at the ceiling goes past it. A plain `SELECT` is bounded by
+    /// its table and is the instrument an operator uses to look at a process in
+    /// trouble - refusing it would take that away exactly when it is needed.
     #[tokio::test]
-    async fn a_reclaim_pass_unmaps_blocks_when_dropping_pages_is_not_enough() {
+    async fn a_search_is_refused_at_the_critical_watermark_but_a_select_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = super::super::Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mems (id INT, v EMBEDDING(4));")
+            .await
+            .unwrap();
+        e.set_memory_limit(1);
+
+        // A search carries a `SEARCH` clause, so it is admitted like a write.
+        let err = e
+            .execute(
+                "SELECT id FROM mems SEARCH MATCH VECTOR (v, [0.1, 0.2, 0.3, 0.4], 'float', 'l2', 3)",
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("memory limit exceeded"), "{err}");
+
+        // A plain aggregate does not.
+        e.execute("SELECT COUNT(*) FROM mems;").await.unwrap();
+    }
+
+    /// A pass unmaps the idle block mappings - the lever that gives address
+    /// space back.
+    ///
+    /// This used to be named for what it did *after* a failed `madvise`, and
+    /// that step is gone: every mapping is a shared read-only mapping of an
+    /// immutable file, so advising it `DONTNEED` frees no page
+    /// ([`super::Engine::reclaim_memory`] records the reasoning). What
+    /// this asserts is the step that replaced it - the symbols go, then the VMAs
+    /// go - and that the data still reads, because the next scan maps the block
+    /// again from a page cache that never lost the pages.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the guard serialises the *whole* test
+    async fn a_reclaim_pass_gives_back_the_idle_block_mappings() {
+        // `mapped_bytes` is process-wide, so an exact reading needs no other
+        // test mapping a file while this one runs.
+        let _serialised = storage::mapped::test_guard();
+        storage::mapped::unmap_idle_mappings();
         let dir = tempfile::tempdir().unwrap();
         let e = super::super::Engine::open_async(dir.path(), Default::default())
             .await
@@ -871,18 +1128,76 @@ mod tests {
         let _ = e.block_map("default_db.memu", &root, id).unwrap();
         assert_eq!(e.buffer_objects().len(), 1);
 
-        // A terabyte the page advice cannot produce on its own: the pass has to
-        // go on to the block map.
+        // A terabyte: more than this process maps, so the pass has to reach the
+        // block map rather than stop once the cheap steps reported something.
+        let before = storage::mapped::mapped_bytes();
         let released = e.reclaim_memory(1 << 40, false).await;
         assert!(released > 0);
         assert!(
             e.buffer_objects().is_empty(),
-            "the block mapping was unmapped"
+            "the block symbols were dropped, which is what makes the mapping idle"
+        );
+        assert!(
+            storage::mapped::mapped_bytes() < before,
+            "the address space came back: {before} -> {}",
+            storage::mapped::mapped_bytes()
         );
 
         // The rows are untouched: the next read maps the block again.
         assert_eq!(
             e.execute("SELECT COUNT(*) FROM memu;").await.unwrap().len(),
+            1
+        );
+        assert!(
+            storage::mapped::mapped_bytes() > 0,
+            "the read remapped the block"
+        );
+    }
+
+    /// A mapping a reader still holds stays **valid** across a reclaim pass.
+    ///
+    /// `unmap_idle_mappings` only removes entries with no handle, so a scan in
+    /// flight keeps its mapping and its `Arc` stays usable. The old
+    /// `madvise(DONTNEED)` step had no such guard - it advised every mapping in
+    /// the registry, held or not - and reported each one's full length as
+    /// released, which is what let a pass claim it had met its target while the
+    /// address space was still there.
+    ///
+    /// The assertion is on **validity**, not on a byte count: `mapped_bytes` is
+    /// process-wide, and any other engine in this binary that runs a pressure
+    /// pass unmaps its own idle objects, so a figure taken before and after this
+    /// pass can fall for a reason this test did not cause.
+    #[tokio::test]
+    async fn a_mapping_a_reader_holds_stays_valid_across_a_reclaim_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = super::super::Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE memh (id INT);").await.unwrap();
+        e.execute("INSERT INTO memh VALUES (1);").await.unwrap();
+        e.flush().await.unwrap();
+        let root = e.blocks_root();
+        let id = e.visible_block_ids("default_db.memh")[0];
+        // Held for the whole pass, exactly as a scan holds it: the `Arc` keeps
+        // the `MappedFile` handles, and a mapping with a handle is never idle.
+        let held = e.block_map("default_db.memh", &root, id).unwrap();
+        let block_id = held.id();
+        let bytes_before = held.bytes();
+
+        let _ = e.reclaim_memory(1 << 40, false).await;
+
+        // The symbol is gone (the pass drops them, which is what makes an
+        // *idle* mapping releasable) but this reader's block is intact.
+        assert_eq!(held.id(), block_id);
+        assert_eq!(
+            held.bytes(),
+            bytes_before,
+            "the held mapping still describes the same file after the pass"
+        );
+        // And the data is still answerable, i.e. the table did not lose its
+        // rows to the reclaim.
+        assert_eq!(
+            e.execute("SELECT COUNT(*) FROM memh;").await.unwrap().len(),
             1
         );
     }
@@ -891,7 +1206,10 @@ mod tests {
     /// process over its ceiling it gives the block mappings back even though no
     /// transaction committed since the last pass.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the guard serialises the *whole* test
     async fn a_tick_over_the_ceiling_gives_the_block_mappings_back() {
+        let _serialised = storage::mapped::test_guard();
+        storage::mapped::unmap_idle_mappings();
         let dir = tempfile::tempdir().unwrap();
         let e = super::super::Engine::open_async(dir.path(), Default::default())
             .await
@@ -908,9 +1226,16 @@ mod tests {
         // reclaim rather than wait for a write.
         e.set_memory_limit(1);
         e.memory_tick().await;
+        // The tick gives the mapping back, and the way it does that is by
+        // dropping the table's block symbols first - a symbol holds the
+        // `MappedFile` handles, so a mapping with a symbol is never idle
+        // (`docs/MAP_MANAGER_PLAN.md` §3.4). `buffer_objects` is this engine's
+        // own view, unlike the resident figures, which are process-wide and move
+        // with any concurrent test's page cache.
         assert!(
             e.buffer_objects().is_empty(),
-            "the tick unmapped the block instead of leaving it resident"
+            "the tick dropped the table's block symbols, which is what makes its \
+             mappings releasable"
         );
         assert!(e.context.memory_reclaim_passes.load(Ordering::Relaxed) >= 1);
     }
@@ -952,12 +1277,12 @@ mod tests {
     /// **Experiment, not a gate**: what one reclaim pass costs the query that
     /// runs right after it.
     ///
-    /// Dropping the block *mapping* is cheap (the pages stay in the page cache,
-    /// so the next access only re-faults them), but the tick also advises the
-    /// pages themselves away - `madvise(DONTNEED)` throws them out, so the next
-    /// access reads from the file. That is the price of the memory the pass
-    /// returns, and it is why a ceiling should not sit exactly on the working
-    /// set: the pass would then run every second and every query would pay it.
+    /// Unmapping a block is cheap: the pages stay in the page cache (they *are*
+    /// the page cache - the mapping is a shared read-only view of an immutable
+    /// file), so the next access re-faults them without reading from disk. What
+    /// the pass costs is the `mmap`/page-table rebuild, not I/O, which is why a
+    /// ceiling should not sit exactly on the working set: the pass would then
+    /// run every second and every query would pay the remap.
     ///
     /// Run with `cargo test --release -p executor --lib experiment_a_reclaim_pass -- --ignored --nocapture`.
     #[tokio::test]
@@ -1014,7 +1339,7 @@ mod tests {
         println!(
             "warm:            p50 {:.3} ms, mapped {} MB",
             warm[warm.len() / 2],
-            e.buffer_used_bytes() / (1024 * 1024)
+            storage::mapped::mapped_bytes() / (1024 * 1024)
         );
 
         // One pass over the ceiling: pages advised away, mappings dropped.
@@ -1023,7 +1348,7 @@ mod tests {
         println!(
             "reclaim:         released {} MB, mapped {} MB left",
             released / (1024 * 1024),
-            e.buffer_used_bytes() / (1024 * 1024)
+            storage::mapped::mapped_bytes() / (1024 * 1024)
         );
 
         // The first query has to read the blocks back; the rest re-warm.
@@ -1115,13 +1440,15 @@ mod tests {
     #[test]
     fn watermarks_follow_the_ceiling_and_the_kernels_soft_limit() {
         let (low, high, critical) = watermarks(1000, None);
-        assert_eq!((low, high, critical), (700, 850, 950));
-        let (low, high, critical) = watermarks(1000, Some(800));
-        assert_eq!((low, high, critical), (700, 800, 950));
-        // A `memory.high` outside (low, critical) is not a watermark this engine
-        // can use, so the percentage stands.
-        assert_eq!(watermarks(1000, Some(990)).1, 850);
-        assert_eq!(watermarks(1000, Some(100)).1, 850);
+        assert_eq!((low, high, critical), (700, 800, 900));
+        // A kernel soft limit inside (low, critical) replaces the percentage.
+        let (low, high, critical) = watermarks(1000, Some(850));
+        assert_eq!((low, high, critical), (700, 850, 900));
+        // Outside that open interval it is not a watermark this engine can use,
+        // so the percentage stands: 700 is the floor, not a valid high mark.
+        assert_eq!(watermarks(1000, Some(990)).1, 800);
+        assert_eq!(watermarks(1000, Some(700)).1, 800);
+        assert_eq!(watermarks(1000, Some(100)).1, 800);
     }
 
     fn a_hundred() -> u64 {

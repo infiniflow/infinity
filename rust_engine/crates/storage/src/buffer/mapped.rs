@@ -30,69 +30,286 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use memmap2::Mmap;
 
-/// Live mappings in this process.
+/// Objects this process has mapped.
+///
+/// One per **file identity**, not per [`MappedFile`] handle: every reader of one
+/// file shares a single `Mmap`, so this is also the process's VMA count for
+/// engine data.
 static MAPPINGS: AtomicUsize = AtomicUsize::new(0);
-/// Bytes covered by the live mappings.
+/// Bytes covered by those mappings.
 static MAPPED_BYTES: AtomicUsize = AtomicUsize::new(0);
 /// Bytes whose resident pages have been dropped by [`MappedFile::release_pages`].
 static PAGES_RELEASED: AtomicUsize = AtomicUsize::new(0);
 
-/// Every live mapping, weakly, in a slot table.
+/// What identifies one mapped object: the file's identity, not its path.
 ///
-/// This is what lets a reclaim pass find the pages **without asking the
-/// filesystem**: the alternative - walk the data directory and `open` every file
-/// to `fadvise` it - costs one syscall per file on the tree, on a path that runs
-/// when the process is already at its memory limit.
+/// `(dev, ino)` is what the kernel itself uses, so two paths for one inode (a
+/// hard link, or an object that holds several parts) share a mapping - which is
+/// correct, since they are the same bytes in the same page cache. A file the
+/// engine **replaces** gets a new inode: every publisher writes a sibling temp
+/// file and renames it over the target (`definition::format::write_parts`), so a
+/// stale mapping can never be handed out under the new name.
 ///
-/// A slot, not a bare `Vec` that only prunes during a pass: a long-running
-/// server maps and unmaps blocks continuously (the block cache evicts, a scan
-/// remaps), and a dead weak entry per mapping would grow the table forever
-/// whenever the process stays under its watermark and no pass runs. Each
-/// [`MappedFile`] therefore owns one slot and frees it in its `Drop`, and the
-/// free list reuses the hole, so the table's length is the peak number of
-/// concurrent mappings rather than the number ever created.
-struct Registry {
-    slots: Vec<Option<std::sync::Weak<Mmap>>>,
-    free: Vec<usize>,
+/// The first field is a **kind tag**, not part of the identity: `0` identifies a
+/// mapping made from a path, `(u64::MAX, n)` a fallback for a descriptor whose
+/// metadata could not be read (a unique key, so the mapping is never shared by
+/// mistake). Every engine reader now goes through [`MappedFile::open_path`], so
+/// the fallback exists only for that error path - there is no longer a
+/// caller-supplied `Mmap` to invent a second kind for.
+type ObjectKey = (u8, u64, u64);
+
+/// One mapped object and the readers holding it.
+struct Entry {
+    map: std::sync::Arc<Mmap>,
+    /// Handles currently holding this object through [`MappedFile`].
+    handles: usize,
+    /// `map.len()`, charged once per object.
+    bytes: usize,
+    /// Which tables this object belongs to, with a count each.
+    ///
+    /// Usually one. A persistence object packs several chunks into one file
+    /// (`PersistentChunkStore::resolve` returns the same object with different
+    /// offsets), and those parts can belong to different tables - so the charge
+    /// is split, each table paying `bytes * mine / total`.
+    ///
+    /// A table's count is **cumulative**, not the number of live handles: it
+    /// goes to zero only when the object is unmapped. An idle mapping is still
+    /// charged to its table - that is the whole point, since a reclaim pass
+    /// decides from that figure which table's idle mappings to drop. Using the
+    /// live handle count would report zero for every idle object, which is the
+    /// state a reclaim pass is most interested in.
+    tables: Vec<(u64, usize)>,
 }
 
-static REGISTRY: std::sync::Mutex<Registry> = std::sync::Mutex::new(Registry {
-    slots: Vec::new(),
-    free: Vec::new(),
+impl Entry {
+    fn hold(&mut self, table: Option<u64>) {
+        let Some(table) = table else {
+            return;
+        };
+        match self.tables.iter_mut().find(|(id, _)| *id == table) {
+            Some((_, count)) => *count += 1,
+            None => self.tables.push((table, 1)),
+        }
+    }
+}
+
+/// Idle mappings kept after their last handle lets go, derived once from
+/// `vm.max_map_count`.
+///
+/// Not "none, released at once" and not "all, until memory pressure": both ends
+/// were measured and both are wrong.
+///
+/// **Releasing at once** costs a page-table rebuild on the next open and a TLB
+/// shootdown across cores at `munmap`. The syscall pair itself is cheap
+/// (measured: 5 us for an 8 MiB file, 7.5 us for 64 MiB), but it is per open, and
+/// a seek-heavy scan opens the same blocks repeatedly.
+///
+/// **Keeping everything** is not free either: a mapping is a VMA, and
+/// `vm.max_map_count` bounds them. A 20-column table of 1000 blocks is 20k-40k
+/// VMAs; a few of those reach the limit, and then `mmap` fails with `ENOMEM` - a
+/// query error, not a slowdown. Measured: 200 idle mappings of one file are 200
+/// VMAs.
+///
+/// So the table is bounded and unmap of the least recently released idle entry
+/// is what keeps it there. The bound is a sixteenth of the kernel's own limit:
+/// the rest is headroom for a working set, the shared libraries and every other
+/// mapping in the process. Clamped so a host with an unusually small limit still
+/// keeps a useful cache, and one with a huge limit does not grow the table
+/// without need.
+///
+/// A limit below 262144 is worth a warning: Elasticsearch asks for 1048576, and
+/// a container that inherits a small one will hit `ENOMEM` under a wide scan.
+const IDLE_MAPPING_FALLBACK: usize = 16_384;
+/// Lower clamp: below this the cache stops absorbing a seek-heavy scan.
+const IDLE_MAPPING_MIN: usize = 1_024;
+/// Upper clamp: no reason to hold more mappings than this, whatever the kernel
+/// allows.
+const IDLE_MAPPING_MAX: usize = 65_536;
+
+/// `vm.max_map_count`, or `None` where the platform has no such file.
+fn max_map_count() -> Option<usize> {
+    let text = std::fs::read_to_string("/proc/sys/vm/max_map_count").ok()?;
+    let value: usize = text.trim().parse().ok()?;
+    (value > 0).then_some(value)
+}
+
+/// The idle bound, resolved once.
+static IDLE_MAPPING_LIMIT: std::sync::LazyLock<usize> =
+    std::sync::LazyLock::new(|| match max_map_count() {
+        Some(kernel) => (kernel / 16).clamp(IDLE_MAPPING_MIN, IDLE_MAPPING_MAX),
+        None => IDLE_MAPPING_FALLBACK,
+    });
+
+/// The process's mapping table, keyed by [`ObjectKey`].
+///
+/// A second reader of one file reuses the mapping instead of creating a second
+/// VMA. That is not a page-cache optimisation - two mappings of one file already
+/// share the physical pages (measured: `RssFile` doubles, `Pss` does not move) -
+/// it removes the VMA and `mmap`/`munmap` churn per open, and it keeps the
+/// resident figure honest: RSS counts a shared page once **per mapping**, so one
+/// block mapped by two readers used to read as twice its size.
+///
+/// An entry survives its last handle so the next open skips the remap, but not
+/// without bound: see [`IDLE_MAPPING_LIMIT`]. Pages are *not* what is kept - a
+/// kept mapping's pages can still be dropped by [`release_mapped_pages`], which
+/// is the cheap lever the reclaim ladder reaches for first.
+struct Registry {
+    entries: std::collections::HashMap<ObjectKey, Entry>,
+    /// Idle keys, least recently released first. A key is pushed when its last
+    /// handle goes and removed when it is acquired again, so this tracks only
+    /// the entries an eviction may take.
+    idle: std::collections::VecDeque<ObjectKey>,
+}
+
+static REGISTRY: std::sync::LazyLock<std::sync::Mutex<Registry>> = std::sync::LazyLock::new(|| {
+    std::sync::Mutex::new(Registry {
+        entries: std::collections::HashMap::new(),
+        idle: std::collections::VecDeque::new(),
+    })
 });
 
-/// Registers `map` and returns its slot. `usize::MAX` when the registry lock is
-/// poisoned: a mapping that cannot be reclaimed is still a valid mapping.
-fn register(map: &std::sync::Arc<Mmap>) -> usize {
+/// Takes the mapping for `key`, reusing the live one when there is one.
+///
+/// Returns the mapping and whether this call created it, so the caller charges
+/// the counters only once per object. `create` runs only on a miss.
+fn acquire(
+    key: ObjectKey,
+    table: Option<u64>,
+    create: impl FnOnce() -> std::io::Result<std::sync::Arc<Mmap>>,
+) -> std::io::Result<(std::sync::Arc<Mmap>, bool)> {
     let Ok(mut registry) = REGISTRY.lock() else {
-        return usize::MAX;
+        // A poisoned table cannot hand out shared mappings. A private one is
+        // still correct, it just costs the VMA this table exists to avoid.
+        return create().map(|map| (map, true));
     };
-    let weak = std::sync::Arc::downgrade(map);
-    match registry.free.pop() {
-        Some(slot) => {
-            registry.slots[slot] = Some(weak);
-            slot
+    if let Some(entry) = registry.entries.get_mut(&key) {
+        entry.handles += 1;
+        entry.hold(table);
+        let map = std::sync::Arc::clone(&entry.map);
+        // It is no longer a candidate for the bound.
+        if entry.handles == 1 {
+            registry.idle.retain(|idle| *idle != key);
         }
-        None => {
-            registry.slots.push(Some(weak));
-            registry.slots.len() - 1
+        return Ok((map, false));
+    }
+    // The lock is held across `mmap` on purpose: two readers of one file racing
+    // here would otherwise both map it and one mapping would be dropped
+    // immediately - exactly the churn this function removes. `mmap` is a cheap
+    // syscall, not I/O.
+    let map = create()?;
+    let bytes = map.len();
+    let mut entry = Entry {
+        map: std::sync::Arc::clone(&map),
+        handles: 1,
+        bytes,
+        tables: Vec::new(),
+    };
+    entry.hold(table);
+    registry.entries.insert(key, entry);
+    Ok((map, true))
+}
+
+/// Gives back one reader's reference to `key`.
+///
+/// The entry - and with it the mapping - stays idle, so the next open skips the
+/// remap; [`IDLE_MAPPING_LIMIT`] bounds how many such entries exist.
+/// [`release_mapped_pages`] can still drop its pages in the meantime, which is
+/// the cheap lever the reclaim ladder reaches for first - this function keeps
+/// address space, not memory.
+fn release(key: ObjectKey) {
+    let Ok(mut registry) = REGISTRY.lock() else {
+        return;
+    };
+    let Some(entry) = registry.entries.get_mut(&key) else {
+        return;
+    };
+    entry.handles = entry.handles.saturating_sub(1);
+    if entry.handles > 0 {
+        return;
+    }
+    registry.idle.push_back(key);
+    // Over the bound: unmaps the oldest idle entries, `key` included when it is
+    // the only one. Doing it here rather than on the next acquisition means a
+    // process that stops reading also stops holding address space.
+    let mut evicted = 0usize;
+    while registry.idle.len() > *IDLE_MAPPING_LIMIT {
+        let Some(oldest) = registry.idle.pop_front() else {
+            break;
+        };
+        let idle = registry
+            .entries
+            .get(&oldest)
+            .is_some_and(|entry| entry.handles == 0);
+        if !idle {
+            // Re-acquired while it sat on the queue; `acquire` normally removes
+            // the stamp, so this is only a race it lost.
+            continue;
+        }
+        if let Some(entry) = registry.entries.remove(&oldest) {
+            evicted += 1;
+            MAPPED_BYTES.fetch_sub(entry.bytes, Ordering::Relaxed);
+        }
+    }
+    if evicted > 0 {
+        MAPPINGS.fetch_sub(evicted, Ordering::Relaxed);
+    }
+}
+
+/// Drops every mapping no reader holds, returning the bytes unmapped.
+///
+/// This is the only place a mapping is unmapped before process exit, so it is
+/// what a "give the address space back" pass calls. A handle in flight keeps its
+/// own `Arc`, so an entry removed here while a reader still held one would leave
+/// that reader valid - the `handles` check exists to avoid that, not to paper
+/// over it.
+fn unmap_idle() -> usize {
+    let Ok(mut registry) = REGISTRY.lock() else {
+        return 0;
+    };
+    let idle: Vec<ObjectKey> = registry
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.handles == 0)
+        .map(|(key, _)| *key)
+        .collect();
+    let mut bytes = 0usize;
+    for key in idle {
+        if let Some(entry) = registry.entries.remove(&key) {
+            bytes += entry.bytes;
+            MAPPINGS.fetch_sub(1, Ordering::Relaxed);
+            MAPPED_BYTES.fetch_sub(entry.bytes, Ordering::Relaxed);
+        }
+    }
+    // Everything idle is gone, so the queue is too. (A key that was re-acquired
+    // during this pass keeps its entry and is back on the queue on release.)
+    registry.idle.clear();
+    bytes
+}
+
+/// `(dev, ino)` of an open file.
+#[cfg(unix)]
+fn object_key(file: &std::fs::File, path: &Path) -> ObjectKey {
+    use std::os::unix::fs::MetadataExt;
+    match file.metadata() {
+        Ok(meta) => (0, meta.dev(), meta.ino()),
+        // A metadata read cannot fail for an open descriptor on a supported
+        // filesystem. Falling back to a unique key keeps the read correct (a
+        // duplicate VMA at worst) instead of failing it.
+        Err(_) => {
+            static FALLBACK: AtomicUsize = AtomicUsize::new(1);
+            let _ = path;
+            (0, u64::MAX, FALLBACK.fetch_add(1, Ordering::Relaxed) as u64)
         }
     }
 }
 
-fn unregister(slot: usize) {
-    if slot == usize::MAX {
-        return;
-    }
-    let Ok(mut registry) = REGISTRY.lock() else {
-        return;
-    };
-    if let Some(entry) = registry.slots.get_mut(slot) {
-        if entry.is_some() {
-            *entry = None;
-            registry.free.push(slot);
-        }
-    }
+#[cfg(not(unix))]
+fn object_key(file: &std::fs::File, path: &Path) -> ObjectKey {
+    let _ = file;
+    // No stable identity to share by: every mapping is its own object.
+    static FALLBACK: AtomicUsize = AtomicUsize::new(1);
+    let _ = path;
+    (0, u64::MAX, FALLBACK.fetch_add(1, Ordering::Relaxed) as u64)
 }
 
 /// Where the next [`release_mapped_pages`] pass starts.
@@ -128,8 +345,9 @@ pub struct MappedFile {
     /// part_size` ([`Self::open_range`]). Every decoder slices whatever this
     /// buffer holds, so a range behaves exactly like a file of that length.
     range: std::ops::Range<usize>,
-    /// This mapping's [`Registry`] slot; `usize::MAX` for the empty mapping.
-    slot: usize,
+    /// The object this handle holds a reference to; `None` for the empty
+    /// mapping, which holds nothing and charges nothing.
+    key: Option<ObjectKey>,
 }
 
 impl MappedFile {
@@ -138,7 +356,7 @@ impl MappedFile {
         Self {
             map: None,
             range: 0..0,
-            slot: usize::MAX,
+            key: None,
         }
     }
 
@@ -155,6 +373,11 @@ impl MappedFile {
 
     /// Maps a real file, read-only.
     ///
+    /// A file the process already has mapped is **reused**: the caller gets a
+    /// second handle to the same `Mmap`, not a second VMA. Two mappings of one
+    /// file would share the physical pages anyway, but RSS charges each of them,
+    /// so without this one block read by two readers reads as twice its size.
+    ///
     /// The mapping stays valid even when the file is rewritten while it is
     /// alive: every publisher writes a sibling temp file and renames it over the
     /// target (`definition::format::write_synced`), which swaps the directory
@@ -162,16 +385,31 @@ impl MappedFile {
     /// in place instead would make the mapping fault with SIGBUS.
     #[allow(unsafe_code)]
     pub fn open_path(path: impl AsRef<Path>) -> std::io::Result<Self> {
+        let path = path.as_ref();
         let file = std::fs::File::open(path)?;
         // A zero-length file cannot be mapped; it is an empty mapping instead.
+        // Asked before the key so an empty file never takes a table entry.
         if file.metadata()?.len() == 0 {
             return Ok(Self::empty());
         }
+        let key = object_key(&file, path);
         // SAFETY: the mapping is read-only and the file is immutable while it
         // is mapped (see the function docs). `Mmap` keeps the mapping valid
         // after the descriptor is closed, so the file is dropped at once.
-        let map = unsafe { Mmap::map(&file)? };
-        Ok(Self::from_mmap(map))
+        let table = crate::format::table_of_path(path);
+        let (map, created) = acquire(key, table, || {
+            unsafe { Mmap::map(&file) }.map(std::sync::Arc::new)
+        })?;
+        if created {
+            MAPPINGS.fetch_add(1, Ordering::Relaxed);
+            MAPPED_BYTES.fetch_add(map.len(), Ordering::Relaxed);
+        }
+        let len = map.len();
+        Ok(Self {
+            map: Some(map),
+            range: 0..len,
+            key: Some(key),
+        })
     }
 
     /// Maps `path` read-only and exposes `offset..offset + len` of it.
@@ -187,6 +425,7 @@ impl MappedFile {
         if len == 0 {
             return Ok(Self::empty());
         }
+        let path = path.as_ref();
         let file = std::fs::File::open(path)?;
         let file_len = file.metadata()?.len() as usize;
         let end = offset
@@ -201,35 +440,27 @@ impl MappedFile {
                     ),
                 )
             })?;
+        let key = object_key(&file, path);
         // SAFETY: the mapping is read-only and the object file is immutable
         // while it is mapped (a persisted object is replaced, never truncated
         // in place).
-        let map = unsafe { Mmap::map(&file)? };
-        let map = std::sync::Arc::new(map);
-        MAPPINGS.fetch_add(1, Ordering::Relaxed);
-        MAPPED_BYTES.fetch_add(len, Ordering::Relaxed);
-        let slot = register(&map);
+        let table = crate::format::table_of_path(path);
+        let (map, created) = acquire(key, table, || {
+            unsafe { Mmap::map(&file) }.map(std::sync::Arc::new)
+        })?;
+        if created {
+            MAPPINGS.fetch_add(1, Ordering::Relaxed);
+            // The whole object is what can become resident, so it is charged
+            // whole: the charge is what `release_mapped_pages` reclaims, and
+            // that is a property of the mapping, not of the window one reader
+            // looks at.
+            MAPPED_BYTES.fetch_add(map.len(), Ordering::Relaxed);
+        }
         Ok(Self {
             map: Some(map),
             range: offset..end,
-            slot,
+            key: Some(key),
         })
-    }
-
-    /// Takes an already-created mapping (the index readers map their file and
-    /// hand the result here, so every mapping in the process is counted the
-    /// same way).
-    pub fn from_mmap(map: Mmap) -> Self {
-        let len = map.len();
-        MAPPINGS.fetch_add(1, Ordering::Relaxed);
-        MAPPED_BYTES.fetch_add(len, Ordering::Relaxed);
-        let map = std::sync::Arc::new(map);
-        let slot = register(&map);
-        Self {
-            map: Some(map),
-            range: 0..len,
-            slot,
-        }
     }
 
     /// Asks the kernel to drop the resident pages of this mapping.
@@ -330,12 +561,10 @@ impl Deref for MappedFile {
 
 impl Drop for MappedFile {
     fn drop(&mut self) {
-        if self.map.is_some() {
-            MAPPINGS.fetch_sub(1, Ordering::Relaxed);
-            MAPPED_BYTES.fetch_sub(self.range.len(), Ordering::Relaxed);
-            // Free the slot before the `Arc` goes: a reclaim pass holding the
-            // registry lock cannot miss this mapping halfway through its drop.
-            unregister(self.slot);
+        // Only the handle goes: the object stays mapped (and counted) so the
+        // next reader reuses it. See [`release`].
+        if let Some(key) = self.key.take() {
+            release(key);
         }
     }
 }
@@ -346,6 +575,23 @@ impl std::fmt::Debug for MappedFile {
             .field("len", &self.len())
             .finish()
     }
+}
+
+/// A guard a test takes before asserting on exact mapping counts.
+///
+/// The table is process-wide, so two tests that map files at the same time
+/// cannot both see exact numbers. `cargo test` runs a binary's tests in parallel
+/// threads, so this serialises the ones that need exactness - the alternative is
+/// a flaky `left: 573, right: 0`.
+// `cfg(test)` would not reach a dependent crate's tests (that flag is per
+// crate), so this is gated on debug assertions instead - a test binary always
+// has them, and a release build drops the function.
+#[cfg(debug_assertions)]
+pub fn test_guard() -> std::sync::MutexGuard<'static, ()> {
+    static GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    GUARD
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 /// How many files this process has mapped.
@@ -363,41 +609,414 @@ pub fn pages_released_bytes() -> usize {
     PAGES_RELEASED.load(Ordering::Relaxed)
 }
 
+/// How many mappings are idle (no reader holds them) and kept for reuse.
+///
+/// Bounded by [`idle_mapping_limit`]; a reclaim pass can give them back through
+/// [`unmap_idle_mappings`].
+pub fn idle_mapping_count() -> usize {
+    let Ok(registry) = REGISTRY.lock() else {
+        return 0;
+    };
+    registry
+        .entries
+        .values()
+        .filter(|entry| entry.handles == 0)
+        .count()
+}
+
+/// The idle bound in force, derived from `vm.max_map_count` where the platform
+/// publishes one.
+pub fn idle_mapping_limit() -> usize {
+    *IDLE_MAPPING_LIMIT
+}
+
+/// Bytes the mapping table holds on `table`'s behalf.
+///
+/// The size arm of the table-level reclaim fusion: a table's footprint is what
+/// it holds unsealed **plus** how much of its mappings is **resident**, because
+/// a scan over a large index leaves those pages in RSS and dropping the
+/// table's mappings is one of the ways to get them back.
+///
+/// Sums each object's [`Entry::share_of`], so an object shared by two tables
+/// (a persistence object holding both their chunks) is split between them
+/// instead of counted twice.
+pub fn mapped_bytes_of(table: u64) -> u64 {
+    resident_totals().get(&table).copied().unwrap_or(0)
+}
+
+/// Every table with at least one live mapping, and what it holds.
+///
+/// One pass for the whole fusion rather than a call per table: the reclaim loop
+/// needs the mapped size of every candidate, and a per-table query would walk
+/// the registry once per table.
+pub fn mapped_bytes_by_table() -> std::collections::HashMap<u64, u64> {
+    resident_totals()
+}
+
+/// Resident bytes per table.
+///
+/// The per-region answer where the platform has one (**Linux** `smaps`,
+/// **macOS** `proc_pidinfo`). On **Windows** there is none short of walking every
+/// page with `QueryWorkingSetEx`, so the answer is *zero*: a table is charged
+/// for nothing it has mapped, which means the reclaim decision falls back to the
+/// unsealed ledger alone on that platform. That is honest - "we do not know" -
+/// and it costs no code. An apportioned estimate was considered and rejected:
+/// spreading one process-wide figure by mapped length gives every table a share
+/// that is not its own, so a reclaim pass would rank tables by an artefact of
+/// the split rather than by what they hold.
+///
+/// **Snapshot the maps first, read residency outside the lock.** Parsing `smaps`
+/// for a process with thousands of VMAs is not free, and holding the table's
+/// lock across it would stall every reader that is opening a file. The `Arc`s
+/// keep each mapping alive while the lock is not held; a mapping opened in
+/// between is simply not counted this pass.
+fn resident_totals() -> std::collections::HashMap<u64, u64> {
+    /// One mapping taken out of the registry: the mapping itself and the tables
+    /// holding it.
+    type Snapshot = (std::sync::Arc<Mmap>, Vec<(u64, usize)>);
+    let snapshot: Vec<Snapshot> = {
+        let Ok(registry) = REGISTRY.lock() else {
+            return std::collections::HashMap::new();
+        };
+        registry
+            .entries
+            .values()
+            .map(|entry| (std::sync::Arc::clone(&entry.map), entry.tables.clone()))
+            .collect()
+    };
+
+    let mut out: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    // The whole `smaps` file is read once and reused for every mapping: one
+    // parse, not one per mapping (a table can hold thousands).
+    let ranges = per_mapping_rss_source();
+    for (map, tables) in &snapshot {
+        let resident = resident_from_snapshot(map, ranges.as_ref()) as u64;
+        let live: usize = tables.iter().map(|(_, count)| *count).sum();
+        if live == 0 {
+            continue;
+        }
+        for (table, count) in tables {
+            *out.entry(*table).or_default() += resident * *count as u64 / live as u64;
+        }
+    }
+    out
+}
+
+/// One mapping's resident bytes, given an already-parsed `smaps` where the
+/// platform has one.
+///
+/// `None` from the parser means `smaps` could not be read at all; the mapping's
+/// length is then the best available upper bound.
+#[cfg(target_os = "linux")]
+fn resident_from_snapshot(map: &Mmap, ranges: Option<&Vec<(usize, usize, usize)>>) -> usize {
+    let Some(ranges) = ranges else {
+        return map.len();
+    };
+    let start = map.as_ptr() as usize;
+    let end = start.saturating_add(map.len());
+    let mut total = 0usize;
+    for (lo, hi, rss) in ranges {
+        if *lo < end && *hi > start {
+            // A VMA partially inside the mapping contributes its whole `Rss`,
+            // which over-counts at a boundary. That errs toward freeing.
+            total += rss;
+        }
+    }
+    total
+}
+
+/// What `resident_from_snapshot` needs from `smaps`, per platform.
+///
+/// Linux parses the file once for the whole pass, so the pass hands the parsed
+/// ranges down. Everywhere else there is no `smaps`, the source is `None` and the
+/// helper asks the platform directly. Both arms return the **same type**, which
+/// is what lets the call site be `#[cfg]`-free (`#[cfg]` is not allowed in
+/// expression position anyway).
+#[cfg(target_os = "linux")]
+fn per_mapping_rss_source() -> Option<Vec<(usize, usize, usize)>> {
+    lin_smaps_ranges()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn per_mapping_rss_source() -> Option<Vec<(usize, usize, usize)>> {
+    // No `smaps` here: `resident_from_snapshot` falls through to the platform
+    // probe when the ranges are absent. Returning the **same type** as the Linux
+    // arm is what keeps the call site's `as_ref()` valid on every target.
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn resident_from_snapshot(map: &Mmap, _ranges: Option<&Vec<(usize, usize, usize)>>) -> usize {
+    // The ranges are always `None` here (`per_mapping_rss_source` has no `smaps`
+    // to parse), and the parameter is typed as it is on Linux so the one call
+    // site does not need a `cfg` - `#[cfg]` is not allowed in expression
+    // position, and a differing signature is what the previous two attempts got
+    // wrong.
+    resident_of(map)
+}
+
+/// `proc_regioninfo` from `<sys/proc_info.h>` - the whole struct, in Apple's
+/// declared order.
+///
+/// The field order is the ABI, so it is spelled out rather than guessed at. It
+/// matters: `pri_offset` sits right after `pri_flags` and `pri_address` /
+/// `pri_size` are the **last** two members, so an abbreviated version that put
+/// them earlier would decode `pri_pages_resident` out of `pri_ref_count` and read
+/// unrelated words as the region's bounds - which is exactly the mistake this
+/// declaration had before it was checked against
+/// `apple-oss-distributions/xnu:bsd/sys/proc_info.h`.
+///
+/// The trailing four words are declared so `proc_pidinfo` writes into a buffer
+/// the size it expects; the walk below reads only `pri_pages_resident`,
+/// `pri_address` and `pri_size`.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct ProcRegionInfo {
+    pri_protection: u32,
+    pri_max_protection: u32,
+    pri_inheritance: u32,
+    pri_flags: u32,
+    pri_offset: u64,
+    pri_behavior: u32,
+    pri_user_wired_count: u32,
+    pri_user_tag: u32,
+    /// Pages of this region that are resident - the figure wanted here.
+    pri_pages_resident: u32,
+    pri_pages_shared_now_private: u32,
+    pri_pages_swapped_out: u32,
+    pri_pages_dirtied: u32,
+    pri_ref_count: u32,
+    pri_shadow_depth: u32,
+    pri_share_mode: u32,
+    pri_private_pages_resident: u32,
+    pri_shared_pages_resident: u32,
+    pri_obj_id: u32,
+    pri_depth: u32,
+    /// Start of the region in the address space - what the walk advances by.
+    pri_address: u64,
+    /// The region's length in bytes.
+    pri_size: u64,
+}
+
+#[cfg(target_os = "macos")]
+impl Default for ProcRegionInfo {
+    fn default() -> Self {
+        // Hand-written: `[u8; 128]` had no `Default`, and now the struct is all
+        // scalars anyway - `mem::zeroed` is not needed and the crate denies
+        // `unsafe_code` outside the calls that genuinely need it.
+        Self {
+            pri_protection: 0,
+            pri_max_protection: 0,
+            pri_inheritance: 0,
+            pri_flags: 0,
+            pri_offset: 0,
+            pri_behavior: 0,
+            pri_user_wired_count: 0,
+            pri_user_tag: 0,
+            pri_pages_resident: 0,
+            pri_pages_shared_now_private: 0,
+            pri_pages_swapped_out: 0,
+            pri_pages_dirtied: 0,
+            pri_ref_count: 0,
+            pri_shadow_depth: 0,
+            pri_share_mode: 0,
+            pri_private_pages_resident: 0,
+            pri_shared_pages_resident: 0,
+            pri_obj_id: 0,
+            pri_depth: 0,
+            pri_address: 0,
+            pri_size: 0,
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+fn resident_of(map: &Mmap) -> usize {
+    // `PROC_PIDREGIONINFO` = 7: the region containing the given address.
+    use libc::{c_int, c_void, pid_t};
+    const PROC_PIDREGIONINFO: c_int = 7;
+    let pid = std::process::id() as pid_t;
+    let page = crate::page_size();
+    let page_u64 = page as u64;
+    // `u64` throughout: the region fields are `u64`, and a `usize` cursor would
+    // need a cast at every comparison on the 64-bit targets this runs on.
+    let start = map.as_ptr() as u64;
+    let end = start.saturating_add(map.len() as u64);
+    let mut cursor = start;
+    let mut total = 0usize;
+    let mut any = false;
+    while cursor < end {
+        let mut info = ProcRegionInfo::default();
+        // SAFETY: `info` is a local of exactly the size passed, and the call
+        // writes at most that many bytes into it.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                PROC_PIDREGIONINFO,
+                cursor,
+                &mut info as *mut _ as *mut c_void,
+                std::mem::size_of::<ProcRegionInfo>() as c_int,
+            )
+        };
+        if written <= 0 {
+            break;
+        }
+        // Advance to the **end of this region**. `pri_offset` is where the
+        // region starts inside its backing file, not an address, so a walk that
+        // advanced by it would jump somewhere unrelated and could revisit the
+        // same region; `pri_address`/`pri_size` are its place in the address
+        // space, which is what the cursor tracks.
+        total += info.pri_pages_resident as usize * page;
+        any = true;
+        let next = info
+            .pri_address
+            .saturating_add(info.pri_size)
+            .max(cursor.saturating_add(page_u64));
+        if next <= cursor {
+            break;
+        }
+        cursor = next;
+    }
+    if any {
+        total
+    } else {
+        // The walk failed (a sandbox without the entitlement). The mapping's
+        // length over-charges rather than under-charges, which is the safe
+        // direction for a reclaim decision.
+        map.len()
+    }
+}
+
+/// No per-region residency on Windows short of walking every page with
+/// `QueryWorkingSetEx`, so this reports **zero**.
+///
+/// An apportioned estimate (spread one process-wide figure by mapped length) was
+/// considered and rejected: the share a table gets is then an artefact of the
+/// split rather than something it holds, and a reclaim pass would rank tables by
+/// that. Reporting zero says "unknown" plainly, costs no code, and leaves the
+/// reclaim decision on the unsealed ledger - which is what that platform had
+/// before any of this.
+#[cfg(windows)]
+fn resident_of(_map: &Mmap) -> usize {
+    0
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+fn resident_of(_map: &Mmap) -> usize {
+    0
+}
+
+/// Every VMA's `(start, end, rss)` from `/proc/self/smaps`, parsed once.
+#[cfg(target_os = "linux")]
+fn lin_smaps_ranges() -> Option<Vec<(usize, usize, usize)>> {
+    use std::io::BufRead;
+    let file = std::fs::File::open("/proc/self/smaps").ok()?;
+    let reader = std::io::BufReader::new(file);
+    let mut out: Vec<(usize, usize, usize)> = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        if let Some((range, _)) = line.split_once(' ') {
+            if let Some((lo, hi)) = range.split_once('-') {
+                if let (Ok(lo), Ok(hi)) =
+                    (usize::from_str_radix(lo, 16), usize::from_str_radix(hi, 16))
+                {
+                    out.push((lo, hi, 0));
+                    continue;
+                }
+            }
+        }
+        if let Some(rest) = line.strip_prefix("Rss:") {
+            if let Some(last) = out.last_mut() {
+                last.2 = rest
+                    .split_whitespace()
+                    .next()
+                    .and_then(|kb| kb.parse::<usize>().ok())
+                    .unwrap_or(0)
+                    * 1024;
+            }
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Unmaps every idle mapping that belongs to `table`, returning the bytes
+/// released.
+///
+/// The per-table counterpart of [`unmap_idle_mappings`]: a reclaim pass that has
+/// picked its victim needs to give *that* table's address space back, not the
+/// process's. A mapping a reader holds is left alone.
+pub fn unmap_idle_of(table: u64) -> usize {
+    let Ok(mut registry) = REGISTRY.lock() else {
+        return 0;
+    };
+    let victims: Vec<ObjectKey> = registry
+        .entries
+        .iter()
+        .filter(|(_, entry)| entry.handles == 0 && entry.tables.iter().any(|(id, _)| *id == table))
+        .map(|(key, _)| *key)
+        .collect();
+    let mut bytes = 0usize;
+    let mut evicted = 0usize;
+    for key in victims {
+        if let Some(entry) = registry.entries.remove(&key) {
+            bytes += entry.bytes;
+            evicted += 1;
+            MAPPED_BYTES.fetch_sub(entry.bytes, Ordering::Relaxed);
+        }
+    }
+    if evicted > 0 {
+        MAPPINGS.fetch_sub(evicted, Ordering::Relaxed);
+        let live: std::collections::HashSet<ObjectKey> = registry.entries.keys().copied().collect();
+        registry.idle.retain(|key| live.contains(key));
+    }
+    bytes
+}
+
+/// `vm.max_map_count` as the kernel reports it, or `None` off Linux.
+///
+/// Exposed for diagnostics: a value below 262144 is worth a warning at startup
+/// (Elasticsearch asks for 1048576), because a wide scan over many blocks will
+/// otherwise hit `ENOMEM` and fail a query rather than slow it down.
+pub fn kernel_max_map_count() -> Option<usize> {
+    max_map_count()
+}
+
 /// Drops the resident pages of live mappings until `want` bytes have been
 /// released (all of them for [`usize::MAX`]), returning what was released.
 ///
-/// The pass walks [`REGISTRY`] - an in-memory vector - instead of the data
-/// directory, so it costs one `madvise` per mapping and no `open`/`stat` per
-/// file. Every index reader in the process goes through [`MappedFile`], so one
-/// call covers the block files, the SPANN chunks, the text segments and the
+/// The pass walks [`REGISTRY`] - an in-memory table - instead of the data
+/// directory, so it costs one `madvise` per object and no `open`/`stat` per
+/// file. Every reader in the process goes through [`MappedFile`], so one call
+/// covers the block files, the index chunks, the text segments and the
 /// secondary structures alike.
+///
+/// One `madvise` per **object**, not per handle: readers of one file now share
+/// a mapping, so a file read ten times is advised once. (Before the table was
+/// keyed by identity the same file could appear several times, and each copy
+/// was advised separately for the same pages.)
 ///
 /// Correct while readers hold a mapping: `MADV_DONTNEED` on a read-only mapping
 /// of an immutable file only drops clean pages, and the next access faults them
 /// back in.
 #[allow(unsafe_code)]
 pub fn release_mapped_pages(want: usize) -> usize {
-    let Ok(mut registry) = REGISTRY.lock() else {
+    let Ok(registry) = REGISTRY.lock() else {
         return 0;
     };
-    // Prune the owners that are gone. `MappedFile::drop` frees its slot itself,
-    // so a dead entry only survives a poisoned lock on that path; collecting it
-    // here keeps the table from keeping the hole forever. A pass is bounded by
-    // the target, not by the number of mappings: the caller is over its limit
-    // and does not need the whole address space re-read afterwards.
-    for slot in 0..registry.slots.len() {
-        let dead = registry.slots[slot]
-            .as_ref()
-            .is_some_and(|weak| weak.strong_count() == 0);
-        if dead {
-            registry.slots[slot] = None;
-            registry.free.push(slot);
-        }
-    }
-    let len = registry.slots.len();
-    if len == 0 {
+    if registry.entries.is_empty() {
         return 0;
     }
+    // Collect first, advise outside the lock: `madvise` on a large mapping is a
+    // syscall, and holding the table's lock across it would stall every reader
+    // that is opening a file. The `Arc`s keep each mapping alive while the lock
+    // is not held.
+    let maps: Vec<std::sync::Arc<Mmap>> = registry
+        .entries
+        .values()
+        .map(|entry| std::sync::Arc::clone(&entry.map))
+        .collect();
+    drop(registry);
+    let len = maps.len();
     // Start where the last pass stopped (see [`RELEASE_CURSOR`]) and wrap, so a
     // tree larger than one pass's target is covered over successive passes
     // instead of the same head being advised every second.
@@ -407,12 +1026,7 @@ pub fn release_mapped_pages(want: usize) -> usize {
         if released >= want {
             break;
         }
-        let Some(map) = registry.slots[(start + step) % len]
-            .as_ref()
-            .and_then(std::sync::Weak::upgrade)
-        else {
-            continue;
-        };
+        let map = &maps[(start + step) % len];
         #[cfg(unix)]
         {
             // SAFETY: the mapping is read-only over an immutable file (a
@@ -428,4 +1042,15 @@ pub fn release_mapped_pages(want: usize) -> usize {
         PAGES_RELEASED.fetch_add(map.len(), Ordering::Relaxed);
     }
     released
+}
+
+/// Unmaps every object no reader is holding, returning the bytes released.
+///
+/// The counterpart of [`release_mapped_pages`] one level up: that one keeps the
+/// mapping and drops its pages (cheap to undo, faults back in), this one gives
+/// the address space back. A reclaim pass that cannot get far enough reaches for
+/// it; ordinary steady-state reclaim should not, because the next read pays a
+/// fresh `mmap`.
+pub fn unmap_idle_mappings() -> usize {
+    unmap_idle()
 }

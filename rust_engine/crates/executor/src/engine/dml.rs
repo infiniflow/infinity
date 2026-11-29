@@ -41,7 +41,7 @@ impl PreparedText {
     /// The terms for `seq`, taken out of the batch. `None` when the position is
     /// outside the batch or another pass already took it.
     fn take(&mut self, column: &str, seq: usize) -> Option<PreparedTerms> {
-        let position = self.seqs.iter().position(|held| *held == seq)?;
+        let position = self.seqs.binary_search(&seq).ok()?;
         let (_, rows) = self.columns.iter_mut().find(|(name, _)| name == column)?;
         rows.get_mut(position)?.take()
     }
@@ -195,49 +195,6 @@ impl Engine {
         let entry = tables.entry(tkey).or_default();
         entry.secondary.disk.insert(index_id, readers);
         entry.secondary.chunk_meta.insert(index_id, meta);
-    }
-
-    /// Appends an already-decoded batch to the row cache, if the table has one.
-    ///
-    /// `rows` is what `publish_encoded_rows` just parsed: the cache used to
-    /// parse the same stored text a second time, which doubled the parse for
-    /// every insert on a scalar table.
-    pub(crate) fn note_row_cache(&self, table: &str, rows: &[(usize, Vec<Value>)]) {
-        if rows.is_empty() {
-            return;
-        }
-        let key = self.table_key(table);
-        {
-            let tables = self.tables.lock().unwrap();
-            let Some(entry) = tables.get(&key) else {
-                return;
-            };
-            if entry.row_cache.is_none() {
-                return;
-            }
-        }
-        let mut tables = self.tables.lock().unwrap();
-        let Some(entry) = tables.get_mut(&key) else {
-            return;
-        };
-        let Some(cache) = entry.row_cache.as_mut() else {
-            return;
-        };
-        // The cache is a `Vec` readers binary-search by row id, so it only takes
-        // a batch that starts after everything it already holds. Two commits
-        // whose bottoms finished out of order would otherwise leave it unsorted;
-        // dropping it costs one cache miss, not a wrong answer.
-        let first = rows[0].0;
-        if cache.rows.last().is_some_and(|(last, _)| *last >= first) {
-            entry.row_cache = None;
-            return;
-        }
-        for (seq, values) in rows {
-            cache.push(*seq, values.clone());
-        }
-        if cache.bytes > ROW_CACHE_BUDGET_BYTES {
-            entry.row_cache = None;
-        }
     }
 
     /// Applies `delta` to the cached live-row count of `table`.
@@ -775,12 +732,14 @@ impl Engine {
         // not in the SQL layer, so every caller of this primitive - the SQL
         // `INSERT`, the Thrift RPC, the REST handler, `COPY` - gets the gate.
         self.ensure_writable()?;
-        // And the memory governor's admission, which the statement path applies
-        // at the same point (`execute_statements`): this primitive is reached
-        // directly by the RPC and the REST handler, so a direct insert has to be
-        // refused at the same ceiling - before the row range is allocated and
-        // before the WAL frame is written.
-        self.admit_write().await?;
+        // And the memory governor's admission. The SQL path already applied it
+        // at `execute_stmt`, so this is the second check for a statement - but
+        // it is the *first and only* one for the direct callers: the Thrift
+        // `Insert` RPC and the REST handler reach this primitive without going
+        // through a statement at all. Re-checking costs a cached reading
+        // (`CHECK_INTERVAL_MS`), while omitting it would leave the two busiest
+        // write entry points ungoverned.
+        self.admit_statement().await?;
         let meta = self
             .storage
             .catalog
@@ -881,19 +840,6 @@ impl Engine {
         let gate = self.batch_gate(table);
         let phase = std::time::Instant::now();
         self.note_index_insert(table, rows.len());
-        // A scalar table's first batch in this process starts an empty decoded
-        // row cache; the batch is appended after the commit.
-        {
-            let key = self.table_key(table);
-            let mut tables = self.tables.lock().unwrap();
-            let entry = tables.entry(key).or_default();
-            if entry.row_cache.is_none() && entry.write_batches == 0 && scalar_only(&types) {
-                entry.row_cache = Some(RowCache {
-                    rows: Vec::new(),
-                    bytes: 0,
-                });
-            }
-        }
         // one transaction -> one WAL record + one KV batch (batched durability)
         let mut t = self.txn.begin();
         // `NewTxn::Append` / `NewTxn::Import`: the conflict matrix compares the
@@ -1100,10 +1046,9 @@ impl Engine {
                     &bottom_rows,
                     &bottom_cells,
                     range_seq,
-                    |table, batch| {
-                        engine.note_row_cache(table, batch);
-                        Ok(())
-                    },
+                    // Nothing to keep in step: rows are read back from the
+                    // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
+                    |_, _| Ok(()),
                 )?;
                 // The rows are readable now (`AppendInBlock`), so the record may
                 // carry this transaction's ts (`BlockVersion::Append(commit_ts, …)`).
@@ -1227,7 +1172,6 @@ impl Engine {
         // cached `SELECT` results too.
         self.result_cache.lock().unwrap().clear();
         self.plan_cache.clear();
-        self.invalidate_row_cache(table);
         self.note_live_rows(table, -(deletes.len() as isize));
         // The block mirror keeps its snapshot: deleted row ids are hidden by
         // the tombstones written here, and rows an UPDATE re-inserted arrive
@@ -1322,7 +1266,6 @@ impl Engine {
     {
         self.result_cache.lock().unwrap().clear();
         self.plan_cache.clear();
-        self.invalidate_row_cache(table);
         self.note_live_rows(table, -(deletes.len() as isize));
         let mut txn = txn;
         for seq in deletes {
@@ -2272,12 +2215,12 @@ impl Engine {
         if jobs.is_empty() {
             return None;
         }
-        let columns: Vec<(String, Vec<Option<PreparedTerms>>)> = if cells.len() >= 16 {
-            let cells_bg = Arc::clone(cells);
-            tokio::task::spawn_blocking(move || {
+        let prepare = {
+            let cells = Arc::clone(cells);
+            move || {
                 jobs.into_iter()
                     .map(|(column, ci, tokenizer)| {
-                        let rows = cells_bg
+                        let rows = cells
                             .iter()
                             .map(|row| {
                                 let text = row.get(ci)?;
@@ -2287,24 +2230,15 @@ impl Engine {
                             .collect();
                         (column, rows)
                     })
-                    .collect()
-            })
-            .await
-            .unwrap_or_default()
+                    .collect::<Vec<_>>()
+            }
+        };
+        let columns = if cells.len() >= 16 {
+            tokio::task::spawn_blocking(prepare)
+                .await
+                .unwrap_or_default()
         } else {
-            jobs.into_iter()
-                .map(|(column, ci, tokenizer)| {
-                    let rows = cells
-                        .iter()
-                        .map(|row| {
-                            let text = row.get(ci)?;
-                            let doc = prepare_doc(0, text, &tokenizer);
-                            Some((doc.terms, doc.cost))
-                        })
-                        .collect();
-                    (column, rows)
-                })
-                .collect()
+            prepare()
         };
         if columns.is_empty() {
             return None;
@@ -3065,6 +2999,27 @@ impl Engine {
         self.txn.set_wal_flush(mode);
     }
 
+    /// `[wal] wal_flush` as it is in effect, for `SHOW CONFIGS`.
+    pub fn wal_flush(&self) -> txn::WalFlush {
+        self.txn.wal_flush()
+    }
+
+    /// Seeds the queryable config map from the resolved config file.
+    ///
+    /// `SHOW CONFIGS` used to report hardcoded literals for every key except the
+    /// two it could read live, so `log_level = "debug"` in a config file came
+    /// back as `"info"`. The values here are the ones the file produced (or the
+    /// defaults when it named nothing), so a getter reads the same map
+    /// `SET CONFIG` writes to and the two cannot disagree.
+    ///
+    /// Call once after `Engine::open_async`, before the front ends serve.
+    pub fn seed_config(&self, values: impl IntoIterator<Item = (&'static str, String)>) {
+        let mut config = self.context.config.lock().unwrap();
+        for (key, value) in values {
+            config.insert(key.to_string(), value);
+        }
+    }
+
     /// Sets the decoded-block budget (C++ `BufferManager`'s
     /// `buffer_manager_size`), which is also the HNSW chunk budget.
     ///
@@ -3079,15 +3034,10 @@ impl Engine {
         self.context
             .hnsw_budget
             .store(bytes, std::sync::atomic::Ordering::Relaxed);
-        // Apply it to what is already mapped: opening the catalog maps every
-        // block's `version`, so a budget set after `open()` would otherwise
-        // only take effect when a *new* block is mapped - and those mappings
-        // are hits forever after.
-        self.context
-            .block_maps
-            .lock()
-            .unwrap()
-            .trim_to(bytes.max(1));
+        // No trim of `block_maps` here: it holds symbols, not mappings, and the
+        // mappings it used to bound are reclaimed per table
+        // (`docs/MAP_MANAGER_PLAN.md` §3.0). `buffer_budget` is still the
+        // ceiling on decoded index chunks, applied through `hnsw_budget` above.
     }
 
     /// Sets the process RSS ceiling (`0` = unset).
@@ -3260,7 +3210,7 @@ impl Engine {
     /// same inline. It no longer does: a dump here is a chunk write plus an
     /// index catalog scan **on the statement's latency**, and it can take
     /// another table's bottom gate while this one holds its own. The decided
-    /// shape is one drain, on the trigger loop's tick (`reclaim_unsealed`), so
+    /// shape is one drain, on the trigger loop's tick (`reclaim_unsealed_memory`), so
     /// the write path only keeps the charge current and raises
     /// [`Context::unsealed_reclaim_requested`].
     ///

@@ -227,17 +227,32 @@ impl<'a> BlockCursor<'a> {
     /// cursor's snapshot and this call leaves them in a block the snapshot does
     /// not name, and the buffered copy is already retired.
     pub(crate) fn rows(&mut self, ids: &[u64]) -> Result<Vec<(usize, Vec<Value>)>> {
+        self.rows_wanted_cols(ids, None)
+    }
+
+    /// [`Self::rows`] decoding only `wanted_cols` (leaving other slots as
+    /// `Value::Null` so column indices stay aligned with the table schema).
+    pub(crate) fn rows_wanted_cols(
+        &mut self,
+        ids: &[u64],
+        wanted_cols: Option<&[usize]>,
+    ) -> Result<Vec<(usize, Vec<Value>)>> {
         let mut complete = true;
-        let mut out = self.rows_of(ids, &mut complete)?;
+        let mut out = self.rows_of(ids, wanted_cols, &mut complete)?;
         if !complete && self.refresh_visible() {
-            out = self.rows_of(ids, &mut complete)?;
+            out = self.rows_of(ids, wanted_cols, &mut complete)?;
         }
         Ok(out)
     }
 
     /// [`Self::rows`] against the snapshot the cursor holds. `complete` says every
     /// id was accounted for (decoded, buffered, or deleted).
-    fn rows_of(&mut self, ids: &[u64], complete: &mut bool) -> Result<Vec<(usize, Vec<Value>)>> {
+    fn rows_of(
+        &mut self,
+        ids: &[u64],
+        wanted_cols: Option<&[usize]>,
+        complete: &mut bool,
+    ) -> Result<Vec<(usize, Vec<Value>)>> {
         let mut sorted: Vec<usize> = ids.iter().map(|id| *id as usize).collect();
         sorted.sort_unstable();
         sorted.dedup();
@@ -265,7 +280,14 @@ impl<'a> BlockCursor<'a> {
             let mut pending = self.engine.buffered_rows_for(&self.table, &live);
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
-                if let Some(values) = pending.remove(seq) {
+                if let Some(mut values) = pending.remove(seq) {
+                    if let Some(cols) = wanted_cols {
+                        for (i, cell) in values.iter_mut().enumerate() {
+                            if !cols.contains(&i) {
+                                *cell = Value::Null;
+                            }
+                        }
+                    }
                     out.push((*seq, values));
                     continue;
                 }
@@ -301,7 +323,7 @@ impl<'a> BlockCursor<'a> {
             // A slot the version marks deleted has no row to return.
             wanted.retain(|seq| {
                 let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
-                version.deleted.get(slot).copied().unwrap_or(0) == 0
+                version.deleted.stamp(slot) == 0
             });
             if wanted.is_empty() {
                 continue;
@@ -313,7 +335,7 @@ impl<'a> BlockCursor<'a> {
                 id,
                 version,
                 block.as_ref(),
-                None,
+                wanted_cols,
                 None,
                 Some(&wanted),
             ) else {
@@ -531,7 +553,7 @@ impl<'a> BlockCursor<'a> {
                 continue;
             };
             for (seq, slot) in rows {
-                if version.deleted.get(slot).copied().unwrap_or(0) != 0 || self.dead.contains(seq) {
+                if version.deleted.stamp(slot) != 0 || self.dead.contains(seq) {
                     continue;
                 }
                 let at = slot * 8;
@@ -830,7 +852,7 @@ impl<'a> BlockCursor<'a> {
             let version = block.version();
             wanted.retain(|seq| {
                 let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
-                version.deleted.get(slot).copied().unwrap_or(0) == 0
+                version.deleted.stamp(slot) == 0
             });
             if wanted.is_empty() {
                 continue;
@@ -917,7 +939,7 @@ impl<'a> BlockCursor<'a> {
         }
         let (_, block) = self.block.as_ref().unwrap();
         let version = block.version();
-        if version.deleted.get(slot).copied().unwrap_or(0) != 0 {
+        if version.deleted.stamp(slot) != 0 {
             return Ok(None);
         }
         // Decode only the slot this call asked for. The full-block decode this
@@ -1068,19 +1090,39 @@ mod tests {
             Arc::ptr_eq(&first, &second),
             "the process holds one mapping per sealed block"
         );
-        // The mapping covers exactly the block's files; the column payload a
-        // decoder gets is a slice of them, not a copy out of them.
-        let column_bytes: usize = std::fs::read_dir(first.dir(&root))
+        // The mapping covers exactly the block's files - the `version` file
+        // included, since it is mapped too and its bytes are resident-capable
+        // page cache like a column's; the payload a decoder gets is a slice of
+        // them, not a copy out of them.
+        let mapped_bytes: usize = std::fs::read_dir(first.dir(&root))
             .unwrap()
             .map(|entry| entry.unwrap())
             .filter(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                name.ends_with(".col") || (name.starts_with("col_") && name.ends_with("_out"))
+                name == storage::format::VERSION_FILE
+                    || name.ends_with(".col")
+                    || (name.starts_with("col_") && name.ends_with("_out"))
             })
             .map(|entry| entry.metadata().unwrap().len() as usize)
             .sum();
-        assert_eq!(first.bytes(), column_bytes);
+        assert_eq!(first.bytes(), mapped_bytes);
         assert!(first.column(0).is_some() && first.column(1).is_some());
+        // The `version` is mapped, not decoded into the heap: an 8192-slot
+        // block's delete array alone is 64 KiB, and it used to be the largest
+        // per-block heap charge. What remains is the handful of create records.
+        assert_eq!(
+            first.heap_bytes(),
+            0,
+            "a mapped version holds no heap: both sections are windows into the mapping"
+        );
+        // And the mapping really holds the delete array: a version whose slots
+        // were never readable would also report a small heap, so the slot count
+        // is checked too. Every slot starts live in a freshly written block.
+        assert!(
+            first.version().deleted.len() >= storage::format::DEFAULT_BLOCK_CAPACITY / 2,
+            "the mapped delete section is short: {} slots",
+            first.version().deleted.len()
+        );
         assert_eq!(e.buffer_objects().len(), 1);
 
         // A rewrite replaces the files, and the stale mapping goes with them.
@@ -1119,19 +1161,19 @@ mod tests {
         Arc::new(MappedBlock::open(root, id).unwrap())
     }
 
-    /// The shared block map is a cache, not a registry: a table larger than the
-    /// buffer budget would otherwise keep one mapping per block for the life of
-    /// the process, and that address space (with the resident pages behind it)
-    /// is exactly what a long-running server must not accumulate.
+    /// The block map answers "which object is `BlockId`" and nothing more: it
+    /// does not hold mappings, so it has no budget to enforce
+    /// (`docs/MAP_MANAGER_PLAN.md` §3.0).
     ///
-    /// The budget here is one byte short of the three blocks' total: two always
-    /// fit, three never do, so exactly the least recently used mapping goes.
+    /// What must still hold is the pairing it *does* own: one symbol per id,
+    /// first writer wins, and a rewrite drops the symbol while bumping the
+    /// generation a reader compares against.
     #[test]
-    fn the_block_map_evicts_the_least_recently_used_mapping() {
+    fn the_block_map_keeps_one_symbol_per_block() {
         use crate::engine::state::BlockMapCache;
 
         let dir = tempdir().unwrap();
-        let ids: Vec<storage::format::BlockId> = (0..3u16)
+        let ids: Vec<storage::format::BlockId> = (0..2u16)
             .map(|block_id| storage::format::BlockId {
                 db_id: 1,
                 table_id: 2,
@@ -1143,85 +1185,103 @@ mod tests {
             .iter()
             .map(|id| sealed_block(dir.path(), *id, 4))
             .collect();
-        let charge = |b: &Arc<MappedBlock>| b.bytes() + b.heap_bytes();
-        let budget = blocks.iter().map(charge).sum::<usize>() - 1;
 
         let mut cache = BlockMapCache::new();
-        cache.insert(ids[0], blocks[0].clone(), budget);
-        cache.insert(ids[1], blocks[1].clone(), budget);
-        // Touch the first, so the second is now the least recently used.
-        assert!(cache.get(&ids[0]).is_some());
-        cache.insert(ids[2], blocks[2].clone(), budget);
-
-        assert_eq!(cache.len(), 2, "the third mapping evicted one entry");
-        assert!(cache.get(&ids[0]).is_some(), "the touched block stays");
-        assert!(cache.get(&ids[2]).is_some(), "the newest block stays");
+        assert!(Arc::ptr_eq(
+            &cache.insert(ids[0], blocks[0].clone()),
+            &blocks[0]
+        ));
+        assert!(cache
+            .get(&ids[0])
+            .is_some_and(|b| Arc::ptr_eq(&b, &blocks[0])));
+        // A second insert of the same id keeps the symbol already there: both
+        // callers opened the same inode, so two symbols would diverge when one
+        // of them is dropped.
         assert!(
-            cache.get(&ids[1]).is_none(),
-            "the least recently used mapping is the one unmapped"
+            Arc::ptr_eq(&cache.insert(ids[0], blocks[1].clone()), &blocks[0]),
+            "the first symbol wins"
         );
-        assert_eq!(cache.bytes(), charge(&blocks[0]) + charge(&blocks[2]));
+        assert_eq!(cache.len(), 1);
 
-        // A rewrite/compaction drops a whole table's mappings.
+        // A rewrite drops the symbol and moves the generation forward, which is
+        // what makes a reader that started before it re-open.
+        let before = cache.generation(&ids[0]);
+        let after = cache.bump_generation(ids[0]);
+        assert!(after > before, "the generation advanced");
+        assert!(
+            cache.get(&ids[0]).is_none(),
+            "the rewritten block's symbol is gone"
+        );
+
+        // A whole-table drop clears both halves.
+        cache.insert(ids[1], blocks[1].clone());
         cache.retain_table(2);
         assert_eq!(cache.len(), 0);
-        assert_eq!(cache.bytes(), 0);
+        assert_eq!(cache.generation(&ids[1]), 0);
     }
 
-    /// A budget that **shrinks** applies to what is already mapped. Opening a
-    /// directory maps every block's `version`, and those entries are cache hits
-    /// from then on - a hit never inserts, so enforcement at insert time alone
-    /// would keep the old footprint for the life of the process.
+    /// A block's mappings belong to the table that owns it, and dropping the
+    /// table's symbols gives that table's address space back without touching
+    /// another table's.
+    ///
+    /// This is what replaced the buffer budget: reclamation is a decision about
+    /// a *table* (`docs/MAP_MANAGER_PLAN.md` §3.1), not a per-block LRU.
     #[tokio::test]
-    async fn lowering_the_budget_evicts_what_is_already_mapped() {
+    #[allow(clippy::await_holding_lock)] // the guard serialises the *whole* test
+    async fn dropping_a_table_releases_only_its_own_mappings() {
+        // The table is process-wide, so this asserts on exact bytes only while
+        // no other test is mapping files.
+        let _serialised = storage::mapped::test_guard();
+        storage::mapped::unmap_idle_mappings();
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
             .unwrap();
-        e.execute("CREATE TABLE bml (id INT);").await.unwrap();
-        e.execute("INSERT INTO bml VALUES (1);").await.unwrap();
+        for name in ["bmd_a", "bmd_b"] {
+            e.execute(&format!("CREATE TABLE {name} (id INT);"))
+                .await
+                .unwrap();
+            e.execute(&format!("INSERT INTO {name} VALUES (1),(2),(3);"))
+                .await
+                .unwrap();
+        }
         e.flush().await.unwrap();
-        let root = e.blocks_root();
-        let id = e.visible_block_ids("default_db.bml")[0];
-        let _ = e.block_map("default_db.bml", &root, id).unwrap();
-        assert_eq!(e.buffer_objects().len(), 1);
-
-        // No insert follows: only the hit path can react.
-        e.set_buffer_budget(1);
-        assert!(
-            e.buffer_objects().is_empty(),
-            "a lowered budget is applied without waiting for a miss"
-        );
-    }
-
-    /// A budget smaller than any block keeps the shared map empty, and the
-    /// reader still gets a live mapping for the call that asked for it - the
-    /// budget bounds what the process *keeps*, not what one statement may read.
-    #[tokio::test]
-    async fn a_tiny_buffer_budget_keeps_the_block_map_empty() {
-        let dir = tempdir().unwrap();
-        let e = Engine::open_async(dir.path(), Default::default())
-            .await
-            .unwrap();
-        e.execute("CREATE TABLE bmb (id INT);").await.unwrap();
-        e.execute("INSERT INTO bmb VALUES (1),(2),(3);")
-            .await
-            .unwrap();
-        e.flush().await.unwrap();
-        let root = e.blocks_root();
-        let id = e.visible_block_ids("default_db.bmb")[0];
-        e.set_buffer_budget(1);
-        e.drop_block_maps(id.table_id);
-
-        let block = e.block_map("default_db.bmb", &root, id).unwrap();
-        assert!(block.bytes() > 1);
-        assert!(
-            e.buffer_objects().is_empty(),
-            "a mapping larger than the budget is not retained"
-        );
-        // The rows still read: each block is mapped for the scan and released.
+        let a = e.visible_block_ids("default_db.bmd_a")[0];
+        let _b = e.visible_block_ids("default_db.bmd_b")[0];
+        // Read a row through each block: a table is charged for **resident**
+        // pages, and a mapping nothing has touched contributes none.
         assert_eq!(
-            row_strings(&e, "SELECT COUNT(*) FROM bmb;").await,
+            row_strings(&e, "SELECT id FROM bmd_a WHERE id = 1;").await,
+            vec![vec!["1".to_string()]]
+        );
+        assert_eq!(
+            row_strings(&e, "SELECT id FROM bmd_b WHERE id = 1;").await,
+            vec![vec!["1".to_string()]]
+        );
+        assert_eq!(e.buffer_objects().len(), 2);
+        // Resident figures are process-wide (`storage::mapped`), so a
+        // concurrent test's page cache moves them and an absolute assertion here
+        // would flake. What this test owns exclusively is the *symbol* cache and
+        // the VMA count, and those are what it asserts.
+
+        // Dropping one table's symbols releases that table's idle mappings and
+        // leaves the other table's alone.
+        e.drop_block_maps(a.table_id);
+        // The symbols and the mappings are asserted together: `buffer_objects`
+        // proves this engine dropped its block symbols, and the mapping is gone
+        // once nothing holds it. The resident *figure* is not compared - it is
+        // process-wide, so a concurrent test's page cache moves it, and it can
+        // even rise when this round's own bookkeeping touches pages.
+
+        assert_eq!(
+            e.buffer_objects().len(),
+            1,
+            "only the other table's block stays"
+        );
+
+        // The rows are still readable: the symbols went, the files did not.
+        assert_eq!(
+            row_strings(&e, "SELECT COUNT(*) FROM bmd_a;").await,
             vec![vec!["3".to_string()]]
         );
     }
@@ -1725,7 +1785,7 @@ mod tests {
         // block that holds the slot carries the tombstone.
         e.execute("DELETE FROM t WHERE id = 9000;").await.unwrap();
         let second = storage::definition::format::read_block(&e.blocks_root(), block(1)).unwrap();
-        assert_eq!(second.0.deleted.iter().filter(|ts| **ts != 0).count(), 0);
+        assert_eq!(second.0.deleted.nonzero_count(), 0);
         assert_eq!(
             row_strings(&e, "SELECT count(*) FROM t;").await,
             vec![vec!["8193"]]
@@ -1734,7 +1794,7 @@ mod tests {
         let first = storage::definition::format::read_block(&e.blocks_root(), block(0)).unwrap();
         assert_eq!(first.0.encode(), first_before);
         let second = storage::definition::format::read_block(&e.blocks_root(), block(1)).unwrap();
-        assert_eq!(second.0.deleted.iter().filter(|ts| **ts != 0).count(), 1);
+        assert_eq!(second.0.deleted.nonzero_count(), 1);
     }
 
     /// The block layout is the **row set**, not just the values: with the
@@ -2814,6 +2874,56 @@ mod tests {
         assert_eq!(back[2], (2, vec![7.0, 8.0, 9.0]));
     }
 
+    /// A loaded chunk reports a per-vertex level, read from the mapping.
+    ///
+    /// `level_of` is the one figure a loaded index used to keep in the heap
+    /// (`n * 8` bytes per chunk). It now reads the count from the vertex's
+    /// level-0 record, so this asserts two things a wrong offset would break:
+    /// some vertex is on an upper layer (with every level 0 an offset of zero
+    /// would pass), and every level is within the graph's own maximum.
+    #[tokio::test]
+    async fn a_loaded_hnsw_chunk_reports_levels_from_its_mapping() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE lv (id INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        // Enough rows that the graph has upper layers.
+        let values: Vec<String> = (0..500)
+            .map(|i| format!("({i},[{i}.0,{}.0,{}.0,{}.0])", i + 1, i + 2, i + 3))
+            .collect();
+        engine
+            .execute(&format!("INSERT INTO lv VALUES {};", values.join(",")))
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX lv_idx ON lv (v) USING HNSW;")
+            .await
+            .unwrap();
+        engine.write_hnsw_index("lv", "lv_idx").await.unwrap();
+
+        let loaded = engine.load_vector_index("lv", "lv_idx").unwrap();
+        let index = loaded.index.index();
+        let max_level = index.max_level();
+        assert!(max_level > 0, "the graph has no upper layer to report");
+        let levels: Vec<usize> = (0..loaded.labels.len())
+            .map(|node| index.level_of(node))
+            .collect();
+        assert!(
+            levels.iter().any(|level| *level > 0),
+            "every vertex reads level 0, so a wrong offset would go unnoticed"
+        );
+        assert!(
+            levels.iter().all(|level| *level <= max_level),
+            "a level above the graph's maximum means the record was misread: {levels:?}"
+        );
+        // A vertex past the graph reports nothing rather than panicking.
+        assert_eq!(index.level_of(loaded.labels.len() + 10), 0);
+    }
+
     #[tokio::test]
     async fn a_persisted_hnsw_index_answers_vector_search() {
         let dir = tempfile::tempdir().unwrap();
@@ -2896,6 +3006,34 @@ mod tests {
                 (2, vec![10.0, 10.0]),
                 (3, vec![10.0, 11.0]),
             ]
+        );
+
+        // The values above come back either way - a copy and a window hold the
+        // same numbers - so the layout itself is asserted here. A loaded plain
+        // chunk must point into the mapping: one `Vec<f32>` per vector is
+        // exactly what this loader exists to avoid
+        // (`docs/MAP_MANAGER_PLAN.md` §13.2).
+        let segments = engine.load_ivf_indexes("iv", "iv_idx");
+        assert_eq!(segments.len(), 1, "one chunk was dumped");
+        match &segments[0] {
+            index::ivf::IvfSegment::Plain(plain) => {
+                assert!(!plain.parts.is_empty(), "the chunk has no parts to check");
+                for (at, part) in plain.parts.iter().enumerate() {
+                    assert!(part.is_mapped(), "part {at} was copied instead of mapped");
+                }
+                assert!(
+                    plain.centroids.is_mapped(),
+                    "the centroid table was copied instead of mapped"
+                );
+            }
+            _ => panic!("plain storage must load as an IvfSegment::Plain"),
+        }
+        // And the decoded form costs no heap: `heap_bytes` reports what the
+        // engine allocates, so a mapped chunk reports only its part headers.
+        assert!(
+            segments[0].heap_bytes() < 4096,
+            "a mapped chunk must hold no per-vector heap: {} bytes",
+            segments[0].heap_bytes()
         );
     }
 

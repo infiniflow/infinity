@@ -248,6 +248,52 @@ fn is_id_ordered(rows: &[(usize, Vec<Value>)]) -> bool {
 /// the index, and the row each document came from (in document order).
 type PlaidChunkBuild = (u32, usize, PlaidIndex, Vec<u64>);
 
+/// What a document walk asks for after handing one document to its callback.
+///
+/// [`Engine::for_each_tensor_doc`] calls the callback with a document borrowed
+/// from the block it fetched, so the callback cannot await. `Pause` is how it
+/// asks the walk to stop *after* that borrow ends, so the caller can run
+/// blocking work on what it accumulated and then resume from where the walk
+/// stopped.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum DocStep {
+    /// Keep walking.
+    Continue,
+    /// Stop before the next document; the walk reports where it stopped.
+    Pause,
+}
+
+/// How a document walk ended, so a paused walk can be resumed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WalkEnd {
+    /// Every document was visited.
+    Finished,
+    /// `DocStep::Pause` was returned; the walk can continue from the cursor.
+    Paused(WalkCursor),
+}
+
+/// Where a paused walk stopped: enough to resume without re-visiting the
+/// documents before it.
+///
+/// Three numbers, and all three are needed:
+///
+/// - `block` indexes into the block list the walk was built from. A value equal
+///   to the list's length means the walk had left the blocks and was draining
+///   the pending-row buffer.
+/// - `within` is the position inside that block's own iteration - the live-slot
+///   list for an `f32` column, the decoded cells for a rendered one, the row
+///   index for the pending buffer. Without it a resumed walk restarts at the
+///   block's first document and delivers everything before the pause again,
+///   which is how an earlier version looped for ever.
+/// - `seen` is how many documents the `skip` accounting had passed before the
+///   one that paused, so a resumed walk neither re-counts nor skips.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WalkCursor {
+    pub block: usize,
+    pub within: usize,
+    pub seen: usize,
+}
+
 /// The stored text form of a column default: the same value `AddColumnsData`
 impl Engine {
     /// Root of the C++-format block mirror. The C++ engine keeps the table
@@ -585,6 +631,47 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// One block's fast rough filter, read out of the block and never written
+    /// back.
+    ///
+    /// A segment sealed by a write owes every one of its blocks a
+    /// `blk|…|fast_rough_filter`, but a block the write did not touch has no
+    /// reason to be re-encoded for it: the filter is a fold over the block's
+    /// values, so reading them is enough. This is the port of the reference's
+    /// `BuildFastRoughFilterTask::ExecuteOnNewSealedSegment`, which walks the
+    /// segment's blocks through `NewCatalog::GetColumnVector(..., kReadOnly, …)`
+    /// and writes only the filter records.
+    ///
+    /// `None` when the block cannot be mapped or decoded; the caller then leaves
+    /// that block without a record, which the prefilter reads as "cannot prune"
+    /// - the same answer a filter that was never built gives.
+    fn block_filters_read_only(
+        &self,
+        table: &str,
+        meta: &catalog::TableMeta,
+        types: &[i32],
+        id: BlockId,
+    ) -> Option<crate::fast_rough_filter::Filters> {
+        let root = self.blocks_root();
+        let block = self.block_map(table, &root, id).ok()?;
+        let rows = Self::decode_rows_of_values(
+            &meta.ids,
+            &meta.types,
+            types,
+            id,
+            block.version(),
+            block.as_ref(),
+            None,
+            None,
+            None,
+        )?;
+        let mut filters = crate::fast_rough_filter::Filters::new(&meta.types);
+        for (_, cells) in &rows {
+            filters.add_row(cells);
+        }
+        Some(filters)
     }
 
     /// `full` rewrites every block; otherwise only the blocks this commit
@@ -974,13 +1061,23 @@ impl Engine {
                 || seg_rows_total as usize == Self::SEGMENT_ROW_CAPACITY;
             // A segment that is sealed by *this* write needs the prefilter of
             // every one of its blocks (`ExecuteOnNewSealedSegment` walks the
-            // whole segment), so that write falls back to rewriting the
-            // segment. "Sealed by this write" is the segment-level record
-            // being absent: a segment sealed by an import may have had its
-            // first blocks mirrored by an earlier checkpoint, and if this write
-            // only touches the last one, the incremental path would leave those
-            // blocks without a `blk|…|fast_rough_filter` record the reference
+            // whole segment), and a segment sealed by an import may have had its
+            // first blocks mirrored by an earlier checkpoint - so this write
+            // owes those blocks a `blk|…|fast_rough_filter` record the reference
             // has.
+            //
+            // What it does **not** owe them is a re-encode. The reference reads
+            // each block back (`NewCatalog::GetColumnVector(..., kReadOnly, …)`
+            // in `BuildFastRoughFilterTask::ExecuteOnNewSealedSegment`) and never
+            // writes a column file a second time. Forcing the incremental path
+            // off here made a sealing write rewrite every block of the segment -
+            // for an `INSERT` that fills a segment, 838 rows of blocks re-encoded
+            // to add one row, and a full second pass over the segment's bytes.
+            //
+            // So the incremental path stays on, and the filter half is what the
+            // seal adds: the block arm below folds an untouched block's bounds
+            // into the segment's, reading them from the block instead of
+            // re-encoding it.
             let last_block = block_count.saturating_sub(1) as u16;
             let already_recorded = self
                 .storage
@@ -992,8 +1089,16 @@ impl Engine {
                 )?
                 .is_some();
             let seals_now = sealed && !already_recorded;
+            // The whole-segment rewrite retires here. A segment sealed **now**
+            // still keeps the incremental path: the seal is a filter record, not
+            // a rewrite. The remaining term is the one case that genuinely needs
+            // the whole segment re-encoded - a segment that is *already* sealed
+            // and whose last block this write touches: the reference's
+            // `CommitBottomAppend` rebuilds the segment filter from every block
+            // when its tail moves, and the block arm alone would leave the
+            // segment-level min/max stale.
             let seg_partial =
-                partial && !seals_now && !(sealed && touched.contains(&(segment_id, last_block)));
+                partial && !(sealed && !seals_now && touched.contains(&(segment_id, last_block)));
             // The segment's block records are **not** swept here. Deleting them
             // before the rewrite republishes them leaves a window in which the
             // table has a segment and no blocks, and a concurrent query reads
@@ -1040,6 +1145,55 @@ impl Engine {
                         .unwrap_or(CPP_MIRROR_TS);
                     if block_index == 0 {
                         seg_create_ts = ts;
+                    }
+                    // A segment sealed by *this* write owes every block a
+                    // `blk|…|fast_rough_filter` record, and owes the segment
+                    // filter the fold over all of them. Neither needs the block
+                    // re-encoded: the record is a fold over the block's values,
+                    // so reading them - exactly what
+                    // `ExecuteOnNewSealedSegment` does through
+                    // `GetColumnVector(..., kReadOnly, …)` - produces the same
+                    // bounds. A block written before an earlier seal already
+                    // carries a record; that one is reused, since a block's
+                    // contents never change once written.
+                    if seals_now && sealed && !seg_filters.tracks_nothing() {
+                        let block_id = BlockId {
+                            db_id,
+                            table_id: meta.id,
+                            segment_id,
+                            block_id: block_index as u16,
+                        };
+                        let key = format!(
+                            "blk|{}|{}|{}|{}|fast_rough_filter",
+                            db_id, meta.id, segment_id, block_index
+                        );
+                        let existing = self
+                            .storage
+                            .catalog
+                            .store()
+                            .get(key.as_bytes())?
+                            .and_then(|record| crate::fast_rough_filter::Filters::decode(&record));
+                        let filters = match existing {
+                            Some(filters) => Some(filters),
+                            None => {
+                                let build_time = seg_create_ts.saturating_sub(1);
+                                self.block_filters_read_only(&table, &encode_meta, &types, block_id)
+                                    .inspect(|filters| {
+                                        let _ = self
+                                            .storage
+                                            .catalog
+                                            .store()
+                                            .put(key.as_bytes(), &filters.encode(build_time));
+                                    })
+                            }
+                        };
+                        // A block whose bytes cannot be read keeps no record; the
+                        // prefilter then answers "cannot prune" for it, which is
+                        // the same answer a missing record already gives. It must
+                        // still be published as a block, so this does not `continue`.
+                        if let Some(filters) = filters {
+                            seg_filters.merge(&filters);
+                        }
                     }
                     blocks.push(BlockRecord {
                         block_id: block_index as u16,
@@ -1372,7 +1526,14 @@ impl Engine {
             } else {
                 UNCOMMIT_TS
             };
-            if !seg_partial && sealed && seg_create_ts != CPP_MIRROR_TS {
+            // The segment filter is the record the seal exists to publish, so it
+            // is written whenever this write seals an unsealed segment - not only
+            // when the whole segment was re-encoded. `seg_filters` was folded
+            // from the blocks this write encoded and, for the untouched ones,
+            // from their own `blk|…|fast_rough_filter` records (the block arm
+            // above), which is the same answer `ExecuteOnNewSealedSegment` gets
+            // by reading those blocks.
+            if sealed && seg_create_ts != CPP_MIRROR_TS && (seals_now || !seg_partial) {
                 let _ = self.storage.catalog.store().put(
                     format!("seg|{}|{}|{}|fast_rough_filter", db_id, meta.id, segment_id)
                         .as_bytes(),
@@ -3404,7 +3565,7 @@ impl Engine {
                 .map(|c| c.cumulative_row_count.max(0) as usize)
                 .unwrap_or(0);
             let mut seen = 0u64;
-            for create in &version.created {
+            for create in version.created.iter() {
                 let cumulative = create.cumulative_row_count.max(0) as u64;
                 let added = cumulative.saturating_sub(seen);
                 seen = cumulative;
@@ -3423,13 +3584,14 @@ impl Engine {
             // home, so nothing is written back to a row store.
             let base =
                 ((id.segment_id as usize) << 32) | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY);
-            for (slot, ts) in version.deleted.iter().enumerate().take(row_count) {
-                if *ts == 0 {
+            for slot in 0..row_count.min(version.deleted.len()) {
+                let ts = version.deleted.stamp(slot);
+                if ts == 0 {
                     continue;
                 }
                 deletes.push((base + slot) as u64);
-                delete_ts.push(*ts);
-                newest = newest.max(*ts);
+                delete_ts.push(ts);
+                newest = newest.max(ts);
             }
         }
         // The journals are not written anywhere: they are derived from the same
@@ -4077,7 +4239,7 @@ impl Engine {
         if slot >= Self::visible_rows_of(version) {
             return false;
         }
-        version.deleted.get(slot).copied().unwrap_or(0) == 0
+        version.deleted.stamp(slot) == 0
     }
 
     /// Whether `seq` is in the table's append buffer. Scans it in place - no
@@ -4163,11 +4325,14 @@ impl Engine {
                 id.segment_id,
                 id.block_id,
             ));
-        BlockVersionFile::decode(
-            &storage::chunk_store::read_file(dir.join(storage::definition::format::VERSION_FILE))
-                .ok()?,
-        )
-        .ok()
+        // Mapped like every other block file: the delete section is 64 KiB per
+        // block, and this is called per block by the scans that walk a table.
+        let map =
+            storage::mapped::MappedFile::open(dir.join(storage::definition::format::VERSION_FILE))
+                .ok()?;
+        let backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> = std::sync::Arc::new(map);
+        BlockVersionFile::decode_mapped(backing.as_ref().as_ref(), std::sync::Arc::clone(&backing))
+            .ok()
     }
 
     /// The rows a block's `version` makes visible: its created rows minus the
@@ -4175,10 +4340,13 @@ impl Engine {
     /// How many rows of `version` exist at `read_ts` (`cumulative_row_count` of
     /// the newest `create` the reader can see).
     pub(crate) fn created_at(version: &BlockVersionFile, read_ts: u64) -> usize {
-        version
-            .created
-            .iter()
-            .rfind(|c| c.create_ts <= read_ts)
+        // Backwards, because the answer is the newest create that has landed -
+        // and a mapped section reads each record in place, so walking from the
+        // end touches only the ones this read_ts needed.
+        (0..version.created.len())
+            .rev()
+            .filter_map(|index| version.created.get(index))
+            .find(|c| c.create_ts <= read_ts)
             .map(|c| c.cumulative_row_count.max(0) as usize)
             .unwrap_or(0)
     }
@@ -4193,7 +4361,7 @@ impl Engine {
         if slot >= created_at {
             return false;
         }
-        match version.deleted.get(slot).copied().unwrap_or(0) {
+        match version.deleted.stamp(slot) {
             0 => true,
             deleted => deleted > read_ts,
         }
@@ -4205,13 +4373,10 @@ impl Engine {
             .last()
             .map(|c| c.cumulative_row_count.max(0) as usize)
             .unwrap_or(0);
-        let deleted = version
-            .deleted
-            .iter()
-            .take(created)
-            .filter(|ts| **ts != 0)
+        let deleted = (0..created.min(version.deleted.len()))
+            .filter(|slot| version.deleted.stamp(*slot) != 0)
             .count();
-        created - deleted
+        created.saturating_sub(deleted)
     }
 
     /// Rows reserved in each segment, read off the blocks: a segment's extent is
@@ -4385,29 +4550,85 @@ impl Engine {
     /// page cache (which is what the budget was approximating) and the mapping
     /// is shared, not copied. A block the index does not know yet (written
     /// between its open and this read) is mapped from its directory.
+    /// [`Self::decode_block_cells`] with its block fetch moved off the worker.
+    ///
+    /// The decode itself is CPU over bytes the block already holds, so only the
+    /// map can block - and on the common path it is a cache hit that returns
+    /// without yielding.
+    async fn decode_block_cells_async(
+        &self,
+        table: &str,
+        root: &std::path::Path,
+        meta: &catalog::TableMeta,
+        types: &[i32],
+        id: BlockId,
+        wanted: Option<&[usize]>,
+    ) -> Option<Vec<(usize, Vec<String>)>> {
+        // Ensure the mapping is in place first, off the worker; the sync call
+        // below then finds it and does no I/O.
+        let _ = self
+            .block_map_async(table.to_string(), root.to_path_buf(), id)
+            .await;
+        self.decode_block_cells(table, root, meta, types, id, wanted)
+    }
+
+    /// The mapping for `id` when it is already resident, without opening
+    /// anything. Used by [`Self::block_map_async`] to keep a hit off the pool.
+    fn block_map_cached(&self, id: BlockId) -> Option<Arc<MappedBlock>> {
+        self.context.block_maps.lock().unwrap().get(&id)
+    }
+
+    /// [`Self::block_map`] with the file open moved off the worker.
+    ///
+    /// A cache hit needs no I/O, so it is answered inline and costs an await
+    /// that never yields. A miss opens and maps the file - real blocking I/O -
+    /// and that part runs on the blocking pool. Both go through `block_map`
+    /// afterwards so the cache, the budget and the generation check stay in one
+    /// place.
+    ///
+    /// `table` and `root` are owned rather than borrowed because a
+    /// `spawn_blocking` closure must be `'static`; the caller in
+    /// `for_each_tensor_doc` has both as owned values already.
+    async fn block_map_async(
+        &self,
+        table: String,
+        root: std::path::PathBuf,
+        id: BlockId,
+    ) -> std::io::Result<Arc<MappedBlock>> {
+        // A hit is the common case for a second pass over the same column, and
+        // it must not be handed to the pool: the mapping is already there.
+        if self.block_map_cached(id).is_some() {
+            return self.block_map(&table, &root, id);
+        }
+        let Some(engine) = self.engine_handle() else {
+            // No `Arc` around this engine (a unit test that built one directly):
+            // there is no pool to hand it to, and no worker to protect either.
+            return self.block_map(&table, &root, id);
+        };
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || engine.block_map(&table, &root, id))
+            .await
+    }
+
     pub(crate) fn block_map(
         &self,
         table: &str,
         root: &Path,
         id: BlockId,
     ) -> std::io::Result<Arc<MappedBlock>> {
-        // One load per call, whether the block is cached or not: the budget can
-        // be lowered after mappings were made (a config applied to a running
-        // engine maps the catalog's blocks during open), and a hit never
-        // inserts, so insert-time enforcement alone would leave an over-budget
-        // cache resident for the life of the process.
-        let budget = self
-            .context
-            .buffer_budget
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .max(1);
+        // Charge this access to the table, for the age arm of the reclaim
+        // fusion. Done here because every block read passes through, on both the
+        // hit and the miss path.
+        self.note_table_access(table);
+        // No budget here: the symbols in this cache cost an `Arc` each, and the
+        // mappings behind them are bounded by the table-level reclaim one layer
+        // down (`docs/MAP_MANAGER_PLAN.md` §3.0).
         let mut generation = {
             let mut maps = self.context.block_maps.lock().unwrap();
             if let Some(block) = maps.get(&id) {
                 self.context
                     .block_map_hits
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                maps.trim_to(budget);
                 return Ok(block);
             }
             maps.generation(&id)
@@ -4433,15 +4654,13 @@ impl Engine {
                 }
                 None => Arc::new(MappedBlock::open(root, id)?),
             };
-            // Another reader may have mapped the block while this one did the
-            // I/O: keep the first mapping, so a block has exactly one in the
-            // process. The insert also enforces the buffer budget - a block
-            // beyond it evicts the least recently used mappings rather than
-            // staying mapped forever.
+            // Another reader may have resolved the block while this one did the
+            // I/O: keep the first symbol, so a block has exactly one in the
+            // process. (The mapping itself is deduped a layer down, by inode.)
             let mut maps = self.context.block_maps.lock().unwrap();
             let current = maps.generation(&id);
             if current == generation {
-                return Ok(maps.insert(id, block, budget));
+                return Ok(maps.insert(id, block));
             }
             generation = current;
         }
@@ -4460,15 +4679,22 @@ impl Engine {
         maps.bump_generation(id);
     }
 
-    /// Drops the mappings of every block of `table_id`: the block files under
-    /// it changed (a rewrite, a compaction, a delete), so the mappings no
-    /// longer describe them.
+    /// Drops every block symbol of `table_id` and gives the table's idle
+    /// mappings back: the block files under it changed (a rewrite, a
+    /// compaction, a delete), so neither the ids nor the page cache describe
+    /// the table any more.
+    ///
+    /// Two actions, not one atomic step (`docs/MAP_MANAGER_PLAN.md` §3.1): the
+    /// symbols live here, the mappings one layer down. That is fine - with the
+    /// symbols gone the next reader resolves the block again, so a mapping that
+    /// outlives the call only holds address space a moment longer.
     pub(crate) fn drop_block_maps(&self, table_id: u64) {
         self.context
             .block_maps
             .lock()
             .unwrap()
             .retain_table(table_id);
+        storage::mapped::unmap_idle_of(table_id);
     }
 
     /// Drops the mapping of one block, for a rewrite that only touches that
@@ -4536,7 +4762,7 @@ impl Engine {
                 .map(|c| c.cumulative_row_count.max(0) as u64)
                 .unwrap_or(0);
             let mut seen = 0u64;
-            for create in &version.created {
+            for create in version.created.iter() {
                 let cumulative = create.cumulative_row_count.max(0) as u64;
                 let added = cumulative.saturating_sub(seen);
                 seen = cumulative;
@@ -4552,7 +4778,7 @@ impl Engine {
             let base = ((id.segment_id as u64) << 32)
                 | (u64::from(id.block_id) * DEFAULT_BLOCK_CAPACITY as u64);
             for slot in 0..rows as usize {
-                if let Some(ts) = version.deleted.get(slot).copied().filter(|t| *t != 0) {
+                if let Some(ts) = Some(version.deleted.stamp(slot)).filter(|t| *t != 0) {
                     deletes.push(base | slot as u64);
                     delete_ts.push(ts);
                 }
@@ -5168,7 +5394,7 @@ impl Engine {
         let width = vector.dim.checked_mul(4)?;
         let mut slots: Vec<usize> = Vec::with_capacity(row_count.min(64));
         for slot in 0..row_count {
-            if version.deleted.get(slot).copied().unwrap_or(0) != 0 {
+            if version.deleted.stamp(slot) != 0 {
                 continue;
             }
             let null = body_null.len() > slot / 8 && body_null[slot / 8] & (1 << (slot % 8)) == 0;
@@ -5212,7 +5438,7 @@ impl Engine {
             storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
         let mut slots: Vec<usize> = Vec::with_capacity(row_count.min(64));
         for slot in 0..row_count {
-            if version.deleted.get(slot).copied().unwrap_or(0) != 0 {
+            if version.deleted.stamp(slot) != 0 {
                 continue;
             }
             if body_null.len() > slot / 8 && body_null[slot / 8] & (1 << (slot % 8)) == 0 {
@@ -7764,8 +7990,11 @@ impl Engine {
         let mapped = storage::chunk_store::chunk_store()
             .open(std::path::Path::new(&path))
             .map_err(|_| Error::NotFound(format!("no HNSW mirror at {}", path.display())))?;
+        // The mapping itself, handed to the index so a `Plain` store can read
+        // the vectors in place instead of decoding them into a second copy.
+        let backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> = std::sync::Arc::new(mapped);
         let parts = self
-            .read_hnsw_chunk_parts(&table, index_name, &mapped)
+            .read_hnsw_chunk_parts(&table, index_name, backing.as_ref().as_ref())
             .ok_or_else(|| Error::Invalid("bad HNSW chunk".to_string()))?;
         let index = HnswIndex::from_chunk_parts(
             parts.dims,
@@ -7773,17 +8002,21 @@ impl Engine {
             (parts.ef as usize).max(64),
             parts.options.metric,
             parts.options.encoding,
-            &parts.store_meta,
-            &parts.records,
+            parts.store_meta,
+            parts.records,
+            Some(backing.clone()),
             parts.n,
             Vec::new(),
-            Vec::new(),
+            // Reading the vectors only; the graph is not consulted. A zeroed
+            // geometry names no records, so `MappedGraph::get` returns `None`
+            // for every node.
+            index::vector::MappedGraph::empty(),
             None,
             0,
         )
         .ok_or_else(|| Error::Invalid("bad HNSW store".to_string()))?;
         Ok((0..parts.n)
-            .zip(parts.labels)
+            .zip(parts.labels.iter().copied())
             .map(|(i, label)| (label, index.vector(i)))
             .collect())
     }
@@ -7794,12 +8027,12 @@ impl Engine {
     /// Decodes one HNSW chunk with the encoding/metric recorded in the
     /// catalog. The store meta length and the record size follow from those
     /// options and the dimension stored in the meta.
-    pub(crate) fn read_hnsw_chunk_parts(
+    pub(crate) fn read_hnsw_chunk_parts<'a>(
         &self,
         table: &str,
         index_name: &str,
-        bytes: &[u8],
-    ) -> Option<HnswChunkParts> {
+        bytes: &'a [u8],
+    ) -> Option<HnswChunkParts<'a>> {
         let options = self.hnsw_options(table, index_name);
         if bytes.len() < 32 {
             return None;
@@ -7824,8 +8057,8 @@ impl Engine {
             knn_format::VERTEX_LX_SIZE,
         )
         .ok()?;
-        let vertices = knn_format::decode_graph_region(
-            &chunk.graph,
+        let graph = knn_format::graph_geometry(
+            chunk.graph,
             chunk.cur_vec_num as usize,
             chunk.mmax0,
             chunk.mmax,
@@ -7840,66 +8073,79 @@ impl Engine {
             enterpoint: (chunk.enterpoint >= 0).then_some(chunk.enterpoint as usize),
             store_meta: chunk.store_meta,
             records: chunk.vectors,
-            vertices,
+            graph,
+            graph_at: chunk.graph_at,
             labels: chunk.labels,
             options,
         })
     }
 
-    pub(crate) fn assemble_loaded_index(
-        parts: HnswChunkParts,
+    pub(crate) fn assemble_loaded_index<'a>(
+        parts: HnswChunkParts<'a>,
         chunk_id: u64,
         stamp: (u64, u64),
+        // The mapping `parts.records` points into, so a `Plain` store can read
+        // the vectors in place instead of decoding a second copy of them.
+        backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
     ) -> Option<LoadedVectorIndex> {
         if parts.n == 0 {
             return None;
         }
-        let levels: Vec<usize> = parts
-            .vertices
-            .iter()
-            .map(|v| v.layer_count.max(0) as usize)
-            .collect();
-        let mut links: Vec<Vec<Vec<usize>>> = vec![Vec::new()];
-        for (node, v) in parts.vertices.iter().enumerate() {
-            while links[0].len() <= node {
-                links[0].push(Vec::new());
-            }
-            links[0][node] = v.neighbors_l0.iter().map(|&x| x as usize).collect();
-            for (l, nbrs) in v.upper.iter().enumerate() {
-                let layer = l + 1;
-                while links.len() <= layer {
-                    links.push(Vec::new());
-                }
-                while links[layer].len() <= node {
-                    links[layer].push(Vec::new());
-                }
-                links[layer][node] = nbrs.iter().map(|&x| x as usize).collect();
-            }
-        }
+        // Each vertex's level is how many upper layers it appears in: the CSR
+        // offsets for layer 0 count every vertex, so the level is one less than
+        // the number of layers whose offset grew at this node.
+        // The chunk has no level array: a vertex's level is how many upper
+        // No per-node level vector: `HnswIndex::level_of` reads the count out of
+        // the vertex's level-0 record, which is in the mapping. Building this
+        // `Vec<usize>` was `n * 8` bytes of heap per chunk and one walk of every
+        // vertex's layers at load, for an answer four bytes of page already
+        // carried (`docs/MAP_MANAGER_PLAN.md` §13.2).
+        let levels: Vec<usize> = Vec::new();
         let entry = parts.enterpoint.map(|e| e.min(parts.n.saturating_sub(1)));
-        let graph_bytes: usize = links
-            .iter()
-            .flat_map(|layer| layer.iter())
-            .map(|neighbors| neighbors.len() * 4 + 24)
-            .sum();
-        let bytes = parts.records.len() + parts.labels.len() * 4 + levels.len() * 8 + graph_bytes;
+        // The flat region is already the CSR the index searches with, so it is
+        // moved straight in. Rebuilding a nested `Vec<Vec<Vec<usize>>>` here
+        // allocated one `Vec` per vertex and copied every neighbour twice.
+        // The adjacency is mapped, not held, so it costs no heap; the figure is
+        // only for the buffer budget's accounting.
+        let graph_bytes = parts.graph.len;
+        // The charge is what the chunk *maps*: records, labels and the graph
+        // region. `levels` is gone, and every other byte here is page cache
+        // behind the mapping rather than heap.
+        let bytes = parts.records.len() + parts.labels.len() * 4 + graph_bytes;
         let index = HnswIndex::from_chunk_parts(
             parts.dims,
             parts.m.max(1) as usize,
             (parts.ef as usize).max(64),
             parts.options.metric,
             parts.options.encoding,
-            &parts.store_meta,
-            &parts.records,
+            parts.store_meta,
+            parts.records,
+            Some(backing.clone()),
             parts.n,
             levels,
-            links,
+            index::vector::MappedGraph::new(
+                backing.clone(),
+                parts.graph_at,
+                parts.graph.l0_stride,
+                parts.graph.lx_stride,
+                parts.graph.upper_at,
+                parts.graph.vertex_count,
+                parts.graph.max_layer,
+            ),
             entry,
             parts.max_layer,
         )?;
         Some(LoadedVectorIndex {
             index: HnswHandler::from_index(index),
-            labels: parts.labels,
+            labels: {
+                // A window, not a copy: the labels are `u32`s inside the chunk
+                // mapping and the `Arc` a few lines up keeps it mapped.
+                let ptr = parts.labels.as_ptr();
+                let len = parts.labels.len();
+                blocks::index_chunk::Labels::Mapped(blocks::index_chunk::MappedLabels::new(
+                    backing, ptr, len,
+                ))
+            },
             chunk_id,
             bytes,
             stamp,
@@ -7914,13 +8160,17 @@ impl Engine {
         // Mapped, not read: the decode borrows the mapping, so the load's
         // transient peak is the decoded graph alone rather than the file plus
         // the graph. `chunk_store().open` keeps the object-store mode working.
-        let mapped = storage::chunk_store::chunk_store()
-            .open(std::path::Path::new(&path))
-            .map_err(|_| Error::NotFound(format!("no HNSW mirror at {}", path.display())))?;
+        let mapped: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> = std::sync::Arc::new(
+            storage::chunk_store::chunk_store()
+                .open(std::path::Path::new(&path))
+                .map_err(|_| Error::NotFound(format!("no HNSW mirror at {}", path.display())))?,
+        );
+        // The parts borrow the mapping through the `Arc`, so both live as long
+        // as the index does.
         let parts = self
-            .read_hnsw_chunk_parts(&table, index_name, &mapped)
+            .read_hnsw_chunk_parts(&table, index_name, mapped.as_ref().as_ref())
             .ok_or_else(|| Error::Invalid("bad HNSW chunk".to_string()))?;
-        Self::assemble_loaded_index(parts, 0, file_stamp(&path))
+        Self::assemble_loaded_index(parts, 0, file_stamp(&path), std::sync::Arc::clone(&mapped))
             .ok_or_else(|| Error::Invalid("HNSW mirror has no vectors".to_string()))
     }
 
@@ -7950,14 +8200,23 @@ impl Engine {
                 continue;
             }
             // Mapped for the same reason as `load_vector_index`.
-            let Ok(mapped) = storage::chunk_store::chunk_store().open(std::path::Path::new(&path))
+            let Ok(mapped) = storage::chunk_store::chunk_store()
+                .open(std::path::Path::new(&path))
+                .map(|m| std::sync::Arc::new(m) as std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>)
             else {
                 continue;
             };
-            let Some(parts) = self.read_hnsw_chunk_parts(&table, index_name, &mapped) else {
+            let Some(parts) =
+                self.read_hnsw_chunk_parts(&table, index_name, mapped.as_ref().as_ref())
+            else {
                 continue;
             };
-            if let Some(loaded) = Self::assemble_loaded_index(parts, chunk_id, file_stamp(&path)) {
+            if let Some(loaded) = Self::assemble_loaded_index(
+                parts,
+                chunk_id,
+                file_stamp(&path),
+                std::sync::Arc::clone(&mapped),
+            ) {
                 out.push(loaded);
             }
         }
@@ -7993,9 +8252,17 @@ impl Engine {
             .into_iter()
             .find(|(id, _)| *id == chunk_id)
             .map(|(_, path)| path)?;
-        let bytes = storage::chunk_store::read_file(&path).ok()?;
-        let parts = self.read_hnsw_chunk_parts(&table, index_name, &bytes)?;
-        Self::assemble_loaded_index(parts, chunk_id, file_stamp(&path))
+        // Read into a buffer rather than mapped: this path decodes one chunk by
+        // id for inspection, not the bulk load the zero-copy arm exists for.
+        let owned: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
+            std::sync::Arc::new(storage::chunk_store::read_file(&path).ok()?);
+        let parts = self.read_hnsw_chunk_parts(&table, index_name, owned.as_ref().as_ref())?;
+        Self::assemble_loaded_index(
+            parts,
+            chunk_id,
+            file_stamp(&path),
+            std::sync::Arc::clone(&owned),
+        )
     }
 
     /// `chunk_id -> (file size, mtime seconds)` for the live chunks.
@@ -8419,7 +8686,17 @@ impl Engine {
                 source: e,
             })?;
             // `GetAndSetNextChunkID`: the counter, never a literal `chunk_0`.
-            let chunk_id = self.next_index_chunk_id(&set, &index_id.to_string(), segment);
+            // **Allocated atomically** (`take_next_chunk_id` takes a lock and
+            // bumps the tag in the same batch), so two seals of one segment
+            // cannot be handed the same id and overwrite each other's file.
+            // That is what let `dump_index_transaction` drop its global
+            // `flush_lock` for this step
+            // (`docs/MAP_MANAGER_PLAN.md` §13.3).
+            let chunk_id = self
+                .storage
+                .catalog
+                .take_next_chunk_id(&set.db_id, &set.table_id, index_id as u64, segment)
+                .unwrap_or_else(|_| self.next_index_chunk_id(&set, &index_id.to_string(), segment));
             let name = format!("chunk_{chunk_id}.idx");
             storage::definition::format::write_synced(&dir.join(&name), &chunk).map_err(|e| {
                 Error::Io {
@@ -8524,7 +8801,22 @@ impl Engine {
         let Some(index_id) = self.index_position(table, index_name).ok() else {
             return Vec::new();
         };
+        let plain = !options.storage.eq_ignore_ascii_case("scalar_quantization")
+            && !options.storage.eq_ignore_ascii_case("product_quantization");
         for (_, _, path) in self.catalog_index_files(table, index_id as u64) {
+            if plain {
+                // A plain chunk is `[header][centroids][count|offsets|vectors]…`
+                // with every region contiguous and 4-byte aligned, so the
+                // segment can point at the mapping instead of decoding it. That
+                // is the difference between one `Vec<f32>` per vector and none
+                // (`docs/MAP_MANAGER_PLAN.md` §13.2).
+                if let Some(segment) = Self::open_ivf_plain_chunk_mapped(&path) {
+                    out.push(segment);
+                    continue;
+                }
+                // A chunk this cannot map (unreadable, or a layout the ranges
+                // reject) falls back to the decoding path below.
+            }
             let Ok(bytes) = storage::chunk_store::read_file(&path) else {
                 continue;
             };
@@ -8540,43 +8832,95 @@ impl Engine {
                 }
                 continue;
             }
-            let Ok((header, flat, parts)) = knn_format::decode_ivf_plain_chunk(&bytes, 4) else {
-                continue;
-            };
-            let dims = header.dimension as usize;
-            if dims == 0 {
-                continue;
+            if let Some(segment) = Self::decode_ivf_plain_chunk(&bytes) {
+                out.push(segment);
             }
-            let parts: Vec<Vec<(u32, Vec<f32>)>> = parts
-                .into_iter()
-                .map(|part| {
-                    part.segment_offsets
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, offset)| {
-                            let at = i * dims * 4;
-                            let vector = (0..dims)
-                                .map(|d| {
-                                    f32::from_le_bytes(
-                                        part.vectors[at + d * 4..at + d * 4 + 4]
-                                            .try_into()
-                                            .unwrap(),
-                                    )
-                                })
-                                .collect();
-                            (offset, vector)
-                        })
-                        .collect()
-                })
-                .collect();
-            out.push(index::ivf::IvfSegment::Plain(index::ivf::IvfIndex::new(
-                dims,
-                header.centroid_count as usize,
-                flat,
-                parts,
-            )));
         }
         out
+    }
+
+    /// Decodes a plain IVF chunk into the heap.
+    ///
+    /// The fallback for a chunk the mapping path cannot take (an unreadable
+    /// file, or a layout the range check rejects). Copies every vector, so it is
+    /// not the path a normal load takes.
+    fn decode_ivf_plain_chunk(bytes: &[u8]) -> Option<index::ivf::IvfSegment> {
+        use index::ivf::{IvfIndex, IvfSegment};
+        let (header, flat, parts) = storage::knn_format::decode_ivf_plain_chunk(bytes, 4).ok()?;
+        let dims = header.dimension as usize;
+        if dims == 0 {
+            return None;
+        }
+        let parts: Vec<Vec<(u32, Vec<f32>)>> = parts
+            .into_iter()
+            .map(|part| {
+                part.segment_offsets
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, offset)| {
+                        let at = i * dims * 4;
+                        let vector = (0..dims)
+                            .map(|d| {
+                                f32::from_le_bytes(
+                                    part.vectors[at + d * 4..at + d * 4 + 4].try_into().unwrap(),
+                                )
+                            })
+                            .collect();
+                        (offset, vector)
+                    })
+                    .collect()
+            })
+            .collect();
+        Some(IvfSegment::Plain(IvfIndex::from_owned(
+            dims,
+            header.centroid_count as usize,
+            flat,
+            parts,
+        )))
+    }
+
+    /// Maps a plain IVF chunk and points its parts at the mapping.
+    ///
+    /// The vectors and offsets stay in the page cache; the only allocation is
+    /// the `Vec` of parts itself (one per centroid), not one per vector.
+    fn open_ivf_plain_chunk_mapped(path: &std::path::Path) -> Option<index::ivf::IvfSegment> {
+        use index::ivf::{IvfIndex, IvfPart, IvfSegment, MappedWindow, PassThrough};
+        let map = storage::mapped::MappedFile::open(path).ok()?;
+        if map.is_empty() {
+            return None;
+        }
+        let backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> = std::sync::Arc::new(map);
+        let bytes = backing.as_ref().as_ref();
+        // `element_size` is 4: a plain chunk stores `f32`.
+        let ranges = storage::knn_format::ivf_plain_chunk_ranges(bytes, 4).ok()?;
+        let dims = ranges.header.dimension as usize;
+        if dims == 0 {
+            return None;
+        }
+        let centroids = PassThrough::Mapped(MappedWindow::<f32>::new(
+            std::sync::Arc::clone(&backing),
+            ranges.centroids,
+        )?);
+        let mut parts = Vec::with_capacity(ranges.parts.len());
+        for part in ranges.parts {
+            parts.push(IvfPart::mapped(
+                PassThrough::Mapped(MappedWindow::<u32>::new(
+                    std::sync::Arc::clone(&backing),
+                    part.offsets,
+                )?),
+                PassThrough::Mapped(MappedWindow::<f32>::new(
+                    std::sync::Arc::clone(&backing),
+                    part.vectors,
+                )?),
+                dims,
+            ));
+        }
+        Some(IvfSegment::Plain(IvfIndex::new(
+            dims,
+            ranges.header.centroid_count as usize,
+            centroids,
+            parts,
+        )))
     }
 
     /// The index's IVF options (`IndexIVFStorageOption` + the centroid option),
@@ -8880,181 +9224,289 @@ impl Engine {
     /// A non-`f32` element type (`BIT` tensors) still renders: its rows are
     /// bit-packed per token, and no index holds that shape anyway.
     ///
-    /// Returns `true` when `each` asked to stop.
-    fn for_each_tensor_doc(
-        &self,
-        table: &str,
+    /// Walks the tensor documents of `table.col`, handing each to `each`.
+    ///
+    /// **The block fetch is awaited, the decode is not.** That split is the
+    /// point of this function being async: `block_map` opens and mmaps a block
+    /// file, which is real blocking I/O, while the decode and the callback are
+    /// pure CPU over bytes already in memory. Fetching every block the walk
+    /// needs up front costs the peak of "one block per table" in mappings and
+    /// defeats the per-batch ceiling the caller keeps; awaiting each fetch in
+    /// place keeps one block resident and moves the wait off the worker.
+    ///
+    /// `each` stays a synchronous callback. It is handed a slice borrowed from
+    /// the block this iteration fetched, so it cannot await without extending
+    /// that borrow across a suspension point - and it represents CPU work that
+    /// belongs on this thread anyway.
+    fn for_each_tensor_doc<'a>(
+        &'a self,
+        table: &'a str,
         col: usize,
         dims: usize,
         skip: usize,
-        each: &mut dyn FnMut(u64, &[&[f32]]) -> bool,
-    ) -> bool {
-        let table = self.qualified_table(table);
-        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
-            return false;
-        };
-        let Some(types) = meta
-            .types
-            .iter()
-            .map(|t| column_type_of(t))
-            .collect::<Option<Vec<_>>>()
-        else {
-            return false;
-        };
-        // One `Arc` lookup for the whole walk: `is_deleted` loads the set per
-        // call, which would put a lock and a journal scan in the row loop.
-        let dead = self.deleted_set(&table);
-        let root = self.blocks_root();
-        let wanted = [col];
-        // The element type decides the path: a `FLOAT` tensor borrows its
-        // tokens out of the outline, anything else (a `BIT` tensor) still has
-        // to be rendered.
-        let elem = tensor_shape(meta.types.get(col).map(String::as_str).unwrap_or(""))
-            .map(|(_, _, elem)| elem);
-        // Rows per block, read once from the block metas. The watermark is a
-        // **document** offset, so a block that ends before it contributes nothing
-        // and must not be decoded: parsing every mirrored row on every dump is
-        // what made an incremental write cost O(table) - the very thing a delta
-        // exists to avoid.
-        let block_ids = self.visible_block_ids(&table);
-        let rows_of_block: std::collections::HashMap<(u32, u16), usize> = self
-            .block_index_for(&table)
-            .map(|index| {
-                let index = index.lock().unwrap();
-                block_ids
-                    .iter()
-                    .filter_map(|id| {
-                        index
-                            .get_block_meta(id.segment_id, id.block_id)
-                            .map(|meta| ((id.segment_id, id.block_id), meta.row_count))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let mut seen = 0usize;
-        for id in block_ids {
-            // Conservative: `row_count` is the physical row count, which is at
-            // least the documents the block contributes, so a block that passes
-            // this test really does end before the watermark.
-            if seen < skip {
-                if let Some(rows) = rows_of_block.get(&(id.segment_id, id.block_id)) {
-                    if seen + rows <= skip {
-                        seen += rows;
-                        continue;
-                    }
-                }
-            }
-            if elem == Some(6) {
-                let Ok(block) = self.block_map(&table, &root, id) else {
-                    continue;
-                };
-                let version = block.version();
-                let Some((slots, outline, live)) = self.block_tensor_body(
-                    &meta.ids,
-                    TensorColumn {
-                        declared: &meta.types,
-                        storage: &types,
-                        col,
-                    },
-                    version,
-                    block.as_ref(),
-                ) else {
-                    continue;
-                };
-                let base = ((id.segment_id as u64) << 32)
-                    | (id.block_id as u64 * crate::blocks::DEFAULT_BLOCK_CAPACITY as u64);
-                for slot in live {
-                    let seq = base + slot as u64;
-                    if dead.contains(seq) {
-                        continue;
-                    }
-                    if seen < skip {
-                        seen += 1;
-                        continue;
-                    }
-                    let Some(word) = slots.get(slot * 8..slot * 8 + 8) else {
-                        continue;
-                    };
-                    let Ok(word) = <[u8; 8]>::try_from(word) else {
-                        continue;
-                    };
-                    let word = u64::from_le_bytes(word);
-                    let count = (word & 0xffff) as usize;
-                    let offset = (word >> 16) as usize;
-                    let owned: Vec<Vec<f32>>;
-                    let rows: Vec<&[f32]> = if let Some(rows) =
-                        storage::definition::fixed_f32::tensor_rows_f32(
-                            outline, offset, count, dims,
-                        ) {
-                        rows
-                    } else {
-                        // A misaligned outline: decode instead of borrowing.
-                        owned = match storage::definition::fixed_f32::copy_tensor_rows(
-                            outline, offset, count, dims,
-                        ) {
-                            Some(rows) => rows,
-                            None => continue,
-                        };
-                        owned.iter().map(Vec::as_slice).collect()
-                    };
-                    seen += 1;
-                    if !each(seq, &rows) {
-                        return true;
-                    }
-                }
-                continue;
-            }
-            let Some(cells) =
-                self.decode_block_cells(&table, &root, &meta, &types, id, Some(&wanted))
-            else {
-                continue;
+        resume: Option<WalkCursor>,
+        each: &'a mut (dyn FnMut(u64, &[&[f32]]) -> DocStep + Send),
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = WalkEnd> + Send + 'a>> {
+        Box::pin(async move {
+            let table = self.qualified_table(table);
+            let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+                return WalkEnd::Finished;
             };
-            for (seq, cell) in cells {
+            let Some(types) = meta
+                .types
+                .iter()
+                .map(|t| column_type_of(t))
+                .collect::<Option<Vec<_>>>()
+            else {
+                return WalkEnd::Finished;
+            };
+            // One `Arc` lookup for the whole walk: `is_deleted` loads the set per
+            // call, which would put a lock and a journal scan in the row loop.
+            let dead = self.deleted_set(&table);
+            let root = self.blocks_root();
+            let wanted = [col];
+            // The element type decides the path: a `FLOAT` tensor borrows its
+            // tokens out of the outline, anything else (a `BIT` tensor) still has
+            // to be rendered.
+            let elem = tensor_shape(meta.types.get(col).map(String::as_str).unwrap_or(""))
+                .map(|(_, _, elem)| elem);
+            // Rows per block, read once from the block metas. The watermark is a
+            // **document** offset, so a block that ends before it contributes nothing
+            // and must not be decoded: parsing every mirrored row on every dump is
+            // what made an incremental write cost O(table) - the very thing a delta
+            // exists to avoid.
+            let block_ids = self.visible_block_ids(&table);
+            let rows_of_block: std::collections::HashMap<(u32, u16), usize> = self
+                .block_index_for(&table)
+                .map(|index| {
+                    let index = index.lock().unwrap();
+                    block_ids
+                        .iter()
+                        .filter_map(|id| {
+                            index
+                                .get_block_meta(id.segment_id, id.block_id)
+                                .map(|meta| ((id.segment_id, id.block_id), meta.row_count))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mut seen = 0usize;
+            // Resumable: `Pause` leaves the block index and document offset here,
+            // and a later call restarts from them rather than re-walking.
+            let (start_block, resume_within) = resume.map_or((0, 0), |c| (c.block, c.within));
+            if let Some(cursor) = resume {
+                seen = cursor.seen;
+            }
+            let mut pending_from = 0usize;
+            for (block_at, id) in block_ids.iter().enumerate().skip(start_block) {
+                let id = *id;
+                // Only the block the walk resumes into starts part-way; every
+                // later one begins at its first document.
+                let skip_within = if block_at == start_block {
+                    resume_within
+                } else {
+                    0
+                };
+                // Conservative: `row_count` is the physical row count, which is at
+                // least the documents the block contributes, so a block that passes
+                // this test really does end before the watermark.
+                if seen < skip {
+                    if let Some(rows) = rows_of_block.get(&(id.segment_id, id.block_id)) {
+                        if seen + rows <= skip {
+                            seen += rows;
+                            continue;
+                        }
+                    }
+                }
+                if elem == Some(6) {
+                    // The one blocking call in the walk: opening and mapping a
+                    // block file. Awaited here, before anything borrows the bytes,
+                    // so the wait does not hold the worker.
+                    let Ok(block) = self.block_map_async(table.clone(), root.clone(), id).await
+                    else {
+                        continue;
+                    };
+                    let version = block.version();
+                    let Some((slots, outline, live)) = self.block_tensor_body(
+                        &meta.ids,
+                        TensorColumn {
+                            declared: &meta.types,
+                            storage: &types,
+                            col,
+                        },
+                        version,
+                        block.as_ref(),
+                    ) else {
+                        continue;
+                    };
+                    let base = ((id.segment_id as u64) << 32)
+                        | (id.block_id as u64 * crate::blocks::DEFAULT_BLOCK_CAPACITY as u64);
+                    for (slot_at, slot) in live.into_iter().enumerate() {
+                        if slot_at < skip_within {
+                            continue;
+                        }
+                        let seq = base + slot as u64;
+                        if dead.contains(seq) {
+                            continue;
+                        }
+                        if seen < skip {
+                            seen += 1;
+                            continue;
+                        }
+                        let Some(word) = slots.get(slot * 8..slot * 8 + 8) else {
+                            continue;
+                        };
+                        let Ok(word) = <[u8; 8]>::try_from(word) else {
+                            continue;
+                        };
+                        let word = u64::from_le_bytes(word);
+                        let count = (word & 0xffff) as usize;
+                        let offset = (word >> 16) as usize;
+                        let owned: Vec<Vec<f32>>;
+                        let rows: Vec<&[f32]> = if let Some(rows) =
+                            storage::definition::fixed_f32::tensor_rows_f32(
+                                outline, offset, count, dims,
+                            ) {
+                            rows
+                        } else {
+                            // A misaligned outline: decode instead of borrowing.
+                            owned = match storage::definition::fixed_f32::copy_tensor_rows(
+                                outline, offset, count, dims,
+                            ) {
+                                Some(rows) => rows,
+                                None => continue,
+                            };
+                            owned.iter().map(Vec::as_slice).collect()
+                        };
+                        seen += 1;
+                        match each(seq, &rows) {
+                            DocStep::Continue => {}
+                            DocStep::Pause => {
+                                return WalkEnd::Paused(WalkCursor {
+                                    block: block_at,
+                                    within: slot_at,
+                                    seen,
+                                })
+                            }
+                        }
+                    }
+                    continue;
+                }
+                let Some(cells) = self
+                    .decode_block_cells_async(&table, &root, &meta, &types, id, Some(&wanted))
+                    .await
+                else {
+                    continue;
+                };
+                for (cell_at, (seq, cell)) in cells.into_iter().enumerate() {
+                    if cell_at < skip_within {
+                        continue;
+                    }
+                    if dead.contains(seq as u64) {
+                        continue;
+                    }
+                    let text = cell.get(col).map(String::as_str).unwrap_or("");
+                    if seen < skip {
+                        // Counting only: a skipped row costs a string peek, not a
+                        // tensor parse.
+                        if !text.trim().is_empty() {
+                            seen += 1;
+                        }
+                        continue;
+                    }
+                    if let Some(doc) = crate::parse_multivector_doc(text, dims) {
+                        seen += 1;
+                        let rows: Vec<&[f32]> = doc.iter().map(Vec::as_slice).collect();
+                        match each(seq as u64, &rows) {
+                            DocStep::Continue => {}
+                            DocStep::Pause => {
+                                return WalkEnd::Paused(WalkCursor {
+                                    block: block_at,
+                                    within: cell_at,
+                                    seen,
+                                })
+                            }
+                        }
+                    }
+                }
+            }
+            // The pending-row buffer is reached after every block, and a cursor
+            // naming `block == block_ids.len()` means the walk had got here. It
+            // is not block-indexed, so `within` counts buffer entries.
+            if start_block >= block_ids.len() {
+                pending_from = resume_within;
+            }
+            for (row_at, (seq, values)) in self.pending_rows_of(&table).into_iter().enumerate() {
+                if row_at < pending_from {
+                    continue;
+                }
                 if dead.contains(seq as u64) {
                     continue;
                 }
-                let text = cell.get(col).map(String::as_str).unwrap_or("");
+                let text = match values.get(col) {
+                    Some(Value::Str(s)) => s.clone(),
+                    Some(other) => other.to_slt_string(),
+                    None => continue,
+                };
                 if seen < skip {
-                    // Counting only: a skipped row costs a string peek, not a
-                    // tensor parse.
                     if !text.trim().is_empty() {
                         seen += 1;
                     }
                     continue;
                 }
-                if let Some(doc) = crate::parse_multivector_doc(text, dims) {
+                if let Some(doc) = crate::parse_multivector_doc(&text, dims) {
                     seen += 1;
                     let rows: Vec<&[f32]> = doc.iter().map(Vec::as_slice).collect();
-                    if !each(seq as u64, &rows) {
-                        return true;
+                    // The pending buffer is not block-indexed, so a pause here
+                    // has no cursor to resume from; the walk ends instead.
+                    match each(seq as u64, &rows) {
+                        DocStep::Continue => {}
+                        DocStep::Pause => {
+                            return WalkEnd::Paused(WalkCursor {
+                                block: block_ids.len(),
+                                within: row_at,
+                                seen,
+                            })
+                        }
                     }
                 }
             }
+            WalkEnd::Finished
+        })
+    }
+
+    /// Encodes one batch into `index` on the blocking pool, and hands the index
+    /// back.
+    ///
+    /// The index is moved in and out because `PlaidIndex` has no `Clone` and the
+    /// insert needs `&mut self`: the caller passes ownership, the job returns it
+    /// with the batch encoded. Measured at ~149 ms per 32 MiB batch on a 1024-dim
+    /// column, which is far past the point where parked worker matters - a
+    /// worker is one of the pool's cores, and a blocked one blocks every task
+    /// behind it.
+    ///
+    /// Returns the index and how many documents the batch held, so the caller's
+    /// running count stays on its own side of the boundary.
+    async fn insert_plaid_batch(
+        &self,
+        mut index: PlaidIndex,
+        flat: Vec<f32>,
+        lens: Vec<u32>,
+    ) -> Result<(PlaidIndex, u32)> {
+        let count = lens.len() as u32;
+        // The handle is only a probe: what this needs is "is there a pool to
+        // hand the job to", not the engine itself. An engine built without an
+        // `Arc` (a unit test) has neither a pool nor a worker to protect.
+        if self.engine_handle().is_none() {
+            index.add_multiple_docs_embeddings(&flat, &lens)?;
+            return Ok((index, count));
         }
-        for (seq, values) in self.pending_rows_of(&table) {
-            if dead.contains(seq as u64) {
-                continue;
-            }
-            let text = match values.get(col) {
-                Some(Value::Str(s)) => s.clone(),
-                Some(other) => other.to_slt_string(),
-                None => continue,
-            };
-            if seen < skip {
-                if !text.trim().is_empty() {
-                    seen += 1;
-                }
-                continue;
-            }
-            if let Some(doc) = crate::parse_multivector_doc(&text, dims) {
-                seen += 1;
-                let rows: Vec<&[f32]> = doc.iter().map(Vec::as_slice).collect();
-                if !each(seq as u64, &rows) {
-                    return true;
-                }
-            }
-        }
-        false
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                index.add_multiple_docs_embeddings(&flat, &lens)?;
+                Ok::<_, ::common::Error>((index, count))
+            })
+            .await
     }
 
     /// Builds one PLAID index over the tensor documents of `table.column` from
@@ -9072,7 +9524,12 @@ impl Engine {
     /// for training - so the build costs `index + one batch` instead of four
     /// copies of the table.
     #[allow(clippy::too_many_arguments)]
-    fn build_plaid_chunk(
+    /// Async because the document walk awaits its block fetches: a PLAID build
+    /// reads every block of the column, and each map is a file open. The CPU
+    /// half - decoding, encoding, the index add - stays on this thread, which
+    /// is what the caller wants: one worker doing steady compute, with only the
+    /// I/O waits given back.
+    async fn build_plaid_chunk(
         &self,
         table: &str,
         col: usize,
@@ -9089,7 +9546,7 @@ impl Engine {
         if reuse.is_none() {
             sample.reserve(sample_limit * dims);
             let mut rng = 0x9E37_79B9_7F4A_7C15u64;
-            self.for_each_tensor_doc(table, col, dims, skip, &mut |_seq, doc| {
+            self.for_each_tensor_doc(table, col, dims, skip, None, &mut |_seq, doc| {
                 for token in doc {
                     total += 1;
                     if token.len() != dims {
@@ -9112,8 +9569,9 @@ impl Engine {
                         }
                     }
                 }
-                true
-            });
+                DocStep::Continue
+            })
+            .await;
         }
         let mut index = match reuse {
             Some(first_chunk) => {
@@ -9182,7 +9640,6 @@ impl Engine {
         let mut lens: Vec<u32> = Vec::new();
         let mut batch_tokens = 0usize;
         let mut docs = 0u32;
-        let mut failure: Option<Error> = None;
         // `PlaidIndexInMem::Update`'s outlier buffer: a document that sits
         // farther from the codec than the codec's own scale is buffered, and the
         // centroid set is expanded only when `PLAID_OUTLIER_BUFFER` of them have
@@ -9207,12 +9664,36 @@ impl Engine {
         // it beside the chunk (`rows_{id}.bin`) and a reload uses it instead of
         // re-deriving the rows from a document count.
         let mut rows: Vec<u64> = Vec::new();
-        self.for_each_tensor_doc(table, col, dims, skip, &mut |seq, doc| {
-            if doc.is_empty() {
-                return true;
-            }
-            rows.push(seq);
-            if batch_tokens > 0 && batch_tokens + doc.len() > batch_limit {
+        // One batch at a time, so the insert can be handed to the blocking pool
+        // between batches. The callback's job is only to fill the buffers and
+        // answer `Pause` when one is full: the insert itself is a ~149 ms CPU
+        // job (measured, 1024-dim, 8192 tokens) and must not run on a worker -
+        // the pool is sized to the cores, so a parked worker parks a task.
+        let mut resume: Option<WalkCursor> = None;
+        loop {
+            let ended = self
+                .for_each_tensor_doc(table, col, dims, skip, resume, &mut |seq, doc| {
+                    if doc.is_empty() {
+                        return DocStep::Continue;
+                    }
+                    // The fullness test comes before the bookkeeping, so a
+                    // document that does not fit leaves no trace: the walk
+                    // resumes at it and delivers it into the next batch. Doing
+                    // the push first duplicated it on every resume.
+                    if batch_tokens > 0 && batch_tokens + doc.len() > batch_limit {
+                        return DocStep::Pause;
+                    }
+                    rows.push(seq);
+                    for token in doc {
+                        flat.extend_from_slice(token);
+                    }
+                    lens.push(doc.len() as u32);
+                    batch_tokens += doc.len();
+                    DocStep::Continue
+                })
+                .await;
+            // Insert what the walk accumulated, whether it paused or finished.
+            if !lens.is_empty() {
                 if !probed && reuse.is_some() {
                     probed = true;
                     Self::absorb_plaid_outliers(
@@ -9223,31 +9704,23 @@ impl Engine {
                         threshold_sq,
                     );
                 }
-                if let Err(error) = index.add_multiple_docs_embeddings(&flat, &lens) {
-                    failure = Some(error);
-                    return false;
+                let (batch_flat, batch_lens) =
+                    (std::mem::take(&mut flat), std::mem::take(&mut lens));
+                match self.insert_plaid_batch(index, batch_flat, batch_lens).await {
+                    Ok((back, count)) => {
+                        index = back;
+                        docs += count;
+                    }
+                    Err(error) => return Err(error),
                 }
-                docs += lens.len() as u32;
-                flat.clear();
-                lens.clear();
                 batch_tokens = 0;
-                // The process governor's lever, between batches: a build that
-                // is already at the ceiling must not keep growing. `forced`
-                // drops the page cache a scan filled in, which is the memory a
-                // bulk build would otherwise sit on top of.
-                if self.memory_pressure().blocks_writes() {
-                    self.reclaim_memory_sync(0, true);
+            }
+            match ended {
+                WalkEnd::Paused(cursor) => {
+                    resume = Some(cursor);
                 }
+                WalkEnd::Finished => break,
             }
-            for token in doc {
-                flat.extend_from_slice(token);
-            }
-            lens.push(doc.len() as u32);
-            batch_tokens += doc.len();
-            true
-        });
-        if let Some(error) = failure {
-            return Err(error);
         }
         if !lens.is_empty() {
             if !probed && reuse.is_some() {
@@ -9939,15 +10412,17 @@ impl Engine {
                 .iter()
                 .position(|c| c == &mirror.column)
                 .ok_or_else(|| Error::NotFound(format!("column '{}'", mirror.column)))?;
-            let Some((docs_len, count, index, rows)) = self.build_plaid_chunk(
-                &table,
-                col,
-                mirror.dims as usize,
-                &options,
-                0,
-                None,
-                Some(&mirror.dir),
-            )?
+            let Some((docs_len, count, index, rows)) = self
+                .build_plaid_chunk(
+                    &table,
+                    col,
+                    mirror.dims as usize,
+                    &options,
+                    0,
+                    None,
+                    Some(&mirror.dir),
+                )
+                .await?
             else {
                 return Err(Error::Invalid(format!(
                     "no tensors to index in '{table}.{}'",
@@ -10073,15 +10548,17 @@ impl Engine {
                 }
             }
         }
-        let Some((docs, total, index, rows)) = self.build_plaid_chunk(
-            &table,
-            col,
-            mirror.dims as usize,
-            &options,
-            skip,
-            Some(codec),
-            Some(&mirror.dir),
-        )?
+        let Some((docs, total, index, rows)) = self
+            .build_plaid_chunk(
+                &table,
+                col,
+                mirror.dims as usize,
+                &options,
+                skip,
+                Some(codec),
+                Some(&mirror.dir),
+            )
+            .await?
         else {
             return Ok(indexed as usize);
         };

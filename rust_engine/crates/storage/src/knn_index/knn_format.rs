@@ -144,24 +144,23 @@ pub fn encode_labels(labels: &[u32]) -> Vec<u8> {
 }
 
 /// Decodes the trailing `labels` array.
-pub fn decode_labels(buf: &[u8]) -> Result<Vec<u32>, FormatError> {
-    if !buf.len().is_multiple_of(4) {
-        return Err(FormatError::Truncated {
-            need: (buf.len() / 4 + 1) * 4,
-            got: buf.len(),
-        });
-    }
-    Ok(buf
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect())
+pub fn decode_labels(buf: &[u8]) -> Result<&[u32], FormatError> {
+    // Borrowed, not decoded: the file already stores the labels as native
+    // little-endian `u32`s, so the bytes *are* the slice. `bytemuck` rejects a
+    // length that is not a multiple of 4 and a misaligned buffer, which is what
+    // the hand-written check did.
+    bytemuck::try_cast_slice(buf).map_err(|_| FormatError::Truncated {
+        need: (buf.len() / 4 + 1) * 4,
+        got: buf.len(),
+    })
 }
 
 /// A decoded chunk with an opaque vec-store meta blob (LVQ / RaBitQ).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HnswChunkExt {
+pub struct HnswChunkExt<'a> {
+    /// Byte offset of `graph` within the decoded buffer, so a reader can build
+    /// a window into the mapping rather than a copy of the region.
+    pub graph_at: usize,
     pub m: u64,
     pub ef_construction: u64,
     pub cur_vec_num: u64,
@@ -169,10 +168,12 @@ pub struct HnswChunkExt {
     pub mmax: u64,
     pub max_layer: i32,
     pub enterpoint: i32,
-    pub store_meta: Vec<u8>,
-    pub vectors: Vec<u8>,
-    pub graph: Vec<u8>,
-    pub labels: Vec<u32>,
+    /// Every region below borrows the chunk buffer: a load maps the file and
+    /// these are windows into it, so reading an index costs no copy at all.
+    pub store_meta: &'a [u8],
+    pub vectors: &'a [u8],
+    pub graph: &'a [u8],
+    pub labels: &'a [u32],
 }
 
 /// Encodes a chunk whose vec-store meta is an opaque blob: the plain `dim u64`
@@ -211,13 +212,13 @@ pub fn encode_hnsw_chunk_ext(
 
 /// Decodes a chunk written by [`encode_hnsw_chunk_ext`]. `store_meta_len` and
 /// `record_size` come from the index metadata (encoding, dimension, metric).
-pub fn decode_hnsw_chunk_ext(
-    buf: &[u8],
+pub fn decode_hnsw_chunk_ext<'a>(
+    buf: &'a [u8],
     store_meta_len: usize,
     record_size: usize,
     vertex_l0_size: usize,
     vertex_lx_size: usize,
-) -> Result<HnswChunkExt, FormatError> {
+) -> Result<HnswChunkExt<'a>, FormatError> {
     if buf.len() < 24 + store_meta_len + 24 {
         return Err(FormatError::Truncated {
             need: 24 + store_meta_len + 24,
@@ -229,7 +230,7 @@ pub fn decode_hnsw_chunk_ext(
     let m = u64_at(0);
     let ef_construction = u64_at(8);
     let cur_vec_num = u64_at(16);
-    let store_meta = buf[24..24 + store_meta_len].to_vec();
+    let store_meta = &buf[24..24 + store_meta_len];
     let mut at = 24 + store_meta_len;
     let mmax0 = u64_at(at);
     let mmax = u64_at(at + 8);
@@ -249,7 +250,7 @@ pub fn decode_hnsw_chunk_ext(
             got: buf.len(),
         });
     }
-    let vectors = buf[at..at + vec_len].to_vec();
+    let vectors = &buf[at..at + vec_len];
     at += vec_len;
     let layer_sum = u64_at(at);
     let graph_len = graph_region_len(
@@ -264,10 +265,12 @@ pub fn decode_hnsw_chunk_ext(
             got: buf.len(),
         });
     }
-    let graph = buf[at..at + graph_len].to_vec();
+    let graph_at = at;
+    let graph = &buf[at..at + graph_len];
     at += graph_len;
     let labels = decode_labels(&buf[at..])?;
     Ok(HnswChunkExt {
+        graph_at,
         m,
         ef_construction,
         cur_vec_num,
@@ -316,14 +319,14 @@ pub fn graph_region_len(
 
 /// A decoded HNSW chunk file.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HnswChunk {
+pub struct HnswChunk<'a> {
     pub header: HnswHeader,
     /// Raw vector region (`cur_vec_num * dim * element_size` bytes).
-    pub vectors: Vec<u8>,
+    pub vectors: &'a [u8],
     /// Raw graph region (see [`graph_region_len`]).
-    pub graph: Vec<u8>,
+    pub graph: &'a [u8],
     /// `SegmentOffset` per vector.
-    pub labels: Vec<u32>,
+    pub labels: &'a [u32],
 }
 
 /// Splits a chunk file into its header, vector region, graph region and labels.
@@ -334,12 +337,12 @@ pub struct HnswChunk {
 /// The graph region is checked against `u64 layer_sum` plus the two strides, so
 /// a truncated or padded file is reported instead of silently accepted (the C++
 /// loader makes the same assertion).
-pub fn decode_hnsw_chunk(
-    buf: &[u8],
+pub fn decode_hnsw_chunk<'a>(
+    buf: &'a [u8],
     element_size: usize,
     vertex_l0_size: usize,
     vertex_lx_size: usize,
-) -> Result<HnswChunk, FormatError> {
+) -> Result<HnswChunk<'a>, FormatError> {
     let (header, mut at) = HnswHeader::decode(buf)?;
     let vec_len = header.vector_region_len(element_size);
     let labels_len = 4 * header.cur_vec_num as usize;
@@ -349,9 +352,9 @@ pub fn decode_hnsw_chunk(
             got: buf.len(),
         });
     }
-    let vectors = buf[at..at + vec_len].to_vec();
+    let vectors = &buf[at..at + vec_len];
     at += vec_len;
-    let graph = buf[at..buf.len() - labels_len].to_vec();
+    let graph = &buf[at..buf.len() - labels_len];
 
     let layer_sum = u64::from_le_bytes(graph[0..8].try_into().unwrap());
     let expected = graph_region_len(
@@ -511,6 +514,88 @@ pub fn decode_graph_region(
     Ok(out)
 }
 
+/// Where a graph region's parts are, without reading them.
+///
+/// The region is `layer_sum(u64) | vertex records | upper-layer records`, and
+/// every record's shape follows from the strides `mmax0`/`mmax` imply. So a
+/// reader can compute any vertex's neighbour range from these numbers alone and
+/// cast it out of the mapping - no `Vec` of offsets, no `Vec` of neighbours, and
+/// nothing to copy. That matters: on the L scenario the adjacency is 534 MB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphGeometry {
+    pub vertex_count: usize,
+    /// `sizeof(VertexL0) + 4 * mmax0`.
+    pub l0_stride: usize,
+    /// `sizeof(VertexLX) + 4 * mmax`.
+    pub lx_stride: usize,
+    /// Offset of the first upper-layer record.
+    pub upper_at: usize,
+    /// Highest layer any vertex appears in (0 when every vertex is level 0).
+    pub max_layer: usize,
+    /// Total length of the region, so a caller can bounds-check the mapping.
+    pub len: usize,
+}
+
+impl GraphGeometry {
+    /// Byte offset of `node`'s level-0 record within the region.
+    pub fn level0_record(&self, node: usize) -> Option<usize> {
+        (node < self.vertex_count).then(|| 8 + node * self.l0_stride)
+    }
+
+    /// Byte offset of `node`'s record for `layer` (1-based), or `None` when the
+    /// vertex does not reach that layer.
+    pub fn upper_record(&self, node: usize, layer: usize, bytes: &[u8]) -> Option<usize> {
+        let at = self.level0_record(node)?;
+        let layer_count =
+            i32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?).max(0) as usize;
+        if layer == 0 || layer > layer_count {
+            return None;
+        }
+        let layers_p = u64::from_le_bytes(bytes.get(at + 8..at + 16)?.try_into().ok()?) as usize;
+        Some(self.upper_at + layers_p + (layer - 1) * self.lx_stride)
+    }
+}
+
+/// Reads the geometry of a graph region, checking its length.
+pub fn graph_geometry(
+    bytes: &[u8],
+    vertex_count: usize,
+    mmax0: u64,
+    mmax: u64,
+) -> Result<GraphGeometry, FormatError> {
+    let l0_stride = level0_stride(VERTEX_L0_SIZE, mmax0);
+    let lx_stride = levelx_stride(VERTEX_LX_SIZE, mmax);
+    if bytes.len() < 8 {
+        return Err(FormatError::Truncated {
+            need: 8,
+            got: bytes.len(),
+        });
+    }
+    let layer_sum = u64::from_le_bytes(bytes[0..8].try_into().unwrap());
+    let upper_at = 8 + vertex_count * l0_stride;
+    if bytes.len() != upper_at + layer_sum as usize * lx_stride {
+        return Err(FormatError::Truncated {
+            need: upper_at + layer_sum as usize * lx_stride,
+            got: bytes.len(),
+        });
+    }
+    let max_layer = (0..vertex_count)
+        .map(|v| {
+            let at = 8 + v * l0_stride;
+            i32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()).max(0) as usize
+        })
+        .max()
+        .unwrap_or(0);
+    Ok(GraphGeometry {
+        vertex_count,
+        l0_stride,
+        lx_stride,
+        upper_at,
+        max_layer,
+        len: bytes.len(),
+    })
+}
+
 // ---------------------------------------------------------------------------
 // IVF chunk (plain storage) — spec §9.2
 // ---------------------------------------------------------------------------
@@ -631,6 +716,87 @@ pub fn decode_ivf_plain_chunk(
         });
     }
     Ok((header, centroids, parts))
+}
+
+/// One part of a plain IVF chunk, as **byte ranges** instead of copies.
+///
+/// The on-disk form is `[count u32][offsets u32 × n][dims × f32 × n]`, each
+/// region contiguous and 4-byte aligned, so a reader can point at them - which
+/// is what a mapped chunk should do. `decode_ivf_plain_chunk` copies for the
+/// build path; this reports where the data already is.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IvfPlainPartRange {
+    /// Window of the part's `segment_offsets`.
+    pub offsets: std::ops::Range<usize>,
+    /// Window of the part's vector bytes.
+    pub vectors: std::ops::Range<usize>,
+}
+
+/// A plain IVF chunk as ranges, plus the header and the centroid region.
+///
+/// Same layout as [`decode_ivf_plain_chunk`], no copy. `bytes` must be the
+/// chunk's own bytes; the caller keeps the mapping alive.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IvfPlainChunkRanges {
+    pub header: IvfChunkHeader,
+    /// Window of `centroid_count * dimension` `f32`s.
+    pub centroids: std::ops::Range<usize>,
+    pub parts: Vec<IvfPlainPartRange>,
+}
+
+/// Locates the regions [`decode_ivf_plain_chunk`] would copy out of, rejecting
+/// a truncated chunk the same way it does.
+pub fn ivf_plain_chunk_ranges(
+    bytes: &[u8],
+    element_size: usize,
+) -> Result<IvfPlainChunkRanges, FormatError> {
+    let short = |need: usize| FormatError::Truncated {
+        need,
+        got: bytes.len(),
+    };
+    if bytes.len() < 16 {
+        return Err(short(16));
+    }
+    let u32_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+    let header = IvfChunkHeader {
+        row_count: u32_at(0),
+        embedding_count: u32_at(4),
+        dimension: u32_at(8),
+        centroid_count: u32_at(12),
+    };
+    let centroid_floats = header.centroid_count as usize * header.dimension as usize;
+    let mut at = 16;
+    if bytes.len() < at + centroid_floats * 4 {
+        return Err(short(at + centroid_floats * 4));
+    }
+    let centroids = at..at + centroid_floats * 4;
+    at += centroid_floats * 4;
+
+    let mut parts = Vec::with_capacity(header.centroid_count as usize);
+    for _ in 0..header.centroid_count {
+        if bytes.len() < at + 4 {
+            return Err(short(at + 4));
+        }
+        let n = u32_at(at) as usize;
+        at += 4;
+        if bytes.len() < at + n * 4 {
+            return Err(short(at + n * 4));
+        }
+        let offsets = at..at + n * 4;
+        at += n * 4;
+        let vec_len = n * header.dimension as usize * element_size;
+        if bytes.len() < at + vec_len {
+            return Err(short(at + vec_len));
+        }
+        let vectors = at..at + vec_len;
+        at += vec_len;
+        parts.push(IvfPlainPartRange { offsets, vectors });
+    }
+    Ok(IvfPlainChunkRanges {
+        header,
+        centroids,
+        parts,
+    })
 }
 
 /// One scalar-quantized part (spec §9.2 `kScalarQuantization`): the shared
@@ -1554,6 +1720,76 @@ mod tests {
 
         let decoded = decode_graph_region(&bytes, vertices.len(), mmax0, mmax).unwrap();
         assert_eq!(decoded, vertices);
+    }
+
+    /// Reading the graph by offset must agree with decoding it.
+    ///
+    /// `graph_geometry` is what a loaded index uses: it names each record's
+    /// address and the reader casts the neighbour ids straight out of the
+    /// mapping. A mismatch would search the wrong neighbours silently, so every
+    /// vertex of every layer is compared against the decoded form.
+    #[test]
+    fn graph_region_read_by_offset_matches_the_decoded_form() {
+        let mmax0 = 4u64;
+        let mmax = 2u64;
+        let vertices = vec![
+            HnswGraphVertex {
+                layer_count: 1,
+                neighbors_l0: vec![1, 2],
+                upper: vec![vec![3]],
+            },
+            HnswGraphVertex {
+                layer_count: 0,
+                neighbors_l0: vec![0],
+                upper: vec![],
+            },
+            HnswGraphVertex {
+                layer_count: 2,
+                neighbors_l0: vec![0, 1],
+                upper: vec![vec![1], vec![2]],
+            },
+            HnswGraphVertex {
+                layer_count: 0,
+                neighbors_l0: vec![],
+                upper: vec![],
+            },
+        ];
+        let bytes = encode_graph_region(&vertices, mmax0, mmax);
+        let decoded = decode_graph_region(&bytes, vertices.len(), mmax0, mmax).unwrap();
+        let geo = graph_geometry(&bytes, vertices.len(), mmax0, mmax).unwrap();
+
+        assert_eq!(geo.max_layer, 2, "level 0 plus two upper layers");
+        // Read every record out of `bytes` the way a mapped reader does.
+        let read = |layer: usize, node: usize| -> Vec<u32> {
+            let at = if layer == 0 {
+                geo.level0_record(node).unwrap()
+            } else {
+                match geo.upper_record(node, layer, &bytes) {
+                    Some(at) => at,
+                    None => return Vec::new(),
+                }
+            };
+            let count_at = if layer == 0 { at + 16 } else { at };
+            let count = i32::from_le_bytes(bytes[count_at..count_at + 4].try_into().unwrap()).max(0)
+                as usize;
+            (0..count)
+                .map(|k| {
+                    let p = count_at + 4 + k * 4;
+                    u32::from_le_bytes(bytes[p..p + 4].try_into().unwrap())
+                })
+                .collect()
+        };
+
+        for layer in 0..=geo.max_layer {
+            for (node, vertex) in decoded.iter().enumerate().take(vertices.len()) {
+                let expect: &[u32] = if layer == 0 {
+                    &vertex.neighbors_l0
+                } else {
+                    vertex.upper.get(layer - 1).map_or(&[], |v| v)
+                };
+                assert_eq!(read(layer, node), expect, "layer {layer} node {node}");
+            }
+        }
     }
 
     #[test]

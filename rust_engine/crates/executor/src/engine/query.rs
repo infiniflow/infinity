@@ -575,10 +575,10 @@ impl Engine {
             // (`PhysicalFlush::Execute` does the same before its switch).
             if invalidates_result_cache(&qualified) {
                 self.ensure_writable()?;
-                // Backpressure, the same admission the direct insert primitives
-                // apply (`Engine::admit_write`): a statement is refused at the
-                // critical watermark, after one reclaim pass.
-                self.admit_write().await?;
+                // The memory admission for this statement is applied in
+                // `execute_stmt`, before the logical plan is built - one gate
+                // for every statement, rather than one here and another for the
+                // paths that never reach this loop.
             }
             // Result cache: `SELECT` results are reused verbatim when the cache
             // is active; any data-modifying statement invalidates it.
@@ -1138,6 +1138,23 @@ impl Engine {
     /// duration moves to the profile history when it returns — including on the
     /// error path, because the guard deregisters on drop.
     pub(crate) async fn execute_stmt(&self, stmt: &Statement, sql: &str) -> Result<QueryResult> {
+        // Admission, before anything about the statement is planned or
+        // allocated - `execute_stmt_inner` below is where the logical plan is
+        // built, and by then the binder has already materialised column lists,
+        // predicates and search parameters.
+        //
+        // This sits below `execute_statements` on purpose rather than being
+        // repeated per statement arm: every statement reaches here (the SQL
+        // path, the retrying wrapper, the internal builds that go through a
+        // `Statement`), so the ceiling is checked once, at the point where a
+        // refusal costs nothing.
+        //
+        // The class decides the gate: a write or a search reclaims and refuses
+        // (`admit_statement`); a plain `SELECT` does not, because it is what an
+        // operator reads the engine with while memory is already tight.
+        if invalidates_result_cache(stmt) || is_search(stmt) {
+            self.admit_statement().await?;
+        }
         let _query = self.begin_query(stmt, sql);
         // `NewTxnManager::BeginTxnShared`: a statement reads the state as of the
         // clock when it started, so a commit that lands while it runs is not
@@ -1393,7 +1410,6 @@ impl Engine {
                 Ok(QueryResult::values(vec![], Vec::new()))
             }
             Statement::AlterTableDropColumn { table, column } => {
-                self.invalidate_row_cache(table);
                 // Dropping a column that does not exist is `COLUMN_NOT_EXIST`.
                 let schema = self.table_schema(table)?;
                 if !schema.iter().any(|c| c == column) {
@@ -1415,7 +1431,6 @@ impl Engine {
                 // writes a marker per block and leaves every `{column_id}.col`
                 // where it is (`Cleanup` removes it later), so the rows are not
                 // re-encoded and the ids do not move.
-                self.invalidate_row_cache(table);
                 self.invalidate_block_mirror(table);
                 let dc_cmd = self.drop_columns_command(table, column)?;
                 // `GetBlockIDs1`: the blocks the column files live in. Read
@@ -1500,7 +1515,6 @@ impl Engine {
             }
             Statement::AlterTableAdd { table, columns } => {
                 // Rows cached before the new columns lack their defaults.
-                self.invalidate_row_cache(table);
                 self.invalidate_block_mirror(table);
                 // A column may not be added twice (`DUPLICATE_COLUMN_NAME`).
                 let existing = self.table_schema(table)?;
@@ -2100,13 +2114,7 @@ impl Engine {
                     None => (column.clone(), index_type.as_str(), None),
                 };
                 self.validate_index(table, &validate_column, effective_type, opts)?;
-                let existing = self
-                    .storage
-                    .catalog
-                    .list_indexes_for_table(table)?
-                    .into_iter()
-                    .find(|im| im.name == *name)
-                    .map(|im| im.column);
+                let existing = self.storage.catalog.find_index_for_table(table, name)?;
                 if let Some(existing_column) = existing {
                     if !*if_not_exists {
                         return Err(Error::Invalid(format!("index '{name}' already exists")));
@@ -2216,10 +2224,17 @@ impl Engine {
                 }
                 // A functional index is materialised from its base column; the
                 // expression itself is not a column of the table.
-                let has_rows = match &functional {
-                    Some((_, base)) => self.table_schema(table)?.iter().any(|c| c == base),
-                    None => self.table_schema(table)?.iter().any(|c| c == column),
-                };
+                let has_rows = self
+                    .storage
+                    .catalog
+                    .with_cached_table(table, |meta| {
+                        let target = match &functional {
+                            Some((_, base)) => base.as_str(),
+                            None => column.as_str(),
+                        };
+                        meta.columns.iter().any(|c| c == target)
+                    })?
+                    .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
                 if let (Some((func, base)), true) = (&functional, has_rows) {
                     self.register_functional_index(
                         table,
@@ -2330,11 +2345,18 @@ impl Engine {
                     || index_type.eq_ignore_ascii_case("SMVE")
                 {
                     let dims = self
-                        .table_schema(table)
+                        .storage
+                        .catalog
+                        .with_cached_table(table, |meta| {
+                            meta.columns
+                                .iter()
+                                .position(|c| c == column)
+                                .and_then(|i| meta.types.get(i))
+                                .and_then(|ty| type_dim(ty))
+                        })
                         .ok()
-                        .and_then(|s| s.iter().position(|c| c == column))
-                        .and_then(|i| self.column_types(table).ok()?.get(i).cloned())
-                        .and_then(|ty| type_dim(&ty));
+                        .flatten()
+                        .flatten();
                     if let (Some(dims), Some(index_id)) = (dims, created_index_id) {
                         // The memory index belongs to **this** catalog record:
                         // a second index on the same column (`USING SMVE` after
@@ -2349,11 +2371,18 @@ impl Engine {
                 // The sparse BMP index is materialised the same way.
                 if index_type.eq_ignore_ascii_case("BMP") {
                     let width = self
-                        .table_schema(table)
+                        .storage
+                        .catalog
+                        .with_cached_table(table, |meta| {
+                            meta.columns
+                                .iter()
+                                .position(|c| c == column)
+                                .and_then(|i| meta.types.get(i))
+                                .map(|ty| sparse_idx_width(ty))
+                        })
                         .ok()
-                        .and_then(|s| s.iter().position(|c| c == column))
-                        .and_then(|i| self.column_types(table).ok()?.get(i).cloned())
-                        .map(|ty| sparse_idx_width(&ty));
+                        .flatten()
+                        .flatten();
                     if let (Some(width), Some(index_id)) = (width, created_index_id) {
                         let _ = self.sparse_index_by_id(table, column, index_id, width);
                     }

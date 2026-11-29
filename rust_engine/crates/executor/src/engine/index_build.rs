@@ -643,7 +643,6 @@ impl Engine {
         index_id: u64,
         only_segment: Option<u32>,
     ) -> Result<()> {
-        let schema = self.table_schema(table)?;
         // Every secondary column has a chunk form, so the build only reads the
         // indexed column (not the wide vectors in the same row): `index_lookup`
         // merges the chunks with the in-memory tail.
@@ -657,28 +656,35 @@ impl Engine {
                 .get(&tkey)
                 .and_then(|e| e.secondary.functional.get(column).cloned())
         };
-        let (col_idx, type_upper) = match &functional {
-            Some(f) => {
-                let pos = schema
-                    .iter()
-                    .position(|c| c == &f.base)
-                    .ok_or_else(|| Error::Invalid(format!("unknown column '{}'", f.base)))?;
-                (pos, f.returns.clone())
-            }
-            None => {
-                let pos = schema
-                    .iter()
-                    .position(|c| c == column)
-                    .ok_or_else(|| Error::Invalid(format!("unknown column '{column}'")))?;
-                let ty = self
-                    .column_types(table)
-                    .ok()
-                    .and_then(|t| t.get(pos).cloned())
-                    .map(|t| t.trim().to_ascii_uppercase())
-                    .unwrap_or_default();
-                (pos, ty)
-            }
-        };
+        let (col_idx, type_upper) =
+            self.storage
+                .catalog
+                .with_cached_table(table, |meta| -> Result<(usize, String)> {
+                    match &functional {
+                        Some(f) => {
+                            let pos = meta.columns.iter().position(|c| c == &f.base).ok_or_else(
+                                || Error::Invalid(format!("unknown column '{}'", f.base)),
+                            )?;
+                            Ok((pos, f.returns.clone()))
+                        }
+                        None => {
+                            let pos =
+                                meta.columns
+                                    .iter()
+                                    .position(|c| c == column)
+                                    .ok_or_else(|| {
+                                        Error::Invalid(format!("unknown column '{column}'"))
+                                    })?;
+                            let ty = meta
+                                .types
+                                .get(pos)
+                                .map(|t| t.trim().to_ascii_uppercase())
+                                .unwrap_or_default();
+                            Ok((pos, ty))
+                        }
+                    }
+                })?
+                .ok_or_else(|| Error::NotFound(format!("table '{table}'")))??;
         // The tail is registered *before* the scan, not after: a row committed
         // while the scan runs must land somewhere, and the write hook can only
         // put it in a tail that already exists. `base` is the first row id the
@@ -730,6 +736,9 @@ impl Engine {
             .secondary
             .disk
             .remove(&index_id);
+        if base == 0 {
+            return Ok(());
+        }
         // `TINYINT`/`SMALLINT`/`BIGINT` are integral but do not start with
         // `INT`, and a functional index contributes its *return* type here
         // (`abs(c1)` over an integer is a `BIGINT`), so the classification asks
@@ -1462,7 +1471,7 @@ impl Engine {
         // same lock** below, immediately before the seal. Reading it here can
         // only skip a dump early; it cannot let one through, since the decisive
         // read happens with the import excluded.
-        if self.import_in_flight(&table) {
+        if self.has_staging_import(&table) {
             return Ok(());
         }
         // The reference skips a dump when the memory index has nothing new
@@ -1500,18 +1509,22 @@ impl Engine {
             // the blocking leaf, and it runs on the blocking pool while the
             // lock is held.
             //
-            // **Exclusive, not read**: two dumps of one index must not run
-            // together. Each counts the files already on disk to pick its
-            // chunk's path, so two concurrent dumps of the same segment choose
-            // the same name and one write replaces the other - the index then
-            // misses rows the other dump had sealed. A read lock let that
-            // happen (dump and checkpoint only exclude each other, not two
-            // dumps), so this takes the same `write()` the checkpoint does.
-            let _serial = self.storage.flush_lock.write().await;
+            // **Read, not write**: what this guard has to exclude is the
+            // checkpoint's own chunk publication (`publish_spann_chunks`,
+            // `publish_plaid_chunks`), and those take the lock for writing. It
+            // used to be exclusive so that two dumps of one index could not pick
+            // the same file name - both counted the files on disk to choose a
+            // path. That race is gone at its cause: the id now comes from
+            // `take_next_chunk_id`, which bumps a counter under a lock and in one
+            // atomic batch, so two dumps get different ids without excluding
+            // each other (`docs/MAP_MANAGER_PLAN.md` §13.3). A read lock is what
+            // lets two different indexes of one bulk FLUSH seal concurrently -
+            // which the checkpoint's shared lock already allows.
+            let _serial = self.storage.flush_lock.read().await;
             // The decisive read, with imports excluded: `stage_import` holds
             // this lock to raise the marker, so a marker that is absent here
             // cannot appear before the seal finishes.
-            if self.import_in_flight(&table) {
+            if self.has_staging_import(&table) {
                 return Ok(());
             }
             let (seal_table, seal_index) = (table.clone(), version.index.clone());
@@ -2943,6 +2956,68 @@ impl Engine {
 
     /// The engine-wide total: one atomic load. It is what the quota compares
     /// against, and it never takes the table lock or an index lock.
+    /// Bytes the append buffers hold across every table.
+    ///
+    /// The row half of the unsealed ledger (`budget_bytes` adds the index tails
+    /// to it). Reported separately so a reclaim plan can say which of the two
+    /// it is looking at: a dump moves both, but only the buffers hold decoded
+    /// `Value`s, which is the expensive shape.
+    pub(crate) fn row_buffer_bytes(&self) -> u64 {
+        let tables = self.tables.lock().unwrap();
+        tables
+            .values()
+            .map(|entry| entry.unsealed_bytes() as u64)
+            .sum()
+    }
+
+    /// Bytes held by decoded block `version`s and column payload copies.
+    ///
+    /// `MappedBlock` keeps its bytes in the mapping (`heap_bytes() == 0` since
+    /// the version sections moved into the mapping), so this reports what the
+    /// block cache charges beyond page cache - currently nothing, which is the
+    /// point of reporting it: a non-zero figure would mean a copy came back.
+    pub(crate) fn decoded_block_bytes(&self) -> u64 {
+        let maps = self.context.block_maps.lock().unwrap();
+        maps.blocks().map(|block| block.heap_bytes() as u64).sum()
+    }
+
+    /// Heap bytes of the decoded index chunks the buffer budget holds.
+    ///
+    /// These are `Arc<LoadedVectorIndex>` values - decoded graphs and IVF
+    /// segments, not their mappings. `evict_table_caches` is the lever that
+    /// drops them, so this is the figure that says whether that lever has
+    /// anything to do.
+    pub(crate) fn decoded_chunk_bytes(&self) -> u64 {
+        let tables = self.tables.lock().unwrap();
+        tables
+            .values()
+            .map(|entry| {
+                entry
+                    .vector
+                    .values()
+                    .flatten()
+                    .map(|chunk| chunk.bytes as u64)
+                    .sum::<u64>()
+            })
+            .sum()
+    }
+
+    /// Heap bytes of the decoded IVF segments a forced pass can drop.
+    pub(crate) fn decoded_ivf_bytes(&self) -> u64 {
+        let tables = self.tables.lock().unwrap();
+        tables
+            .values()
+            .map(|entry| {
+                entry
+                    .ivf
+                    .values()
+                    .flatten()
+                    .map(|segment| segment.heap_bytes() as u64)
+                    .sum::<u64>()
+            })
+            .sum()
+    }
+
     pub(crate) fn memindex_bytes(&self) -> usize {
         self.context
             .memindex_total

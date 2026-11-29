@@ -421,10 +421,16 @@ impl Engine {
         // `Config::SnapshotDir()`: snapshots live next to the data root unless
         // the caller names a directory (the CLI always does).
         let dir_for = dir.clone();
-        // The catalog lives at `<dir>/catalog`, the path and the substrate the
-        // C++ engine uses for its catalog RocksDB, so a C++ engine can open the
-        // directory the port wrote.
-        let catalog_dir = dir.join("catalog");
+        // The catalog lives at `<dir>/catalog` by default: the path and the
+        // substrate the C++ engine uses for its catalog RocksDB, so a C++ engine
+        // can open the directory the port wrote. `[storage] catalog_dir` may
+        // point somewhere else - the reference treats it as an independent
+        // setting (`config.cppm:35`, `config_impl.cpp:402`), so a deployment
+        // that mounts the catalog on its own volume keeps that layout here too.
+        let catalog_dir = options
+            .catalog_dir
+            .clone()
+            .unwrap_or_else(|| dir.join("catalog"));
         let catalog_store: Arc<dyn MetaStore> = storage::open_store(&catalog_dir)?;
         // A no-WAL open first undoes whatever the previous process wrote after
         // its last checkpoint, then wraps the store so this process's writes
@@ -524,6 +530,7 @@ impl Engine {
                 unsealed_backoff_until: std::sync::atomic::AtomicU64::new(0),
                 unsealed_reclaim_requested: std::sync::atomic::AtomicBool::new(false),
                 unsealed_reclaim_interval: std::sync::atomic::AtomicU64::new(30_000),
+                unsealed_drained_at: std::sync::atomic::AtomicU64::new(0),
                 unsealed_max_tables_per_round: std::sync::atomic::AtomicUsize::new(100),
                 recall: std::sync::Mutex::new(std::collections::HashMap::new()),
                 object_store: Mutex::new(None),
@@ -546,12 +553,6 @@ impl Engine {
                 spann_page_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_PAGE_BUDGET),
                 spann_dirty_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_DIRTY_BUDGET),
                 pending_budget: std::sync::atomic::AtomicUsize::new(512 * 1024 * 1024),
-                scan_gate: ScanGate::new(
-                    std::env::var("INFINITY_SCAN_CONCURRENCY")
-                        .ok()
-                        .and_then(|v| v.parse().ok())
-                        .unwrap_or(2),
-                ),
                 query_count: std::sync::atomic::AtomicU64::new(0),
                 connected_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -804,7 +805,7 @@ impl Engine {
     /// block drain documents) and would put a block write plus an index dump on
     /// the statement's latency. It raises
     /// [`Context::unsealed_reclaim_requested`] instead; the trigger loop's next
-    /// tick runs the same [`Engine::reclaim_unsealed`] the periodic sweep runs.
+    /// tick runs the same [`Engine::reclaim_unsealed_memory`] the periodic sweep runs.
     /// One drain, one place that performs it.
     ///
     /// `table` names the table whose charge changed (the per-row call); `None`
@@ -817,12 +818,12 @@ impl Engine {
         if quota == 0 {
             return;
         }
-        // An `IMPORT` in flight owns its indexes until it commits: the
+        // A write in flight owns its indexes until it commits: the
         // reference's `NewTxn::Import` never reaches the tracer (`PopulateIndex`
         // is the only thing that dumps, once per index per segment, at the
         // end). Firing the waterlines from the staging loop split the chunks at
-        // batch boundaries - see `TableEntry::importing`.
-        if table.is_some_and(|table| self.import_in_flight(table)) {
+        // batch boundaries - see `TableEntry::staging_imports`.
+        if table.is_some_and(|table| self.has_staging_import(table)) {
             return;
         }
         // Fold in what changed: one table when the caller names it (O(that
@@ -859,12 +860,12 @@ impl Engine {
     /// them, and letting them fire cut an index's chunks at whatever batch
     /// boundary the reader had reached. `populate_import_indexes` writes the
     /// chunks once, inside the transaction, as `PopulateIndex` does.
-    pub(crate) fn import_in_flight(&self, table: &str) -> bool {
+    pub(crate) fn has_staging_import(&self, table: &str) -> bool {
         self.tables
             .lock()
             .unwrap()
             .get(&self.table_key(table))
-            .is_some_and(|entry| entry.import_in_flight())
+            .is_some_and(|entry| entry.has_staging_import())
     }
 
     /// Records one sampled query's recall (`SPANN_DESIGN.md` §11.3 item 4).
@@ -1113,7 +1114,40 @@ impl Engine {
         out
     }
 
-    pub(crate) fn fetch_rows_by_ids(&self, table: &str, ids: &[u64]) -> Result<Vec<Vec<Value>>> {
+    /// Decodes `ids` from `table`, reading only the `wanted` schema column
+    /// indices (leaving other slots as `Value::Null` so positions stay aligned
+    /// with the table schema).
+    pub(crate) fn fetch_rows_by_ids_wanted(
+        &self,
+        table: &str,
+        ids: &[u64],
+        wanted: Option<&[usize]>,
+    ) -> Result<Vec<Vec<Value>>> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(cols) = wanted {
+            if let Ok(mut cursor) = self.block_cursor(table) {
+                let pairs = cursor.rows_wanted_cols(ids, Some(cols))?;
+                if pairs.len() == ids.len()
+                    && pairs
+                        .iter()
+                        .zip(ids.iter())
+                        .all(|((seq, _), id)| *seq == *id as usize)
+                {
+                    return Ok(pairs.into_iter().map(|(_, row)| row).collect());
+                }
+                let mut by_id: HashMap<usize, Vec<Value>> = pairs.into_iter().collect();
+                let mut out = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Some(row) = by_id.get(&(*id as usize)) {
+                        out.push(row.clone());
+                    }
+                }
+                let _ = &mut by_id;
+                return Ok(out);
+            }
+        }
         let defaults = self.table_defaults(table).unwrap_or_default();
         let types = self.column_types(table).unwrap_or_default();
         let mut rows = Vec::new();
@@ -1441,13 +1475,6 @@ impl Engine {
         Arc::clone(gates.entry(key).or_default())
     }
 
-    pub(crate) fn invalidate_row_cache(&self, table: &str) {
-        let key = self.table_key(table);
-        if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
-            entry.row_cache = None;
-        }
-    }
-
     /// The live-row count, using the incremental counter when available.
     pub(crate) fn live_row_count(&self, table: &str) -> Result<usize> {
         let key = self.table_key(table);
@@ -1528,6 +1555,30 @@ impl Engine {
 
     /// The key of a table's [`TableEntry`]: the fully-qualified lower-case
     /// name (the C++ catalog's `db.table` key).
+    /// Records that `table` was just accessed, for the reclaim fusion's age arm.
+    ///
+    /// The stamp is [`Self::current_ts`] - the newest **committed** ts - not the
+    /// calling transaction's own commit ts. The latter is not published until
+    /// that commit lands (and never, if it rolls back), so it would write a time
+    /// no other reader can compare against into a figure the reclaim loop ranks.
+    ///
+    /// A table with no entry yet is ignored: nothing is cached for it, so there
+    /// is nothing to age.
+    pub(crate) fn note_table_access(&self, table: &str) {
+        let now = self.current_ts();
+        let key = self.table_key(table);
+        let Ok(mut tables) = self.tables.lock() else {
+            return;
+        };
+        if let Some(entry) = tables.get_mut(&key) {
+            // Monotonic: a long transaction that finishes late reads an older
+            // snapshot and must not move the clock back.
+            if now > entry.last_access_ts {
+                entry.last_access_ts = now;
+            }
+        }
+    }
+
     pub(crate) fn table_key(&self, table: &str) -> String {
         if table.contains('.') {
             table.to_ascii_lowercase()
@@ -1651,14 +1702,14 @@ impl Engine {
             .unwrap()
             .get(&key)
             .and_then(|e| e.block_index.clone());
-        let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
+        let (db_id, table_id, _) = self.storage.catalog.table_record_cached(&table).ok()??;
         // A name can outlive the table it pointed at: a `DROP` followed by a
         // restore (or a re-create) hands the name to a new id **in the same
         // process**. The cached index still names the old id, and every
         // `BlockId` it yields resolves to the dropped table's directory - a
         // restored table would read the rows written after the snapshot.
         if let Some(index) = cached {
-            if index.lock().unwrap().table_id() == meta.id {
+            if index.lock().unwrap().table_id() == table_id {
                 return Some(index);
             }
         }
@@ -1668,9 +1719,8 @@ impl Engine {
             .entry(key.clone())
             .or_default()
             .block_index = None;
-        let db_id = self.database_id_of(&table);
         let index =
-            storage::block_index::BlockIndex::open(self.blocks_root(), db_id, meta.id).ok()?;
+            storage::block_index::BlockIndex::open(self.blocks_root(), db_id, table_id).ok()?;
         let shared = Arc::new(Mutex::new(index));
         self.tables
             .lock()
@@ -2738,16 +2788,19 @@ impl Engine {
     /// table has no layout record yet.
     pub(crate) fn table_catalog_key(&self, table: &str) -> Result<String> {
         // `table` may be qualified (`default_db.wdldl`); the catalog key holds
-        // the bare name.
-        let bare = table.rsplit('.').next().unwrap_or(table);
-        for (k, _v) in self.storage.catalog.store().scan_prefix(b"catalog|tbl|")? {
-            let key = String::from_utf8_lossy(&k).into_owned();
-            let parts: Vec<&str> = key.split('|').collect();
-            if parts.len() >= 5 && parts[3] == bare {
-                return Ok(key);
-            }
-        }
-        Ok(String::new())
+        // the bare name under `catalog|tbl|{db_id}|{bare}|{ts}`.
+        let bare = match table.split_once('.') {
+            Some((_, bare)) => bare,
+            None => table,
+        };
+        let Some((db_id, _table_id, ts)) = self.storage.catalog.table_record_cached(table)? else {
+            return Ok(String::new());
+        };
+        Ok(storage::catalog_format::catalog_table_key(
+            &db_id.to_string(),
+            bare,
+            ts,
+        ))
     }
 
     /// Turns the captured batch into the reference's typed WAL command (`WalCmdCreateTableV2`,
@@ -2783,16 +2836,17 @@ impl Engine {
         check_noop: bool,
     ) -> Result<T> {
         // Lock order: per-table `table_ddl_lock` (if any) -> global `ddl_lock`.
-        // `CreateIndex` and `DropIndex` hold `table_ddl_lock` across `commit_at`
-        // so same-table index mutations cannot conflict on `CheckConflictTxnStore`,
-        // while releasing the global `ddl_lock` immediately after `capture` so
-        // unrelated tables coalesce in `sync_wal_grouped`.
-        // `CreateTable` and `DropTable` also release `ddl_lock` after `capture`
-        // because `next_table_id` is allocated atomically in memory.
+        // Same-table DDL holds `table_ddl_lock` across `commit_at`
+        // so same-table index mutations cannot conflict on `CheckConflictTxnStore`.
+        // The global `ddl_lock` is held until the commit turn is reserved, then
+        // released before `commit_at`: table-id allocations and commit turns
+        // share one order, while unrelated tables can still coalesce in
+        // `sync_wal_grouped`.
         let _table_guard = match &op {
-            TxnOp::CreateIndex { table, .. } | TxnOp::DropIndex { table, .. } => {
-                Some(self.table_ddl_lock(table).await)
-            }
+            TxnOp::CreateTable { table, .. }
+            | TxnOp::DropTable { table, .. }
+            | TxnOp::CreateIndex { table, .. }
+            | TxnOp::DropIndex { table, .. } => Some(self.table_ddl_lock(table).await),
             _ => None,
         };
         let release_before_commit = matches!(
@@ -2804,9 +2858,6 @@ impl Engine {
         );
         let mut ddl_guard = Some(self.ddl_lock.lock().await);
         let (out, mut batch) = self.storage.catalog.capture(f)?;
-        if release_before_commit {
-            ddl_guard.take();
-        }
         // A statement that changes nothing must not spend a timestamp. The
         // reference commits such a transaction through `GetReadCommitTS` — an
         // odd ts, no WAL entry — so `DROP TABLE IF EXISTS <missing>` leaves
@@ -2820,18 +2871,23 @@ impl Engine {
         }
         let turn = self.txn.reserve_commit_ts();
         let commit_ts = turn.ts();
+        if release_before_commit {
+            ddl_guard.take();
+        }
         Catalog::restamp(&mut batch, commit_ts);
         let typed = typed_builder(&batch);
         let mut txn = self.txn.begin();
         // The reference's store type: the conflict matrix reads it, so a DDL
         // meets the appends/updates/compactions that overlap with it
         // (`NewTxn::CheckConflictTxnStore`).
-        let invalidate_table_name = match &op {
-            TxnOp::CreateTable { table, .. }
-            | TxnOp::DropTable { table, .. }
-            | TxnOp::CreateIndex { table, .. }
-            | TxnOp::DropIndex { table, .. } => Some(table.clone()),
-            _ => None,
+        let (invalidate_table_name, index_only) = match &op {
+            TxnOp::CreateTable { table, .. } | TxnOp::DropTable { table, .. } => {
+                (Some(table.clone()), false)
+            }
+            TxnOp::CreateIndex { table, .. } | TxnOp::DropIndex { table, .. } => {
+                (Some(table.clone()), true)
+            }
+            _ => (None, false),
         };
         txn.set_op(op);
         for (key, value) in batch {
@@ -2849,7 +2905,11 @@ impl Engine {
         // repopulate it with the pre-commit schema.
         let committed = self.txn.commit_at(txn, commit_ts).await;
         if let Some(tbl) = invalidate_table_name.as_deref() {
-            self.storage.catalog.invalidate_table(tbl);
+            if index_only {
+                self.storage.catalog.invalidate_table_indexes(tbl);
+            } else {
+                self.storage.catalog.invalidate_table(tbl);
+            }
         } else {
             self.storage.catalog.invalidate_tables();
         }
@@ -3387,7 +3447,7 @@ impl Engine {
             // A full-text `threshold=` filter is answered by the index: the
             // score needs corpus statistics a row-local predicate cannot see,
             // so resolve the qualifying rows once and feed them down.
-            if override_rows.is_none() && join.is_none() {
+            if !is_search && override_rows.is_none() && join.is_none() {
                 if let (Some(t), Some(p)) = (from.as_ref(), where_pred.as_ref()) {
                     if let Some((col, query, packed)) = fulltext_index_call(p) {
                         let (opts, hint) = packed.split_once('\u{1}').unwrap_or((&packed, ""));
@@ -3410,7 +3470,7 @@ impl Engine {
                             let keep: Vec<u64> = match schema.iter().position(|c| c == &col) {
                                 None => Vec::new(),
                                 Some(ci) => self
-                                    .fetch_rows_with_ids(t)
+                                    .fetch_rows_with_ids_wanted(t, &[], Some(&[ci]))
                                     .await?
                                     .into_iter()
                                     .filter(|(_, r)| match r.get(ci) {
@@ -3423,7 +3483,13 @@ impl Engine {
                                     .map(|(id, _)| id as u64)
                                     .collect(),
                             };
-                            let mut out = self.fetch_rows_by_ids(t, &keep)?;
+                            let wanted = if dependent.is_none() {
+                                plan_wanted_schema_cols(&schema, &plan, None)
+                            } else {
+                                None
+                            };
+                            let mut out =
+                                self.fetch_rows_by_ids_wanted(t, &keep, wanted.as_deref())?;
                             if rowid_col {
                                 for (r, id) in out.iter_mut().zip(keep.iter()) {
                                     r.push(Value::Int(*id as i64));
@@ -3457,7 +3523,15 @@ impl Engine {
                                 .collect();
                             // Table order, not score order: this is a WHERE filter.
                             ids.sort_unstable();
-                            let mut out = self.fetch_rows_by_ids(t, &ids)?;
+                            let wanted = if dependent.is_none() {
+                                self.table_schema(t)
+                                    .ok()
+                                    .and_then(|s| plan_wanted_schema_cols(&s, &plan, None))
+                            } else {
+                                None
+                            };
+                            let mut out =
+                                self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
                             if rowid_col {
                                 for (r, id) in out.iter_mut().zip(ids.iter()) {
                                     r.push(Value::Int(*id as i64));
@@ -3470,11 +3544,19 @@ impl Engine {
             }
             // index scan: an equality predicate on an indexed single-table
             // column fetches only the matching rows.
-            if override_rows.is_none() && join.is_none() {
+            if !is_search && override_rows.is_none() && join.is_none() {
                 if let (Some(t), Some(pred)) = (from.as_ref(), where_pred.as_ref()) {
                     if let Some((col, CmpOp::Eq, val)) = pred.as_column_literal() {
                         if let Some(ids) = self.index_lookup(t, col, val) {
-                            let mut rows = self.fetch_rows_by_ids(t, &ids)?;
+                            let wanted = if dependent.is_none() {
+                                self.table_schema(t)
+                                    .ok()
+                                    .and_then(|s| plan_wanted_schema_cols(&s, &plan, None))
+                            } else {
+                                None
+                            };
+                            let mut rows =
+                                self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
                             if rowid_col {
                                 for (r, id) in rows.iter_mut().zip(ids.iter()) {
                                     r.push(Value::Int(*id as i64));
@@ -3551,14 +3633,21 @@ impl Engine {
             // whole table. This has to run after `IndexScanBuilder` (the candidate
             // only exists from here on) and before `run_plan`; `=` never gets here
             // (see `index_scan_range_rows`).
-            if override_rows.is_none() && join.is_none() {
+            if !is_search && override_rows.is_none() && join.is_none() {
                 if let (Some(t), Some((_, scan_columns)), Some(candidate)) =
                     (from.as_ref(), scan_source.as_ref(), candidate.as_ref())
                 {
                     if let Some(ids) =
                         self.index_scan_range_rows(t, &candidate.evaluator, scan_columns)
                     {
-                        let mut rows = self.fetch_rows_by_ids(t, &ids)?;
+                        let wanted = if dependent.is_none() {
+                            self.table_schema(t).ok().and_then(|s| {
+                                plan_wanted_schema_cols(&s, &plan, Some((candidate, scan_columns)))
+                            })
+                        } else {
+                            None
+                        };
+                        let mut rows = self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
                         if rowid_col {
                             for (r, id) in rows.iter_mut().zip(ids.iter()) {
                                 r.push(Value::Int(*id as i64));
@@ -3840,7 +3929,10 @@ impl Engine {
                             .map(|(_, cells)| cells)
                             .collect()
                     }
-                    None => self.fetch_rows_pruned(table, &prune).await.ok()?,
+                    None => self
+                        .fetch_rows_pruned_wanted(table, &prune, Some(&needed))
+                        .await
+                        .ok()?,
                 }
             }
         };
@@ -3889,23 +3981,40 @@ impl Engine {
             .collect())
     }
 
-    /// [`Self::fetch_rows`] with block pruning: the scan hands over the
-    /// predicate's range/equality comparisons, and a block whose
-    /// `blk|…|fast_rough_filter` record proves none of them can hold is not
-    /// decoded at all. Falls back to the plain scan (which is always correct)
-    /// when the mirror is absent.
-    pub(crate) async fn fetch_rows_pruned(
+    /// [`Self::fetch_rows`] with block pruning and column subsetting: only
+    /// `wanted` schema column indices are decoded (leaving other slots as
+    /// `Value::Null` so positions stay aligned).
+    pub(crate) async fn fetch_rows_pruned_wanted(
         &self,
         table: &str,
         prune: &[crate::fast_rough_filter::PruneCond],
+        wanted: Option<&[usize]>,
     ) -> Result<Vec<Vec<Value>>> {
-        if prune.is_empty() {
+        if prune.is_empty() && wanted.is_none() {
             return self.fetch_rows(table).await;
         }
-        if let Some(rows) = self.try_rows_pruned(table, prune).await? {
+        if let Some(rows) = self.try_rows_pruned_wanted(table, prune, wanted).await? {
             return Ok(rows.into_iter().map(|(_, r)| r).collect());
         }
         self.fetch_rows(table).await
+    }
+
+    /// [`Self::fetch_rows_with_ids`] with block pruning and column subsetting.
+    /// When `wanted` is `Some`, only those schema column indices are decoded;
+    /// full-row `row_cache` is not populated with partial rows.
+    pub(crate) async fn fetch_rows_with_ids_wanted(
+        &self,
+        table: &str,
+        prune: &[crate::fast_rough_filter::PruneCond],
+        wanted: Option<&[usize]>,
+    ) -> Result<Vec<(usize, Vec<Value>)>> {
+        if prune.is_empty() && wanted.is_none() {
+            return self.fetch_rows_with_ids(table).await;
+        }
+        if let Some(rows) = self.try_rows_pruned_wanted(table, prune, wanted).await? {
+            return Ok(rows);
+        }
+        self.row_set_from(table).await
     }
 
     /// Next storage sequence id for `table` (max existing + 1).
@@ -3967,36 +4076,12 @@ impl Engine {
         &self,
         table: &str,
     ) -> Result<Vec<(usize, Vec<Value>)>> {
-        let key = self.table_key(table);
-        let (cached, live) = {
-            let tables = self.tables.lock().unwrap();
-            let entry = tables.get(&key);
-            (
-                entry.and_then(|e| e.row_cache.as_ref().map(|c| (c.rows.clone(), c.bytes))),
-                entry.and_then(|e| e.live_rows),
-            )
-        };
-        // The cache holds the latest state; a reader pinned to a timestamp has
-        // to see the rows as of then, so it goes to the table itself.
-        if crate::read_ts() == u64::MAX {
-            if let Some((rows, bytes)) = cached {
-                // The cache is authoritative only while it covers every live row.
-                if live == Some(rows.len()) {
-                    return Ok(rows);
-                }
-                let mut tables = self.tables.lock().unwrap();
-                if let Some(entry) = tables.get_mut(&key) {
-                    if entry.row_cache.as_ref().map(|c| c.bytes) == Some(bytes) {
-                        entry.row_cache = None;
-                    }
-                }
-            }
-        }
-        let rows = self.row_set_from(table).await?;
-        if crate::read_ts() == u64::MAX {
-            self.cache_row_set(table, key, &rows);
-        }
-        Ok(rows)
+        // No decoded-row cache: a scan reads the block mirror, whose pages are
+        // the page cache behind an mmap (`docs/MAP_MANAGER_PLAN.md` §13). The
+        // cache this replaced cloned every row out on each hit, so it paid a
+        // full `Vec<Value>` per row to avoid decoding - and the pages it saved
+        // re-reading were already resident.
+        self.row_set_from(table).await
     }
 
     /// Every live row of `table`, as a scan reads them.
@@ -4021,30 +4106,6 @@ impl Engine {
 
     /// Keeps a decoded row set for the next scan, when it is small and scalar.
     ///
-    /// The cache is only ever consulted while it covers every live row, so it
-    /// can be dropped at any point without changing an answer.
-    pub(crate) fn cache_row_set(&self, table: &str, key: String, rows: &[(usize, Vec<Value>)]) {
-        let types = self.column_types(table).unwrap_or_default();
-        if !scalar_only(&types) {
-            return;
-        }
-        let bytes: usize = 24
-            + rows
-                .iter()
-                .map(|(_, r)| r.iter().map(value_bytes).sum::<usize>())
-                .sum::<usize>();
-        if bytes > ROW_CACHE_BUDGET_BYTES {
-            return;
-        }
-        let mut tables = self.tables.lock().unwrap();
-        let entry = tables.entry(key).or_default();
-        entry.live_rows = Some(rows.len());
-        entry.row_cache = Some(RowCache {
-            rows: rows.to_vec(),
-            bytes,
-        });
-    }
-
     pub(crate) fn fetch_rows_including_deleted(
         &self,
         table: &str,
@@ -4152,15 +4213,16 @@ impl Engine {
     /// Returns `None` when the table has no block mirror or the mirror does not
     /// match its recorded row ids, so the caller falls back to the KV row store.
     pub(crate) async fn try_rows(&self, table: &str) -> Result<Option<TableRows>> {
-        self.try_rows_pruned(table, &[]).await
+        self.try_rows_pruned_wanted(table, &[], None).await
     }
 
     /// [`Self::try_rows`] with block pruning: a block whose prefilter rules
     /// out the predicate is never decoded.
-    pub(crate) async fn try_rows_pruned(
+    pub(crate) async fn try_rows_pruned_wanted(
         &self,
         table: &str,
         prune: &[crate::fast_rough_filter::PruneCond],
+        wanted_cols: Option<&[usize]>,
     ) -> Result<Option<TableRows>> {
         let table = if table.contains('.') {
             table.to_string()
@@ -4190,16 +4252,23 @@ impl Engine {
             .unwrap()
             .get(&key)
             .and_then(|e| e.block_rows.clone());
-        let wanted: Vec<usize> = (0..schema.len()).collect();
+        let all_cols: Vec<usize>;
+        let wanted: &[usize] = match wanted_cols {
+            Some(cols) => cols,
+            None => {
+                all_cols = (0..schema.len()).collect();
+                &all_cols
+            }
+        };
         // All rows still buffered: read them as the `Value`s they already are
         // (see `buffered_rows_values`). The visibility rules are the ones the
         // block reader applies to the same rows.
         if !self.wide_text_columns(table) {
-            if let Some(rows) = self.buffered_rows_values(table, None) {
+            if let Some(rows) = self.buffered_rows_values(table, wanted_cols) {
                 return Ok(Some(rows));
             }
         }
-        let Ok((_, rows)) = self.read_blocks_pruned_values(table, &wanted, prune).await else {
+        let Ok((_, rows)) = self.read_blocks_pruned_values(table, wanted, prune).await else {
             return Ok(None);
         };
         // The snapshot and the scan both list the rows the mirror makes
@@ -4252,24 +4321,6 @@ impl Engine {
         };
         let table = table.as_str();
         let schema = self.table_schema(table)?;
-        // A decoded row cache answers a projection faster than decoding the
-        // block mirror; leave the scan to it.
-        let key = self.table_key(table);
-        let cached = if crate::read_ts() == u64::MAX {
-            self.tables
-                .lock()
-                .unwrap()
-                .get(&key)
-                .and_then(|e| e.row_cache.as_ref().map(|c| c.rows.len()))
-        } else {
-            // A pinned reader cannot take the cache: it holds the latest state.
-            None
-        };
-        if let Some(len) = cached {
-            if len == self.live_row_count(table)? {
-                return Ok(None);
-            }
-        }
         let mut wanted: Vec<usize> = Vec::new();
         for item in items {
             match item {
@@ -4955,7 +5006,7 @@ impl Engine {
     /// but retired** (`overridden`), or it is there and the row could not be
     /// fetched (the block side, not this index). The counts alone cannot say
     /// which: `total_docs` is what decides whether the cache is reused at all.
-    #[cfg(test)]
+    #[cfg(debug_assertions)]
     pub(crate) fn text_index_state(&self, table: &str, index_id: u64, probe: &[u64]) -> String {
         let tkey = self.table_key(table);
         let (shared, live_rows, epoch, built) = {
@@ -4979,8 +5030,9 @@ impl Engine {
         };
         let mut out = format!(
             "{table}#{index_id} epoch={epoch} built={built:?} live_rows={live_rows:?} \
-             total_docs={} overridden={} pending_publish={:?} inflight={}",
+             total_docs={} covered={} overridden={} pending_publish={:?} inflight={}",
             index.total_docs(),
+            index.covered_rows(),
             index.overridden.len(),
             index.pending_publish,
             index.inflight.is_some(),
@@ -5016,6 +5068,20 @@ impl Engine {
             ));
         }
         out
+    }
+
+    /// [`Self::text_index_state`] for an **integration** test.
+    ///
+    /// Those tests are separate crates, so a `pub(crate)` debug dump is not
+    /// reachable from them; this is the one entry point they need to report
+    /// what a short `MATCH` answer saw.
+    // `debug_assertions`, not `cfg(test)`: an integration test links the
+    // library built **without** `cfg(test)`, so only this reaches it (the same
+    // reason `storage::mapped::test_guard` is gated this way).
+    #[cfg(debug_assertions)]
+    pub fn text_index_state_of(&self, table: &str, probe: &[u64]) -> Option<String> {
+        let index_id = self.fulltext_index_id(table, "body")?;
+        Some(self.text_index_state(table, index_id, probe))
     }
 
     /// The cached index for `index_id`, when it belongs to the current layout and
@@ -5070,7 +5136,12 @@ impl Engine {
         let (complete, segments, tail, overridden) = {
             let g = idx.read().await;
             (
-                g.total_docs(),
+                // **Coverage, not BM25's `N`.** A row with no text is a row this
+                // index still accounts for; measuring with `total_docs` made an
+                // index that covered the table look short whenever any row was
+                // text-less, so every statement rebuilt it and nothing past the
+                // rebuild's resume point ever answered.
+                g.covered_rows(),
                 g.reader.segments.len(),
                 g.tails().map(|m| m.pending_docs()).sum::<usize>(),
                 g.overridden.len(),
@@ -5163,10 +5234,11 @@ impl Engine {
         if let Some(idx) = cached {
             return Ok(idx);
         }
-        let schema = self.table_schema(table)?;
-        let col = schema
-            .iter()
-            .position(|c| c == column)
+        let col = self
+            .storage
+            .catalog
+            .with_cached_table(table, |meta| meta.columns.iter().position(|c| c == column))?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?
             .ok_or_else(|| Error::NotFound(format!("column '{column}'")))?;
         // The chunk list the catalog holds, in the reference's layout
         // (`idx_{id}/seg_{n}/ft_{base:016x}`). It is the **only** input: the
@@ -5259,7 +5331,7 @@ impl Engine {
         // when the chunks are *also* short of the table's live rows. Then the
         // chunks at and after the hole are dropped and those rows are rebuilt
         // from the blocks, which keeps the count exact.
-        let covered = index.total_docs();
+        let covered = index.covered_rows();
         if covered < reserved {
             if let Some(hole) = index.first_coverage_hole() {
                 let dropped = index.drop_chunks_from(hole);
@@ -5356,7 +5428,10 @@ impl Engine {
         // inside an async fn makes the whole future non-`Send` even when no
         // await follows it.
         let covered = index.read().await.covered_row_segments();
-        let built_docs = index.read().await.total_docs();
+        // Coverage, not BM25's `N`: this figure is compared against the cached
+        // index's to decide which one describes more of the table, and a row
+        // with no text is a row this build still accounts for.
+        let built_docs = index.read().await.covered_rows();
         // The count the cache holds right now, taken **between** two short
         // `tables` guards: the index lock may not be taken under `tables` (a
         // reader holds the index while it fetches rows, and that fetch needs
@@ -5370,7 +5445,7 @@ impl Engine {
                     .and_then(|entry| entry.text.get(&index_id).cloned())
             };
             let docs = match cached.as_ref() {
-                Some(cached) => Some(cached.read().await.total_docs()),
+                Some(cached) => Some(cached.read().await.covered_rows()),
                 None => None,
             };
             (cached, docs)
@@ -7389,14 +7464,6 @@ impl Engine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Bytes the block cache is charged for: the mapped files plus the heap
-    /// their decoded `version`s occupy. The mappings are the page-cache
-    /// footprint the buffer budget used to approximate for blocks (index
-    /// chunks are mapped too, and counted process-wide by `storage::mapped`).
-    pub fn buffer_used_bytes(&self) -> usize {
-        self.context.block_maps.lock().unwrap().bytes()
-    }
-
     /// Begins a table restore that is only applied by
     /// [`PendingRestore::commit`].
     pub fn begin_restore_table_snapshot(&self, name: &str) -> Result<PendingRestore<'_>> {
@@ -7900,9 +7967,13 @@ impl Engine {
         }
     }
 
-    /// The current value of a configuration knob (the `config` map filled by
-    /// `SET CONFIG`), for the `ShowConfig` RPC. Known knobs fall back to the
-    /// engine defaults the reference reports before any `SET CONFIG`.
+    /// The current value of a configuration knob, for the `ShowConfig` RPC.
+    ///
+    /// One map answers this: `Engine::seed_config` fills it from the resolved
+    /// config file at startup and `SET CONFIG` overwrites entries in it, so a
+    /// file entry and a runtime setting are the same kind of value. Knobs that
+    /// have no entry in the config file are read from the component that owns
+    /// them instead, because the file never names them.
     pub fn config_get(&self, key: &str) -> Option<String> {
         let key = key.to_ascii_lowercase();
         if let Some(v) = self.context.config.lock().unwrap().get(&key) {
@@ -7913,12 +7984,25 @@ impl Engine {
         if key == "mem_index_capacity" {
             return Some(self.memindex_capacity().to_string());
         }
+        // `wal_flush` is not a `SET CONFIG` knob in this port either: it comes
+        // from `[wal] wal_flush` at startup, so the live value is the one the
+        // transaction manager holds. It is rendered with `as_str`, the same
+        // spelling the config file and `SET CONFIG` accept, so a value read
+        // back can be written again unchanged.
+        if key == "wal_flush" {
+            return Some(self.wal_flush().as_str().to_string());
+        }
+        // A bare engine - `cargo test`, the embedded FFI, anything that never
+        // called `seed_config` - has an empty map. Report the same defaults the
+        // CLI's `Config` starts from, so every queryable knob answers in every
+        // deployment instead of only in a served one.
         let default = match key.as_str() {
+            "cache_result_capacity" => "10000",
+            "checkpoint_interval" => "10",
+            "cleanup_interval" => "60",
             "log_level" => "info",
+            "optimize_interval" => "30",
             "result_cache" => "off",
-            "cache_result_capacity" => "1024",
-            "checkpoint_interval" => "0",
-            "cleanup_interval" => "1000",
             _ => return None,
         };
         Some(default.to_string())
@@ -7993,8 +8077,17 @@ impl Engine {
         index_type: &str,
         opts: &[(String, String)],
     ) -> Result<()> {
-        let schema = self.table_schema(table)?;
-        let Some(ci) = schema.iter().position(|c| c == column) else {
+        let col_type = self
+            .storage
+            .catalog
+            .with_cached_table(table, |meta| {
+                meta.columns
+                    .iter()
+                    .position(|c| c == column)
+                    .map(|ci| meta.types.get(ci).cloned().unwrap_or_default())
+            })?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let Some(ty) = col_type else {
             // A functional-index target must be a call to a known scalar.
             // A plain arithmetic target (`c1 + 5`) is a valid functional index;
             // only a call `fn(...)` has to name a known scalar.
@@ -8045,12 +8138,7 @@ impl Engine {
             }
             return Ok(());
         };
-        let ty = self
-            .column_types(table)?
-            .get(ci)
-            .cloned()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
+        let ty = ty.to_ascii_uppercase();
         match index_type.to_ascii_uppercase().as_str() {
             "" => {}
             "BMP" => {
@@ -8395,14 +8483,8 @@ impl Engine {
         hidden: &[String],
         columns: &[String],
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
-        // A full-text scan holds the whole table's token data; bound how many
-        // run at once so a handful of concurrent readers cannot exhaust memory.
-        // Taking the slot is an `await`: a reader that has to wait yields its
-        // task, so it never parks the thread that would poll the scan's own
-        // fan-out.
-        let _scan = self.context.scan_gate.enter().await;
         let out = self
-            .search_text_terms_with_slot(table, m, pred, hidden, columns)
+            .search_text_terms_inner(table, m, pred, hidden, columns)
             .await?;
         // An empty answer on a table full of matches is the failure this trace
         // exists for: record what the index held when it answered.
@@ -8441,12 +8523,12 @@ impl Engine {
         Ok(out)
     }
 
-    /// [`Self::search_text_terms`] for a caller that already holds the scan
-    /// slot. The `default_field` fallback re-enters the statement with the
-    /// field filled in, and taking a second slot on one thread is a deadlock:
-    /// the gate admits two scans, so two concurrent statements doing that
-    /// would each wait for the slot the other is holding.
-    async fn search_text_terms_with_slot(
+    /// The body of [`Self::search_text_terms`].
+    ///
+    /// Separate from its caller because the `default_field` fallback re-enters
+    /// with the field filled in, and the entry point traces an empty answer;
+    /// keeping the recursion here means the fallback does not pay for the trace.
+    async fn search_text_terms_inner(
         &self,
         table: &str,
         m: &MatchClause,
@@ -8458,13 +8540,19 @@ impl Engine {
         // A full-text search runs through an index; without one the C++ engine
         // refuses the statement.
         if m.kind.eq_ignore_ascii_case("text") {
-            let indexes = self.storage.catalog.list_indexes().unwrap_or_default();
+            // Per table, not `list_indexes()`: that call scans the whole index
+            // catalog (every table's records) on every text query, and it has no
+            // cache. `indexes_of_table` is one bounded prefix scan cached per
+            // table, so a warm query pays a hash lookup.
+            let indexes = self
+                .storage
+                .catalog
+                .indexes_of_table(&self.qualified_table(table))
+                .unwrap_or_default();
             for col in match_columns(&m.column) {
-                let has = indexes.iter().any(|im| {
-                    im.table == table
-                        && im.column == col
-                        && im.index_type.eq_ignore_ascii_case("FULLTEXT")
-                });
+                let has = indexes
+                    .iter()
+                    .any(|im| im.column == col && im.index_type.eq_ignore_ascii_case("FULLTEXT"));
                 if !has {
                     return Err(Error::Invalid(format!(
                         "fulltext index does not exist for column '{col}'"
@@ -8567,12 +8655,11 @@ impl Engine {
                     let name = schema[ci].clone();
                     // Re-dispatch with the field filled in, so the single-field
                     // path below does the tokenising, scoring and boosting.
-                    // Carries this call's scan slot rather than taking another.
                     let mut m2 = m.clone();
                     m2.column = name;
                     // The re-dispatch is recursive, so the future is boxed.
                     return Box::pin(
-                        self.search_text_terms_with_slot(table, &m2, pred, hidden, columns),
+                        self.search_text_terms_inner(table, &m2, pred, hidden, columns),
                     )
                     .await;
                 }
@@ -10664,10 +10751,6 @@ impl Engine {
         if !m.kind.eq_ignore_ascii_case("VECTOR") && !is_sparse && !is_tensor {
             return Ok((Vec::new(), hidden));
         }
-        // A vector/sparse/tensor scan also reads most of the table; share the
-        // same bound as full-text scans (acquired after the TEXT early return,
-        // which takes the slot itself).
-        let _scan = self.context.scan_gate.enter().await;
         // A trailing index name in `MATCH VECTOR (col, vec, 'float', 'l2', k,
         // 'idx')` must reference an existing index.
         if !is_tensor && !is_sparse {
@@ -10675,13 +10758,17 @@ impl Engine {
                 let name = name.trim();
                 // A bare identifier is an index hint; anything with `=` is a
                 // search option (`threshold=200`).
+                //
+                // Per table, not `list_indexes()`: the hint names an index on
+                // *this* table, and the whole-catalog scan it used to do read
+                // every table's records with no cache.
                 if !name.is_empty()
                     && !name.contains('=')
                     && !name.contains(';')
                     && !self
                         .storage
                         .catalog
-                        .list_indexes()?
+                        .indexes_of_table(&self.qualified_table(table))?
                         .iter()
                         .any(|im| im.name == name)
                 {
@@ -10689,7 +10776,7 @@ impl Engine {
                 }
             }
         }
-        // `USING INDEX (name)` must reference an existing index
+        // `USING INDEX (name)` must reference an existing index on `table`
         if let Some(list) = using_index {
             for name in list
                 .trim()
@@ -10702,7 +10789,7 @@ impl Engine {
                 if !self
                     .storage
                     .catalog
-                    .list_indexes()?
+                    .indexes_of_table(&self.qualified_table(table))?
                     .iter()
                     .any(|im| im.name == name)
                 {
@@ -11128,66 +11215,6 @@ impl Engine {
             }
         }
 
-        // Sparse: answer from the write-time BMP index when no predicate needs
-        // the other columns; it already covers every live row.
-        if is_sparse
-            && !types.get(col_idx).map(|t| is_bit_type(t)).unwrap_or(false)
-            && pred.is_none()
-            && in_filter.is_none()
-            && search_filter.is_none()
-        {
-            let width = sparse_idx_width(types.get(col_idx).map(String::as_str).unwrap_or(""));
-            let qv: Vec<(i32, f32)> = parse_sparse(&query_items)
-                .into_iter()
-                .map(|(i, v)| (i as i32, v as f32))
-                .collect();
-            if !qv.is_empty() {
-                let column = match_columns(&m.column)
-                    .first()
-                    .cloned()
-                    .unwrap_or_default();
-                // A column without a BMP index is answered by the exact scan
-                // (the reference's `PlanWithIndex` skips a column whose index
-                // the catalog does not list).
-                let index = self.sparse_index_for(table, &column, width).ok();
-                if let Some(index) = index {
-                    let dead = self.tombstone_set(table)?;
-                    let bmp_options = parse_bmp_search_options(with_opts, &params);
-                    let hits = index
-                        .read()
-                        .unwrap()
-                        .search(&qv, topn.max(1), &dead, bmp_options);
-                    let scored: Vec<(u64, f64)> = hits
-                        .into_iter()
-                        .map(|(seq, score)| (seq, f64::from(score)))
-                        .filter(|(_, score)| threshold.map(|t| *score >= t).unwrap_or(true))
-                        .collect();
-                    let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq).collect();
-                    let mut by_id: HashMap<usize, Vec<Value>> = self
-                        .fetch_some_rows_with_ids(table, &wanted)?
-                        .into_iter()
-                        .map(|(seq, row)| (seq, Self::project_search_row(row, columns, &schema)))
-                        .collect();
-                    let mut out = Vec::new();
-                    for (seq, score) in scored {
-                        let Some(mut row) = by_id.remove(&(seq as usize)) else {
-                            continue;
-                        };
-                        Self::layout_search_row(
-                            &mut row,
-                            columns,
-                            seq as usize,
-                            score,
-                            -score,
-                            true,
-                        );
-                        out.push(row);
-                    }
-                    return Ok((out, hidden));
-                }
-            }
-        }
-
         // Multi-vector: answer from the write-time EMVB index (sealed chunks
         // plus the memory tail) when no predicate needs the other columns.
         // C++: `PhysicalMatchTensorScan` over `EMVBIndexInMem`/segment readers.
@@ -11321,33 +11348,87 @@ impl Engine {
         // that here is what made a mostly-deleted table answer a short - or
         // empty - top-k: the beam and the candidate pool were sized for
         // `topn`, and every row they reached had been deleted.
-        let (tombstones, tombstones_ok) = if has_filter {
-            (None, true)
-        } else {
-            // Only needed when nothing else reads the journal for this
-            // statement: a predicate's mask is built from the live row set,
-            // which already excludes the tombstones. A journal that cannot be
-            // read leaves the mask out, which falls back to the exact scan -
-            // never to answering a row the statement may not see.
-            match self.tombstone_set_at(table, crate::read_ts()) {
-                Ok(dead) => (Some(dead), true),
-                Err(_) => (None, false),
-            }
+        let (tombstones, tombstones_ok) = match self.tombstone_set_at(table, crate::read_ts()) {
+            Ok(dead) => (Some(dead), true),
+            Err(_) => (None, false),
         };
-        let allowed: Option<common::RowMask> = match (has_filter, tombstones) {
-            (true, _) => {
+        let allowed: Option<common::RowMask> = match (has_filter, &tombstones) {
+            (true, Some(dead)) => {
                 let filters: Vec<&Expr> = pred
                     .into_iter()
                     .chain(in_filter.as_ref())
                     .chain(search_filter.as_ref())
                     .collect();
-                self.columnar_mask_rows(table, &filters).await
+                self.columnar_mask_rows(table, &filters).await.map(|mask| {
+                    if dead.is_empty() {
+                        mask
+                    } else {
+                        mask.with_excluded(Some((**dead).clone()))
+                    }
+                })
             }
+            (true, None) => None,
             (false, Some(dead)) if !dead.is_empty() => {
-                Some(common::RowMask::all_true().with_excluded(Some((*dead).clone())))
+                Some(common::RowMask::all_true().with_excluded(Some((**dead).clone())))
             }
             (false, _) => None,
         };
+        // Sparse: answer from the write-time BMP index when there is no
+        // filter or `allowed` covers every predicate (C++ `BMPAlgBase::SearchKnn`
+        // with `BitmaskFilter`).
+        if is_sparse && !bit_sparse && (!has_filter || allowed.is_some()) {
+            let width = sparse_idx_width(types.get(col_idx).map(String::as_str).unwrap_or(""));
+            let qv: Vec<(i32, f32)> = parse_sparse(&query_items)
+                .into_iter()
+                .map(|(i, v)| (i as i32, v as f32))
+                .collect();
+            if !qv.is_empty() {
+                let column = match_columns(&m.column)
+                    .first()
+                    .cloned()
+                    .unwrap_or_default();
+                let index = self.sparse_index_for(table, &column, width).ok();
+                if let Some(index) = index {
+                    let empty_dead = common::RowBitmap::new();
+                    let dead = tombstones.as_deref().unwrap_or(&empty_dead);
+                    let bmp_options = parse_bmp_search_options(with_opts, &params);
+                    let hits = index.read().unwrap().search(
+                        &qv,
+                        topn.max(1),
+                        dead,
+                        bmp_options,
+                        allowed.as_ref(),
+                    );
+                    let scored: Vec<(u64, f64)> = hits
+                        .into_iter()
+                        .map(|(seq, score)| (seq, f64::from(score)))
+                        .filter(|(_, score)| threshold.map(|t| *score >= t).unwrap_or(true))
+                        .collect();
+                    let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq).collect();
+                    let mut by_id: HashMap<usize, Vec<Value>> = self
+                        .fetch_some_rows_with_ids(table, &wanted)?
+                        .into_iter()
+                        .map(|(seq, row)| (seq, Self::project_search_row(row, columns, &schema)))
+                        .collect();
+                    let mut out = Vec::new();
+                    for (seq, score) in scored {
+                        let Some(mut row) = by_id.remove(&(seq as usize)) else {
+                            continue;
+                        };
+                        Self::layout_search_row(
+                            &mut row,
+                            columns,
+                            seq as usize,
+                            score,
+                            -score,
+                            true,
+                        );
+                        out.push(row);
+                    }
+                    return Ok((out, hidden));
+                }
+            }
+        }
         // Walk a persisted HNSW graph instead of every row when one is loaded
         // for this column (plan #70). The candidates are still scored exactly
         // below, so the ranking equals the exhaustive scan whenever the graph
@@ -11558,7 +11639,10 @@ impl Engine {
             let no_newer_commit = read_ts == u64::MAX || self.txn.current_ts() < read_ts;
             match probe {
                 Some(probe)
-                    if !has_filter
+                    // When `has_filter` is true, `allowed` is `Some` (guarded above) and
+                    // `probe.scored` is only populated when `uncovered` is empty, so every
+                    // hit was already admitted by `allowed` inside the index search.
+                    if (!has_filter || allowed.is_some())
                         && tombstones_ok
                         && no_newer_commit
                         && probe.scored.is_some()
@@ -11619,16 +11703,16 @@ impl Engine {
                 Vec::new()
             } else {
                 match &vector_candidates {
-                    // The fast path: an unfiltered dense embedding whose declared
-                    // shape matches the query. The row is decoded as `f32` out of its
-                    // block (`BlockCursor::vectors`) instead of being rendered into
-                    // the text form and parsed back - on 1536d that round trip was
-                    // ~240 us of rendering plus ~27 us of parsing per candidate,
-                    // which made the pool the entire query
-                    // (`spann_query_profile_1536d`).
+                    // The fast path: a dense embedding whose declared shape matches
+                    // the query (including filtered probes, since both index hits and
+                    // `uncovered_rows` already passed `allowed`). The row is decoded as
+                    // `f32` out of its block (`BlockCursor::vectors`) instead of being
+                    // rendered into the text form and parsed back - on 1536d that round
+                    // trip was ~240 us of rendering plus ~27 us of parsing per candidate,
+                    // which made the pool the entire query (`spann_query_profile_1536d`).
                     Some(cands)
                         if !cands.is_empty()
-                        && !has_filter
+                        && (!has_filter || allowed.is_some())
                         && !is_sparse
                         && !is_tensor
                         // `f32` only: `cursor.vectors` below decodes the block
@@ -11856,7 +11940,7 @@ impl Engine {
         // One BMP index per query over the scanned rows: sparse vectors use the
         // ported block-max scoring; other kinds leave this empty.
         let bmp_scores: HashMap<usize, f64> = (|| {
-            if !is_sparse || bit_sparse || pred.is_some() || in_filter.is_some() {
+            if !is_sparse || bit_sparse || (has_filter && allowed.is_none()) {
                 return HashMap::new();
             }
             let qv: Vec<(u32, f32)> = parse_sparse(&query_items)
@@ -11927,7 +12011,12 @@ impl Engine {
                 let Ok(reader) = storage::bmp::BmpReader::open(&path, width) else {
                     continue;
                 };
-                for (row, score) in reader.search(&query_i32, topn.max(1), bmp_options) {
+                for (row, score) in
+                    reader.search_filtered(&query_i32, topn.max(1), bmp_options, |row| {
+                        let id = (segment << 32) | row as u64;
+                        allowed.as_ref().is_none_or(|mask| mask.contains(id))
+                    })
+                {
                     let id = ((segment << 32) | row as u64) as usize;
                     let score = score as f64;
                     best.entry(id)
@@ -12051,18 +12140,13 @@ impl Engine {
         if !missing.is_empty() {
             let set: std::collections::HashSet<usize> =
                 missing.iter().map(|seq| *seq as usize).collect();
-            // The columns the plan reads, plus the scored one: the tensor and
-            // sparse paths score from the row itself (`scan.execute`), so
-            // dropping it would leave every score at zero. The extra column is
-            // cut off below.
+            // The columns the plan reads: scoring already finished above, so
+            // `col_idx` is only read here if the query itself projects it.
             let schema = self.table_schema(table).unwrap_or_default();
-            let mut read: Vec<usize> = table_columns
+            let read: Vec<usize> = table_columns
                 .iter()
                 .filter_map(|c| schema.iter().position(|s| *s == **c))
                 .collect();
-            if !read.contains(&col_idx) {
-                read.push(col_idx);
-            }
             // One pass over the blocks that hold any of the wanted rows, not a
             // point read per row: a point read took the journal/KV path and cost
             // ~3 ms per row on this table, so ten result rows spent 28 ms after
@@ -12474,6 +12558,20 @@ impl Engine {
         // read inside the loop so a test that passes four zeros stays inert.
         reclaim_interval: std::time::Duration,
     ) {
+        {
+            let mut config = self.context.config.lock().unwrap();
+            for (key, interval) in [
+                ("checkpoint_interval", checkpoint_interval),
+                ("cleanup_interval", cleanup_interval),
+                ("optimize_interval", optimize_interval),
+            ] {
+                if interval.subsec_nanos() == 0 {
+                    config
+                        .entry(key.into())
+                        .or_insert_with(|| interval.as_secs().to_string());
+                }
+            }
+        }
         let processor = Arc::new(BGTaskProcessor::new(1));
         processor.start().await;
         self.attach_bg_task_processor(processor);
@@ -12565,19 +12663,24 @@ impl Engine {
             G::SessionCount => "1".to_string(),
             // Mapped bytes over the configured budget: the reference reports
             // what its buffer objects charge the pool, the port reports what
-            // the mappings cover (nothing is copied out of them).
+            // the mappings cover (nothing is copied out of them). This is the
+            // process's whole mapping footprint - every block and index chunk,
+            // deduped by file identity - not just what the block symbol cache
+            // happens to hold (`docs/MAP_MANAGER_PLAN.md` §3.2).
             G::BufferPoolUsage => format!(
                 "{}/{}",
-                self.buffer_used_bytes(),
+                storage::mapped::mapped_bytes(),
                 self.buffer_memory_limit()
             ),
             G::SchedulePolicy => "round robin".to_string(),
             G::NextTxnId => self.txn.current_transaction_id().to_string(),
-            // C++ `BufferManager::BufferedObjectCount`: the reference counts
-            // the payloads it holds; the port counts the block mappings it
-            // shares (index chunks are mapped too, but they belong to the
-            // index structures, not to this pool).
-            G::BufferedObjectCount => self.context.block_maps.lock().unwrap().len().to_string(),
+            // C++ `BufferManager::BufferedObjectCount`: the reference reports
+            // `buffer_map_.size()` - the objects its buffer manager holds. The
+            // equivalent here is the mapping table: one entry per distinct file
+            // the process has mapped, blocks and index chunks alike. Counting
+            // only the block symbols would undercount by every index chunk, and
+            // those are the mappings a search actually keeps resident.
+            G::BufferedObjectCount => storage::mapped::mapping_count().to_string(),
             // C++ `BufferManager::WaitingGCObjectCount`: a mapping is either in
             // use or gone, so nothing waits for the GC.
             G::UnusedBufferObjectCount => "0".to_string(),
@@ -13023,6 +13126,50 @@ impl Engine {
         self.txn.append_cleanup().await?;
         cleaned
     }
+}
+
+/// Schema column indices needed by `plan` (plus `candidate` if an index scan
+/// will still evaluate over the materialised rows). `None` means all schema
+/// columns are needed.
+fn plan_wanted_schema_cols(
+    schema: &[String],
+    plan: &LogicalPlan,
+    candidate: Option<(&planner::index_scan::IndexScanCandidate, &[String])>,
+) -> Option<Vec<usize>> {
+    let loads = planner::column::LazyLoad::collect(plan);
+    if loads.is_empty() {
+        return None;
+    }
+    let mut wanted = Vec::new();
+    for load in &loads {
+        for col in &load.columns {
+            if crate::is_search_hidden(col) {
+                continue;
+            }
+            let idx = schema.iter().position(|s| s == col)?;
+            wanted.push(idx);
+        }
+    }
+    if let Some((cand, scan_columns)) = candidate {
+        let mut expr_cols = std::collections::BTreeSet::new();
+        planner::column::collect_expr_columns(&cand.index_filter, &mut expr_cols);
+        if let planner::index_scan::IndexFilterEvaluator::Secondary(sec) = &cand.evaluator {
+            expr_cols.insert(sec.column_id);
+        }
+        for ci in expr_cols {
+            let name = scan_columns.get(ci)?;
+            if !crate::is_search_hidden(name) {
+                let idx = schema.iter().position(|s| s == name)?;
+                wanted.push(idx);
+            }
+        }
+    }
+    wanted.sort_unstable();
+    wanted.dedup();
+    if wanted.len() == schema.len() {
+        return None;
+    }
+    Some(wanted)
 }
 
 /// `bm25_param_k1` / `bm25_param_b`, validated the way

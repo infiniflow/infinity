@@ -653,7 +653,6 @@ impl Engine {
         // `batch_gate`, so the batch gate alone does not exclude them.
         let compact_gate = self.bottom_gate(table);
         let compact_turn = compact_gate.lock().await;
-        self.invalidate_row_cache(table);
         // Compaction moves rows between segments without changing how many are
         // live, so the counter survives even though the mirror's row-id
         // snapshot does not (it stops matching the moment the first row moves).
@@ -777,8 +776,6 @@ impl Engine {
                             },
                         );
                     }
-                    // Compaction renumbered every row.
-                    entry.row_cache = None;
                     // Every structure keyed by a row id refers to the old ids now:
                     // block-level indexes, the in-memory secondary tails, the full-text
                     // inverted index, the sparse documents and the vector buffers.
@@ -1408,7 +1405,7 @@ impl Engine {
         // (`recover_mem_index`).
         //
         // The memory indexes still need a bound on a long import; that is the
-        // quota (the reclaim round, `reclaim_unsealed`) and the per-batch
+        // quota (the reclaim round, `reclaim_unsealed_memory`) and the per-batch
         // capacity dumps, not this function.
         // `INFINITY_PROFILE_OPEN=1` also times the checkpoint's phases: a
         // checkpoint that crosses a client's RPC timeout is invisible otherwise,
@@ -1734,6 +1731,11 @@ impl Engine {
         // The optimize task only runs on a writable node
         // (`optimization_process_impl.cpp:174-185`).
         self.ensure_writable()?;
+        // An optimize rewrites every index chunk, which allocates on top of
+        // whatever the ingest already holds. It is a write for the purpose of
+        // the ceiling: admitting it while over the critical watermark is how a
+        // process that was merely close to the ceiling goes over it.
+        self.admit_statement().await?;
         // An optimize rewrites the index chunks; a dump that was staged before
         // it no longer matches the index state.
         self.index_epoch

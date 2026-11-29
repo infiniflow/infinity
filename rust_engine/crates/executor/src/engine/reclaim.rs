@@ -61,6 +61,22 @@ pub(crate) fn monotonic_now_ms() -> u64 {
         .max(1)
 }
 
+/// A byte count as a short human string: `512 B`, `3 KiB`, `42 MiB`.
+///
+/// MiB alone would print every sub-megabyte figure as `0 MiB`, and a reclaim
+/// plan whose per-table numbers all read zero says nothing.
+pub(crate) fn human_bytes(bytes: u64) -> String {
+    const KIB: u64 = 1024;
+    const MIB: u64 = 1024 * 1024;
+    if bytes >= MIB {
+        format!("{} MiB", bytes / MIB)
+    } else if bytes >= KIB {
+        format!("{} KiB", bytes / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// The monotonic deadline `wait` from now.
 fn monotonic_deadline(wait: std::time::Duration) -> u64 {
     monotonic_now_ms().saturating_add(wait.as_millis() as u64)
@@ -73,10 +89,29 @@ const TICK_MS: u64 = 1000;
 /// A table as the round's first pass sees it.
 struct TableStat {
     key: String,
-    /// Buffered rows plus index tails, for the size rank. Cached index bytes
-    /// only affect *ordering*, never the decision to reclaim.
+    /// The table's numeric id, which is what the mapping table is keyed by.
+    /// `None` when the catalog cannot name it.
+    table_id: Option<u64>,
+    /// What the table costs the process, for the size rank: buffered rows, index
+    /// tails **and the bytes it has mapped**. The mapped half is what a table
+    /// nobody has written in a while can still be holding - a scan leaves the
+    /// block and index pages resident, and dropping the table's mappings is one
+    /// of the ways the reclaim ladder gets them back
+    /// (`docs/MAP_MANAGER_PLAN.md` §6 decision 3).
+    ///
+    /// Cached index bytes only affect *ordering*, never the decision to reclaim.
     footprint: u64,
-    /// Commit ts of the table's last append, or 0 when it has none this process.
+    /// The unsealed part of `footprint`: buffered rows plus index tails. Kept
+    /// apart from the mapped part so a reclaim plan can say which lever applies
+    /// to which table - a dump frees this, dropping mappings frees that.
+    unsealed: u64,
+    /// The mapped part of `footprint`: resident pages behind this table's
+    /// mappings. Zero on a platform that cannot report per-region residency
+    /// (`storage::mapped`), which is honest rather than an estimate.
+    mapped: u64,
+    /// The table's last touch: the newer of its last append and its last block
+    /// read, in commit ts. A table under constant read load is not idle even
+    /// when nothing is written, which a write-only clock would report as idle.
     last_ts: u64,
     /// When the loop last tried and failed, in **monotonic milliseconds**. The
     /// per-table retry gate compares it against the same clock, so a failed dump
@@ -94,18 +129,75 @@ impl Engine {
     /// gates** are monotonic elapsed time, because a failed round may not commit
     /// anything at all and a commit-ts deadline would then never come due.
     ///
-    /// The round runs only while the ledger is over **half the quota** and stops
-    /// the moment it is back under. `budget_bytes()` is re-read before every
-    /// dump: a dump may release nothing (an import in flight, another path got
-    /// there first) and concurrent writes can push the total back up, so an
-    /// incremental count would drift.
-    pub(crate) async fn reclaim_unsealed(&self) -> usize {
-        // `unsealed_memory_quota == 0` disables the budget (and, with it, this
-        // loop): a zero target would otherwise read as "drain everything".
+    /// Reclaims unsealed memory: the append buffers plus every in-memory index
+    /// tail, table by table, through the RRF ranking and `dump_table`.
+    ///
+    /// **Two modes, chosen by the process's own figure**, and the caller does not
+    /// pick: a process over its low watermark drains until it is back under it
+    /// (ignoring the retry backoff and the round cap, because that is an
+    /// emergency), while a process that is comfortable drains only as far as
+    /// half the quota and respects both. That split used to be two functions -
+    /// `reclaim_unsealed` and `reclaim_unsealed_under_pressure` - which is why
+    /// this file used to hold two near-identical rounds.
+    ///
+    /// The caller decides only *whether* to call; [`Self::unsealed_drain_due`]
+    /// holds the three conditions that make it yes.
+    ///
+    /// `budget_bytes()` is re-read before every dump: a dump may release nothing
+    /// (an import in flight, another path got there first) and concurrent writes
+    /// can push the total back up, so an incremental count would drift.
+    pub(crate) async fn reclaim_unsealed_memory(&self) -> usize {
+        let _guard = self.context.unsealed_reclaim_lock.lock().await;
+        // Under pressure: **starts at the middle watermark and stops at the
+        // low one**. The retry gate is not a reason to wait and the round cap
+        // does not apply - this is the shape `reclaim_unsealed_under_pressure`
+        // had, now one branch.
+        //
+        // Two figures, not one. Triggering at the low watermark made the
+        // emergency branch the ordinary case: any ledger past the quota target
+        // would also cross `low` on a governed process, so a pass that is
+        // supposed to be exceptional ran on nearly every tick, ignoring the
+        // backoff and the cap. `high` is where a pressure pass already starts
+        // elsewhere in the governor, so this is the same line.
+        //
+        // The test is "a ceiling governs this process", not "`low != 0`": a
+        // ceiling of a few bytes rounds both watermarks down to zero, and that
+        // is exactly the tightest ceiling there is - a zero guard skipped it. An
+        // **ungoverned** process (no ceiling at all) must skip the branch
+        // instead: its watermarks are zero too, and draining to zero on every
+        // pass would ignore both the backoff and the quota target.
+        //
+        // `budget_bytes() != 0` is part of the condition, as it was in the
+        // function this branch came from: the stop check is "the process is
+        // under the low watermark **or** the ledger is empty", so an empty
+        // ledger would make the round a no-op that runs instead of the quota
+        // half - and a table whose only footprint is mappings would then never
+        // be visited (its unsealed figure is zero, but it is a real candidate
+        // because its pages are resident).
+        let low = self.memory_low();
+        let middle = self.memory_middle();
+        if self.memory_ceiling().bytes != 0
+            && self.budget_bytes() != 0
+            && self.memory_usage() > middle
+        {
+            return self
+                .reclaim_unsealed_until(true, || {
+                    // The trim belongs in the stop check because `mi_collect`
+                    // frees the *calling thread's* heap: this is the thread that
+                    // just dumped, so it is the one holding the arenas.
+                    storage::trim_allocator();
+                    self.memory_usage() <= low || self.budget_bytes() == 0
+                })
+                .await;
+        }
+        // The quota half. `unsealed_memory_quota == 0` disables **this** half,
+        // not the function: a zero target would read as "drain everything", but
+        // the pressure branch above is driven by the process figure and is the
+        // one configuration-independent path - a server with no unsealed quota
+        // still has to come back under its ceiling.
         if self.context.unsealed_memory_quota.load(Ordering::Relaxed) == 0 {
             return 0;
         }
-        let _guard = self.context.unsealed_reclaim_lock.lock().await;
         // The retry gate is a monotonic deadline, not a commit ts: ageing the
         // ranking on commit ts is right, but no commit has to happen for a
         // backed-off round to become due again.
@@ -116,26 +208,11 @@ impl Engine {
         if self.reclaim_target_met(target) {
             return 0;
         }
+        // No allocator trim here. The dump itself trims on the thread that did
+        // the work (see `dump_table`'s callers), and this call allocates almost
+        // nothing - it freed the wrong heap and cost a thread switch.
         self.reclaim_unsealed_until(false, || self.reclaim_target_met(target))
             .await
-    }
-
-    /// Reclaims unsealed tables (append buffers + in-memory index tails) under
-    /// process RSS pressure, reusing the same RRF ranking and `dump_table` path
-    /// until `process_rss_bytes() <= target_rss` or no eligible tables remain.
-    pub(crate) async fn reclaim_unsealed_under_pressure(&self, target_usage: u64) -> usize {
-        if self.budget_bytes() == 0 {
-            return 0;
-        }
-        let _guard = self.context.unsealed_reclaim_lock.lock().await;
-        if self.memory_usage() <= target_usage {
-            return 0;
-        }
-        self.reclaim_unsealed_until(true, || {
-            storage::trim_allocator();
-            self.memory_usage() <= target_usage || self.budget_bytes() == 0
-        })
-        .await
     }
 
     async fn reclaim_unsealed_until<F>(&self, ignore_backoff: bool, mut stop: F) -> usize
@@ -151,25 +228,63 @@ impl Engine {
                 .load(Ordering::Relaxed)
         };
 
+        let trace = std::env::var_os("INFINITY_PROFILE_RECLAIM").is_some();
         if stop() {
+            if trace {
+                eprintln!("[reclaim] stop() before any work: goal already met");
+            }
             return 0;
         }
 
         let stats = self.unsealed_table_stats();
+        if trace {
+            let total: u64 = stats.iter().map(|s| s.footprint).sum();
+            eprintln!(
+                "[reclaim] ignore_backoff={ignore_backoff} stats={} footprint={} MiB stop_now={}",
+                stats.len(),
+                total / (1024 * 1024),
+                stop()
+            );
+        }
         if stats.is_empty() {
+            if trace {
+                eprintln!("[reclaim] no table holds unsealed rows, index tails or mappings");
+            }
             return 0;
+        }
+        if trace {
+            for stat in &stats {
+                eprintln!(
+                    "[reclaim]   stat {} id={:?} footprint={} last_ts={} failures={}",
+                    stat.key, stat.table_id, stat.footprint, stat.last_ts, stat.dump_failures
+                );
+            }
         }
         let candidates: Vec<ReclaimCandidate> = stats
             .iter()
             .filter(|stat| {
                 if ignore_backoff {
-                    !self.import_in_flight(&stat.key) && self.table_has_unsealed(&stat.key)
+                    // Under pressure a table an import is staging into is still
+                    // a candidate. The marker means "these rows are not settled
+                    // yet", not "uncommitted" - the import commits before it
+                    // stages - and `dump_table` only writes rows at or below
+                    // `reclaim_bound_ts`, which is the table's newest *committed*
+                    // append ts. So the dump publishes exactly the settled part
+                    // and leaves the tail that is still being staged.
+                    //
+                    // Excluding them entirely is what made the ceiling
+                    // unreachable on a bulk load: every table was staging, so
+                    // the only lever that frees a large amount of memory had no
+                    // candidates and the tick reported "nothing left to
+                    // release" while RSS sat above the critical watermark.
+                    self.table_has_unsealed(&stat.key) || stat.footprint > 0
                 } else {
                     self.reclaim_candidate_eligible(stat)
                 }
             })
             .map(|stat| ReclaimCandidate {
                 key: stat.key.clone(),
+                table_id: stat.table_id,
                 bytes: stat.footprint,
                 // Pure commit-ts age: how long since the table last changed.
                 // A failing table recedes through its own backoff (which keeps
@@ -178,10 +293,45 @@ impl Engine {
                 age_ms: now_ts.saturating_sub(stat.last_ts),
             })
             .collect();
+        if trace {
+            eprintln!(
+                "[reclaim] candidates={} of stats={}",
+                candidates.len(),
+                stats.len()
+            );
+            if candidates.len() < stats.len() {
+                for stat in &stats {
+                    let eligible = if ignore_backoff {
+                        self.table_has_unsealed(&stat.key)
+                    } else {
+                        self.reclaim_candidate_eligible(stat)
+                    };
+                    if !eligible {
+                        eprintln!(
+                            "[reclaim]   excluded {} footprint={} failures={} staging={}",
+                            stat.key,
+                            stat.footprint,
+                            stat.dump_failures,
+                            self.has_staging_import(&stat.key)
+                        );
+                    }
+                }
+            }
+        }
         if candidates.is_empty() {
+            if trace {
+                eprintln!("[reclaim] every table was excluded; nothing to dump");
+            }
             return 0;
         }
         let order = rrf_order(&candidates);
+        // The round's **plan**, at info level: what it saw, who it picked and
+        // what it expects to get back. A reclaim decision that only shows up as
+        // an RSS curve is not checkable - "the process dropped 2 GiB" does not
+        // say which lever did it, and `RssAnon` (the allocator) and `RssFile`
+        // (the mappings) move for different reasons. Logging the split before
+        // and the expectation after makes a round attributable.
+        self.log_reclaim_plan(&stats, &candidates, &order, now_ts, cap);
 
         let mut dumped = 0usize;
         let mut progressed = false;
@@ -197,11 +347,68 @@ impl Engine {
             if cap != 0 && attempted >= cap {
                 break;
             }
-            if self.dump_table(&key).await {
+            let usage_before = self.memory_usage();
+            let started = std::time::Instant::now();
+            let ok = self.dump_table(&key).await;
+            // The dump frees what was *unsealed*; the pages a read left
+            // resident are given back here. Both are part of the table's
+            // footprint, and the round ranks tables by the sum - so a round that
+            // only dumped would leave a read-only table's size arm unaddressed
+            // for ever.
+            //
+            // Released mappings count as progress: a table whose rows are all on
+            // disk has nothing for `dump_table` to write, so it reports `false`
+            // even though this round did free its pages. Without this the round
+            // would call itself a failure and back off from a table it had just
+            // helped.
+            // Table id `0` is a real table (the first one a fresh catalog
+            // creates), so this must not use it as a sentinel. `TableStat`
+            // carries `Option` instead.
+            //
+            // The symbols go **first**: a cached `Arc<MappedBlock>` holds the
+            // block's `MappedFile` handles, and a mapping with a handle is never
+            // idle - so unmapping before dropping them would free nothing
+            // (`docs/MAP_MANAGER_PLAN.md` §3.4, the same trap stage 3 hit). The
+            // next read resolves the block again.
+            let unmapped = match candidates[at].table_id {
+                Some(table_id) => {
+                    self.context
+                        .block_maps
+                        .lock()
+                        .unwrap()
+                        .retain_table(table_id);
+                    storage::mapped::unmap_idle_of(table_id)
+                }
+                None => 0,
+            };
+            let ok = ok || unmapped > 0;
+            if trace {
+                let after = self.memory_usage();
+                eprintln!(
+                    "[reclaim]   dump {key} released={ok} in {} ms; RSS {} -> {} MiB",
+                    started.elapsed().as_millis(),
+                    usage_before / (1024 * 1024),
+                    after / (1024 * 1024)
+                );
+            }
+            if ok {
                 progressed = true;
                 dumped += 1;
             }
         }
+        if trace {
+            eprintln!("[reclaim] round done: dumped={dumped} progressed={progressed} cap={cap}");
+        }
+        // The outcome, in the same terms as the plan: the process's split after
+        // the round and the two ledgers it acts on. A plan line without this one
+        // cannot be checked - it says what was expected, not what happened.
+        eprintln!(
+            "info: reclaim result: {} table(s) dumped; after {}  unsealed={} mapped={}",
+            dumped,
+            crate::engine::state::process_rss_split(),
+            human_bytes(self.budget_bytes() as u64),
+            human_bytes(storage::mapped::mapped_bytes() as u64),
+        );
         // A round that released nothing must not be repeated on the next slot: it
         // would walk the same hopeless candidates and pay one `list_indexes()`
         // per table, for ever.
@@ -257,24 +464,65 @@ impl Engine {
     /// Half, not the quota itself: with no headroom the next batch of writes
     /// crosses the line again immediately and the loop chases the write path
     /// forever.
+    /// The unsealed half of the round's goal: **half the quota**.
+    ///
+    /// The round wants the buffered rows and index tails down to half, not to
+    /// zero - stopping at zero reruns on the next tick and thrashes the working
+    /// set (`memory.rs`'s `LOW_PERCENT` reasoning, one level down).
     pub(crate) fn reclaim_target(&self) -> u64 {
         self.context.unsealed_memory_quota.load(Ordering::Relaxed) / 2
     }
 
-    /// Whether the round's goal is reached.
-    fn reclaim_target_met(&self, target: u64) -> bool {
-        self.budget_bytes() as u64 <= target
+    /// Whether the round has done enough: **both** halves of the goal.
+    ///
+    /// Two constraints, two quantities, and they are not interchangeable
+    /// (`docs/MAP_MANAGER_PLAN.md` §4):
+    ///
+    /// 1. `budget_bytes() <= reclaim_target()` - the unsealed ledger is down to
+    ///    half the quota. This is what the drain drives.
+    /// 2. `mapped + unsealed <= rss_quota` - the process's own accounting fits
+    ///    the RSS ceiling. This is what releasing mappings drives.
+    ///
+    /// Mixing them was a defect: comparing `mapped_bytes` against
+    /// `unsealed_quota / 2` pits a gigabyte-scale figure against a threshold
+    /// derived from a different budget, so a round either never terminates or
+    /// quits while the process is still over its ceiling. Each arm is judged
+    /// against its own budget here.
+    pub(crate) fn reclaim_target_met(&self, target: u64) -> bool {
+        let unsealed_ok = self.budget_bytes() as u64 <= target;
+        let rss_ok = match self.rss_quota() {
+            0 => true,
+            // The low watermark, not the ceiling: `LOW_PERCENT` of the quota is
+            // the share a pass aims to leave in use (`memory_low`). Stopping at
+            // the ceiling would leave the engine one tick from refusing writes.
+            quota => {
+                self.budget_bytes() as u64 + storage::mapped::mapped_bytes() as u64
+                    <= quota * crate::memory::LOW_PERCENT / 100
+            }
+        };
+        unsealed_ok && rss_ok
+    }
+
+    /// The RSS ceiling (`[buffer] buffer_manager_size`), `0` when ungoverned.
+    pub(crate) fn rss_quota(&self) -> u64 {
+        self.context.memory_limit.load(Ordering::Relaxed)
     }
 
     /// Whether a table should enter this round's candidate set.
     fn reclaim_candidate_eligible(&self, stat: &TableStat) -> bool {
-        // A table an `IMPORT` is still staging into is not reclaimable: its rows
-        // are not committed, so a dump would publish a chunk over rows the table
-        // may never have.
-        if self.import_in_flight(&stat.key) {
-            return false;
-        }
-        if !self.table_has_unsealed(&stat.key) {
+        // A staging `IMPORT` is not a reason to skip the table. Its rows are
+        // committed (the import commits before it stages), and `dump_table`
+        // writes only at or below `reclaim_bound_ts`, so the dump takes the
+        // settled part and leaves the tail. What a staging import *does* block
+        // is the index seal, and `dump_index_transaction` checks that itself -
+        // twice, the second time under `flush_lock`. Excluding the table here
+        // only kept its memory resident for the whole import.
+        //
+        // A table with **nothing unsealed but mappings** is also a candidate:
+        // its rows are all on disk, but the pages a scan left resident are a
+        // real part of its footprint and dropping the mappings is how the
+        // ladder gets them back (`docs/MAP_MANAGER_PLAN.md` §4 stage 4).
+        if !self.table_has_unsealed(&stat.key) && stat.footprint == 0 {
             return false;
         }
         if stat.dump_failures == 0 {
@@ -301,12 +549,139 @@ impl Engine {
     /// fields there. Index tails are read through the atomic marks rather than
     /// each index's own lock - see
     /// [`crate::engine::state::TableEntry::unsealed_marks`].
+    /// One info line describing the round it is about to run.
+    ///
+    /// The three figures it reports are the three that can be checked against
+    /// the outcome: the process's resident split **now**, what the selected
+    /// tables hold (`mapped` and `unsealed` separately, because a dump frees the
+    /// second and dropping mappings frees the first), and what the process
+    /// should read afterwards if both levers land.
+    ///
+    /// The estimate subtracts every selected table's mapped bytes - the mapping
+    /// release is unconditional for an idle table - and its unsealed bytes,
+    /// which a dump can only realise if that table's rows are all committable at
+    /// this round's bound. A table with a staging import keeps its tail, so the
+    /// projection is an upper bound on the release, stated as such.
+    fn log_reclaim_plan(
+        &self,
+        stats: &[TableStat],
+        candidates: &[ReclaimCandidate],
+        order: &[usize],
+        now_ts: u64,
+        cap: usize,
+    ) {
+        let before = crate::engine::state::process_rss_split();
+        let quota = self.rss_quota();
+        let low = quota * crate::memory::LOW_PERCENT / 100;
+        // Cap the plan to what this round will actually visit.
+        let visits = if cap == 0 {
+            order.len()
+        } else {
+            order.len().min(cap)
+        };
+        let mut planned_unsealed = 0u64;
+        let mut planned_mapped = 0u64;
+        for at in order.iter().take(visits) {
+            if let Some(stat) = stats.iter().find(|s| s.key == candidates[*at].key) {
+                planned_unsealed = planned_unsealed.saturating_add(stat.unsealed);
+                planned_mapped = planned_mapped.saturating_add(stat.mapped);
+            }
+        }
+        eprintln!(
+            "info: reclaim plan: {} table(s) hold unsealed data or mappings, {} selected{}; \
+             now {}  unsealed={} mapped={}; \
+             selected unsealed={} mapped={}; \
+             projected {} minus >= {}",
+            stats.len(),
+            candidates.len(),
+            if cap == 0 {
+                String::new()
+            } else {
+                format!(" (round cap {cap})")
+            },
+            before,
+            human_bytes(self.budget_bytes() as u64),
+            human_bytes(storage::mapped::mapped_bytes() as u64),
+            human_bytes(planned_unsealed),
+            human_bytes(planned_mapped),
+            before,
+            human_bytes(planned_unsealed.saturating_add(planned_mapped)),
+        );
+        // Per-table detail for the ones this round will visit, so a later
+        // comparison has the inputs and not just the totals.
+        for at in order.iter().take(visits) {
+            let key = &candidates[*at].key;
+            if let Some(stat) = stats.iter().find(|s| s.key == *key) {
+                eprintln!(
+                    "info: reclaim plan:   {key} unsealed={} mapped={} age={} ts id={:?}",
+                    human_bytes(stat.unsealed),
+                    human_bytes(stat.mapped),
+                    now_ts.saturating_sub(stat.last_ts),
+                    stat.table_id
+                );
+            }
+        }
+        // The heap, broken down by the structures that account for it. This is
+        // the line that answers "what is `RssAnon`": the resident split says
+        // *how much* is anonymous, this says *whose*. Without it a ten-gigabyte
+        // heap can only be guessed at from the outside, and a guess cannot
+        // distinguish "the index tails are holding ten gigabytes" from "the
+        // accounting misses ten gigabytes".
+        //
+        // Each figure is the ledger the engine keeps, not an estimate of the
+        // allocator's own view, so `sum` versus `RssAnon` is itself the check:
+        // a large gap means memory is held by something outside these ledgers.
+        let ledger = self.budget_bytes() as u64;
+        eprintln!(
+            "info: reclaim plan: heap breakdown: row buffer={} index tails={} \
+             (ledger total={}) | decoded blocks={} decoded chunks={} ivf segments={}",
+            human_bytes(self.row_buffer_bytes()),
+            human_bytes(self.memindex_bytes() as u64),
+            human_bytes(ledger),
+            human_bytes(self.decoded_block_bytes()),
+            human_bytes(self.decoded_chunk_bytes()),
+            human_bytes(self.decoded_ivf_bytes()),
+        );
+        // The two thresholds the round is judged against, so the numbers above
+        // can be read without knowing the configuration.
+        eprintln!(
+            "info: reclaim plan: goals unsealed<={} (quota/2) and \
+             mapped+unsealed<={} (rss_quota*{}%)",
+            human_bytes(self.reclaim_target()),
+            human_bytes(low),
+            crate::memory::LOW_PERCENT,
+        );
+    }
+
     fn unsealed_table_stats(&self) -> Vec<TableStat> {
+        // `db.table` -> numeric id, so a table's mappings can be charged to it.
+        // One catalog read for the whole round rather than a lookup per table:
+        // the round runs on a tick and the catalog call is a scan.
+        let ids: std::collections::HashMap<String, u64> = self
+            .storage
+            .catalog
+            .list_tables()
+            .unwrap_or_default()
+            .into_iter()
+            // `TableMeta::name` is already qualified (`default_db.t`), which is
+            // the same spelling `TableEntry` keys use.
+            .map(|meta| (meta.name.to_ascii_lowercase(), meta.id))
+            .collect();
+        let mapped = storage::mapped::mapped_bytes_by_table();
         let tables = self.tables.lock().unwrap();
         tables
             .iter()
             .filter_map(|(key, entry)| {
-                if entry.unsealed_bytes() == 0 && entry.unsealed_marks_are_empty() {
+                let unsealed = entry.unsealed_bytes() + entry.memindex_bytes;
+                let table_id = ids.get(key).copied();
+                let mapped_bytes = table_id
+                    .and_then(|id| mapped.get(&id).copied())
+                    .unwrap_or(0);
+                // A table is a candidate when it holds anything the round could
+                // release: unsealed rows, an index tail, **or** mappings. The
+                // last one is what a read-only table has - nothing to dump, but
+                // pages to give back (`docs/MAP_MANAGER_PLAN.md` §4 stage 4).
+                if unsealed == 0 && entry.unsealed_marks_are_empty() && mapped_bytes == 0 {
                     return None;
                 }
                 let marks: usize = entry
@@ -314,24 +689,30 @@ impl Engine {
                     .values()
                     .map(|mark| mark.load(Ordering::Relaxed) as usize)
                     .sum();
-                let footprint = entry.unsealed_bytes()
-                    + if marks > 0 {
-                        // The cached figure is what ordering uses; fall back to
-                        // the mark count when the cache has not caught up (a
-                        // `CREATE INDEX` never refreshes it).
-                        entry.memindex_bytes.max(marks)
-                    } else {
-                        entry.memindex_bytes
-                    };
-                // The newest append's commit ts is the table's last write.
-                let last_ts = entry
+                let memindex = if marks > 0 {
+                    // The cached figure is what ordering uses; fall back to the
+                    // mark count when the cache has not caught up (a
+                    // `CREATE INDEX` never refreshes it).
+                    entry.memindex_bytes.max(marks)
+                } else {
+                    entry.memindex_bytes
+                };
+                let footprint = (entry.unsealed_bytes() + memindex) as u64 + mapped_bytes;
+                // The newer of the last append and the last block read. A table
+                // read every second is not idle, and a write-only clock would
+                // put it at the head of every round.
+                let last_write = entry
                     .append_ts
                     .as_ref()
                     .and_then(|ts| ts.last().copied())
                     .unwrap_or(0);
+                let last_ts = last_write.max(entry.last_access_ts);
                 Some(TableStat {
                     key: key.clone(),
-                    footprint: footprint as u64,
+                    table_id,
+                    footprint,
+                    unsealed: (entry.unsealed_bytes() + memindex) as u64,
+                    mapped: mapped_bytes,
                     last_ts,
                     last_attempt_ts: entry.last_attempt_ts,
                     dump_failures: entry.dump_failures,
@@ -365,6 +746,10 @@ impl Engine {
     /// would report "nothing released" for a table it just emptied.
     async fn dump_table(&self, key: &str) -> bool {
         let before = self.unsealed_live_of(key);
+        // The process's resident split, taken so this table's dump can be
+        // attributed: the round-level "before/after" in `reclaim result` is the
+        // sum of many dumps and cannot say which one moved what.
+        let rss_before = crate::engine::state::process_rss_split();
         // Phase 1: fold the buffered rows into the block files, under the gate.
         //
         // The bound is the table's own newest append ts, not `checkpoint_ts()`.
@@ -396,8 +781,52 @@ impl Engine {
         // net for drift.
         self.refresh_memindex_charge(key);
 
+        // Hand the released buffers back to the OS. Without this the dump's
+        // effect is invisible: the rows and index tails leave `unsealed_live`,
+        // but mimalloc keeps their arenas, so RSS does not move and
+        // `reclaim_memory` - which reports `before - after` on resident size -
+        // counts the pass as having released nothing. That is what let a round
+        // which had drained eight tables still log "nothing left to release"
+        // while the process sat above its critical watermark.
+        //
+        // The arenas are the ones this dump filled: encoding a block and
+        // sealing an index tail both build their output before writing it, and
+        // it is those temporaries RSS was still holding. `index_build` makes the
+        // same call after every seal, for the same reason; `trim_allocator`
+        // itself explains why nothing else reaches them.
+        //
+        // Measured on a 34 MiB unsealed table: RSS 149 -> 113 MiB with this
+        // line, 149 -> 239 MiB without it. It costs ~1.6 ms there and ~6 ms on a
+        // 139 MiB one, against a dump of 174 ms / 681 ms - the walk scales with
+        // the heap, not with what was freed, so it stays a small bounded stop on
+        // a path that just wrote blocks and sealed a graph. `seal_index_tail`
+        // makes the same blocking call inline in an async fn for the same
+        // reason.
+        storage::trim_allocator();
+
         let after = self.unsealed_live_of(key);
         let released = after < before;
+        // What this one table's dump actually did, in the same terms the plan
+        // used: its own ledgers and the process's resident split. A dump that
+        // reports `released` but leaves RSS unchanged is either the allocator
+        // holding the arenas or the pages being page cache rather than heap -
+        // and the split tells which, because only `Anon` is the allocator.
+        let rss_after = crate::engine::state::process_rss_split();
+        eprintln!(
+            "info: reclaim dump: {key} unsealed {} -> {} (released={released}); \
+             RssAnon {} -> {} ({}), RssFile {} -> {}",
+            human_bytes(before as u64),
+            human_bytes(after as u64),
+            human_bytes(rss_before.rss_anon),
+            human_bytes(rss_after.rss_anon),
+            if rss_after.rss_anon <= rss_before.rss_anon {
+                format!("-{}", human_bytes(rss_before.rss_anon - rss_after.rss_anon))
+            } else {
+                format!("+{}", human_bytes(rss_after.rss_anon - rss_before.rss_anon))
+            },
+            human_bytes(rss_before.rss_file),
+            human_bytes(rss_after.rss_file),
+        );
         let still_unsealed = self.table_has_unsealed(key);
         if let Some(entry) = self.tables.lock().unwrap().get_mut(key) {
             if released {

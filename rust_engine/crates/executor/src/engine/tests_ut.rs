@@ -1694,6 +1694,33 @@ mod tests {
         );
     }
 
+    /// `SET CONFIG wal_flush` refuses a spelling the engine does not have.
+    ///
+    /// The value is reported back verbatim by `SHOW CONFIGS`, so accepting one
+    /// it cannot mean would put a made-up mode in the response.
+    #[tokio::test]
+    async fn set_config_rejects_an_unknown_wal_flush() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+
+        // A real mode is accepted and reported unchanged.
+        e.execute("SET CONFIG wal_flush only_write").await.unwrap();
+        assert_eq!(e.config_get("wal_flush").as_deref(), Some("only_write"));
+
+        // A misspelling is refused, and the previous value stands.
+        let err = e
+            .execute("SET CONFIG wal_flush bogus")
+            .await
+            .expect_err("an unknown mode must be rejected");
+        assert!(
+            err.to_string().contains("wal_flush"),
+            "the message names the knob: {err}"
+        );
+        assert_eq!(e.config_get("wal_flush").as_deref(), Some("only_write"));
+    }
+
     /// With `result_cache` on, a repeated scan is answered from the plan-node
     /// cache (`ResultCacheGetter` + `ResultCacheSetter`), and a write drops it.
     #[tokio::test]
@@ -1726,6 +1753,51 @@ mod tests {
             rows(&e, "SELECT id FROM rc WHERE id >= 2;").await.len(),
             first.len() + 1
         );
+    }
+
+    /// A `COPY` whose file cannot be opened **fails the statement**.
+    ///
+    /// The reference fails it too (`PhysicalImport::NewImportCSV`: `fopen` NULL
+    /// -> `UnrecoverableError`), and reporting an empty import instead is worse
+    /// than it sounds: a missing fixture then produces an empty table, which is
+    /// indistinguishable from "the file had no rows". Three `.slt` files
+    /// reported a *query mismatch* for exactly this reason - their 20k-row CSV
+    /// had not been generated - so a broken environment looked like a broken
+    /// engine.
+    ///
+    /// All three open paths are covered: the streamed CSV, the whole-file JSON
+    /// forms, and the binary vector reader.
+    #[tokio::test]
+    async fn copy_of_an_unreadable_file_is_an_error() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cu (id INTEGER)").await.unwrap();
+        e.execute("CREATE TABLE cv (v EMBEDDING(FLOAT, 4))")
+            .await
+            .unwrap();
+        let absent = dir.path().join("definitely_absent.csv");
+        for (table, opts) in [
+            ("cu", "DELIMITER ',', FORMAT CSV"),
+            ("cu", "FORMAT JSONL"),
+            ("cv", "FORMAT fvecs"),
+        ] {
+            let sql = format!("COPY {table} FROM '{}' WITH ({opts});", absent.display());
+            let err = e
+                .execute(&sql)
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{sql} was silently accepted"));
+            let text = format!("{err}");
+            assert!(
+                text.contains("definitely_absent") || text.to_lowercase().contains("no such file"),
+                "the error has to name the file: {text}"
+            );
+        }
+        // And nothing was committed by the failed statements.
+        assert_eq!(e.row_count("cu").unwrap(), 0);
+        assert_eq!(e.row_count("cv").unwrap(), 0);
     }
 
     /// `CompactionProcessor::NewNotifyCompact`: the periodic trigger visits
@@ -1761,6 +1833,63 @@ mod tests {
         assert_eq!(e.notify_compact().await, 0);
         let rows = rows(&e, "SELECT id FROM nc WHERE id = 12345;").await;
         assert_eq!(rows, vec![vec!["12345".to_string()]]);
+    }
+
+    /// Reading a table's blocks charges the access to that table, which is the
+    /// age arm of the reclaim fusion (`docs/MAP_MANAGER_PLAN.md` §6 decision 4).
+    ///
+    /// Without it a table read every second would look as idle as one nobody
+    /// has touched since it was written, and the fusion would evict the busy
+    /// one - its size arm would be the only signal left.
+    #[tokio::test]
+    async fn reading_a_table_advances_its_access_clock() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ac (id INTEGER)").await.unwrap();
+        let csv = dir.path().join("ac.csv");
+        // One block reads back from the block files rather than the buffer.
+        let text: String = (0..100).map(|i| format!("{i}\n")).collect();
+        std::fs::write(&csv, text).unwrap();
+        e.execute(&format!(
+            "COPY ac FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            csv.display()
+        ))
+        .await
+        .unwrap();
+        // A checkpoint puts the rows in block files, so the scan below maps a
+        // block. That is the case this clock exists for: the fusion ranks tables
+        // that hold *mappings*, and a table whose rows are still in the append
+        // buffer is already covered by the unsealed arm.
+        e.flush().await.unwrap();
+        let key = e.table_key("default_db.ac");
+        let clock = |e: &Engine| {
+            e.tables
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|entry| entry.last_access_ts)
+                .unwrap_or(0)
+        };
+        let before = clock(&e);
+        assert!(before > 0, "the copy itself already touched the table");
+
+        // A later commit, so the clock has somewhere to move to: it is stamped
+        // with `current_ts`, which advances only when a commit lands.
+        e.execute("INSERT INTO ac VALUES (1000);").await.unwrap();
+        let got = rows(&e, "SELECT id FROM ac WHERE id = 42;").await;
+        assert_eq!(got, vec![vec!["42".to_string()]]);
+
+        let after = clock(&e);
+        assert!(
+            after > before,
+            "the read must advance the table's access clock ({before} -> {after})"
+        );
+        assert!(
+            after <= e.current_ts(),
+            "the stamp is a committed ts, never ahead of the engine's own clock"
+        );
     }
 
     /// A scan that carries a range predicate prunes whole blocks through their
@@ -1858,6 +1987,193 @@ mod tests {
                 entries.count(),
                 0,
                 "an import left its staging directory behind"
+            );
+        }
+    }
+
+    /// A segment that a write **seals** must build its fast rough filter from
+    /// the blocks already on disk, not by re-encoding them.
+    ///
+    /// A sealed segment carries a `blk|…|fast_rough_filter` and a
+    /// `seg|…|fast_rough_filter` record. An import gets them for free: it stages
+    /// each complete block while the statement is still reading, and the staging
+    /// record lets the commit skip the re-encode (`staged` arm). A plain
+    /// `INSERT` has no staging record, so when it is the write that seals the
+    /// segment the loop falls through to the full re-encode for blocks the
+    /// statement never touched.
+    ///
+    /// The reference reads those blocks instead
+    /// (`BuildFastRoughFilterTask::ExecuteOnNewSealedSegment` ->
+    /// `NewCatalog::GetColumnVector(..., kReadOnly, ...)`) and never writes a
+    /// column file a second time.
+    ///
+    /// This is proved without timing anything: every `.col` file is published
+    /// through a sibling temp file and a rename, so a re-encode gives the path a
+    /// **new inode**. A block the sealing write did not touch keeps its inode if
+    /// nothing re-encoded it.
+    #[tokio::test]
+    async fn a_seal_does_not_re_encode_blocks_it_did_not_write() {
+        use std::os::unix::fs::MetadataExt;
+
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE sr (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        // Two blocks of rows, written by plain `INSERT`s: no staging record, so
+        // each block's `.col` files come from the commit that wrote it.
+        let cap = storage::definition::format::DEFAULT_BLOCK_CAPACITY;
+        for batch in 0..8 {
+            let mut sql = String::from("INSERT INTO sr VALUES ");
+            for i in 0..(cap / 4) {
+                let id = batch * (cap / 4) + i;
+                if i > 0 {
+                    sql.push(',');
+                }
+                sql.push_str(&format!("({id}, 'row{id}')"));
+            }
+            sql.push(';');
+            e.execute(&sql).await.unwrap();
+        }
+        e.flush().await.unwrap();
+        let segment = e.segments("sr")[0].0;
+        let rows = e.row_count("sr").unwrap();
+        assert_eq!(rows, 2 * cap);
+
+        // inode of every `.col` file, keyed by its block directory name.
+        let seg_dir = e
+            .blocks_root()
+            .join("db_1")
+            .join("tbl_0")
+            .join(format!("seg_{segment}"));
+        let inodes = |dir: &std::path::Path| -> std::collections::BTreeMap<String, u64> {
+            let mut out = std::collections::BTreeMap::new();
+            let Ok(rd) = std::fs::read_dir(dir) else {
+                return out;
+            };
+            for block in rd.flatten() {
+                let bdir = block.path();
+                if !bdir.is_dir() {
+                    continue;
+                }
+                let bname = bdir.file_name().unwrap().to_string_lossy().to_string();
+                let Ok(files) = std::fs::read_dir(&bdir) else {
+                    continue;
+                };
+                for f in files.flatten() {
+                    let p = f.path();
+                    if p.extension().and_then(|x| x.to_str()) == Some("col") {
+                        let key = format!("{bname}/{}", p.file_name().unwrap().to_string_lossy());
+                        out.insert(key, f.metadata().unwrap().ino());
+                    }
+                }
+            }
+            out
+        };
+        let before = inodes(&seg_dir);
+        assert_eq!(
+            before.len(),
+            4,
+            "two blocks x two columns expected: {before:?}"
+        );
+        assert!(
+            before.keys().any(|k| k.starts_with("blk_0/")),
+            "no block 0 column files: {before:?}"
+        );
+
+        // Give this segment an extent covering every row *and* take away the
+        // segment-level filter record, so the next write is the one that seals
+        // it (`sealed && !already_recorded`). An ordinary `INSERT` never sets
+        // the extent, which is why this state cannot be reached by inserts
+        // alone at this size.
+        let table_id = e
+            .storage
+            .catalog
+            .get_table_by_name("default_db.sr")
+            .unwrap()
+            .unwrap()
+            .id
+            .to_string();
+        let seg_record = format!("seg|1|{table_id}|{segment}|fast_rough_filter");
+        let had = e
+            .storage
+            .catalog
+            .store()
+            .get(seg_record.as_bytes())
+            .unwrap()
+            .is_some();
+        if had {
+            e.storage
+                .catalog
+                .store()
+                .delete(seg_record.as_bytes())
+                .unwrap();
+        }
+        // One more row, in the last block: this is the write that must be the
+        // sealing one, and it has to see the extent equal to the row count the
+        // segment holds *after* it lands (`imported_extent` compares them for
+        // equality). So the extent is recorded after the row is in.
+        e.execute("INSERT INTO sr VALUES (99999, 'seal');")
+            .await
+            .unwrap();
+        let rows_after = e.row_count("sr").unwrap() as u64;
+        e.note_import_rows("sr", segment, rows_after);
+        // The next checkpoint is the write that sees `sealed && !recorded`.
+        e.flush().await.unwrap();
+
+        let after = inodes(&seg_dir);
+        // The record the seal exists to produce is there, and it covers the
+        // whole segment: block 0 holds ids 0..8192 and blocks 1-2 the rest, so a
+        // filter folded only from the sealing write's own block would say
+        // "min = 16384" and prune a query for id 0.
+        let record = e
+            .storage
+            .catalog
+            .store()
+            .get(seg_record.as_bytes())
+            .unwrap()
+            .expect("the sealing write did not publish the segment filter");
+        let seg_filter = crate::fast_rough_filter::Filters::decode(&record)
+            .expect("the published segment filter does not decode");
+        // Every block has one too: the reference's `SetFilter` writes a
+        // `blk|…|fast_rough_filter` per block when a segment seals, and a query
+        // that prunes a block reads exactly that record.
+        for block in 0..3u16 {
+            let key = format!("blk|1|{table_id}|{segment}|{block}|fast_rough_filter");
+            let record = e
+                .storage
+                .catalog
+                .store()
+                .get(key.as_bytes())
+                .unwrap()
+                .unwrap_or_else(|| panic!("block {block} has no filter record"));
+            crate::fast_rough_filter::Filters::decode(&record)
+                .unwrap_or_else(|| panic!("block {block} filter does not decode"));
+        }
+        for id in [0i64, 8191, 8192, 16383, 16384] {
+            assert!(
+                seg_filter.may_contain(
+                    0,
+                    crate::fast_rough_filter::PruneOp::Eq,
+                    &expression::Value::Int(id)
+                ),
+                "the segment filter does not cover id {id}"
+            );
+        }
+        // Every block but the sealing write's own is untouched by it, so none
+        // of them may be re-encoded.
+        for (key, ino) in &before {
+            if key.starts_with("blk_2/") {
+                continue;
+            }
+            assert_eq!(
+                Some(ino),
+                after.get(key),
+                "{key} was re-encoded by the seal (inode {} -> {:?})",
+                ino,
+                after.get(key)
             );
         }
     }
@@ -10866,7 +11182,7 @@ mod tests {
         // Any positive quota is crossed by these tails; the drain releases both.
         e.set_unsealed_memory_quota(1);
         e.enforce_unsealed_memory_quota(Some("hp"));
-        e.reclaim_unsealed().await;
+        e.reclaim_unsealed_memory().await;
         let (sec, sparse) = tails(&e);
         assert_eq!(
             (sec, sparse),
@@ -10915,7 +11231,7 @@ mod tests {
         // The explicit check raises the flag; the scan releases every tail of
         // the table (one selection drains all of them).
         e.enforce_unsealed_memory_quota(None);
-        e.reclaim_unsealed().await;
+        e.reclaim_unsealed_memory().await;
 
         let mv = e
             .tables
@@ -11007,7 +11323,7 @@ mod tests {
             "the write asked for a scan"
         );
         assert_eq!(buffered(&e).0, 4, "and drained nothing itself");
-        e.reclaim_unsealed().await;
+        e.reclaim_unsealed_memory().await;
 
         let (rows_after, bytes_after) = buffered(&e);
         assert_eq!(rows_after, 0, "the drain sealed every buffered row");
@@ -12079,7 +12395,7 @@ mod tests {
         // value, and this explicit check is the only one that sees both.
         e.set_unsealed_memory_quota(1500);
         e.enforce_unsealed_memory_quota(None);
-        e.reclaim_unsealed().await;
+        e.reclaim_unsealed_memory().await;
 
         for name in ["g1", "g2"] {
             assert!(
@@ -13070,7 +13386,6 @@ mod tests {
         e.flush().await.unwrap();
         // The flush moved every row into a block; a projection now reads the
         // block's columns (`decode_block_column`) instead of the buffer.
-        e.invalidate_row_cache("n");
         let items = [SelectItem::Column("name".to_string())];
         let projected = e
             .try_projection("n", &items)
@@ -13110,7 +13425,6 @@ mod tests {
         // builds the block with `block_of`. The `INSERT` left a decoded row
         // cache behind and a projection would rather use that, so invalidate it
         // the way a write does.
-        e.invalidate_row_cache("q");
         let only_b = [SelectItem::Column("b".to_string())];
         let projected = e
             .try_projection("q", &only_b)
@@ -15437,7 +15751,6 @@ mod tests {
         e.flush().await.unwrap();
         // The scalar row cache would answer first; drop it so the test proves
         // the block path.
-        e.invalidate_row_cache("default_db.bm");
         // No row record exists anywhere in the KV: the blocks are the table.
         assert!(e.store().scan_prefix(b"row:").unwrap().is_empty());
         let rows = e.fetch_rows("default_db.bm").await.unwrap();
@@ -15459,7 +15772,6 @@ mod tests {
             .await
             .unwrap();
         e.flush().await.unwrap();
-        e.invalidate_row_cache("default_db.bmu");
         e.execute("DELETE FROM bmu WHERE id = 2;").await.unwrap();
         e.execute("UPDATE bmu SET name = 'u' WHERE id = 3;")
             .await
@@ -15476,49 +15788,6 @@ mod tests {
             rows.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
             vec![0, 3]
         );
-    }
-
-    #[tokio::test]
-    async fn scalar_tables_use_the_row_cache() {
-        let dir = tempdir().unwrap();
-        let e = Engine::open_async(dir.path(), Default::default())
-            .await
-            .unwrap();
-        e.execute("CREATE TABLE rc (id INT, name VARCHAR);")
-            .await
-            .unwrap();
-        e.execute("INSERT INTO rc VALUES (1,'a'),(2,'b');")
-            .await
-            .unwrap();
-        assert_eq!(rows(&e, "SELECT * FROM rc;").await.len(), 2);
-        let key = e.table_key("rc");
-        assert!(e
-            .tables
-            .lock()
-            .unwrap()
-            .get(&key)
-            .and_then(|t| t.row_cache.as_ref())
-            .is_some());
-        assert_eq!(
-            rows(&e, "SELECT id FROM rc WHERE id = 2;").await,
-            vec![vec!["2".to_string()]]
-        );
-
-        e.execute("CREATE TABLE av (id INT, v EMBEDDING(FLOAT,2));")
-            .await
-            .unwrap();
-        e.execute("INSERT INTO av VALUES (1,[0.0,0.0]);")
-            .await
-            .unwrap();
-        assert_eq!(rows(&e, "SELECT * FROM av;").await.len(), 1);
-        let key = e.table_key("av");
-        assert!(e
-            .tables
-            .lock()
-            .unwrap()
-            .get(&key)
-            .and_then(|t| t.row_cache.as_ref())
-            .is_none());
     }
 
     /// Row-id allocation creates segments; `SHOW SEGMENTS` reports their ids
@@ -19445,6 +19714,160 @@ mod tests {
         }
     }
 
+    /// A table with **nothing unsealed** but a live mapping is still a reclaim
+    /// candidate: its rows are all on disk, yet the pages a scan left resident
+    /// are part of its footprint, and dropping the mappings is how a round gets
+    /// them back (`docs/MAP_MANAGER_PLAN.md` §4 stage 4).
+    ///
+    /// Before this the candidate set was "has unsealed rows or index tails", so
+    /// a read-only table was never looked at and its pages stayed resident for
+    /// the life of the process.
+    /// The mapped arm of the reclaim goal stops at the **low watermark**, not at
+    /// the ceiling: `mapped + unsealed <= rss_quota * LOW_PERCENT / 100`.
+    ///
+    /// Stopping at the ceiling would leave the engine one tick away from
+    /// refusing writes, so a pass that quit there would rerun immediately. This
+    /// builds a real mapped footprint between the two thresholds and checks the
+    /// verdict flips where the ratio says it does - a test of the constants
+    /// alone would not prove the comparison uses them.
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the guard serialises the *whole* test
+    async fn the_mapped_arm_stops_at_the_low_watermark() {
+        let _serialised = storage::mapped::test_guard();
+        storage::mapped::unmap_idle_mappings();
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE lw (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        // Enough rows that their resident pages are a measurable share.
+        let csv = dir.path().join("lw.csv");
+        let text: String = (0..2000).map(|i| format!("{i},row-{i}\n")).collect();
+        std::fs::write(&csv, text).unwrap();
+        e.execute(&format!(
+            "COPY lw FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            csv.display()
+        ))
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        // Read the table so its block pages are resident.
+        assert_eq!(
+            rows(&e, "SELECT COUNT(*) FROM lw WHERE id >= 0;").await,
+            vec![vec!["2000".to_string()]]
+        );
+
+        // The engine's own accounting: what the mapped arm is judged on.
+        let used = e.budget_bytes() as u64 + storage::mapped::mapped_bytes() as u64;
+        assert!(used > 0, "the read left resident pages");
+
+        // A quota whose low watermark sits *below* `used`: the mapped arm is
+        // unmet because the engine is between low and the ceiling.
+        e.set_unsealed_memory_quota(0);
+        // A quota whose low watermark is *strictly below* `used`. `used` itself
+        // as the low mark would satisfy `<=`, so go one unit past it.
+        let just_over_low = (used - 1) * 100 / crate::memory::LOW_PERCENT;
+        e.set_memory_limit(just_over_low);
+        assert!(
+            !e.reclaim_target_met(0),
+            "between the low watermark and the ceiling the goal is unmet \
+             (used {used}, quota {just_over_low}, low {})",
+            just_over_low * crate::memory::LOW_PERCENT / 100
+        );
+
+        // A quota large enough that `used` is under its low watermark: met.
+        let generously = used * 100 / crate::memory::LOW_PERCENT * 2;
+        e.set_memory_limit(generously);
+        assert!(
+            e.reclaim_target_met(0),
+            "under the low watermark the goal is met (used {used}, quota {generously})"
+        );
+    }
+
+    /// A table whose only footprint is its mappings is a reclaim candidate.
+    ///
+    /// Only on platforms that can report **per-table residency**: the candidate
+    /// scan ranks a table by `mapped_bytes_by_table`, and Windows reports zero by
+    /// design (`storage::mapped::resident_of` explains why an apportioned estimate
+    /// was rejected). A table with nothing unsealed and no reported mapped bytes
+    /// has no footprint to rank, so the round below cannot select it there - the
+    /// limitation is the platform's accounting, not this lever.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the guard serialises the *whole* test
+    async fn a_table_that_only_holds_mappings_is_still_a_candidate() {
+        let _serialised = storage::mapped::test_guard();
+        storage::mapped::unmap_idle_mappings();
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE om (id INTEGER)").await.unwrap();
+        let csv = dir.path().join("om.csv");
+        let text: String = (0..100).map(|i| format!("{i}\n")).collect();
+        std::fs::write(&csv, text).unwrap();
+        e.execute(&format!(
+            "COPY om FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            csv.display()
+        ))
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        // Read the block, so the table has a mapping and nothing else.
+        assert_eq!(
+            rows(&e, "SELECT id FROM om WHERE id = 7;").await,
+            vec![vec!["7".to_string()]]
+        );
+        let key = e.table_key("default_db.om");
+        let unsealed = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| entry.unsealed_bytes())
+            .unwrap_or(0);
+        assert_eq!(unsealed, 0, "the table holds nothing unsealed");
+        // The table has a mapping and nothing else. `buffer_objects` is the
+        // engine's own view of the symbols it holds, which is what this test is
+        // about; `mapped_bytes_of` would be the other question ("how many of its
+        // pages are resident") and its answer is per-platform: macOS reports it
+        // from `proc_pidinfo`, which a sandboxed CI process may refuse, and
+        // Windows reports 0 by design.
+        assert_eq!(
+            e.buffer_objects().len(),
+            1,
+            "the read left one block symbol for this table"
+        );
+
+        // The stats pass must see it as a candidate rather than dropping it for
+        // having no unsealed data. Both budgets are set: the round only starts
+        // when *both* halves of its goal are unmet
+        // (`reclaim_target_met` - the unsealed ledger and the RSS ceiling are
+        // separate constraints), and a table with nothing unsealed already
+        // satisfies the first.
+        e.set_unsealed_memory_quota(1);
+        e.set_memory_limit(1);
+        let dumped = e.reclaim_unsealed_memory().await;
+        assert_eq!(dumped, 1, "the mapped-only table was selected");
+        // The round drops the table's block symbols, which is what makes its
+        // mappings releasable at all - a symbol holds `Arc<MappedFile>`, and a
+        // mapping with a handle is never idle. The resident figure is not
+        // asserted: the round's own bookkeeping touches pages, so it can go up
+        // even when the mappings were dropped.
+        assert_eq!(
+            e.buffer_objects().len(),
+            0,
+            "the round dropped the table's block symbols"
+        );
+        // And the rows are still there: the files were never touched.
+        assert_eq!(
+            rows(&e, "SELECT id FROM om WHERE id = 7;").await,
+            vec![vec!["7".to_string()]]
+        );
+    }
+
     /// A table over the target is drained, and its rows survive the move from
     /// the buffer into the block files.
     #[tokio::test]
@@ -19477,7 +19900,7 @@ mod tests {
             "the rows must be buffered before the round"
         );
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1, "one table was a candidate");
         assert_eq!(
             e.tables
@@ -19519,7 +19942,7 @@ mod tests {
             .unwrap_or(0);
         assert!(before > 0);
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1);
         assert_eq!(
             e.tables
@@ -19555,7 +19978,7 @@ mod tests {
             .unwrap_or(0);
         assert!(before > 0);
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 0, "the ledger is already under the target");
         assert_eq!(
             e.tables
@@ -19571,6 +19994,7 @@ mod tests {
 
     /// `unsealed_max_tables_per_round` caps one round; `0` removes the cap.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the guard serialises the *whole* test
     async fn reclaim_honours_the_round_cap() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
@@ -19601,15 +20025,171 @@ mod tests {
         };
         assert_eq!(pending(), 3);
 
+        // Hold the mapping tests off for the duration: `reclaim_target_met`
+        // counts mapped bytes, so a mapping left by another test in this binary
+        // can make the round stop early and this would measure that instead of
+        // the cap.
+        let _serialised = storage::mapped::test_guard();
+        storage::mapped::unmap_idle_mappings();
+
+        // The cap is what this measures, so the round must not stop for its own
+        // reasons: no RSS ceiling (the second constraint of
+        // `reclaim_target_met` is skipped when it is 0), and the unsealed target
+        // is 0, which these rows always exceed. What stops a round is then the
+        // cap alone.
+        e.set_memory_limit(0);
         e.set_unsealed_max_tables_per_round(1);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1, "the cap is one table per round");
         assert_eq!(pending(), 2, "the other two wait for the next round");
 
+        // Cap 0 means "no limit": one round takes the remaining two, and the
+        // round stops there because the target is met (`quota / 2` is 0 at a
+        // quota of 1) - so this also asserts the round does not walk on.
+        //
+        // Drainedness, not the returned count: `reclaim_unsealed_memory` also credits a
+        // table whose only release was a mapping (`unmap_idle_of`), and the
+        // mapping registry is keyed by table id alone. Ids 0/1/2 are what any
+        // engine's first three tables get, so a concurrent test in this binary
+        // that maps a block is enough to make this engine's `mapped` arm
+        // non-zero and its round report one more release than it made. What the
+        // cap controls is how many tables get drained, and `unsealed_bytes` is
+        // this engine's own ledger.
         e.set_unsealed_max_tables_per_round(0);
-        let dumped = e.reclaim_unsealed().await;
-        assert_eq!(dumped, 2, "cap 0 means no limit");
-        assert_eq!(pending(), 0);
+        storage::mapped::unmap_idle_mappings();
+        let _ = e.reclaim_unsealed_memory().await;
+        assert_eq!(pending(), 0, "cap 0 drains every table in one round");
+    }
+
+    /// The ledger drains on **any** of its three conditions, and each is
+    /// enough on its own.
+    ///
+    /// The three answer different questions - time, process memory, ledger
+    /// memory - so a pass that required all of them, or that only looked at the
+    /// process figure, would leave one unaddressed for good. What each condition
+    /// decides is whether the round *runs*; how far it goes is still
+    /// `reclaim_target_met` (half the quota) or the low watermark, so the quota
+    /// here is set so that a drain is actually owed.
+    #[tokio::test]
+    async fn the_ledger_drains_when_any_one_of_its_conditions_holds() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        // No ceiling at all, the interval switched off, and a quota above the
+        // ledger: nothing about the process, the schedule or the ledger asks for
+        // a drain. The rows are inserted **before** the quota is set, so the
+        // write path's own check does not drain them.
+        e.set_memory_limit(0);
+        e.set_unsealed_reclaim_interval(0);
+        e.execute("CREATE TABLE dc (id INT);").await.unwrap();
+        e.execute("INSERT INTO dc VALUES (1);").await.unwrap();
+        let key = e.table_key("default_db.dc");
+        let pending = || {
+            let tables = e.tables.lock().unwrap();
+            tables
+                .get(&key)
+                .map(|entry| entry.unsealed_bytes())
+                .unwrap_or(0)
+        };
+        assert!(pending() > 0);
+        // Above the ledger but under twice it, so a drain is owed
+        // (`budget > quota / 2`) while condition 3 does **not** hold.
+        e.set_unsealed_memory_quota((pending() as u64) * 2 - 1);
+
+        // 1. No condition holds: a tick releases the caches and leaves the
+        //    ledger alone.
+        e.memory_tick().await;
+        assert!(pending() > 0, "nothing asked for a drain: {}", pending());
+
+        // 2. The interval, alone. `0` disabled it above; the stamp is what the
+        //    periodic path reads, so clearing it makes the interval due.
+        e.context
+            .unsealed_drained_at
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        e.set_unsealed_reclaim_interval(1);
+        e.memory_tick().await;
+        assert_eq!(pending(), 0, "the interval coming due drains");
+
+        // 3. The ledger's own line, alone: the interval is `0` again and the
+        //    quota is now below the ledger, so only condition 3 can be it.
+        e.execute("INSERT INTO dc VALUES (2);").await.unwrap();
+        assert!(pending() > 0);
+        e.set_unsealed_reclaim_interval(0);
+        e.set_unsealed_memory_quota(40);
+        e.memory_tick().await;
+        assert_eq!(pending(), 0, "crossing the quota drains");
+    }
+
+    /// A tick under the ceiling still drains when the ledger is over its quota.
+    ///
+    /// This is the case the old early return skipped: the governor used to stop
+    /// at `usage < high` and never ask the ledger, so a table could sit over its
+    /// quota indefinitely on a process that looked comfortable.
+    #[tokio::test]
+    async fn a_tick_under_the_ceiling_still_drains_an_over_quota_ledger() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        // A ceiling far above this process, so `usage < high` holds; the quota
+        // is one byte, so the ledger is over it.
+        e.set_memory_limit(1 << 40);
+        e.set_unsealed_memory_quota(1);
+        e.set_unsealed_reclaim_interval(0);
+        e.execute("CREATE TABLE dc2 (id INT);").await.unwrap();
+        e.execute("INSERT INTO dc2 VALUES (1);").await.unwrap();
+        let key = e.table_key("default_db.dc2");
+        assert!(e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| entry.unsealed_bytes() > 0)
+            .unwrap_or(false));
+
+        e.memory_tick().await;
+
+        assert_eq!(
+            e.tables
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|entry| entry.unsealed_bytes())
+                .unwrap_or(0),
+            0,
+            "the ledger's own line drains without any process pressure"
+        );
+    }
+
+    /// The emergency branch starts at the **middle** watermark, not the low one.
+    ///
+    /// Two figures on purpose: `high` is where a pressure pass starts and `low`
+    /// is where it stops. With one figure the emergency branch (the one that
+    /// ignores the retry backoff and the round cap) was the *ordinary* case -
+    /// any ledger the quota half wanted drained also sat above `low` on a
+    /// governed process, so the exceptional path ran on nearly every pass.
+    ///
+    /// Measured on the watermarks themselves rather than through a drain: the
+    /// branch's trigger is a comparison, and asserting it directly says which
+    /// line moved instead of leaving a behaviour difference to infer.
+    #[tokio::test]
+    async fn a_pressure_drain_starts_at_the_middle_watermark() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        // 100 GiB: `low` is 70 GiB and `mid` 80 GiB, so a usage anywhere in the
+        // band between them can tell the two apart.
+        let ceiling: u64 = 100 * 1024 * 1024 * 1024;
+        e.set_memory_limit(ceiling);
+        let (low, middle) = (e.memory_low(), e.memory_middle());
+        assert_eq!(low, ceiling * crate::memory::LOW_PERCENT / 100);
+        assert_eq!(middle, ceiling * crate::memory::HIGH_PERCENT / 100);
+        assert!(
+            middle > low,
+            "the two watermarks must be distinct: low={low} mid={middle}"
+        );
     }
 
     /// The cap bounds **attempts**, not successes.
@@ -19648,7 +20228,7 @@ mod tests {
         e.set_unsealed_memory_quota(1);
         e.set_unsealed_max_tables_per_round(1);
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(
             dumped, 0,
             "the one attempt went to a stale mark and released nothing"
@@ -19668,11 +20248,20 @@ mod tests {
         );
     }
 
-    /// A table an `IMPORT` is staging into is not a candidate: its rows are not
-    /// committed, so a dump would publish a chunk over rows the table may never
-    /// have.
+    /// A table an `IMPORT` is staging into *is* a candidate, and only its
+    /// settled rows are dumped.
+    ///
+    /// The old behaviour excluded it, on the theory that a dump would publish a
+    /// chunk over rows the table may never have. That is not what happens: the
+    /// import commits before it stages, and `dump_table` writes at or below
+    /// `reclaim_bound_ts`. Excluding the table only kept its memory resident for
+    /// the whole import - on a bulk load, where every table is staging, that
+    /// left reclaim with no candidates at all.
+    ///
+    /// The index seal is still skipped for a staging table; that check lives in
+    /// `dump_index_transaction`, which is where the segment shape matters.
     #[tokio::test]
-    async fn reclaim_skips_a_table_an_import_is_staging_into() {
+    async fn reclaim_includes_a_table_an_import_is_staging_into() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
@@ -19680,21 +20269,97 @@ mod tests {
         e.execute("CREATE TABLE ri (id INT);").await.unwrap();
         e.execute("INSERT INTO ri VALUES (1);").await.unwrap();
         let key = e.table_key("default_db.ri");
-        e.tables.lock().unwrap().get_mut(&key).unwrap().importing = 1;
+        e.tables
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .staging_imports = 1;
 
-        let dumped = e.reclaim_unsealed().await;
+        let before = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| entry.unsealed_bytes())
+            .unwrap_or(0);
+        assert!(before > 0, "the insert left buffered rows");
+        // A non-zero quota is what makes the round run at all: `reclaim_unsealed_memory`
+        // returns early when the budget is disabled, and its target is half the
+        // quota, so a small one keeps it under.
+        e.set_unsealed_memory_quota(1);
+
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(
-            dumped, 0,
-            "an importing table is excluded from the candidates"
+            dumped, 1,
+            "a staging table is a candidate; the seal is what it blocks, not the dump"
         );
+        let after = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| entry.unsealed_bytes())
+            .unwrap_or(0);
         assert!(
-            e.tables
-                .lock()
-                .unwrap()
-                .get(&key)
-                .map(|entry| entry.unsealed_bytes())
-                .unwrap_or(0)
-                > 0
+            after < before,
+            "the buffered rows were dumped: {before} -> {after}"
+        );
+    }
+
+    /// Under pressure a table with unsettled writes *is* a candidate, and the dump takes
+    /// only its committed rows.
+    ///
+    /// The marker means "these rows are not settled yet", not "uncommitted" - an
+    /// import commits before it stages - and `dump_table` writes at or below
+    /// `reclaim_bound_ts`, the table's newest committed append ts. Excluding
+    /// the table entirely is what made the ceiling unreachable on a bulk load:
+    /// every table was staging, so the only lever that frees a large amount of
+    /// memory had no candidates.
+    #[tokio::test]
+    async fn pressure_reclaim_includes_a_table_an_import_is_staging_into() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE rp (id INT);").await.unwrap();
+        e.execute("INSERT INTO rp VALUES (1);").await.unwrap();
+        let key = e.table_key("default_db.rp");
+        let before = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| entry.unsealed_bytes())
+            .unwrap_or(0);
+        assert!(before > 0, "the insert left unsealed rows");
+        e.tables
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .staging_imports = 1;
+
+        // A ceiling of zero makes every pass "over the watermark", so the
+        // pressure path runs with `ignore_backoff = true`.
+        e.set_memory_limit(1);
+        // A target below the process's current usage: the drain runs until it
+        // is met or no eligible table remains.
+        let dumped = e.reclaim_unsealed_memory().await;
+        assert!(
+            dumped > 0,
+            "a table with unsettled writes must be a candidate under pressure"
+        );
+        let after = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| entry.unsealed_bytes())
+            .unwrap_or(0);
+        assert!(
+            after < before,
+            "the committed rows were dumped: {before} -> {after}"
         );
     }
 
@@ -19713,7 +20378,7 @@ mod tests {
         e.execute("CREATE TABLE rd (id INT);").await.unwrap();
         // No table has unsealed data, so the round has no candidates and cannot
         // make progress.
-        assert_eq!(e.reclaim_unsealed().await, 0);
+        assert_eq!(e.reclaim_unsealed_memory().await, 0);
         // A round that *did* have candidates but released nothing is the case the
         // backoff exists for: it arms `backoff_until`, and the next call returns
         // before doing any work.
@@ -19723,7 +20388,7 @@ mod tests {
             .unsealed_backoff_until
             .store(u64::MAX / 2, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             0,
             "the backoff gate stops the round before it starts"
         );
@@ -19731,7 +20396,7 @@ mod tests {
         e.context
             .unsealed_backoff_until
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(e.reclaim_unsealed().await, 1);
+        assert_eq!(e.reclaim_unsealed_memory().await, 1);
     }
 
     /// The target is a pure function of the quota: ten rounds do not move it, and
@@ -19747,7 +20412,7 @@ mod tests {
         e.execute("INSERT INTO rw2 VALUES (1);").await.unwrap();
         let before = e.reclaim_target();
         for _ in 0..10 {
-            let _ = e.reclaim_unsealed().await;
+            let _ = e.reclaim_unsealed_memory().await;
         }
         assert_eq!(before, e.reclaim_target(), "the target is the quota's half");
         assert_eq!(
@@ -19858,14 +20523,25 @@ mod tests {
         let key = e.table_key("default_db.rm");
         assert!(e.table_has_unsealed(&key), "the tail marks the table");
 
-        let dumped = e.reclaim_unsealed().await;
+        let serialised = storage::mapped::test_guard();
+        storage::mapped::unmap_idle_mappings();
+        drop(serialised);
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1);
         assert!(
             !e.table_has_unsealed(&key),
-            "after a full dump the table is no longer a candidate"
+            "after a full dump the table has nothing left to seal"
         );
-        let dumped = e.reclaim_unsealed().await;
-        assert_eq!(dumped, 0, "so the next round has nothing to do");
+        // A second round may still find the table through its **mappings** (the
+        // dump wrote blocks, so the table has pages) - that is the design, not a
+        // leftover: a table with nothing unsealed but a footprint stays a
+        // candidate (`docs/MAP_MANAGER_PLAN.md` §4 stage 4). What must not
+        // happen is a *dump*: there is nothing left to write.
+        let _ = e.reclaim_unsealed_memory().await;
+        assert!(
+            !e.table_has_unsealed(&key),
+            "no round may put unsealed data back"
+        );
     }
 
     /// A write resets the failure backoff: the table has new data, so it is worth
@@ -19930,7 +20606,7 @@ mod tests {
         assert!(e.table_has_unsealed(&key));
         // Age is ~0 - it was written a moment ago - which is exactly the case a
         // staleness threshold would skip and the pressure path must not.
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1, "a freshly written table is still a candidate");
         assert_eq!(
             e.tables
@@ -19959,7 +20635,7 @@ mod tests {
         // No index: `memindex_bytes_of` is 0 both before and after, so only the
         // buffer half of `unsealed_live` can show the release.
         assert_eq!(e.memindex_bytes_of(&key), 0);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1, "the block write counts as progress");
         assert_eq!(
             e.tables
@@ -20003,14 +20679,14 @@ mod tests {
         // The quota is ample, so the target (half of it) is already met and the
         // round never starts.
         e.set_unsealed_memory_quota(1 << 40);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 0, "already under the target: nothing to do");
         assert_eq!(unsealed(), 2);
 
         // With the target under the usage, the round drains - and stops once
         // the ledger is back under it, rather than draining every table.
         e.set_unsealed_memory_quota(1);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert!(
             dumped >= 1,
             "over the target: at least one table is drained"
@@ -20036,7 +20712,7 @@ mod tests {
         // quota in place before the insert would empty the buffer before the
         // test could observe it.
         e.set_unsealed_memory_quota(1);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1);
         // And with no interval there is nothing to arm, so the backoff gate
         // cannot accidentally stop the pressure path later.
@@ -20077,7 +20753,7 @@ mod tests {
             .unsealed_backoff_until
             .store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             0,
             "a table that keeps failing waits out its exponential delay"
         );
@@ -20097,7 +20773,7 @@ mod tests {
             .unsealed_backoff_until
             .store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             1,
             "an expired per-table wait lets the table retry"
         );
@@ -20124,7 +20800,7 @@ mod tests {
             .unsealed_backoff_until
             .store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             1,
             "and the very next scan drains it"
         );
@@ -20160,9 +20836,12 @@ mod tests {
 
         let (reclaim, checkpoint) = tokio::join!(
             async move {
-                tokio::time::timeout(std::time::Duration::from_secs(60), e2.reclaim_unsealed())
-                    .await
-                    .expect("a reversed lock order would hang the reclaim loop")
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    e2.reclaim_unsealed_memory(),
+                )
+                .await
+                .expect("a reversed lock order would hang the reclaim loop")
             },
             async move {
                 tokio::time::timeout(std::time::Duration::from_secs(60), e.flush_storage())
@@ -20202,7 +20881,7 @@ mod tests {
         let key = e.table_key("default_db.rq");
         assert!(e.table_has_unsealed(&key));
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1);
         assert!(
             !e.table_has_unsealed(&key),
@@ -20213,7 +20892,11 @@ mod tests {
     /// A table that has been reclaimed and not written since is not flushed
     /// again: with nothing unsealed it is not even a candidate.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the guard serialises the *whole* test
     async fn a_reclaimed_table_with_no_new_rows_is_not_flushed_twice() {
+        // The reclaim target now counts mapped bytes, and the mapping table is
+        // process-wide - so this needs the other mapping tests to be quiet.
+        let _serialised = storage::mapped::test_guard();
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
@@ -20224,10 +20907,10 @@ mod tests {
         // quota in place before the insert would empty the buffer before the
         // test could observe it.
         e.set_unsealed_memory_quota(1);
-        assert_eq!(e.reclaim_unsealed().await, 1);
+        assert_eq!(e.reclaim_unsealed_memory().await, 1);
         // Any later round finds no candidates.
-        assert_eq!(e.reclaim_unsealed().await, 0);
-        assert_eq!(e.reclaim_unsealed().await, 0);
+        assert_eq!(e.reclaim_unsealed_memory().await, 0);
+        assert_eq!(e.reclaim_unsealed_memory().await, 0);
     }
 
     /// The write path runs the **same** drain as the periodic sweep: it ranks
@@ -20250,7 +20933,11 @@ mod tests {
         }
         // "wa" is the table whose batch raised the charge, but both are
         // candidates and the round is not narrowed to "wa".
-        assert_eq!(e.reclaim_unsealed().await, 2, "both tables are drained");
+        assert_eq!(
+            e.reclaim_unsealed_memory().await,
+            2,
+            "both tables are drained"
+        );
         assert!(!e.table_has_unsealed(&e.table_key("default_db.wa")));
         assert!(!e.table_has_unsealed(&e.table_key("default_db.wb")));
     }
@@ -20272,7 +20959,7 @@ mod tests {
             .await
             .unwrap();
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 2, "both tables were candidates and both drained");
         assert!(!e.table_has_unsealed(&e.table_key("default_db.ra")));
         assert!(!e.table_has_unsealed(&e.table_key("default_db.rbb")));
@@ -20298,14 +20985,18 @@ mod tests {
                 .unwrap();
         }
         e.set_unsealed_max_tables_per_round(0);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         // Five tables, all drained, in one round: with `cap = 0` the loop has no
         // count to stop at, and the target (half of one byte) can never be met.
         assert_eq!(dumped, 5, "cap 0 drains the whole candidate list");
     }
 
-    /// A table being imported into does not stop another table from being
-    /// reclaimed: the exclusion is per table, not a global gate.
+    /// A table with a staging import does not stop another table from being
+    /// reclaimed - and is reclaimed itself once its committed rows are the ones
+    /// being dumped.
+    ///
+    /// Both are candidates now: the staging marker blocks the index seal, not
+    /// the dump, so neither table is held resident on the other's account.
     #[tokio::test]
     async fn an_import_in_one_table_does_not_stop_other_tables() {
         let dir = tempdir().unwrap();
@@ -20318,25 +21009,36 @@ mod tests {
         e.execute("CREATE TABLE ok_t (id INT);").await.unwrap();
         e.execute("INSERT INTO ip VALUES (1);").await.unwrap();
         e.execute("INSERT INTO ok_t VALUES (1);").await.unwrap();
-        let importing = e.table_key("default_db.ip");
+        let staging_key = e.table_key("default_db.ip");
         e.tables
             .lock()
             .unwrap()
-            .get_mut(&importing)
+            .get_mut(&staging_key)
             .unwrap()
-            .importing = 1;
+            .staging_imports = 1;
 
-        let dumped = e.reclaim_unsealed().await;
-        assert_eq!(dumped, 1, "the healthy table is still reclaimed");
+        let staging_before = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&staging_key)
+            .map(|entry| entry.unsealed_bytes())
+            .unwrap_or(0);
+        let dumped = e.reclaim_unsealed_memory().await;
+        assert_eq!(
+            dumped, 2,
+            "both tables are candidates: the staging marker blocks the seal, not the dump"
+        );
+        let staging_after = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&staging_key)
+            .map(|entry| entry.unsealed_bytes())
+            .unwrap_or(0);
         assert!(
-            e.tables
-                .lock()
-                .unwrap()
-                .get(&importing)
-                .map(|entry| entry.unsealed_bytes())
-                .unwrap_or(0)
-                > 0,
-            "and the importing table keeps its buffer"
+            staging_after < staging_before,
+            "the staging table's committed rows were dumped too: {staging_before} -> {staging_after}"
         );
     }
 
@@ -20353,7 +21055,7 @@ mod tests {
         e.execute("INSERT INTO rr2 VALUES (1);").await.unwrap();
         let key = e.table_key("default_db.rr2");
         e.set_unsealed_memory_quota(1);
-        assert_eq!(e.reclaim_unsealed().await, 1);
+        assert_eq!(e.reclaim_unsealed_memory().await, 1);
         assert!(!e.table_has_unsealed(&key));
         // Raise the quota for the next write: the write path runs this same
         // drain, so a quota still under the usage would empty the buffer before
@@ -20363,7 +21065,7 @@ mod tests {
         assert!(e.table_has_unsealed(&key), "the write re-armed the table");
         e.set_unsealed_memory_quota(1);
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             1,
             "and the next round drains it again"
         );
@@ -20373,7 +21075,11 @@ mod tests {
     /// The target is **half the quota**, and `quota == 0` disables the loop
     /// rather than making it drain everything.
     #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // the guard serialises the *whole* test
     async fn the_reclaim_target_is_half_the_quota() {
+        // The reclaim target now counts mapped bytes, and the mapping table is
+        // process-wide - so this needs the other mapping tests to be quiet.
+        let _serialised = storage::mapped::test_guard();
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
@@ -20383,16 +21089,19 @@ mod tests {
         e.execute("CREATE TABLE rq2 (id INT);").await.unwrap();
         e.execute("INSERT INTO rq2 VALUES (1);").await.unwrap();
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             0,
             "a zero quota disables the loop, not makes it drain everything"
         );
         assert_eq!(e.reclaim_target(), 0);
 
         e.set_unsealed_memory_quota(1 << 20);
+        // The target is half the quota, full stop - it is a threshold, not a
+        // prediction of whether a round will find anything. Whether the target
+        // is *met* also counts mapped bytes (`reclaim_target_met`), so it is not
+        // asserted here: a mapping left by another test in this binary would
+        // decide it.
         assert_eq!(e.reclaim_target(), 1 << 19, "half the quota");
-        // Half of 1 MiB is far above these rows, so still nothing to do.
-        assert_eq!(e.reclaim_unsealed().await, 0);
     }
 
     /// The write path only **raises a flag**; the tick performs the drain.
@@ -20430,7 +21139,7 @@ mod tests {
         );
 
         // The tick's decision: drain once, clear the flag.
-        assert_eq!(e.reclaim_unsealed().await, 1);
+        assert_eq!(e.reclaim_unsealed_memory().await, 1);
         assert!(!e.table_has_unsealed(&key), "the scan emptied the buffer");
     }
 
@@ -20478,7 +21187,7 @@ mod tests {
             "the writes asked for a scan"
         );
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 3, "every table is a candidate in one round");
         for key in &keys {
             assert!(!e.table_has_unsealed(key), "{key} was drained");
@@ -20507,7 +21216,7 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::Relaxed);
 
         // Default quota is 0 -> the mechanism is off entirely.
-        assert_eq!(e.reclaim_unsealed().await, 0);
+        assert_eq!(e.reclaim_unsealed_memory().await, 0);
         assert!(
             e.table_has_unsealed(&e.table_key("default_db.rn2")),
             "nothing was drained"

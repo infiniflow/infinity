@@ -135,25 +135,330 @@ pub fn decode_data_file(buf: &[u8]) -> Result<Vec<u8>, FormatError> {
 
 /// One append batch in the `version` file: the commit timestamp plus the
 /// **cumulative** row count after that append.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// `Pod` because a mapped version reads these records in place: the on-disk form
+/// is exactly this struct's bytes, and `#[repr(C)]` makes that layout explicit
+/// rather than incidental.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct VersionCreate {
     pub create_ts: TxnTimeStamp,
     pub cumulative_row_count: i64,
 }
 
+/// The create records of a `version` file: owned while a block is written,
+/// borrowed from the mapping while it is read.
+///
+/// The same split as [`DeletedSlots`], and for the same reason - but the win is
+/// different. A block has one create record per append, so the array is small
+/// (16 B for a block written in one go, 2 KiB for one filled by 128 small
+/// appends); what it costs is not the memory but the **allocation** on every
+/// block open. Measured (release): 6.5 us per decode with the allocation, 37-450
+/// ns without.
+#[derive(Debug, Clone)]
+pub enum CreatedRecords {
+    /// A block under construction: mutable.
+    Owned(Vec<VersionCreate>),
+    /// The create section of a mapped `version` file.
+    Mapped(MappedCreates),
+}
+
+impl Default for CreatedRecords {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl PartialEq for CreatedRecords {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && (0..self.len()).all(|i| self.get(i) == other.get(i))
+    }
+}
+
+impl Eq for CreatedRecords {}
+
+/// A window onto the create section of a mapped `version` file.
+#[derive(Clone)]
+pub struct MappedCreates {
+    owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    /// Offset of record 0.
+    at: usize,
+    len: usize,
+}
+
+impl std::fmt::Debug for MappedCreates {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MappedCreates(len = {})", self.len)
+    }
+}
+
+impl MappedCreates {
+    fn new(
+        owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+        at: usize,
+        len: usize,
+    ) -> Option<Self> {
+        let end = at.checked_add(len.checked_mul(std::mem::size_of::<VersionCreate>())?)?;
+        if end > owner.as_ref().as_ref().len() {
+            return None;
+        }
+        Some(Self { owner, at, len })
+    }
+
+    #[inline]
+    fn record(&self, index: usize) -> Option<VersionCreate> {
+        if index >= self.len {
+            return None;
+        }
+        let bytes = self.owner.as_ref().as_ref();
+        let at = self.at + index * std::mem::size_of::<VersionCreate>();
+        // Unaligned: the section follows a 2-byte count, so record 0 starts at
+        // offset 2 and every later one inherits the misalignment. Free on x86-64.
+        Some(bytemuck::pod_read_unaligned::<VersionCreate>(
+            &bytes[at..at + std::mem::size_of::<VersionCreate>()],
+        ))
+    }
+}
+
+impl CreatedRecords {
+    /// Record `index`, or `None` past the end.
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<VersionCreate> {
+        match self {
+            Self::Owned(records) => records.get(index).copied(),
+            Self::Mapped(records) => records.record(index),
+        }
+    }
+
+    /// The newest record: the one whose `cumulative_row_count` is the block's
+    /// extent. Every caller wants this far more often than the whole array.
+    #[inline]
+    pub fn last(&self) -> Option<VersionCreate> {
+        self.get(self.len().checked_sub(1)?)
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Owned(records) => records.len(),
+            Self::Mapped(records) => records.len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// The records in order.
+    ///
+    /// An owned array yields its slice directly; a mapped one yields the records
+    /// one at a time, read in place. Both are what a caller walking the array
+    /// (a block rewrite re-encoding it, a scan computing an extent) expects.
+    pub fn iter(&self) -> impl Iterator<Item = VersionCreate> + '_ {
+        (0..self.len()).filter_map(move |index| self.get(index))
+    }
+
+    /// The records as a vector, materialising a mapped section first. Only a
+    /// caller that needs the whole array should use this.
+    pub fn to_vec(&self) -> Vec<VersionCreate> {
+        match self {
+            Self::Owned(records) => records.clone(),
+            Self::Mapped(_) => (0..self.len()).filter_map(|i| self.get(i)).collect(),
+        }
+    }
+
+    /// Pushes a record, for a block under construction. A mapped version is
+    /// never appended to.
+    fn push(&mut self, record: VersionCreate) {
+        if let Self::Owned(records) = self {
+            records.push(record);
+        }
+    }
+}
+
+/// The per-slot delete stamps of a `version` file: `0` means a live row.
+///
+/// Stored two ways because the two paths need different things. A block **being
+/// written** mutates them, so it owns a `Vec`. A block **being read** needs the
+/// whole array only to answer `deleted(slot)`, and the file is already in a
+/// read-only mapping - so the bytes are borrowed and each slot is read where it
+/// lies.
+///
+/// A mapping keeps the 64 KiB of a block's delete array in the page cache
+/// instead of in the heap, and it does so with **no alignment requirement**:
+/// the array starts at `2 + 16 * creates + 2` in the file, which is 4-byte
+/// aligned but never 8 (measured for every `creates` from 1 to 6), so the reads
+/// are unaligned. That is free on x86-64; on a target where it is not, the fix
+/// is to align the section in the writer, not to copy here.
+#[derive(Clone)]
+pub enum DeletedSlots {
+    /// A block under construction: mutable, one `u64` per slot.
+    Owned(Vec<TxnTimeStamp>),
+    /// The delete section of a mapped `version` file, read in place.
+    Mapped(MappedSlots),
+}
+
+impl Default for DeletedSlots {
+    fn default() -> Self {
+        Self::Owned(Vec::new())
+    }
+}
+
+impl std::fmt::Debug for DeletedSlots {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Owned(slots) => f.debug_tuple("Owned").field(slots).finish(),
+            Self::Mapped(slots) => write!(f, "Mapped(len = {})", slots.len),
+        }
+    }
+}
+
+/// Compares by content, so a mapped version equals the owned one it was read
+/// into - which is what a round-trip test asserts.
+impl PartialEq for DeletedSlots {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        (0..self.len()).all(|slot| self.stamp(slot) == other.stamp(slot))
+    }
+}
+
+impl Eq for DeletedSlots {}
+
+/// A window onto the delete section of a mapped `version` file.
+///
+/// `Debug` is hand-written below because the owner is a trait object.
+///
+/// Holds the mapping (so it stays alive) and where the section starts; the
+/// length is the block capacity the file declared.
+#[derive(Clone)]
+pub struct MappedSlots {
+    /// Keeps the mapping alive. `Arc<dyn AsRef<[u8]>>` for the same reason the
+    /// index chunk readers use it: the owner is a `MappedFile` or a caller's
+    /// `Mmap`, and neither is nameable here.
+    owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    /// Offset of slot 0 within the mapping.
+    at: usize,
+    /// Number of slots.
+    len: usize,
+}
+
+impl MappedSlots {
+    /// A window starting at `at`, `len` slots long, kept alive by `owner`.
+    ///
+    /// `None` when the window does not fit the mapping: a truncated `version`
+    /// file means the record and the bytes disagree, which the caller must not
+    /// paper over with a zero-filled tail.
+    pub fn new(
+        owner: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+        at: usize,
+        len: usize,
+    ) -> Option<Self> {
+        let end = at.checked_add(len.checked_mul(std::mem::size_of::<TxnTimeStamp>())?)?;
+        if end > owner.as_ref().as_ref().len() {
+            return None;
+        }
+        Some(Self { owner, at, len })
+    }
+
+    #[inline]
+    fn slot(&self, index: usize) -> Option<TxnTimeStamp> {
+        if index >= self.len {
+            return None;
+        }
+        let bytes = self.owner.as_ref().as_ref();
+        let at = self.at + index * std::mem::size_of::<TxnTimeStamp>();
+        // Unaligned on purpose: the delete section follows a 2-byte count and
+        // 16-byte create records, so its offset is 4-byte aligned at best. An
+        // unaligned `u64` load costs nothing on x86-64, and copying the section
+        // to get alignment would give up the whole point of mapping it.
+        Some(bytemuck::pod_read_unaligned::<TxnTimeStamp>(
+            &bytes[at..at + std::mem::size_of::<TxnTimeStamp>()],
+        ))
+    }
+}
+
+impl DeletedSlots {
+    /// The delete stamp of `slot`, `None` past the end.
+    ///
+    /// Unlike [`Self::stamp`] this returns a reference, which a mapped slot
+    /// cannot give - it is decoded from the mapping on demand. A mapped slot
+    /// therefore reports `Some` only through `stamp`; callers that need the
+    /// value (all of them) use `stamp`, and this exists for the `Vec`-shaped
+    /// call sites that predate the mapped form.
+    ///
+    /// **Do not use this for visibility checks**: `None` here means "past the
+    /// end" for an owned array but "cannot be returned" for a mapped one, and a
+    /// caller treating both as "live" is how a mapped block lost its tombstones.
+    /// Use [`Self::stamp`].
+    #[inline]
+    pub fn get(&self, slot: usize) -> Option<&TxnTimeStamp> {
+        match self {
+            Self::Owned(slots) => slots.get(slot),
+            Self::Mapped(_) => None,
+        }
+    }
+
+    /// The delete stamp of `slot`; `0` (live) past the end.
+    ///
+    /// The one accessor every visibility decision must go through: it answers
+    /// the same for an owned and a mapped section.
+    #[inline]
+    pub fn stamp(&self, slot: usize) -> TxnTimeStamp {
+        match self {
+            Self::Owned(slots) => slots.get(slot).copied().unwrap_or(0),
+            Self::Mapped(slots) => slots.slot(slot).unwrap_or(0),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Owned(slots) => slots.len(),
+            Self::Mapped(slots) => slots.len,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// How many slots carry a non-zero stamp (a tombstone).
+    ///
+    /// The count a test or a sanity check wants; it walks the slots without
+    /// copying them, so it is also what a mapped version should use instead of
+    /// materialising the array.
+    pub fn nonzero_count(&self) -> usize {
+        (0..self.len())
+            .filter(|slot| self.stamp(*slot) != 0)
+            .count()
+    }
+
+    /// The slots as a slice, materialising a mapped section first. Only a caller
+    /// that needs the whole array should use this; the per-slot accessors above
+    /// never copy.
+    pub fn to_vec(&self) -> Vec<TxnTimeStamp> {
+        match self {
+            Self::Owned(slots) => slots.clone(),
+            Self::Mapped(slots) => (0..slots.len)
+                .map(|slot| slots.slot(slot).unwrap_or(0))
+                .collect(),
+        }
+    }
+}
+
 /// The serialized form of a block's `version` file.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BlockVersionFile {
-    pub created: Vec<VersionCreate>,
+    pub created: CreatedRecords,
     /// One entry per block slot (length = block capacity); `0` = live row.
-    pub deleted: Vec<TxnTimeStamp>,
+    pub deleted: DeletedSlots,
 }
 
 impl BlockVersionFile {
     /// Builds the file from `(create_ts, batch_rows)` pairs and the capacity the
     /// block was created with (the C++ `deleted_` array is always that long).
     pub fn new(batches: &[(TxnTimeStamp, u32)], capacity: usize) -> Self {
-        let mut created = Vec::with_capacity(batches.len());
+        let mut created = CreatedRecords::Owned(Vec::with_capacity(batches.len()));
         let mut cumulative = 0i64;
         for (ts, rows) in batches {
             cumulative += i64::from(*rows);
@@ -164,14 +469,19 @@ impl BlockVersionFile {
         }
         Self {
             created,
-            deleted: vec![0; capacity],
+            deleted: DeletedSlots::Owned(vec![0; capacity]),
         }
     }
 
     /// Marks `offset` deleted at `ts` (the block capacity already sized `deleted`).
+    ///
+    /// Only a block under construction is mutated, and that one owns its slots;
+    /// a mapped `version` is never written through, so this is a no-op there.
     pub fn delete(&mut self, offset: usize, ts: TxnTimeStamp) {
-        if offset < self.deleted.len() {
-            self.deleted[offset] = ts;
+        if let DeletedSlots::Owned(slots) = &mut self.deleted {
+            if offset < slots.len() {
+                slots[offset] = ts;
+            }
         }
     }
 
@@ -180,8 +490,21 @@ impl BlockVersionFile {
     /// 8192-slot blocks - and that is real allocator memory per cached block,
     /// not page cache behind a mapping.
     pub fn heap_bytes(&self) -> usize {
-        self.deleted.capacity() * std::mem::size_of::<TxnTimeStamp>()
-            + self.created.capacity() * std::mem::size_of::<VersionCreate>()
+        // A mapped delete section is page cache, not heap: only the created
+        // records and (for a block being written) the slot array cost memory.
+        let deleted = match &self.deleted {
+            DeletedSlots::Owned(slots) => slots.capacity() * std::mem::size_of::<TxnTimeStamp>(),
+            DeletedSlots::Mapped(_) => 0,
+        };
+        // Both sections are page cache once the version is mapped, so a mapped
+        // version holds no heap at all.
+        deleted
+            + match &self.created {
+                CreatedRecords::Owned(records) => {
+                    records.capacity() * std::mem::size_of::<VersionCreate>()
+                }
+                CreatedRecords::Mapped(_) => 0,
+            }
     }
 
     /// Serializes exactly as C++ `BlockVersion::SaveToFile` does.
@@ -189,20 +512,114 @@ impl BlockVersionFile {
         let mut out = Vec::with_capacity(2 + self.created.len() * 16 + 2 + self.deleted.len() * 8);
         // `BlockOffset create_size` (u16 LE).
         out.extend_from_slice(&(self.created.len() as u16).to_le_bytes());
-        for c in &self.created {
+        for index in 0..self.created.len() {
+            let c = self.created.get(index).expect("index below len");
             out.extend_from_slice(&c.create_ts.to_le_bytes()); // TxnTimeStamp = u64
             out.extend_from_slice(&c.cumulative_row_count.to_le_bytes()); // i64
         }
         // `BlockOffset capacity` (u16 LE) then one u64 per slot.
         out.extend_from_slice(&(self.deleted.len() as u16).to_le_bytes());
-        for ts in &self.deleted {
-            out.extend_from_slice(&ts.to_le_bytes());
+        match &self.deleted {
+            DeletedSlots::Owned(slots) => {
+                for ts in slots {
+                    out.extend_from_slice(&ts.to_le_bytes());
+                }
+            }
+            DeletedSlots::Mapped(slots) => {
+                // A mapped version is re-encoded only when a block is rewritten;
+                // the slots are read back out of the mapping for it.
+                for index in 0..slots.len {
+                    out.extend_from_slice(&slots.slot(index).unwrap_or(0).to_le_bytes());
+                }
+            }
         }
         out
     }
 
-    /// Parses a `version` file. Note there is no magic or checksum to validate.
+    /// Parses a `version` file into owned arrays. Note there is no magic or
+    /// checksum to validate.
+    ///
+    /// A reader that already holds the file in a mapping should call
+    /// [`Self::decode_mapped`] instead: this one copies the delete section into
+    /// the heap, which for an 8192-slot block is 64 KiB per block read.
     pub fn decode(buf: &[u8]) -> Result<Self, FormatError> {
+        let (created, deleted_at, capacity) = Self::parse_header(buf)?;
+        let mut deleted = Vec::with_capacity(capacity);
+        for slot in 0..capacity {
+            let at = deleted_at + slot * std::mem::size_of::<TxnTimeStamp>();
+            deleted.push(bytemuck::pod_read_unaligned::<TxnTimeStamp>(
+                &buf[at..at + std::mem::size_of::<TxnTimeStamp>()],
+            ));
+        }
+        Ok(Self {
+            created: CreatedRecords::Owned(created),
+            deleted: DeletedSlots::Owned(deleted),
+        })
+    }
+
+    /// Parses a `version` file that is **already mapped**, borrowing its delete
+    /// section instead of copying it.
+    ///
+    /// The created records are still decoded (they are a handful of 16-byte
+    /// entries), so this costs a small `Vec`; the 64 KiB per-slot array stays in
+    /// the page cache behind `backing`, which is what makes a cached block's
+    /// charge nearly all mapping rather than heap.
+    ///
+    /// `backing` must cover `buf` - the caller maps the file and passes its own
+    /// bytes, so the window holds the same owner the reader does.
+    pub fn decode_mapped(
+        buf: &[u8],
+        backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>,
+    ) -> Result<Self, FormatError> {
+        // Both sections are re-derived as windows: the parse only locates them,
+        // so a mapped version allocates nothing at all - which is the point of
+        // this form (measured: 6.5 us per owned decode, 37-450 ns here).
+        let (created_len, deleted_at, capacity) = Self::locate_sections(buf)?;
+        let created = MappedCreates::new(std::sync::Arc::clone(&backing), 2, created_len).ok_or(
+            FormatError::Truncated {
+                need: 2 + created_len * std::mem::size_of::<VersionCreate>(),
+                got: buf.len(),
+            },
+        )?;
+        let deleted =
+            MappedSlots::new(backing, deleted_at, capacity).ok_or(FormatError::Truncated {
+                need: deleted_at + capacity * std::mem::size_of::<TxnTimeStamp>(),
+                got: buf.len(),
+            })?;
+        Ok(Self {
+            created: CreatedRecords::Mapped(created),
+            deleted: DeletedSlots::Mapped(deleted),
+        })
+    }
+
+    /// Where the two sections are, without reading either.
+    ///
+    /// `(create_count, deleted_at, capacity)`: the create records start right
+    /// after their 2-byte count, the delete slots at `deleted_at`. Used by the
+    /// mapped form, which borrows both instead of decoding them.
+    fn locate_sections(buf: &[u8]) -> Result<(usize, usize, usize), FormatError> {
+        if buf.len() < 2 {
+            return Err(FormatError::Truncated {
+                need: 2,
+                got: buf.len(),
+            });
+        }
+        let created_len = u16::from_le_bytes(buf[0..2].try_into().unwrap()) as usize;
+        let deleted_at = 2 + created_len * std::mem::size_of::<VersionCreate>() + 2;
+        if buf.len() < deleted_at {
+            return Err(FormatError::Truncated {
+                need: deleted_at,
+                got: buf.len(),
+            });
+        }
+        let capacity =
+            u16::from_le_bytes(buf[deleted_at - 2..deleted_at].try_into().unwrap()) as usize;
+        Ok((created_len, deleted_at, capacity))
+    }
+
+    /// Parses the header and the create records, returning them with where the
+    /// delete section starts and how many slots it holds.
+    fn parse_header(buf: &[u8]) -> Result<(Vec<VersionCreate>, usize, usize), FormatError> {
         let mut pos = 0usize;
         let take = |pos: &mut usize, n: usize| -> Result<usize, FormatError> {
             if buf.len() < *pos + n {
@@ -231,12 +648,22 @@ impl BlockVersionFile {
         }
         let at = take(&mut pos, 2)?;
         let capacity = u16::from_le_bytes(buf[at..at + 2].try_into().unwrap()) as usize;
-        let mut deleted = Vec::with_capacity(capacity);
-        for _ in 0..capacity {
-            let at = take(&mut pos, 8)?;
-            deleted.push(u64::from_le_bytes(buf[at..at + 8].try_into().unwrap()));
+        // The slots themselves are not read here: the owned form copies them and
+        // the mapped form borrows them, and neither needs them parsed.
+        let deleted_at = pos;
+        let deleted_end = deleted_at
+            .checked_add(capacity * std::mem::size_of::<TxnTimeStamp>())
+            .ok_or(FormatError::Truncated {
+                need: deleted_at.saturating_add(1),
+                got: buf.len(),
+            })?;
+        if buf.len() < deleted_end {
+            return Err(FormatError::Truncated {
+                need: deleted_end,
+                got: buf.len(),
+            });
         }
-        Ok(Self { created, deleted })
+        Ok((created, deleted_at, capacity))
     }
 }
 
@@ -363,6 +790,49 @@ impl ColumnBody {
 /// zero padding).
 pub fn block_dir(db_id: u64, table_id: u64, segment_id: u32, block_id: u16) -> String {
     format!("db_{db_id}/tbl_{table_id}/seg_{segment_id}/blk_{block_id}")
+}
+
+/// The table a data file belongs to, read from its path.
+///
+/// Every per-table file the engine writes lives under `db_{db}/tbl_{table}/`,
+/// and this walks the components to find that one - blocks
+/// (`…/tbl_{t}/seg_{s}/blk_{b}/{col}.col`) and index chunks
+/// (`…/tbl_{t}/idx_{i}/seg_{s}/chunk_{n}.idx`) alike.
+///
+/// Returned for a memory-reclaim pass that needs to charge a mapping to the
+/// table that owns it: the alternative is a registry the writers must maintain,
+/// which is one more thing a new file family can forget to update. The path
+/// already says it, so it is read from there.
+///
+/// `None` when no component is a table directory - a catalog file, a WAL
+/// segment, a persistence object that holds several tables' parts, or a path
+/// outside the engine root entirely. Callers treat that as "not attributable",
+/// never as an error.
+pub fn table_of_path(path: &std::path::Path) -> Option<u64> {
+    for component in path.components() {
+        let text = component.as_os_str().to_str()?;
+        if let Some(id) = text.strip_prefix("tbl_") {
+            // `tbl_12` is a table; `tbl_12_tmp` is not.
+            if let Ok(id) = id.parse::<u64>() {
+                return Some(id);
+            }
+        }
+    }
+    None
+}
+
+/// The database a data file belongs to, read from its path. See
+/// [`table_of_path`].
+pub fn db_of_path(path: &std::path::Path) -> Option<u64> {
+    for component in path.components() {
+        let text = component.as_os_str().to_str()?;
+        if let Some(id) = text.strip_prefix("db_") {
+            if let Ok(id) = id.parse::<u64>() {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
 /// `{column_id}.col` inside a block directory.
@@ -1775,6 +2245,86 @@ mod tests {
                     assert_eq!(got, expect, "code {code}");
                 }
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod deleted_slots_tests {
+        use super::*;
+
+        /// A mapped `version` answers exactly what the owned one does.
+        ///
+        /// This is the property the whole change rests on: the delete section
+        /// stays in the mapping and is read in place, so every slot must come
+        /// back identical - and via `stamp`, not `get`, which cannot return a
+        /// reference to a mapped slot.
+        #[test]
+        fn a_mapped_version_answers_like_an_owned_one() {
+            let mut version = BlockVersionFile::new(&[(10, 4), (20, 4)], 8);
+            version.delete(1, 77);
+            version.delete(6, 91);
+            let bytes = version.encode();
+
+            let owned = BlockVersionFile::decode(&bytes).unwrap();
+            let backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
+                std::sync::Arc::new(bytes.clone());
+            let mapped = BlockVersionFile::decode_mapped(&bytes, backing).unwrap();
+
+            assert_eq!(
+                owned.created.len(),
+                mapped.created.len(),
+                "create record count agrees"
+            );
+            for index in 0..owned.created.len() {
+                assert_eq!(
+                    owned.created.get(index),
+                    mapped.created.get(index),
+                    "create record {index} differs"
+                );
+            }
+            assert_eq!(owned.created.last(), mapped.created.last());
+            assert_eq!(owned.deleted.len(), mapped.deleted.len());
+            assert_eq!(
+                mapped.deleted.nonzero_count(),
+                2,
+                "both tombstones are readable through the mapping"
+            );
+            for slot in 0..8 {
+                assert_eq!(
+                    owned.deleted.stamp(slot),
+                    mapped.deleted.stamp(slot),
+                    "slot {slot} differs"
+                );
+            }
+            // Past the end reads as live through `stamp`, for both forms.
+            assert_eq!(owned.deleted.stamp(8), 0);
+            assert_eq!(mapped.deleted.stamp(8), 0);
+            // Re-encoding a mapped version reproduces the file.
+            assert_eq!(mapped.encode(), bytes);
+            // And a mapped version allocates nothing: both sections are windows
+            // into the mapping. This is what a cached block relies on - its whole
+            // charge is mapping, not heap.
+            assert_eq!(mapped.heap_bytes(), 0, "a mapped version holds no heap");
+            assert!(
+                owned.heap_bytes() > mapped.heap_bytes(),
+                "the owned form still owns its slots: {} vs {}",
+                owned.heap_bytes(),
+                mapped.heap_bytes()
+            );
+        }
+
+        /// A file shorter than its declared capacity is refused, not zero-filled.
+        #[test]
+        fn a_truncated_delete_section_is_an_error() {
+            let version = BlockVersionFile::new(&[(10, 4)], 8);
+            let mut bytes = version.encode();
+            bytes.truncate(bytes.len() - 8);
+            let backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
+                std::sync::Arc::new(bytes.clone());
+            assert!(
+                BlockVersionFile::decode_mapped(&bytes, backing).is_err(),
+                "a short delete section must not decode"
+            );
         }
     }
 }

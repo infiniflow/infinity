@@ -26,10 +26,12 @@ Gate A 从 1478 推到 100%，决定性的两步是**把 C++ 引擎真值测出�
 ## 用法
 
 **前置**：部分 `.slt` 依赖 `tools/generate_*.py` 生成的夹具（`test/data/csv/**/*big*.csv` 等被
-`.gitignore` 排除）。运行前先生成，否则相关记录会因夹具缺失而空结果：
+`.gitignore` 排除）。运行前先生成，否则 `COPY` 会因为读不到文件而**报错**（与 C++ 参考一致），
+相关文件直接失败而不是"空结果"：
 
 ```bash
-python3 tools/generate_index_scan.py        # test/data/csv/test_big_index_scan.csv
+python3 tools/sqllogictest.py -jc=1         # 全部夹具 + 生成的 .slt（CI 的 gate-a 用这一步）
+python3 tools/generate_index_scan.py        # 或只补 test/data/csv/test_big_index_scan.csv
 ```
 
 ```bash

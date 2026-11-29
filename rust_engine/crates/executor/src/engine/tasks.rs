@@ -73,103 +73,158 @@ pub(crate) async fn trigger_loop(
     optimize_interval: std::time::Duration,
     reclaim_interval: std::time::Duration,
 ) {
-    pub(crate) const TICK: std::time::Duration = std::time::Duration::from_secs(1);
-    let mut last_checkpoint = std::time::Instant::now();
+    // **Three chains, not one.** Everything used to run in a single tick, so a
+    // checkpoint that took two minutes also stopped the memory governor and the
+    // WAL flush for two minutes - and a long reclaim stopped the checkpoint.
+    // The steps fall into three groups by which lock they contend on:
+    //
+    //   storage: checkpoint → WAL flush. Owns `flush_lock` for writing.
+    //   memory:  the ceiling tick and the unsealed drain. Takes `flush_lock`
+    //            for reading while dumping, plus `unsealed_reclaim_lock`.
+    //   index:   compaction, which takes each table's gate.
+    //
+    // Two members of one group still serialise - that is real, they share a
+    // lock - but a slow member of one group no longer starves another. Each
+    // chain keeps its own cadence, so a chain that overruns its interval simply
+    // runs late; it does not delay the others.
+    crate::scheduler::scheduler().spawn_task(storage_chain(engine.clone(), checkpoint_interval));
+    crate::scheduler::scheduler().spawn_task(memory_chain(engine.clone(), reclaim_interval));
+    crate::scheduler::scheduler().spawn_task(index_chain(
+        engine,
+        cleanup_interval,
+        compact_interval,
+        optimize_interval,
+    ));
+}
+
+/// One tick of a chain, in milliseconds. Shared so the three chains stay in
+/// step with each other and with the reference's one-second trigger.
+const TICK: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// The interval for `key`, from the live config (which a `SET` can change) or
+/// the value resolved at start-up.
+fn chain_interval(engine: &Engine, key: &str, default: std::time::Duration) -> std::time::Duration {
+    engine
+        .context
+        .config
+        .lock()
+        .unwrap()
+        .get(key)
+        .and_then(|value| value.parse().ok())
+        .map_or(default, std::time::Duration::from_secs)
+}
+
+/// Checkpoints and the WAL flush.
+///
+/// Both are storage-level and both are cheap when due and idle; the checkpoint
+/// is the one long step here, and nothing else waits on this chain.
+async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std::time::Duration) {
+    let mut last = std::time::Instant::now();
+    loop {
+        let Some(engine) = engine.upgrade() else {
+            return;
+        };
+        let interval = chain_interval(&engine, "checkpoint_interval", checkpoint_interval);
+        if !interval.is_zero() && last.elapsed() >= interval {
+            last = std::time::Instant::now();
+            engine.checkpoint_wal_async().await;
+            // A periodic checkpoint is not the operator's `FLUSH DATA`: it
+            // never dumps the memory indexes, even with
+            // `flush_dumps_mem_index` on.
+            let _ = engine.checkpoint().await;
+        }
+        // `flush_per_second`'s timer half: the commit path syncs the first
+        // commit of each one-second window and returns without syncing the
+        // rest, so without this the last commit before a quiet period would
+        // never reach the disk.
+        if let Err(err) = engine.txn.flush_wal_if_due().await {
+            eprintln!("wal flush_per_second: {err}");
+        }
+        drop(engine);
+        tokio::time::sleep(TICK).await;
+    }
+}
+
+/// The memory governor: one pass, every tick.
+///
+/// The pass is unconditional because a read-only server grows its page cache
+/// without a single transaction, and that process is the one an OOM killer
+/// finds. Its first steps - the result and plan caches, the allocator's arenas,
+/// the idle mappings - involve no I/O and no hot-path lock, so a tick is cheap
+/// when nothing is over.
+///
+/// The unsealed drain is the *last* step of the same pass rather than a second
+/// caller: it is the one that can take a long time (it writes blocks and seals
+/// index tails, and takes `flush_lock` for reading), and it runs only when
+/// `Engine::unsealed_drain_due` says the ledger has to pay - the interval is
+/// due, the process is over its middle watermark, or the ledger is over its
+/// quota. It stays on this chain, not the checkpoint's, so a long drain delays
+/// neither the WAL flush nor the ceiling check.
+async fn memory_chain(engine: std::sync::Weak<Engine>, _reclaim_interval: std::time::Duration) {
+    loop {
+        let Some(engine) = engine.upgrade() else {
+            return;
+        };
+        // One call, not two. `memory_tick` runs the whole governor, and the
+        // unsealed drain is the last step of that pass: the caches, the
+        // allocator and the address space are released first, always, and the
+        // ledger pays only when `unsealed_drain_due` says so (interval due,
+        // process over the middle watermark, or ledger over its quota). Running
+        // a second `reclaim_unsealed` beside it was a second scan of the same
+        // table set on the same tick.
+        engine.memory_tick().await;
+        drop(engine);
+        tokio::time::sleep(TICK).await;
+    }
+}
+
+/// Compaction, optimization and cleanup.
+///
+/// The two that touch a table - compaction and optimizer submission - wait for
+/// `Pressure::Ok`, which is the check this chain shares with the memory one
+/// through `memory_pressure`'s cached verdict. Cleanup is a pure enqueue.
+async fn index_chain(
+    engine: std::sync::Weak<Engine>,
+    cleanup_interval: std::time::Duration,
+    compact_interval: std::time::Duration,
+    optimize_interval: std::time::Duration,
+) {
     let mut last_cleanup = std::time::Instant::now();
     let mut last_compact = std::time::Instant::now();
     let mut last_optimize = std::time::Instant::now();
-    // The one clock the reclaim loop runs on. Its cadence is
-    // `unsealed_reclaim_interval`, **not** the tick: the sweep walks every
-    // table, so running it once a second would pay that walk on every tick for
-    // an engine whose writes already check the quota themselves.
-    let mut last_reclaim = std::time::Instant::now();
     loop {
+        let Some(engine) = engine.upgrade() else {
+            return;
+        };
+        let cleanup = chain_interval(&engine, "cleanup_interval", cleanup_interval);
+        let compact = chain_interval(&engine, "compact_interval", compact_interval);
+        let optimize = chain_interval(&engine, "optimize_interval", optimize_interval);
+        if !optimize.is_zero()
+            && last_optimize.elapsed() >= optimize
+            && engine.memory_pressure() == crate::memory::Pressure::Ok
         {
-            let Some(engine) = engine.upgrade() else {
-                return;
-            };
-            // `PeriodicTriggerThread::Run`: the checkpoint trigger lives on the
-            // same 1s tick as the other three; a checkpoint rotates the WAL and
-            // folds the memory blocks into the block mirror.
-            if !checkpoint_interval.is_zero() && last_checkpoint.elapsed() >= checkpoint_interval {
-                last_checkpoint = std::time::Instant::now();
-                engine.checkpoint_wal_async().await;
-                // A periodic checkpoint is not the operator's `FLUSH DATA`:
-                // it never dumps the memory indexes, even with
-                // `flush_dumps_mem_index` on.
-                let _ = engine.checkpoint().await;
-            }
-            // The memory ceiling is checked on the tick, **not** behind
-            // `needs_cleanup`: a read-only server grows its page cache without a
-            // single transaction, and that process is the one an OOM killer
-            // finds. Every lever here is `madvise`/`malloc_trim` - no I/O, no
-            // lock on a hot path - so it is safe to run on the tick itself.
-            engine.memory_tick().await;
-            if !optimize_interval.is_zero()
-                && last_optimize.elapsed() >= optimize_interval
-                && engine.memory_pressure() == crate::memory::Pressure::Ok
-            {
-                last_optimize = std::time::Instant::now();
-                engine.submit_optimize_indexes();
-            }
-            if !compact_interval.is_zero()
-                && last_compact.elapsed() >= compact_interval
-                && engine.memory_pressure() == crate::memory::Pressure::Ok
-            {
-                last_compact = std::time::Instant::now();
-                // `CompactionProcessor::NewNotifyCompact`: every table, the
-                // segments `NewCompactionAlg` picks. Awaited like the
-                // checkpoint above - bridging it with `block_in_place` parked
-                // the tick's worker for the whole merge.
-                let _ = engine.notify_compact().await;
-            }
-            if !cleanup_interval.is_zero()
-                && last_cleanup.elapsed() >= cleanup_interval
-                && engine.needs_cleanup()
-            {
-                last_cleanup = std::time::Instant::now();
-                engine.submit_cleanup();
-            }
-            // Reclaim of unsealed memory (`docs/MEMORY_RECLAIM.md` §4.7). The
-            // **only** place a drain runs.
-            //
-            // Two things ask for it and they share one gate here:
-            // * the interval, for a table that stopped being written while
-            //   still holding memory (writes cannot see that case);
-            // * the write path's flag, raised when a batch pushed the ledger
-            //   over the quota.
-            //
-            // Short-circuiting both through this one slot is what keeps the
-            // spacing between two drains at least one tick, whichever of the
-            // two asked. `reclaim_unsealed` re-checks the target itself, so a
-            // flag raised and then satisfied by another path costs one atomic
-            // read.
-            let due_interval =
-                !reclaim_interval.is_zero() && last_reclaim.elapsed() >= reclaim_interval;
-            let requested = engine
-                .context
-                .unsealed_reclaim_requested
-                .swap(false, std::sync::atomic::Ordering::Relaxed);
-            if due_interval || requested {
-                last_reclaim = std::time::Instant::now();
-                let _ = engine.reclaim_unsealed().await;
-            }
-            // The insert path takes a couple of queued splits per row and
-            // leaves the rest of a bulk load's backlog behind it; this is the
-            // pass that catches up. It is bounded, and a tail with nothing
-            // queued costs one short read, so an idle engine does no work here.
-            // Rebalancing a tail is pure CPU (it holds the tail's lock and
-            // splits/merges its nodes), so it goes to the blocking pool rather
-            // than parking a worker in place: `AGENTS.md` §7.8, and it keeps
-            // the per-tick wait an `.await` like every other step here.
-            if engine.has_spann_fixups() {
-                let engine = engine.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    engine.spann_drain_fixups(crate::spann_mem::BACKGROUND_FIXUP_BUDGET)
-                })
-                .await;
-            }
+            last_optimize = std::time::Instant::now();
+            engine.submit_optimize_indexes();
         }
+        if !compact.is_zero()
+            && last_compact.elapsed() >= compact
+            && engine.memory_pressure() == crate::memory::Pressure::Ok
+        {
+            last_compact = std::time::Instant::now();
+            let _ = engine.notify_compact().await;
+        }
+        if !cleanup.is_zero() && last_cleanup.elapsed() >= cleanup && engine.needs_cleanup() {
+            last_cleanup = std::time::Instant::now();
+            engine.submit_cleanup();
+        }
+        if engine.has_spann_fixups() {
+            let engine = engine.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                engine.spann_drain_fixups(crate::spann_mem::BACKGROUND_FIXUP_BUDGET)
+            })
+            .await;
+        }
+        drop(engine);
         tokio::time::sleep(TICK).await;
     }
 }

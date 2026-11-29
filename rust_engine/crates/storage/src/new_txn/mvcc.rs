@@ -222,13 +222,15 @@ impl BlockVersion {
             create_size -= 1;
             is_modified = true;
         }
-        let created = self.created[..create_size]
-            .iter()
-            .map(|f| crate::format::VersionCreate {
-                create_ts: f.create_ts,
-                cumulative_row_count: f.row_count,
-            })
-            .collect();
+        let created = crate::format::CreatedRecords::Owned(
+            self.created[..create_size]
+                .iter()
+                .map(|f| crate::format::VersionCreate {
+                    create_ts: f.create_ts,
+                    cumulative_row_count: f.row_count,
+                })
+                .collect(),
+        );
         let deleted: Vec<TxnTimeStamp> = self
             .deleted
             .iter()
@@ -241,22 +243,30 @@ impl BlockVersion {
                 }
             })
             .collect();
-        (BlockVersionFile { created, deleted }.encode(), !is_modified)
+        (
+            BlockVersionFile {
+                created,
+                deleted: crate::format::DeletedSlots::Owned(deleted),
+            }
+            .encode(),
+            !is_modified,
+        )
     }
 
     /// C++: `BlockVersion::SpillToFile` — the serialized `version` file.
     pub fn spill_to_file(&self) -> Vec<u8> {
-        let created = self
-            .created
-            .iter()
-            .map(|f| crate::format::VersionCreate {
-                create_ts: f.create_ts,
-                cumulative_row_count: f.row_count,
-            })
-            .collect();
+        let created = crate::format::CreatedRecords::Owned(
+            self.created
+                .iter()
+                .map(|f| crate::format::VersionCreate {
+                    create_ts: f.create_ts,
+                    cumulative_row_count: f.row_count,
+                })
+                .collect(),
+        );
         BlockVersionFile {
             created,
-            deleted: self.deleted.clone(),
+            deleted: crate::format::DeletedSlots::Owned(self.deleted.clone()),
         }
         .encode()
     }
@@ -265,18 +275,18 @@ impl BlockVersion {
     pub fn load_from_file(bytes: &[u8]) -> Result<Self> {
         let file = BlockVersionFile::decode(bytes)
             .map_err(|e| Error::Storage(format!("block version file: {e:?}")))?;
-        let created = file
-            .created
-            .iter()
+        let created = (0..file.created.len())
+            .filter_map(|i| file.created.get(i))
             .map(|c| CreateField {
                 create_ts: c.create_ts,
                 row_count: c.cumulative_row_count,
             })
             .collect();
+        let deleted = file.deleted.to_vec();
         Ok(Self {
+            latest_change_ts: deleted.iter().copied().max().unwrap_or(0),
             created,
-            latest_change_ts: file.deleted.iter().copied().max().unwrap_or(0),
-            deleted: file.deleted,
+            deleted,
         })
     }
 

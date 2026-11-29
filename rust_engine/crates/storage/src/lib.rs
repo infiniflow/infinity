@@ -35,6 +35,259 @@
 // (which would need `unsafe`) nor a bit-at-a-time scalar loop.
 #![feature(portable_simd)]
 
+/// The system's page size in bytes.
+///
+/// Needed wherever a residency figure is reported in pages rather than bytes -
+/// `mach_vm_region`'s `pages_resident` is the one in this crate. Not a constant:
+/// Apple silicon uses 16 KiB pages while x86_64 uses 4 KiB, and a hardcoded
+/// 4096 would undercount a mapping's footprint by 4x on arm64.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn page_size() -> usize {
+    // SAFETY: `sysconf` takes a constant key and does not touch caller memory.
+    let size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+    usize::try_from(size).unwrap_or(4096)
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)] // the crate denies it; this probe calls `GetSystemInfo`
+pub fn page_size() -> usize {
+    use windows_sys::Win32::System::SystemInformation::{GetSystemInfo, SYSTEM_INFO};
+    // SAFETY: `info` is a local the API fills in; it has no other requirement.
+    let mut info: SYSTEM_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: as above - a valid, writable, correctly sized out pointer.
+    unsafe { GetSystemInfo(&mut info) };
+    info.dwPageSize as usize
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn page_size() -> usize {
+    4096
+}
+
+/// A process's resident memory, split into its parts where the platform
+/// publishes a split.
+///
+/// Lives here rather than in the executor because every part of it is a
+/// platform question - which `/proc` file to read, which `task_info` flavour to
+/// ask for, which Windows counter to look at - and this crate is where the
+/// other platform probes live (`page_size`, `physical_memory_bytes`). The
+/// executor only formats the result.
+///
+/// **Per platform:**
+///
+/// * **Linux** - `/proc/self/status` publishes `VmRSS` with `RssAnon`,
+///   `RssFile` and `RssShmem`; all four fields are real.
+/// * **macOS** - `task_info(TASK_BASIC_INFO)` publishes the total
+///   (`resident_size`) only. The parts would need `TASK_VM_INFO`'s ledger
+///   fields, which are not a stable ABI.
+/// * **Windows** - `GetProcessMemoryInfo` reports `WorkingSetSize`; the
+///   identity `working set = private + shareable` is not exposed.
+///
+/// Where the split is missing, [`RssSplit::has_split`] is false and a log line
+/// prints the total without inventing a breakdown - `Anon=0` would read as a
+/// measurement rather than as a missing one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RssSplit {
+    /// The resident total: `VmRSS` / `resident_size` / `WorkingSetSize`.
+    pub vm_rss: u64,
+    /// Anonymous (heap) resident bytes; 0 when `has_split` is false.
+    pub rss_anon: u64,
+    /// File-backed resident bytes - the page cache behind the engine's
+    /// mappings; 0 when `has_split` is false.
+    pub rss_file: u64,
+    /// Shared-memory resident bytes; 0 when `has_split` is false.
+    pub rss_shmem: u64,
+    /// Whether the three parts are real or merely absent. A flag, not "all
+    /// zero": a process with no shared memory has `RssShmem == 0` on Linux too.
+    pub has_split: bool,
+}
+
+impl std::fmt::Display for RssSplit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        const MIB: u64 = 1024 * 1024;
+        if self.has_split {
+            write!(
+                f,
+                "VmRSS={} MiB (Anon={} File={} Shmem={})",
+                self.vm_rss / MIB,
+                self.rss_anon / MIB,
+                self.rss_file / MIB,
+                self.rss_shmem / MIB
+            )
+        } else {
+            write!(
+                f,
+                "VmRSS={} MiB (no split on this platform)",
+                self.vm_rss / MIB
+            )
+        }
+    }
+}
+
+/// The process's resident memory, split where the platform allows it. See
+/// [`RssSplit`].
+#[cfg(target_os = "linux")]
+pub fn process_rss_split() -> RssSplit {
+    let Ok(status) = std::fs::read_to_string("/proc/self/status") else {
+        // No `/proc/self/status`: fall back to `statm`'s resident page count,
+        // the same fallback the executor's own reader uses.
+        let pages = std::fs::read_to_string("/proc/self/statm")
+            .ok()
+            .and_then(|statm| {
+                statm
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|v| v.parse::<u64>().ok())
+            })
+            .unwrap_or(0);
+        return RssSplit {
+            vm_rss: pages * page_size() as u64,
+            ..Default::default()
+        };
+    };
+    let mut split = RssSplit::default();
+    for line in status.lines() {
+        let Some((key, rest)) = line.split_once(':') else {
+            continue;
+        };
+        let kb: u64 = rest
+            .split_whitespace()
+            .next()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        match key {
+            "VmRSS" => split.vm_rss = kb * 1024,
+            "RssAnon" => split.rss_anon = kb * 1024,
+            "RssFile" => split.rss_file = kb * 1024,
+            "RssShmem" => split.rss_shmem = kb * 1024,
+            _ => {}
+        }
+    }
+    // The three `Rss*` lines arrived together in Linux 4.5; their presence is
+    // what says the split is there, not a non-zero value.
+    split.has_split = status.contains("RssAnon:");
+    split
+}
+
+#[cfg(target_os = "macos")]
+#[allow(unsafe_code)]
+pub fn process_rss_split() -> RssSplit {
+    const TASK_BASIC_INFO: u32 = 4;
+    const TASK_BASIC_INFO_COUNT: u32 = 10;
+    let mut info = libc::mach_task_basic_info {
+        virtual_size: 0,
+        resident_size: 0,
+        resident_size_max: 0,
+        user_time: libc::time_value_t {
+            seconds: 0,
+            microseconds: 0,
+        },
+        system_time: libc::time_value_t {
+            seconds: 0,
+            microseconds: 0,
+        },
+        policy: 0,
+        suspend_count: 0,
+    };
+    let mut count: libc::mach_msg_type_number_t = TASK_BASIC_INFO_COUNT;
+    // `libc::mach_task_self_` and the `mach_task_self()` wrapper over it are
+    // both `#[deprecated]` (pointing at the `mach2` crate - one dependency for
+    // one port), and this crate lints with `-D warnings`. Declaring the symbol
+    // directly is exactly what libc's own binding is: a `static` in libSystem.
+    // Its type is `c_uint` (`mach_port_t` is a `c_uint` alias), spelled that way
+    // because the alias itself exists only on Apple targets.
+    extern "C" {
+        static mach_task_self_: libc::c_uint;
+    }
+    // SAFETY: the port is a process-wide constant that libSystem initialises
+    // before `main`; reading it does not race with anything.
+    let port = unsafe { mach_task_self_ };
+    // SAFETY: `info` is a local of the type `TASK_BASIC_INFO` writes and
+    // `count` is its word count - exactly what the call expects.
+    let kr = unsafe {
+        libc::task_info(
+            port,
+            TASK_BASIC_INFO,
+            &mut info as *mut _ as libc::task_info_t,
+            &mut count,
+        )
+    };
+    RssSplit {
+        vm_rss: if kr == libc::KERN_SUCCESS {
+            info.resident_size
+        } else {
+            0
+        },
+        ..Default::default()
+    }
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn process_rss_split() -> RssSplit {
+    use windows_sys::Win32::System::ProcessStatus::{
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+    };
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+    let mut counters = PROCESS_MEMORY_COUNTERS {
+        cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `counters` is a correctly sized local; the pseudo-handle from
+    // `GetCurrentProcess` is not owned and needs no closing.
+    let ok = unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut counters, counters.cb) };
+    RssSplit {
+        vm_rss: if ok != 0 {
+            counters.WorkingSetSize as u64
+        } else {
+            0
+        },
+        ..Default::default()
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
+pub fn process_rss_split() -> RssSplit {
+    RssSplit::default()
+}
+
+/// Total physical memory reported by the operating system, in bytes.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn physical_memory_bytes() -> Option<u64> {
+    // SAFETY: `sysconf` takes constant keys and does not access caller memory.
+    let (pages, page_size) = unsafe {
+        (
+            libc::sysconf(libc::_SC_PHYS_PAGES),
+            libc::sysconf(libc::_SC_PAGESIZE),
+        )
+    };
+    u64::try_from(pages)
+        .ok()?
+        .checked_mul(u64::try_from(page_size).ok()?)
+}
+
+/// Total physical memory reported by the operating system, in bytes.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+pub fn physical_memory_bytes() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `memory` points to writable storage with the size the API requires.
+    (unsafe { GlobalMemoryStatusEx(&mut memory) } != 0).then_some(memory.ullTotalPhys)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn physical_memory_bytes() -> Option<u64> {
+    None
+}
+
 /// Releases free heap pages back to the OS, on every target.
 /// Long imports allocate per-batch buffers; without this the allocator retains
 /// them and RSS looks like a leak (Gate C).
@@ -74,6 +327,22 @@ pub fn trim_allocator() {
     }
 }
 
+/// What mimalloc says it is holding: `(allocated, committed, resident)` bytes,
+/// or `None` where the allocator is not mimalloc.
+///
+/// The three figures answer different questions and that is the point:
+///
+/// * **allocated** - bytes currently handed out to live objects. This is what
+///   the engine's own ledgers try to sum.
+/// * **committed** - bytes mimalloc has obtained from the OS, including free
+///   blocks inside its arenas that it is keeping for reuse.
+/// * **resident** - the pages of that commitment actually in RAM.
+///
+/// A gap between `allocated` and `resident` is the allocator holding memory the
+/// engine has already freed, which RSS reports and no ledger of ours can see.
+/// Reading it separates "the engine holds ten gigabytes" from "the engine freed
+/// them and mimalloc has not given them back", which is the difference between a
+/// design problem and a trim that is missing.
 /// Pins the calling OS thread to the given logical CPU indices on Linux.
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
