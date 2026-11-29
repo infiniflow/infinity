@@ -17,7 +17,8 @@
 #   --dir=PATH    work directory                    (OPEN_SCALE_DIR, .scratch/open-scale)
 #   --port=N      Thrift port                       (OPEN_SCALE_PORT, 23957)
 #   --http-port=N HTTP port                         (OPEN_SCALE_HTTP_PORT, 23960)
-#   --restarts=N  timed restarts after the build    (OPEN_SCALE_RESTARTS, 2)
+#   --restarts=N  timed restarts after the build    (OPEN_SCALE_RESTARTS, 1)
+#   --limit-ms=N  fail when the last restart is over N ms  (OPEN_SCALE_LIMIT_MS, 0)
 #   --bin=PATH    server binary                     (INFINITY_SERVER_BIN, target/release/infinity)
 #
 # The last line is machine-readable:
@@ -35,6 +36,7 @@ dir="${OPEN_SCALE_DIR:-$root/.scratch/open-scale}"
 port="${OPEN_SCALE_PORT:-23957}"
 http="${OPEN_SCALE_HTTP_PORT:-23960}"
 restarts="${OPEN_SCALE_RESTARTS:-1}"
+limit_ms="${OPEN_SCALE_LIMIT_MS:-0}"
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -44,6 +46,7 @@ while [ $# -gt 0 ]; do
     --port=*) port="${1#*=}" ;;
     --http-port=*) http="${1#*=}" ;;
     --restarts=*) restarts="${1#*=}" ;;
+    --limit-ms=*) limit_ms="${1#*=}" ;;
     --bin=*) bin="${1#*=}" ;;
     -h|--help) sed -n '2,34p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
@@ -160,3 +163,9 @@ done
 stop
 
 echo "open-scale tables=$tables rows=$rows startup_ms=$last_ms"
+
+# A budget makes this a gate instead of a report: the number a supervisor sees
+# either fits the deployment's restart target or the run fails here.
+if [ "$limit_ms" -gt 0 ] && [ "$last_ms" -gt "$limit_ms" ]; then
+  bad "startup ${last_ms} ms is over the ${limit_ms} ms budget (${tables} tables)"
+fi
