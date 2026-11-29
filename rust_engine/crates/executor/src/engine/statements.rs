@@ -530,6 +530,7 @@ impl Engine {
                 unsealed_backoff_until: std::sync::atomic::AtomicU64::new(0),
                 unsealed_reclaim_requested: std::sync::atomic::AtomicBool::new(false),
                 unsealed_reclaim_interval: std::sync::atomic::AtomicU64::new(30_000),
+                unsealed_drained_at: std::sync::atomic::AtomicU64::new(0),
                 unsealed_max_tables_per_round: std::sync::atomic::AtomicUsize::new(100),
                 recall: std::sync::Mutex::new(std::collections::HashMap::new()),
                 object_store: Mutex::new(None),
@@ -804,7 +805,7 @@ impl Engine {
     /// block drain documents) and would put a block write plus an index dump on
     /// the statement's latency. It raises
     /// [`Context::unsealed_reclaim_requested`] instead; the trigger loop's next
-    /// tick runs the same [`Engine::reclaim_unsealed`] the periodic sweep runs.
+    /// tick runs the same [`Engine::reclaim_unsealed_memory`] the periodic sweep runs.
     /// One drain, one place that performs it.
     ///
     /// `table` names the table whose charge changed (the per-row call); `None`

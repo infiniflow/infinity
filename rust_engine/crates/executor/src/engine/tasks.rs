@@ -145,35 +145,34 @@ async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std
     }
 }
 
-/// The memory ceiling and the unsealed drain.
+/// The memory governor: one pass, every tick.
 ///
-/// The ceiling check runs **every** tick, not on an interval: a read-only
-/// server grows its page cache without a single transaction, and that process
-/// is the one an OOM killer finds. Its levers are `madvise`/`trim`/mapping
-/// release - no I/O, no hot-path lock - so a tick is cheap when nothing is over.
+/// The pass is unconditional because a read-only server grows its page cache
+/// without a single transaction, and that process is the one an OOM killer
+/// finds. Its first steps - the result and plan caches, the allocator's arenas,
+/// the idle mappings - involve no I/O and no hot-path lock, so a tick is cheap
+/// when nothing is over.
 ///
-/// The drain has its own cadence (`unsealed_reclaim_interval`) plus the write
-/// path's flag, and it is the one step here that can take a long time. That is
-/// why it is a separate chain from the checkpoint: it takes `flush_lock` for
-/// reading while dumping, so it cannot run beside a checkpoint, but it no longer
-/// holds up the WAL flush or the ceiling check.
-async fn memory_chain(engine: std::sync::Weak<Engine>, reclaim_interval: std::time::Duration) {
-    let mut last_reclaim = std::time::Instant::now();
+/// The unsealed drain is the *last* step of the same pass rather than a second
+/// caller: it is the one that can take a long time (it writes blocks and seals
+/// index tails, and takes `flush_lock` for reading), and it runs only when
+/// `Engine::unsealed_drain_due` says the ledger has to pay - the interval is
+/// due, the process is over its middle watermark, or the ledger is over its
+/// quota. It stays on this chain, not the checkpoint's, so a long drain delays
+/// neither the WAL flush nor the ceiling check.
+async fn memory_chain(engine: std::sync::Weak<Engine>, _reclaim_interval: std::time::Duration) {
     loop {
         let Some(engine) = engine.upgrade() else {
             return;
         };
+        // One call, not two. `memory_tick` runs the whole governor, and the
+        // unsealed drain is the last step of that pass: the caches, the
+        // allocator and the address space are released first, always, and the
+        // ledger pays only when `unsealed_drain_due` says so (interval due,
+        // process over the middle watermark, or ledger over its quota). Running
+        // a second `reclaim_unsealed` beside it was a second scan of the same
+        // table set on the same tick.
         engine.memory_tick().await;
-        let interval = chain_interval(&engine, "unsealed_reclaim_interval", reclaim_interval);
-        let due = !interval.is_zero() && last_reclaim.elapsed() >= interval;
-        let requested = engine
-            .context
-            .unsealed_reclaim_requested
-            .swap(false, std::sync::atomic::Ordering::Relaxed);
-        if due || requested {
-            last_reclaim = std::time::Instant::now();
-            let _ = engine.reclaim_unsealed().await;
-        }
         drop(engine);
         tokio::time::sleep(TICK).await;
     }

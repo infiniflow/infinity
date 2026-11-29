@@ -754,3 +754,55 @@ index    压缩 / 优化 / 清理                (表级 gate)
 `reclaim_honours_the_round_cap` 原本断言 `reclaim_unsealed()` 累计返回 3。这个返回值把「只释放了映射」也算作成功（`unmap_idle_of(table_id)`），而映射登记表是按 **table id** 索引的：每个引擎的前三张表都是 id 0/1/2，于是同一测试二进制里另一个引擎映射了一个 block，这台的 `mapped` 臂就非零，一轮会多记一次释放。
 
 改成断言这台引擎自己的账：`pending()`（`unsealed_bytes`）归零。cap 控制的本来就是「几台表被 drain」，而它才是这台引擎的私有状态。改前 15 次连跑失败 7 次，改后 15 次全过。
+
+### 13.6 删除回收阶梯里的 `madvise(DONTNEED)`
+
+回收阶梯原来第二步是 `release_mapped_pages`：对注册表里所有映射轮转 `MADV_DONTNEED`，把"释放的映射长度"累加进本轮的回收量。
+
+这一步是错的，理由不是"效果小"而是"物理上不释放"：
+
+1. **引擎的映射全是只读文件的共享映射。** `MappedFile::open_path` 用 `Mmap::map`（`MAP_SHARED` + `PROT_READ`），全仓库没有任何 `MmapMut` / `map_anon` / `MAP_SHARED` 写映射。共享文件映射的页**就是** page cache，撤掉 PTE 不释放一页。
+2. **两个水位口径都吃亏。** 配置了 `buffer_manager_size` 时 governor 读 `VmRSS`，`RssFile` 会降，但物理内存没动；受 cgroup 管时读 `memory.current`，它计入 page cache，`madvise` 一个字节都不动。
+3. **它虚报释放量，还因此抑制了真正的释放。** `release_mapped_pages` 每个对象累加 `map.len()`（上界，不是驻留量）。这个虚高的 `already` 直接满足 `escalate` 的 `already < want` 条件，于是**跳过 `release_idle_mappings`**——那才是唯一归还地址空间的动作。
+4. **它不跳过正在被读的映射。** `unmap_idle_of` 只动 `handles == 0` 的条目；madvise 对 `handles > 0` 的也照做，等于把正在扫描的页踢掉再缺页回来，换一次跨核 TLB shootdown。
+
+删除范围：
+
+| 位置 | 改动 |
+|---|---|
+| `memory.rs::reclaim_cheap_levers`（已在 §13.7 删除） | 去掉主调用与其 `info: reclaim lever` 日志 |
+| `memory.rs::release_idle_mappings` | 去掉 `want` 没满足时的 `release_mapped_pages(want - released)` 兜底 |
+| 测试 | `a_reclaim_pass_unmaps_blocks_when_dropping_pages_is_not_enough` → `a_reclaim_pass_gives_back_the_idle_block_mappings`，改为断言 `mapped_bytes` 真的下降、且下一次读会重新映射 |
+| 新增测试 | `a_mapping_a_reader_holds_survives_a_reclaim_pass`：被持有的映射在回收趟里字节数不变 |
+
+保留 `release_mapped_pages` 本身：`admin.rs::drop_index_caches`（对齐 C++ `BufferManager::Flush`）和 `blocks/engine.rs` 的 cleanup 超标兜底仍在用，那两处是"checkpoint/cleanup 时清一次页"，与回收阶梯的语义不同。
+
+### 13.7 回收入口统一：一个 `reclaim_unsealed_memory`，三个排水条件
+
+原来有两个几乎相同的排水入口：`reclaim_unsealed`（配额驱动，遵守退避与 round cap）与 `reclaim_unsealed_under_pressure`（RSS 驱动，忽略两者）。两者共用 `reclaim_unsealed_until` 内核，但门槛不同，于是"谁在什么条件下排水"要读两处才清楚。
+
+现在只有 `reclaim_unsealed_memory()`，**模式由进程自己的水位选**，不由调用方选：
+
+| 情形 | 行为 |
+|---|---|
+| `memory_usage() > memory_low()`（且配置了上限） | 排到低水位；忽略退避、忽略 round cap |
+| 否则 | 排到 `unsealed_memory_quota / 2`；遵守退避与 cap |
+
+调用方只决定"要不要调"，而这个决定集中在 `unsealed_drain_due()`：
+
+```
+到期（unsealed_reclaim_interval，或写路径置的 unsealed_reclaim_requested）
+  || 进程超过 middle 水位（HIGH_PERCENT / cgroup memory.high）
+  || unsealed 账超过 unsealed_memory_quota
+```
+
+三者答三个不同问题（时间 / 进程内存 / 账本内存），任一成立即排水。到期那一支用一个单调时钟戳 `Context::unsealed_drained_at` 记录上次排水时刻——放在共享 Context 而不是链循环里，是为了让压力路径和写路径触发的排水也算作"这一轮跑过了"，下一 tick 不会无缘无故再排一次。
+
+`reclaim_cheap_levers` 随之删除，因为它已经只剩两件事且都不该是"廉价档"：
+
+- **清 result / plan cache** → `release_copies()`，在 `memory_tick` 里**每个 tick 无条件**执行。理由：只读进程没有 unsealed 行可排，纯拷贝是它唯一既非页缓存又非账本的内存；等到临界水位再清等于永远不清。
+- **分配器 trim + 空闲映射 unmap** → `reclaim_memory` 的第一步，条件是 `want > 0 || forced`。无压力时跳过：`mi_collect` 会遍历所有 arena，每 tick 空跑一次不值得。
+
+`memory_tick` 的重构要点：它过去在 `usage < high` 时**直接 return**，于是到期与超配额这两个条件永远不会被检查——一个进程看起来很舒服、账本却早已超配额的表可以一直待着。现在 `usage < high` 只跳过"压力档"，账本仍会被问一次；而压力档内部已经包含排水，所以两条分支互斥，一 tick 最多排一次。
+
+测试：`the_ledger_drains_when_any_one_of_its_conditions_holds`（三个条件各自独立生效）与 `a_tick_under_the_ceiling_still_drains_an_over_quota_ledger`（低于水位仍排超配额账本）。

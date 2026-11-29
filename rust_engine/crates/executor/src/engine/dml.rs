@@ -3210,7 +3210,7 @@ impl Engine {
     /// same inline. It no longer does: a dump here is a chunk write plus an
     /// index catalog scan **on the statement's latency**, and it can take
     /// another table's bottom gate while this one holds its own. The decided
-    /// shape is one drain, on the trigger loop's tick (`reclaim_unsealed`), so
+    /// shape is one drain, on the trigger loop's tick (`reclaim_unsealed_memory`), so
     /// the write path only keeps the charge current and raises
     /// [`Context::unsealed_reclaim_requested`].
     ///

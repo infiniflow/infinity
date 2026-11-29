@@ -129,18 +129,64 @@ impl Engine {
     /// gates** are monotonic elapsed time, because a failed round may not commit
     /// anything at all and a commit-ts deadline would then never come due.
     ///
-    /// The round runs only while the ledger is over **half the quota** and stops
-    /// the moment it is back under. `budget_bytes()` is re-read before every
-    /// dump: a dump may release nothing (an import in flight, another path got
-    /// there first) and concurrent writes can push the total back up, so an
-    /// incremental count would drift.
-    pub(crate) async fn reclaim_unsealed(&self) -> usize {
-        // `unsealed_memory_quota == 0` disables the budget (and, with it, this
-        // loop): a zero target would otherwise read as "drain everything".
+    /// Reclaims unsealed memory: the append buffers plus every in-memory index
+    /// tail, table by table, through the RRF ranking and `dump_table`.
+    ///
+    /// **Two modes, chosen by the process's own figure**, and the caller does not
+    /// pick: a process over its low watermark drains until it is back under it
+    /// (ignoring the retry backoff and the round cap, because that is an
+    /// emergency), while a process that is comfortable drains only as far as
+    /// half the quota and respects both. That split used to be two functions -
+    /// `reclaim_unsealed` and `reclaim_unsealed_under_pressure` - which is why
+    /// this file used to hold two near-identical rounds.
+    ///
+    /// The caller decides only *whether* to call; [`Self::unsealed_drain_due`]
+    /// holds the three conditions that make it yes.
+    ///
+    /// `budget_bytes()` is re-read before every dump: a dump may release nothing
+    /// (an import in flight, another path got there first) and concurrent writes
+    /// can push the total back up, so an incremental count would drift.
+    pub(crate) async fn reclaim_unsealed_memory(&self) -> usize {
+        let _guard = self.context.unsealed_reclaim_lock.lock().await;
+        // Under pressure: the low watermark is the target, the retry gate is
+        // not a reason to wait, and the round cap does not apply. This is the
+        // shape `reclaim_unsealed_under_pressure` had, now one branch.
+        //
+        // The test is "a ceiling governs this process", not "`low != 0`": a
+        // ceiling of a few bytes rounds its low watermark down to zero, and
+        // that is exactly the tightest ceiling there is - a `low == 0` guard
+        // skipped it. An **ungoverned** process (no ceiling at all) must skip
+        // the branch instead: its `low` is zero too, and draining to zero on
+        // every pass would ignore both the backoff and the quota target.
+        //
+        // `budget_bytes() != 0` is part of the condition, as it was in the
+        // function this branch came from: the stop check is "the process is
+        // under the low watermark **or** the ledger is empty", so an empty
+        // ledger would make the round a no-op that runs instead of the quota
+        // half - and a table whose only footprint is mappings would then never
+        // be visited (its unsealed figure is zero, but it is a real candidate
+        // because its pages are resident).
+        let low = self.memory_low();
+        if self.memory_ceiling().bytes != 0 && self.budget_bytes() != 0 && self.memory_usage() > low
+        {
+            return self
+                .reclaim_unsealed_until(true, || {
+                    // The trim belongs in the stop check because `mi_collect`
+                    // frees the *calling thread's* heap: this is the thread that
+                    // just dumped, so it is the one holding the arenas.
+                    storage::trim_allocator();
+                    self.memory_usage() <= low || self.budget_bytes() == 0
+                })
+                .await;
+        }
+        // The quota half. `unsealed_memory_quota == 0` disables **this** half,
+        // not the function: a zero target would read as "drain everything", but
+        // the pressure branch above is driven by the process figure and is the
+        // one configuration-independent path - a server with no unsealed quota
+        // still has to come back under its ceiling.
         if self.context.unsealed_memory_quota.load(Ordering::Relaxed) == 0 {
             return 0;
         }
-        let guard = self.context.unsealed_reclaim_lock.lock().await;
         // The retry gate is a monotonic deadline, not a commit ts: ageing the
         // ranking on commit ts is right, but no commit has to happen for a
         // backed-off round to become due again.
@@ -151,34 +197,11 @@ impl Engine {
         if self.reclaim_target_met(target) {
             return 0;
         }
-        let dumped = self
-            .reclaim_unsealed_until(false, || self.reclaim_target_met(target))
-            .await;
-        drop(guard);
-        // No allocator trim here. `mi_collect` reclaims the *calling thread's*
-        // heap, and this call used to run on a blocking-pool thread, which
-        // allocates almost nothing - it freed the wrong heap and cost a thread
-        // switch. The dump itself trims on the thread that did the work (see
-        // `dump_table`'s callers).
-        dumped
-    }
-
-    /// Reclaims unsealed tables (append buffers + in-memory index tails) under
-    /// process RSS pressure, reusing the same RRF ranking and `dump_table` path
-    /// until `process_rss_bytes() <= target_rss` or no eligible tables remain.
-    pub(crate) async fn reclaim_unsealed_under_pressure(&self, target_usage: u64) -> usize {
-        if self.budget_bytes() == 0 {
-            return 0;
-        }
-        let _guard = self.context.unsealed_reclaim_lock.lock().await;
-        if self.memory_usage() <= target_usage {
-            return 0;
-        }
-        self.reclaim_unsealed_until(true, || {
-            storage::trim_allocator();
-            self.memory_usage() <= target_usage || self.budget_bytes() == 0
-        })
-        .await
+        // No allocator trim here. The dump itself trims on the thread that did
+        // the work (see `dump_table`'s callers), and this call allocates almost
+        // nothing - it freed the wrong heap and cost a thread switch.
+        self.reclaim_unsealed_until(false, || self.reclaim_target_met(target))
+            .await
     }
 
     async fn reclaim_unsealed_until<F>(&self, ignore_backoff: bool, mut stop: F) -> usize

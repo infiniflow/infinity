@@ -11137,7 +11137,7 @@ mod tests {
         // Any positive quota is crossed by these tails; the drain releases both.
         e.set_unsealed_memory_quota(1);
         e.enforce_unsealed_memory_quota(Some("hp"));
-        e.reclaim_unsealed().await;
+        e.reclaim_unsealed_memory().await;
         let (sec, sparse) = tails(&e);
         assert_eq!(
             (sec, sparse),
@@ -11186,7 +11186,7 @@ mod tests {
         // The explicit check raises the flag; the scan releases every tail of
         // the table (one selection drains all of them).
         e.enforce_unsealed_memory_quota(None);
-        e.reclaim_unsealed().await;
+        e.reclaim_unsealed_memory().await;
 
         let mv = e
             .tables
@@ -11278,7 +11278,7 @@ mod tests {
             "the write asked for a scan"
         );
         assert_eq!(buffered(&e).0, 4, "and drained nothing itself");
-        e.reclaim_unsealed().await;
+        e.reclaim_unsealed_memory().await;
 
         let (rows_after, bytes_after) = buffered(&e);
         assert_eq!(rows_after, 0, "the drain sealed every buffered row");
@@ -12350,7 +12350,7 @@ mod tests {
         // value, and this explicit check is the only one that sees both.
         e.set_unsealed_memory_quota(1500);
         e.enforce_unsealed_memory_quota(None);
-        e.reclaim_unsealed().await;
+        e.reclaim_unsealed_memory().await;
 
         for name in ["g1", "g2"] {
             assert!(
@@ -19793,7 +19793,7 @@ mod tests {
         // satisfies the first.
         e.set_unsealed_memory_quota(1);
         e.set_memory_limit(1);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1, "the mapped-only table was selected");
         // The round drops the table's block symbols, which is what makes its
         // mappings releasable at all - a symbol holds `Arc<MappedFile>`, and a
@@ -19844,7 +19844,7 @@ mod tests {
             "the rows must be buffered before the round"
         );
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1, "one table was a candidate");
         assert_eq!(
             e.tables
@@ -19886,7 +19886,7 @@ mod tests {
             .unwrap_or(0);
         assert!(before > 0);
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1);
         assert_eq!(
             e.tables
@@ -19922,7 +19922,7 @@ mod tests {
             .unwrap_or(0);
         assert!(before > 0);
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 0, "the ledger is already under the target");
         assert_eq!(
             e.tables
@@ -19983,7 +19983,7 @@ mod tests {
         // cap alone.
         e.set_memory_limit(0);
         e.set_unsealed_max_tables_per_round(1);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1, "the cap is one table per round");
         assert_eq!(pending(), 2, "the other two wait for the next round");
 
@@ -19991,7 +19991,7 @@ mod tests {
         // round stops there because the target is met (`quota / 2` is 0 at a
         // quota of 1) - so this also asserts the round does not walk on.
         //
-        // Drainedness, not the returned count: `reclaim_unsealed` also credits a
+        // Drainedness, not the returned count: `reclaim_unsealed_memory` also credits a
         // table whose only release was a mapping (`unmap_idle_of`), and the
         // mapping registry is keyed by table id alone. Ids 0/1/2 are what any
         // engine's first three tables get, so a concurrent test in this binary
@@ -20001,8 +20001,109 @@ mod tests {
         // this engine's own ledger.
         e.set_unsealed_max_tables_per_round(0);
         storage::mapped::unmap_idle_mappings();
-        let _ = e.reclaim_unsealed().await;
+        let _ = e.reclaim_unsealed_memory().await;
         assert_eq!(pending(), 0, "cap 0 drains every table in one round");
+    }
+
+    /// The ledger drains on **any** of its three conditions, and each is
+    /// enough on its own.
+    ///
+    /// The three answer different questions - time, process memory, ledger
+    /// memory - so a pass that required all of them, or that only looked at the
+    /// process figure, would leave one unaddressed for good. What each condition
+    /// decides is whether the round *runs*; how far it goes is still
+    /// `reclaim_target_met` (half the quota) or the low watermark, so the quota
+    /// here is set so that a drain is actually owed.
+    #[tokio::test]
+    async fn the_ledger_drains_when_any_one_of_its_conditions_holds() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        // No ceiling at all, the interval switched off, and a quota above the
+        // ledger: nothing about the process, the schedule or the ledger asks for
+        // a drain. The rows are inserted **before** the quota is set, so the
+        // write path's own check does not drain them.
+        e.set_memory_limit(0);
+        e.set_unsealed_reclaim_interval(0);
+        e.execute("CREATE TABLE dc (id INT);").await.unwrap();
+        e.execute("INSERT INTO dc VALUES (1);").await.unwrap();
+        let key = e.table_key("default_db.dc");
+        let pending = || {
+            let tables = e.tables.lock().unwrap();
+            tables
+                .get(&key)
+                .map(|entry| entry.unsealed_bytes())
+                .unwrap_or(0)
+        };
+        assert!(pending() > 0);
+        // Above the ledger but under twice it, so a drain is owed
+        // (`budget > quota / 2`) while condition 3 does **not** hold.
+        e.set_unsealed_memory_quota((pending() as u64) * 2 - 1);
+
+        // 1. No condition holds: a tick releases the caches and leaves the
+        //    ledger alone.
+        e.memory_tick().await;
+        assert!(pending() > 0, "nothing asked for a drain: {}", pending());
+
+        // 2. The interval, alone. `0` disabled it above; the stamp is what the
+        //    periodic path reads, so clearing it makes the interval due.
+        e.context
+            .unsealed_drained_at
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+        e.set_unsealed_reclaim_interval(1);
+        e.memory_tick().await;
+        assert_eq!(pending(), 0, "the interval coming due drains");
+
+        // 3. The ledger's own line, alone: the interval is `0` again and the
+        //    quota is now below the ledger, so only condition 3 can be it.
+        e.execute("INSERT INTO dc VALUES (2);").await.unwrap();
+        assert!(pending() > 0);
+        e.set_unsealed_reclaim_interval(0);
+        e.set_unsealed_memory_quota(40);
+        e.memory_tick().await;
+        assert_eq!(pending(), 0, "crossing the quota drains");
+    }
+
+    /// A tick under the ceiling still drains when the ledger is over its quota.
+    ///
+    /// This is the case the old early return skipped: the governor used to stop
+    /// at `usage < high` and never ask the ledger, so a table could sit over its
+    /// quota indefinitely on a process that looked comfortable.
+    #[tokio::test]
+    async fn a_tick_under_the_ceiling_still_drains_an_over_quota_ledger() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        // A ceiling far above this process, so `usage < high` holds; the quota
+        // is one byte, so the ledger is over it.
+        e.set_memory_limit(1 << 40);
+        e.set_unsealed_memory_quota(1);
+        e.set_unsealed_reclaim_interval(0);
+        e.execute("CREATE TABLE dc2 (id INT);").await.unwrap();
+        e.execute("INSERT INTO dc2 VALUES (1);").await.unwrap();
+        let key = e.table_key("default_db.dc2");
+        assert!(e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| entry.unsealed_bytes() > 0)
+            .unwrap_or(false));
+
+        e.memory_tick().await;
+
+        assert_eq!(
+            e.tables
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map(|entry| entry.unsealed_bytes())
+                .unwrap_or(0),
+            0,
+            "the ledger's own line drains without any process pressure"
+        );
     }
 
     /// The cap bounds **attempts**, not successes.
@@ -20041,7 +20142,7 @@ mod tests {
         e.set_unsealed_memory_quota(1);
         e.set_unsealed_max_tables_per_round(1);
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(
             dumped, 0,
             "the one attempt went to a stale mark and released nothing"
@@ -20097,12 +20198,12 @@ mod tests {
             .map(|entry| entry.unsealed_bytes())
             .unwrap_or(0);
         assert!(before > 0, "the insert left buffered rows");
-        // A non-zero quota is what makes the round run at all: `reclaim_unsealed`
+        // A non-zero quota is what makes the round run at all: `reclaim_unsealed_memory`
         // returns early when the budget is disabled, and its target is half the
         // quota, so a small one keeps it under.
         e.set_unsealed_memory_quota(1);
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(
             dumped, 1,
             "a staging table is a candidate; the seal is what it blocks, not the dump"
@@ -20158,7 +20259,7 @@ mod tests {
         e.set_memory_limit(1);
         // A target below the process's current usage: the drain runs until it
         // is met or no eligible table remains.
-        let dumped = e.reclaim_unsealed_under_pressure(1).await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert!(
             dumped > 0,
             "a table with unsettled writes must be a candidate under pressure"
@@ -20191,7 +20292,7 @@ mod tests {
         e.execute("CREATE TABLE rd (id INT);").await.unwrap();
         // No table has unsealed data, so the round has no candidates and cannot
         // make progress.
-        assert_eq!(e.reclaim_unsealed().await, 0);
+        assert_eq!(e.reclaim_unsealed_memory().await, 0);
         // A round that *did* have candidates but released nothing is the case the
         // backoff exists for: it arms `backoff_until`, and the next call returns
         // before doing any work.
@@ -20201,7 +20302,7 @@ mod tests {
             .unsealed_backoff_until
             .store(u64::MAX / 2, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             0,
             "the backoff gate stops the round before it starts"
         );
@@ -20209,7 +20310,7 @@ mod tests {
         e.context
             .unsealed_backoff_until
             .store(0, std::sync::atomic::Ordering::Relaxed);
-        assert_eq!(e.reclaim_unsealed().await, 1);
+        assert_eq!(e.reclaim_unsealed_memory().await, 1);
     }
 
     /// The target is a pure function of the quota: ten rounds do not move it, and
@@ -20225,7 +20326,7 @@ mod tests {
         e.execute("INSERT INTO rw2 VALUES (1);").await.unwrap();
         let before = e.reclaim_target();
         for _ in 0..10 {
-            let _ = e.reclaim_unsealed().await;
+            let _ = e.reclaim_unsealed_memory().await;
         }
         assert_eq!(before, e.reclaim_target(), "the target is the quota's half");
         assert_eq!(
@@ -20339,7 +20440,7 @@ mod tests {
         let serialised = storage::mapped::test_guard();
         storage::mapped::unmap_idle_mappings();
         drop(serialised);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1);
         assert!(
             !e.table_has_unsealed(&key),
@@ -20350,7 +20451,7 @@ mod tests {
         // leftover: a table with nothing unsealed but a footprint stays a
         // candidate (`docs/MAP_MANAGER_PLAN.md` §4 stage 4). What must not
         // happen is a *dump*: there is nothing left to write.
-        let _ = e.reclaim_unsealed().await;
+        let _ = e.reclaim_unsealed_memory().await;
         assert!(
             !e.table_has_unsealed(&key),
             "no round may put unsealed data back"
@@ -20419,7 +20520,7 @@ mod tests {
         assert!(e.table_has_unsealed(&key));
         // Age is ~0 - it was written a moment ago - which is exactly the case a
         // staleness threshold would skip and the pressure path must not.
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1, "a freshly written table is still a candidate");
         assert_eq!(
             e.tables
@@ -20448,7 +20549,7 @@ mod tests {
         // No index: `memindex_bytes_of` is 0 both before and after, so only the
         // buffer half of `unsealed_live` can show the release.
         assert_eq!(e.memindex_bytes_of(&key), 0);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1, "the block write counts as progress");
         assert_eq!(
             e.tables
@@ -20492,14 +20593,14 @@ mod tests {
         // The quota is ample, so the target (half of it) is already met and the
         // round never starts.
         e.set_unsealed_memory_quota(1 << 40);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 0, "already under the target: nothing to do");
         assert_eq!(unsealed(), 2);
 
         // With the target under the usage, the round drains - and stops once
         // the ledger is back under it, rather than draining every table.
         e.set_unsealed_memory_quota(1);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert!(
             dumped >= 1,
             "over the target: at least one table is drained"
@@ -20525,7 +20626,7 @@ mod tests {
         // quota in place before the insert would empty the buffer before the
         // test could observe it.
         e.set_unsealed_memory_quota(1);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1);
         // And with no interval there is nothing to arm, so the backoff gate
         // cannot accidentally stop the pressure path later.
@@ -20566,7 +20667,7 @@ mod tests {
             .unsealed_backoff_until
             .store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             0,
             "a table that keeps failing waits out its exponential delay"
         );
@@ -20586,7 +20687,7 @@ mod tests {
             .unsealed_backoff_until
             .store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             1,
             "an expired per-table wait lets the table retry"
         );
@@ -20613,7 +20714,7 @@ mod tests {
             .unsealed_backoff_until
             .store(0, std::sync::atomic::Ordering::Relaxed);
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             1,
             "and the very next scan drains it"
         );
@@ -20649,9 +20750,12 @@ mod tests {
 
         let (reclaim, checkpoint) = tokio::join!(
             async move {
-                tokio::time::timeout(std::time::Duration::from_secs(60), e2.reclaim_unsealed())
-                    .await
-                    .expect("a reversed lock order would hang the reclaim loop")
+                tokio::time::timeout(
+                    std::time::Duration::from_secs(60),
+                    e2.reclaim_unsealed_memory(),
+                )
+                .await
+                .expect("a reversed lock order would hang the reclaim loop")
             },
             async move {
                 tokio::time::timeout(std::time::Duration::from_secs(60), e.flush_storage())
@@ -20691,7 +20795,7 @@ mod tests {
         let key = e.table_key("default_db.rq");
         assert!(e.table_has_unsealed(&key));
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 1);
         assert!(
             !e.table_has_unsealed(&key),
@@ -20717,10 +20821,10 @@ mod tests {
         // quota in place before the insert would empty the buffer before the
         // test could observe it.
         e.set_unsealed_memory_quota(1);
-        assert_eq!(e.reclaim_unsealed().await, 1);
+        assert_eq!(e.reclaim_unsealed_memory().await, 1);
         // Any later round finds no candidates.
-        assert_eq!(e.reclaim_unsealed().await, 0);
-        assert_eq!(e.reclaim_unsealed().await, 0);
+        assert_eq!(e.reclaim_unsealed_memory().await, 0);
+        assert_eq!(e.reclaim_unsealed_memory().await, 0);
     }
 
     /// The write path runs the **same** drain as the periodic sweep: it ranks
@@ -20743,7 +20847,11 @@ mod tests {
         }
         // "wa" is the table whose batch raised the charge, but both are
         // candidates and the round is not narrowed to "wa".
-        assert_eq!(e.reclaim_unsealed().await, 2, "both tables are drained");
+        assert_eq!(
+            e.reclaim_unsealed_memory().await,
+            2,
+            "both tables are drained"
+        );
         assert!(!e.table_has_unsealed(&e.table_key("default_db.wa")));
         assert!(!e.table_has_unsealed(&e.table_key("default_db.wb")));
     }
@@ -20765,7 +20873,7 @@ mod tests {
             .await
             .unwrap();
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 2, "both tables were candidates and both drained");
         assert!(!e.table_has_unsealed(&e.table_key("default_db.ra")));
         assert!(!e.table_has_unsealed(&e.table_key("default_db.rbb")));
@@ -20791,7 +20899,7 @@ mod tests {
                 .unwrap();
         }
         e.set_unsealed_max_tables_per_round(0);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         // Five tables, all drained, in one round: with `cap = 0` the loop has no
         // count to stop at, and the target (half of one byte) can never be met.
         assert_eq!(dumped, 5, "cap 0 drains the whole candidate list");
@@ -20830,7 +20938,7 @@ mod tests {
             .get(&staging_key)
             .map(|entry| entry.unsealed_bytes())
             .unwrap_or(0);
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(
             dumped, 2,
             "both tables are candidates: the staging marker blocks the seal, not the dump"
@@ -20861,7 +20969,7 @@ mod tests {
         e.execute("INSERT INTO rr2 VALUES (1);").await.unwrap();
         let key = e.table_key("default_db.rr2");
         e.set_unsealed_memory_quota(1);
-        assert_eq!(e.reclaim_unsealed().await, 1);
+        assert_eq!(e.reclaim_unsealed_memory().await, 1);
         assert!(!e.table_has_unsealed(&key));
         // Raise the quota for the next write: the write path runs this same
         // drain, so a quota still under the usage would empty the buffer before
@@ -20871,7 +20979,7 @@ mod tests {
         assert!(e.table_has_unsealed(&key), "the write re-armed the table");
         e.set_unsealed_memory_quota(1);
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             1,
             "and the next round drains it again"
         );
@@ -20895,7 +21003,7 @@ mod tests {
         e.execute("CREATE TABLE rq2 (id INT);").await.unwrap();
         e.execute("INSERT INTO rq2 VALUES (1);").await.unwrap();
         assert_eq!(
-            e.reclaim_unsealed().await,
+            e.reclaim_unsealed_memory().await,
             0,
             "a zero quota disables the loop, not makes it drain everything"
         );
@@ -20945,7 +21053,7 @@ mod tests {
         );
 
         // The tick's decision: drain once, clear the flag.
-        assert_eq!(e.reclaim_unsealed().await, 1);
+        assert_eq!(e.reclaim_unsealed_memory().await, 1);
         assert!(!e.table_has_unsealed(&key), "the scan emptied the buffer");
     }
 
@@ -20993,7 +21101,7 @@ mod tests {
             "the writes asked for a scan"
         );
 
-        let dumped = e.reclaim_unsealed().await;
+        let dumped = e.reclaim_unsealed_memory().await;
         assert_eq!(dumped, 3, "every table is a candidate in one round");
         for key in &keys {
             assert!(!e.table_has_unsealed(key), "{key} was drained");
@@ -21022,7 +21130,7 @@ mod tests {
             .store(true, std::sync::atomic::Ordering::Relaxed);
 
         // Default quota is 0 -> the mechanism is off entirely.
-        assert_eq!(e.reclaim_unsealed().await, 0);
+        assert_eq!(e.reclaim_unsealed_memory().await, 0);
         assert!(
             e.table_has_unsealed(&e.table_key("default_db.rn2")),
             "nothing was drained"

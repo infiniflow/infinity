@@ -139,9 +139,10 @@ SIMD 侧同样核对过：向量化走 `std::simd`（`storage/src/simd.rs`、`co
   裸机使用默认预算作为 RSS 上限。受 cgroup 限制时，默认 governor 按 cgroup 的用量和上限判断水位。
 - **水位**：低 70% / 高 85% / 临界 95%；cgroup 设了 `memory.high` 且落在 (低, 临界) 内时用内核那个。
 - **回收**（`memory_tick`，1 s tick，**不**前置于 `needs_cleanup`，否则只读实例永远不回收）：
-  分配器（`mi_collect`）→ 全部存活映射的常驻页（`madvise(DONTNEED)`，按注册表游标轮转，
-  避免每秒只回收表头那几项）→ 块映射本身（LRU unmap，唯一能归还地址空间的杠杆）→ 临界时再加
-  SPANN 页记账与纯缓存（result / plan / vector cache）。每步之后重新测量进程水位，
+  分配器（`mi_collect`）→ 块映射本身（先丢符号令其 idle，再 `munmap`，唯一能归还地址空间的杠杆）
+  → 临界时再加纯缓存（result / plan）。**没有 `madvise(DONTNEED)` 这一档**：引擎的映射全是
+  只读文件的 `MAP_SHARED`，其页就是页缓存，撤 PTE 不释放任何一页（配置了上限时只会把 `RssFile`
+  记成"已释放"，cgroup 下连 `memory.current` 都不动）。每步之后重新测量进程水位，
   不拿"映射长度"这个上界当回收量。
 - **写入背压**：临界水位且回收后仍不下降时，写语句返回 `memory limit exceeded`，读照常
   （读不新增可回收的堆）。这是最后一档，前面几档都尝试过才会拒绝。

@@ -6713,7 +6713,7 @@ pub(crate) struct Context {
     /// `[buffer] unsealed_memory_quota`, in bytes. `0` disables the periodic
     /// quota trigger.
     pub(crate) unsealed_memory_quota: std::sync::atomic::AtomicU64,
-    /// Serialises `reclaim_unsealed` rounds (both periodic and RSS-pressure
+    /// Serialises `reclaim_unsealed_memory` rounds (both periodic and RSS-pressure
     /// triggered) so concurrent writers do not dump the same tables twice.
     pub(crate) unsealed_reclaim_lock: tokio::sync::Mutex<()>,
     /// Process RSS ceiling (`0` = unset). The cleanup pass reads it and, when
@@ -6776,13 +6776,22 @@ pub(crate) struct Context {
     /// other tables' bottom gates from inside its own table's bottom half - the
     /// cross-table cycle the block drain documents - and it would put a block
     /// write plus an index dump on the statement's latency. It only raises this
-    /// flag; the trigger loop's next tick runs the same `reclaim_unsealed` the
+    /// flag; the trigger loop's next tick runs the same `reclaim_unsealed_memory` the
     /// periodic sweep runs, so there is one drain and one place that performs
     /// it.
     pub(crate) unsealed_reclaim_requested: std::sync::atomic::AtomicBool,
     /// `[buffer] unsealed_reclaim_interval` in milliseconds: how often the
     /// staleness sweep runs. `0` disables that path.
     pub(crate) unsealed_reclaim_interval: std::sync::atomic::AtomicU64,
+    /// When an interval-driven drain last ran, in monotonic milliseconds.
+    ///
+    /// Zero means "never", so the first pass after start-up is due at once -
+    /// which is what an idle engine that already holds rows needs. Kept in the
+    /// shared context rather than in the chain loop so every pass shares one
+    /// clock: a drain the pressure path or the write path asked for counts as
+    /// the interval's run too, and the next tick does not drain again for no
+    /// reason.
+    pub(crate) unsealed_drained_at: std::sync::atomic::AtomicU64,
     /// `[buffer] unsealed_max_tables_per_round`: how many tables one round may
     /// dump. `0` means unlimited.
     pub(crate) unsealed_max_tables_per_round: std::sync::atomic::AtomicUsize,

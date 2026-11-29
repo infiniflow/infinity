@@ -51,7 +51,7 @@ pub(crate) async fn dump_under_pressure(&self, only: Option<&str>)
 | 步骤 | 实际作用 | 能释放索引 tail 吗 |
 |---|---|---|
 | `checkpoint_wal_async` + `checkpoint`（默认 `86400s`） | 写块文件 | **不能**——`flush_storage` 不 dump 索引（`admin.rs:1311` 注释） |
-| `memory_tick()` | `malloc_trim` + `madvise` | **不能**——释放的是页缓存，堆上的 tail 要靠结构体析构 |
+| `memory_tick()` | `malloc_trim` + 丢符号后 `munmap` 空闲映射 | **不能**——释放的是页缓存与地址空间，堆上的 tail 要靠结构体析构（`madvise` 已不在此列：只读共享映射上它不释放页，见 `PORTING.md` §2.9） |
 | `submit_optimize_indexes` / `notify_compact` / `submit_cleanup` | 各自语义 | 否 |
 
 tick 是**正确的位置**，只是缺少一个步骤。
