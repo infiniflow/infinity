@@ -468,7 +468,16 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String
         // is what notices a fallback that waves rows through.
         let sql =
             format!("SELECT id FROM {table} SEARCH MATCH TEXT ('body', 'row{id}', 'topn=10');");
-        match ids(engine, &sql).await {
+        let first_answer = ids(engine, &sql).await;
+        // A miss is reported with the index's own state: "answered []" alone
+        // cannot say whether the row was never indexed, was retired, or its
+        // chunk is short of it, and the three have different causes.
+        if !matches!(&first_answer, Ok(found) if found == &vec![id]) {
+            if let Some(state) = engine.text_index_state_of(table, &[id as u64]) {
+                eprintln!("[FT-MISS] {table} row{id} -> {first_answer:?}\n{state}");
+            }
+        }
+        match first_answer {
             Ok(found) if found == vec![id] => {}
             Ok(found) => {
                 return Some(format!(

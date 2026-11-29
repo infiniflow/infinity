@@ -1493,6 +1493,23 @@ impl ColumnIndexReader {
         self.segments.iter().map(|s| s.live_docs as usize).sum()
     }
 
+    /// Rows the sealed chunks **cover**, which is not the same figure.
+    ///
+    /// `doc_count` answers BM25's "how many documents can a predicate return",
+    /// so a slot with `len == 0` (a row without text - an `InsertGap`, or a
+    /// document whose text produced no term) is not counted there. Coverage asks
+    /// the other question: does the index hold this row at all? A row with no
+    /// text is still a row the index must account for, or the caller concludes
+    /// the column is short and rebuilds for ever.
+    ///
+    /// This split is what a `total_docs`-based completeness check needed: with
+    /// `doc_count` doing both jobs, an index holding 900 rows of which 50 had no
+    /// text reported 850 and every later statement rebuilt it - and answered
+    /// nothing for the rows past the point where its rebuild stopped.
+    pub(crate) fn covered_rows(&self) -> usize {
+        self.segments.iter().map(|s| s.reader.doc_count()).sum()
+    }
+
     /// Total token count across the segment readers.
     pub(crate) fn total_len(&self) -> u64 {
         self.segments.iter().map(|s| s.total_len).sum()
@@ -1869,8 +1886,25 @@ impl TextIndex {
 
     /// Documents in the column across the sealed segments and the unsealed
     /// segment (the memory tail, a tail in flight and their spill runs).
+    ///
+    /// **BM25's `N`**, not a coverage figure: see [`Self::covered_rows`] for the
+    /// one completeness checks have to use.
     pub(crate) fn total_docs(&self) -> usize {
         self.tails().map(|mem| mem.pending_docs()).sum::<usize>() + self.reader.doc_count()
+    }
+
+    /// Rows this index **accounts for**, whether or not they carry text.
+    ///
+    /// The counterpart of [`Self::total_docs`] for every check that compares the
+    /// index against the table's row count: a row with no text is a row the
+    /// index must still cover, so counting it as missing makes the index look
+    /// short for ever and rebuild on every statement.
+    ///
+    /// The unsealed side counts every row the tail holds a document slot for -
+    /// `pending_docs` drops the rows deleted before the seal, and those are rows
+    /// no reader should see either.
+    pub(crate) fn covered_rows(&self) -> usize {
+        self.tails().map(|mem| mem.pending_docs()).sum::<usize>() + self.reader.covered_rows()
     }
 
     /// The `ROW_ID` segments (`row >> 32`) this index holds documents for.

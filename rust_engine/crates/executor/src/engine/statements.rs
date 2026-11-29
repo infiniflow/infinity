@@ -5006,7 +5006,7 @@ impl Engine {
     /// but retired** (`overridden`), or it is there and the row could not be
     /// fetched (the block side, not this index). The counts alone cannot say
     /// which: `total_docs` is what decides whether the cache is reused at all.
-    #[cfg(test)]
+    #[cfg(debug_assertions)]
     pub(crate) fn text_index_state(&self, table: &str, index_id: u64, probe: &[u64]) -> String {
         let tkey = self.table_key(table);
         let (shared, live_rows, epoch, built) = {
@@ -5030,8 +5030,9 @@ impl Engine {
         };
         let mut out = format!(
             "{table}#{index_id} epoch={epoch} built={built:?} live_rows={live_rows:?} \
-             total_docs={} overridden={} pending_publish={:?} inflight={}",
+             total_docs={} covered={} overridden={} pending_publish={:?} inflight={}",
             index.total_docs(),
+            index.covered_rows(),
             index.overridden.len(),
             index.pending_publish,
             index.inflight.is_some(),
@@ -5067,6 +5068,20 @@ impl Engine {
             ));
         }
         out
+    }
+
+    /// [`Self::text_index_state`] for an **integration** test.
+    ///
+    /// Those tests are separate crates, so a `pub(crate)` debug dump is not
+    /// reachable from them; this is the one entry point they need to report
+    /// what a short `MATCH` answer saw.
+    // `debug_assertions`, not `cfg(test)`: an integration test links the
+    // library built **without** `cfg(test)`, so only this reaches it (the same
+    // reason `storage::mapped::test_guard` is gated this way).
+    #[cfg(debug_assertions)]
+    pub fn text_index_state_of(&self, table: &str, probe: &[u64]) -> Option<String> {
+        let index_id = self.fulltext_index_id(table, "body")?;
+        Some(self.text_index_state(table, index_id, probe))
     }
 
     /// The cached index for `index_id`, when it belongs to the current layout and
@@ -5121,7 +5136,12 @@ impl Engine {
         let (complete, segments, tail, overridden) = {
             let g = idx.read().await;
             (
-                g.total_docs(),
+                // **Coverage, not BM25's `N`.** A row with no text is a row this
+                // index still accounts for; measuring with `total_docs` made an
+                // index that covered the table look short whenever any row was
+                // text-less, so every statement rebuilt it and nothing past the
+                // rebuild's resume point ever answered.
+                g.covered_rows(),
                 g.reader.segments.len(),
                 g.tails().map(|m| m.pending_docs()).sum::<usize>(),
                 g.overridden.len(),
@@ -5311,7 +5331,7 @@ impl Engine {
         // when the chunks are *also* short of the table's live rows. Then the
         // chunks at and after the hole are dropped and those rows are rebuilt
         // from the blocks, which keeps the count exact.
-        let covered = index.total_docs();
+        let covered = index.covered_rows();
         if covered < reserved {
             if let Some(hole) = index.first_coverage_hole() {
                 let dropped = index.drop_chunks_from(hole);
@@ -5408,7 +5428,10 @@ impl Engine {
         // inside an async fn makes the whole future non-`Send` even when no
         // await follows it.
         let covered = index.read().await.covered_row_segments();
-        let built_docs = index.read().await.total_docs();
+        // Coverage, not BM25's `N`: this figure is compared against the cached
+        // index's to decide which one describes more of the table, and a row
+        // with no text is a row this build still accounts for.
+        let built_docs = index.read().await.covered_rows();
         // The count the cache holds right now, taken **between** two short
         // `tables` guards: the index lock may not be taken under `tables` (a
         // reader holds the index while it fetches rows, and that fetch needs
@@ -5422,7 +5445,7 @@ impl Engine {
                     .and_then(|entry| entry.text.get(&index_id).cloned())
             };
             let docs = match cached.as_ref() {
-                Some(cached) => Some(cached.read().await.total_docs()),
+                Some(cached) => Some(cached.read().await.covered_rows()),
                 None => None,
             };
             (cached, docs)
