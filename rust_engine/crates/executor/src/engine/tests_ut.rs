@@ -8366,6 +8366,48 @@ mod tests {
         );
     }
 
+    /// A dump builds the new chunk out of the **tail**, not out of a second
+    /// column walk: the rows the write path appended are already in memory, and
+    /// decoding them again is the cost R1 of `docs/checkpoint.md` forbids. The
+    /// exact-match check is what lets a delete or a restart fall back safely.
+    #[tokio::test]
+    async fn a_plaid_dump_builds_from_the_tail_and_falls_back_when_it_disagrees() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE pt (id INT, t TENSOR(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO pt VALUES (1,[[1.0,0.0,0.0,0.0]]), (2,[[0.0,1.0,0.0,0.0]]);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX pti ON pt (t) USING PLAID;")
+            .await
+            .unwrap();
+        // The first chunk covers two documents; the third row is the tail.
+        e.flush().await.unwrap();
+        e.execute("INSERT INTO pt VALUES (3,[[0.0,0.0,1.0,0.0]]);")
+            .await
+            .unwrap();
+        let index_id = e.index_position("default_db.pt", "pti").unwrap() as u64;
+        let tail = e.plaid_tail_rows("default_db.pt", index_id, 2, 1);
+        assert!(
+            tail.as_ref().is_some_and(|rows| rows.len() == 1),
+            "the tail is exactly the row past the watermark"
+        );
+
+        // A delete makes the two sets disagree - the live rows are `2, 3`, so
+        // the offset no longer names the tail's row - and the build must read
+        // the column instead of writing a short chunk.
+        e.execute("DELETE FROM pt WHERE id = 1;").await.unwrap();
+        assert!(
+            e.plaid_tail_rows("default_db.pt", index_id, 2, 1).is_none(),
+            "a delete leaves the sets unequal, so the walk answers"
+        );
+        e.flush().await.unwrap();
+    }
+
     /// The four `plaid_*` keys reach `plaid_search_options`; the statement's
     /// option validator runs first and used to reject them as unknown.
     #[tokio::test]
@@ -17119,6 +17161,274 @@ mod tests {
         assert_eq!(got, vec![vec!["3".to_string()]]);
     }
 
+    /// A restart rebuilds nothing for SPANN, so the rows no chunk covers have to
+    /// land in the segment's **tail** (`docs/checkpoint.md` §5.2). Before this
+    /// they were in neither the chain nor the tail: every query scanned them
+    /// exactly, and the reclaim round could not help because it skips an index
+    /// whose tail is empty.
+    #[tokio::test]
+    async fn a_restart_feeds_the_spann_gap_into_the_segment_tail() {
+        let dir = tempdir().unwrap();
+        let key;
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE cg (id INT, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            e.execute("INSERT INTO cg VALUES (1,[0.0,0.0,0.0,0.0]), (2,[1.0,0.0,0.0,0.0]);")
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE INDEX cg_i ON cg (v) USING SPANN WITH \
+                 (min_rows = 1, metric='l2', max_partition_size=8);",
+            )
+            .await
+            .unwrap();
+            // Checkpoint the first two rows into blocks and into the chunk: the
+            // chain now covers them.
+            e.flush().await.unwrap();
+            // The row written after that reaches the WAL and the append buffer,
+            // never the chunk. The engine ends here - no shutdown dump - which
+            // is the state a crash leaves behind.
+            e.execute("INSERT INTO cg VALUES (3,[9.0,9.0,9.0,9.0]);")
+                .await
+                .unwrap();
+            key = e.table_key("default_db.cg");
+        }
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let tail = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .and_then(|entry| entry.spann_mem.values().next().map(|t| t.len()));
+        assert_eq!(
+            tail,
+            Some(1),
+            "the uncovered row is the segment's tail after the restart"
+        );
+        let got = rows(
+            &e,
+            "SELECT id FROM cg SEARCH MATCH VECTOR (v, [9.0,9.0,9.0,9.0], 'float', 'l2', 1);",
+        )
+        .await;
+        assert_eq!(got, vec![vec!["3".to_string()]]);
+
+        // The next dump publishes the tail, so the recovery leaves no residue.
+        e.flush().await.unwrap();
+        let pending: usize = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| entry.spann_mem.values().map(|t| t.len()).sum())
+            .unwrap_or(0);
+        assert_eq!(pending, 0, "the dump released the recovered tail");
+    }
+
+    /// The budget is exercised by the acceptance run in `§6.3` (a real dataset
+    /// with a measured open), not here: `recover_mem_index` starts its own clock,
+    /// so a unit-sized gap finishes before any millisecond bound can bite, and a
+    /// test that slept to cross one would measure the sleep.
+    #[test]
+    fn the_recovery_budget_round_trips() {
+        let dir = tempdir().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let e = rt
+            .block_on(Engine::open_async(dir.path(), Default::default()))
+            .unwrap();
+        assert_eq!(
+            e.recovery_budget_ms(),
+            0,
+            "the desktop default is unbounded"
+        );
+        e.set_recovery_budget_ms(5_000);
+        assert_eq!(e.recovery_budget_ms(), 5_000);
+    }
+
+    /// A tree the process already holds is **serialised** instead of being
+    /// rebuilt (`docs/checkpoint.md` §5 item 3).
+    ///
+    /// `CREATE INDEX` deliberately does not build one (its publish builds the
+    /// segment's tree while streaming), so the state that has one is a
+    /// compaction, which leaves `SpannHandle::Memory` registered. The test sets
+    /// that state up directly rather than through a compaction it would then be
+    /// measuring.
+    #[tokio::test]
+    async fn a_spann_chunk_reuses_the_registered_memory_tree() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE rt3 (id INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO rt3 VALUES (1,[0.0,0.0,0.0,0.0]), (2,[1.0,0.0,0.0,0.0]), \
+             (3,[0.0,1.0,0.0,0.0]);",
+        )
+        .await
+        .unwrap();
+        e.execute(
+            "CREATE INDEX rt3_i ON rt3 (v) USING SPANN WITH \
+             (min_rows = 1, metric='l2', max_partition_size=8);",
+        )
+        .await
+        .unwrap();
+        // No tree yet: `CREATE INDEX` publishes without registering one.
+        assert!(
+            e.spann_write_memory_tree("rt3", "v", 0, 3, &dir.path().join("none.idx"))
+                .is_none(),
+            "with no memory tree the chunk has to be built"
+        );
+
+        let im = e
+            .storage
+            .catalog
+            .indexes_of_table("default_db.rt3")
+            .unwrap()
+            .into_iter()
+            .find(|im| im.index_type.eq_ignore_ascii_case("SPANN"))
+            .unwrap();
+        let tree = e
+            .rebuild_one_spann("rt3", &im, Some(&std::collections::HashSet::from([0])))
+            .expect("a tree over the segment");
+        e.tables
+            .lock()
+            .unwrap()
+            .entry(e.table_key("default_db.rt3"))
+            .or_default()
+            .spann
+            .insert(im.id, tree);
+
+        let path = dir.path().join("reuse.idx");
+        assert!(
+            e.spann_write_memory_tree("rt3", "v", 0, 3, &path).is_some(),
+            "the registered tree is written, not rebuilt"
+        );
+        assert!(path.exists(), "the chunk file was written");
+
+        // The other direction: a tree shorter than the segment is refused, so a
+        // chunk can never claim coverage it does not have.
+        e.execute("INSERT INTO rt3 VALUES (4,[0.0,0.0,1.0,0.0]);")
+            .await
+            .unwrap();
+        let rows = e
+            .segment_row_counts("rt3")
+            .into_iter()
+            .find(|(segment, _)| *segment == 0)
+            .map(|(_, rows)| rows as usize)
+            .unwrap();
+        assert!(rows > 3, "the segment grew");
+        assert!(
+            e.spann_write_memory_tree("rt3", "v", 0, rows, &dir.path().join("reuse2.idx"))
+                .is_none(),
+            "a tree that no longer covers the segment is not reused"
+        );
+    }
+
+    /// The acceptance shape of `docs/checkpoint.md` §8.2 item 2: one table, all
+    /// six index kinds, a row written after the checkpoint, and a stop with no
+    /// shutdown dump. Every kind has to answer that row after the restart.
+    ///
+    /// This is the test the document asks for and the one no earlier test
+    /// covered: each kind had a restart case of its own, and the failures this
+    /// work fixed (§5.2's thinning, the HNSW span, the secondary gap) were all
+    /// about kinds disagreeing with each other over one table.
+    #[tokio::test]
+    async fn a_restart_answers_every_index_kind_over_one_table() {
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE six (id INT, body VARCHAR, v EMBEDDING(FLOAT,4), \
+                 v2 EMBEDDING(FLOAT,4), s SPARSE(FLOAT,10), tv TENSOR(FLOAT,4));",
+            )
+            .await
+            .unwrap();
+            e.execute(&format!(
+                "INSERT INTO six VALUES {};",
+                (1..=3)
+                    .map(|i| format!(
+                        "({i}, 'alpha{i}', [0.0,0.0,0.0,0.0], [1.0,0.0,0.0,0.0], \
+                         [{i}:1.0], [[1.0,0.0,0.0,0.0]])"
+                    ))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+            .await
+            .unwrap();
+            for sql in [
+                "CREATE INDEX six_ft ON six (body) USING FULLTEXT;",
+                "CREATE INDEX six_sec ON six (id);",
+                "CREATE INDEX six_h ON six (v) USING HNSW;",
+                "CREATE INDEX six_sp ON six (v2) USING SPANN WITH \
+                 (min_rows = 1, metric = 'l2', max_partition_size = 8);",
+                "CREATE INDEX six_b ON six (s) USING BMP;",
+                "CREATE INDEX six_p ON six (tv) USING PLAID;",
+            ] {
+                e.execute(sql)
+                    .await
+                    .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            }
+            // The checkpoint publishes the first three rows into every kind.
+            e.flush().await.unwrap();
+            // The row no chunk covers: it reaches the WAL and the tails only.
+            e.execute(
+                "INSERT INTO six VALUES \
+                 (4, 'delta', [9.0,9.0,9.0,9.0], [9.0,9.0,9.0,9.0], [9:1.0], [[9.0,9.0,9.0,9.0]]);",
+            )
+            .await
+            .unwrap();
+            // Dropped with no shutdown dump, which is the state a crash leaves.
+        }
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let cases = [
+            (
+                "fulltext",
+                "SELECT id FROM six SEARCH MATCH TEXT (body, 'delta', 10);",
+            ),
+            (
+                "hnsw",
+                "SELECT id FROM six SEARCH MATCH VECTOR (v, [9.0,9.0,9.0,9.0], 'float', 'l2', 1);",
+            ),
+            (
+                "spann",
+                "SELECT id FROM six SEARCH MATCH VECTOR (v2, [9.0,9.0,9.0,9.0], 'float', 'l2', 1);",
+            ),
+            (
+                "bmp",
+                "SELECT id FROM six SEARCH MATCH SPARSE (s, [9:1.0], 'ip', 1);",
+            ),
+            (
+                "plaid",
+                "SELECT id FROM six SEARCH MATCH TENSOR (tv, [[9.0,9.0,9.0,9.0]], 'float', 'maxsim', 'topn=1');",
+            ),
+            ("secondary", "SELECT id FROM six WHERE id = 4;"),
+        ];
+        for (kind, sql) in cases {
+            let got = rows(&e, sql).await;
+            assert_eq!(
+                got,
+                vec![vec!["4".to_string()]],
+                "{kind} did not answer the row written after the checkpoint"
+            );
+        }
+    }
+
     /// A selective `WHERE` must not leave a SPANN query short of `k`.
     ///
     /// The leaf beam was charged per probed leaf, so a filter that rejects most
@@ -20059,6 +20369,55 @@ mod tests {
         storage::mapped::unmap_idle_mappings();
         let _ = e.reclaim_unsealed_memory().await;
         assert_eq!(pending(), 0, "cap 0 drains every table in one round");
+    }
+
+    /// A tail past `unsealed_max_tail_age` is dumped even though the ledger is
+    /// far under the quota: the age bound is the one that caps the **gap a
+    /// restart rebuilds**, not the memory a process holds
+    /// (`docs/checkpoint.md` R2).
+    ///
+    /// The window is opened by the first round that sees the tail and closed by
+    /// the dump, so waiting is what "age" means here - the map's basis is
+    /// `Instant`, and a fabricated stamp would have to be in the same epoch.
+    #[tokio::test]
+    async fn an_aged_tail_is_dumped_without_crossing_the_quota() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE aged (id INT);").await.unwrap();
+        e.execute("INSERT INTO aged VALUES (1),(2);").await.unwrap();
+        // A quota the two rows cannot reach, so only the age can make the table
+        // due. The ledger is a few hundred bytes against a megabyte.
+        e.set_unsealed_memory_quota(1 << 20);
+        e.set_unsealed_max_tail_age(1);
+        assert!(
+            e.reclaim_target_met(e.reclaim_target()),
+            "the ledger is under target, so only the age can drive this round"
+        );
+
+        // This round opens the window: the tail is fresh, not due.
+        assert!(!e.has_over_age_tail(), "a fresh tail is not due");
+        assert_eq!(
+            e.reclaim_unsealed_memory().await,
+            0,
+            "a fresh tail under the quota is left alone"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+        assert!(e.has_over_age_tail(), "the tail is now over age");
+
+        assert_eq!(
+            e.reclaim_unsealed_memory().await,
+            1,
+            "the aged table is dumped"
+        );
+        assert!(
+            !e.has_over_age_tail(),
+            "and the window restarts once the tail is empty"
+        );
+        // `0` turns the bound off, which is a configuration a bulk load wants.
+        e.set_unsealed_max_tail_age(0);
+        assert!(!e.has_over_age_tail(), "0 disables the age trigger");
     }
 
     /// The ledger drains on **any** of its three conditions, and each is

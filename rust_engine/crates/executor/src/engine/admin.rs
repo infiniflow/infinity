@@ -513,7 +513,7 @@ impl Engine {
                         continue;
                     }
                     let _ = self
-                        .publish_index_chunks(table, meta.id, Some((im.name.as_str(), compact_ts)))
+                        .publish_index_chunks(table, meta.id, (im.name.as_str(), compact_ts))
                         .await;
                 }
             }
@@ -551,7 +551,7 @@ impl Engine {
             .filter(|im| im.index_type.eq_ignore_ascii_case("SPANN"))
         {
             if let Err(e) = self
-                .publish_index_chunks(&im.table, meta.id, Some((im.name.as_str(), ts)))
+                .publish_index_chunks(&im.table, meta.id, (im.name.as_str(), ts))
                 .await
             {
                 eprintln!("[SPANN] rebuild {} after compaction: {e}", im.name);
@@ -1093,7 +1093,7 @@ impl Engine {
                 continue;
             };
             let _ = self
-                .publish_index_chunks(&im.table, meta.id, Some((im.name.as_str(), ts)))
+                .publish_index_chunks(&im.table, meta.id, (im.name.as_str(), ts))
                 .await;
         }
     }
@@ -1265,7 +1265,7 @@ impl Engine {
                 // from its previous chunk and the uncovered rows are scored
                 // exactly (§9.7).
                 let _ = self
-                    .publish_index_chunks_forced(&im.table, meta.id, Some((im.name.as_str(), ts)))
+                    .publish_index_chunks_forced(&im.table, meta.id, (im.name.as_str(), ts))
                     .await;
             }
             // The counts as they are **after** the publication above: the chunk

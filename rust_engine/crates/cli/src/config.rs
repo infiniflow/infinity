@@ -187,6 +187,19 @@ pub struct Config {
     unsealed_reclaim_interval: u64,
     /// `[buffer] unsealed_max_tables_per_round`: `0` means no limit.
     unsealed_max_tables_per_round: u64,
+    /// `[buffer] unsealed_max_tail_age` in seconds: how long a table's
+    /// unsealed rows may sit before a reclaim round dumps them, whatever the
+    /// byte quota says. `0` disables the age trigger.
+    ///
+    /// This is the key that caps the **gap a restart has to rebuild**
+    /// (`docs/checkpoint.md` R2). It is separate from the quota because a
+    /// lightly written table never crosses the quota and would otherwise
+    /// accumulate a tail for the whole session.
+    unsealed_max_tail_age: u64,
+    /// `[buffer] recovery_budget` in seconds: how long the open path may spend
+    /// filling index gaps before leaving the rest to the query path's exact
+    /// scan. `0` means no bound, which is the desktop default.
+    recovery_budget: u64,
 
     checkpoint_interval: u64,
     wal_compact_threshold: i64,
@@ -254,6 +267,8 @@ impl Default for Config {
             mem_index_memory_quota: None,
             unsealed_reclaim_interval: 30,
             unsealed_max_tables_per_round: 100,
+            unsealed_max_tail_age: 60,
+            recovery_budget: 0,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL_SECS,
             wal_compact_threshold: 1024 * 1024 * 1024,
             wal_flush: txn::DEFAULT_WAL_FLUSH.as_str().into(),
@@ -482,6 +497,10 @@ impl Config {
             ("buffer", "unsealed_max_tables_per_round") => {
                 self.unsealed_max_tables_per_round = integer()? as u64
             }
+            ("buffer", "unsealed_max_tail_age") => {
+                self.unsealed_max_tail_age = parse_time_info(&string())?
+            }
+            ("buffer", "recovery_budget") => self.recovery_budget = parse_time_info(&string())?,
             ("buffer", "result_cache") => self.result_cache = string(),
             ("buffer", "cache_result_capacity") => self.cache_result_capacity = integer()? as u64,
             ("wal", "wal_dir") => self.wal_dir = string(),
@@ -694,6 +713,14 @@ impl Config {
     pub fn unsealed_max_tables_per_round(&self) -> u64 {
         self.unsealed_max_tables_per_round
     }
+    /// `[buffer] unsealed_max_tail_age` in seconds; `0` disables the age bound.
+    pub fn unsealed_max_tail_age(&self) -> u64 {
+        self.unsealed_max_tail_age
+    }
+    /// `[buffer] recovery_budget` in seconds; `0` means no bound.
+    pub fn recovery_budget(&self) -> u64 {
+        self.recovery_budget
+    }
     /// `[buffer] buffer_manager_size` in bytes.
     /// `[buffer] buffer_manager_size` in bytes.
     ///
@@ -809,6 +836,11 @@ impl Config {
                 "unsealed_max_tables_per_round",
                 self.unsealed_max_tables_per_round.to_string(),
             ),
+            (
+                "unsealed_max_tail_age",
+                format!("{}s", self.unsealed_max_tail_age),
+            ),
+            ("recovery_budget", format!("{}s", self.recovery_budget)),
             ("mem_index_capacity", self.mem_index_capacity.to_string()),
             ("lru_num", self.lru_num.to_string()),
             ("temp_dir", self.temp_dir.clone()),

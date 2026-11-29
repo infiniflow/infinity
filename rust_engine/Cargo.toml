@@ -84,6 +84,9 @@ tokio = { version = "1", default-features = false, features = [
     # `tokio::fs::*`: the server's `SHOW` handlers stat the block mirror; the
     # async form keeps the reactor thread out of the syscall.
     "fs",
+    # `tokio::signal`: the CLI takes SIGTERM/SIGINT so a supervisor's stop
+    # reaches the shutdown dump instead of killing the process first.
+    "signal",
 ] }
 common = { path = "crates/common" }
 storage = { path = "crates/storage" }

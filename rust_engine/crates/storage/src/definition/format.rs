@@ -1226,6 +1226,15 @@ pub fn sync_parent(path: &Path) -> std::io::Result<()> {
     } else {
         parent
     };
+    sync_dir(dir)
+}
+
+/// [`sync_parent`] for a directory the caller names directly.
+///
+/// Same barrier and the same two exceptions: a directory that does not exist
+/// has nothing to sync, and a platform that refuses to open one for `fsync`
+/// (Windows) journals the entry itself.
+pub fn sync_dir(dir: &Path) -> std::io::Result<()> {
     let handle = match std::fs::File::open(dir) {
         Ok(handle) => handle,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

@@ -770,6 +770,7 @@ fn resident_from_snapshot(map: &Mmap, _ranges: Option<&Vec<(usize, usize, usize)
 /// the size it expects; the walk below reads only `pri_pages_resident`,
 /// `pri_address` and `pri_size`.
 #[cfg(target_os = "macos")]
+#[derive(Default)]
 #[repr(C)]
 struct ProcRegionInfo {
     pri_protection: u32,
@@ -798,37 +799,9 @@ struct ProcRegionInfo {
     pri_size: u64,
 }
 
-#[cfg(target_os = "macos")]
-impl Default for ProcRegionInfo {
-    fn default() -> Self {
-        // Hand-written: `[u8; 128]` had no `Default`, and now the struct is all
-        // scalars anyway - `mem::zeroed` is not needed and the crate denies
-        // `unsafe_code` outside the calls that genuinely need it.
-        Self {
-            pri_protection: 0,
-            pri_max_protection: 0,
-            pri_inheritance: 0,
-            pri_flags: 0,
-            pri_offset: 0,
-            pri_behavior: 0,
-            pri_user_wired_count: 0,
-            pri_user_tag: 0,
-            pri_pages_resident: 0,
-            pri_pages_shared_now_private: 0,
-            pri_pages_swapped_out: 0,
-            pri_pages_dirtied: 0,
-            pri_ref_count: 0,
-            pri_shadow_depth: 0,
-            pri_share_mode: 0,
-            pri_private_pages_resident: 0,
-            pri_shared_pages_resident: 0,
-            pri_obj_id: 0,
-            pri_depth: 0,
-            pri_address: 0,
-            pri_size: 0,
-        }
-    }
-}
+// The struct is all scalars, so `Default` is derived rather than written out:
+// the hand-written version was the same twenty-one zeros, and clippy reads it
+// as a derive it cannot see.
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]

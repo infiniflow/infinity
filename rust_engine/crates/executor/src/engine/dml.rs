@@ -346,20 +346,6 @@ impl Engine {
         }
     }
 
-    /// The commit ts of the `COPY` that opened `segment`, if it was imported.
-    pub(crate) fn import_ts(&self, table: &str, segment: u32) -> Option<u64> {
-        let journals = self.ensure_journals(table);
-        let _ = journals;
-        let tables = self.tables.lock().unwrap();
-        let entry = tables.get(&self.table_key(table))?;
-        let (_, _, ts) = entry
-            .imports
-            .as_ref()?
-            .iter()
-            .find(|(id, _, _)| *id == segment)?;
-        Some(*ts)
-    }
-
     /// Records how many rows `segment` held when its `COPY` finished.
     pub(crate) fn note_import_rows(&self, table: &str, segment: u32, rows: u64) {
         self.note_import(table, segment, Some(rows), None);
@@ -1025,6 +1011,9 @@ impl Engine {
                     // C++ `AppendMemIndex`: a segment that reached
                     // `mem_index_capacity` rows is dumped right after the batch.
                     engine.dump_hnsw_over_capacity(&index_table).await;
+                    engine
+                        .dump_sparse_and_multivector_over_capacity(&index_table)
+                        .await;
                     engine.dump_secondary_over_capacity_blocking(&index_table);
                 }
                 // Fold this batch's index growth into the engine-wide total (plan
@@ -2962,6 +2951,9 @@ impl Engine {
         self.run_commit_bottom(&shard_key, move |engine: &Engine| {
             Box::pin(async move {
                 engine.dump_hnsw_over_capacity(&bottom_table).await;
+                engine
+                    .dump_sparse_and_multivector_over_capacity(&bottom_table)
+                    .await;
                 engine.dump_secondary_over_capacity_blocking(&bottom_table);
                 Ok(())
             })
@@ -3127,6 +3119,43 @@ impl Engine {
         self.context
             .unsealed_max_tables_per_round
             .store(tables, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets `[buffer] unsealed_max_tail_age` (seconds): how long a table's
+    /// unsealed rows may sit before a round dumps them regardless of the
+    /// ledger. `0` disables the age trigger.
+    ///
+    /// This is the bound that caps the **gap a restart has to rebuild**, not
+    /// the memory a process holds - the quota already does the latter, and a
+    /// lightly written table never crosses it (`docs/checkpoint.md` R2).
+    pub fn set_unsealed_max_tail_age(&self, secs: u64) {
+        self.context.unsealed_max_tail_age_ms.store(
+            secs.saturating_mul(1000),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// `[buffer] unsealed_max_tail_age` in milliseconds; `0` means no age bound.
+    pub fn unsealed_max_tail_age_ms(&self) -> u64 {
+        self.context
+            .unsealed_max_tail_age_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets `[buffer] recovery_budget` (milliseconds): how long the open path
+    /// may spend filling index gaps. `0` means no bound, which is the default
+    /// because a desktop opens once and would rather pay it now.
+    pub fn set_recovery_budget_ms(&self, millis: u64) {
+        self.context
+            .recovery_budget_ms
+            .store(millis, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `[buffer] recovery_budget` in milliseconds; `0` means no bound.
+    pub fn recovery_budget_ms(&self) -> u64 {
+        self.context
+            .recovery_budget_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `[buffer] unsealed_reclaim_interval` in milliseconds, read back by the

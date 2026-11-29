@@ -28,6 +28,9 @@
 #      process there (the page-tree writer's `engine.rs` hook). The restart must
 #      find every acknowledged row, the orphan chunk must be swept, and the next
 #      checkpoint must publish those rows again.
+#   6. **All six index kinds over one table** (§8.2 item 2). A row written after
+#      the checkpoint is covered by no chunk of any kind; each has to answer it
+#      after a kill -9, and again after the next `FLUSH DATA` publishes it.
 #
 # Everything speaks the HTTP front end (`POST /query`), so the soak needs no SDK
 # and no pytest - just curl and python3.
@@ -281,6 +284,66 @@ if start "round-0"; then
     n=$(count "SELECT COUNT(*) FROM big WHERE c1 = $key;")
     [ "$n" = "1" ] || bad "pre-kill index lookup for $key answered $n rows"
   done
+  stop
+fi
+
+# six_check <tag> — the six index kinds over **one** table after a hard stop.
+#
+# `docs/checkpoint.md` §8.2 item 2, as a nightly assertion: one table carries a
+# fulltext, a secondary, an HNSW, a SPANN, a BMP and a PLAID index; the row
+# written after the checkpoint is covered by no chunk of any of them. Each kind
+# had a restart case of its own, and the failures this work fixed (§5.2's
+# thinning, the HNSW span, the secondary gap) were all two kinds disagreeing over
+# one table - which no per-kind test could see.
+six_check() {
+  local tag="$1" spec kind sql got
+  for spec in \
+    "fulltext|SELECT id FROM six SEARCH MATCH TEXT (body, 'delta', 10);" \
+    "hnsw|SELECT id FROM six SEARCH MATCH VECTOR (v, [9.0,9.0,9.0,9.0], 'float', 'l2', 1);" \
+    "spann|SELECT id FROM six SEARCH MATCH VECTOR (v2, [9.0,9.0,9.0,9.0], 'float', 'l2', 1);" \
+    "bmp|SELECT id FROM six SEARCH MATCH SPARSE (s, [9:1.0], 'ip', 1);" \
+    "plaid|SELECT id FROM six SEARCH MATCH TENSOR (tv, [[9.0,9.0,9.0,9.0]], 'float', 'maxsim', 'topn=1');" \
+    "secondary|SELECT id FROM six WHERE id = 4;"
+  do
+    kind="${spec%%|*}"
+    sql="${spec#*|}"
+    got=$(q "$sql")
+    [ "$got" = "4" ] ||
+      bad "$tag: $kind answered '$got' for the row written after the checkpoint"
+  done
+  echo "   $tag: six index kinds answered the uncovered row"
+}
+
+# Round 0.4: the shapes above are per kind. This one is over one table, and it
+# stops the server with no shutdown dump - the state §5.2 calls "permanently
+# thin" when a kind rebuilds nothing at open.
+say "round 0.4: six index kinds over one table, kill -9 after an unflushed row"
+if start "six-0"; then
+  run "CREATE TABLE six (id INTEGER, body VARCHAR, v EMBEDDING(FLOAT,4), \
+       v2 EMBEDDING(FLOAT,4), s SPARSE(FLOAT,10), tv TENSOR(FLOAT,4));"
+  run "INSERT INTO six VALUES \
+       (1,'alpha1',[0.0,0.0,0.0,0.0],[1.0,0.0,0.0,0.0],[1:1.0],[[1.0,0.0,0.0,0.0]]), \
+       (2,'alpha2',[0.0,0.0,0.0,0.0],[1.0,0.0,0.0,0.0],[2:1.0],[[1.0,0.0,0.0,0.0]]), \
+       (3,'alpha3',[0.0,0.0,0.0,0.0],[1.0,0.0,0.0,0.0],[3:1.0],[[1.0,0.0,0.0,0.0]]);"
+  run "CREATE INDEX six_ft ON six (body) USING FULLTEXT;"
+  run "CREATE INDEX six_sec ON six (id);"
+  run "CREATE INDEX six_h ON six (v) USING HNSW;"
+  run "CREATE INDEX six_sp ON six (v2) USING SPANN WITH \
+       (min_rows = 1, metric='l2', max_partition_size=8);"
+  run "CREATE INDEX six_b ON six (s) USING BMP;"
+  run "CREATE INDEX six_p ON six (tv) USING PLAID;"
+  # The checkpoint publishes the first three rows into every kind.
+  run "FLUSH DATA;"
+  # This row is in the WAL and the tails only: no chunk of any kind covers it.
+  run "INSERT INTO six VALUES \
+       (4,'delta',[9.0,9.0,9.0,9.0],[9.0,9.0,9.0,9.0],[9:1.0],[[9.0,9.0,9.0,9.0]]);"
+  stop
+fi
+if start "six-1"; then
+  six_check "six after kill -9"
+  # And the dump publishes it, so the recovery leaves no residue.
+  run "FLUSH DATA;"
+  six_check "six after re-dump"
   stop
 fi
 
