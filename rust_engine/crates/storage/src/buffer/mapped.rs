@@ -688,14 +688,9 @@ fn resident_totals() -> std::collections::HashMap<u64, u64> {
     let mut out: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
     // The whole `smaps` file is read once and reused for every mapping: one
     // parse, not one per mapping (a table can hold thousands).
-    #[cfg(target_os = "linux")]
-    let ranges = lin_smaps_ranges();
+    let ranges = per_mapping_rss_source();
     for (map, tables) in &snapshot {
-        let resident = resident_from_snapshot(
-            map,
-            #[cfg(target_os = "linux")]
-            ranges.as_ref(),
-        ) as u64;
+        let resident = resident_from_snapshot(map, ranges.as_ref()) as u64;
         let live: usize = tables.iter().map(|(_, count)| *count).sum();
         if live == 0 {
             continue;
@@ -730,6 +725,21 @@ fn resident_from_snapshot(map: &Mmap, ranges: Option<&Vec<(usize, usize, usize)>
     total
 }
 
+/// What `resident_from_snapshot` needs from `smaps`, per platform.
+///
+/// Linux parses the file once for the whole pass, so the pass hands the parsed
+/// ranges down. Everywhere else there is no `smaps` and the helper asks the
+/// platform directly, so the source is `()` - naming both through one function
+/// keeps the call site free of `#[cfg]`, which is not allowed in expression
+/// position.
+#[cfg(target_os = "linux")]
+fn per_mapping_rss_source() -> Option<Vec<(usize, usize, usize)>> {
+    lin_smaps_ranges()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn per_mapping_rss_source() -> () {}
+
 #[cfg(not(target_os = "linux"))]
 fn resident_from_snapshot(map: &Mmap, _unused: ()) -> usize {
     resident_of(map)
@@ -741,9 +751,12 @@ fn resident_from_snapshot(map: &Mmap, _unused: ()) -> usize {
 /// and this prefix is enough to read the one figure needed. The layout is a
 /// stable public ABI - it is what `vmmap` reads - and `repr(C)` states it rather
 /// than relying on field-order luck.
+///
+/// `Default` is written by hand: the tail is a fixed byte array so the buffer
+/// the kernel writes into is the struct's own size, and an array that long has
+/// no derived `Default`.
 #[cfg(target_os = "macos")]
 #[repr(C)]
-#[derive(Default)]
 struct ProcRegionInfo {
     pri_protection: u32,
     pri_max_protection: u32,
@@ -758,6 +771,24 @@ struct ProcRegionInfo {
     /// The rest of the kernel's struct, never read. Kept so the buffer passed to
     /// `proc_pidinfo` is at least as large as the call writes.
     _rest: [u8; 128],
+}
+
+#[cfg(target_os = "macos")]
+impl Default for ProcRegionInfo {
+    fn default() -> Self {
+        Self {
+            pri_protection: 0,
+            pri_max_protection: 0,
+            pri_inheritance: 0,
+            pri_flags: 0,
+            pri_offset: 0,
+            pri_behavior: 0,
+            pri_user_wired_count: 0,
+            pri_user_tag: 0,
+            pri_pages_resident: 0,
+            _rest: [0; 128],
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]

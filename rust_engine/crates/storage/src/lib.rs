@@ -190,11 +190,23 @@ pub fn process_rss_split() -> RssSplit {
         suspend_count: 0,
     };
     let mut count: libc::mach_msg_type_number_t = TASK_BASIC_INFO_COUNT;
+    // `libc::mach_task_self_` and the `mach_task_self()` wrapper over it are
+    // both `#[deprecated]` (pointing at the `mach2` crate - one dependency for
+    // one port), and this crate lints with `-D warnings`. Declaring the symbol
+    // directly is exactly what libc's own binding is: a `static` in libSystem.
+    // Its type is `c_uint` (`mach_port_t` is a `c_uint` alias), spelled that way
+    // because the alias itself exists only on Apple targets.
+    extern "C" {
+        static mach_task_self_: libc::c_uint;
+    }
+    // SAFETY: the port is a process-wide constant that libSystem initialises
+    // before `main`; reading it does not race with anything.
+    let port = unsafe { mach_task_self_ };
     // SAFETY: `info` is a local of the type `TASK_BASIC_INFO` writes and
     // `count` is its word count - exactly what the call expects.
     let kr = unsafe {
         libc::task_info(
-            libc::mach_task_self_,
+            port,
             TASK_BASIC_INFO,
             &mut info as *mut _ as libc::task_info_t,
             &mut count,
