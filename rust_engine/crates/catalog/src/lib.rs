@@ -2648,18 +2648,32 @@ impl Catalog {
                                 | "DISKANN"
                         );
                     let layout = if needs_columns {
+                        // `FUNC_COLUMN` names the base column a functional index
+                        // reads. Without one the target is the **expression**
+                        // (`substring(c2, 0, 5)`), which is not a column name:
+                        // filtering the read by it returned a table with no
+                        // columns, and `index_def_for` then had no base column to
+                        // resolve and answered "no C++ record" - a plain
+                        // `CREATE INDEX` failing. Not every expression carries the
+                        // option (`functional_parts` only recognises a
+                        // single-argument call, so `sqrt(c1)` is described and
+                        // `substring(c2, 0, 5)` is not), so the fallback is the
+                        // whole column list rather than the expression.
                         let target_col = meta
                             .options
                             .iter()
                             .find(|(k, _)| k.eq_ignore_ascii_case("FUNC_COLUMN"))
-                            .map(|(_, v)| v.as_str())
-                            .unwrap_or(meta.column.as_str());
-                        crate::layout::read_table_for_column(
-                            self.store.as_ref(),
-                            db_name,
-                            bare,
-                            target_col,
-                        )?
+                            .map(|(_, v)| v.as_str());
+                        let read = |col: Option<&str>| match col {
+                            Some(col) => crate::layout::read_table_for_column(
+                                self.store.as_ref(),
+                                db_name,
+                                bare,
+                                col,
+                            ),
+                            None => crate::layout::read_table(self.store.as_ref(), db_name, bare),
+                        };
+                        read(target_col)?
                     } else {
                         crate::layout::read_table_header_only(self.store.as_ref(), db_name, bare)?
                     };
