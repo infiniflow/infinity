@@ -6456,6 +6456,14 @@ impl Engine {
         let IndexFilterEvaluator::Fulltext(evaluator) = pushed.index_filter_evaluator else {
             return None;
         };
+        // A positive `threshold=` needs a BM25 score, and `LockedFulltext`
+        // supplies none (`FulltextIndex::score` defaults to 0.0), so every
+        // candidate would fail `score < threshold` and the mask would answer
+        // "nothing" with confidence. Leave threshold filters to the exact scan,
+        // which scores from the rows.
+        if evaluator.score_threshold > 0.0 {
+            return None;
+        }
         // The column's index and the tokenizer its postings were written with:
         // a column carrying two `FULLTEXT` records tokenizes each one its own
         // way, and a term looked up with the other one finds nothing.

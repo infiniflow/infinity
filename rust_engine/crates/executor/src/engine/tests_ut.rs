@@ -5775,18 +5775,52 @@ mod tests {
                 .iter()
                 .collect();
             mask.sort_unstable();
-            let mut matched = int_ids(
+            // `ROW_ID()`, not `id`: two different rows can be the same count,
+            // and this has to compare the rows themselves.
+            let mut matched: Vec<u64> = query_column(
                 &e,
-                &format!("SELECT id FROM st SEARCH MATCH TEXT ('body','{word}','topn=10');"),
+                &format!("SELECT ROW_ID() FROM st SEARCH MATCH TEXT ('body','{word}','topn=10');"),
             )
-            .await;
+            .await
+            .into_iter()
+            .map(|v| v.parse().expect("row id"))
+            .collect();
             matched.sort_unstable();
-            assert_eq!(
-                mask.len(),
-                matched.len(),
-                "mask and MATCH TEXT disagree on {word:?}"
-            );
+            assert_eq!(mask, matched, "mask and MATCH TEXT disagree on {word:?}");
         }
+    }
+
+    /// A `filter_fulltext` with a positive `threshold` must not take the mask
+    /// path: it needs a BM25 score, and the mask's provider supplies none, so
+    /// every candidate would be rejected and the filter would answer nothing.
+    #[tokio::test]
+    async fn threshold_fulltext_filter_declines_the_mask() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE th (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO th VALUES (1,'alpha beta gamma'),(2,'unrelated');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX th_ft ON th (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let schema = e.table_schema("th").unwrap();
+        let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
+        let scored = Expr::FullText(pos("body"), "alpha".into(), "threshold=0.5".into());
+        assert!(
+            e.fulltext_filter_rows("th", &scored).await.is_none(),
+            "a threshold filter must defer to the exact scan"
+        );
+
+        // The query still answers the matching row.
+        let got = ids_of(&e, "th", "filter_fulltext('body','alpha','threshold=0.5')").await;
+        assert_eq!(got, vec![1]);
     }
 
     /// The index filter answers a term from the column's postings
