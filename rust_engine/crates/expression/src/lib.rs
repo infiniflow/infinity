@@ -447,11 +447,13 @@ fn eval_binary(a: &Value, op: BinOp, b: &Value) -> Value {
             return Value::Int(v);
         }
         (Value::Int(x), Value::Int(y)) if op == BinOp::Mod => {
-            return if *y == 0 {
-                Value::Null
-            } else {
-                Value::Int(x % y)
-            }
+            // `i64::MIN % -1` overflows the remainder; the reference answers
+            // NULL (`modulo_impl.cpp:30-38`).
+            return match *y {
+                0 => Value::Null,
+                -1 => x.checked_rem(-1).map(Value::Int).unwrap_or(Value::Null),
+                _ => Value::Int(x % y),
+            };
         }
         _ => match (a.as_f64(), b.as_f64()) {
             (Some(x), Some(y)) => (x, y),
@@ -950,8 +952,10 @@ fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
             .as_f64()
             .map(|v| Value::Float(v.exp()))
             .unwrap_or(Value::Null),
+        // `abs(i64::MIN)` has no representable result; the reference answers
+        // NULL (`abs_impl.cpp:30-37`) instead of panicking on the negation.
         "ABS" => match a0() {
-            Value::Int(i) => Value::Int(i.abs()),
+            Value::Int(i) => i.checked_abs().map(Value::Int).unwrap_or(Value::Null),
             Value::Float(f) => Value::Float(f.abs()),
             _ => Value::Null,
         },
@@ -1639,5 +1643,46 @@ mod tests {
         for (i, value) in out.iter().enumerate() {
             assert_eq!(*value, EXPR_VECTOR_SIZE - i as i64);
         }
+    }
+
+    /// `abs(i64::MIN)` and `i64::MIN % -1` answer NULL, not a panic.
+    ///
+    /// Both have no representable result in `i64`; the reference returns a
+    /// failed (NULL) value (`abs_impl.cpp:30-37`, `modulo_impl.cpp:30-38`).
+    /// The port used the checked operators, so the statement panicked and
+    /// `panic_guard` turned it into an internal error.
+    #[test]
+    fn integer_overflow_edges_answer_null() {
+        let abs = Expr::Func {
+            name: "ABS".into(),
+            args: vec![Expr::Literal(Value::Int(i64::MIN))],
+        };
+        assert_eq!(abs.eval(&[]), Value::Null);
+        // An ordinary negative still works.
+        assert_eq!(
+            Expr::Func {
+                name: "ABS".into(),
+                args: vec![Expr::Literal(Value::Int(-5))]
+            }
+            .eval(&[]),
+            Value::Int(5)
+        );
+
+        let rem = Expr::Binary(
+            Box::new(Expr::Literal(Value::Int(i64::MIN))),
+            BinOp::Mod,
+            Box::new(Expr::Literal(Value::Int(-1))),
+        );
+        assert_eq!(rem.eval(&[]), Value::Null);
+        // Divide-by-zero was already NULL and stays so.
+        assert_eq!(
+            Expr::Binary(
+                Box::new(Expr::Literal(Value::Int(7))),
+                BinOp::Mod,
+                Box::new(Expr::Literal(Value::Int(0)))
+            )
+            .eval(&[]),
+            Value::Null
+        );
     }
 }
