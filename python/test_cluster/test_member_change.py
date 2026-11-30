@@ -13,7 +13,6 @@ from infinity_cluster import InfinityCluster
 from util import RtnThread
 
 
-# FIXME: when running multiple times without clear_instance, this test case will fail.
 def test_cluster_leader_follower_change(cluster: InfinityCluster):
     """
     n1 : leader
@@ -34,6 +33,11 @@ def test_cluster_leader_follower_change(cluster: InfinityCluster):
         cluster.set_follower("node2")
         node1_client = cluster.client("node1")
         node2_client = cluster.client("node2")
+        # Build the baseline from an empty `default_db`: `do_some_operations`
+        # creates `test_data` with `ConflictType.Ignore` and appends its rows
+        # to the state it was given, so a table left by an earlier run (this
+        # test does not drop it) doubled the expected rows.
+        clear_instance(instance_state(), node1_client)
         leader_state = instance_state(node1_client)
 
         res = node1_client.show_node("node1")
