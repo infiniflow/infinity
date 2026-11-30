@@ -29,13 +29,64 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  duplicate_gate:
+    name: duplicate_gate
+    # A push to main whose tree is identical to the merged pull request's tree
+    # is the same content the PR CI already validated; running the full matrix
+    # again costs hours. Deciding in its own job matters: `gh run cancel` is
+    # asynchronous, so a step that requests cancellation keeps running and the
+    # rest of the workflow with it. With the decision published as an output,
+    # every later job is skipped by `needs` instead.
+    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: write
+      pull-requests: read
+    outputs:
+      skip: ${{ steps.compare.outputs.skip }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          fetch-tags: false
+
+      - name: Compare against the merged pull request
+        id: compare
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          HEAD=$(git rev-parse HEAD)
+          PR_NUMBER=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD}/pulls" --jq '.[0].number' 2>/dev/null || true)
+          echo "HEAD=${HEAD}"
+          echo "PR_NUMBER=${PR_NUMBER}"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          if [[ -n "${PR_NUMBER}" && "${PR_NUMBER}" != "null" ]]; then
+            MERGE_COMMIT=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" -q .merge_commit_sha 2>/dev/null || true)
+            PR_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${MERGE_COMMIT}" -q .tree.sha 2>/dev/null || true)
+            HEAD_SHA=$(git rev-parse HEAD^{tree})
+            echo "PR #${PR_NUMBER} merge commit content hash: ${PR_SHA}"
+            echo "Pushed workspace content hash: ${HEAD_SHA}"
+            if [[ -n "${MERGE_COMMIT}" && -n "${PR_SHA}" && "${HEAD_SHA}" == "${PR_SHA}" ]]; then
+              echo "skip=true" >> "$GITHUB_OUTPUT"
+              echo "::notice::Skipping the run: this push has the same tree as PR #${PR_NUMBER}."
+            fi
+          fi
+
   code_static_check:
     name: code_static_check
-    # Every job below `needs:` this one, so a label requirement here skipped
-    # the entire workflow on a PR that did not carry `ci` — and nothing adds
-    # that label automatically (the PR Assistant applies `pr-<type>` from the
-    # title instead). Gate on draft state only.
-    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
+    needs: duplicate_gate
+    # Draft pull requests are the only ones that skip this job. It used to also
+    # require a `ci` label, and since every other job `needs:` this one, a PR
+    # without the label skipped the whole workflow; nothing applies that label
+    # (the PR Assistant derives `pr-<type>` from the title).
+    # `!cancelled()` is required because `needs` alone skips this job whenever
+    # the gate job is skipped (which is every pull request), and because a
+    # failure inside the comparison must default to running CI rather than to
+    # silently skipping it.
+    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -56,35 +107,6 @@ jobs:
           fetch-depth: 0
           fetch-tags: false
           submodules: recursive
-
-      - name: Check workflow duplication
-        # When a pushed commit on main is byte-for-byte identical to the merged PR's
-        # content, cancel the whole run to skip the redundant post-merge CI.
-        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          HEAD=$(git rev-parse HEAD)
-          PR_NUMBER=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD}/pulls" --jq '.[0].number' 2>/dev/null || true)
-          echo "HEAD=${HEAD}"
-          echo "PR_NUMBER=${PR_NUMBER}"
-          if [[ -n "${PR_NUMBER}" && "${PR_NUMBER}" != "null" ]]; then
-            MERGE_COMMIT=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" -q .merge_commit_sha 2>/dev/null || true)
-            PR_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${MERGE_COMMIT}" -q .tree.sha 2>/dev/null || true)
-            HEAD_SHA=$(git rev-parse HEAD^{tree})
-            echo "PR #${PR_NUMBER} merge commit content hash: ${PR_SHA}"
-            echo "Pushed workspace content hash: ${HEAD_SHA}"
-            if [[ -n "${MERGE_COMMIT}" && -n "${PR_SHA}" && "${HEAD_SHA}" == "${PR_SHA}" ]]; then
-              echo "Cancel myself since the workspace content hash is the same with PR #${PR_NUMBER} merged. See ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} for details."
-              if gh run cancel "${GITHUB_RUN_ID}"; then
-                echo "Cancellation requested; this run will be terminated by GitHub."
-                exit 0
-              else
-                echo "gh run cancel denied (need actions: write); running main CI."
-              fi
-            fi
-          fi
-          echo "No duplicate detected; running main CI."
 
       - name: Static check with Ruff
         uses: astral-sh/ruff-action@v3

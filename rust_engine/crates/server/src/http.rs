@@ -2185,12 +2185,21 @@ pub async fn route(
                 .map(|n| format!("\"{}\"", json_escape(n)))
                 .collect::<Vec<_>>()
                 .join(",");
-            // The reference's `ListTableIndexesHandler` answers
-            // `{"indexes": [{"index_name": …}]}`; `index_names` is the flat
-            // form the older clients read.
-            let objs = names
+            // The reference's `ListTableIndexesHandler` fills `index_name`,
+            // `index_type` and `index_column_names`; the list route used to
+            // emit only the first, which left the GUI's Indexes page with two
+            // blank columns.
+            let metas = engine.catalog().indexes_of_table(&full).unwrap_or_default();
+            let objs = metas
                 .iter()
-                .map(|n| format!("{{\"index_name\":\"{}\"}}", json_escape(n)))
+                .map(|i| {
+                    format!(
+                        "{{\"index_name\":\"{}\",\"index_type\":\"{}\",\"index_column_names\":\"{}\"}}",
+                        json_escape(&i.name),
+                        json_escape(&i.index_type),
+                        json_escape(&i.column)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(",");
             (
@@ -4730,6 +4739,39 @@ mod tests {
     /// A REST export must honour the `columns` projection the SDK sends: the
     /// Thrift `Export` path forwards the same list as a `COLUMNS` option, but
     /// the REST route used to ignore the field and write every column.
+    /// The GUI's Indexes page renders `index_type` and `index_column_names`
+    /// from the list route; the route used to answer only `index_name`.
+    #[tokio::test]
+    async fn rest_index_list_reports_type_and_columns() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let peer = leader();
+        engine
+            .execute(
+                "CREATE TABLE idx (c1 INT, c2 VARCHAR); \
+                 CREATE INDEX idx_c1 ON idx (c1) USING SECONDARY;",
+            )
+            .await
+            .unwrap();
+
+        let (status, body) = route(
+            &engine,
+            &peer,
+            "GET",
+            "/databases/default_db/tables/idx/indexes",
+            "",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"index_name\":\"idx_c1\""), "{body}");
+        assert!(body.contains("\"index_type\":\"SECONDARY\""), "{body}");
+        assert!(body.contains("\"index_column_names\":\"c1\""), "{body}");
+    }
+
     #[tokio::test]
     async fn rest_export_honours_the_columns_projection() {
         let dir = tempdir().unwrap();
