@@ -3153,6 +3153,16 @@ impl Engine {
                     // `AggFunc` is not re-exported; the debug name is stable.
                     if format!("{:?}", a.func) == "Count" && a.args.is_empty() && !a.distinct {
                         if let Some(t) = from.as_ref() {
+                            // `row_count` answers 0 for a table the catalog does
+                            // not know, which made `SELECT count(*) FROM typo`
+                            // indistinguishable from an empty table. The
+                            // reference reports the missing table (3022), so
+                            // check it before taking the shortcut.
+                            if !self.table_exists(t) {
+                                // The `table '<name>' does not exist` spelling
+                                // is the one `Error::status_code` maps to 3022.
+                                return Err(Error::Invalid(format!("table '{t}' does not exist")));
+                            }
                             let n = self.row_count(t)?;
                             let name = aliases
                                 .first()
