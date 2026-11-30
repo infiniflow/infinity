@@ -77,21 +77,23 @@ curl --request GET \
      --header "content-type: application/json" \
      --data '{"output": ["*"], "filter": "(score > 80.0) and (score <= 90.0)"}'
 
-## Query rows with fulltext filter: filter_fulltext('uuid', 'UUID-2-1 UUID-2-3')
+## Query rows with fulltext filter. `filter_fulltext` takes SQL string
+## literals, so the arguments are single-quoted inside the SQL string and the
+## double quotes here are only JSON escaping.
 echo -e "\n-- Query rows with fulltext filter: filter_fulltext('uuid', 'UUID-2-1 UUID-2-3')"
 curl --request GET \
      --url http://localhost:23820/databases/default_db/tables/my_table/docs \
      --header "accept: application/json" \
      --header "content-type: application/json" \
-     --data "$(printf '{"output": ["*"], "filter": "filter_fulltext(\\"uuid\\", \\"UUID-2-1 UUID-2-3\\")"}')"
+     --data '{"output": ["*"], "filter": "filter_fulltext('"'"'uuid'"'"', '"'"'UUID-2-1 UUID-2-3'"'"')"}'
 
-## Query rows with combined filter: score > 80.0 and score <= 90.0 and filter_fulltext('uuid', 'UUID-2-1 UUID-2-3')
+## Combined filter: an ordinary predicate AND the fulltext filter.
 echo -e "\n-- Query rows with combined filter: score > 80.0 and score <= 90.0 and filter_fulltext('uuid', 'UUID-2-1 UUID-2-3')"
 curl --request GET \
      --url http://localhost:23820/databases/default_db/tables/my_table/docs \
      --header "accept: application/json" \
      --header "content-type: application/json" \
-     --data "$(printf '{"output": ["*"], "filter": "(score > 80.0) and (score <= 90.0) and filter_fulltext(\\"uuid\\", \\"UUID-2-1 UUID-2-3\\")"}')"
+     --data '{"output": ["*"], "filter": "(score > 80.0) and (score <= 90.0) and filter_fulltext('"'"'uuid'"'"', '"'"'UUID-2-1 UUID-2-3'"'"')"}'
 
 ## Drop table 'my_table'
 echo -e "\n-- Drop table my_table"

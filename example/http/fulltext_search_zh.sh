@@ -61,7 +61,7 @@ curl --request POST \
          "fields": ["body"],
          "index": {
              "type": "fulltext",
-             "params": {"analyzer": "chinese"}
+             "analyzer": "chinese"
          }
      }'
 

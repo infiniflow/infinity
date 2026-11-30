@@ -60,8 +60,10 @@ curl --request POST \
          "create_option": "error",
          "fields": ["vec"],
          "index": {
-             "type": "HNSW",
-             "params": {"m": "16", "ef_construction": "200", "metric": "l2"}
+             "type": "Hnsw",
+             "M": "16",
+             "ef_construction": "200",
+             "metric": "l2"
          }
      }'
 echo ""
