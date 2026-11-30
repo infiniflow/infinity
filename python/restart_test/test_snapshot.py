@@ -238,16 +238,22 @@ class TestSnapshot:
                         print(f"Insert error: {e}")
                         break
 
+            rows_at_snapshot = []
+
             def snapshot_func(db_obj):
                 nonlocal stop_insert
                 time.sleep(1)  # Let some inserts happen first
                 try:
+                    count_df, _ = table_obj.output(["count(*)"]).to_df()
+                    rows_at_snapshot.append(int(count_df.iloc[0, 0]))
                     res = db_obj.create_table_snapshot(
                         "concurrent_snap", "test_snapshot_concurrent"
                     )
+                    if res.error_code != infinity.ErrorCode.OK:
+                        raise RuntimeError(
+                            f"snapshot creation failed: {res.error_code} {res.error_msg}"
+                        )
                     print(f"Snapshot creation result: {res.error_code}")
-                except Exception as e:
-                    print(f"Snapshot error: {e}")
                 finally:
                     stop_insert = True
 
@@ -264,6 +270,12 @@ class TestSnapshot:
             # Wait for operations to complete
             time.sleep(2)
 
+            # Record how many rows the snapshot covered: part2 must restore
+            # exactly this many, so the count has to be observed before the
+            # process restarts.
+            assert rows_at_snapshot, "snapshot creation did not run"
+            self._rows_at_concurrent_snapshot = rows_at_snapshot[0]
+
         part1()
 
         # Phase 2: Restart and verify snapshot
@@ -274,29 +286,36 @@ class TestSnapshot:
             time.sleep(3)
             db_obj = infinity_obj.get_database("default_db")
 
-            # Check if snapshot was created successfully
             snapshots_res = infinity_obj.list_snapshots()
-            if snapshots_res.error_code == infinity.ErrorCode.OK:
-                snapshot_names = [s.name for s in snapshots_res.snapshots]
-                if "concurrent_snap" in snapshot_names:
-                    # Try to restore from snapshot
-                    try:
-                        db_obj.drop_table(
-                            "test_snapshot_concurrent", ConflictType.Ignore
-                        )
-                        res = db_obj.restore_table_snapshot("concurrent_snap")
-                        if res.error_code == infinity.ErrorCode.OK:
-                            restored_table = db_obj.get_table(
-                                "test_snapshot_concurrent"
-                            )
-                            data_dict, _, _ = restored_table.output(
-                                ["count(*)"]
-                            ).to_result()
-                            print(
-                                f"Restored table has {data_dict['count(star)'][0]} rows"
-                            )
-                    except Exception as e:
-                        print(f"Restore error: {e}")
+            assert snapshots_res.error_code == infinity.ErrorCode.OK
+            snapshot_names = [s.name for s in snapshots_res.snapshots]
+            assert "concurrent_snap" in snapshot_names, (
+                f"snapshot made during concurrent inserts is missing: {snapshot_names}"
+            )
+
+            # Restoring must reproduce exactly the rows the snapshot saw, and
+            # the concurrent inserts must not have been silently absorbed.
+            db_obj.drop_table("test_snapshot_concurrent", ConflictType.Ignore)
+            res = db_obj.restore_table_snapshot("concurrent_snap")
+            assert res.error_code == infinity.ErrorCode.OK, (
+                f"restore failed: {res.error_code} {res.error_msg}"
+            )
+            restored_table = db_obj.get_table("test_snapshot_concurrent")
+            count_df, _ = restored_table.output(["count(*)"]).to_df()
+            restored_rows = int(count_df.iloc[0, 0])
+            assert restored_rows == self._rows_at_concurrent_snapshot, (
+                f"restored {restored_rows} rows, snapshot saw "
+                f"{self._rows_at_concurrent_snapshot}"
+            )
+            # The pre-snapshot rows must be readable through the full-text
+            # index the table carried into the snapshot. (The match is on a
+            # tokenized column, so `data_1` also matches `concurrent_data_1x`;
+            # what matters is that the original rows are among the hits.)
+            matched, _ = (
+                restored_table.output(["c1"]).match_text("c2", "data_1", 10).to_df()
+            )
+            hits = matched["c1"].to_list()
+            assert 1 in hits and 2 in hits, f"full-text hits after restore: {hits}"
 
             # Clean up
             try:
@@ -649,6 +668,10 @@ class TestSnapshot:
                     res = db_obj.create_table_snapshot(
                         "interrupted_snap", "test_snapshot_interrupted"
                     )
+                    if res.error_code != infinity.ErrorCode.OK:
+                        raise RuntimeError(
+                            f"snapshot creation failed: {res.error_code} {res.error_msg}"
+                        )
                     snapshot_completed = True
                     print(f"Snapshot creation completed: {res.error_code}")
                 except Exception as e:
@@ -669,9 +692,13 @@ class TestSnapshot:
             # Wait for snapshot thread to finish (it should fail)
             snapshot_thread.join(timeout=5)
 
-            print(f"Snapshot completed: {snapshot_completed}")
-            if snapshot_error:
-                print(f"Snapshot error: {snapshot_error}")
+            # The call must end in exactly one of two coherent states: it
+            # succeeded before the kill landed, or it failed with an error.
+            # A silent "neither" would mean the thread never observed either.
+            assert snapshot_completed != (snapshot_error is not None), (
+                f"coherent outcome expected: completed={snapshot_completed}, "
+                f"error={snapshot_error!r}"
+            )
 
         part1()
 
@@ -683,37 +710,37 @@ class TestSnapshot:
             time.sleep(3)
             db_obj = infinity_obj.get_database("default_db")
 
-            # Check if table still exists
-            try:
-                table_obj = db_obj.get_table("test_snapshot_interrupted")
-                data_dict, _, _ = table_obj.output(["count(*)"]).to_result()
-                print(f"Table still exists with {data_dict['count(star)'][0]} rows")
-            except Exception as e:
-                print(f"Table not found: {e}")
+            # The interrupted snapshot must not have corrupted the table: it
+            # survived the restart with all three rows, and still answers a
+            # full scan.
+            table_obj = db_obj.get_table("test_snapshot_interrupted")
+            count_df, _ = table_obj.output(["count(*)"]).to_df()
+            assert int(count_df.iloc[0, 0]) == 3, "rows lost across the restart"
+            rows, _ = table_obj.output(["c1", "c2"]).to_df()
+            assert sorted(rows["c1"].to_list()) == [1, 2, 3]
 
-            # Check if snapshot was created (should be partial or failed)
+            # Either the snapshot is absent (creation was interrupted) or, if
+            # it is listed, it must restore successfully — a listed snapshot
+            # that cannot be restored is a defect either way.
             snapshots_res = infinity_obj.list_snapshots()
-            if snapshots_res.error_code == infinity.ErrorCode.OK:
-                snapshot_names = [s.name for s in snapshots_res.snapshots]
-                print(f"Available snapshots: {snapshot_names}")
-
-                if "interrupted_snap" in snapshot_names:
-                    print("Snapshot was created despite interruption")
-                    # Try to restore from the interrupted snapshot
-                    try:
-                        res = db_obj.restore_table_snapshot("interrupted_snap")
-                        print(f"Restore result: {res.error_code}")
-                    except Exception as e:
-                        print(f"Restore failed: {e}")
-                else:
-                    print("Snapshot was not created due to interruption")
+            assert snapshots_res.error_code == infinity.ErrorCode.OK
+            snapshot_names = [s.name for s in snapshots_res.snapshots]
+            if "interrupted_snap" in snapshot_names:
+                db_obj.drop_table("test_snapshot_interrupted", ConflictType.Ignore)
+                res = db_obj.restore_table_snapshot("interrupted_snap")
+                assert res.error_code == infinity.ErrorCode.OK, (
+                    f"listed snapshot failed to restore: {res.error_code}"
+                )
+                restored, _ = (
+                    db_obj.get_table("test_snapshot_interrupted")
+                    .output(["count(*)"])
+                    .to_df()
+                )
+                assert int(restored.iloc[0, 0]) == 3
 
             # Clean up
-            try:
-                infinity_obj.drop_snapshot("interrupted_snap")
-                db_obj.drop_table("test_snapshot_interrupted", ConflictType.Ignore)
-            except Exception:
-                pass
+            infinity_obj.drop_snapshot("interrupted_snap")
+            db_obj.drop_table("test_snapshot_interrupted", ConflictType.Ignore)
 
         part2()
 
