@@ -22677,4 +22677,117 @@ mod tests {
             "each statement must spend exactly one id (before={before}, after={after})"
         );
     }
+
+    /// A statement that fails still ends its statement scope.
+    ///
+    /// `execute_statements` used `?` on the statement result, which returned
+    /// before `end_statement`. `execute_stmt_retrying` takes the pending id
+    /// before it begins its transaction, so today the leftover is overwritten
+    /// by the next statement rather than reused; the assertion pins the
+    /// one-id-per-statement rule anyway, so a future change to *when* the id is
+    /// consumed cannot silently reintroduce the leak.
+    #[tokio::test]
+    async fn a_failed_statement_does_not_leak_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE leak (c1 INT);").await.unwrap();
+
+        let id = |e: &std::sync::Arc<Engine>| -> u64 {
+            let out = e
+                .show_variable("next_transaction_id", crate::variables::SetScope::Global)
+                .unwrap();
+            let QueryResult::Rows { rows, .. } = out else {
+                panic!("next_transaction_id must return a row");
+            };
+            rows.rows()[0][0].to_slt_string().parse().unwrap()
+        };
+
+        let before = id(&e);
+        // Two statements that cannot succeed, then two that do.
+        assert!(e.execute("INSERT INTO nope VALUES (1)").await.is_err());
+        assert!(e.execute("SELECT * FROM nope").await.is_err());
+        e.execute("INSERT INTO leak VALUES (1)").await.unwrap();
+        e.execute("INSERT INTO leak VALUES (2)").await.unwrap();
+        let after = id(&e);
+        assert_eq!(
+            after - before,
+            4,
+            "every statement spends one id, failed or not \
+             (before={before}, after={after})"
+        );
+    }
+
+    /// The same rule for a caller that opens **no** scope of its own: the REST
+    /// `/query` route and REST UPDATE/DELETE go straight to `execute_parsed`,
+    /// so the id must survive the task hop there too. Before the scope moved
+    /// into `execute_statements`, `ensure_statement_id` fell back to the
+    /// thread-local slot; under concurrency the statement resumes on a worker
+    /// that never saw it and the write spends a second id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_generic_entry_statement_spends_one_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE gid (c1 INT);").await.unwrap();
+
+        let id = |e: &std::sync::Arc<Engine>| -> u64 {
+            let out = e
+                .show_variable("next_transaction_id", crate::variables::SetScope::Global)
+                .unwrap();
+            let QueryResult::Rows { rows, .. } = out else {
+                panic!("next_transaction_id must return a row");
+            };
+            rows.rows()[0][0].to_slt_string().parse().unwrap()
+        };
+
+        // Statements that take an id and statements that read it must not
+        // share a slot. With the thread-local fallback two tasks that happened
+        // to run on one worker in sequence saw each other's leftover value —
+        // the second reused the first's id — so the total is checked across
+        // interleaved writers *and* readers.
+        const STATEMENTS: u64 = 40;
+        let before = id(&e);
+        let mut handles = Vec::new();
+        for _ in 0..STATEMENTS {
+            let engine = std::sync::Arc::clone(&e);
+            handles.push(tokio::spawn(async move {
+                // Deliberately no `with_pending_txn` here: this is the path a
+                // REST write takes. Concurrent tasks on four workers make the
+                // suspend/resume hop happen, which is what a thread-local slot
+                // cannot survive.
+                engine
+                    .execute_parsed(
+                        vec![parser::Statement::Insert {
+                            table: "gid".into(),
+                            columns: None,
+                            rows: vec![vec![parser::Literal::Int(1)]],
+                        }],
+                        "INSERT INTO gid VALUES (1)",
+                    )
+                    .await
+                    .unwrap();
+                // A read statement between two writes: it must not inherit
+                // the writer's id either.
+                engine.execute("SELECT count(*) FROM gid").await.unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let after = id(&e);
+        // Two statements per iteration: the INSERT and the SELECT.
+        assert_eq!(
+            after - before,
+            2 * STATEMENTS,
+            "each generic-entry statement must spend exactly one id \
+             (before={before}, after={after})"
+        );
+    }
 }

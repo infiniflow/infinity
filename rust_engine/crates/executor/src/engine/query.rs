@@ -524,6 +524,23 @@ impl Engine {
         stmts: Vec<Statement>,
         text: &str,
     ) -> Result<Vec<QueryResult>> {
+        // Every front end reaches this method, so the statement scope belongs
+        // here rather than only at the Thrift handler and the REST insert: the
+        // REST `/query` route and the REST UPDATE/DELETE go straight to
+        // `execute_parsed`, and `ensure_statement_id` below would take the id
+        // through the thread-local fallback. A statement suspends on the WAL
+        // and the allocator and resumes on another worker, where a thread-local
+        // no longer holds the value — the write then spends a second id. The
+        // scope keeps it on the task, so a caller that already opened one (the
+        // Thrift handler, the REST insert) simply nests.
+        Self::with_pending_txn(self.execute_statements_scoped(stmts, text)).await
+    }
+
+    async fn execute_statements_scoped(
+        &self,
+        stmts: Vec<Statement>,
+        text: &str,
+    ) -> Result<Vec<QueryResult>> {
         #[cfg(feature = "testing")]
         crate::panic_guard::inject_statement_panic(&self.armed_panic);
         let mut out = Vec::new();
@@ -612,14 +629,20 @@ impl Engine {
                 self.result_cache.lock().unwrap().clear();
                 self.plan_cache.clear();
             }
-            out.push(self.execute_stmt_retrying(&qualified, text).await?);
+            // `end_statement` has to run even when the statement fails: a `?`
+            // here returned before it, leaving the id in the slot, and the next
+            // statement on the same task reused it instead of spending its own.
+            // Two failed statements then two successful ones spent two ids for
+            // four statements (RF-001's mechanism, via the fallback slot).
+            let result = self.execute_stmt_retrying(&qualified, text).await;
+            self.txn.end_statement();
+            out.push(result?);
             // No per-statement durability step: the reference's commit appends
             // its frame with `ofs_.write` (userspace, no fsync,
             // `wal_manager_impl.cpp:311`) and writes the catalog with
             // `disableWAL` (`kv_store_impl.cpp:311`). What a crash keeps is
             // therefore decided by the checkpoint, not by the commit — see
             // `Engine::flush_storage`.
-            self.txn.end_statement();
         }
         Ok(out)
     }
