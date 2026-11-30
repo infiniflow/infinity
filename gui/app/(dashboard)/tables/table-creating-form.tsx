@@ -61,8 +61,11 @@ export function TableCreatingForm({ databaseName, hide }: IProps) {
   });
 
   async function onSubmit(data: z.infer<typeof FormSchema>) {
+    // One field per line. Splitting on commas as well broke a legal type such
+    // as `vec vector,4,float` into three fields and rejected the form before a
+    // request was ever sent.
     const fields = data.fields
-      .split(/[\n,]/)
+      .split('\n')
       .map((line) => line.trim())
       .filter((line) => line.length > 0)
       .map((line) => {
