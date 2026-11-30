@@ -23,13 +23,13 @@ import sys
 PYTHON_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
-def _run(relative_path: str, test_file: str) -> int:
+def _run(relative_path: str, test_file: str, extra_args: tuple[str, ...] = ()) -> int:
     cwd = os.path.join(PYTHON_DIR, relative_path)
-    print(f"$ cd {cwd} && python3 -m pytest -m 'not complex and not slow' {test_file}")
-    return subprocess.call(
-        [sys.executable, "-m", "pytest", "-m", "not complex and not slow", test_file],
-        cwd=cwd,
-    )
+    mark = "not complex and not slow"
+    args = [sys.executable, "-m", "pytest", "-m", mark, test_file, *extra_args]
+    shown = " ".join(f"'{a}'" if " " in a else a for a in args[1:])
+    print(f"$ cd {cwd} && {shown}")
+    return subprocess.call(args, cwd=cwd)
 
 
 def run_sdk() -> int:
@@ -38,8 +38,10 @@ def run_sdk() -> int:
 
 def run_http() -> int:
     # The HTTP transport is exercised by the same `test_pysdk` cases with
-    # `--http`; there is no separate `test_http_api` directory.
-    return _run("test_pysdk", "test_update.py")
+    # `--http`; there is no separate `test_http_api` directory. Without the
+    # flag the lane re-ran the Thrift path, so an HTTP-only regression stayed
+    # green.
+    return _run("test_pysdk", "test_update.py", ("--http",))
 
 
 if __name__ == "__main__":
