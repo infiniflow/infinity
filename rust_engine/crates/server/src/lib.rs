@@ -1879,7 +1879,12 @@ async fn dispatch_arm(
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
                 read_table_args(&mut ip)?
             };
-            let _ = (sid, &db);
+            // The request names its database; the handler used to ignore it and
+            // resolve the bare table against the session's current database, so
+            // a request for another database answered that database's same-named
+            // table and still reported success.
+            let _ = sid;
+            let table = qualify(&db, &table);
             // Same reason as `ListDatabase`: the segment layer is a catalog
             // read.
             let rows = match engine {
@@ -1899,7 +1904,8 @@ async fn dispatch_arm(
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
                 read_block_args(&mut ip)?
             };
-            let _ = (sid, &db);
+            let _ = sid;
+            let table = qualify(&db, &table);
             // Same reason as `ListDatabase`.
             let rows = match engine {
                 Some(e) => {
@@ -2064,7 +2070,12 @@ async fn dispatch_arm(
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
                 read_string_request(&mut ip)?
             };
-            let table = fields.get(&2).cloned().unwrap_or_default();
+            // `ListIndexRequest { 1: db_name, 2: table_name, ... }`: the
+            // database has to name the table, or a bare name resolved against
+            // the session's database and listed another database's indexes for
+            // the same table name.
+            let db = fields.get(&1).cloned().unwrap_or_default();
+            let table = qualify(&db, &fields.get(&2).cloned().unwrap_or_default());
             // Same reason as `ListDatabase`: both branches walk the catalog
             // store, and an empty table walks all of it.
             let listed = match engine {
