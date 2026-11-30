@@ -134,7 +134,7 @@ fn chain_interval(engine: &Engine, key: &str, default: std::time::Duration) -> s
         .lock()
         .unwrap()
         .get(key)
-        .and_then(interval_secs)
+        .and_then(|value| interval_secs(value))
         .map_or(default, std::time::Duration::from_secs)
 }
 
