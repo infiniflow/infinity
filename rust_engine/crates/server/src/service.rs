@@ -38,7 +38,7 @@ use volo_thrift::{ApplicationException, ApplicationExceptionKind, ServerError};
 
 use crate::peer::PeerManager;
 use crate::volo_gen::infinity as vg;
-use crate::{dispatch_arm, ArmResponse, ColumnDefWire, PhysicalWire};
+use crate::{dispatch_arm, ArmResponse, ColumnDefWire, LiveSession, PhysicalWire};
 
 /// A protocol-level failure: the SDK turns message type 3 into an
 /// `InfinityException` and does not retry (plan §6.4).
@@ -70,7 +70,7 @@ fn application(msg: impl Into<String>) -> ServerError {
 /// exists to bound threads.
 pub struct Service {
     engine: Option<Arc<Engine>>,
-    sessions: Arc<std::sync::RwLock<HashMap<i64, i64>>>,
+    sessions: Arc<std::sync::RwLock<HashMap<i64, LiveSession>>>,
     next_session: Arc<AtomicI64>,
     peer: Arc<PeerManager>,
 }
@@ -78,7 +78,7 @@ pub struct Service {
 impl Service {
     pub fn new(
         engine: Option<Arc<Engine>>,
-        sessions: Arc<std::sync::RwLock<HashMap<i64, i64>>>,
+        sessions: Arc<std::sync::RwLock<HashMap<i64, LiveSession>>>,
         next_session: Arc<AtomicI64>,
         peer: Arc<PeerManager>,
     ) -> Self {
@@ -132,6 +132,13 @@ impl Service {
             if !matches!(name, "Connect" | "Disconnect") {
                 if let Some(eng) = engine.as_ref() {
                     eng.begin_statement();
+                }
+                // Touch the session so an idle-but-live client is not reaped
+                // by the next `Connect` (see `SESSION_TTL_MS`).
+                if sid != 0 {
+                    if let Some(live) = sessions.write().unwrap().get_mut(&sid) {
+                        live.last_active_ms = crate::now_ms();
+                    }
                 }
             }
             // The statement runs in the client's session, so `USE` and

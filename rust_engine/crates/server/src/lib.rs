@@ -396,10 +396,46 @@ fn remove_socket_owned_by(path: &std::path::Path, ino: Option<u64>) {
     }
 }
 
+/// One open session: the client's protocol version and when it last spoke.
+///
+/// The timestamp exists so a session whose client vanished without
+/// `Disconnect` can be reaped. `volo` runs each connection as a task and gives
+/// the handler no end-of-connection hook, so there is no other place to release
+/// the entry.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveSession {
+    pub client_version: i64,
+    pub last_active_ms: u64,
+}
+
+/// How long a session may stay silent before a new connection reaps it.
+///
+/// Generous: the reference's SDKs poll `SHOW` variables on a schedule, and a
+/// reaped session answers `SessionNotFound`, so the window has to be far longer
+/// than any client's idle gap.
+pub const SESSION_TTL_MS: u64 = 30 * 60 * 1000;
+
+/// Drops every session that has been silent past [`SESSION_TTL_MS`].
+///
+/// `volo` runs one task per connection and the handler gets no end-of-connection
+/// callback, so a client that vanishes without `Disconnect` would otherwise keep
+/// its entry — and the engine-side session — for the process's lifetime.
+fn reap_idle_sessions(open: &mut HashMap<i64, LiveSession>, now: u64) {
+    open.retain(|_, live| now.saturating_sub(live.last_active_ms) < SESSION_TTL_MS);
+}
+
+/// Milliseconds since the local epoch, saturating at 0.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// A minimal TCP server that handles one `Connect` per connection.
 pub struct Server {
     listen: Listen,
-    sessions: Arc<RwLock<HashMap<i64, i64>>>,
+    sessions: Arc<RwLock<HashMap<i64, LiveSession>>>,
     next_session: Arc<AtomicI64>,
     engine: Option<Arc<Engine>>,
     /// The cluster state: this node's `NodeInfo`, the peer registry, the peer
@@ -699,7 +735,7 @@ async fn dispatch_arm(
     name: &str,
     mut reader: &[u8],
     engine: Option<Arc<Engine>>,
-    sessions: &RwLock<HashMap<i64, i64>>,
+    sessions: &RwLock<HashMap<i64, LiveSession>>,
     next_session: &AtomicI64,
     peer: &PeerManager,
     // Kept for symmetry with the session-scoped call site: the scope itself is
@@ -723,7 +759,21 @@ async fn dispatch_arm(
             };
             let resp = handshake(cv, sid);
             if resp.error_code == OK {
-                sessions.write().unwrap().insert(sid, cv);
+                let now = now_ms();
+                let mut open = sessions.write().unwrap();
+                reap_idle_sessions(&mut open, now);
+                // A client that dropped without `Disconnect` leaves its session
+                // behind; `volo` gives the handler no hook for the connection's
+                // end. Reap the ones that have been silent past the TTL here, so
+                // the table is bounded by *live* clients rather than by every
+                // client that ever connected.
+                open.insert(
+                    sid,
+                    LiveSession {
+                        client_version: cv,
+                        last_active_ms: now,
+                    },
+                );
             }
             Ok(ArmResponse::Common(resp))
         }
@@ -10180,5 +10230,33 @@ mod tests {
         // A whole float keeps its fractional part too, so it is a float literal.
         assert_eq!(ValueLit::Float(1.0).to_sql(), "1.0");
         assert_eq!(ValueLit::Float(1.5).to_sql(), "1.5");
+    }
+
+    /// A session whose client vanished is reaped; a live one is not.
+    ///
+    /// `volo` gives the handler no end-of-connection hook, so without this the
+    /// table grows with every client that ever connected — and each entry also
+    /// pins the engine-side session.
+    #[test]
+    fn idle_sessions_are_reaped() {
+        let mut open: HashMap<i64, LiveSession> = HashMap::new();
+        open.insert(
+            1,
+            LiveSession {
+                client_version: 1,
+                last_active_ms: 1_000,
+            },
+        );
+        open.insert(
+            2,
+            LiveSession {
+                client_version: 1,
+                last_active_ms: 1_000 + SESSION_TTL_MS + 1,
+            },
+        );
+        // At a moment after session 1 expired but while session 2 is fresh.
+        reap_idle_sessions(&mut open, 1_000 + SESSION_TTL_MS);
+        assert!(!open.contains_key(&1), "the silent session must be dropped");
+        assert!(open.contains_key(&2), "the live session must stay");
     }
 }
