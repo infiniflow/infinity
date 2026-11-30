@@ -2038,7 +2038,11 @@ func parseSliceConstantValue(rv reflect.Value, expr *thriftapi.ConstantExpr) (*t
 			case float32:
 				// ok
 			case int, int8, int16, int32, int64:
-				// ok, but will be handled as IntegerArray
+				// An integer element: a valid element, but the array is not
+				// all-float. Leaving `allFloat` true here made
+				// `[]interface{}{1,2,3}` take the DoubleArray branch, which
+				// only reads float32/float64 and so produced `[0,0,0]`.
+				allFloat = false
 			case nil:
 				// ok, null
 			default:

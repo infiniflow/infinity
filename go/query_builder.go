@@ -199,7 +199,10 @@ func (qb *QueryBuilder) MatchDense(
 	var knnOptParams []*thriftapi.InitParameter
 	var optionalFilter *thriftapi.ParsedExpr
 	if knnParams != nil {
-		optionalFilter = getSearchOptionalFilterFromOptParams(knnParams)
+		var err error
+		if optionalFilter, err = getSearchOptionalFilterFromOptParams(knnParams); err != nil {
+			return nil, err
+		}
 		for k, v := range knnParams {
 			if strings.ToLower(k) == "filter" {
 				continue
@@ -304,7 +307,10 @@ func (qb *QueryBuilder) handleFDEMatchDense(
 	var knnOptParams []*thriftapi.InitParameter
 	var optionalFilter *thriftapi.ParsedExpr
 	if knnParams != nil {
-		optionalFilter = getSearchOptionalFilterFromOptParams(knnParams)
+		var err error
+		if optionalFilter, err = getSearchOptionalFilterFromOptParams(knnParams); err != nil {
+			return nil, err
+		}
 		for k, v := range knnParams {
 			if strings.ToLower(k) == "filter" {
 				continue
@@ -349,7 +355,10 @@ func (qb *QueryBuilder) MatchSparse(
 		qb.search = thriftapi.NewSearchExpr()
 	}
 
-	optionalFilter := getSearchOptionalFilterFromOptParams(optParams)
+	optionalFilter, err := getSearchOptionalFilterFromOptParams(optParams)
+	if err != nil {
+		return nil, err
+	}
 	matchSparseExpr := makeMatchSparseExpr(vectorColumnName, sparseData, metricType, topn, optParams, optionalFilter)
 
 	genericMatchExpr := thriftapi.NewGenericMatchExpr()
@@ -376,7 +385,11 @@ func (qb *QueryBuilder) MatchText(
 
 	optionsText := fmt.Sprintf("topn=%d", topn)
 	if extraOptions != nil {
-		matchExpr.FilterExpr = getSearchOptionalFilterFromOptParams(extraOptions)
+		filterExpr, err := getSearchOptionalFilterFromOptParams(extraOptions)
+		if err != nil {
+			return nil, err
+		}
+		matchExpr.FilterExpr = filterExpr
 		for k, v := range extraOptions {
 			if strings.ToLower(k) == "filter" {
 				continue
@@ -419,7 +432,10 @@ func (qb *QueryBuilder) MatchTensor(
 	optionStr := fmt.Sprintf("topn=%d", topn)
 	var optionalFilter *thriftapi.ParsedExpr
 	if extraOption != nil {
-		optionalFilter = getSearchOptionalFilterFromOptParams(extraOption)
+		var err error
+		if optionalFilter, err = getSearchOptionalFilterFromOptParams(extraOption); err != nil {
+			return nil, err
+		}
 		for k, v := range extraOption {
 			if strings.ToLower(k) == "filter" {
 				continue
@@ -466,7 +482,16 @@ func (qb *QueryBuilder) Fusion(
 	case "match_tensor":
 		if fusionParams != nil {
 			field, _ := fusionParams["field"].(string)
-			queryTensor, _ := fusionParams["query_tensor"].(VEC)
+			queryTensor, ok := fusionParams["query_tensor"].(VEC)
+			if !ok {
+				// An ignored failed assertion sent an empty query tensor: the
+				// search then ran against nothing and answered a meaningless
+				// top-n.
+				return nil, NewInfinityException(
+					int(ErrorCodeInvalidExpression),
+					fmt.Sprintf("fusion_params.query_tensor must be a VEC, got %T", fusionParams["query_tensor"]),
+				)
+			}
 			elementType, _ := fusionParams["element_type"].(string)
 			fusionExpr.OptionalMatchTensorExpr = makeMatchTensorExpr(field, queryTensor, elementType, "maxsim", "", nil)
 		}
@@ -931,14 +956,18 @@ func isValidTopN(topn int) bool {
 }
 
 // getSearchOptionalFilterFromOptParams extracts filter from opt params
-func getSearchOptionalFilterFromOptParams(optParams map[string]string) *thriftapi.ParsedExpr {
+func getSearchOptionalFilterFromOptParams(optParams map[string]string) (*thriftapi.ParsedExpr, error) {
 	if filterStr, ok := optParams["filter"]; ok {
 		filterExpr, err := ParseFilter(filterStr)
-		if err == nil {
-			return filterExpr
+		if err != nil {
+			// A filter the client sent and the SDK could not parse must fail
+			// the call. Dropping it ran the query **unfiltered** and reported
+			// success — a wider result than the one asked for.
+			return nil, err
 		}
+		return filterExpr, nil
 	}
-	return nil
+	return nil, nil
 }
 
 // makeMatchSparseExpr creates a MatchSparseExpr
