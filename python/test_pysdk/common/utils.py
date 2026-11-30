@@ -1,10 +1,8 @@
 #! /usr/bin/env python3
 import csv
-import functools
 import os
 import subprocess
 import time
-import traceback
 from shutil import copyfile
 
 import numpy as np
@@ -14,19 +12,6 @@ from common import common_values
 current_path = os.getcwd()
 data_dir = current_path + common_values.TEST_DATA_DIR
 copy_dir = common_values.TEST_TMP_DIR
-
-
-# catch the expected exception
-def trace_expected_exceptions(func):
-    @functools.wraps(func)
-    def wrapped_func(*args, **kwargs):
-        try:
-            func(*args, **kwargs)
-        except Exception:
-            print("Expected exception in " + func.__name__)
-            traceback.print_exc()
-
-    return wrapped_func
 
 
 # read fvecs file
