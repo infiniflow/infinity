@@ -82,7 +82,6 @@ impl QueryBinder {
 
     /// C++ `BindSelect`: binds a parsed `SELECT`.
     #[allow(clippy::too_many_arguments)]
-    #[allow(clippy::too_many_arguments)]
     pub fn bind_select(
         &self,
         items: &[SelectItem],

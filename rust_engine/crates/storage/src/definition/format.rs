@@ -2352,7 +2352,7 @@ mod tests {
             assert_eq!(f16_bits_to_f32(0x0000), 0.0);
             assert_eq!(f16_bits_to_f32(0x8000), -0.0);
             assert!((f16_bits_to_f32(0x0001) - 5.9604645e-8).abs() < 1e-15);
-            assert!((f16_bits_to_f32(0x03ff) - 6.0975552e-5).abs() < 1e-10);
+            assert!((f16_bits_to_f32(0x03ff) - 6.097555e-5).abs() < 1e-10);
             // Normals, infinity and NaN.
             assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
             assert_eq!(f16_bits_to_f32(0xc000), -2.0);

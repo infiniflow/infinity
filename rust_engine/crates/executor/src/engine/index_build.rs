@@ -1824,6 +1824,12 @@ impl Engine {
             index_id
         ));
         let dir = root.clone();
+        // A pure filesystem barrier: no session, no read timestamp, so the
+        // scheduler's carrier adds nothing and would serialise the call.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "pure fsync of index chunk files: reads no session state or read_ts"
+        )]
         tokio::task::spawn_blocking(move || -> std::io::Result<()> {
             let Ok(entries) = std::fs::read_dir(&root) else {
                 // No directory yet: the dump published nothing to sync.
