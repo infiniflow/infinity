@@ -31,7 +31,11 @@ concurrency:
 jobs:
   code_static_check:
     name: code_static_check
-    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'ci')) }}
+    # Every job below `needs:` this one, so a label requirement here skipped
+    # the entire workflow on a PR that did not carry `ci` — and nothing adds
+    # that label automatically (the PR Assistant applies `pr-<type>` from the
+    # title instead). Gate on draft state only.
+    if: ${{ github.event_name != 'pull_request' || github.event.pull_request.draft == false }}
     runs-on: ubuntu-latest
     permissions:
       contents: read

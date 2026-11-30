@@ -129,13 +129,12 @@ jobs:
           identifier: pr-assistant-description
           delete: true
 
-  # Advisory for the first weeks: `continue-on-error` keeps the job's own result
-  # from blocking a merge, while the failing step still shows up in the run.
-  # Remove `continue-on-error` once the comment wording has settled.
+  # Blocking: the description bar is what AI_POLICY.md asks reviewers to hold,
+  # so a job that only warns on every PR is a gate that never closes. A miss
+  # leaves a comment naming the problem; the job still fails.
   quality:
     name: quality
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6
         with:
@@ -164,7 +163,6 @@ jobs:
   ai_assistance:
     name: ai_assistance
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v6
         with:
