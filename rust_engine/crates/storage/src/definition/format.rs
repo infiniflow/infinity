@@ -1062,7 +1062,7 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// [`write_synced`] for a file assembled from several slices, with no
 /// intermediate `Vec`.
 pub fn write_synced_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
-    write_parts(path, parts, false)
+    write_parts(path, parts)
 }
 
 /// [`write_synced_parts`] without the `fsync`.
@@ -1075,7 +1075,7 @@ pub fn write_synced_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
 /// without the sync costs 5.4 s less on an 8 M-row import and matches the
 /// reference's durability exactly - no more, no less.
 pub fn write_parts_no_sync(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
-    write_parts(path, parts, false)
+    write_parts(path, parts)
 }
 
 /// `VirtualStore::Open` + `Append` + atomic rename: write the file to a
@@ -1103,7 +1103,7 @@ pub fn write_parts_no_sync(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> 
 /// SIGBUS inside `MappedBlock::column` while a client's `ADD COLUMN` rewrite
 /// truncated `blk_0/0.col`).
 pub fn write_synced_direct(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_parts(path, &[bytes], false)
+    write_parts(path, &[bytes])
 }
 
 /// [`write_synced_direct`] for bytes that are **produced while they are
@@ -1166,7 +1166,14 @@ impl<W: std::io::Write> std::io::Write for ByteCount<W> {
     }
 }
 
-fn write_parts(path: &Path, parts: &[&[u8]], sync: bool) -> std::io::Result<()> {
+/// Publishes `parts` as one file: a sibling temp file and an atomic rename.
+///
+/// **No `fsync`**, by design: durability for these files is enforced in batch
+/// by `WalManager::sync_dir_fs` before a checkpoint or compaction advances
+/// `synced`. The parameter that used to select a per-file sync everywhere was
+/// always passed `false`, so the branch was dead and the callers' names
+/// (`write_synced_*`) promised something the code never did.
+fn write_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1181,22 +1188,7 @@ fn write_parts(path: &Path, parts: &[&[u8]], sync: bool) -> std::io::Result<()> 
         for part in parts {
             file.write_all(part)?;
         }
-        if sync {
-            // The bytes have to reach the disk before the rename publishes
-            // them: a rename is only ordered against data that is already
-            // durable.
-            file.sync_all()?;
-        }
         std::fs::rename(&tmp, path)?;
-        if sync {
-            // The rename itself is a directory update, and it is what the
-            // readers discover. Without this fsync a power cut can leave the
-            // old entry (or no entry) pointing at a file whose contents are on
-            // the disk, which is how a "complete" chunk disappears or a
-            // half-published one survives. The no-sync path skips both: its
-            // durability comes from the checkpoint that follows.
-            sync_parent(path)?;
-        }
         Ok(())
     };
     let out = write();
