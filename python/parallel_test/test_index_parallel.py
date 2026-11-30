@@ -655,6 +655,11 @@ class TestIndexParallel(TestSdk):
                                             "FullText validation failed"
                                         )
                         last_validation_time = time.time()
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
                 except Exception:
                     pass
                 time.sleep(0.1)
@@ -707,6 +712,11 @@ class TestIndexParallel(TestSdk):
                                                 "Hnsw validation failed"
                                             )
                         last_validation_time = time.time()
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
                 except Exception:
                     pass
                 time.sleep(0.1)
@@ -746,6 +756,11 @@ class TestIndexParallel(TestSdk):
                                         "Secondary High validation failed"
                                     )
                         last_validation_time = time.time()
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
                 except Exception:
                     pass
                 time.sleep(0.1)
@@ -794,6 +809,11 @@ class TestIndexParallel(TestSdk):
                                             "Secondary Low validation failed"
                                         )
                         last_validation_time = time.time()
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
                 except Exception:
                     pass
                 time.sleep(0.1)
@@ -840,6 +860,11 @@ class TestIndexParallel(TestSdk):
                                             "Hnsw MV validation failed"
                                         )
                         last_validation_time = time.time()
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
                 except Exception:
                     pass
                 time.sleep(0.1)
@@ -892,6 +917,11 @@ class TestIndexParallel(TestSdk):
                                             "Sparse validation failed: empty sparse_col"
                                         )
                         last_validation_time = time.time()
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
                 except Exception:
                     pass
                 time.sleep(0.1)
@@ -939,6 +969,11 @@ class TestIndexParallel(TestSdk):
                                             "EMVB validation failed: empty tensor_col"
                                         )
                         last_validation_time = time.time()
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
                 except Exception:
                     pass
                 time.sleep(0.1)
@@ -998,6 +1033,11 @@ class TestIndexParallel(TestSdk):
                                                 "Fusion RRF vector mismatch"
                                             )
                         last_validation_time = time.time()
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
                 except Exception:
                     pass
                 time.sleep(0.1)
@@ -1060,6 +1100,11 @@ class TestIndexParallel(TestSdk):
                                             "Fusion MV RRF empty multivector"
                                         )
                         last_validation_time = time.time()
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
                 except Exception:
                     pass
                 time.sleep(0.1)
@@ -1123,6 +1168,11 @@ class TestIndexParallel(TestSdk):
                                                 "Fusion weighted_sum vector mismatch"
                                             )
                         last_validation_time = time.time()
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
                 except Exception:
                     pass
                 time.sleep(0.1)
@@ -1511,6 +1561,9 @@ class TestIndexParallel(TestSdk):
         )
 
         print("Verify: all indexes exist and read operations succeeded")
+        assert not validation_errors, (
+            f"{len(validation_errors)} validation failures: {validation_errors[:5]}"
+        )
 
         # Clean up
         res = db_obj.drop_table(table_name, ConflictType.Error)
