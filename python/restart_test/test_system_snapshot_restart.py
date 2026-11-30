@@ -121,23 +121,27 @@ class TestSystemSnapshotRestart:
                 f"Expected {expected_row_count} rows, got {len(result)}"
             )
 
-        # Test full-text search if available
-        try:
-            search_result = table_obj.query("name", "user_1", index_name="idx_name_fts")
+        # Test full-text search. `RemoteTable` has no `query` method, so the
+        # call used to raise `AttributeError` and a blanket `except: pass` hid
+        # it: this check never ran. Use the real query builder, and only skip
+        # when the index itself is absent.
+        index_names = db_obj.get_table(table_name).list_indexes().index_names
+        if "idx_name_fts" in index_names:
+            search_result, _ = (
+                table_obj.output(["name"]).match_text("name", "user_1", 10).to_df()
+            )
             assert len(search_result) > 0, "Full-text search should return results"
-        except Exception:
-            pass  # Index might not exist
 
-        # Test vector similarity search if available
-        try:
-            vector_result = table_obj.query(
-                "vector_col", [0.5], index_name="idx_vector_ivf"
+        # Test vector similarity search, likewise only when its index exists.
+        if "idx_vector_ivf" in index_names:
+            vector_result, _ = (
+                table_obj.output(["id"])
+                .match_dense("vector_col", [0.5], "float", "l2", 10)
+                .to_df()
             )
             assert len(vector_result) > 0, (
                 "Vector similarity search should return results"
             )
-        except Exception:
-            pass  # Index might not exist
 
         print(f"   Table {table_name} functionality verified")
 
@@ -528,7 +532,7 @@ class TestSystemSnapshotRestart:
         # Run the test
         part1()
         part2()
-        # part3()
+        part3()
 
     def test_system_snapshot_large_data_restart(self, infinity_runner: InfinityRunner):
         """Test system snapshot with large data across restarts"""
