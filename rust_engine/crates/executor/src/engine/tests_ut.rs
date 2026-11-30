@@ -22441,10 +22441,17 @@ mod tests {
             scalar("WITH x AS (SELECT a FROM cnt_t WHERE a > 1) SELECT count(*) FROM x;").await,
             2
         );
-        // A table the catalog no longer holds counts as empty, which is what
-        // the reference answers after a `DROP TABLE`; the bug was answering 0
-        // for a relation that **does** exist (a derived table or a CTE).
-        assert_eq!(scalar("SELECT count(*) FROM cnt_missing;").await, 0);
+        // A table the catalog does not hold is an error, not an empty table:
+        // answering 0 made `SELECT count(*) FROM typo` indistinguishable from
+        // a real table with no rows. The bug this test was written for was the
+        // opposite — answering 0 for a relation that **does** exist (a derived
+        // table or a CTE), which the assertions above cover.
+        assert!(
+            e.execute("SELECT count(*) FROM cnt_missing;")
+                .await
+                .is_err(),
+            "count(*) on a missing table must report the missing table"
+        );
     }
 
     /// ORDER BY must put NULLs where the row path puts them, on both paths.
