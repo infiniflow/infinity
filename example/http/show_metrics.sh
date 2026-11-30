@@ -115,9 +115,11 @@ curl --request GET \
      --header 'accept: application/json'
 
 # show checkpoints
-echo -e '\n\n-- show global checkpoint'
+# There is no `/instance/global_checkpoint` route: the checkpoint state is
+# reported per table, and `FLUSH` (bottom of this file) is what forces one.
+echo -e '\n\n-- show buffer (checkpoint state)'
 curl --request GET \
-     --url http://localhost:23820/instance/global_checkpoint \
+     --url http://localhost:23820/instance/buffer \
      --header 'accept: application/json'
 
 # show transactions
@@ -168,13 +170,8 @@ curl --request POST \
     --url http://localhost:23820/instance/flush \
     --header 'accept: application/json'
 
-# compact table
-curl --request POST \
-    --url http://localhost:23820/instance/table/compact \
-    --header 'accept: application/json' \
-    --header 'content-type: application/json' \
-    --data ' 
-    {
-        "db_name" : "default_db",
-        "table_name" : "my_table"
-    } '
+# compact table: the route is table-scoped and uses PUT
+echo -e '\n\n-- compact my_table'
+curl --request PUT \
+     --url http://localhost:23820/databases/default_db/tables/my_table/compact \
+     --header 'accept: application/json'
