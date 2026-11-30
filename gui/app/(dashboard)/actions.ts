@@ -194,7 +194,12 @@ export const showTableIndexes = async ({
       `${ApiUrl.databases}/${database_name}/${ApiUrl.tables}/${table_name}/${ApiUrl.indexes}`
     );
     if (isResponseListExist(x, 'indexes')) {
-      return x.indexes;
+      // The server names the projected columns `index_column_names`.
+      return x.indexes.map((index: any) => ({
+        index_name: index.index_name,
+        index_type: index.index_type ?? '-',
+        columns: index.index_column_names ?? index.columns ?? '-'
+      }));
     }
     return [];
   } catch (error: unknown) {

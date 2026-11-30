@@ -17,8 +17,11 @@ export function TableCreatingDialog({
   children,
   visible,
   switchVisible,
-  hideDialog
-}: React.PropsWithChildren<IDialogProps<unknown>>) {
+  hideDialog,
+  databaseName
+}: React.PropsWithChildren<
+  IDialogProps<unknown> & { databaseName?: string }
+>) {
   return (
     <Dialog open={visible} onOpenChange={switchVisible}>
       <DialogTrigger asChild>{children}</DialogTrigger>
@@ -27,10 +30,13 @@ export function TableCreatingDialog({
           <DialogTitle>Create Table</DialogTitle>
         </DialogHeader>
         <div className="grid gap-4 py-4">
-          <TableCreatingForm hide={hideDialog}></TableCreatingForm>
+          <TableCreatingForm
+            databaseName={databaseName}
+            hide={hideDialog}
+          ></TableCreatingForm>
         </div>
         <DialogFooter>
-          <Button type="submit" form="database-creating">
+          <Button type="submit" form="table-creating">
             Save
           </Button>
         </DialogFooter>

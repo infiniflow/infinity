@@ -8,7 +8,11 @@ import { useSeDialogState } from '@/lib/hooks';
 import { TableCreatingDialog } from './table-creating-dialog';
 import AddIcon from '/public/add.svg';
 
-export function InfinityContextMenuContent({}: { databaseName: string }) {
+export function InfinityContextMenuContent({
+  databaseName
+}: {
+  databaseName: string;
+}) {
   const { showDialog, visible, hideDialog, switchVisible } = useSeDialogState();
   return (
     <>
@@ -20,6 +24,7 @@ export function InfinityContextMenuContent({}: { databaseName: string }) {
         </ContextMenuItem>
       </ContextMenuContent>
       <TableCreatingDialog
+        databaseName={databaseName}
         visible={visible}
         hideDialog={hideDialog}
         switchVisible={switchVisible}

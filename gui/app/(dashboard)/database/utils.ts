@@ -18,6 +18,20 @@ export const updateTreeData = (
   return data.concat(children);
 };
 
+// A tree id has to be unique across databases: two databases may both hold a
+// table called `t`, and the flat `INode[]` would then contain two nodes with
+// id `t`. Table nodes therefore carry `${database}.${table}` and their leaf
+// children `${Leaf}-${database}.${table}`.
+export const tableNodeId = (databaseName: string, tableName: string) =>
+  `${databaseName}.${tableName}`;
+
+export const splitTableNodeId = (id: string) => {
+  const at = id.indexOf('.');
+  return at < 0
+    ? { databaseName: id, tableName: '' }
+    : { databaseName: id.slice(0, at), tableName: id.slice(at + 1) };
+};
+
 export const buildLeafData = (parent: string) => {
   return [
     {

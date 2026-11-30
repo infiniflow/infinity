@@ -14,7 +14,12 @@ import {
   showTableSegments
 } from '../actions';
 import { PureDatabaseRouteParams, TreeParentId } from './interface';
-import { buildLeafData, getParentIdById, updateTreeData } from './utils';
+import {
+  buildLeafData,
+  splitTableNodeId,
+  tableNodeId,
+  updateTreeData
+} from './utils';
 
 export const useHandleClickTreeName = () => {
   const router = useRouter();
@@ -32,9 +37,10 @@ export const useHandleClickTreeName = () => {
       data: INode[];
     }) => {
       if (level === 3) {
-        const databaseId = getParentIdById(data, parent);
-        if (databaseId) {
-          router.push(`/database/${databaseId}/table/${parent}?tab=${name}`);
+        // `parent` is the table node's `${database}.${table}` id.
+        const { databaseName, tableName } = splitTableNodeId(String(parent));
+        if (databaseName && tableName) {
+          router.push(`/database/${databaseName}/table/${tableName}?tab=${name}`);
         }
       }
     },
@@ -94,13 +100,14 @@ export const useBuildTreeData = () => {
       setData((value) => {
         const tablePropertyList: INode[] = [];
         const tableList = tables.map((x: string) => {
-          const leafs = buildLeafData(x);
+          const id = tableNodeId(databaseName, x);
+          const leafs = buildLeafData(id);
           tablePropertyList.push(...leafs);
 
           return {
             name: x,
             children: leafs.map((x) => x.id),
-            id: x,
+            id,
             parent: databaseName,
             isBranch: true
           };
@@ -133,7 +140,11 @@ export const useBuildTreeData = () => {
       return;
     }
 
-    await fetchTables(element.id as string);
+    // Only a database node loads children; a table node's leaves are built
+    // when its database is expanded.
+    if (element.parent === 0) {
+      await fetchTables(element.id as string);
+    }
 
     return undefined;
   };
