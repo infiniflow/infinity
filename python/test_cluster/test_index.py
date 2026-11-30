@@ -32,9 +32,10 @@ class TestIndex:
             table_obj1.create_index(
                 index_name, index.IndexInfo("c1", index.IndexType.Secondary)
             )
-            index_list1 = table_obj1.list_indexes().index_list
-            # print(index_list1)
-            assert len(index_list1) == 1 and index_list1[0]["index_name"] == index_name
+            index_list1 = table_obj1.list_indexes().index_names
+            # the SDK returns `index_names` (a list of names); `index_list`
+            # does not exist on it, so these assertions used to raise
+            assert index_list1 == [index_name]
 
             time.sleep(1)
 
@@ -42,9 +43,8 @@ class TestIndex:
             infinity2 = cluster.client("node2")
             db_obj2 = infinity2.get_database("default_db")
             table_obj2 = db_obj2.get_table(table_name)
-            index_list2 = table_obj2.list_indexes().index_list
-            # print(index_list2)
-            assert len(index_list2) == 1 and index_list2[0]["index_name"] == index_name
+            index_list2 = table_obj2.list_indexes().index_names
+            assert index_list2 == [index_name]
 
             print("insert in node1")
             table_obj1.insert(
@@ -72,8 +72,8 @@ class TestIndex:
             print("drop index in node1 and check in node2")
             table_obj1.drop_index(index_name)
             time.sleep(1)
-            index_list2 = table_obj2.list_indexes().index_list
-            assert len(index_list2) == 0
+            index_list2 = table_obj2.list_indexes().index_names
+            assert index_list2 == []
 
             print("uninit cluster")
             db_obj1.drop_table(table_name)

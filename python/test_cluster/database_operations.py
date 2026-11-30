@@ -27,13 +27,10 @@ class instance_state:
                     # print(res)
                     self.add_table(db_name, table_name, ConflictType.Ignore)
                     self.set_table_df(db_name, table_name, df)
-                    indexes = table_object.list_indexes().index_list
-                    for index in indexes:
+                    index_names = table_object.list_indexes().index_names
+                    for index_name in index_names:
                         self.add_index(
-                            db_name,
-                            table_name,
-                            index["index_name"],
-                            ConflictType.Ignore,
+                            db_name, table_name, index_name, ConflictType.Ignore
                         )
 
     def check_db_exist(self, db_name: str):
