@@ -33,19 +33,37 @@ fn main() {
             }
         }
         Some("scan") | None => {
-            let root = args.next().unwrap_or_else(|| "/home/zhichyu/github.com/infiniflow/infinity/test/sql".into());
-            scan_slt(Path::new(&root));
+            // Relative to the crate, not to one developer's checkout: the old
+            // absolute default only worked on the machine it was written on,
+            // and a missing directory then reported "0 files" as a pass.
+            let root = match args.next() {
+                Some(path) => PathBuf::from(path),
+                None => Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../test/sql")
+                    .to_path_buf(),
+            };
+            let code = scan_slt(&root);
             explain_demo();
+            std::process::exit(code);
         }
-        Some(other) => eprintln!("unknown mode {other}"),
+        Some(other) => {
+            eprintln!("unknown mode {other}");
+            std::process::exit(2);
+        }
     }
 }
 
 /// Extract every `\d+\.\d{6}` literal from result blocks and verify it is a
 /// fixed point of `format!("{:.6}", parse(x))`.
-fn scan_slt(root: &Path) {
+fn scan_slt(root: &Path) -> i32 {
     let mut files = vec![];
     walk(root, &mut files);
+    if files.is_empty() {
+        // "Nothing scanned" is not "everything passed": a wrong path used to
+        // print `0 of 0 literals` and exit successfully.
+        eprintln!("no .slt file under {}; nothing was verified", root.display());
+        return 1;
+    }
     let re_like = |tok: &str| {
         let (int, frac) = match tok.split_once('.') {
             Some(v) => v,
@@ -78,10 +96,13 @@ fn scan_slt(root: &Path) {
     for b in &bad {
         println!("  MISMATCH {b}");
     }
-    println!(
-        "  -> {}",
-        if ok == total { "PASS (all fixed-points of {:.6})" } else { "ISSUES" }
-    );
+    if ok == total {
+        println!("  -> PASS (all fixed-points of {{:.6}})");
+        0
+    } else {
+        println!("  -> ISSUES");
+        1
+    }
 }
 
 fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
