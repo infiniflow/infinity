@@ -5,6 +5,7 @@ Runs the specified test 100 times and stops if it fails.
 """
 
 import os
+import re
 import subprocess
 import sys
 import time
@@ -39,11 +40,25 @@ def run_test(test_command, max_iterations=100):
                 timeout=300,  # 5 minute timeout per test
             )
 
-            if result.returncode == 0:
+            # pytest exits 0 for a skipped test as well, so `returncode` alone
+            # cannot distinguish a real pass from "the case skipped itself".
+            # Parse the summary line and treat any skip as a failure here: the
+            # point of the loop is to exercise the case 100 times.
+            skipped = int((re.search(r"(\d+) skipped", result.stdout) or [0, 0])[1])
+            if result.returncode == 0 and skipped == 0:
                 success_count += 1
                 print(
                     f"✅ PASSED (Success: {success_count}, Failures: {failure_count})"
                 )
+            elif result.returncode == 0:
+                failure_count += 1
+                print(
+                    f"❌ SKIPPED (Success: {success_count}, Failures: {failure_count})"
+                )
+                print("\n--- Test Output ---")
+                print(result.stdout)
+                print("\n--- Stopping on first skipped run ---")
+                break
             else:
                 failure_count += 1
                 print(
