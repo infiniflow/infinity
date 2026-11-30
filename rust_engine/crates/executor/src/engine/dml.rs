@@ -2679,7 +2679,12 @@ impl Engine {
                 }
                 let prepared: Vec<PreparedDoc> = slots.into_iter().flatten().collect();
                 if prepared.is_empty() {
-                    return;
+                    // No text in this segment run: skip **this** run, not the
+                    // rest of the batch. Returning here dropped every later
+                    // chunk and skipped its `note_unsealed`, so a `COPY` whose
+                    // first run held no text published nothing for the rest of
+                    // its rows.
+                    continue;
                 }
                 // Phase 2, one lock acquisition for the run.
                 let capacity = self.memindex_capacity();
