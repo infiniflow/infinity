@@ -412,7 +412,12 @@ async fn configure_server(
         .unwrap_or(config::DEFAULT_CHECKPOINT_INTERVAL_SECS);
     let cleanup = configured_interval(text, "cleanup_interval")?
         .unwrap_or(config::DEFAULT_CLEANUP_INTERVAL_SECS);
-    let compact = configured_interval(text, "compact_interval")?.unwrap_or(0);
+    // The same value `SHOW CONFIGS` reports: `Config` owns the default (120 s,
+    // matching the shipped configs). Reading the text directly fell back to 0
+    // when the file named no interval, which means "compaction off" to the
+    // scheduler while the resolved-settings line still printed 120 s - a
+    // config-less server silently never compacted and said otherwise.
+    let compact = resolved.compact_interval();
     let optimize = configured_interval(text, "optimize_interval")?
         .unwrap_or(config::DEFAULT_OPTIMIZE_INTERVAL_SECS);
     // `[buffer] unsealed_*`: the loop that reclaims memory from tables nobody
