@@ -1496,6 +1496,7 @@ impl Engine {
         // filesystem durable before `txn.flush()` raises `synced` (even when
         // `data/` and `wal/` live on separate filesystems).
         storage::wal::WalManager::sync_dir_fs(&self.dir.join("data")).await?;
+        mark("sync_data");
         // The checkpoint's one store flush, at the end as in
         // `NewTxn::Checkpoint` (`kv_store()->Flush()`, `new_txn_impl.cpp:1814`).
         // It covers everything the mirror published - `catalog|seg|…`,

@@ -5104,6 +5104,101 @@ impl Engine {
         Some(self.spann_state(table, index_id, probe, query))
     }
 
+    /// [`Self::hnsw_state`] for an **integration** test (same gating reason as
+    /// [`Self::text_index_state_of`]).
+    #[cfg(debug_assertions)]
+    pub fn hnsw_state_of(&self, table: &str, column: &str, probe: &[u64]) -> Option<String> {
+        let index_id = self
+            .index_ids_on_column_of_kind(table, column, &["HNSW"])
+            .into_iter()
+            .next()?;
+        Some(self.hnsw_state(table, index_id, probe))
+    }
+
+    /// What this HNSW index holds, beside the live row count the query path
+    /// compares it against.
+    ///
+    /// `all_covered` (`knn_scan.rs`) decides from a **count** - "as many labels
+    /// as live rows" - that the graph answers for the whole table, and then
+    /// returns only what the traversal found. Two things make that count a lie:
+    /// labels that name a row twice (a chunk written over a span another chunk
+    /// already covers) inflate it, and a graph whose traversal reaches fewer
+    /// nodes than it labels answers a short top-k while claiming coverage.
+    /// `labelled` / `unique` / `nodes` per chunk are what tell them apart.
+    #[cfg(debug_assertions)]
+    pub fn hnsw_state(&self, table: &str, index_id: u64, probe: &[u64]) -> String {
+        let tkey = self.table_key(table);
+        let tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get(&tkey) else {
+            return format!("{table}: no table entry");
+        };
+        let segments = entry.vector.get(&index_id).cloned().unwrap_or_default();
+        let mems: Vec<(
+            u32,
+            std::sync::Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>,
+        )> = entry
+            .hnsw_mem
+            .iter()
+            .filter(|((id, _), _)| *id == index_id)
+            .map(|((_, segment), m)| (*segment, std::sync::Arc::clone(m)))
+            .collect();
+        let mut out = format!(
+            "{table}#{index_id} live_rows={:?} chunks={} mems={}",
+            entry.live_rows,
+            segments.len(),
+            mems.len()
+        );
+        let mut all: std::collections::HashSet<u32> = Default::default();
+        let mut labelled = 0usize;
+        for (at, seg) in segments.iter().enumerate() {
+            let labels: &[u32] = &seg.labels;
+            all.extend(labels.iter().copied());
+            labelled += labels.len();
+            let holds: Vec<u64> = probe
+                .iter()
+                .copied()
+                .filter(|row| labels.contains(&(*row as u32)))
+                .collect();
+            out.push_str(&format!(
+                "\n  seg{at} chunk={} nodes={} labels={} range={:?} stamp={:?} entry={:?} level={} holds={holds:?}",
+                seg.chunk_id,
+                seg.index.len(),
+                labels.len(),
+                labels
+                    .iter()
+                    .copied()
+                    .min()
+                    .zip(labels.iter().copied().max()),
+                seg.stamp,
+                seg.index.index().entry_point(),
+                seg.index.index().max_level(),
+            ));
+        }
+        for (at, (segment, mem)) in mems.iter().enumerate() {
+            match mem.try_lock() {
+                Ok(mem) => {
+                    labelled += mem.rows().len();
+                    all.extend(mem.rows().iter().map(|row| *row as u32));
+                    let holds: Vec<u64> = probe
+                        .iter()
+                        .copied()
+                        .filter(|row| mem.rows().contains(row))
+                        .collect();
+                    out.push_str(&format!(
+                        "\n  mem{at} segment={segment} nodes={} rows={} entry={:?} level={} holds={holds:?}",
+                        mem.index().len(),
+                        mem.rows().len(),
+                        mem.index().entry_point(),
+                        mem.index().max_level(),
+                    ));
+                }
+                Err(_) => out.push_str(&format!("\n  mem{at} segment={segment} locked")),
+            }
+        }
+        out.push_str(&format!("\n  labelled={labelled} unique={}", all.len()));
+        out
+    }
+
     /// What this SPANN index holds, as three numbers a short `MATCH VECTOR`
     /// answer has to be judged against.
     ///

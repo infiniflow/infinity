@@ -1223,7 +1223,19 @@ impl Engine {
                         .vector
                         .entry(im.id)
                         .or_default();
-                    list.retain(|s| stamps.get(&s.chunk_id).is_some_and(|st| *st == s.stamp));
+                    // One reader per chunk. A chunk twice in this list makes
+                    // every count over it wrong, and `KnnCandidateScan::
+                    // all_covered` reads such a count as "the index covers the
+                    // table" (`knn_scan.rs`): the doubled chunk hides the rows
+                    // of a chunk that is *not* loaded, and nothing answers for
+                    // them - neither the graph nor the exact scan. The append
+                    // below keeps that invariant too; this also cleans up a
+                    // list an earlier concurrent reload left doubled.
+                    let mut seen: std::collections::HashSet<u64> = Default::default();
+                    list.retain(|s| {
+                        stamps.get(&s.chunk_id).is_some_and(|st| *st == s.stamp)
+                            && seen.insert(s.chunk_id)
+                    });
                     let total: usize = list.iter().map(|s| s.bytes).sum();
                     let have: std::collections::HashSet<u64> =
                         list.iter().map(|s| s.chunk_id).collect();
@@ -1248,15 +1260,30 @@ impl Engine {
                     }
                 }
                 if !loaded.is_empty() {
-                    self.tables
-                        .lock()
-                        .unwrap()
+                    let mut tables = self.tables.lock().unwrap();
+                    let list = tables
                         .entry(tkey)
                         .or_default()
                         .vector
                         .entry(im.id)
-                        .or_default()
-                        .extend(loaded);
+                        .or_default();
+                    // Decoding a chunk happens outside the table lock, so a
+                    // second reload that started while this one was decoding
+                    // sees the same `missing` set and decodes the same chunks.
+                    // Appending both would put **two** readers of one
+                    // `chunk_N.idx` in the list, and every count over the list
+                    // (`KnnCandidateScan::all_covered` sums the labels of every
+                    // segment) then counts that chunk's rows twice: the probe
+                    // declares the table covered while a chunk it never loaded
+                    // is not, and the rows behind the missing chunk are
+                    // answered by neither the graph nor the exact scan.
+                    let mut present: std::collections::HashSet<u64> =
+                        list.iter().map(|s| s.chunk_id).collect();
+                    for index in loaded {
+                        if present.insert(index.chunk_id) {
+                            list.push(index);
+                        }
+                    }
                 }
                 // Still over budget (or the budget shrank): evict the largest
                 // decoded graphs, which frees the most memory.

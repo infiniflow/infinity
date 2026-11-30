@@ -464,6 +464,15 @@ async fn self_hit(engine: &Engine, sql: &str, id: i64, index: &str, table: &str)
 /// The one probe every reader and every verification shares: ask each index the
 /// table carries for `id`, and demand the row comes back.
 async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String> {
+    // `INDEX_SOAK_TRACE=1` also times each family, so a verify phase that stops
+    // making progress names the query that is slow instead of the table.
+    let trace = std::env::var_os("INDEX_SOAK_TRACE").is_some();
+    let lap = |label: &str, began: std::time::Instant| {
+        if trace {
+            eprintln!("index soak: {table} row{id} {label} {:?}", began.elapsed());
+        }
+    };
+    let mut t0 = Instant::now();
     if mask & SEC != 0 {
         match number(
             engine,
@@ -484,6 +493,8 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String
             }
         }
     }
+    lap("secondary", t0);
+    t0 = Instant::now();
     if mask & FT != 0 {
         // `row{id}` is a token only that document holds, so the answer is
         // exactly one id - an extra id is as much a defect as a missing one.
@@ -526,15 +537,26 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String
             }
         }
     }
+    lap("fulltext", t0);
+    t0 = Instant::now();
     if mask & HNSW != 0 {
         let sql = format!(
             "SELECT id FROM {table} SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 10);",
             vector_v(id)
         );
         if let Some(failure) = self_hit(engine, &sql, id, "HNSW", table).await {
+            // "answered [...]" alone cannot say whether the row is absent from
+            // the graph or merely unreachable from its entry point, and
+            // whether the probe's coverage count is inflated by a chunk that
+            // re-labels rows another chunk already holds.
+            if let Some(state) = engine.hnsw_state_of(table, "v", &[id as u64]) {
+                eprintln!("[HNSW-MISS] {table} row{id}\n{state}");
+            }
             return Some(failure);
         }
     }
+    lap("hnsw", t0);
+    t0 = Instant::now();
     if mask & SPANN != 0 {
         // `topn = 100` and `nprobe` wide open: this asserts the row is *held and
         // reachable*, not that a 1-bit code ranks it first.
@@ -573,6 +595,8 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String
             return Some(failure);
         }
     }
+    lap("spann", t0);
+    t0 = Instant::now();
     if mask & PLAID != 0 {
         // `recall@100` on a self-query, with the centroid cut off and a score
         // budget that covers the whole table (`n_full_scores` must not exceed
@@ -588,6 +612,7 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String
             return Some(failure);
         }
     }
+    lap("plaid", t0);
     None
 }
 
