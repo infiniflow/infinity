@@ -180,8 +180,11 @@ func (c *InfinityConnection) Disconnect() (interface{}, error) {
 		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection already closed")
 	}
 
-	// Send disconnect request to server
-	ctx := context.Background()
+	// Send disconnect request to server. The call is bounded: the pool may hold
+	// its lock across it, and a half-dead peer that never answers would block
+	// every other caller of the pool.
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
 	disconnectReq := thriftapi.NewCommonRequest()
 	disconnectReq.SessionID = c.sessionID
 

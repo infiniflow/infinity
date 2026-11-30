@@ -193,18 +193,32 @@ func (p *ConnectionPool) GetContext(ctx context.Context) (*InfinityConnection, e
 		}
 
 		valid := p.available[:0]
+		var dead []*InfinityConnection
 		for _, pooledConn := range p.available {
 			if !pooledConn.conn.IsConnected() {
-				p.removeConnection(pooledConn)
+				if c := p.releaseLocked(pooledConn); c != nil {
+					dead = append(dead, c)
+				}
 				continue
 			}
 			if time.Since(pooledConn.lastUsedAt) > p.config.MaxIdleTime {
-				p.removeConnection(pooledConn)
+				if c := p.releaseLocked(pooledConn); c != nil {
+					dead = append(dead, c)
+				}
 				continue
 			}
 			valid = append(valid, pooledConn)
 		}
 		p.available = valid
+		if len(dead) > 0 {
+			// A dead connection's `Disconnect` still does a round trip; it runs
+			// with the pool unlocked so other callers keep flowing.
+			p.mu.Unlock()
+			for _, c := range dead {
+				c.Disconnect()
+			}
+			p.mu.Lock()
+		}
 
 		if len(p.available) > 0 {
 			pooledConn := p.available[len(p.available)-1]
@@ -252,27 +266,31 @@ func (p *ConnectionPool) Put(conn *InfinityConnection) error {
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
 
 	if p.closed {
+		p.mu.Unlock()
+		// Outside the lock: `Disconnect` is a network round trip, and the pool
+		// must keep serving while it runs.
 		conn.Disconnect()
 		return NewInfinityException(int(ErrorCodeClientClose), "Connection pool is closed")
 	}
 
 	pooledConn, ok := p.connToPooled[conn]
 	if !ok {
-		// Connection not from this pool, close it
+		p.mu.Unlock()
 		conn.Disconnect()
 		return NewInfinityException(int(ErrorCodeInvalidParameterValue), "Connection not from this pool")
 	}
 
 	// Check if connection is still valid
 	if !conn.IsConnected() {
-		p.removeConnection(pooledConn)
+		p.releaseLocked(pooledConn)
+		p.mu.Unlock()
 		return NewInfinityException(int(ErrorCodeClientClose), "Connection is dead, removed from pool")
 	}
 
 	if !pooledConn.inUse {
+		p.mu.Unlock()
 		return NewInfinityException(int(ErrorCodeInvalidParameterValue), "Connection is already in pool (double release)")
 	}
 
@@ -283,26 +301,32 @@ func (p *ConnectionPool) Put(conn *InfinityConnection) error {
 	if len(p.available) < p.config.MaxIdle {
 		p.available = append(p.available, pooledConn)
 		p.cond.Signal()
+		p.mu.Unlock()
 		return nil
 	}
 
-	p.removeConnection(pooledConn)
+	detached := p.releaseLocked(pooledConn)
+	p.mu.Unlock()
+	if detached != nil {
+		detached.Disconnect()
+	}
 	return nil
 }
 
-// removeConnection closes a pooled connection and removes it from tracking
-func (p *ConnectionPool) removeConnection(pooledConn *PooledConnection) {
+// releaseLocked detaches a pooled connection from the pool's tracking without
+// closing it. The caller holds `p.mu` and closes the connection after
+// releasing it, so the network round trip does not run under the lock.
+func (p *ConnectionPool) releaseLocked(pooledConn *PooledConnection) *InfinityConnection {
 	if pooledConn.conn == nil {
-		return
+		return nil
 	}
-
 	conn := pooledConn.conn
 	pooledConn.conn = nil
-	pooledConn.inUse = false
 	delete(p.connToPooled, conn)
-	conn.Disconnect()
 	p.createdCount--
 	p.cond.Signal()
+	// The caller disconnects after releasing the lock.
+	return conn
 }
 
 // isClosed checks if the pool is closed
