@@ -85,7 +85,9 @@ fn sorted_ids(result: &[QueryResult]) -> Vec<i64> {
 
 #[tokio::test]
 async fn multi_field_minimum_should_match_counts_field_clauses() {
-    let dir = tempfile::tempdir().unwrap();
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+    tokio::fs::create_dir_all(&scratch).await.unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
     let engine = Engine::open_async(dir.path(), Default::default())
         .await
         .unwrap();

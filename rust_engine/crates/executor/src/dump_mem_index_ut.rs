@@ -90,7 +90,9 @@ async fn dump(engine: &Engine) {
 
 #[tokio::test]
 async fn serial_dumps_of_different_indexes_with_pending_visibility() {
-    let dir = tempdir().unwrap();
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+    tokio::fs::create_dir_all(&scratch).await.unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
     let engine = Engine::open_async(dir.path(), Default::default())
         .await
         .unwrap();
