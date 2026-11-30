@@ -1132,7 +1132,7 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
                 // a future of its own now (`replay_commands`), so there is
                 // nothing to park.
                 let _ = engine
-                    .publish_index_chunks(&full, meta.id, Some((name.as_str(), commit_ts)))
+                    .publish_index_chunks(&full, meta.id, (name.as_str(), commit_ts))
                     .await;
             }
         }

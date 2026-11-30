@@ -83,8 +83,8 @@ impl PreparedText {
     }
 }
 
-/// One run's claim on the text index: taken before its documents are tokenised,
-/// released once they are published into the tail.
+/// One run's claim on the text index: taken before its documents are published
+/// into the tail, released once they are in it.
 ///
 /// The seal picks the rows it writes from the tail, and a chunk's `.len` covers
 /// every row of its span. Without this claim, a writer that publishes row 9000
@@ -92,36 +92,50 @@ impl PreparedText {
 /// length 0, and the chunk that later publishes 8000 would start before the end
 /// of that one - two chunks over one row.
 ///
-/// `Drop` releases the claim, so a panic in the write path cannot leave the
-/// barrier stuck forever.
-/// Holds a "this run's rows are text-pending" mark for as long as it lives.
+/// **The announce must land, and it used to be best effort.** It was taken with
+/// `try_write`, on the reading that a seal missing the mark "still sees the
+/// rows, just not the early warning" - but the rows are not there yet: the
+/// writer has stamped them into the tail as zero-length documents
+/// (`index_delete_row`) and their postings arrive a statement later. A seal
+/// claimed in that window writes a chunk whose `.len` covers rows it holds no
+/// postings for, and the coverage ledger then counts them as indexed, so the
+/// replay after a restart skips them too. Measured by `index_combination_soak`
+/// as `ix_23: SEARCH MATCH TEXT row150 answered []` with `seg1 span=150
+/// live=100`: fifty committed rows, permanently unsearchable.
 ///
-/// `try_write`, not `write().await`: `Drop` is synchronous, and the mark it
-/// releases is best-effort bookkeeping (a seal that misses it under
-/// contention still sees the rows, just not the early warning). An async
-/// `Drop` does not exist, so the ticket cannot await.
-struct PublishTicket<'a> {
-    index: &'a tokio::sync::RwLock<crate::engine::text_index::TextIndex>,
+/// So the announce awaits the lock. Releasing stays in `Drop` (a panic in the
+/// write path must not leave the barrier up forever), where a contended
+/// `try_write` hands the ticket to a task instead of dropping it: an
+/// unreleased ticket would keep every later seal of this index refused.
+struct PublishTicket {
+    index: SharedTextIndex,
     from_row: u64,
 }
 
-impl<'a> PublishTicket<'a> {
-    fn announce(
-        index: &'a tokio::sync::RwLock<crate::engine::text_index::TextIndex>,
-        from_row: u64,
-    ) -> Self {
-        if let Ok(mut guard) = index.try_write() {
-            guard.announce_publish(from_row);
+impl PublishTicket {
+    async fn announce(index: &SharedTextIndex, from_row: u64) -> Self {
+        index.write().await.announce_publish(from_row);
+        Self {
+            index: Arc::clone(index),
+            from_row,
         }
-        Self { index, from_row }
     }
 }
 
-impl Drop for PublishTicket<'_> {
+impl Drop for PublishTicket {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.index.try_write() {
             guard.finish_publish(self.from_row);
+            return;
         }
+        // The lock is held by a reader or another writer: release the ticket
+        // from a task that can wait for it. Released work is a map entry, so
+        // this is a bounded job with no I/O.
+        let index = Arc::clone(&self.index);
+        let from_row = self.from_row;
+        crate::scheduler::scheduler().spawn_task(async move {
+            index.write().await.finish_publish(from_row);
+        });
     }
 }
 
@@ -392,20 +406,6 @@ impl Engine {
             }
             None => list.push((segment, rows.unwrap_or(0), ts.unwrap_or(0))),
         }
-    }
-
-    /// The commit ts of the `COPY` that opened `segment`, if it was imported.
-    pub(crate) fn import_ts(&self, table: &str, segment: u32) -> Option<u64> {
-        let journals = self.ensure_journals(table);
-        let _ = journals;
-        let tables = self.tables.lock().unwrap();
-        let entry = tables.get(&self.table_key(table))?;
-        let (_, _, ts) = entry
-            .imports
-            .as_ref()?
-            .iter()
-            .find(|(id, _, _)| *id == segment)?;
-        Some(*ts)
     }
 
     /// Records how many rows `segment` held when its `COPY` finished.
@@ -1073,6 +1073,9 @@ impl Engine {
                     // C++ `AppendMemIndex`: a segment that reached
                     // `mem_index_capacity` rows is dumped right after the batch.
                     engine.dump_hnsw_over_capacity(&index_table).await;
+                    engine
+                        .dump_sparse_and_multivector_over_capacity(&index_table)
+                        .await;
                     engine.dump_secondary_over_capacity_blocking(&index_table);
                 }
                 // Fold this batch's index growth into the engine-wide total (plan
@@ -2578,7 +2581,11 @@ impl Engine {
                 // whose text arrives a moment later, and the chunk that
                 // publishes it would then overlap this one.
                 let first_row = run[0].0 as u64;
-                let ticket = PublishTicket::announce(shared.as_ref(), first_row);
+                // The announce awaits the index lock: a `try_write` here would
+                // silently skip the barrier, and the seal this run's rows must
+                // not straddle would then be claimed without it (see
+                // `PublishTicket`).
+                let ticket = PublishTicket::announce(&shared, first_row).await;
                 // Split the run into rows whose terms were tokenised before the
                 // gate was taken and rows whose text still has to be analysed.
                 // The leftover analysis is pure CPU over up to `TEXT_BATCH_ROWS`
@@ -3191,6 +3198,9 @@ impl Engine {
         self.run_commit_bottom(&shard_key, move |engine: &Engine| {
             Box::pin(async move {
                 engine.dump_hnsw_over_capacity(&bottom_table).await;
+                engine
+                    .dump_sparse_and_multivector_over_capacity(&bottom_table)
+                    .await;
                 engine.dump_secondary_over_capacity_blocking(&bottom_table);
                 Ok(())
             })
@@ -3356,6 +3366,43 @@ impl Engine {
         self.context
             .unsealed_max_tables_per_round
             .store(tables, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Sets `[buffer] unsealed_max_tail_age` (seconds): how long a table's
+    /// unsealed rows may sit before a round dumps them regardless of the
+    /// ledger. `0` disables the age trigger.
+    ///
+    /// This is the bound that caps the **gap a restart has to rebuild**, not
+    /// the memory a process holds - the quota already does the latter, and a
+    /// lightly written table never crosses it (`docs/checkpoint.md` R2).
+    pub fn set_unsealed_max_tail_age(&self, secs: u64) {
+        self.context.unsealed_max_tail_age_ms.store(
+            secs.saturating_mul(1000),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+    }
+
+    /// `[buffer] unsealed_max_tail_age` in milliseconds; `0` means no age bound.
+    pub fn unsealed_max_tail_age_ms(&self) -> u64 {
+        self.context
+            .unsealed_max_tail_age_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Sets `[buffer] recovery_budget` (milliseconds): how long the open path
+    /// may spend filling index gaps. `0` means no bound, which is the default
+    /// because a desktop opens once and would rather pay it now.
+    pub fn set_recovery_budget_ms(&self, millis: u64) {
+        self.context
+            .recovery_budget_ms
+            .store(millis, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// `[buffer] recovery_budget` in milliseconds; `0` means no bound.
+    pub fn recovery_budget_ms(&self) -> u64 {
+        self.context
+            .recovery_budget_ms
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `[buffer] unsealed_reclaim_interval` in milliseconds, read back by the

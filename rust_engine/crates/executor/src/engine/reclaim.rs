@@ -29,13 +29,21 @@
 //! two dimensions (size and age), fuses the ranks ([`rrf_order`]), and dumps
 //! tables in that order until the ledger is back under **half the quota**.
 //!
-//! Age is measured in **commit timestamps**, not wall-clock milliseconds: a
-//! table's idleness is the distance between the engine's current commit ts and
-//! the ts of its last append. The ts sequence is allocated in commit order and
-//! never rewinds, so it orders tables the way a clock would, while staying
-//! meaningful across a restart - a wall clock would make every table look idle
-//! the moment the process restarted and put them all at the head of the first
-//! sweep.
+//! Two ages, two clocks, on purpose. The **ranking's** age is in commit
+//! timestamps: a table's idleness is the distance between the engine's current
+//! commit ts and the ts of its last append. The ts sequence is allocated in
+//! commit order and never rewinds, so it orders tables the way a clock would,
+//! while staying meaningful across a restart - a wall clock would make every
+//! table look idle the moment the process restarted and put them all at the
+//! head of the first sweep.
+//!
+//! The **tail age bound** ([`Self::has_over_age_tail`],
+//! `[buffer] unsealed_max_tail_age`, R2 of `docs/checkpoint.md`) is in
+//! monotonic milliseconds instead. Commit ts cannot express it: the counter
+//! advances by two per write transaction, so a table that stopped receiving
+//! writes would keep the same "age" forever and never come due - and that table
+//! is exactly the one whose tail matters, because nobody will write enough to
+//! cross the quota.
 
 use std::sync::atomic::Ordering;
 
@@ -205,14 +213,67 @@ impl Engine {
             return 0;
         }
         let target = self.reclaim_target();
-        if self.reclaim_target_met(target) {
+        // Age is an **independent** trigger, not a term in the target. A table
+        // can be far under the quota and still hold a tail a crash would have
+        // to rebuild; `reclaim_target_met` answers "is memory comfortable",
+        // which is a different question from "is the gap bounded"
+        // (`docs/checkpoint.md` R2). Without this, a lightly written table
+        // keeps its tail until the process exits and the next open replays the
+        // whole session into six indexes.
+        if self.reclaim_target_met(target) && !self.has_over_age_tail() {
             return 0;
         }
         // No allocator trim here. The dump itself trims on the thread that did
         // the work (see `dump_table`'s callers), and this call allocates almost
         // nothing - it freed the wrong heap and cost a thread switch.
-        self.reclaim_unsealed_until(false, || self.reclaim_target_met(target))
-            .await
+        self.reclaim_unsealed_until(false, || {
+            self.reclaim_target_met(target) && !self.has_over_age_tail()
+        })
+        .await
+    }
+
+    /// Whether any table has held unsealed rows longer than
+    /// `[buffer] unsealed_max_tail_age`.
+    ///
+    /// The clock is monotonic wall time, **not commit ts**: the latter advances
+    /// by two per write transaction, so a table that stopped receiving writes
+    /// would keep the same "age" forever and never come due. A table enters the
+    /// map on the first round that sees it holding unsealed rows and leaves it
+    /// when the figure is back to zero, so the next batch of rows starts a
+    /// fresh window instead of inheriting the age of a table that has been busy
+    /// all day.
+    ///
+    /// Cost: one stats pass per call, and the reclaim loop calls it after every
+    /// dump. That is the same order as one dump's own catalog work, and the
+    /// alternative - a per-write timestamp - would put a clock read on the
+    /// statement path for a decision only this loop makes.
+    pub(crate) fn has_over_age_tail(&self) -> bool {
+        let max_age = self
+            .context
+            .unsealed_max_tail_age_ms
+            .load(Ordering::Relaxed);
+        if max_age == 0 {
+            return false;
+        }
+        let now = monotonic_now_ms();
+        let stats = self.unsealed_table_stats();
+        let mut first_seen = self.context.unsealed_first_seen_ms.lock().unwrap();
+        // Drop the tables that are no longer holding anything: a map that only
+        // ever grew would keep reporting the age of a dump that already
+        // happened, and the round would never be able to stop.
+        let holding: std::collections::HashSet<&str> = stats
+            .iter()
+            .filter(|stat| stat.unsealed > 0)
+            .map(|stat| stat.key.as_str())
+            .collect();
+        first_seen.retain(|key, _| holding.contains(key.as_str()));
+        for stat in stats.iter().filter(|stat| stat.unsealed > 0) {
+            let since = *first_seen.entry(stat.key.clone()).or_insert(now);
+            if now.saturating_sub(since) > max_age {
+                return true;
+            }
+        }
+        false
     }
 
     async fn reclaim_unsealed_until<F>(&self, ignore_backoff: bool, mut stop: F) -> usize
@@ -667,7 +728,15 @@ impl Engine {
             // the same spelling `TableEntry` keys use.
             .map(|meta| (meta.name.to_ascii_lowercase(), meta.id))
             .collect();
-        let mapped = storage::mapped::mapped_bytes_by_table();
+        // The **extent** of each table's mappings, not how many of their pages
+        // are resident. A mapping no reader has faulted in reports zero
+        // resident bytes - a read served from the page cache never enters this
+        // process's page tables - and the candidate test below would then drop
+        // the one table this arm exists for (a table whose rows are all on
+        // disk but whose mappings are held). The extent is also what
+        // `unmap_idle_of` gives back, so the plan's promise and the release
+        // are the same quantity.
+        let mapped = storage::mapped::mapped_extent_by_table();
         let tables = self.tables.lock().unwrap();
         tables
             .iter()

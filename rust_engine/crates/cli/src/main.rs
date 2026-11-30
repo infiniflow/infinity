@@ -283,15 +283,68 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
         }
         Err(e) => eprintln!("postgres front end disabled: {e}"),
     }
-    let server = server::Server::bind_with_engine(&addr, engine)?;
+    let server = server::Server::bind_with_engine(&addr, engine.clone())?;
     println!("serving on {}", server.local_addr()?);
     // The Thrift front end is awaited **in place**: this future is the main
     // task, so its accept loop and the other two front ends share the workers
-    // without a second entry into the runtime.
-    server.serve().await;
-    // `serve` returns only after SIGINT/SIGTERM stopped the accept loop and the
-    // live connections finished; there is nothing left to serve.
+    // without a second entry into the runtime. `select!` rather than a bare
+    // `.await`: SIGTERM's default disposition kills the process before anything
+    // after the await could run, so the signal has to stop the accept loop for
+    // the shutdown below to be reachable at all.
+    tokio::select! {
+        _ = server.serve() => {}
+        _ = shutdown_signal() => {}
+    }
+    // The embedded host's shutdown, which a server did not have
+    // (`docs/checkpoint.md` §5 item 6). Without it a stopped server's last
+    // writes stay in memory: the next open replays them from the WAL and
+    // rebuilds them into every index, and a table the reclaim round never had to
+    // touch carries the whole session's gap.
+    if engine.has_work_since_checkpoint().await {
+        engine.set_flush_dumps_mem_index(true);
+        if let Err(e) = engine.flush().await {
+            eprintln!("shutdown: final checkpoint failed: {e}");
+        }
+    }
+    // The secondary tails, always: writing one reads no row, and sealing it is
+    // what lets the next open skip a scan of the whole table.
+    engine.dump_secondary_indexes().await;
+    // `WalManager::Cleanup` is the only path that removes a sealed segment, and
+    // normally the background trigger runs it. Stopping is the other moment it
+    // matters: without it the log keeps every segment it ever wrote.
+    if let Err(e) = engine.cleanup().await {
+        eprintln!("shutdown: final cleanup failed: {e}");
+    }
     Ok(())
+}
+
+/// Resolves on SIGINT or SIGTERM, whichever arrives first.
+///
+/// A supervisor stops a server with SIGTERM, and the default disposition ends
+/// the process immediately - which is why the shutdown dump was unreachable.
+/// The handler is installed when this future is first polled, i.e. after the
+/// front ends are bound.
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let (Ok(mut term), Ok(mut int)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::interrupt()),
+        ) else {
+            // Without a handler the process keeps the default behaviour, which
+            // is exactly what it did before this function existed.
+            return std::future::pending::<()>().await;
+        };
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = int.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 async fn configure_server(
@@ -384,6 +437,20 @@ async fn configure_server(
             })?;
             engine.set_unsealed_max_tables_per_round(tables);
         }
+    }
+    // `[buffer] unsealed_max_tail_age`: the age bound that caps the gap a
+    // restart has to rebuild (`docs/checkpoint.md` R2). An absent key keeps the
+    // engine's 60 s; `"0s"` disables the trigger for a deployment that would
+    // rather dump on size alone.
+    if let Some(secs) = configured_interval(text, "unsealed_max_tail_age")? {
+        engine.set_unsealed_max_tail_age(secs);
+    }
+    // `[buffer] recovery_budget`: how long the open path may spend filling
+    // index gaps before the query path's exact scan takes over. A server wants
+    // this bounded (R3 of `docs/checkpoint.md`); an absent key keeps 0, which is
+    // the desktop's "pay it once, at open".
+    if let Some(secs) = configured_interval(text, "recovery_budget")? {
+        engine.set_recovery_budget_ms(secs.saturating_mul(1000));
     }
     if !maintenance {
         engine

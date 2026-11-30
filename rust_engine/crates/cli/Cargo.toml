@@ -24,6 +24,9 @@ txn.workspace = true
 parser.workspace = true
 executor.workspace = true
 server.workspace = true
+# `tokio::select!` and `tokio::signal::*` for the shutdown path: the supervisor's
+# stop has to interrupt the accept loop, not the process.
+tokio.workspace = true
 # The `.slt` parser and validator the reference's own runner is built from; the
 # conformance command drives the engine through it, so there is one
 # implementation of the format, not two.

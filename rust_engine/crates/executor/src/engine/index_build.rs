@@ -385,6 +385,12 @@ impl Engine {
         if indexes.is_empty() {
             return Ok(());
         }
+        // A gap left unfilled is **correct**, only slower: the query path scans
+        // the rows no chunk covers (`knn_scan`'s uncovered set). What a server
+        // cannot afford is an unbounded open, so the pass stops once the budget
+        // is spent (`[buffer] recovery_budget`, `docs/checkpoint.md` R3).
+        let started = std::time::Instant::now();
+        let budget = self.recovery_budget_ms();
         for meta in indexes {
             let kind = meta.index_type.trim();
             let table = self.qualified_table(&meta.table);
@@ -442,7 +448,8 @@ impl Engine {
             let handled = !is_secondary_kind(kind)
                 && (kind.eq_ignore_ascii_case("HNSW")
                     || kind.eq_ignore_ascii_case("IVF")
-                    || kind.eq_ignore_ascii_case("FULLTEXT"));
+                    || kind.eq_ignore_ascii_case("FULLTEXT")
+                    || kind.eq_ignore_ascii_case("SPANN"));
             if !handled {
                 continue;
             }
@@ -473,6 +480,12 @@ impl Engine {
                 &table_meta.id.to_string(),
                 &meta.id.to_string(),
             )?;
+            // A record can outlive its file - a manual delete, an inode the
+            // filesystem lost, a `Cleanup` that ran between the record and the
+            // unlink. The coverage below is computed from the records, so such a
+            // record would make the index look complete while the rows it named
+            // are unreadable, leaving the query with neither a chunk nor a tail.
+            let chunks = self.readable_chunks(&table, meta.id, chunks);
             let covered = merge_covered_ranges(&chunks);
             // The rows themselves decide whether anything is missing: a span
             // holds every slot it covers, deleted ones included, so counting
@@ -498,6 +511,22 @@ impl Engine {
                 })
                 .collect();
             if gap.is_empty() {
+                continue;
+            }
+            if budget > 0
+                && started.elapsed().as_millis() as u64 >= budget
+                && kind.eq_ignore_ascii_case("HNSW")
+            {
+                // HNSW is the kind whose gap is expensive: filling it means
+                // building the graph, which is the same work a rebuild costs.
+                // Skipping is safe (the uncovered rows are scanned exactly) and
+                // the next dump or compaction rebuilds the segment.
+                //
+                // SPANN and IVF deliberately do not take this branch: their
+                // tails only collect vectors, so filling one is cheap and is the
+                // only thing that stops §5.2's permanent thinning. FULLTEXT
+                // cannot be skipped at all - a text query reads chunks plus the
+                // tail and would miss the gap outright.
                 continue;
             }
             // Only the missing rows are read, and only this index's column:
@@ -603,9 +632,119 @@ impl Engine {
                     entry.bump_unsealed(meta.id, recovered_rows);
                     entry.ivf_mem.entry(meta.id).or_default().extend(recovered);
                 }
+            } else if kind.eq_ignore_ascii_case("SPANN") {
+                // The one index whose restart rebuilt **nothing**: the chunk
+                // chain is mapped lazily by the first query and the tail is
+                // empty, so rows no chunk covers were neither in the chain nor
+                // in the tail and every query paid an exact scan for them -
+                // for the rest of the process, because the reclaim round skips
+                // an index whose tail is empty (`docs/checkpoint.md` §5.2).
+                //
+                // Feeding the gap into the segment's tail is the same shape
+                // fulltext and hnsw use: the next delta dump publishes it, and
+                // until then the tail answers. The cost is one read of the gap
+                // rows, never a rebuild - a rebuild (kmeans over the whole
+                // segment) is an order of magnitude more expensive and is what
+                // `dump_all_memory_indexes` does when nothing else will.
+                let dims = self.spann_dims_of(&table, &meta.column);
+                if dims == 0 {
+                    continue;
+                }
+                let Ok(opts) = crate::spann_mem::options_from(&meta.options) else {
+                    continue;
+                };
+                let Some((dim, element_type)) = crate::blocks::embedding_shape(&schema[ci]) else {
+                    // A column the block layout cannot decode as a vector keeps
+                    // the rebuild route; adding it to the tail would need the
+                    // text parser here, and SPANN only ever reads embeddings.
+                    continue;
+                };
+                let mut recovered: Vec<(u64, Vec<f32>)> = Vec::new();
+                let mut cursor = self.block_cursor(&table)?;
+                cursor.vectors_by_block(ci, dim, element_type, &mut |batch| {
+                    for (seq, v) in batch {
+                        if missing.contains(&(*seq as usize)) && v.len() == dims && !v.is_empty() {
+                            recovered.push((*seq, v.clone()));
+                        }
+                    }
+                    true
+                })?;
+                if recovered.is_empty() {
+                    continue;
+                }
+                let mut tables = self.tables.lock().unwrap();
+                let entry = tables.entry(self.table_key(&table)).or_default();
+                let tail = entry.spann_mem.entry(meta.id).or_insert_with(|| {
+                    crate::spann_mem::SpannTail::new(dims, opts.clone())
+                        .expect("a tail over a validated dimension")
+                });
+                let mut held = 0u64;
+                for (seq, vector) in &recovered {
+                    if tail.insert(*seq, vector).is_ok() {
+                        held += 1;
+                    }
+                }
+                // Same reason as IVF's mark: these rows are an index tail with
+                // no write behind them, and an empty mark would keep the table
+                // out of the sweep's candidate set.
+                entry.bump_unsealed(meta.id, held);
             }
         }
         Ok(())
+    }
+
+    /// The chunk records whose file is actually on disk.
+    ///
+    /// Every gap computation in [`Self::recover_mem_index`] reads the
+    /// **records**, so a record that outlives its file makes an index look
+    /// complete while the rows it named are unreadable - and a query then has
+    /// neither a chunk nor a tail to answer them from
+    /// (`docs/checkpoint.md` §7.4). Treating such a record as absent turns that
+    /// into what every kind already handles: a gap that lands in the tail.
+    ///
+    /// Only records with an empty `base_name` are checked. Those are the ones
+    /// whose file is `chunk_{id}.idx` under the segment directory; a full-text
+    /// chunk names four files after `base_name` (`.dic`/`.pos`/`.len`/`.ok`) and
+    /// has its own recovery path, so guessing at its shape here would turn a
+    /// harmless rename into a rebuild of the whole index.
+    pub(crate) fn readable_chunks(
+        &self,
+        table: &str,
+        index_id: u64,
+        chunks: Vec<catalog::layout::SegmentIndex>,
+    ) -> Vec<catalog::layout::SegmentIndex> {
+        let qualified = self.qualified_table(table);
+        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
+            return chunks;
+        };
+        let root = self.blocks_root().join(format!(
+            "db_{}/tbl_{}",
+            self.database_id_of(&qualified),
+            meta.id
+        ));
+        let mut out = Vec::with_capacity(chunks.len());
+        for (segment, entries) in chunks {
+            let dir = root.join(format!("idx_{index_id}/seg_{segment}"));
+            let kept: Vec<(u64, catalog::layout::ChunkInfo)> = entries
+                .into_iter()
+                .filter(|(chunk_id, info)| {
+                    if !info.base_name.is_empty() {
+                        return true;
+                    }
+                    let path = dir.join(format!("chunk_{chunk_id}.idx"));
+                    if path.exists() {
+                        return true;
+                    }
+                    eprintln!(
+                        "recover: {qualified} index {index_id} segment {segment} chunk \
+                         {chunk_id} has a record but no file; treating it as a gap"
+                    );
+                    false
+                })
+                .collect();
+            out.push((segment, kept));
+        }
+        out
     }
 
     pub(crate) fn build_index(&self, table: &str, column: &str) -> Result<()> {
@@ -1084,7 +1223,19 @@ impl Engine {
                         .vector
                         .entry(im.id)
                         .or_default();
-                    list.retain(|s| stamps.get(&s.chunk_id).is_some_and(|st| *st == s.stamp));
+                    // One reader per chunk. A chunk twice in this list makes
+                    // every count over it wrong, and `KnnCandidateScan::
+                    // all_covered` reads such a count as "the index covers the
+                    // table" (`knn_scan.rs`): the doubled chunk hides the rows
+                    // of a chunk that is *not* loaded, and nothing answers for
+                    // them - neither the graph nor the exact scan. The append
+                    // below keeps that invariant too; this also cleans up a
+                    // list an earlier concurrent reload left doubled.
+                    let mut seen: std::collections::HashSet<u64> = Default::default();
+                    list.retain(|s| {
+                        stamps.get(&s.chunk_id).is_some_and(|st| *st == s.stamp)
+                            && seen.insert(s.chunk_id)
+                    });
                     let total: usize = list.iter().map(|s| s.bytes).sum();
                     let have: std::collections::HashSet<u64> =
                         list.iter().map(|s| s.chunk_id).collect();
@@ -1109,15 +1260,30 @@ impl Engine {
                     }
                 }
                 if !loaded.is_empty() {
-                    self.tables
-                        .lock()
-                        .unwrap()
+                    let mut tables = self.tables.lock().unwrap();
+                    let list = tables
                         .entry(tkey)
                         .or_default()
                         .vector
                         .entry(im.id)
-                        .or_default()
-                        .extend(loaded);
+                        .or_default();
+                    // Decoding a chunk happens outside the table lock, so a
+                    // second reload that started while this one was decoding
+                    // sees the same `missing` set and decodes the same chunks.
+                    // Appending both would put **two** readers of one
+                    // `chunk_N.idx` in the list, and every count over the list
+                    // (`KnnCandidateScan::all_covered` sums the labels of every
+                    // segment) then counts that chunk's rows twice: the probe
+                    // declares the table covered while a chunk it never loaded
+                    // is not, and the rows behind the missing chunk are
+                    // answered by neither the graph nor the exact scan.
+                    let mut present: std::collections::HashSet<u64> =
+                        list.iter().map(|s| s.chunk_id).collect();
+                    for index in loaded {
+                        if present.insert(index.chunk_id) {
+                            list.push(index);
+                        }
+                    }
                 }
                 // Still over budget (or the budget shrank): evict the largest
                 // decoded graphs, which frees the most memory.
@@ -1496,6 +1662,34 @@ impl Engine {
         {
             return Ok(());
         }
+        // **Non-blocking when this task already owns the table's bottom.**
+        // `HeldBottom` is set by `run_commit_bottom`, and the capacity dumps
+        // an insert runs after its batch (`dump_sparse_and_multivector_over_
+        // capacity`) reach this function from inside that bottom half.
+        // `Engine::flush_table` takes `flush_lock` **for writing first** and
+        // only then asks for the table's bottom gate, so blocking on the
+        // read here closes the cycle commit -> flush_lock, checkpoint ->
+        // bottom gate: both park with no error and no timeout. The lane hit
+        // exactly that - three writers idle on their first `INSERT` of the
+        // round while the flusher sat on its first `FLUSH DATA`, for the
+        // whole 480 s. `dump_secondary_over_capacity_blocking` documents the
+        // same trap and takes `try_read` for it. A skipped dump is
+        // harmless: the tail stays in memory (the rows are in the blocks
+        // and the WAL, and readers merge the tail), the next insert after
+        // the checkpoint retries, and a later dump writes the same rows.
+        //
+        // The lock is decided **before** the commit ts is reserved: the skip
+        // returned below has published nothing, so it must not spend one - the
+        // reference's empty dump ("skipped dumping MemIndex ... since it
+        // doesn't exist", `NewTxn::DumpMemIndex`) spends none either.
+        let early = if crate::engine::statements::HeldBottom::holds(&self.table_key(&table)) {
+            match self.storage.flush_lock.try_read() {
+                Ok(guard) => Some(guard),
+                Err(_) => return Ok(()),
+            }
+        } else {
+            None
+        };
         let turn = self.txn.reserve_commit_ts();
         let ts = turn.ts();
         // The reference writes the chunk files and their catalog records inside
@@ -1520,7 +1714,10 @@ impl Engine {
             // each other (`docs/MAP_MANAGER_PLAN.md` §13.3). A read lock is what
             // lets two different indexes of one bulk FLUSH seal concurrently -
             // which the checkpoint's shared lock already allows.
-            let _serial = self.storage.flush_lock.read().await;
+            let _serial = match early {
+                Some(guard) => guard,
+                None => self.storage.flush_lock.read().await,
+            };
             // The decisive read, with imports excluded: `stage_import` holds
             // this lock to raise the marker, so a marker that is absent here
             // cannot appear before the seal finishes.
@@ -1535,9 +1732,18 @@ impl Engine {
             self.seal_index_tail(&seal_table, &seal_index).await;
             if let Some(meta) = self.storage.catalog.get_table_by_name(&table)? {
                 let _ = self
-                    .publish_index_chunks(&table, meta.id, Some((index, ts)))
+                    .publish_index_chunks(&table, meta.id, (index, ts))
                     .await;
             }
+            // The record this dump writes becomes durable with the frame
+            // appended below; the bytes it names must be durable **first**.
+            // Chunk writers go through `write_parts(.., false)`, so before this
+            // the data sat in the page cache and the rename in a journal: a
+            // power cut after the frame left a record whose file reads as zeros,
+            // which the open path cannot detect ("unreadable" is the only signal
+            // and the file does open). See `docs/checkpoint.md` §7.4.
+            self.sync_index_chunk_files(&table, version.index.id)
+                .await?;
             // The chunk this dump wrote is what a reader must now map: reload
             // the HNSW/IVF/SPANN reader for this index so the next query reads
             // the chunk instead of a stale in-memory build. Skip eager reload
@@ -1591,6 +1797,59 @@ impl Engine {
         })
         .await?;
         self.fold_dumped_mirror(&table, index).await
+    }
+
+    /// `fsync`s one index's chunk files and the segment directories that name
+    /// them, before a dump's record is committed.
+    ///
+    /// Every chunk writer here goes through `write_parts(path, parts, false)`:
+    /// the bytes reach the page cache and the rename reaches the directory
+    /// entry, but neither is on the disk. The record that names the chunk
+    /// becomes durable with the `DumpIndex` frame appended right after this, so
+    /// without the barrier a power cut separates the two - and that is the one
+    /// state the open path cannot recognise, because the file still opens (its
+    /// length and magic survive, its pages read as zeros). See
+    /// `docs/checkpoint.md` §7.4.
+    ///
+    /// Runs on the blocking pool: one dump writes a handful of files, while the
+    /// filesystem-wide `syncfs` would stall unrelated writes for its duration.
+    async fn sync_index_chunk_files(&self, table: &str, index_id: u64) -> Result<()> {
+        let Some(meta) = self.storage.catalog.get_table_by_name(table)? else {
+            return Ok(());
+        };
+        let root = self.blocks_root().join(format!(
+            "db_{}/tbl_{}/idx_{}",
+            self.database_id_of(table),
+            meta.id,
+            index_id
+        ));
+        let dir = root.clone();
+        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+            let Ok(entries) = std::fs::read_dir(&root) else {
+                // No directory yet: the dump published nothing to sync.
+                return Ok(());
+            };
+            for entry in entries.flatten() {
+                let seg = entry.path();
+                if !seg.is_dir() {
+                    continue;
+                }
+                for file in std::fs::read_dir(&seg)?.flatten() {
+                    let file = file.path();
+                    if file.is_file() {
+                        std::fs::File::open(&file)?.sync_all()?;
+                    }
+                }
+                // The rename's durability belongs to the **directory**: a file
+                // synced before its entry leaves the entry able to vanish.
+                storage::definition::format::sync_dir(&seg)?;
+            }
+            storage::definition::format::sync_dir(&root)?;
+            Ok(())
+        })
+        .await
+        .map_err(|e| common::Error::Unrecoverable(format!("chunk fsync join: {e}")))?
+        .map_err(|e| common::Error::io(&dir, e))
     }
 
     /// Folds a PLAID mirror this dump grew past `max_open_chunks_per_index`.
@@ -1778,7 +2037,7 @@ impl Engine {
                 // commit). This is the same publish the explicit dump performs, so
                 // an index needs no second dump to become readable.
                 let _ = self
-                    .publish_index_chunks(&qualified, meta.id, Some((im.name.as_str(), ts)))
+                    .publish_index_chunks(&qualified, meta.id, (im.name.as_str(), ts))
                     .await;
                 let _ = self.stamp_chunk_ts_of(&qualified, &im.name, ts, |segment, id, _| {
                     !before.contains(&(segment, id))
@@ -1849,10 +2108,15 @@ impl Engine {
         } else if meta.index_type.eq_ignore_ascii_case("BMP") {
             self.seal_sparse_index(&table, meta.id).await;
         } else if meta.index_type.eq_ignore_ascii_case("HNSW") {
-            if self.dump_hnsw_index(&table, &meta.name).await.is_ok() {
-                // The graph belongs to this index (the registry is keyed by
-                // index id), so its dump is what releases it.
-                self.release_hnsw_memory(&table, meta.id);
+            // The rewrites say which segments reached a chunk; the graphs of the
+            // rest must stay, or the rows only they hold are lost.
+            if let Ok((_, rewrites)) = self.write_hnsw_chunk(&table, &meta.name, true, false).await
+            {
+                let done: std::collections::HashSet<u32> =
+                    rewrites.iter().map(|r| r.segment).collect();
+                if !done.is_empty() {
+                    self.release_hnsw_memory(&table, meta.id, Some(&done));
+                }
             }
         } else if meta.index_type.eq_ignore_ascii_case("IVF") {
             // A `DumpIndex` seals the segment's memory tail, not a fresh
@@ -1948,19 +2212,37 @@ impl Engine {
         }
     }
 
-    /// Releases the memory graph an index's dump just sealed.
+    /// Releases the memory graphs an index's dump just sealed.
     ///
     /// Keyed by index id, so two HNSW indexes on one column own two graphs and
     /// the first dump cannot starve the second (`MemIndex` identity is
     /// `(index_id, segment)` in the reference).
-    pub(crate) fn release_hnsw_memory(&self, table: &str, index_id: u64) {
+    ///
+    /// `sealed` names the segments that reached a chunk file; `None` means the
+    /// caller rewrote every segment (`PopulateIndex(…, kCompact)` rebuilds the
+    /// graph before its dump). Clearing the whole index regardless was wrong: a
+    /// segment `write_hnsw_chunk` skipped - its graph was locked by a reader, or
+    /// its recorded chunk already looked like it covered the segment - kept its
+    /// rows nowhere else once this cleared it.
+    pub(crate) fn release_hnsw_memory(
+        &self,
+        table: &str,
+        index_id: u64,
+        sealed: Option<&std::collections::HashSet<u32>>,
+    ) {
         let key = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
         if let Some(e) = tables.get_mut(&key) {
-            // Every segment's graph of this index, not one: the key is
-            // `(index_id, segment)`.
-            e.hnsw_mem.retain(|(id, _), _| *id != index_id);
-            e.index_pending_bytes.insert(index_id, 0);
+            e.hnsw_mem.retain(|(id, seg), _| {
+                *id != index_id || sealed.is_some_and(|done| !done.contains(seg))
+            });
+            // The charge covers the index, so it may only zero once no graph of
+            // this index is left - which is the case whenever the dump sealed
+            // every segment that held rows.
+            let emptied = !e.hnsw_mem.keys().any(|(id, _)| *id == index_id);
+            if emptied || sealed.is_none() {
+                e.index_pending_bytes.insert(index_id, 0);
+            }
             e.hnsw_topup = true;
         }
     }
@@ -5192,7 +5474,9 @@ impl Engine {
             return;
         }
         let tkey = self.table_key(table);
-        let full: Vec<u64> = {
+        // `(index id, segment)` of the graphs that are over the bound. The
+        // segment is kept: what a dump may clear is decided per segment below.
+        let full: Vec<(u64, u32)> = {
             let tables = self.tables.lock().unwrap();
             tables
                 .get(&tkey)
@@ -5200,7 +5484,7 @@ impl Engine {
                     e.hnsw_mem
                         .iter()
                         .filter(|(_, m)| m.try_lock().map(|g| g.len() >= capacity).unwrap_or(false))
-                        .map(|((id, _), _)| *id)
+                        .map(|((id, seg), _)| (*id, *seg))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -5213,18 +5497,42 @@ impl Engine {
         };
         let mut dumped = false;
         for im in indexes {
-            if !im.index_type.eq_ignore_ascii_case("HNSW") || !full.contains(&im.id) {
+            if !im.index_type.eq_ignore_ascii_case("HNSW")
+                || !full.iter().any(|(id, _)| *id == im.id)
+            {
                 continue;
             }
-            if self.dump_hnsw_index(&im.table, &im.name).await.is_ok() {
-                dumped = true;
+            // `write_hnsw_chunk`, not `dump_hnsw_index`: the rewrites say which
+            // segments actually reached a chunk file.
+            let Ok((_, rewrites)) = self
+                .write_hnsw_chunk(&im.table, &im.name, true, false)
+                .await
+            else {
+                continue;
+            };
+            let done: std::collections::HashSet<u32> = rewrites.iter().map(|r| r.segment).collect();
+            if done.is_empty() {
+                continue;
+            }
+            dumped = true;
+            // `index_pending_bytes` is the whole index's charge, so it may only
+            // drop to zero when every over-capacity segment made it into a chunk.
+            let all = full
+                .iter()
+                .filter(|(id, _)| *id == im.id)
+                .all(|(_, seg)| done.contains(seg));
+            // Only the segments the dump emptied into a chunk. Clearing the
+            // whole index was wrong: a segment `write_hnsw_chunk` skipped - its
+            // graph was locked by a reader (`try_lock`), or its recorded chunk
+            // already looked like it covered the segment - kept its rows nowhere
+            // else once this cleared it, and they stayed unanswerable
+            // (`ix_31: HNSW self-query 1168` missing on every retry, with
+            // `COUNT(*)` and `SUM(id)` exact).
+            self.release_hnsw_memory(table, im.id, Some(&done));
+            if all {
                 let mut tables = self.tables.lock().unwrap();
                 if let Some(e) = tables.get_mut(&tkey) {
-                    // Every segment's graph of this index: the dump emptied
-                    // them all into their own chunks.
-                    e.hnsw_mem.retain(|(id, _), _| *id != im.id);
                     e.index_pending_bytes.insert(im.id, 0);
-                    e.hnsw_topup = true;
                 }
             }
         }
@@ -5236,6 +5544,74 @@ impl Engine {
         if dumped {
             storage::trim_allocator();
         }
+    }
+
+    /// The row bound for BMP and PLAID, the counterpart of
+    /// [`Self::dump_hnsw_over_capacity`].
+    ///
+    /// Neither kind had one (`docs/checkpoint.md` §3.1): their tails grew until
+    /// the byte quota or a watermark came due, and on a server the quota is the
+    /// only trigger that ever fires. A PLAID tail is the worse case for the same
+    /// row count - it holds one vector per token and a dump rebuilds the index -
+    /// so the bound matters more here, not less.
+    pub(crate) async fn dump_sparse_and_multivector_over_capacity(&self, table: &str) {
+        let capacity = self.memindex_capacity();
+        if capacity == 0 {
+            return;
+        }
+        let tkey = self.table_key(table);
+        let (sparse_full, mv_full) = {
+            let tables = self.tables.lock().unwrap();
+            let Some(entry) = tables.get(&tkey) else {
+                return;
+            };
+            // `try_read`, like the HNSW probe above: a write that holds the tail
+            // is already doing what this function would ask for, and waiting
+            // here would put a lock the write path owns in front of the commit.
+            let sparse: Vec<u64> = entry
+                .sparse
+                .iter()
+                .filter(|(_, index)| {
+                    index
+                        .try_read()
+                        .map(|guard| guard.tail.len() >= capacity)
+                        .unwrap_or(false)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            let mv: Vec<u64> = entry
+                .mv
+                .iter()
+                .filter(|(_, index)| {
+                    index
+                        .try_read()
+                        .map(|guard| guard.tail.len() >= capacity)
+                        .unwrap_or(false)
+                })
+                .map(|(id, _)| *id)
+                .collect();
+            (sparse, mv)
+        };
+        if sparse_full.is_empty() && mv_full.is_empty() {
+            return;
+        }
+        let Ok(indexes) = self.storage.catalog.indexes_of_table(table) else {
+            return;
+        };
+        for im in indexes {
+            let bmp = im.index_type.eq_ignore_ascii_case("BMP")
+                || im.index_type.eq_ignore_ascii_case("SPARSE");
+            let plaid = im.index_type.eq_ignore_ascii_case("PLAID");
+            if !((bmp && sparse_full.contains(&im.id)) || (plaid && mv_full.contains(&im.id))) {
+                continue;
+            }
+            // The **dump transaction**, not the chunk writer: it seals this
+            // kind's tail (a BMP spill for one, a row list for the other) and
+            // releases it. `write_plaid_index` alone leaves the tail in place,
+            // so the next statement would dump the same rows again.
+            let _ = self.dump_index_transaction(&im.table, &im.name).await;
+        }
+        self.recompute_memindex_total();
     }
 
     /// The declared dimension of `column`, or `0` when it is not a vector.
@@ -5260,7 +5636,7 @@ impl Engine {
     /// the column. The tree is **in memory** - the next checkpoint publishes it
     /// as the segment's `chunk_{n}.idx` and swaps this handle for the file
     /// form, exactly like a HNSW memory segment.
-    fn rebuild_one_spann(
+    pub(crate) fn rebuild_one_spann(
         &self,
         table: &str,
         im: &catalog::IndexMeta,

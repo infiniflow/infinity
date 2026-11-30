@@ -430,6 +430,32 @@ pub fn error_bound_parts(q: &QueryCode, norm: f32, error: f32) -> f32 {
     2.0 * norm * q.norm * (dir_err + quant_err)
 }
 
+/// How far the **true** vector can lie from [`dequantize`]'s estimate, in the
+/// same units as a page's radius.
+///
+/// `norm` is `‖o − c‖` of the vector the code was made from and `error` is
+/// `⟨u, û⟩`, so for two unit directions `‖u − û‖ ≤ √(2(1 − error))` and
+/// `‖o − estimate‖ ≤ norm · √(2(1 − error))`.
+///
+/// A page rebuilt from codes - a split of a leaf whose rows are not in a block
+/// file yet, a merge of published rows - knows a row's distance to its **new**
+/// centroid only up to that much, and `search` prunes on
+/// `|q − centroid| − radius`. A radius that stops short of the true row hides
+/// it from every query: the leaf is skipped before its slots are read, the row
+/// is still in the slot page and still counted by `row_ids()`, so the query path
+/// treats it as covered and never rescans it. Measured: `SPANN self-query 2760`
+/// answered ten real neighbours while the row sat in a leaf with
+/// `radius=0.6967` at `|q−centroid|=1.3041`.
+///
+/// A member encoded straight from its vector needs none of this, so the slack
+/// only has to be added where the vector came from a code; adding it everywhere
+/// costs a few percent of radius and no recall, which is the right side for a
+/// bound to err on.
+pub fn direction_slack(c: &Code) -> f32 {
+    let delta = (2.0 * (1.0 - c.error)).max(0.0).sqrt();
+    c.norm * delta
+}
+
 /// Reconstructs the raw vector from its code (tests and the `store_full_vectors`
 /// debug switch).
 pub fn dequantize(rot: &Rotation, rot_centroid: &[f32], c: &Code) -> Vec<f32> {

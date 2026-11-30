@@ -801,7 +801,11 @@ impl super::Engine {
     /// This is what makes the mappings reclaimable at all: a symbol holds its
     /// block's `MappedFile` handles, and a mapping with a handle is never idle.
     fn drop_block_symbols_for_reclaim(&self, want: usize) -> usize {
-        let mut tables: Vec<(u64, u64)> = storage::mapped::mapped_bytes_by_table()
+        // The mapping **extent** per table: this loop is choosing whose
+        // symbols to drop so their mappings can be unmapped, and the extent is
+        // what that then gives back (`unmap_idle_of` reports it). The resident
+        // figure would rank a table nothing has faulted in at zero.
+        let mut tables: Vec<(u64, u64)> = storage::mapped::mapped_extent_by_table()
             .into_iter()
             .collect();
         tables.sort_by_key(|(_, bytes)| std::cmp::Reverse(*bytes));

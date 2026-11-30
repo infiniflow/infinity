@@ -2422,12 +2422,8 @@ impl Engine {
                             name,
                         );
                         if let Ok(Some((_, create_ts))) = record {
-                            self.publish_index_chunks(
-                                table,
-                                meta.id,
-                                Some((name.as_str(), create_ts)),
-                            )
-                            .await?;
+                            self.publish_index_chunks(table, meta.id, (name.as_str(), create_ts))
+                                .await?;
                         }
                     }
                 }

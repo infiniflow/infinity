@@ -508,6 +508,7 @@ impl Engine {
             storage: Storage {
                 catalog,
                 flush_lock: tokio::sync::RwLock::new(()),
+                hnsw_dump_locks: Default::default(),
                 // The subsystems are built above, so the storage is writable
                 // the moment it exists: the reference's standalone/leader
                 // startup path reaches `kWritable` in `AdminToWriter` before
@@ -532,6 +533,9 @@ impl Engine {
                 unsealed_reclaim_interval: std::sync::atomic::AtomicU64::new(30_000),
                 unsealed_drained_at: std::sync::atomic::AtomicU64::new(0),
                 unsealed_max_tables_per_round: std::sync::atomic::AtomicUsize::new(100),
+                unsealed_max_tail_age_ms: std::sync::atomic::AtomicU64::new(60_000),
+                recovery_budget_ms: std::sync::atomic::AtomicU64::new(0),
+                unsealed_first_seen_ms: Mutex::new(std::collections::HashMap::new()),
                 recall: std::sync::Mutex::new(std::collections::HashMap::new()),
                 object_store: Mutex::new(None),
                 hnsw_budget: std::sync::atomic::AtomicUsize::new(8 * 1024 * 1024 * 1024),
@@ -5082,6 +5086,237 @@ impl Engine {
     pub fn text_index_state_of(&self, table: &str, probe: &[u64]) -> Option<String> {
         let index_id = self.fulltext_index_id(table, "body")?;
         Some(self.text_index_state(table, index_id, probe))
+    }
+
+    /// [`Self::spann_state`] for an **integration** test (same gating reason as
+    /// [`Self::text_index_state_of`]).
+    #[cfg(debug_assertions)]
+    pub fn spann_state_of(
+        &self,
+        table: &str,
+        column: &str,
+        probe: &[u64],
+        query: Option<&[f32]>,
+    ) -> Option<String> {
+        let index_id = self
+            .index_ids_on_column_of_kind(table, column, &["SPANN"])
+            .into_iter()
+            .next()?;
+        Some(self.spann_state(table, index_id, probe, query))
+    }
+
+    /// [`Self::hnsw_state`] for an **integration** test (same gating reason as
+    /// [`Self::text_index_state_of`]).
+    #[cfg(debug_assertions)]
+    pub fn hnsw_state_of(&self, table: &str, column: &str, probe: &[u64]) -> Option<String> {
+        let index_id = self
+            .index_ids_on_column_of_kind(table, column, &["HNSW"])
+            .into_iter()
+            .next()?;
+        Some(self.hnsw_state(table, index_id, probe))
+    }
+
+    /// What this HNSW index holds, beside the live row count the query path
+    /// compares it against.
+    ///
+    /// `all_covered` (`knn_scan.rs`) decides from a **count** - "as many labels
+    /// as live rows" - that the graph answers for the whole table, and then
+    /// returns only what the traversal found. Two things make that count a lie:
+    /// labels that name a row twice (a chunk written over a span another chunk
+    /// already covers) inflate it, and a graph whose traversal reaches fewer
+    /// nodes than it labels answers a short top-k while claiming coverage.
+    /// `labelled` / `unique` / `nodes` per chunk are what tell them apart.
+    #[cfg(debug_assertions)]
+    pub fn hnsw_state(&self, table: &str, index_id: u64, probe: &[u64]) -> String {
+        let tkey = self.table_key(table);
+        let tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get(&tkey) else {
+            return format!("{table}: no table entry");
+        };
+        let segments = entry.vector.get(&index_id).cloned().unwrap_or_default();
+        let mems: Vec<(
+            u32,
+            std::sync::Arc<tokio::sync::Mutex<crate::hnsw_mem::HnswIndexInMem>>,
+        )> = entry
+            .hnsw_mem
+            .iter()
+            .filter(|((id, _), _)| *id == index_id)
+            .map(|((_, segment), m)| (*segment, std::sync::Arc::clone(m)))
+            .collect();
+        let mut out = format!(
+            "{table}#{index_id} live_rows={:?} chunks={} mems={}",
+            entry.live_rows,
+            segments.len(),
+            mems.len()
+        );
+        let mut all: std::collections::HashSet<u32> = Default::default();
+        let mut labelled = 0usize;
+        for (at, seg) in segments.iter().enumerate() {
+            let labels: &[u32] = &seg.labels;
+            all.extend(labels.iter().copied());
+            labelled += labels.len();
+            let holds: Vec<u64> = probe
+                .iter()
+                .copied()
+                .filter(|row| labels.contains(&(*row as u32)))
+                .collect();
+            out.push_str(&format!(
+                "\n  seg{at} chunk={} nodes={} labels={} range={:?} stamp={:?} entry={:?} level={} holds={holds:?}",
+                seg.chunk_id,
+                seg.index.len(),
+                labels.len(),
+                labels
+                    .iter()
+                    .copied()
+                    .min()
+                    .zip(labels.iter().copied().max()),
+                seg.stamp,
+                seg.index.index().entry_point(),
+                seg.index.index().max_level(),
+            ));
+        }
+        for (at, (segment, mem)) in mems.iter().enumerate() {
+            match mem.try_lock() {
+                Ok(mem) => {
+                    labelled += mem.rows().len();
+                    all.extend(mem.rows().iter().map(|row| *row as u32));
+                    let holds: Vec<u64> = probe
+                        .iter()
+                        .copied()
+                        .filter(|row| mem.rows().contains(row))
+                        .collect();
+                    out.push_str(&format!(
+                        "\n  mem{at} segment={segment} nodes={} rows={} entry={:?} level={} holds={holds:?}",
+                        mem.index().len(),
+                        mem.rows().len(),
+                        mem.index().entry_point(),
+                        mem.index().max_level(),
+                    ));
+                }
+                Err(_) => out.push_str(&format!("\n  mem{at} segment={segment} locked")),
+            }
+        }
+        out.push_str(&format!("\n  labelled={labelled} unique={}", all.len()));
+        out
+    }
+
+    /// What this SPANN index holds, as three numbers a short `MATCH VECTOR`
+    /// answer has to be judged against.
+    ///
+    /// The query path decides "the tree covers the table" from the handle's
+    /// **directory count** (`ChunkChain::len`, the `members` of every reachable
+    /// leaf) and skips the exact scan for the rows it claims. That count is a
+    /// declaration, not a page read: a leaf whose `members` over-claims makes
+    /// the tree look complete while the rows behind the claim are in no slot
+    /// page - and then nothing answers for them, neither the tree (they are
+    /// not in it) nor the exact scan (they are "covered"). So the dump prints
+    /// the declaration (`len`) beside the rows the slot pages actually name
+    /// (`row_ids` / `coverage`), per chain.
+    #[cfg(debug_assertions)]
+    pub fn spann_state(
+        &self,
+        table: &str,
+        index_id: u64,
+        probe: &[u64],
+        query: Option<&[f32]>,
+    ) -> String {
+        use crate::spann_mem::SpannHandle;
+        let tkey = self.table_key(table);
+        let (handle, tail, live_rows) = {
+            let tables = self.tables.lock().unwrap();
+            let Some(entry) = tables.get(&tkey) else {
+                return format!("{table}: no table entry");
+            };
+            (
+                entry.spann.get(&index_id).cloned(),
+                entry.spann_mem.get(&index_id).cloned(),
+                entry.live_rows,
+            )
+        };
+        let mut out = format!(
+            "{table}#{index_id} live_rows={live_rows:?} handle={} tail={}",
+            handle
+                .as_ref()
+                .map(|h| h.len().to_string())
+                .unwrap_or_else(|| "absent".to_string()),
+            tail.as_ref()
+                .map(|t| t.len().to_string())
+                .unwrap_or_else(|| "absent".to_string()),
+        );
+        let mut covered: std::collections::HashSet<u64> = Default::default();
+        if let Some(handle) = &handle {
+            let ids = handle.row_ids();
+            covered.extend(ids.iter().copied());
+            out.push_str(&format!(
+                "\n  handle row_ids={} dim={}",
+                ids.len(),
+                handle.dim()
+            ));
+            if let SpannHandle::File(chains) = handle.as_ref() {
+                for (at, chain) in chains.iter().enumerate() {
+                    let cov = chain.coverage();
+                    out.push_str(&format!(
+                        "\n  chain{at} len={} leaves={} slot_rows={} duplicates={} dangling={}",
+                        chain.len(),
+                        chain.tree_meta().len(),
+                        cov.rows,
+                        cov.duplicates.len(),
+                        cov.dangling.len()
+                    ));
+                    let Some(query) = query else { continue };
+                    // Which leaf holds the probe row, and does the descent's
+                    // own bound (`|q − centroid| − radius`) already exclude it?
+                    // A row inside a leaf whose sphere does not reach it is
+                    // invisible no matter how wide the beam is.
+                    for meta in chain.tree_meta() {
+                        let rows = chain.slot_row_ids(meta.key).unwrap_or_default();
+                        if !rows.iter().any(|r| probe.contains(r)) {
+                            continue;
+                        }
+                        let centroid_distance: f32 = query
+                            .iter()
+                            .zip(&meta.centroid)
+                            .map(|(a, b)| (a - b) * (a - b))
+                            .sum::<f32>()
+                            .sqrt();
+                        // `slot_members` reads the codes as well as the ids: a
+                        // `None` here means the leaf's ids name the row but its
+                        // codes cannot be read, so every scan skips the leaf
+                        // while coverage counts the row as held.
+                        let members = chain.slot_members(meta.key);
+                        out.push_str(&format!(
+                            "\n  chain{at} leaf {} holds the probe: ids={} members={:?} \
+                             declared={} level={} radius={:.4} |q−centroid|={:.4} \
+                             bounded={} codes_readable={}",
+                            meta.key,
+                            rows.len(),
+                            members.as_ref().map(|m| m.len()),
+                            meta.members,
+                            meta.level,
+                            meta.radius,
+                            centroid_distance,
+                            centroid_distance <= meta.radius + 1e-4,
+                            members.is_some()
+                        ));
+                    }
+                    for topn in [10usize, 1024] {
+                        let hits = chain.search(query, topn, Some(usize::MAX));
+                        out.push_str(&format!(
+                            "\n  chain{at} search(topn={topn}, beam=all) -> {} rows, probe in={}",
+                            hits.len(),
+                            hits.iter().any(|(id, _)| probe.contains(id))
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(tail) = &tail {
+            covered.extend(tail.row_ids());
+        }
+        for row in probe {
+            out.push_str(&format!("\n  row {row}: covered={}", covered.contains(row)));
+        }
+        out
     }
 
     /// The cached index for `index_id`, when it belongs to the current layout and

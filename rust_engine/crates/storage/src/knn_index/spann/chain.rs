@@ -308,6 +308,17 @@ impl ChunkChain {
         self.layers[layer].slot_members(key)
     }
 
+    /// `key`'s row ids only, from its owning layer.
+    ///
+    /// Separate from [`Self::slot_members`] because the two can disagree: the
+    /// ids column reads on its own (`4 B/row`) while the codes page is what a
+    /// scan needs, so a leaf whose codes cannot be read is "covered" by
+    /// [`Self::row_ids`] and invisible to [`Self::search`].
+    pub fn slot_row_ids(&self, key: PartitionKey) -> Option<Vec<u64>> {
+        let layer = self.owner(key)?;
+        self.layers[layer].slot_row_ids(key)
+    }
+
     /// The merged directory, ascending by key - what a live tree loads.
     pub fn tree_meta(&self) -> Vec<ChainMeta> {
         self.owners

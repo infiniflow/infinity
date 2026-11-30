@@ -54,6 +54,11 @@ use super::partition::Partition;
 use super::quantize::{self, Rotation};
 use super::{Member, Options, PartitionKey, SpannError, SpannIndex, ROOT_KEY};
 
+/// A leaf's rows, as [`PageTree::gather_rows`] returns them: the vectors (raw
+/// or dequantized), their row ids, and each vector's slack (how far the true
+/// row may lie beyond the code it was dequantized from).
+type LeafRows = (Vec<Vec<f32>>, Vec<u64>, Vec<f32>);
+
 /// The directory half of one page: what routing needs and nothing else.
 ///
 /// Deliberately without the slot column - loading 128 codes per visited page
@@ -314,15 +319,20 @@ impl<'a> PageTree<'a> {
         };
         let code = quantize::encode(&self.rot, &rot_centroid, vector);
         let radius = l2_sq(vector, &centroid).sqrt();
-        let page = self
-            .pages
-            .get_mut(&leaf)
-            .ok_or_else(|| PageTreeError::Corrupt(format!("leaf {leaf} vanished")))?;
-        if radius > page.radius {
-            page.radius = radius;
-        }
-        page.members.push(Member { id: row_id, code });
-        page.recount(self.per_member);
+        let (previous_radius, grew) = {
+            let page = self
+                .pages
+                .get_mut(&leaf)
+                .ok_or_else(|| PageTreeError::Corrupt(format!("leaf {leaf} vanished")))?;
+            let previous = page.radius;
+            let grew = radius > previous;
+            if grew {
+                page.radius = radius;
+            }
+            page.members.push(Member { id: row_id, code });
+            page.recount(self.per_member);
+            (previous, grew)
+        };
         self.touch(leaf);
         if let Err(error) = self.mark_dirty(leaf) {
             // The row was appended before the accounting; take it back, or the
@@ -332,6 +342,21 @@ impl<'a> PageTree<'a> {
                 page.recount(self.per_member);
             }
             return Err(error);
+        }
+        if grew {
+            // The leaf now reaches further than before, so every ancestor's
+            // bound has to reach that far too - otherwise the rows this insert
+            // made reachable are pruned by the query's `radius_lower`.
+            if let Err(error) = self.widen_upwards(leaf) {
+                // Refused rather than published unreachable: the caller hands
+                // the row back to the tail, which answers until a later dump.
+                if let Some(page) = self.pages.get_mut(&leaf) {
+                    page.members.pop();
+                    page.radius = previous_radius;
+                    page.recount(self.per_member);
+                }
+                return Err(error);
+            }
         }
         if self.page_len(leaf) > self.opts.max_partition_size {
             self.queue_fixup(leaf);
@@ -576,7 +601,7 @@ impl<'a> PageTree<'a> {
         &mut self,
         key: u64,
         source: Option<&dyn Fn(u64) -> Option<Vec<f32>>>,
-    ) -> Result<(Vec<Vec<f32>>, Vec<u64>), PageTreeError> {
+    ) -> Result<LeafRows, PageTreeError> {
         self.ensure_slots(key)?;
         let page = self
             .pages
@@ -585,15 +610,25 @@ impl<'a> PageTree<'a> {
         let rot_centroid = page.rot_centroid(&self.rot).to_vec();
         let mut vectors = Vec::with_capacity(page.members.len());
         let mut ids = Vec::with_capacity(page.members.len());
+        // Per row: how far the true vector may lie beyond `vectors[i]`, because
+        // that entry is a dequantized estimate rather than the row itself. The
+        // page built from these rows has to widen its radius by it
+        // (`quantize::direction_slack`), or the row it cannot quite reach is
+        // pruned out of every query.
+        let mut slacks = Vec::with_capacity(page.members.len());
         for member in &page.members {
-            let vector = match source.and_then(|fetch| fetch(member.id)) {
-                Some(vector) if vector.len() == self.dim => vector,
-                _ => quantize::dequantize(&self.rot, &rot_centroid, &member.code),
+            let (vector, slack) = match source.and_then(|fetch| fetch(member.id)) {
+                Some(vector) if vector.len() == self.dim => (vector, 0.0),
+                _ => (
+                    quantize::dequantize(&self.rot, &rot_centroid, &member.code),
+                    quantize::direction_slack(&member.code),
+                ),
             };
             vectors.push(vector);
             ids.push(member.id);
+            slacks.push(slack);
         }
-        Ok((vectors, ids))
+        Ok((vectors, ids, slacks))
     }
 
     fn ensure_slots(&mut self, key: u64) -> Result<(), PageTreeError> {
@@ -623,15 +658,68 @@ impl<'a> PageTree<'a> {
         Ok(())
     }
 
+    /// Widens the radius of every ancestor of `key` until each one still bounds
+    /// the rows below it.
+    ///
+    /// The query prunes a subtree on `|q − centroid| − radius`
+    /// ([`super::search::radius_lower`] / [`super::search::l2_can_beat`]), so a
+    /// node's `radius` has to be an upper bound of every row's distance to that
+    /// node's centroid. Only a **leaf** maintained it: `insert` and `merge`
+    /// widen it row by row. An interior node kept whatever the leaf it was
+    /// split from had, and a new sibling (or a leaf that grew) could stick out
+    /// of it - and then the rows beyond the old bound are invisible to the
+    /// search while still being in a leaf, still counted by `len()` and
+    /// `row_ids()`, so the query path counts them as *covered* and does not
+    /// scan them exactly either. That is a row that is committed, present and
+    /// unsearchable (measured: `SPANN self-query … answered [14, 2810, …]` over
+    /// a table whose tree held the row, with no dangling edge and no short
+    /// directory count).
+    ///
+    /// The invariant is monotone, so the walk stops at the first ancestor that
+    /// already bounds its child: nothing above it can have become too small.
+    fn widen_upwards(&mut self, mut key: u64) -> Result<(), PageTreeError> {
+        loop {
+            let Some(parent) = self.parents.get(&key).copied() else {
+                return Ok(());
+            };
+            let Some((child_centroid, child_radius)) = self
+                .pages
+                .get(&key)
+                .map(|page| (page.centroid.clone(), page.radius))
+            else {
+                // Evicted clean: the next load reads its published radius, and
+                // a page that was not written cannot have a newer one.
+                return Ok(());
+            };
+            let Some(parent_centroid) = self.load(parent).map(|page| page.centroid.clone()) else {
+                return Ok(());
+            };
+            let Some(old) = self.pages.get(&parent).map(|page| page.radius) else {
+                return Ok(());
+            };
+            let reach = l2_sq(&parent_centroid, &child_centroid).sqrt() + child_radius;
+            if reach <= old {
+                return Ok(());
+            }
+            if let Some(page) = self.pages.get_mut(&parent) {
+                page.radius = reach;
+            }
+            self.mark_dirty(parent)?;
+            key = parent;
+        }
+    }
+
     fn split(
         &mut self,
         key: u64,
         source: Option<&dyn Fn(u64) -> Option<Vec<f32>>>,
     ) -> Result<(), PageTreeError> {
-        let (vectors, ids) = self.gather_rows(key, source)?;
+        let (vectors, ids, slacks) = self.gather_rows(key, source)?;
         if vectors.len() < 2 {
             return Ok(());
         }
+        let slack_of: std::collections::HashMap<u64, f32> =
+            ids.iter().copied().zip(slacks.iter().copied()).collect();
         let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
         let target = self.opts.max_partition_size;
         let groups_wanted = if vectors.len() <= 2 * target {
@@ -693,13 +781,34 @@ impl<'a> PageTree<'a> {
         let mut created = Vec::new();
         for group in groups.iter().filter(|group| !group.is_empty()) {
             let child = self.alloc_key();
-            let page = self.make_leaf(group);
+            let slack = group
+                .iter()
+                .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
+                .fold(0.0f32, f32::max);
+            let page = self.make_leaf(group, slack);
             self.resident += page.bytes;
             self.pages.insert(child, page);
             self.parents.insert(child, key);
             created.push(child);
         }
+        // An interior node's radius bounds its **children's spheres**, which is
+        // not the member radius it held as a leaf: a child's own sphere can
+        // stick out of the region its members covered (`|c − p| + c.radius`).
+        // Keeping the old value there pruned the far child's rows from every
+        // query, so it is recomputed here and propagated up.
+        let centroid = self
+            .pages
+            .get(&key)
+            .map(|page| page.centroid.clone())
+            .unwrap_or_default();
+        let mut reach = self.pages.get(&key).map(|page| page.radius).unwrap_or(0.0);
+        for child in &created {
+            if let Some(page) = self.pages.get(child) {
+                reach = reach.max(l2_sq(&centroid, &page.centroid).sqrt() + page.radius);
+            }
+        }
         if let Some(page) = self.pages.get_mut(&key) {
+            page.radius = reach;
             page.children = created.clone();
             page.recount(self.per_member);
         }
@@ -707,6 +816,7 @@ impl<'a> PageTree<'a> {
         for child in created {
             self.mark_dirty(child)?;
         }
+        self.widen_upwards(key)?;
         self.splits += 1;
         self.evict_to_budget();
         Ok(())
@@ -729,10 +839,12 @@ impl<'a> PageTree<'a> {
         if parent_children.len() >= FANOUT {
             return Ok(());
         }
-        let (vectors, ids) = self.gather_rows(key, source)?;
+        let (vectors, ids, slacks) = self.gather_rows(key, source)?;
         if vectors.len() < 2 {
             return Ok(());
         }
+        let slack_of: std::collections::HashMap<u64, f32> =
+            ids.iter().copied().zip(slacks.iter().copied()).collect();
         let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
         // The page keeps its key and moves to one half, so that half stays in its
         // region: pin the current centroid and find only the sibling's.
@@ -757,18 +869,37 @@ impl<'a> PageTree<'a> {
             return Ok(());
         }
         let sibling_key = self.alloc_key();
-        let kept = self.make_leaf(&halves[0]);
-        let sibling = self.make_leaf(&halves[1]);
+        let slack = |half: &[(u64, &[f32])]| {
+            half.iter()
+                .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
+                .fold(0.0f32, f32::max)
+        };
+        let kept = self.make_leaf(&halves[0], slack(&halves[0]));
+        let sibling = self.make_leaf(&halves[1], slack(&halves[1]));
         self.pages.insert(key, kept);
         self.pages.insert(sibling_key, sibling);
         self.parents.insert(sibling_key, parent);
+        // The parent gains a child: its radius has to reach the sibling's
+        // sphere, or the sibling's rows are beyond the bound the descent prunes
+        // on (`widen_upwards`). A new sibling keeps its key at the far end of
+        // the parent's region by construction, so this is the case that grows.
+        let (sibling_centroid, sibling_radius) = self
+            .pages
+            .get(&sibling_key)
+            .map(|page| (page.centroid.clone(), page.radius))
+            .unwrap_or_default();
         if let Some(page) = self.pages.get_mut(&parent) {
+            let reach = l2_sq(&page.centroid, &sibling_centroid).sqrt() + sibling_radius;
+            if reach > page.radius {
+                page.radius = reach;
+            }
             page.children.push(sibling_key);
             page.recount(self.per_member);
         }
         for changed in [key, sibling_key, parent] {
             self.mark_dirty(changed)?;
         }
+        self.widen_upwards(parent)?;
         self.splits += 1;
         self.evict_to_budget();
         Ok(())
@@ -831,7 +962,7 @@ impl<'a> PageTree<'a> {
             return Ok(());
         }
 
-        let (vectors, ids) = self.gather_rows(key, source)?;
+        let (vectors, ids, slacks) = self.gather_rows(key, source)?;
         if vectors.len() != len {
             return Err(PageTreeError::Corrupt(format!(
                 "merge of {key} gathered {} of {len} rows",
@@ -863,6 +994,7 @@ impl<'a> PageTree<'a> {
             plan.push(choice);
         }
 
+        let mut targets: Vec<u64> = Vec::new();
         for (i, slot) in plan.iter().enumerate() {
             let at = candidates[*slot].0;
             let (rot_centroid, centroid) = match self.pages.get(&at) {
@@ -870,7 +1002,7 @@ impl<'a> PageTree<'a> {
                 None => continue,
             };
             let code = quantize::encode(&self.rot, &rot_centroid, &vectors[i]);
-            let radius = l2_sq(&vectors[i], &centroid).sqrt();
+            let radius = l2_sq(&vectors[i], &centroid).sqrt() + slacks[i];
             if let Some(page) = self.pages.get_mut(&at) {
                 page.members.push(Member { id: ids[i], code });
                 if radius > page.radius {
@@ -878,7 +1010,15 @@ impl<'a> PageTree<'a> {
                 }
                 page.recount(self.per_member);
             }
+            if !targets.contains(&at) {
+                targets.push(at);
+            }
             self.mark_dirty(at)?;
+        }
+        // A target leaf grew, so the bound its ancestors prune on has to grow
+        // with it (`widen_upwards`).
+        for at in targets {
+            self.widen_upwards(at)?;
         }
         // The emptied leaf leaves the parent's child list. Its own page is not
         // written (a chunk cannot delete one); the reader resolves the new set.
@@ -915,7 +1055,11 @@ impl<'a> PageTree<'a> {
         }
     }
 
-    fn make_leaf(&self, items: &[(u64, &[f32])]) -> Page {
+    /// `slack` is the largest [`quantize::direction_slack`] among `items`: rows
+    /// that reached this cut as dequantized estimates are that much further
+    /// from the new centroid than the estimate says, and the page's radius is
+    /// what stops `search` from pruning them.
+    fn make_leaf(&self, items: &[(u64, &[f32])], slack: f32) -> Page {
         let mut centroid = vec![0.0f32; self.dim];
         for (_, vector) in items {
             for (out, value) in centroid.iter_mut().zip(*vector) {
@@ -927,10 +1071,10 @@ impl<'a> PageTree<'a> {
             *out *= inv;
         }
         let mut page = Page::new_leaf(centroid);
-        let mut radius = 0.0f32;
+        let mut radius = slack;
         let rot_centroid = page.rot_centroid(&self.rot).to_vec();
         for (id, vector) in items {
-            radius = radius.max(l2_sq(vector, &page.centroid).sqrt());
+            radius = radius.max(l2_sq(vector, &page.centroid).sqrt() + slack);
             let code = quantize::encode(&self.rot, &rot_centroid, vector);
             page.members.push(Member { id: *id, code });
         }

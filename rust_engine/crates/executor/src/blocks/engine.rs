@@ -2342,15 +2342,19 @@ impl Engine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// `only` publishes a single index's chunks for the dump transaction that
-    /// seals it: every record it writes carries that transaction's commit ts.
-    /// The checkpoint passes `None` and mirrors the whole table with the ts the
-    /// last dump recorded.
+    /// Publishes one index's chunks for the dump transaction that sealed it:
+    /// every record it writes carries that transaction's commit ts.
+    ///
+    /// The index is **named**, not optional. A record's ts is the commit of the
+    /// dump that produced it, so a pass that mirrored a whole table would have
+    /// to invent one for records it did not write - the `None` form did exactly
+    /// that and had no caller left. The checkpoint publishes through
+    /// [`Self::dump_index_transaction`], which names its index for this reason.
     pub(crate) async fn publish_index_chunks(
         &self,
         table: &str,
         table_id: u64,
-        only: Option<(&str, u64)>,
+        only: (&str, u64),
     ) -> Result<()> {
         self.publish_index_chunks_inner(table, table_id, only, false)
             .await
@@ -2369,7 +2373,7 @@ impl Engine {
         &self,
         table: &str,
         table_id: u64,
-        only: Option<(&str, u64)>,
+        only: (&str, u64),
     ) -> Result<()> {
         self.publish_index_chunks_inner(table, table_id, only, true)
             .await
@@ -2379,13 +2383,11 @@ impl Engine {
         &self,
         table: &str,
         table_id: u64,
-        only: Option<(&str, u64)>,
+        only: (&str, u64),
         force_rebuild: bool,
     ) -> Result<()> {
         let mut indexes = self.storage.catalog.indexes_of_table(table)?;
-        if let Some((name, _)) = only {
-            indexes.retain(|im| im.name == name);
-        }
+        indexes.retain(|im| im.name == only.0);
         self.publish_index_chunks_of(table, table_id, &indexes, only, force_rebuild)
             .await
     }
@@ -2395,7 +2397,7 @@ impl Engine {
         table: &str,
         table_id: u64,
         indexes: &[catalog::IndexMeta],
-        only: Option<(&str, u64)>,
+        only: (&str, u64),
         force_rebuild: bool,
     ) -> Result<()> {
         let db_id = self.database_id_of(table);
@@ -2445,7 +2447,7 @@ impl Engine {
                     if !im.index_type.eq_ignore_ascii_case("BMP") {
                         continue;
                     }
-                    if only.is_some_and(|(name, _)| name != im.name) {
+                    if only.0 != im.name {
                         continue;
                     }
                     let Some(shared) = entry.sparse.get(&im.id) else {
@@ -2464,7 +2466,7 @@ impl Engine {
             if im.table != table && im.table != self.qualified_table(table) {
                 continue;
             }
-            if only.is_some_and(|(name, _)| name != im.name) {
+            if only.0 != im.name {
                 continue;
             }
             // The list already carries the C++ id; only a hand-written
@@ -2496,19 +2498,6 @@ impl Engine {
                     self.column_types(table).ok()?.get(ci).cloned()
                 })
                 .unwrap_or_default();
-            // The chunk record names the transaction whose dump sealed it
-            // (`SegmentIndexMeta::AddChunkIndexID1`); the port's last `DumpIndex`
-            // for this index is that transaction.
-            let dump_ts = self
-                .storage
-                .catalog
-                .store()
-                .get(&crate::dump_ts_key(&self.qualified_table(table), &im.name))
-                .ok()
-                .flatten()
-                .filter(|v| v.len() >= 8)
-                .map(|v| u64::from_le_bytes(v[..8].try_into().unwrap()))
-                .unwrap_or(0);
             // The chunk records this index already has, by first row id: a
             // re-dump of a block rewrites its own chunk under its own id
             // instead of appending a second one.
@@ -2530,10 +2519,7 @@ impl Engine {
                 // produced it. A segment filled by `COPY` was populated inside
                 // the import transaction (`PopulateIndex`), so its chunks
                 // carry the import's ts; a later explicit dump stamps its own.
-                let chunk_ts = match only {
-                    Some((_, ts)) => ts,
-                    None => dump_ts.max(self.import_ts(table, *segment).unwrap_or(0)),
-                };
+                let chunk_ts = only.1;
                 // A plain `CREATE INDEX` leaves the type empty, which is the
                 // secondary default everywhere else (`is_secondary_kind`).
                 let chunks = if crate::is_secondary_kind(&im.index_type) {
@@ -6878,12 +6864,28 @@ impl Engine {
             .get_table_by_name(&table)?
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
         let index_id = self.index_position(&table, index_name)?;
-        let column = self
+        let index_meta = self
             .storage
             .catalog
             .index_by_name(&table, index_name)?
-            .map(|im| im.column)
             .ok_or_else(|| Error::NotFound(format!("index '{index_name}'")))?;
+        let column = index_meta.column.clone();
+        // One dump of this index at a time. `flush_lock` is taken for **reading**
+        // by every dump and deliberately lets a bulk FLUSH seal many indexes at
+        // once, so it does not exclude a checkpoint's `DumpMemIndex` from an
+        // insert's capacity dump on the same index: both read the one graph and
+        // write a chunk each, and `knn_scan::all_covered`'s label count then sees
+        // the same row twice, believes the index covers the table, and answers
+        // short (`ix_31: HNSW self-query 1168`).
+        let dump_gate = self
+            .storage
+            .hnsw_dump_locks
+            .lock()
+            .unwrap()
+            .entry((meta.id, index_meta.id))
+            .or_default()
+            .clone();
+        let _dump_held = dump_gate.lock().await;
         // A MULTIVECTOR holds several sub-vectors per row; the C++ mirror is a
         // single-vector graph, so there is nothing to write for it.
         if let Some(i) = meta.columns.iter().position(|c| c == &column) {
@@ -6915,8 +6917,11 @@ impl Engine {
         } else {
             segments
         };
-        // `(start_row, chunk, count)` per segment whose memory form has rows.
-        let mut from_memory: std::collections::BTreeMap<u32, (u64, Vec<u8>, usize)> =
+        // `(start_row, chunk, count, span)` per segment whose memory form has
+        // rows. `count` is the graph's vector count and `span` the interval the
+        // record claims; they differ once a restart folded several gaps into one
+        // graph (§7.3).
+        let mut from_memory: std::collections::BTreeMap<u32, (u64, Vec<u8>, usize, u64)> =
             Default::default();
         if new_chunk {
             let mems: Vec<(
@@ -6951,7 +6956,16 @@ impl Engine {
                 // chunk ended (`GetChunkIndexMetaInfo`).
                 let first = mem.begin_row_id();
                 let (count, chunk) = encode_hnsw_chunk_from(mem.index(), &labels);
-                from_memory.insert(segment, (first, chunk, count));
+                // The record names a **span**, not a count (§7.3). A restart
+                // inserts several gaps into one graph, so its labels are not
+                // `[first, first + count)`: recording the count under-claims,
+                // the next open treats rows the graph already holds as a gap,
+                // and every restart writes one more overlapping chunk. The span
+                // can over-claim only over rows another chunk covers, which
+                // costs nothing.
+                let last = labels.iter().copied().max().map(u64::from).unwrap_or(first);
+                let span = last.saturating_sub(first) + 1;
+                from_memory.insert(segment, (first, chunk, count, span));
             }
         }
         let db_id = self.database_id_of(&table);
@@ -7021,7 +7035,7 @@ impl Engine {
             // the chunk's own, so a second chunk of one segment starts where
             // the first ended.
             let built = match from_memory.get(segment) {
-                Some((first, chunk, count)) => Some((chunk.clone(), *first, *count)),
+                Some((first, chunk, count, span)) => Some((chunk.clone(), *first, *count, *span)),
                 None => {
                     if *rows == 0 {
                         None
@@ -7029,11 +7043,15 @@ impl Engine {
                         self.hnsw_chunk(&table, &column, &options, Some(*segment))
                             .await
                             .ok()
-                            .map(|(count, chunk)| (chunk, u64::from(*segment) << 32, count))
+                            .map(|(count, chunk)| {
+                                // A whole-segment build labels a dense prefix,
+                                // so the count is the span there.
+                                (chunk, u64::from(*segment) << 32, count, count as u64)
+                            })
                     }
                 }
             };
-            let Some((chunk, base_row_id, count)) = built else {
+            let Some((chunk, base_row_id, count, span)) = built else {
                 continue;
             };
             // `GetAndSetNextChunkID`: take the id and raise the counter in one
@@ -7064,7 +7082,7 @@ impl Engine {
                     chunk_id,
                     segment: *segment,
                     base_row_id,
-                    row_count: count as u64,
+                    row_count: span,
                     index_size: chunk.len() as u64,
                 },
             );
@@ -7075,7 +7093,7 @@ impl Engine {
             rewrites.push(ChunkRewrite {
                 segment: *segment,
                 chunk_id,
-                row_count: count as u32,
+                row_count: span as u32,
                 deprecate_ids: chunks.iter().map(|(id, _)| *id as u32).collect(),
             });
         }
@@ -8321,7 +8339,57 @@ impl Engine {
         if rows < opts.min_rows {
             return None;
         }
+        // A tree this process already holds over exactly this segment is
+        // **serialised** instead of rebuilt. `CREATE INDEX` and the first
+        // checkpoint both want "the tree over the segment's rows", and the
+        // build is the expensive half (`docs/checkpoint.md` §5 item 3); the
+        // build below stays for the states that have no tree - a restart, or a
+        // compaction that merged several segments into one.
+        if let Some(size) = self.spann_write_memory_tree(table, column, segment, rows, path) {
+            return Some(size);
+        }
         self.spann_write_chunk(table, ci, opts, segment, path)
+    }
+
+    /// Writes the in-memory tree for `(table, column)` as `segment`'s chunk,
+    /// when that tree holds exactly this segment's rows.
+    ///
+    /// `write_to` refuses a row id from another segment, so a merged tree can
+    /// never be mislabelled; the length check catches the other direction - a
+    /// tree built before the segment grew would publish a chunk that covers
+    /// less than the segment holds, and the chain would then answer `covered`
+    /// for rows it does not have.
+    pub(crate) fn spann_write_memory_tree(
+        &self,
+        table: &str,
+        column: &str,
+        segment: u32,
+        rows: usize,
+        path: &std::path::Path,
+    ) -> Option<u64> {
+        let qualified = self.qualified_table(table);
+        let index_id = self
+            .storage
+            .catalog
+            .indexes_of_table(&qualified)
+            .ok()?
+            .into_iter()
+            .find(|im| im.column == column && im.index_type.eq_ignore_ascii_case("SPANN"))?
+            .id;
+        let handle = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(&self.table_key(&qualified))
+                .and_then(|entry| entry.spann.get(&index_id))
+                .cloned()
+        }?;
+        let crate::spann_mem::SpannHandle::Memory(tree) = handle.as_ref() else {
+            return None;
+        };
+        if tree.len() != rows {
+            return None;
+        }
+        storage::knn_index::spann::write_to(tree.as_ref(), path, segment).ok()
     }
 
     /// Builds a C++ IVF `chunk_0.idx` body (plain storage, `kPlain`) for
@@ -9529,6 +9597,10 @@ impl Engine {
     /// half - decoding, encoding, the index add - stays on this thread, which
     /// is what the caller wants: one worker doing steady compute, with only the
     /// I/O waits given back.
+    // The `tail` parameter is the shape the index itself keeps
+    // (`row id -> token vectors`); a type alias for it would name the same type
+    // without saying anything more.
+    #[allow(clippy::type_complexity)]
     async fn build_plaid_chunk(
         &self,
         table: &str,
@@ -9538,6 +9610,7 @@ impl Engine {
         skip: usize,
         reuse: Option<&PlaidIndex>,
         dir: Option<&std::path::Path>,
+        tail: Option<&[(u64, Vec<Vec<f32>>)]>,
     ) -> Result<Option<PlaidChunkBuild>> {
         let mut total = 0usize;
         let mut sample: Vec<f32> = Vec::new();
@@ -9546,32 +9619,60 @@ impl Engine {
         if reuse.is_none() {
             sample.reserve(sample_limit * dims);
             let mut rng = 0x9E37_79B9_7F4A_7C15u64;
-            self.for_each_tensor_doc(table, col, dims, skip, None, &mut |_seq, doc| {
-                for token in doc {
-                    total += 1;
-                    if token.len() != dims {
-                        continue;
-                    }
-                    if sampled < sample_limit {
-                        sample.extend_from_slice(token);
-                        sampled += 1;
-                    } else {
-                        // Reservoir sampling: a corpus larger than the cap
-                        // trains on a uniform sample of the whole stream, not on
-                        // its first `cap` tokens (a clustered tail would then
-                        // own every centroid).
-                        rng ^= rng << 13;
-                        rng ^= rng >> 7;
-                        rng ^= rng << 17;
-                        let at = (rng % total as u64) as usize;
-                        if at < sample_limit {
-                            sample[at * dims..(at + 1) * dims].copy_from_slice(token);
+            // The **tail** is the chunk's corpus when the caller has one: these
+            // are exactly the rows this dump is about to write, so walking the
+            // column again (`for_each_tensor_doc`) would decode every one of
+            // them a second time. R1 of `docs/checkpoint.md` is that rule: a
+            // dump serialises what memory already holds.
+            if let Some(docs) = tail {
+                for (_, tokens) in docs {
+                    for token in tokens {
+                        total += 1;
+                        if token.len() != dims {
+                            continue;
+                        }
+                        if sampled < sample_limit {
+                            sample.extend_from_slice(token);
+                            sampled += 1;
+                        } else {
+                            rng ^= rng << 13;
+                            rng ^= rng >> 7;
+                            rng ^= rng << 17;
+                            let at = (rng % total as u64) as usize;
+                            if at < sample_limit {
+                                sample[at * dims..(at + 1) * dims].copy_from_slice(token);
+                            }
                         }
                     }
                 }
-                DocStep::Continue
-            })
-            .await;
+            } else {
+                self.for_each_tensor_doc(table, col, dims, skip, None, &mut |_seq, doc| {
+                    for token in doc {
+                        total += 1;
+                        if token.len() != dims {
+                            continue;
+                        }
+                        if sampled < sample_limit {
+                            sample.extend_from_slice(token);
+                            sampled += 1;
+                        } else {
+                            // Reservoir sampling: a corpus larger than the cap
+                            // trains on a uniform sample of the whole stream, not
+                            // on its first `cap` tokens (a clustered tail would
+                            // then own every centroid).
+                            rng ^= rng << 13;
+                            rng ^= rng >> 7;
+                            rng ^= rng << 17;
+                            let at = (rng % total as u64) as usize;
+                            if at < sample_limit {
+                                sample[at * dims..(at + 1) * dims].copy_from_slice(token);
+                            }
+                        }
+                    }
+                    DocStep::Continue
+                })
+                .await;
+            }
         }
         let mut index = match reuse {
             Some(first_chunk) => {
@@ -9669,57 +9770,98 @@ impl Engine {
         // answer `Pause` when one is full: the insert itself is a ~149 ms CPU
         // job (measured, 1024-dim, 8192 tokens) and must not run on a worker -
         // the pool is sized to the cores, so a parked worker parks a task.
-        let mut resume: Option<WalkCursor> = None;
-        loop {
-            let ended = self
-                .for_each_tensor_doc(table, col, dims, skip, resume, &mut |seq, doc| {
-                    if doc.is_empty() {
-                        return DocStep::Continue;
+        match tail {
+            // The tail already holds every document this chunk will carry, so
+            // there is nothing to walk: fill the same batches out of it.
+            Some(tail_docs) => {
+                for (seq, tokens) in tail_docs {
+                    if tokens.is_empty() {
+                        continue;
                     }
-                    // The fullness test comes before the bookkeeping, so a
-                    // document that does not fit leaves no trace: the walk
-                    // resumes at it and delivers it into the next batch. Doing
-                    // the push first duplicated it on every resume.
-                    if batch_tokens > 0 && batch_tokens + doc.len() > batch_limit {
-                        return DocStep::Pause;
+                    if batch_tokens > 0 && batch_tokens + tokens.len() > batch_limit {
+                        if !probed && reuse.is_some() {
+                            probed = true;
+                            Self::absorb_plaid_outliers(
+                                &mut index,
+                                &mut outliers,
+                                &flat,
+                                dims,
+                                threshold_sq,
+                            );
+                        }
+                        let (batch_flat, batch_lens) =
+                            (std::mem::take(&mut flat), std::mem::take(&mut lens));
+                        match self.insert_plaid_batch(index, batch_flat, batch_lens).await {
+                            Ok((back, count)) => {
+                                index = back;
+                                docs += count;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        batch_tokens = 0;
                     }
-                    rows.push(seq);
-                    for token in doc {
+                    rows.push(*seq);
+                    for token in tokens {
                         flat.extend_from_slice(token);
                     }
-                    lens.push(doc.len() as u32);
-                    batch_tokens += doc.len();
-                    DocStep::Continue
-                })
-                .await;
-            // Insert what the walk accumulated, whether it paused or finished.
-            if !lens.is_empty() {
-                if !probed && reuse.is_some() {
-                    probed = true;
-                    Self::absorb_plaid_outliers(
-                        &mut index,
-                        &mut outliers,
-                        &flat,
-                        dims,
-                        threshold_sq,
-                    );
+                    lens.push(tokens.len() as u32);
+                    batch_tokens += tokens.len();
                 }
-                let (batch_flat, batch_lens) =
-                    (std::mem::take(&mut flat), std::mem::take(&mut lens));
-                match self.insert_plaid_batch(index, batch_flat, batch_lens).await {
-                    Ok((back, count)) => {
-                        index = back;
-                        docs += count;
-                    }
-                    Err(error) => return Err(error),
-                }
-                batch_tokens = 0;
             }
-            match ended {
-                WalkEnd::Paused(cursor) => {
-                    resume = Some(cursor);
+            None => {
+                let mut resume: Option<WalkCursor> = None;
+                loop {
+                    let ended = self
+                        .for_each_tensor_doc(table, col, dims, skip, resume, &mut |seq, doc| {
+                            if doc.is_empty() {
+                                return DocStep::Continue;
+                            }
+                            // The fullness test comes before the bookkeeping, so a
+                            // document that does not fit leaves no trace: the walk
+                            // resumes at it and delivers it into the next batch. Doing
+                            // the push first duplicated it on every resume.
+                            if batch_tokens > 0 && batch_tokens + doc.len() > batch_limit {
+                                return DocStep::Pause;
+                            }
+                            rows.push(seq);
+                            for token in doc {
+                                flat.extend_from_slice(token);
+                            }
+                            lens.push(doc.len() as u32);
+                            batch_tokens += doc.len();
+                            DocStep::Continue
+                        })
+                        .await;
+                    // Insert what the walk accumulated, whether it paused or finished.
+                    if !lens.is_empty() {
+                        if !probed && reuse.is_some() {
+                            probed = true;
+                            Self::absorb_plaid_outliers(
+                                &mut index,
+                                &mut outliers,
+                                &flat,
+                                dims,
+                                threshold_sq,
+                            );
+                        }
+                        let (batch_flat, batch_lens) =
+                            (std::mem::take(&mut flat), std::mem::take(&mut lens));
+                        match self.insert_plaid_batch(index, batch_flat, batch_lens).await {
+                            Ok((back, count)) => {
+                                index = back;
+                                docs += count;
+                            }
+                            Err(error) => return Err(error),
+                        }
+                        batch_tokens = 0;
+                    }
+                    match ended {
+                        WalkEnd::Paused(cursor) => {
+                            resume = Some(cursor);
+                        }
+                        WalkEnd::Finished => break,
+                    }
                 }
-                WalkEnd::Finished => break,
             }
         }
         if !lens.is_empty() {
@@ -10388,6 +10530,45 @@ impl Engine {
         }))
     }
 
+    /// The tail's documents when they are exactly the rows a dump is about to
+    /// write; `None` when the build has to read the column instead.
+    ///
+    /// A dump serialises memory (R1 of `docs/checkpoint.md`); reading the rows
+    /// back out of the column decodes every one of them twice. The two sets are
+    /// compared rather than assumed: a restart fills gaps from the column and a
+    /// delete drops a document, and in either case the walk is the correct
+    /// answer - only an exact match may use the tail.
+    pub(crate) fn plaid_tail_rows(
+        &self,
+        table: &str,
+        index_id: u64,
+        watermark: usize,
+        col: usize,
+    ) -> Option<Vec<(u64, Vec<Vec<f32>>)>> {
+        let expected: std::collections::HashSet<u64> = self
+            .tensor_row_ids(table, col)?
+            .into_iter()
+            .skip(watermark)
+            .collect();
+        if expected.is_empty() {
+            return None;
+        }
+        let key = self.table_key(table);
+        let tail: Vec<(u64, Vec<Vec<f32>>)> = {
+            let tables = self.tables.lock().unwrap();
+            let entry = tables.get(&key)?;
+            let index = entry.mv.get(&index_id)?.clone();
+            let guard = index.read().ok()?;
+            guard
+                .tail
+                .iter()
+                .filter(|(row, _)| expected.contains(row))
+                .map(|(row, tokens)| (*row, tokens.clone()))
+                .collect()
+        };
+        (tail.len() == expected.len()).then_some(tail)
+    }
+
     /// Writes `table`'s PLAID index as `idx_{id}/seg_0/chunk_{n}.idx`, appending
     /// one chunk per dump the way the reference's memory-index dump does: the
     /// rows past the ones already mirrored become the new chunk, sharing the
@@ -10421,6 +10602,10 @@ impl Engine {
                     0,
                     None,
                     Some(&mirror.dir),
+                    // A first chunk covers the whole column; the tail holds only
+                    // what was written since the table was created, so there is
+                    // nothing to serialise in its place.
+                    None,
                 )
                 .await?
             else {
@@ -10548,6 +10733,16 @@ impl Engine {
                 }
             }
         }
+        // The rows this dump writes, straight out of the tail: the write path
+        // put every appended document there, so when the two sets agree the
+        // build reads memory instead of walking the column (R1). A `rewrite`
+        // starts at 0 and covers the whole table, which the tail never does.
+        let tail_docs = if rewrite {
+            None
+        } else {
+            let index_id = self.index_position(&table, index_name)? as u64;
+            self.plaid_tail_rows(&table, index_id, skip, col)
+        };
         let Some((docs, total, index, rows)) = self
             .build_plaid_chunk(
                 &table,
@@ -10557,6 +10752,7 @@ impl Engine {
                 skip,
                 Some(codec),
                 Some(&mirror.dir),
+                tail_docs.as_deref(),
             )
             .await?
         else {

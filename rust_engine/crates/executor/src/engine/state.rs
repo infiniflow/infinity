@@ -5285,6 +5285,12 @@ impl SparseIndex {
     }
 }
 
+/// The gate one dump of one index holds, keyed `(table id, index id)`.
+pub(crate) type HnswDumpGate = Arc<tokio::sync::Mutex<()>>;
+
+/// Every index's dump gate (`Storage::hnsw_dump_locks`).
+pub(crate) type HnswDumpGates = Mutex<HashMap<(u64, u64), HnswDumpGate>>;
+
 /// The storage layer: the catalog and the KV store.
 ///
 /// C++: `Storage` (`src/storage/storage.cppm`) — the owner of databases,
@@ -5299,6 +5305,16 @@ pub struct Storage {
     /// a bulk FLUSH has many independent indexes to seal, and serialising them
     /// behind one mutex made the wall time grow with the table count.
     pub(crate) flush_lock: tokio::sync::RwLock<()>,
+    /// One lock per `(table id, index id)`, held for the whole of a HNSW dump.
+    ///
+    /// `flush_lock`'s read half is what lets a bulk FLUSH seal many indexes at
+    /// once, and it deliberately does **not** exclude two dumps of the *same*
+    /// index: a checkpoint's `DumpMemIndex` and an insert's capacity dump could
+    /// both read one memory graph and write a chunk each, which leaves the same
+    /// row labelled in two chunks. `knn_scan::all_covered` decides coverage from
+    /// the label **count**, so duplicates inflate it, the index looks complete,
+    /// and the query answers short instead of falling back to the exact scan.
+    pub(crate) hnsw_dump_locks: HnswDumpGates,
     /// The lifecycle mode (`Storage::current_storage_mode_`).
     pub(crate) mode: Mutex<StorageMode>,
 }
@@ -6795,6 +6811,35 @@ pub(crate) struct Context {
     /// `[buffer] unsealed_max_tables_per_round`: how many tables one round may
     /// dump. `0` means unlimited.
     pub(crate) unsealed_max_tables_per_round: std::sync::atomic::AtomicUsize,
+    /// `[buffer] unsealed_max_tail_age` in milliseconds: how long a table's
+    /// unsealed rows may sit before a round dumps them **whatever the ledger
+    /// says**. `0` disables the age trigger.
+    ///
+    /// This is the only bound that caps *recovery*: `rows_gap <= write_rate ×
+    /// age`. The quota alone lets a lightly written table keep its tail until
+    /// the process exits, so a crash replays the whole session into six
+    /// indexes (`docs/checkpoint.md` §3.1, R2).
+    pub(crate) unsealed_max_tail_age_ms: std::sync::atomic::AtomicU64,
+    /// `[buffer] recovery_budget` in milliseconds: how long `recover_mem_index`
+    /// may spend filling gaps before it leaves the rest to the next dump. `0`
+    /// means no bound.
+    ///
+    /// A gap left unfilled is **correct** - the query path scans it exactly - but
+    /// it is invisible to the sweep while the tail stays empty
+    /// (`TailState::Empty -> continue`), which is the state
+    /// `docs/checkpoint.md` §5.2 calls permanent. Every index this budget stops
+    /// is therefore marked unsealed, so the next dump rebuilds it rather than
+    /// forgetting it.
+    pub(crate) recovery_budget_ms: std::sync::atomic::AtomicU64,
+    /// When each table was **first seen holding unsealed rows**, in monotonic
+    /// milliseconds, so the age bound above has a clock.
+    ///
+    /// Commit ts cannot serve: it is a counter that advances by two per write
+    /// transaction, not a wall clock, so "60 s" has no meaning on it. A table
+    /// leaves this map when its unsealed figure returns to zero, which is what
+    /// makes the next batch of rows start a fresh window instead of inheriting
+    /// the age of a table that has been busy all day.
+    pub(crate) unsealed_first_seen_ms: Mutex<std::collections::HashMap<String, u64>>,
     /// Per-index recall monitors (§11.3 item 4), keyed by table **and** catalog
     /// index id: an id is unique within a table, not across the engine, so keying
     /// on it alone let two tables with an index of the same id share one target,
@@ -7367,6 +7412,9 @@ pub(crate) async fn run_bottom(
                 engine.update_vector_caches(table, *seq, cells).await;
             }
             engine.dump_hnsw_over_capacity(table).await;
+            engine
+                .dump_sparse_and_multivector_over_capacity(table)
+                .await;
             engine.dump_secondary_over_capacity(table).await;
         }
         engine.bump_writes(table);
@@ -11358,7 +11406,7 @@ impl BgTask for SpannRebuildTask {
                 key: (table_id, index.clone()),
             };
             let joined: std::result::Result<(), common::Error> = engine
-                .publish_index_chunks_forced(&table, table_id, Some((&index, ts)))
+                .publish_index_chunks_forced(&table, table_id, (index.as_str(), ts))
                 .await;
             drop(guard);
             match joined {

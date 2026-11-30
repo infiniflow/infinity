@@ -653,6 +653,41 @@ pub fn mapped_bytes_by_table() -> std::collections::HashMap<u64, u64> {
     resident_totals()
 }
 
+/// Every table with at least one live mapping, and the mapping bytes it covers.
+///
+/// The **extent**, where [`mapped_bytes_by_table`] is the resident figure. The
+/// two answer different questions and the reclaim decision needs this one:
+///
+/// * A mapping nothing has faulted in reports **zero** resident bytes (a read
+///   served from the page cache never enters this process's page tables, and
+///   Windows has no per-region probe at all), so the resident figure says a
+///   table that holds mapped files has no footprint - and
+///   `reclaim::unsealed_table_stats` then drops it from the candidate set,
+///   which is the one table a "reclaim the pages a scan left behind" round
+///   exists for.
+/// * The extent is what unmapping gives back. It is the figure
+///   [`unmap_idle_of`] returns and the one a round's plan is promising.
+///
+/// Split between the tables that hold an object the same way the resident
+/// figure is (`bytes * mine / total`), so an object two tables share is not
+/// charged twice.
+pub fn mapped_extent_by_table() -> std::collections::HashMap<u64, u64> {
+    let Ok(registry) = REGISTRY.lock() else {
+        return std::collections::HashMap::new();
+    };
+    let mut out: std::collections::HashMap<u64, u64> = std::collections::HashMap::new();
+    for entry in registry.entries.values() {
+        let live: usize = entry.tables.iter().map(|(_, count)| *count).sum();
+        if live == 0 {
+            continue;
+        }
+        for (table, count) in &entry.tables {
+            *out.entry(*table).or_default() += entry.bytes as u64 * *count as u64 / live as u64;
+        }
+    }
+    out
+}
+
 /// Resident bytes per table.
 ///
 /// The per-region answer where the platform has one (**Linux** `smaps`,
@@ -770,6 +805,7 @@ fn resident_from_snapshot(map: &Mmap, _ranges: Option<&Vec<(usize, usize, usize)
 /// the size it expects; the walk below reads only `pri_pages_resident`,
 /// `pri_address` and `pri_size`.
 #[cfg(target_os = "macos")]
+#[derive(Default)]
 #[repr(C)]
 struct ProcRegionInfo {
     pri_protection: u32,
@@ -798,37 +834,9 @@ struct ProcRegionInfo {
     pri_size: u64,
 }
 
-#[cfg(target_os = "macos")]
-impl Default for ProcRegionInfo {
-    fn default() -> Self {
-        // Hand-written: `[u8; 128]` had no `Default`, and now the struct is all
-        // scalars anyway - `mem::zeroed` is not needed and the crate denies
-        // `unsafe_code` outside the calls that genuinely need it.
-        Self {
-            pri_protection: 0,
-            pri_max_protection: 0,
-            pri_inheritance: 0,
-            pri_flags: 0,
-            pri_offset: 0,
-            pri_behavior: 0,
-            pri_user_wired_count: 0,
-            pri_user_tag: 0,
-            pri_pages_resident: 0,
-            pri_pages_shared_now_private: 0,
-            pri_pages_swapped_out: 0,
-            pri_pages_dirtied: 0,
-            pri_ref_count: 0,
-            pri_shadow_depth: 0,
-            pri_share_mode: 0,
-            pri_private_pages_resident: 0,
-            pri_shared_pages_resident: 0,
-            pri_obj_id: 0,
-            pri_depth: 0,
-            pri_address: 0,
-            pri_size: 0,
-        }
-    }
-}
+// The struct is all scalars, so `Default` is derived rather than written out:
+// the hand-written version was the same twenty-one zeros, and clippy reads it
+// as a derive it cannot see.
 
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]

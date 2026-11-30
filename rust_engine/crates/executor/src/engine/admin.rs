@@ -480,8 +480,11 @@ impl Engine {
                     let _ = self
                         .build_hnsw_index_of(table, &im.column, Some(im.id))
                         .await;
+                    // `build_hnsw_index_of` above rebuilt **every** segment's
+                    // graph, so this dump covers all of them and the whole
+                    // index may be released (`None` = all).
                     let _ = self.dump_hnsw_index(table, &im.name).await;
-                    self.release_hnsw_memory(table, im.id);
+                    self.release_hnsw_memory(table, im.id, None);
                 } else if im.index_type.eq_ignore_ascii_case("IVF") {
                     let _ = self.write_ivf_index(table, &im.name).await;
                     let key = self.table_key(table);
@@ -513,7 +516,7 @@ impl Engine {
                         continue;
                     }
                     let _ = self
-                        .publish_index_chunks(table, meta.id, Some((im.name.as_str(), compact_ts)))
+                        .publish_index_chunks(table, meta.id, (im.name.as_str(), compact_ts))
                         .await;
                 }
             }
@@ -551,7 +554,7 @@ impl Engine {
             .filter(|im| im.index_type.eq_ignore_ascii_case("SPANN"))
         {
             if let Err(e) = self
-                .publish_index_chunks(&im.table, meta.id, Some((im.name.as_str(), ts)))
+                .publish_index_chunks(&im.table, meta.id, (im.name.as_str(), ts))
                 .await
             {
                 eprintln!("[SPANN] rebuild {} after compaction: {e}", im.name);
@@ -1093,7 +1096,7 @@ impl Engine {
                 continue;
             };
             let _ = self
-                .publish_index_chunks(&im.table, meta.id, Some((im.name.as_str(), ts)))
+                .publish_index_chunks(&im.table, meta.id, (im.name.as_str(), ts))
                 .await;
         }
     }
@@ -1265,7 +1268,7 @@ impl Engine {
                 // from its previous chunk and the uncovered rows are scored
                 // exactly (§9.7).
                 let _ = self
-                    .publish_index_chunks_forced(&im.table, meta.id, Some((im.name.as_str(), ts)))
+                    .publish_index_chunks_forced(&im.table, meta.id, (im.name.as_str(), ts))
                     .await;
             }
             // The counts as they are **after** the publication above: the chunk
@@ -1496,6 +1499,7 @@ impl Engine {
         // filesystem durable before `txn.flush()` raises `synced` (even when
         // `data/` and `wal/` live on separate filesystems).
         storage::wal::WalManager::sync_dir_fs(&self.dir.join("data")).await?;
+        mark("sync_data");
         // The checkpoint's one store flush, at the end as in
         // `NewTxn::Checkpoint` (`kv_store()->Flush()`, `new_txn_impl.cpp:1814`).
         // It covers everything the mirror published - `catalog|seg|…`,
