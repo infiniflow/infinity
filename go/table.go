@@ -1291,8 +1291,13 @@ func (t *Table) ToResult() (interface{}, error) {
 		t.queryBuilder = NewQueryBuilder()
 	}
 
-	// Reset query builder after execution
-	defer t.queryBuilder.Reset()
+	// Reset the chain after execution, including a previous error: the builder
+	// is reused for the next query, and a stale `t.err` made every later call
+	// on this Table return that first failure forever.
+	defer func() {
+		t.queryBuilder.Reset()
+		t.err = nil
+	}()
 
 	// Build select request from query builder
 	req := thriftapi.NewSelectRequest()
@@ -1400,8 +1405,12 @@ func (t *Table) ToDataFrame() (*DataFrame, error) {
 		t.queryBuilder = NewQueryBuilder()
 	}
 
-	// Reset query builder after execution
-	defer t.queryBuilder.Reset()
+	// Reset the chain after execution, including a previous error (see
+	// `ToResult`): a stale `t.err` poisoned every later call on this Table.
+	defer func() {
+		t.queryBuilder.Reset()
+		t.err = nil
+	}()
 
 	// Build select request from query builder
 	req := thriftapi.NewSelectRequest()
@@ -1607,6 +1616,50 @@ func parseColumnVectorsJoined(columnType thriftapi.ColumnType, physicalType *thr
 			}
 		} else {
 			values = append(values, allBytes)
+		}
+	case thriftapi.ColumnType_ColumnDate:
+		// DATE: i32 days since the epoch, one per row.
+		if len(allBytes)%4 != 0 {
+			values = append(values, allBytes)
+			break
+		}
+		for i := 0; i+4 <= len(allBytes); i += 4 {
+			values = append(values, int32(binary.LittleEndian.Uint32(allBytes[i:i+4])))
+		}
+	case thriftapi.ColumnType_ColumnTime:
+		// TIME: i32 seconds of the day.
+		if len(allBytes)%4 != 0 {
+			values = append(values, allBytes)
+			break
+		}
+		for i := 0; i+4 <= len(allBytes); i += 4 {
+			values = append(values, int32(binary.LittleEndian.Uint32(allBytes[i:i+4])))
+		}
+	case thriftapi.ColumnType_ColumnDateTime, thriftapi.ColumnType_ColumnTimestamp:
+		// DATETIME / TIMESTAMP: i32 day then i32 seconds, eight bytes a row.
+		if len(allBytes)%8 != 0 {
+			values = append(values, allBytes)
+			break
+		}
+		for i := 0; i+8 <= len(allBytes); i += 8 {
+			day := int32(binary.LittleEndian.Uint32(allBytes[i : i+4]))
+			sec := int32(binary.LittleEndian.Uint32(allBytes[i+4 : i+8]))
+			values = append(values, fmt.Sprintf("%d %d", day, sec))
+		}
+	case thriftapi.ColumnType_ColumnInterval:
+		// INTERVAL: i32 seconds, as the server writes it.
+		if len(allBytes)%4 != 0 {
+			values = append(values, allBytes)
+			break
+		}
+		for i := 0; i+4 <= len(allBytes); i += 4 {
+			values = append(values, int32(binary.LittleEndian.Uint32(allBytes[i:i+4])))
+		}
+	case thriftapi.ColumnType_ColumnJson:
+		// JSON travels as `u32 length + UTF-8`, the same shape as VARCHAR.
+		strs := parseStringVector(allBytes)
+		for _, v := range strs {
+			values = append(values, v)
 		}
 	case thriftapi.ColumnType_ColumnRowID:
 		// RowID type
@@ -2042,145 +2095,6 @@ func buildResult(resp *thriftapi.SelectResponse) (*QueryResult, error) {
 	return result, nil
 }
 
-// parseColumnVectors parses column vectors based on column type
-func parseColumnVectors(columnType thriftapi.ColumnType, physicalType *thriftapi.PhysicalType, columnVectors [][]byte, bitmasks []bool) []interface{} {
-	if len(columnVectors) == 0 {
-		return []interface{}{}
-	}
-
-	values := make([]interface{}, 0)
-
-	switch columnType {
-	case thriftapi.ColumnType_ColumnInt8,
-		thriftapi.ColumnType_ColumnInt16,
-		thriftapi.ColumnType_ColumnInt32,
-		thriftapi.ColumnType_ColumnInt64:
-		// Integer types
-		for _, vector := range columnVectors {
-			ints := parseIntVector(vector, columnType)
-			for _, v := range ints {
-				values = append(values, v)
-			}
-		}
-	case thriftapi.ColumnType_ColumnFloat32,
-		thriftapi.ColumnType_ColumnFloat64,
-		thriftapi.ColumnType_ColumnFloat16,
-		thriftapi.ColumnType_ColumnBFloat16:
-		// Float types
-		for _, vector := range columnVectors {
-			floats := parseFloatVector(vector, columnType)
-			for _, v := range floats {
-				values = append(values, v)
-			}
-		}
-	case thriftapi.ColumnType_ColumnVarchar:
-		// String type
-		for _, vector := range columnVectors {
-			strs := parseStringVector(vector)
-			for _, v := range strs {
-				values = append(values, v)
-			}
-		}
-	case thriftapi.ColumnType_ColumnBool:
-		// Boolean type
-		for _, vector := range columnVectors {
-			bools := parseBoolVector(vector)
-			for _, v := range bools {
-				values = append(values, v)
-			}
-		}
-	case thriftapi.ColumnType_ColumnEmbedding:
-		// Embedding type - parse based on element type and dimension
-		if physicalType != nil && physicalType.EmbeddingType != nil {
-			for _, vector := range columnVectors {
-				embeddings := parseEmbeddingVector(vector, physicalType.EmbeddingType)
-				for _, v := range embeddings {
-					values = append(values, v)
-				}
-			}
-		} else {
-			for _, vector := range columnVectors {
-				values = append(values, vector)
-			}
-		}
-	case thriftapi.ColumnType_ColumnMultiVector,
-		thriftapi.ColumnType_ColumnTensor:
-		// Tensor types - parse with length prefix
-		if physicalType != nil && physicalType.EmbeddingType != nil {
-			for _, vector := range columnVectors {
-				tensors := parseTensorVector(vector, physicalType.EmbeddingType)
-				for _, v := range tensors {
-					values = append(values, v)
-				}
-			}
-		} else {
-			for _, vector := range columnVectors {
-				values = append(values, vector)
-			}
-		}
-	case thriftapi.ColumnType_ColumnTensorArray:
-		// TensorArray type - parse array of tensors
-		if physicalType != nil && physicalType.EmbeddingType != nil {
-			for _, vector := range columnVectors {
-				tensorArrays := parseTensorArrayVector(vector, physicalType.EmbeddingType)
-				for _, v := range tensorArrays {
-					values = append(values, v)
-				}
-			}
-		} else {
-			for _, vector := range columnVectors {
-				values = append(values, vector)
-			}
-		}
-	case thriftapi.ColumnType_ColumnSparse:
-		// Sparse type - parse based on element type and index type
-		if physicalType != nil && physicalType.SparseType != nil {
-			for _, vector := range columnVectors {
-				sparseVectors := parseSparseVector(vector, physicalType.SparseType)
-				for _, v := range sparseVectors {
-					values = append(values, v)
-				}
-			}
-		} else {
-			for _, vector := range columnVectors {
-				values = append(values, vector)
-			}
-		}
-	case thriftapi.ColumnType_ColumnArray:
-		// Array type - parse based on element data type
-		if physicalType != nil && physicalType.ArrayType != nil {
-			for _, vector := range columnVectors {
-				arrays := parseArrayVector(vector, physicalType.ArrayType)
-				for _, v := range arrays {
-					values = append(values, v)
-				}
-			}
-		} else {
-			for _, vector := range columnVectors {
-				values = append(values, vector)
-			}
-		}
-	default:
-		// Default: store as bytes
-		for _, vector := range columnVectors {
-			values = append(values, vector)
-		}
-	}
-
-	// Apply bitmasks if present
-	if len(bitmasks) > 0 && len(bitmasks) == len(values) {
-		filteredValues := make([]interface{}, 0)
-		for i, v := range values {
-			if i < len(bitmasks) && !bitmasks[i] {
-				filteredValues = append(filteredValues, v)
-			}
-		}
-		return filteredValues
-	}
-
-	return values
-}
-
 // parseIntVector parses integer vector from bytes based on column type
 func parseIntVector(data []byte, columnType thriftapi.ColumnType) []interface{} {
 	switch columnType {
@@ -2274,8 +2188,8 @@ func parseFloatVector(data []byte, columnType thriftapi.ColumnType) []interface{
 			result[i] = math.Float64frombits(bits)
 		}
 		return result
-	case thriftapi.ColumnType_ColumnFloat16, thriftapi.ColumnType_ColumnBFloat16:
-		// Float16 and BFloat16 are stored as 2 bytes, convert to float32
+	case thriftapi.ColumnType_ColumnFloat16:
+		// IEEE half precision, two bytes per value.
 		if len(data)%2 != 0 {
 			return []interface{}{}
 		}
@@ -2285,6 +2199,22 @@ func parseFloatVector(data []byte, columnType thriftapi.ColumnType) []interface{
 			bits := uint16(data[i*2]) |
 				uint16(data[i*2+1])<<8
 			result[i] = float16ToFloat32(bits)
+		}
+		return result
+	case thriftapi.ColumnType_ColumnBFloat16:
+		// BFloat16 is the **top half of an IEEE float32**, not an IEEE half:
+		// the server writes `(f32_bits >> 16) as u16`, so widening is a shift
+		// back, not a half-precision decode. Running it through
+		// `float16ToFloat32` read 1.0 back as 1.875.
+		if len(data)%2 != 0 {
+			return []interface{}{}
+		}
+		count := len(data) / 2
+		result := make([]interface{}, count)
+		for i := 0; i < count; i++ {
+			bits := uint16(data[i*2]) |
+				uint16(data[i*2+1])<<8
+			result[i] = math.Float32frombits(uint32(bits) << 16)
 		}
 		return result
 	default:
@@ -2305,8 +2235,17 @@ func float16ToFloat32(bits uint16) float32 {
 			// Zero
 			floatBits = sign << 31
 		} else {
-			// Subnormal number
-			floatBits = (sign << 31) | (mant << 13)
+			// Subnormal: renormalise into a float32 normal. The leading one has
+			// to be shifted up to bit 10, and each shift lowers the exponent by
+			// one; `mant << 13` alone puts it in the wrong place and returns
+			// half the true value.
+			e := int32(127 - 15 + 1)
+			m := mant
+			for m&0x400 == 0 {
+				m <<= 1
+				e--
+			}
+			floatBits = (sign << 31) | (uint32(e) << 23) | ((m & 0x3FF) << 13)
 		}
 	} else if exp == 0x1F {
 		// Infinity or NaN
@@ -2559,9 +2498,11 @@ func parseTensorArrayVector(data []byte, embeddingType *thriftapi.EmbeddingType)
 			tensorData := data[offset : offset+length]
 			offset += length
 
+			// Keep the whole tensor, as `parseTensorVector` does: one body is a
+			// 2-D cell, and `embeddings[0]` dropped every row after the first.
 			embeddings := parseEmbeddingVector(tensorData, embeddingType)
 			if len(embeddings) > 0 {
-				tensorArray = append(tensorArray, embeddings[0])
+				tensorArray = append(tensorArray, embeddings)
 			}
 		}
 		result = append(result, tensorArray)
@@ -2774,17 +2715,25 @@ func parseSingleArrayElement(data []byte, offset int, elementDataType *thriftapi
 		bits := uint64(data[offset]) | uint64(data[offset+1])<<8 | uint64(data[offset+2])<<16 | uint64(data[offset+3])<<24 |
 			uint64(data[offset+4])<<32 | uint64(data[offset+5])<<40 | uint64(data[offset+6])<<48 | uint64(data[offset+7])<<56
 		return math.Float64frombits(bits), offset + 8
-	case thriftapi.LogicType_Varchar:
-		// For varchar, read until null terminator
-		start := offset
-		for offset < len(data) && data[offset] != 0 {
-			offset++
+	case thriftapi.LogicType_Varchar, thriftapi.LogicType_Json:
+		// A varchar / json element is `u32 length + UTF-8`, the server's
+		// `pack_array_element` writes the length, not a NUL terminator; reading
+		// to a NUL turned every element into the rest of the row.
+		if offset+4 > len(data) {
+			return nil, offset
 		}
-		str := string(data[start:offset])
-		if offset < len(data) && data[offset] == 0 {
-			offset++ // Skip null terminator
+		n := int(binary.LittleEndian.Uint32(data[offset : offset+4]))
+		offset += 4
+		if offset+n > len(data) {
+			return nil, offset
 		}
-		return str, offset
+		str := string(data[offset : offset+n])
+		return str, offset + n
+	case thriftapi.LogicType_Boolean:
+		if offset+1 > len(data) {
+			return nil, offset
+		}
+		return data[offset] != 0, offset + 1
 	default:
 		// For complex types, try to use physical type info
 		if physicalType.EmbeddingType != nil {
