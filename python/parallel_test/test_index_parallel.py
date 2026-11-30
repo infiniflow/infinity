@@ -1308,7 +1308,11 @@ class TestIndexParallel(TestSdk):
             tensor_data = [[random.random() for _ in range(4)] for _ in range(3)]
             initial_data.append(
                 {
-                    "id": i,
+                    # the initial rows must not take ids the write workers will
+                    # use (thread_id * 10000 + local_count starts at 0), or two
+                    # rows share an id and the readback check compares one row's
+                    # value with another's
+                    "id": 900000 + i,
                     "text": f"test_{i}",
                     "category": categories[i % len(categories)],
                     "vector_col": vec,
@@ -1331,7 +1335,7 @@ class TestIndexParallel(TestSdk):
 
         # Add initial data to written_data
         for i in range(10):
-            written_data[i] = {
+            written_data[900000 + i] = {
                 "text": f"test_{i}",
                 "category": categories[i % len(categories)],
                 "vector": initial_data[i]["vector_col"],
