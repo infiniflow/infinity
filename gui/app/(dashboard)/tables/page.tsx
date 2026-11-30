@@ -12,9 +12,19 @@ import { InfinityContextMenuContent } from './context-menu';
 
 export const dynamic = 'force-dynamic';
 
+/// `listTable` answers both shapes: `tables` is an array of
+/// `{name, table_name}` objects, `table_names` a flat array of strings. Using
+/// an object where a name is expected renders `[object Object]`.
+function tableNamesOf(ret: any): string[] {
+  const raw = ret?.tables ?? ret?.table_names ?? [];
+  return (raw as Array<string | { name?: string; table_name?: string }>)
+    .map((x) => (typeof x === 'string' ? x : (x.table_name ?? x.name ?? '')))
+    .filter((x) => x.length > 0);
+}
+
 async function InfinityTable() {
   const tables = await listTable('default_db');
-  const tableNames = tables?.tables ?? tables?.table_names ?? [];
+  const tableNames = tableNamesOf(tables);
   return (
     <Table>
       <TableHeader>
@@ -59,7 +69,10 @@ export default async function DatabasePage() {
     items.push({
       key: latestDatabase,
       label: latestDatabase,
-      children: tables?.tables ?? tables?.table_names ?? []
+      children: tableNamesOf(tables).map((name) => ({
+        key: name,
+        label: name
+      }))
     });
   }
 

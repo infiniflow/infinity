@@ -95,7 +95,14 @@ export const useBuildTreeData = () => {
 
   const fetchTables = useCallback(async (databaseName: string) => {
     const ret = await listTable(databaseName);
-    const tables = ret?.tables ?? ret?.table_names ?? [];
+    // The REST route answers both shapes: `tables` is an array of
+    // `{name, table_name}` objects and `table_names` a flat array of strings.
+    // Taking `tables` first and using its elements as names rendered
+    // `[object Object]` as a React child and broke the whole tree.
+    const raw = ret?.tables ?? ret?.table_names ?? [];
+    const tables: string[] = (raw as Array<string | { name?: string; table_name?: string }>)
+      .map((x) => (typeof x === 'string' ? x : (x.table_name ?? x.name ?? '')))
+      .filter((x) => x.length > 0);
     if (tables.length > 0) {
       setData((value) => {
         const tablePropertyList: INode[] = [];
