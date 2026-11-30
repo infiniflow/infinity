@@ -207,8 +207,11 @@ impl Parser {
         }
         self.advance();
         while !matches!(self.peek(), Token::RParen | Token::Eof) {
+            // `"c1,c2"` (a double-quoted string) is a quoted *name* for the
+            // lexer, and an option value may legitimately be either. Both
+            // spell the same text, so accept both as the key and as the value.
             let key = match self.advance() {
-                Token::Ident(k) | Token::Str(k) => k,
+                Token::Ident(k) | Token::Str(k) | Token::QuotedIdent(k) => k,
                 _ => continue,
             };
             if self.peek() == &Token::Op("=".into()) {
@@ -217,7 +220,7 @@ impl Parser {
             let value = match self.peek() {
                 Token::RParen | Token::Comma => String::new(),
                 _ => match self.advance() {
-                    Token::Ident(v) => v,
+                    Token::Ident(v) | Token::QuotedIdent(v) => v,
                     Token::Int(i) => i.to_string(),
                     Token::Float(f) => f.to_string(),
                     Token::Str(v) => v,
@@ -596,15 +599,18 @@ impl Parser {
                         if self.eat_kw("WITH") {
                             self.expect(Token::LParen)?;
                             while !matches!(self.peek(), Token::RParen | Token::Eof) {
+                                // `"lvq"` is a quoted *name* to the lexer, and
+                                // an index option may legitimately be either a
+                                // name or a string; both spell the same text.
                                 let k = match self.advance() {
-                                    Token::Ident(k) => k,
+                                    Token::Ident(k) | Token::QuotedIdent(k) | Token::Str(k) => k,
                                     _ => continue,
                                 };
                                 if self.peek() == &Token::Op("=".into()) {
                                     self.advance();
                                 }
                                 let v = match self.advance() {
-                                    Token::Ident(v) => v,
+                                    Token::Ident(v) | Token::QuotedIdent(v) => v,
                                     Token::Int(i) => i.to_string(),
                                     Token::Float(f) => f.to_string(),
                                     Token::Str(v) => v,
@@ -3928,6 +3934,22 @@ mod tests {
             panic!("expected CREATE INDEX");
         };
         assert_eq!(opts, vec![("METRIC".to_string(), "l2".to_string())]);
+
+        // A double-quoted option value is a quoted *name* to the lexer; the
+        // index options must still read it as the same text, or `encode = "lvq"`
+        // silently arrives empty and the LVQ/type check never fires.
+        let Statement::CreateIndex { opts, .. } =
+            one("CREATE INDEX idx4 ON t1 (a) USING Hnsw WITH (M = 16, encode = \"lvq\");")
+        else {
+            panic!("expected CREATE INDEX");
+        };
+        assert_eq!(
+            opts,
+            vec![
+                ("M".to_string(), "16".to_string()),
+                ("ENCODE".to_string(), "lvq".to_string()),
+            ]
+        );
     }
 
     // C++: src/unit_test/parser/sql_parser_ut.cpp:bad_create_index_1
