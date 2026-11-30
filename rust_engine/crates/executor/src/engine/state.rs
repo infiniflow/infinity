@@ -5285,6 +5285,12 @@ impl SparseIndex {
     }
 }
 
+/// The gate one dump of one index holds, keyed `(table id, index id)`.
+pub(crate) type HnswDumpGate = Arc<tokio::sync::Mutex<()>>;
+
+/// Every index's dump gate (`Storage::hnsw_dump_locks`).
+pub(crate) type HnswDumpGates = Mutex<HashMap<(u64, u64), HnswDumpGate>>;
+
 /// The storage layer: the catalog and the KV store.
 ///
 /// C++: `Storage` (`src/storage/storage.cppm`) — the owner of databases,
@@ -5308,7 +5314,7 @@ pub struct Storage {
     /// row labelled in two chunks. `knn_scan::all_covered` decides coverage from
     /// the label **count**, so duplicates inflate it, the index looks complete,
     /// and the query answers short instead of falling back to the exact scan.
-    pub(crate) hnsw_dump_locks: Mutex<HashMap<(u64, u64), Arc<tokio::sync::Mutex<()>>>>,
+    pub(crate) hnsw_dump_locks: HnswDumpGates,
     /// The lifecycle mode (`Storage::current_storage_mode_`).
     pub(crate) mode: Mutex<StorageMode>,
 }
