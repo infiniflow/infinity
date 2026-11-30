@@ -8704,10 +8704,9 @@ fn read_set_config_args(
     }
     ip.read_struct_end().map_err(tw)?;
     end_args(ip)?;
-    // A value with spaces must be quoted for the SQL parser.
-    if value.is_empty() || value.contains(' ') {
-        value = format!("'{}'", value.replace('\'', "''"));
-    }
+    // The value travels in the AST (`Statement::SetConfig`), not through the
+    // SQL parser, so it is returned verbatim. Quoting it here left the quotes in
+    // the stored value: `SET CONFIG x ''` stored `''` and `SHOW` printed it.
     Ok((sid, name, value, kind))
 }
 
