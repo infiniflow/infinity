@@ -1375,7 +1375,7 @@ impl Engine {
             })
             .await?;
         let range = *allocated.lock().unwrap();
-        let _visible = BottomGuard::new(&self.txn, ts);
+        let visible = BottomGuard::new(&self.txn, ts);
         // One copy of the rewritten rows: the block buffer takes them as
         // `Value`s, and the caller keeps its slice for the index hooks.
         let extra: Vec<(usize, Vec<Value>)> = rows
@@ -1390,6 +1390,13 @@ impl Engine {
         let record = *record.lock().unwrap();
         self.delete_bottom(table, deletes, record, extra, ts)
             .await?;
+        // The same acknowledgement `append_in_block` gives an insert and
+        // `DeleteInBlock` gives a delete: an earlier bottom half may still hold
+        // the visibility clock below this commit, and the caller is about to
+        // report success. Without this wait the reply could reach the client
+        // before a reader can see the rewritten rows.
+        drop(visible);
+        self.txn.wait_visible(ts).await;
         Ok(range)
     }
 

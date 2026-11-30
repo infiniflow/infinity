@@ -403,13 +403,28 @@ async fn acknowledged_writes_are_visible_on_the_restored_table() {
     e.execute("DROP TABLE t;").await.unwrap();
     e.execute("RESTORE TABLE SNAPSHOT s;").await.unwrap();
 
-    for (statement, journal, expected_rows) in [
+    for (statement, journal, probe, expected_rows) in [
         (
             "INSERT INTO t VALUES (999999)",
             Engine::append_ts as fn(&Engine, &str) -> Vec<u64>,
+            "SELECT id FROM t WHERE id = 999999",
             1,
         ),
-        ("DELETE FROM t WHERE id = 999999", Engine::delete_ts, 0),
+        (
+            "DELETE FROM t WHERE id = 999999",
+            Engine::delete_ts,
+            "SELECT id FROM t WHERE id = 999999",
+            0,
+        ),
+        // An UPDATE is a delete plus an append, so it leaves the append
+        // journal; it has to acknowledge the commit the same way the other two
+        // do, or the client is told the row changed before a reader sees it.
+        (
+            "UPDATE t SET id = 999998 WHERE id = 1",
+            Engine::append_ts as fn(&Engine, &str) -> Vec<u64>,
+            "SELECT id FROM t WHERE id = 999998",
+            1,
+        ),
     ] {
         // The writer can stamp its journal, but readers still see the snapshot
         // before it until an earlier commit finishes its bottom half.
@@ -426,10 +441,7 @@ async fn acknowledged_writes_are_visible_on_the_restored_table() {
         }
         e.txn.finish_bottom(earlier);
         write.await.unwrap();
-        assert_eq!(
-            result(&e, "SELECT id FROM t WHERE id = 999999").await.len(),
-            expected_rows
-        );
+        assert_eq!(result(&e, probe).await.len(), expected_rows);
     }
 }
 
