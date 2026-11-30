@@ -22093,4 +22093,60 @@ mod tests {
             "a capacity dump inside a commit's bottom half waited for the checkpoint's flush_lock"
         );
     }
+
+    /// The same guarantee through the path a client drives: an `INSERT` whose
+    /// batch reaches a capacity dump still answers while a checkpoint holds
+    /// `flush_lock` for writing.
+    ///
+    /// The test above installs the `HeldBottom` mark by hand, which proves the
+    /// lock is `try_`-shaped but not that a commit's bottom carries the mark -
+    /// that is the half a cycle in the lane actually depends on. Here the insert
+    /// runs `run_commit_bottom` itself (inline or on the pool, whichever the
+    /// engine is configured for) and the dump is reached from inside it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn an_insert_whose_capacity_dump_meets_a_checkpoint_still_answers() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE bd2 (id INT, sv SPARSE(FLOAT,10));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO bd2 VALUES (0, [1:1.0]);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX i_bd2 ON bd2 (sv) USING BMP;")
+            .await
+            .unwrap();
+        // Every row past this bound fills the sparse tail, so the insert's own
+        // bottom half reaches `dump_index_transaction`.
+        e.set_memindex_capacity(1);
+
+        let held = e.storage.flush_lock.write().await;
+        let before = e.index_files("bd2", "i_bd2");
+        let inserted = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            e.execute("INSERT INTO bd2 VALUES (1, [2:1.0]);"),
+        )
+        .await;
+        drop(held);
+        assert!(
+            inserted.is_ok(),
+            "the insert's capacity dump waited for the checkpoint's flush_lock"
+        );
+        inserted.unwrap().unwrap();
+        // The dump skipped, so the row is still in the tail and an explicit dump
+        // now has something to seal. Without that the test would pass even if the
+        // insert had never reached `dump_index_transaction`.
+        assert_eq!(
+            e.index_files("bd2", "i_bd2"),
+            before,
+            "the dump ran although the checkpoint held flush_lock"
+        );
+        e.dump_index_transaction("bd2", "i_bd2").await.unwrap();
+        assert!(
+            e.index_files("bd2", "i_bd2").len() > before.len(),
+            "the skipped dump had nothing to seal, so the cycle was never reached"
+        );
+    }
 }

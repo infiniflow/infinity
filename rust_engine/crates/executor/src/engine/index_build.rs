@@ -1662,6 +1662,34 @@ impl Engine {
         {
             return Ok(());
         }
+        // **Non-blocking when this task already owns the table's bottom.**
+        // `HeldBottom` is set by `run_commit_bottom`, and the capacity dumps
+        // an insert runs after its batch (`dump_sparse_and_multivector_over_
+        // capacity`) reach this function from inside that bottom half.
+        // `Engine::flush_table` takes `flush_lock` **for writing first** and
+        // only then asks for the table's bottom gate, so blocking on the
+        // read here closes the cycle commit -> flush_lock, checkpoint ->
+        // bottom gate: both park with no error and no timeout. The lane hit
+        // exactly that - three writers idle on their first `INSERT` of the
+        // round while the flusher sat on its first `FLUSH DATA`, for the
+        // whole 480 s. `dump_secondary_over_capacity_blocking` documents the
+        // same trap and takes `try_read` for it. A skipped dump is
+        // harmless: the tail stays in memory (the rows are in the blocks
+        // and the WAL, and readers merge the tail), the next insert after
+        // the checkpoint retries, and a later dump writes the same rows.
+        //
+        // The lock is decided **before** the commit ts is reserved: the skip
+        // returned below has published nothing, so it must not spend one - the
+        // reference's empty dump ("skipped dumping MemIndex ... since it
+        // doesn't exist", `NewTxn::DumpMemIndex`) spends none either.
+        let early = if crate::engine::statements::HeldBottom::holds(&self.table_key(&table)) {
+            match self.storage.flush_lock.try_read() {
+                Ok(guard) => Some(guard),
+                Err(_) => return Ok(()),
+            }
+        } else {
+            None
+        };
         let turn = self.txn.reserve_commit_ts();
         let ts = turn.ts();
         // The reference writes the chunk files and their catalog records inside
@@ -1686,29 +1714,9 @@ impl Engine {
             // each other (`docs/MAP_MANAGER_PLAN.md` §13.3). A read lock is what
             // lets two different indexes of one bulk FLUSH seal concurrently -
             // which the checkpoint's shared lock already allows.
-            //
-            // **Non-blocking when this task already owns the table's bottom.**
-            // `HeldBottom` is set by `run_commit_bottom`, and the capacity dumps
-            // an insert runs after its batch (`dump_sparse_and_multivector_over_
-            // capacity`) reach this function from inside that bottom half.
-            // `Engine::flush_table` takes `flush_lock` **for writing first** and
-            // only then asks for the table's bottom gate, so blocking on the
-            // read here closes the cycle commit -> flush_lock, checkpoint ->
-            // bottom gate: both park with no error and no timeout. The lane hit
-            // exactly that - three writers idle on their first `INSERT` of the
-            // round while the flusher sat on its first `FLUSH DATA`, for the
-            // whole 480 s. `dump_secondary_over_capacity_blocking` documents the
-            // same trap and takes `try_read` for it. A skipped dump is
-            // harmless: the tail stays in memory (the rows are in the blocks
-            // and the WAL, and readers merge the tail), the next insert after
-            // the checkpoint retries, and a later dump writes the same rows.
-            let _serial = if crate::engine::statements::HeldBottom::holds(&self.table_key(&table)) {
-                match self.storage.flush_lock.try_read() {
-                    Ok(guard) => guard,
-                    Err(_) => return Ok(()),
-                }
-            } else {
-                self.storage.flush_lock.read().await
+            let _serial = match early {
+                Some(guard) => guard,
+                None => self.storage.flush_lock.read().await,
             };
             // The decisive read, with imports excluded: `stage_import` holds
             // this lock to raise the marker, so a marker that is absent here
