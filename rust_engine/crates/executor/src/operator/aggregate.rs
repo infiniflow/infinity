@@ -274,7 +274,14 @@ pub(crate) fn group_key(values: &[Value]) -> Vec<String> {
                 Value::Bool(_) => "b",
                 Value::Null => "n",
             };
-            format!("{tag}:{}", value.to_slt_string())
+            // A float key uses its exact bits, not the six-decimal rendering:
+            // that rendering collapsed `1.0000001` and `1.0000002` into one
+            // group. Every other value type renders losslessly already.
+            let text = match value {
+                Value::Float(f) => format!("{:016x}", f.to_bits()),
+                other => other.to_slt_string(),
+            };
+            format!("{tag}:{text}")
         })
         .collect()
 }

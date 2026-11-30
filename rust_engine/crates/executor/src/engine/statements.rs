@@ -3764,11 +3764,17 @@ impl Engine {
                 // is: with a type tag per cell. Comparing the rendered text
                 // alone merged values that are different but print alike —
                 // `Int(1)`, `Float(1.0)` and `Str("1")` all render `1`.
+                // The key is the per-column vector itself, not its fields
+                // joined by U+001F: a value may contain that character, so two
+                // different rows could produce one string. `group_key` also
+                // renders a float through `to_slt_string` (six decimals), which
+                // collapsed `1.0000001` and `1.0000002` into one group — the
+                // vector keeps them apart.
                 let mut seen = std::collections::HashSet::new();
                 let keep: Vec<bool> = rows
                     .rows()
                     .iter()
-                    .map(|r| seen.insert(crate::operator::aggregate::group_key(r).join("\u{1f}")))
+                    .map(|r| seen.insert(crate::operator::aggregate::group_key(r)))
                     .collect();
                 rows.retain(&keep);
             }
