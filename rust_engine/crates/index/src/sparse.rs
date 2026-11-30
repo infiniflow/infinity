@@ -439,7 +439,6 @@ impl BmpAlg {
         // on top, matching `HeapResultHandler<CompareMin>`.
         let mut best: BinaryHeap<std::cmp::Reverse<OrdF32>> = BinaryHeap::new();
 
-        let mut stopped = false;
         for (ub_score, block_id) in block_scores {
             self.fwd.prefetch(block_id as usize);
             let terms = self.fwd.get_block_terms(block_id as usize);
@@ -458,12 +457,16 @@ impl BmpAlg {
                 // Same float-rounding tolerance as the block filter: a block
                 // whose bound only ties the k-th score can still hold it.
                 if ub_score * options.alpha < min_score * (1.0 - 1e-6) {
-                    stopped = true;
                     break;
                 }
             }
         }
-        if options.use_tail && !stopped {
+        // The tail is a candidate source of its own: `stopped` means "no later
+        // **block** can beat the k-th score", and the tail's scores never went
+        // into `upper_bounds` (those are accumulated per posting block). Skipping
+        // it on `stopped` dropped the strongest tail rows, which is what the
+        // reference does not do (`bmp_alg.cppm:140` runs `use_tail_` unguarded).
+        if options.use_tail {
             for (i, score) in self.fwd.get_scores_tail(&q).into_iter().enumerate() {
                 let doc = block_num * block_size + i;
                 if allowed.is_none_or(|a| a.get(doc).copied().unwrap_or(false)) {
@@ -1019,5 +1022,49 @@ mod bmp_reference_suite {
                 "disk block {block_size}: {hit}/{total}"
             );
         }
+    }
+
+    /// The tail is scored against the query, independently of the block loop.
+    ///
+    /// The tail's scores never enter `upper_bounds` (accumulated per posting
+    /// block), so the block loop's early stop carries no information about it.
+    /// Gating the tail scoring on that flag dropped tail rows that beat every
+    /// block document. This pins the invariant: the best tail document wins
+    /// top-1 even though a full block already filled the heap.
+    #[test]
+    fn bmp_tail_documents_are_scored_after_a_full_heap() {
+        let options = BmpSearchOptions {
+            alpha: 1.0,
+            beta: 1.0,
+            use_tail: true,
+        };
+        let mut index = BmpAlg::new(16);
+        // One full block at 10 fills top-1; a second block keeps the loop over
+        // more than one bound so an early stop is possible at all.
+        for _ in 0..16 {
+            index.add_doc(&[(0, 10.0)]);
+        }
+        for _ in 0..16 {
+            index.add_doc(&[(0, 10.0)]);
+        }
+        // The tail's first document scores far higher than any block document.
+        index.add_doc(&[(0, 1000.0)]);
+        index.add_doc(&[(0, 1.0)]);
+        index.add_doc(&[(0, 1.0)]);
+        index.build();
+
+        let hits = index.search_knn(&[(0, 1.0)], 1, options);
+        assert_eq!(
+            hits.first().map(|(doc, _)| *doc),
+            Some(32),
+            "the tail's strongest document must win top-1: {hits:?}"
+        );
+        // And with `use_tail` off it is not consulted, as the flag says.
+        let off = BmpSearchOptions {
+            use_tail: false,
+            ..options
+        };
+        let hits = index.search_knn(&[(0, 1.0)], 1, off);
+        assert_eq!(hits.first().map(|(doc, _)| *doc), Some(0));
     }
 }
