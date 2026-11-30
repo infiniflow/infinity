@@ -1049,27 +1049,16 @@ impl Parser {
                     self.expect_kw("BY")?;
                     let mut keys: Vec<OrderKey> = Vec::new();
                     loop {
-                        let column = self.expect_ident()?;
-                        // Capture a trailing arithmetic expression (`c1 + c2`).
-                        let mut expr = ExprAst::Column(column.clone());
-                        loop {
-                            let op = match self.peek() {
-                                Token::Op(s) if s == "+" => Some(BinOp::Add),
-                                Token::Op(s) if s == "-" => Some(BinOp::Sub),
-                                Token::Star => Some(BinOp::Mul),
-                                Token::Op(s) if s == "/" => Some(BinOp::Div),
-                                Token::Op(s) if s == "%" => Some(BinOp::Mod),
-                                _ => None,
-                            };
-                            match op {
-                                Some(op) => {
-                                    self.advance();
-                                    let right = self.term()?;
-                                    expr = ExprAst::Binary(Box::new(expr), op, Box::new(right));
-                                }
-                                None => break,
-                            }
-                        }
+                        // The reference's grammar is `order_by_expr : expr
+                        // order_by_type` (`parser.y:1596-1600`), so an ORDER BY
+                        // term is an arbitrary expression: `abs(a)`, `-a`,
+                        // `(a)`, `a * 2`. Parsing only a leading identifier here
+                        // used to drop both the expression and the direction.
+                        let expr = self.expr()?;
+                        let column = match &expr {
+                            ExprAst::Column(c) => c.clone(),
+                            other => expr_text(other),
+                        };
                         let asc = if self.eat_kw("DESC") {
                             false
                         } else {
@@ -1081,16 +1070,6 @@ impl Parser {
                             asc,
                             expr: Some(expr),
                         });
-                        // tolerate a trailing expression after the leading column
-                        while !matches!(self.peek(), Token::Comma | Token::Semicolon | Token::Eof)
-                            && !matches!(self.peek(), Token::Ident(k)
-                            if k.eq_ignore_ascii_case("LIMIT")
-                                || k.eq_ignore_ascii_case("OFFSET"))
-                        {
-                            self.advance();
-                            let _ = self.eat_kw("ASC");
-                            let _ = self.eat_kw("DESC");
-                        }
                         if self.peek() == &Token::Comma {
                             self.advance();
                         } else {
@@ -3385,6 +3364,50 @@ mod tests {
             "got {:?}",
             items[0]
         );
+    }
+
+    /// `ORDER BY` takes an arbitrary expression, as the reference's grammar
+    /// does (`order_by_expr : expr order_by_type`, `parser.y:1596-1600`).
+    ///
+    /// Parsing only a leading identifier used to turn `abs(a)` into a column
+    /// named `abs` and drop the direction, so this pins both the expression and
+    /// the ASC/DESC flag for the forms that used to break.
+    #[test]
+    fn order_by_accepts_an_expression_and_keeps_the_direction() {
+        let Statement::Select { order_by, .. } =
+            one("SELECT a FROM t ORDER BY abs(a) DESC, -a, (b) ASC, a * 2;")
+        else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(order_by.len(), 4);
+
+        assert_eq!(order_by[0].column, "abs(a)");
+        assert!(!order_by[0].asc);
+        assert!(matches!(
+            &order_by[0].expr,
+            Some(ExprAst::Func { name, args })
+                if name.eq_ignore_ascii_case("abs")
+                    && args == &vec![ExprAst::Column("a".into())]
+        ));
+
+        // `-a` has no direction keyword, so it stays ascending; only the
+        // expression form matters here.
+        assert!(order_by[1].asc);
+        assert!(matches!(
+            &order_by[1].expr,
+            Some(ExprAst::Binary(_, BinOp::Sub, _))
+        ));
+
+        assert!(order_by[2].asc);
+        assert_eq!(order_by[2].expr, Some(ExprAst::Column("b".into())));
+
+        assert!(order_by[3].asc);
+        assert!(matches!(
+            &order_by[3].expr,
+            Some(ExprAst::Binary(left, BinOp::Mul, right))
+                if **left == ExprAst::Column("a".into())
+                    && **right == ExprAst::Literal(Literal::Int(2))
+        ));
     }
 
     #[test]
