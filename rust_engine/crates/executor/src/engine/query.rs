@@ -2686,7 +2686,11 @@ impl Engine {
                 }
                 if !to_del.is_empty() {
                     let t = self.txn.begin();
-                    self.commit_with_deletes(table, &to_del, &[], t).await?;
+                    let ts = self.commit_with_deletes(table, &to_del, &[], t).await?;
+                    // An earlier bottom half may still hold the visibility clock
+                    // below this delete. Acknowledge it only once a new reader
+                    // can see its tombstones, after releasing the bottom gate.
+                    self.txn.wait_visible(ts).await;
                 }
                 Ok(QueryResult::Deleted {
                     count: to_del.len(),

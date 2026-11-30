@@ -968,7 +968,7 @@ impl Engine {
         let base = range.base;
         // Deferred publish: the commit becomes visible when the bottom half
         // below is done (the guard publishes, on the error path too).
-        let _visible = BottomGuard::new(&self.txn, ts);
+        let visible = BottomGuard::new(&self.txn, ts);
         // The bottom half: the block's `version` ts, the import extent, the
         // index entries and the block mirror. On a pooled engine this runs on
         // the table's `BottomExecutor` worker and the statement waits, as
@@ -992,7 +992,7 @@ impl Engine {
         let bottom_rows = rows;
         let bottom_cells = cells;
         let gate_wait = std::time::Instant::now();
-        let _batch = match acquired {
+        let batch = match acquired {
             Some(guard) => guard,
             None => batch_turn.await,
         };
@@ -1160,6 +1160,11 @@ impl Engine {
         // checkpoint, and the reference bounds it with a timer - which a bulk
         // import outruns. Seal it here when it passes its budget.
         self.seal_pending_over_budget(table).await;
+        // A following point delete must be able to read this insert. Let
+        // earlier commits finish without holding the table's publication gate.
+        drop(batch);
+        drop(visible);
+        self.txn.wait_visible(ts).await;
         Ok(QueryResult::Inserted { count: row_count })
     }
 
