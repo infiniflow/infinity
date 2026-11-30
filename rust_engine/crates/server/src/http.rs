@@ -702,7 +702,16 @@ fn insert_literal(v: &Json, ty: &str) -> std::result::Result<Literal, (u16, Stri
                 })
                 .collect(),
         ),
-        Json::Obj(_) => Literal::Str(render_json(v)),
+        // A JSON object on a non-sparse column has no literal form here: an FDE
+        // value (`{"function":"fde",...}`) is the reference's function
+        // expression, which this port does not model. Storing its JSON text
+        // instead wrote a string where a vector belonged and reported success.
+        Json::Obj(_) => {
+            return Err(err_response(
+                3013,
+                "unsupported object value: function expression (FDE) is not supported",
+            ))
+        }
     })
 }
 
