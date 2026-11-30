@@ -1974,6 +1974,31 @@ fn decode_cmd(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd
                 column_keys,
             }
         }
+        // `ALTER INDEX` carries an `InitParameter` list this port does not
+        // model. It is the only command in its frame
+        // (`AlterIndexTxnStore::ToWalEntry` appends exactly one), so the rest of
+        // the payload is skipped and the command is kept as an empty write.
+        // Returning `None` instead made `decode_entries` stop here and drop
+        // every later commit in the log.
+        WalCommandType::AlterIndexV2 => {
+            let _db_name = cursor.string()?;
+            let _db_id = cursor.string()?;
+            let _table_name = cursor.string()?;
+            let _table_id = cursor.string()?;
+            let _index_name = cursor.string()?;
+            let _index_id = cursor.string()?;
+            let skipped = cursor.remaining();
+            cursor.take(skipped)?;
+            WalCmd::KvBatch {
+                kind: KvBatchKind::Other,
+                writes: Vec::new(),
+            }
+        }
+        // `ALTER INFO` names the table and one alter type; nothing to replay.
+        WalCommandType::AlterInfoV2 => WalCmd::KvBatch {
+            kind: KvBatchKind::Other,
+            writes: Vec::new(),
+        },
         WalCommandType::Cleanup => WalCmd::Cleanup {
             timestamp: cursor.u64()?,
         },
@@ -3091,5 +3116,55 @@ mod tests {
             .unwrap();
         assert_eq!(iterator.files().len(), 1);
         assert_eq!(iterator.files()[0], wal_file2);
+    }
+
+    /// A command type the port does not model must not truncate the log.
+    ///
+    /// `ALTER_INDEX_V2` carries an `InitParameter` list; `decode_cmd` used to
+    /// return `None` for it, and `decode_entries` stops at the first `None`, so
+    /// every later commit in that log — the rows a restart has to replay — was
+    /// silently dropped.
+    #[test]
+    fn an_alter_index_frame_does_not_truncate_the_log() {
+        // One frame: ALTER_INDEX_V2 with six strings and an empty parameter
+        // list, then a CHECKPOINT_V2 in the *next* frame.
+        let mut alter = Vec::new();
+        put_i32(&mut alter, 0); // size
+        put_u32(&mut alter, 0); // checksum
+        put_i64(&mut alter, 7); // txn id
+        put_u64(&mut alter, 20); // commit ts
+        put_i32(&mut alter, 1); // one command
+        put_i8(&mut alter, WalCommandType::AlterIndexV2 as i8);
+        for s in ["db", "1", "t", "2", "idx", "3"] {
+            put_str(&mut alter, s);
+        }
+        put_i32(&mut alter, 0); // zero parameters
+        put_i32(&mut alter, 0); // trailing size
+        let size = alter.len() as i32;
+        alter[0..4].copy_from_slice(&size.to_le_bytes());
+        let end = alter.len();
+        alter[end - 4..].copy_from_slice(&size.to_le_bytes());
+        let checksum = crc32_ieee(&alter);
+        alter[4..8].copy_from_slice(&checksum.to_le_bytes());
+
+        let mut checkpoint = Vec::new();
+        WalEntry::new(8, 22, vec![WalCmd::Checkpoint { max_commit_ts: 21 }])
+            .write_adv(&mut checkpoint);
+
+        let mut log = alter.clone();
+        log.extend_from_slice(&checkpoint);
+        let mut entries = Vec::new();
+        let mut rest: &[u8] = &log;
+        while let Some((entry, size)) = WalEntry::read_adv(rest) {
+            entries.push(entry);
+            rest = &rest[size..];
+        }
+        assert_eq!(
+            entries.len(),
+            2,
+            "the checkpoint after ALTER INDEX was lost"
+        );
+        assert_eq!(entries[1].commit_ts, 22);
+        assert!(entries[1].is_checkpoint());
     }
 }
