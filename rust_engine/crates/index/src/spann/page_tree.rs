@@ -54,6 +54,11 @@ use super::partition::Partition;
 use super::quantize::{self, Rotation};
 use super::{Member, Options, PartitionKey, SpannError, SpannIndex, ROOT_KEY};
 
+/// A leaf's rows, as [`PageTree::gather_rows`] returns them: the vectors (raw
+/// or dequantized), their row ids, and each vector's slack (how far the true
+/// row may lie beyond the code it was dequantized from).
+type LeafRows = (Vec<Vec<f32>>, Vec<u64>, Vec<f32>);
+
 /// The directory half of one page: what routing needs and nothing else.
 ///
 /// Deliberately without the slot column - loading 128 codes per visited page
@@ -596,7 +601,7 @@ impl<'a> PageTree<'a> {
         &mut self,
         key: u64,
         source: Option<&dyn Fn(u64) -> Option<Vec<f32>>>,
-    ) -> Result<(Vec<Vec<f32>>, Vec<u64>, Vec<f32>), PageTreeError> {
+    ) -> Result<LeafRows, PageTreeError> {
         self.ensure_slots(key)?;
         let page = self
             .pages
