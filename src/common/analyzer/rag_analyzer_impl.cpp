@@ -279,6 +279,18 @@ bool IsChinese(const std::string &str) {
     return false;
 }
 
+// Chinese characters in a token, in one pass over byte offsets. UTF8Substr(token, i, 1)
+// rescans from the start for every i, which made a long token quadratic.
+static std::size_t CountChinese(const std::string &token) {
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < token.size();) {
+        const std::size_t char_len = UTF8_BYTE_LENGTH_TABLE[static_cast<uint8_t>(token[i])];
+        count += IsChinese(token.substr(i, char_len));
+        i += char_len;
+    }
+    return count;
+}
+
 bool IsAlphabet(const std::string &str) {
     for (std::size_t i = 0; i < str.length(); ++i) {
         unsigned char c = str[i];
@@ -2485,14 +2497,8 @@ void RAGAnalyzer::FineGrainedTokenizeWithPosition(const std::string &text,
     Split(tokens_str, blank_pattern_, tks);
 
     std::size_t zh_num = 0;
-    for (auto &token : tks) {
-        int len = UTF8Length(token);
-        for (int i = 0; i < len; ++i) {
-            std::string t = UTF8Substr(token, i, 1);
-            if (IsChinese(t)) {
-                zh_num++;
-            }
-        }
+    for (const auto &token : tks) {
+        zh_num += CountChinese(token);
     }
 
     // NFC changed a token only if it changes the input bytes of its span; every
@@ -2625,14 +2631,8 @@ void RAGAnalyzer::FineGrainedTokenize(const std::string &tokens, std::vector<std
     Split(tokens, blank_pattern_, tks);
     std::vector<std::string> res;
     std::size_t zh_num = 0;
-    for (auto &token : tks) {
-        int len = UTF8Length(token);
-        for (int i = 0; i < len; ++i) {
-            std::string t = UTF8Substr(token, i, 1);
-            if (IsChinese(t)) {
-                zh_num++;
-            }
-        }
+    for (const auto &token : tks) {
+        zh_num += CountChinese(token);
     }
     if (zh_num < tks.size() * 0.2) {
         for (auto &token : tks) {
