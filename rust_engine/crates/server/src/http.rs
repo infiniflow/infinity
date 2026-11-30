@@ -702,6 +702,11 @@ fn insert_literal(v: &Json, ty: &str) -> std::result::Result<Literal, (u16, Stri
                 })
                 .collect(),
         ),
+        // A JSON column stores the document's own text, whatever its shape.
+        // This arm has to come before the sparse/FDE ones: a JSON column takes
+        // an object just as it takes an array, and the fallback below is only
+        // meant for the object-as-function-expression case.
+        Json::Obj(_) if up.starts_with("JSON") => Literal::Str(render_json(v)),
         // A JSON object on a non-sparse column has no literal form here: an FDE
         // value (`{"function":"fde",...}`) is the reference's function
         // expression, which this port does not model. Storing its JSON text
@@ -1214,13 +1219,44 @@ fn docs_select(
             // `fusion` key ignored every SDK request and silently degraded a
             // multi-match query to a weighted sum.
             if let Some(m) = e.get("fusion_method").and_then(Json::as_str) {
-                let params = match e.get("params") {
-                    None | Some(Json::Null) => String::new(),
-                    Some(Json::Str(s)) => s.clone(),
-                    Some(_) => String::new(),
+                // The executor reads `fusion_params` (`fuse_matches` parses
+                // `topn=…`, per-child `weights`, `column_name` out of it), so
+                // the entry has to carry its own `topn` and parameter dict into
+                // that string. Dropping them answered the query with the
+                // default topn and no weights — the fusion still ran, but on
+                // different parameters than the client asked for.
+                let mut parts: Vec<String> = Vec::new();
+                let topn: i64 = match e.get("topn") {
+                    None => 0,
+                    Some(Json::Num(n)) => match n.parse::<f64>() {
+                        Ok(v) if v.fract() == 0.0 && v >= 1.0 => v as i64,
+                        _ => -1,
+                    },
+                    Some(_) => -1,
                 };
-                clause.fusions.push((m.to_string(), params));
+                if topn != 0 {
+                    parts.push(format!("topn={topn}"));
+                }
+                match e.get("params") {
+                    None | Some(Json::Null) => {}
+                    Some(Json::Str(s)) if !s.is_empty() => parts.push(s.clone()),
+                    Some(Json::Obj(o)) => {
+                        for (k, v) in o {
+                            let text = v
+                                .as_str()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| render_json(v));
+                            parts.push(format!("{k}={text}"));
+                        }
+                    }
+                    // A scalar is not a parameter set; the engine reports it
+                    // through the unknown-option path.
+                    Some(_) => parts.push("__invalid_param__".to_string()),
+                }
+                let params = parts.join(";");
+                clause.fusions.push((m.to_string(), params.clone()));
                 clause.fusion = Some(m.to_string());
+                clause.fusion_params = Some(params);
                 continue;
             }
             let method = e.get("match_method").and_then(Json::as_str).unwrap_or("");
@@ -1353,7 +1389,34 @@ fn docs_select(
                     .get("fusion_method")
                     .and_then(Json::as_str)
                     .unwrap_or("rrf");
-                clause.fusions.push((m.to_string(), String::new()));
+                // Same as the in-`search` form above: `topn` and the parameter
+                // dict belong in `fusion_params`, which is what the executor
+                // parses.
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(Json::Num(n)) = e.get("topn") {
+                    if let Ok(v) = n.parse::<f64>() {
+                        if v.fract() == 0.0 && v >= 1.0 {
+                            parts.push(format!("topn={}", v as i64));
+                        }
+                    }
+                }
+                match e.get("params") {
+                    None | Some(Json::Null) => {}
+                    Some(Json::Str(s)) if !s.is_empty() => parts.push(s.clone()),
+                    Some(Json::Obj(o)) => {
+                        for (k, v) in o {
+                            let text = v
+                                .as_str()
+                                .map(|s| s.to_string())
+                                .unwrap_or_else(|| render_json(v));
+                            parts.push(format!("{k}={text}"));
+                        }
+                    }
+                    Some(_) => parts.push("__invalid_param__".to_string()),
+                }
+                let params = parts.join(";");
+                clause.fusions.push((m.to_string(), params.clone()));
+                clause.fusion_params = Some(params);
             }
             if let Some((m, _)) = clause.fusions.last() {
                 clause.fusion = Some(m.clone());
