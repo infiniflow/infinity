@@ -3127,7 +3127,17 @@ impl Engine {
             };
             // `SELECT count(*)` with no other clause is answered from the key
             // counts alone; the generic path materialises every row.
-            if join.is_none()
+            //
+            // The shortcut only applies to a **base table**: a derived table
+            // (`FROM (SELECT …) d`) and a CTE have no catalog row count, so
+            // `row_count` answered 0 and `SELECT count(*) FROM (SELECT …)`
+            // returned 0 rows while `SELECT *` returned the real ones.
+            let countable = from.as_ref().is_some_and(|t| {
+                !t.trim_start().to_ascii_uppercase().starts_with("SELECT ")
+                    && !cte_scope.contains_key(&t.to_ascii_lowercase())
+            });
+            if countable
+                && join.is_none()
                 && where_pred.is_none()
                 && group_by.is_empty()
                 && having.is_none()
@@ -12683,6 +12693,12 @@ impl Engine {
         } else {
             format!("{db}.{table}")
         };
+        // A table the catalog does not know has no row count; answering 0 made
+        // `SELECT count(*) FROM no_such_table` succeed where every other
+        // statement reports the missing table.
+        if self.storage.catalog.get_table_by_name(&name)?.is_none() {
+            return Err(Error::NotFound(format!("table '{name}'")));
+        }
         let key = self.table_key(&name);
         let dirty = self
             .tables

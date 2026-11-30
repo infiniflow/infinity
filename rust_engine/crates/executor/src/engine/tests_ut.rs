@@ -22399,4 +22399,54 @@ mod tests {
             );
         }
     }
+
+    /// `SELECT count(*)` must count a derived table or a CTE, and must report a
+    /// table that does not exist.
+    ///
+    /// The shortcut answered from `row_count(from)` for **any** `FROM`, and
+    /// `row_count` had no catalog entry to read for `FROM (SELECT …) d` or a
+    /// CTE name, so it returned 0 — `SELECT count(*)` said 0 while `SELECT *`
+    /// over the same relation returned rows. `FROM no_such_table` returned 0 as
+    /// well instead of reporting the missing table.
+    #[tokio::test]
+    async fn count_star_counts_a_derived_table_and_reports_a_missing_one() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cnt_t (a INT);").await.unwrap();
+        e.execute("INSERT INTO cnt_t VALUES (1), (2), (3);")
+            .await
+            .unwrap();
+
+        let scalar = async |sql: &str| -> i64 {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            match rows.rows()[0][0] {
+                expression::Value::Int(v) => v,
+                ref other => panic!("{sql}: expected an integer, got {other:?}"),
+            }
+        };
+        assert_eq!(scalar("SELECT count(*) FROM cnt_t;").await, 3);
+        assert_eq!(
+            scalar("SELECT count(*) FROM (SELECT a FROM cnt_t WHERE a > 1) d;").await,
+            2
+        );
+        assert_eq!(
+            scalar("WITH x AS (SELECT a FROM cnt_t WHERE a > 1) SELECT count(*) FROM x;").await,
+            2
+        );
+        // A table that does not exist is an error, not a count of zero.
+        assert!(
+            e.execute("SELECT count(*) FROM cnt_missing;")
+                .await
+                .is_err(),
+            "count(*) over a missing table must report it"
+        );
+    }
 }
