@@ -207,8 +207,9 @@ pub struct NfcPositionMap {
     pub end: Vec<u32>,
 }
 
-/// C++: `NormalizeNFC` — the NFC form of `input`, or `None` when it is
-/// already NFC.
+/// C++: `NormalizeNFC` — `input` composed under the rules above, or `None`
+/// when that changes nothing: `input` is already NFC, or differs from NFC only
+/// at protected code points (U+212A KELVIN SIGN stays as it is).
 ///
 /// When a string is returned and `map` is set, `map.start` and `map.end` get
 /// `out.len() + 1` entries each, which never decrease. Outside the segments

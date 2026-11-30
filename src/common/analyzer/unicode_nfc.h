@@ -269,8 +269,10 @@ inline void AppendSegment(const std::vector<NFCUnit> &buf, std::string &out, NFC
 
 } // namespace nfc_detail
 
-// Returns the NFC form of in, or nothing when in is already NFC. Bytes that
-// are not well-formed UTF-8 are copied as they are and split segments.
+// Returns in composed under the rules above, or nothing when that changes
+// nothing: in is already NFC, or differs from NFC only at protected code points
+// (U+212A KELVIN SIGN stays as it is). Bytes that are not well-formed UTF-8 are
+// copied as they are and split segments.
 //
 // When a string is returned and map is set, map->start and map->end get
 // out.size() + 1 entries each, which never decrease. Outside the segments NFC

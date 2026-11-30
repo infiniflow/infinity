@@ -31,6 +31,10 @@ Python 3.10 through uv:
 
     uv run tools/generate_unicode_nfc.py
 
+The BEGIN and END lines must already be in rag_tokenizer.py, once each: the
+script replaces what is between them and does not create them. uv downloads
+Python 3.13 or 3.10 when it is not installed, which needs network access.
+
 With --cases it writes nothing and prints the cases the C++ and Rust NFC tests
 check against the _compose() in rag_tokenizer.py instead; that needs Python
 3.13 only.

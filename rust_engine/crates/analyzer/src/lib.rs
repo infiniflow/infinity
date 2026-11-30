@@ -47,7 +47,9 @@ pub mod traditional;
 mod unicode_nfc;
 mod unicode_nfc_data;
 /// NFC normalization with output-to-input byte maps, for callers that must
-/// map NFC offsets back to the original text.
+/// map NFC offsets back to the original text. `normalize_nfc` returns `None`
+/// when it changes nothing. That does not prove the input is standard NFC:
+/// protected code points such as U+212A KELVIN SIGN stay as they are.
 pub use unicode_nfc::{normalize_nfc, NfcPositionMap};
 pub mod whitespace;
 
