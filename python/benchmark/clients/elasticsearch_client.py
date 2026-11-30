@@ -34,7 +34,7 @@ class ElasticsearchClient(BaseClient):
         if self.client.indices.exists(index=self.table_name):
             self.client.indices.delete(index=self.table_name)
         self.client.indices.create(index=self.table_name, body=self.data["index"])
-        batch_size = self.data["insert_batch_size"]
+        batch_size = int(self.data.get("insert_batch_size", 8192))
         dataset_path = os.path.join(self.path_prefix, self.data["data_path"])
         if not os.path.exists(dataset_path):
             self.download_data(self.data["data_link"], dataset_path)

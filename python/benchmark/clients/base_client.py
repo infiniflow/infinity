@@ -106,7 +106,7 @@ class BaseClient:
                 with h5py.File(query_path, "r") as f:
                     self.queries = list(f["test"])
             else:
-                assert ext == "jsonl"
+                assert ext == ".jsonl", f"unexpected query file {query_path!r}"
                 for line in open(query_path, "r"):
                     query = json.loads(line)["vector"]
                     self.queries.append(query)
@@ -189,6 +189,15 @@ class BaseClient:
             self.save_and_check_results(self.mt_results)
 
     def search_thread_mainloop(self, is_express: bool, client_id: int):
+        try:
+            self._search_thread_body(is_express, client_id)
+        finally:
+            # The driver polls `mt_active_workers > 0`; leaving it raised on an
+            # exception parks the whole benchmark until it is killed by hand.
+            with self.mt_lock:
+                self.mt_active_workers -= 1
+
+    def _search_thread_body(self, is_express: bool, client_id: int):
         num_queries = len(self.queries)
         if is_express:
             query_batch = 10
@@ -223,8 +232,6 @@ class BaseClient:
             with self.mt_lock:
                 self.mt_done_queries += end - begin
                 self.mt_results += local_results
-        with self.mt_lock:
-            self.mt_active_workers -= 1
 
     def search_mp(self, is_express=False, num_workers=1):
         query_path = os.path.join(self.path_prefix, self.data["query_path"])
@@ -323,6 +330,15 @@ class BaseClient:
             self.save_and_check_results(self.mp_results)
 
     def search_process_mainloop(self, is_express: bool):
+        try:
+            self._search_process_body(is_express)
+        finally:
+            # Same reason as the thread worker: the parent waits for this
+            # counter to reach zero.
+            with self.mp_lock:
+                self.mp_active_workers.value -= 1
+
+    def _search_process_body(self, is_express: bool):
         self.setup_clients(1)  # socket is unsafe to share among workers
         num_queries = len(self.queries)
         if is_express:
@@ -358,8 +374,6 @@ class BaseClient:
             with self.mp_lock:
                 self.mp_done_queries.value += end - begin
             self.mp_results += local_results
-        with self.mp_lock:
-            self.mp_active_workers.value -= 1
 
     def save_and_check_results(self, results: list[list[Any]]):
         """
@@ -384,6 +398,15 @@ class BaseClient:
         if "ground_truth_path" in self.data:
             ground_truth_path = self.data["ground_truth_path"]
             _, ext = os.path.splitext(ground_truth_path)
+            # A short result list means a worker died partway (or never ran):
+            # the per-result recall below would then average over whatever did
+            # arrive and print a plausible-looking number for a broken run.
+            expected = len(self.queries)
+            if len(results) != expected:
+                raise RuntimeError(
+                    f"only {len(results)} of {expected} queries produced a "
+                    "result; refusing to report recall"
+                )
             precisions = []
             if self.data["mode"] == "vector":
                 assert ext == ".hdf5"
