@@ -73,6 +73,29 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
             b if b.is_ascii_whitespace() || b == b'\x0b' => {
                 i += 1;
             }
+            // A `--` comment runs to the end of the line, and `/* … */` to its
+            // closing marker. Without these rules the lexer read `--` as two
+            // minus signs, so `a = 1 -- x` became `a = 1 - (0 - x)` — a
+            // different predicate — and a `/*` block failed to parse.
+            b'-' if bytes.get(i + 1) == Some(&b'-') => {
+                i += 2;
+                while i < len && bytes[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                loop {
+                    if i + 1 >= len {
+                        return Err(Error::Invalid("unterminated block comment".into()));
+                    }
+                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+            }
             b',' => {
                 out.push(Token::Comma);
                 i += 1;

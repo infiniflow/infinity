@@ -3784,6 +3784,47 @@ mod tests {
         assert_eq!(value, "on");
     }
 
+    /// `--` and `/* … */` are comments, not operators.
+    ///
+    /// The lexer had no comment rule, so `--` became two minus signs and
+    /// `a = 1 -- x` parsed as `a = 1 - (0 - x)`: a predicate that depends on a
+    /// column the query never mentioned. A block comment failed outright.
+    #[test]
+    fn comments_are_skipped() {
+        let Statement::Select { where_pred, .. } =
+            one("SELECT a FROM t WHERE a = 1 -- trailing note\n")
+        else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(
+            where_pred,
+            Some(Predicate::Cmp(
+                ExprAst::Column("a".into()),
+                CmpOp::Eq,
+                ExprAst::Literal(Literal::Int(1))
+            )),
+            "the comment must not reach the predicate"
+        );
+
+        // A block comment is skipped wherever it appears.
+        let Statement::Select { where_pred, .. } =
+            one("SELECT a /* projection */ FROM t WHERE /* leading */ a = 2")
+        else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(
+            where_pred,
+            Some(Predicate::Cmp(
+                ExprAst::Column("a".into()),
+                CmpOp::Eq,
+                ExprAst::Literal(Literal::Int(2))
+            ))
+        );
+
+        // An unterminated block comment is an error, not a silent truncation.
+        assert!(parse("SELECT a FROM t /* never closed").is_err());
+    }
+
     // C++: src/unit_test/parser/sql_parser_ut.cpp:good_create_index_1
     #[test]
     fn sql_parser_good_create_index_1() {
