@@ -1249,7 +1249,8 @@ async fn dispatch_arm(
                                 columns[start + i] = n.clone();
                             }
                         }
-                        let types = declared_types(eng, &req.table_name, &columns);
+                        let types =
+                            declared_types(eng, &qualify(&req.db_name, &req.table_name), &columns);
                         select_response_from_batch(&columns, &types, &batch)
                     }),
                 _ => None,
@@ -1306,7 +1307,11 @@ async fn dispatch_arm(
                             }
                             let exec_elapsed = exec_started.elapsed();
                             let encode_started = std::time::Instant::now();
-                            let types = declared_types(eng, &req.table_name, &columns);
+                            let types = declared_types(
+                                eng,
+                                &qualify(&req.db_name, &req.table_name),
+                                &columns,
+                            );
                             // Scalar and text columns are packed from their own
                             // buffers; an embedding / tensor / sparse column has
                             // its own wire encoding, so that block takes the
@@ -6707,8 +6712,12 @@ fn classify_batch_column(declared: &str, batch: &Batch, i: usize) -> ColKind {
             // An untyped column is announced the way `infer_column_type` did on
             // the rows: an integer buffer as `Integer`, whatever its width (the
             // wire code is what the SDKs read back).
+            // An `Int64` buffer keeps the 64-bit code: announcing it as
+            // `Integer` made the writer narrow each value to `i32`, so a BIGINT
+            // above 2^31 came back truncated and with the wrong declared type.
             return ColKind::Scalar(match batch.data.get(i) {
-                Some(ColumnData::Int32 { .. }) | Some(ColumnData::Int64 { .. }) => 3,
+                Some(ColumnData::Int32 { .. }) => 3,
+                Some(ColumnData::Int64 { .. }) => 4,
                 Some(ColumnData::Float64 { .. }) => 6,
                 Some(ColumnData::Bool { .. }) => 0,
                 Some(ColumnData::Utf8 { .. }) | Some(ColumnData::Empty { .. }) | None => 9,
