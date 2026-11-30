@@ -130,3 +130,89 @@ func TestIntegerInterfaceSliceEncodesAsIntegers(t *testing.T) {
 		t.Fatalf("unexpected values: %v", expr.I64ArrayValue)
 	}
 }
+
+func TestNestedArrayRowBoundaries(t *testing.T) {
+	// ARRAY(ARRAY(INT)) with two rows: [[1,2],[3]] and [[4]].
+	// Each element is `u32 count` + i32 values, and the outer row is
+	// `u32 count` + that many elements. A reader without a nested-array arm
+	// could not advance past the first inner element, stopped the inner loop,
+	// and then treated the rest of the row as further rows.
+	inner := func(vals ...int32) []byte {
+		out := le32(uint32(len(vals)))
+		for _, v := range vals {
+			out = append(out, le32(uint32(v))...)
+		}
+		return out
+	}
+	row := func(elems ...[]byte) []byte {
+		out := le32(uint32(len(elems)))
+		for _, e := range elems {
+			out = append(out, e...)
+		}
+		return out
+	}
+	data := append(row(inner(1, 2), inner(3)), row(inner(4))...)
+
+	arrayType := &thriftapi.ArrayType{
+		ElementDataType: &thriftapi.DataType{
+			LogicType: thriftapi.LogicType_Array,
+			PhysicalType: &thriftapi.PhysicalType{
+				ArrayType: &thriftapi.ArrayType{
+					ElementDataType: &thriftapi.DataType{
+						LogicType:    thriftapi.LogicType_Integer,
+						PhysicalType: &thriftapi.PhysicalType{},
+					},
+				},
+			},
+		},
+	}
+	got := parseArrayVector(data, arrayType)
+	if len(got) != 2 {
+		t.Fatalf("expected two rows, got %d: %v", len(got), got)
+	}
+	first := got[0].([]interface{})
+	if len(first) != 2 {
+		t.Fatalf("first row should hold two inner arrays, got %v", first)
+	}
+	if a := first[0].([]interface{}); len(a) != 2 || a[0].(int32) != 1 || a[1].(int32) != 2 {
+		t.Fatalf("first inner array is %v", a)
+	}
+	if b := first[1].([]interface{}); len(b) != 1 || b[0].(int32) != 3 {
+		t.Fatalf("second inner array is %v", b)
+	}
+	second := got[1].([]interface{})
+	if len(second) != 1 {
+		t.Fatalf("second row should hold one inner array, got %v", second)
+	}
+}
+
+func TestMixedNumericInterfaceSlicePromotesToDouble(t *testing.T) {
+	// `[]any{1, 2.5}` used to be announced as an IntegerArray and encoded as
+	// `[1, 0]`: the integer branch reads only integer kinds, so the float was
+	// dropped. It has to be a DoubleArray with the integer widened.
+	values := []interface{}{1, 2.5}
+	expr, err := ParseConstantValue(values)
+	if err != nil {
+		t.Fatalf("ParseConstantValue: %v", err)
+	}
+	if expr.LiteralType != thriftapi.LiteralType_DoubleArray {
+		t.Fatalf("[]interface{}{1,2.5} must be a DoubleArray, got %v", expr.LiteralType)
+	}
+	if len(expr.F64ArrayValue) != 2 || expr.F64ArrayValue[0] != 1 || expr.F64ArrayValue[1] != 2.5 {
+		t.Fatalf("unexpected values: %v", expr.F64ArrayValue)
+	}
+}
+
+func TestFilterOptionIsCaseInsensitive(t *testing.T) {
+	// The parameter loop skips `filter` in any case, so a lookup that only
+	// knew the lower-case spelling left the call unfiltered.
+	for _, key := range []string{"filter", "Filter", "FILTER"} {
+		expr, err := getSearchOptionalFilterFromOptParams(map[string]string{key: "id > 1"})
+		if err != nil {
+			t.Fatalf("%s: %v", key, err)
+		}
+		if expr == nil {
+			t.Fatalf("%s was ignored: the query runs unfiltered", key)
+		}
+	}
+}

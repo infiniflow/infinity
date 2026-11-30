@@ -2030,13 +2030,17 @@ func parseSliceConstantValue(rv reflect.Value, expr *thriftapi.ConstantExpr) (*t
 	case reflect.Interface:
 		allFloat := true
 		allInt := true
+		// Mixed numeric elements (`[]any{1, 2.5}`) promote: the integer branch
+		// reads only integer kinds, so letting such a slice reach it silently
+		// rewrote `2.5` as `0` (`IntegerArray [1, 0]`).
+		anyFloat := false
 		for i := 0; i < rv.Len(); i++ {
 			elem := rv.Index(i).Interface()
 			switch elem.(type) {
 			case float64:
-				// ok
+				anyFloat = true
 			case float32:
-				// ok
+				anyFloat = true
 			case int, int8, int16, int32, int64:
 				// An integer element: a valid element, but the array is not
 				// all-float. Leaving `allFloat` true here made
@@ -2054,9 +2058,16 @@ func parseSliceConstantValue(rv reflect.Value, expr *thriftapi.ConstantExpr) (*t
 				break
 			}
 		}
+		// Every element is numeric, but not all of them are integers: the
+		// value is a double array, and the integer elements are widened.
+		if allInt && anyFloat {
+			allInt = false
+			allFloat = true
+		}
 
 		if allFloat && rv.Len() > 0 {
-			// All elements are floats - treat as DoubleArray (matching Python)
+			// All elements are floats (or numeric and promoted to float) -
+			// treat as DoubleArray (matching Python)
 			arr := make([]float64, rv.Len())
 			for i := 0; i < rv.Len(); i++ {
 				elem := rv.Index(i).Interface()
@@ -2064,6 +2075,16 @@ func parseSliceConstantValue(rv reflect.Value, expr *thriftapi.ConstantExpr) (*t
 				case float64:
 					arr[i] = v
 				case float32:
+					arr[i] = float64(v)
+				case int:
+					arr[i] = float64(v)
+				case int8:
+					arr[i] = float64(v)
+				case int16:
+					arr[i] = float64(v)
+				case int32:
+					arr[i] = float64(v)
+				case int64:
 					arr[i] = float64(v)
 				}
 			}

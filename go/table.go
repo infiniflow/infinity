@@ -1274,6 +1274,17 @@ func (t *Table) ToString() string {
 
 // ToResult executes query and returns result
 func (t *Table) ToResult() (interface{}, error) {
+	// Register the reset before the early returns: the `t.err != nil` path
+	// below returns the previous failure, and a reset registered after it
+	// never ran, so the Table stayed poisoned and the next legitimate query
+	// reported that old error (3069) too.
+	defer func() {
+		if t.queryBuilder != nil {
+			t.queryBuilder.Reset()
+		}
+		t.err = nil
+	}()
+
 	if t.err != nil {
 		return nil, t.err
 	}
@@ -1290,14 +1301,6 @@ func (t *Table) ToResult() (interface{}, error) {
 	if t.queryBuilder == nil {
 		t.queryBuilder = NewQueryBuilder()
 	}
-
-	// Reset the chain after execution, including a previous error: the builder
-	// is reused for the next query, and a stale `t.err` made every later call
-	// on this Table return that first failure forever.
-	defer func() {
-		t.queryBuilder.Reset()
-		t.err = nil
-	}()
 
 	// Build select request from query builder
 	req := thriftapi.NewSelectRequest()
@@ -1388,6 +1391,15 @@ type DataFrame struct {
 // This handles the case where VARCHAR columns may have all rows concatenated into
 // a single byte slice, similar to Python's to_df() behavior
 func (t *Table) ToDataFrame() (*DataFrame, error) {
+	// Same as `ToResult`: the reset has to cover the early return that hands
+	// back a previous failure.
+	defer func() {
+		if t.queryBuilder != nil {
+			t.queryBuilder.Reset()
+		}
+		t.err = nil
+	}()
+
 	if t.err != nil {
 		return nil, t.err
 	}
@@ -1404,13 +1416,6 @@ func (t *Table) ToDataFrame() (*DataFrame, error) {
 	if t.queryBuilder == nil {
 		t.queryBuilder = NewQueryBuilder()
 	}
-
-	// Reset the chain after execution, including a previous error (see
-	// `ToResult`): a stale `t.err` poisoned every later call on this Table.
-	defer func() {
-		t.queryBuilder.Reset()
-		t.err = nil
-	}()
 
 	// Build select request from query builder
 	req := thriftapi.NewSelectRequest()
@@ -2652,15 +2657,30 @@ func parseArrayVector(data []byte, arrayType *thriftapi.ArrayType) []interface{}
 		// Read element count (4 bytes, little-endian)
 		elementCount := int(data[offset]) | int(data[offset+1])<<8 | int(data[offset+2])<<16 | int(data[offset+3])<<24
 		offset += 4
+		if elementCount < 0 || elementCount > len(data)-offset {
+			// The count cannot be satisfied by the remaining bytes: the row
+			// boundary is lost, and continuing would decode the rest of the
+			// column as further rows. Stop.
+			break
+		}
 
 		arrayData := make([]interface{}, 0, elementCount)
+		broken := false
 		for i := 0; i < elementCount; i++ {
 			elementValue, newOffset := parseSingleArrayElement(data, offset, elementDataType)
 			if newOffset <= offset {
+				// One element failed to advance: the row cannot be completed,
+				// and the outer loop would treat its remaining bytes as a new
+				// row (`[[1,2],[3]]` came out as six empty arrays). Stop
+				// instead of appending a partial row.
+				broken = true
 				break
 			}
 			offset = newOffset
 			arrayData = append(arrayData, elementValue)
+		}
+		if broken {
+			break
 		}
 		result = append(result, arrayData)
 	}
@@ -2734,6 +2754,51 @@ func parseSingleArrayElement(data []byte, offset int, elementDataType *thriftapi
 			return nil, offset
 		}
 		return data[offset] != 0, offset + 1
+	case thriftapi.LogicType_Date:
+		// A date element is an i32 epoch day.
+		if offset+4 > len(data) {
+			return nil, offset
+		}
+		val := int32(data[offset]) | int32(data[offset+1])<<8 | int32(data[offset+2])<<16 | int32(data[offset+3])<<24
+		return val, offset + 4
+	case thriftapi.LogicType_Time:
+		// A time element is an i32 second-of-day.
+		if offset+4 > len(data) {
+			return nil, offset
+		}
+		val := int32(data[offset]) | int32(data[offset+1])<<8 | int32(data[offset+2])<<16 | int32(data[offset+3])<<24
+		return val, offset + 4
+	case thriftapi.LogicType_DateTime:
+		// A datetime element is i32 epoch day + i32 second-of-day.
+		if offset+8 > len(data) {
+			return nil, offset
+		}
+		day := int32(data[offset]) | int32(data[offset+1])<<8 | int32(data[offset+2])<<16 | int32(data[offset+3])<<24
+		sec := int32(data[offset+4]) | int32(data[offset+5])<<8 | int32(data[offset+6])<<16 | int32(data[offset+7])<<24
+		return []interface{}{day, sec}, offset + 8
+	case thriftapi.LogicType_Array:
+		// A nested array element is one row of the inner array: `u32 count`
+		// then that many elements. Recursing is what keeps the outer row's
+		// element boundary correct; without it the element never advanced and
+		// the outer loop split the row.
+		if physicalType.ArrayType == nil {
+			return nil, offset
+		}
+		if offset+4 > len(data) {
+			return nil, offset
+		}
+		count := int(binary.LittleEndian.Uint32(data[offset : offset+4]))
+		pos := offset + 4
+		inner := make([]interface{}, 0, count)
+		for i := 0; i < count; i++ {
+			v, next := parseSingleArrayElement(data, pos, physicalType.ArrayType.ElementDataType)
+			if next <= pos {
+				return nil, offset
+			}
+			pos = next
+			inner = append(inner, v)
+		}
+		return inner, pos
 	default:
 		// For complex types, try to use physical type info
 		if physicalType.EmbeddingType != nil {

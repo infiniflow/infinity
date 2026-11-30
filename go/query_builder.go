@@ -955,9 +955,17 @@ func isValidTopN(topn int) bool {
 	return topn > 0
 }
 
-// getSearchOptionalFilterFromOptParams extracts filter from opt params
+// getSearchOptionalFilterFromOptParams extracts filter from opt params.
+//
+// The key is matched case-insensitively: the option loop that forwards the
+// remaining parameters skips `Filter` regardless of case, so a lookup that
+// only knew `"filter"` left a `{"Filter": "id > 1"}` call unfiltered *and*
+// silently dropped the option — a wider answer than the caller asked for.
 func getSearchOptionalFilterFromOptParams(optParams map[string]string) (*thriftapi.ParsedExpr, error) {
-	if filterStr, ok := optParams["filter"]; ok {
+	for key, filterStr := range optParams {
+		if !strings.EqualFold(key, "filter") {
+			continue
+		}
 		filterExpr, err := ParseFilter(filterStr)
 		if err != nil {
 			// A filter the client sent and the SDK could not parse must fail
