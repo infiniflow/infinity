@@ -2395,6 +2395,20 @@ pub async fn route(
                 .unwrap_or(false);
             let num = |key: &str| -> i64 { doc.get(key).and_then(Json::as_f64).unwrap_or(0.0) as i64 };
             let offset = num("offset");
+            // The SDK sends the projection it was given as `columns`; the
+            // Thrift `Export` path forwards the same list as a `COLUMNS`
+            // option, which `copy_to` applies. Without it a REST export of a
+            // subset wrote every column of the table.
+            let columns: Vec<String> = doc
+                .get("columns")
+                .and_then(Json::as_arr)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Json::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             // `limit` is the total number of rows, `row_limit` the size of one
             // part: the reference writes the first `row_limit` rows to the file
             // and the rest to `<file>.part1`, `.part2`, …
@@ -2426,6 +2440,9 @@ pub async fn route(
                 ];
                 if take > 0 {
                     opts.push(("LIMIT".into(), take.to_string()));
+                }
+                if !columns.is_empty() {
+                    opts.push(("COLUMNS".into(), columns.join(",")));
                 }
                 let stmt = Statement::Copy {
                     table: format!("{db}.{table}"),
@@ -4708,6 +4725,70 @@ mod tests {
         );
         assert!(b.contains("\"row_count\":\"1\""), "{b}");
         assert!(b.contains("\"size\":\""), "{b}");
+    }
+
+    /// A REST export must honour the `columns` projection the SDK sends: the
+    /// Thrift `Export` path forwards the same list as a `COLUMNS` option, but
+    /// the REST route used to ignore the field and write every column.
+    #[tokio::test]
+    async fn rest_export_honours_the_columns_projection() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let peer = leader();
+        engine
+            .execute(
+                "CREATE TABLE proj (a INT, b INT, c INT); \
+                 INSERT INTO proj VALUES (1, 2, 3), (4, 5, 6);",
+            )
+            .await
+            .unwrap();
+
+        let path = dir.path().join("subset.csv");
+        let body = format!(
+            "{{\"file_path\":\"{}\",\"file_type\":\"csv\",\"columns\":[\"a\",\"c\"]}}",
+            path.display()
+        );
+        let (status, text) = route(
+            &engine,
+            &peer,
+            "GET",
+            "/databases/default_db/table/proj",
+            &body,
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            written.lines().collect::<Vec<_>>(),
+            vec!["1,3", "4,6"],
+            "the projection was ignored: {written}"
+        );
+
+        // Without the field every column is exported, as before.
+        let all = dir.path().join("all.csv");
+        let body = format!(
+            "{{\"file_path\":\"{}\",\"file_type\":\"csv\"}}",
+            all.display()
+        );
+        let (status, text) = route(
+            &engine,
+            &peer,
+            "GET",
+            "/databases/default_db/table/proj",
+            &body,
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        let written = std::fs::read_to_string(&all).unwrap();
+        assert_eq!(
+            written.lines().collect::<Vec<_>>(),
+            vec!["1,2,3", "4,5,6"],
+            "{written}"
+        );
     }
 
     #[tokio::test]
