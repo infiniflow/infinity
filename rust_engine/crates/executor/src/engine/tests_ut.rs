@@ -22266,4 +22266,66 @@ mod tests {
         drop(held);
         e.dump_hnsw_index("hd", "hd_i").await.unwrap();
     }
+
+    /// An aggregate inside a larger expression keeps its DISTINCT flag and its
+    /// argument expression.
+    ///
+    /// The parser used to flatten `SelectItem::Aggregate` into a plain
+    /// `Func`, which dropped `distinct` (so `SUM(DISTINCT c1) + 0` computed the
+    /// ordinary SUM) and replaced a computed argument with its text (so
+    /// `SUM(c1 + 1) + 0` looked for a column named `(c1Add1)`). `HAVING
+    /// COUNT(*) > 1` did not parse at all.
+    #[tokio::test]
+    async fn an_aggregate_in_an_expression_keeps_distinct_and_its_argument() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE agg_t (c1 INT, c2 INT);")
+            .await
+            .unwrap();
+        // c1 = 1,1,2,2,2 so SUM without DISTINCT is 8 and with is 3.
+        e.execute("INSERT INTO agg_t VALUES (1, 1), (1, 2), (2, 2), (2, 2), (2, 2);")
+            .await
+            .unwrap();
+
+        let scalar = async |sql: &str| -> i64 {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            match rows.rows()[0][0] {
+                expression::Value::Int(v) => v,
+                ref other => panic!("{sql}: expected an integer, got {other:?}"),
+            }
+        };
+
+        assert_eq!(scalar("SELECT SUM(DISTINCT c1) FROM agg_t;").await, 3);
+        // The same aggregate with an arithmetic tail must not degrade to the
+        // non-DISTINCT SUM.
+        assert_eq!(scalar("SELECT SUM(DISTINCT c1) + 0 FROM agg_t;").await, 3);
+        assert_eq!(scalar("SELECT COUNT(DISTINCT c1) + 0 FROM agg_t;").await, 2);
+        // A computed argument survives the tail.
+        assert_eq!(scalar("SELECT SUM(c1 + 1) + 0 FROM agg_t;").await, 13);
+        // The star form is usable in HAVING.
+        let out = e
+            .execute("SELECT c1 FROM agg_t GROUP BY c1 HAVING COUNT(*) > 2 ORDER BY c1;")
+            .await
+            .expect("HAVING COUNT(*) must parse and run");
+        let QueryResult::Rows { rows, .. } = &out[0] else {
+            panic!("no rows");
+        };
+        let groups: Vec<i64> = rows
+            .rows()
+            .iter()
+            .map(|r| match r[0] {
+                expression::Value::Int(v) => v,
+                ref other => panic!("expected an integer, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(groups, vec![2], "only c1=2 has three rows");
+    }
 }

@@ -1310,7 +1310,7 @@ pub(crate) fn bare_column_name(name: &str) -> String {
 pub(crate) fn expr_column(e: &ExprAst) -> Option<String> {
     match e {
         ExprAst::Column(c) => Some(bare_column_name(c)),
-        ExprAst::Func { args, .. } => args.iter().find_map(expr_column),
+        ExprAst::Func { args, .. } | ExprAst::Agg { args, .. } => args.iter().find_map(expr_column),
         ExprAst::Binary(a, _, b)
         | ExprAst::Cmp(a, _, b)
         | ExprAst::And(a, b)

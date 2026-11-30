@@ -5870,6 +5870,17 @@ fn substitute_expr_aliases(e: &ExprAst, aliases: &[(String, ExprAst)]) -> ExprAs
             name: name.clone(),
             args: args.iter().map(sub).collect(),
         },
+        ExprAst::Agg {
+            func,
+            args,
+            distinct,
+            star,
+        } => ExprAst::Agg {
+            func: *func,
+            args: args.iter().map(sub).collect(),
+            distinct: *distinct,
+            star: *star,
+        },
         ExprAst::Binary(a, op, b) => ExprAst::Binary(Box::new(sub(a)), *op, Box::new(sub(b))),
         ExprAst::Cmp(a, op, b) => ExprAst::Cmp(Box::new(sub(a)), *op, Box::new(sub(b))),
         ExprAst::Not(a) => ExprAst::Not(Box::new(sub(a))),

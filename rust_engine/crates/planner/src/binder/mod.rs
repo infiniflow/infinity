@@ -407,6 +407,15 @@ fn bind_subquery_expr(
                 .map(|a| bind_subquery_expr(a, local, local_table, outer, correlated))
                 .collect::<Result<Vec<_>>>()?,
         },
+        // An aggregate keeps its own node; a subquery expression only needs the
+        // aggregate's arguments bound (a correlated `SUM(t.c) + 1`).
+        ExprAst::Agg { args, .. } => SubqueryExpr::Func {
+            name: "AGG".to_string(),
+            args: args
+                .iter()
+                .map(|a| bind_subquery_expr(a, local, local_table, outer, correlated))
+                .collect::<Result<Vec<_>>>()?,
+        },
     })
 }
 

@@ -1784,6 +1784,31 @@ impl Parser {
                         args: vec![field, src],
                     });
                 }
+                // An aggregate in an expression position (`HAVING COUNT(*) > 1`,
+                // `SELECT SUM(DISTINCT c1) + 1`): the aggregate keeps its
+                // DISTINCT flag and its `(*)` marker.
+                if matches!(self.toks.get(self.pos + 1), Some(Token::LParen))
+                    && is_agg_name(&s.to_ascii_uppercase())
+                {
+                    self.advance(); // the name
+                    let agg = self.aggregate_name(s)?;
+                    let star = agg.args.is_empty() && agg.arg_exprs.is_empty();
+                    let args: Vec<ExprAst> = agg
+                        .args
+                        .iter()
+                        .zip(agg.arg_exprs.iter())
+                        .map(|(text, expr)| match expr {
+                            Some(e) => e.clone(),
+                            None => ExprAst::Column(text.clone()),
+                        })
+                        .collect();
+                    return Ok(ExprAst::Agg {
+                        func: agg.func,
+                        args,
+                        distinct: agg.distinct,
+                        star,
+                    });
+                }
                 // Typed date/time literals can also appear inside expressions.
                 if matches!(
                     s.to_ascii_uppercase().as_str(),
@@ -2681,9 +2706,23 @@ fn select_item_to_expr(item: &SelectItem) -> Option<ExprAst> {
             name: name.clone(),
             args: args.clone(),
         }),
-        SelectItem::Aggregate(a) => Some(ExprAst::Func {
-            name: a.func.as_str().to_ascii_uppercase(),
-            args: a.args.iter().cloned().map(ExprAst::Column).collect(),
+        // The aggregate keeps its own shape: a flattening to `Func` dropped
+        // `distinct` and the computed argument, so `SUM(DISTINCT c1) + 0`
+        // silently became a plain SUM and `SUM(c1 + 1) + 0` looked for a
+        // column named `(c1Add1)`.
+        SelectItem::Aggregate(a) => Some(ExprAst::Agg {
+            func: a.func,
+            args: a
+                .args
+                .iter()
+                .zip(a.arg_exprs.iter())
+                .map(|(text, expr)| match expr {
+                    Some(e) => e.clone(),
+                    None => ExprAst::Column(text.clone()),
+                })
+                .collect(),
+            distinct: a.distinct,
+            star: a.args.is_empty() && a.arg_exprs.is_empty(),
         }),
         _ => None,
     }
@@ -2945,6 +2984,24 @@ fn expr_text(e: &ExprAst) -> String {
             name.to_ascii_lowercase(),
             args.iter().map(expr_text).collect::<Vec<_>>().join(",")
         ),
+        ExprAst::Agg {
+            func,
+            args,
+            distinct,
+            star,
+        } => {
+            let inner = if *star {
+                "*".to_string()
+            } else {
+                args.iter().map(expr_text).collect::<Vec<_>>().join(",")
+            };
+            format!(
+                "{}({}{})",
+                func.as_str(),
+                if *distinct { "distinct " } else { "" },
+                inner
+            )
+        }
         ExprAst::Binary(a, op, b) => format!("({}{:?}{})", expr_text(a), op, expr_text(b)),
         ExprAst::Cmp(a, op, b) => format!("({}{:?}{})", expr_text(a), op, expr_text(b)),
         ExprAst::Not(a) => format!("not({})", expr_text(a)),

@@ -89,7 +89,7 @@ pub(crate) fn expr_cols(e: &ExprAst, out: &mut Vec<String>) {
     match e {
         ExprAst::Column(c) => add_col(out, c),
         ExprAst::Literal(_) => {}
-        ExprAst::Func { args, .. } => {
+        ExprAst::Func { args, .. } | ExprAst::Agg { args, .. } => {
             for a in args {
                 expr_cols(a, out);
             }
@@ -200,6 +200,27 @@ pub(crate) fn render_expr_m(e: &ExprAst, ids: &HashMap<String, usize>, logical: 
                 .map(|a| render_expr_m(a, ids, logical))
                 .collect();
             format!("{}({})", name.to_ascii_lowercase(), inner.join(", "))
+        }
+        ExprAst::Agg {
+            func,
+            args,
+            distinct,
+            star,
+        } => {
+            let inner = if *star {
+                "*".to_string()
+            } else {
+                args.iter()
+                    .map(|a| render_expr_m(a, ids, logical))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "{}({}{})",
+                func.as_str(),
+                if *distinct { "distinct " } else { "" },
+                inner
+            )
         }
         ExprAst::Binary(a, op, b) => {
             let (ra, rb) = if logical {

@@ -285,6 +285,13 @@ fn compile_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
             Box::new(compile_expr_in(a, scope)?),
             Box::new(compile_expr_in(b, scope)?),
         ),
+        // An aggregate is collected before compilation (`gather_agg`), so one
+        // reaching here means the statement is not an aggregate query.
+        ExprAst::Agg { .. } => {
+            return Err(Error::Invalid(
+                "an aggregate is not allowed in this expression".into(),
+            ));
+        }
         ExprAst::Func { name, args } => {
             // `filter_text(col, '…')` / `filter_fulltext(col, '…')` resolve the
             // column name at compile time.
@@ -433,9 +440,89 @@ fn agg_key(func: AggFunc, args: &[String], distinct: bool) -> String {
     format!("{}|{distinct}", agg_label(func, args))
 }
 
+/// Registers the aggregates a HAVING predicate names, so a filter that is the
+/// only place an aggregate appears (`HAVING COUNT(*) > 1`) can resolve it.
+fn gather_having_aggs(
+    p: &Predicate,
+    scope: &ColumnScope<'_>,
+    pre_pos: &std::collections::HashMap<String, usize>,
+    base_cols: usize,
+    aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
+    index: &mut std::collections::HashMap<String, usize>,
+    base: usize,
+) -> Result<()> {
+    match p {
+        Predicate::Cmp(a, _, b) => {
+            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
+        }
+        Predicate::Bool(a, _, b) => {
+            gather_having_aggs(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_having_aggs(b, scope, pre_pos, base_cols, aggs, index, base)?;
+        }
+        Predicate::Not(a) => gather_having_aggs(a, scope, pre_pos, base_cols, aggs, index, base)?,
+        Predicate::IsTrue(e) | Predicate::IsNull(e, _) => {
+            gather_agg(e, scope, pre_pos, base_cols, aggs, index, base)?
+        }
+        Predicate::Like(a, b, _, _) => {
+            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
+        }
+        Predicate::In(e, list, _) => {
+            gather_agg(e, scope, pre_pos, base_cols, aggs, index, base)?;
+            for v in list {
+                gather_agg(v, scope, pre_pos, base_cols, aggs, index, base)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Records the computed arguments of every aggregate inside `e` so they can be
+/// projected before the aggregate is evaluated.
+fn collect_agg_pre_exprs(
+    e: &ExprAst,
+    pre_exprs: &mut Vec<ExprAst>,
+    pre_pos: &mut std::collections::HashMap<String, usize>,
+) {
+    match e {
+        ExprAst::Agg { args, .. } => {
+            for a in args {
+                if !matches!(a, ExprAst::Column(_)) {
+                    let text = key_text(a);
+                    pre_pos.entry(text).or_insert_with(|| {
+                        let i = pre_exprs.len();
+                        pre_exprs.push(a.clone());
+                        i
+                    });
+                }
+                collect_agg_pre_exprs(a, pre_exprs, pre_pos);
+            }
+        }
+        ExprAst::Func { args, .. } => {
+            for a in args {
+                collect_agg_pre_exprs(a, pre_exprs, pre_pos);
+            }
+        }
+        ExprAst::Binary(a, _, b)
+        | ExprAst::Cmp(a, _, b)
+        | ExprAst::And(a, b)
+        | ExprAst::Or(a, b) => {
+            collect_agg_pre_exprs(a, pre_exprs, pre_pos);
+            collect_agg_pre_exprs(b, pre_exprs, pre_pos);
+        }
+        ExprAst::Not(a) => collect_agg_pre_exprs(a, pre_exprs, pre_pos),
+        ExprAst::Column(_) | ExprAst::Literal(_) => {}
+    }
+}
+
 /// True if `e` contains an aggregate call.
 fn expr_has_agg(e: &ExprAst) -> bool {
     match e {
+        // The parser keeps an aggregate as its own node once it is part of a
+        // larger expression (`SUM(c) + 1`); a bare one is a `Func` whose name
+        // is an aggregate.
+        ExprAst::Agg { .. } => true,
         ExprAst::Func { name, args } => {
             AggFunc::from_name(name).is_some() || args.iter().any(expr_has_agg)
         }
@@ -451,11 +538,58 @@ fn expr_has_agg(e: &ExprAst) -> bool {
 fn gather_agg(
     e: &ExprAst,
     scope: &ColumnScope<'_>,
+    pre_pos: &std::collections::HashMap<String, usize>,
+    base_cols: usize,
     aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
     index: &mut std::collections::HashMap<String, usize>,
     base: usize,
 ) -> Result<()> {
     match e {
+        // An aggregate node carries its own DISTINCT and argument expressions,
+        // so `SUM(DISTINCT c1) + 0` registers the same aggregate as a bare
+        // `SUM(DISTINCT c1)` — the flattening that used to happen here lost
+        // both and made the two disagree.
+        ExprAst::Agg {
+            func,
+            args,
+            distinct,
+            star,
+        } => {
+            if *star {
+                let label = agg_label(*func, &[]);
+                let key = agg_key(*func, &[], *distinct);
+                if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
+                    slot.insert(base + aggs.len());
+                    aggs.push((*func, Vec::new(), *distinct, label));
+                }
+                return Ok(());
+            }
+            let texts: Vec<String> = args.iter().map(key_text).collect();
+            let label = agg_label(*func, &texts);
+            let key = agg_key(*func, &texts, *distinct);
+            if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
+                // A computed argument was projected as a trailing column by the
+                // caller, so it resolves through `pre_pos`; a plain one is a
+                // table column.
+                let idxs: Vec<usize> = args
+                    .iter()
+                    .map(|a| match a {
+                        ExprAst::Column(c) => scope.resolve(c).map(|(idx, _)| idx),
+                        other => pre_pos
+                            .get(&key_text(other))
+                            .map(|i| base_cols + *i)
+                            .ok_or_else(|| {
+                                Error::Invalid(format!(
+                                    "aggregate argument '{}' was not projected",
+                                    key_text(other)
+                                ))
+                            }),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                slot.insert(base + aggs.len());
+                aggs.push((*func, idxs, *distinct, label));
+            }
+        }
         ExprAst::Func { name, args } => {
             if let Some(f) = AggFunc::from_name(name) {
                 let arg_vec: Vec<String> = args
@@ -477,22 +611,22 @@ fn gather_agg(
                 }
             } else {
                 for a in args {
-                    gather_agg(a, scope, aggs, index, base)?;
+                    gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
                 }
             }
         }
         ExprAst::Binary(a, _, b) => {
-            gather_agg(a, scope, aggs, index, base)?;
-            gather_agg(b, scope, aggs, index, base)?;
+            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
         }
         ExprAst::Cmp(a, _, b) => {
-            gather_agg(a, scope, aggs, index, base)?;
-            gather_agg(b, scope, aggs, index, base)?;
+            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
         }
-        ExprAst::Not(a) => gather_agg(a, scope, aggs, index, base)?,
+        ExprAst::Not(a) => gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?,
         ExprAst::And(a, b) | ExprAst::Or(a, b) => {
-            gather_agg(a, scope, aggs, index, base)?;
-            gather_agg(b, scope, aggs, index, base)?;
+            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
         }
         _ => {}
     }
@@ -579,6 +713,27 @@ fn compile_agg_expr(
             Box::new(compile_agg_expr(a, agg_index, group_by)?),
             Box::new(compile_agg_expr(b, agg_index, group_by)?),
         ),
+        // An aggregate that is part of a larger expression
+        // (`SUM(DISTINCT c1) + 1`) resolves through the same registry key
+        // `gather_agg` recorded, so it keeps its DISTINCT flag.
+        ExprAst::Agg {
+            func,
+            args,
+            distinct,
+            star,
+        } => {
+            let texts: Vec<String> = if *star {
+                Vec::new()
+            } else {
+                args.iter().map(key_text).collect()
+            };
+            let label = agg_label(*func, &texts);
+            let key = agg_key(*func, &texts, *distinct);
+            let idx = *agg_index
+                .get(&key)
+                .ok_or_else(|| Error::Invalid(format!("aggregate '{label}' not collected")))?;
+            Expr::Column(idx)
+        }
         ExprAst::Func { name, args } => {
             if let Some(f) = AggFunc::from_name(name) {
                 let arg_vec: Vec<String> = args
@@ -663,6 +818,21 @@ fn key_text(e: &ExprAst) -> String {
                 _ => String::new(),
             };
             format!("Cast({} AS {ty})", key_text(&args[0]))
+        }
+        // An aggregate's key text is its registry label, so an aggregate that
+        // is part of a larger expression matches the one `gather_agg` recorded.
+        ExprAst::Agg {
+            func,
+            args,
+            distinct: _,
+            star,
+        } => {
+            if *star {
+                agg_label(*func, &[])
+            } else {
+                let texts: Vec<String> = args.iter().map(key_text).collect();
+                agg_label(*func, &texts)
+            }
         }
         ExprAst::Func { name, args } => {
             // The search pseudo-columns are named by their bare upper-case name
@@ -964,6 +1134,12 @@ pub(crate) fn plan_select_bound(
                     });
                 }
             }
+            // An aggregate nested in a larger expression (`SUM(c1 + 1) + 0`)
+            // reaches the planner as `ExprAst::Agg`, so its computed arguments
+            // have to be materialised the same way.
+            if let SelectItem::Expr(e) = it {
+                collect_agg_pre_exprs(e, &mut pre_exprs, &mut pre_pos);
+            }
         }
         let base_cols = schema.len();
         let mut agg_schema = schema.clone();
@@ -1012,7 +1188,15 @@ pub(crate) fn plan_select_bound(
                     }
                 }
                 SelectItem::Expr(e) => {
-                    gather_agg(e, &scope, &mut aggs, &mut agg_index, base)?;
+                    gather_agg(
+                        e,
+                        &agg_scope,
+                        &pre_pos,
+                        base_cols,
+                        &mut aggs,
+                        &mut agg_index,
+                        base,
+                    )?;
                 }
                 SelectItem::Column(c) => {
                     if !group_texts.iter().any(|g| g == c) {
@@ -1031,6 +1215,20 @@ pub(crate) fn plan_select_bound(
                 }
             }
         }
+        // An aggregate that appears **only** in HAVING (`HAVING COUNT(*) > 1`)
+        // still has to be evaluated, so it joins the aggregate node before the
+        // predicate is compiled against the registry.
+        if let Some(h) = having {
+            gather_having_aggs(
+                h,
+                &agg_scope,
+                &pre_pos,
+                base_cols,
+                &mut aggs,
+                &mut agg_index,
+                base,
+            )?;
+        }
         let mut agg_names: Vec<String> = group_texts.clone();
         agg_names.extend(aggs.iter().map(|(_, _, _, l)| l.clone()));
         plan = LogicalPlan::Aggregate {
@@ -1041,6 +1239,9 @@ pub(crate) fn plan_select_bound(
         };
         out_names = agg_names.clone();
         // HAVING filters the aggregate output (group columns + aggregate results).
+        // An aggregate that appears **only** in HAVING (`HAVING COUNT(*) > 1`)
+        // still has to be evaluated, so it is registered here before the
+        // predicate is compiled against the registry.
         if let Some(h) = having {
             let pred = compile_agg_predicate(h, &agg_index, &group_texts)?;
             plan = LogicalPlan::Filter {
