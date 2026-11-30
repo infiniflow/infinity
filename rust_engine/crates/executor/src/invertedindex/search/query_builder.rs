@@ -33,7 +33,7 @@
 //! than one analysed term becomes a phrase carrying `~slop` (default 0), while
 //! an unquoted run becomes an `OR` of its terms.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::query_builder::{
     DocIterator, PhraseDocIterator, PhrasePostings, PhraseQueryNode, QueryNode, TermDocIterator,
@@ -41,7 +41,6 @@ use crate::query_builder::{
 };
 use crate::tokenize_index_positions;
 use crate::TextTokenizer;
-use analyzer::{Analyzer, AnalyzerPool, WhitespaceAnalyzer};
 
 /// The reference's `FulltextQueryOperatorOption`. `InfinitySyntax` runs the
 /// query-string grammar; `Or`/`And` analyze the whole query text and combine
@@ -88,6 +87,7 @@ pub struct SearchDriver {
     /// `column -> index -> analyzer`; an empty inner map means `standard`.
     field2analyzer: HashMap<String, HashMap<String, String>>,
     default_field: String,
+    default_index_aliases: HashSet<String>,
     operator_option: OperatorOption,
 }
 
@@ -99,8 +99,14 @@ impl SearchDriver {
         Self {
             field2analyzer,
             default_field: default_field.into(),
+            default_index_aliases: HashSet::new(),
             operator_option: OperatorOption::InfinitySyntax,
         }
+    }
+
+    pub(crate) fn with_default_index_aliases(mut self, aliases: HashSet<String>) -> Self {
+        self.default_index_aliases = aliases;
+        self
     }
 
     pub fn with_operator(mut self, operator_option: OperatorOption) -> Self {
@@ -154,31 +160,35 @@ impl SearchDriver {
     ) -> Result<QueryNode, QueryParseError> {
         let (field, index) = split_field_index(default_field);
         let analyzer_name = self.analyzer_name(&field, &index);
-        if analyzer_name != "keyword" && self.operator_option == OperatorOption::InfinitySyntax {
+        if !is_keyword(&analyzer_name) && self.operator_option == OperatorOption::InfinitySyntax {
             let tokens = lex(query)?;
             Parser::new(tokens, self, default_field).parse_top()
         } else {
             // Analyze the whole query text and combine the terms with the
             // configured operator (`SearchDriver::ParseSingle`'s else branch).
-            let terms = root_terms(self.analyzer_terms(&analyzer_name, query)?);
+            let terms = root_terms(self.analyzer_terms(&analyzer_name, query));
             if terms.is_empty() {
                 return Err(QueryParseError::EmptyQuery);
+            }
+            if is_keyword(&analyzer_name) {
+                return Ok(QueryNode::Keyword {
+                    column: self.lookup_column(default_field).to_owned(),
+                    terms: terms.into_iter().map(|(text, _)| text).collect(),
+                    boost: 1.0,
+                });
             }
             let nodes: Vec<QueryNode> = terms
                 .into_iter()
                 .map(|(term, _)| {
                     QueryNode::Term(TermQueryNode {
-                        column: field.clone(),
+                        column: self.lookup_column(default_field).to_owned(),
                         term,
                         boost: 1.0,
                     })
                 })
                 .collect();
-            if nodes.len() == 1 && analyzer_name != "keyword" {
+            if nodes.len() == 1 {
                 Ok(nodes.into_iter().next().expect("length checked"))
-            } else if analyzer_name == "keyword" {
-                // `KeywordQueryNode`: every term matches any of the children.
-                Ok(QueryNode::Or(nodes))
             } else {
                 match self.operator_option {
                     OperatorOption::And => Ok(QueryNode::And(nodes)),
@@ -186,6 +196,22 @@ impl SearchDriver {
                 }
             }
         }
+    }
+
+    fn lookup_column<'a>(&self, spec: &'a str) -> &'a str {
+        // A column-only lookup (the row evaluator) keys all postings by column.
+        // In the catalog, only the default index shares the bare column's postings.
+        if let Some((column, _)) = spec.split_once('@') {
+            if self.default_index_aliases.contains(spec)
+                || self
+                    .field2analyzer
+                    .get(column)
+                    .is_some_and(|names| names.len() == 1 && names.contains_key(""))
+            {
+                return column;
+            }
+        }
+        spec
     }
 
     /// `GetAnalyzerName`: the analyzer of `index` on `field`, defaulting to
@@ -197,6 +223,9 @@ impl SearchDriver {
         };
         if index2analyzer.is_empty() {
             return "standard".to_string();
+        }
+        if let Some(name) = index2analyzer.get(index) {
+            return name.clone();
         }
         if index.is_empty() {
             let mut first_analyzer = String::new();
@@ -211,51 +240,14 @@ impl SearchDriver {
             }
             return first_analyzer;
         }
-        index2analyzer
-            .get(index)
-            .cloned()
-            .unwrap_or_else(|| "standard".to_string())
+        "standard".to_owned()
     }
 
     /// Analyzes `text` with the named analyzer, keeping every emitted form at
     /// its position (the standard analyzer emits a word and, when it differs,
     /// its English stem at the same offset).
-    fn analyzer_terms(
-        &self,
-        analyzer_name: &str,
-        text: &str,
-    ) -> Result<Vec<(String, u32)>, QueryParseError> {
-        let suffix = analyzer_name.split_once('-').map(|(_, suffix)| suffix);
-        match analyzer_name
-            .split_once('-')
-            .map_or(analyzer_name, |(f, _)| f)
-        {
-            // A bare `keyword` field keeps the whole value as one term; the
-            // `keyword-<delims>` form is a `WhitespaceAnalyzer` exactly like
-            // `whitespace-<delims>` (C++ compares the name against "keyword").
-            "keyword" if suffix.is_none() => Ok(vec![(text.to_string(), 0)]),
-            "keyword" | "whitespace" => Ok(WhitespaceAnalyzer::new(suffix.unwrap_or(""))
-                .analyze(text)
-                .into_iter()
-                .map(|term| (term.text, term.word_offset))
-                .collect()),
-            "chinese" => {
-                // The reference's `chinese` analyzer is jieba-based; the Rust
-                // engine's Chinese pipeline is the RAG analyzer.
-                let mut analyzer = AnalyzerPool::instance()
-                    .get_analyzer("rag-chinese")
-                    .map_err(QueryParseError::Analyzer)?;
-                match &mut analyzer {
-                    Analyzer::Rag(rag) => Ok(rag
-                        .analyze(text)
-                        .into_iter()
-                        .map(|term| (term.text, term.word_offset))
-                        .collect()),
-                    _ => Ok(Vec::new()),
-                }
-            }
-            _ => Ok(tokenize_index_positions(text, &TextTokenizer::default())),
-        }
+    fn analyzer_terms(&self, name: &str, text: &str) -> Vec<(String, u32)> {
+        tokenize_index_positions(text, &TextTokenizer::from_analyzer_name(name))
     }
 
     /// `SearchDriver::AnalyzeAndBuildQueryNode`.
@@ -268,24 +260,31 @@ impl SearchDriver {
     ) -> Result<QueryNode, QueryParseError> {
         let (field, index) = split_field_index(field_index);
         let analyzer_name = self.analyzer_name(&field, &index);
-        let terms = root_terms(self.analyzer_terms(&analyzer_name, text)?);
+        let terms = root_terms(self.analyzer_terms(&analyzer_name, text));
+        if is_keyword(&analyzer_name) {
+            return Ok(QueryNode::Keyword {
+                column: self.lookup_column(field_index).to_owned(),
+                terms: terms.into_iter().map(|(text, _)| text).collect(),
+                boost: 1.0,
+            });
+        }
         if terms.is_empty() {
             return Ok(QueryNode::Term(TermQueryNode {
-                column: field,
+                column: self.lookup_column(field_index).to_owned(),
                 term: text.to_string(),
                 boost: 1.0,
             }));
         }
         if terms.len() == 1 {
             return Ok(QueryNode::Term(TermQueryNode {
-                column: field,
+                column: self.lookup_column(field_index).to_owned(),
                 term: terms.into_iter().next().expect("length checked").0,
                 boost: 1.0,
             }));
         }
         if from_quoted {
             return Ok(QueryNode::Phrase(PhraseQueryNode {
-                column: field,
+                column: self.lookup_column(field_index).to_owned(),
                 terms: terms.into_iter().map(|(term, _)| term).collect(),
                 slop,
                 boost: 1.0,
@@ -296,7 +295,7 @@ impl SearchDriver {
                 .into_iter()
                 .map(|(term, _)| {
                     QueryNode::Term(TermQueryNode {
-                        column: field.clone(),
+                        column: self.lookup_column(field_index).to_owned(),
                         term,
                         boost: 1.0,
                     })
@@ -306,6 +305,10 @@ impl SearchDriver {
     }
 }
 
+fn is_keyword(name: &str) -> bool {
+    name.split('-').next() == Some("keyword")
+}
+
 /// `ParseFields`: comma-separated `field^boost` entries.
 fn parse_fields(fields: &str) -> Vec<(String, f32)> {
     if fields.is_empty() {
@@ -313,9 +316,13 @@ fn parse_fields(fields: &str) -> Vec<(String, f32)> {
     }
     fields
         .split(',')
+        .map(str::trim)
         .filter(|field| !field.is_empty())
         .map(|field| match field.split_once('^') {
-            Some((name, boost)) => (name.to_string(), boost.parse::<f32>().unwrap_or(1.0)),
+            Some((name, boost)) => (
+                name.trim().to_owned(),
+                boost.trim().parse::<f32>().unwrap_or(1.0),
+            ),
             None => (field.to_string(), 1.0),
         })
         .collect()
@@ -333,6 +340,15 @@ fn apply_boost(node: QueryNode, factor: f32) -> QueryNode {
             term.boost *= factor;
             QueryNode::Term(term)
         }
+        QueryNode::Keyword {
+            column,
+            terms,
+            boost,
+        } => QueryNode::Keyword {
+            column,
+            terms,
+            boost: boost * factor,
+        },
         QueryNode::Phrase(mut phrase) => {
             phrase.boost *= factor;
             QueryNode::Phrase(phrase)

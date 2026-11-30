@@ -1547,9 +1547,8 @@ impl Engine {
             }
         }
         let mut dump_txn = self.txn.begin();
-        // `NewTxn::DumpMemIndex`: two dumps never run together (the reference
-        // calls it unrecoverable), and an update on the same segment conflicts
-        // with it.
+        // Conflict with a competing dump of this index; other indexes publish
+        // independent chunks and WAL commands.
         dump_txn.set_op(TxnOp::DumpMemIndex {
             table: table.to_string(),
             index: index.to_string(),
@@ -4873,25 +4872,29 @@ impl Engine {
         let Some(name) = self.analyzer_recorded_for_index(table, index_name) else {
             return fallback;
         };
-        let delimiters = match analyzer::parse_analyzer_name(&name) {
+        TextTokenizer::from_analyzer_name(&name)
+    }
+}
+
+impl TextTokenizer {
+    pub(crate) fn from_analyzer_name(name: &str) -> Self {
+        let mut tokenizer = Self::default();
+        match analyzer::parse_analyzer_name(name) {
             Ok(analyzer::AnalyzerName::Whitespace { delimiters }) => {
-                Some(delimiters.chars().collect())
+                tokenizer.delims = Some(delimiters.chars().collect());
             }
-            // A record that names the standard family keeps the column's
-            // delimiters: the delimiters are a property of the *tokeniser*
-            // family, and `standard` splits the standard way.
-            _ => None,
-        };
-        let mut tokenizer = TextTokenizer::new(delimiters, analyzer_family(&name));
-        tokenizer.stemmer = match analyzer::parse_analyzer_name(&name) {
             Ok(analyzer::AnalyzerName::Standard { language }) => {
-                match analyzer::standard_stemmer(language) {
-                    analyzer::Stemmer::Snowball(rust_stemmers::Algorithm::English) => None,
-                    stemmer => Some(stemmer),
+                let stemmer = analyzer::standard_stemmer(language);
+                if !matches!(
+                    stemmer,
+                    analyzer::Stemmer::Snowball(rust_stemmers::Algorithm::English)
+                ) {
+                    tokenizer.stemmer = Some(stemmer);
                 }
             }
-            _ => None,
-        };
+            Ok(_) => tokenizer.analyzer = Some(name.to_owned()),
+            Err(_) => {}
+        }
         tokenizer
     }
 }

@@ -315,11 +315,17 @@ fn rule(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
             }
             _ => None,
         },
-        // `new_txn_impl.cpp:4089-4133`: the reference treats two dumps as
-        // unrecoverable; here it is a no-retry conflict with the same meaning.
-        TxnOp::DumpMemIndex { index, .. } => match previous {
-            TxnOp::DumpMemIndex { .. } => Some(NoRetry),
-            TxnOp::DropIndex { index: i, .. } if i == index => Some(NoRetry),
+        // Each dump seals and publishes only the named index. Older snapshots
+        // can keep an unrelated dump in the candidate list after it commits.
+        TxnOp::DumpMemIndex { table, index, .. } => match previous {
+            TxnOp::DumpMemIndex {
+                table: t, index: i, ..
+            }
+            | TxnOp::DropIndex { table: t, index: i }
+                if t == table && i == index =>
+            {
+                Some(NoRetry)
+            }
             TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
             TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
             _ => None,
@@ -652,6 +658,18 @@ mod tests {
             segments: vec![0],
         };
         assert_eq!(conflict_between(&dump, &dump), Some(Conflict::NoRetry));
+    }
+
+    #[test]
+    fn dumps_of_separate_indexes_can_commit() {
+        let dump = |table: &str, index: &str| TxnOp::DumpMemIndex {
+            table: table.into(),
+            index: index.into(),
+            segments: vec![0],
+        };
+        let a = dump("db.t", "i");
+        assert_eq!(conflict_between(&a, &dump("db.t", "j")), None);
+        assert_eq!(conflict_between(&a, &dump("db.other", "i")), None);
     }
 
     /// `new_txn_impl.cpp:3949-4087`: an optimize pass records one entry per

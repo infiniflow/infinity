@@ -88,6 +88,58 @@ async fn dump(engine: &Engine) {
         .unwrap();
 }
 
+#[tokio::test]
+async fn serial_dumps_of_different_indexes_with_pending_visibility() {
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+    tokio::fs::create_dir_all(&scratch).await.unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let engine = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    engine
+        .execute("CREATE TABLE docs (a VARCHAR, b VARCHAR);")
+        .await
+        .unwrap();
+    for column in ["a", "b"] {
+        engine
+            .execute(&format!(
+                "CREATE INDEX ft_{column} ON docs ({column}) USING FULLTEXT;"
+            ))
+            .await
+            .unwrap();
+    }
+    engine
+        .execute("INSERT INTO docs VALUES ('alpha', 'bravo');")
+        .await
+        .unwrap();
+
+    // An earlier unfinished bottom keeps the visibility clock behind both
+    // dumps. The second RPC now sees the first dump in its conflict candidates.
+    let turn = engine.txn.reserve_commit_ts();
+    let earlier = turn.ts();
+    engine.txn.register_bottom(earlier);
+    drop(turn);
+    engine.dump_index_transaction("docs", "ft_a").await.unwrap();
+    engine.dump_index_transaction("docs", "ft_b").await.unwrap();
+    engine.txn.finish_bottom(earlier);
+    let log = storage::WalManager::read_all(&dir.path().join("wal/wal.log"))
+        .await
+        .unwrap();
+    let dumped: Vec<_> = log
+        .iter()
+        .flat_map(|entry| &entry.cmds)
+        .filter_map(|cmd| match cmd {
+            storage::WalCmd::DumpIndex {
+                index_name,
+                chunk_infos,
+                ..
+            } if !chunk_infos.is_empty() => Some(index_name.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(dumped, ["ft_a", "ft_b"]);
+}
+
 /// `NewTxn::Import` for one 8192-row block: always opens a new segment.
 async fn import_block(engine: &Engine) {
     engine

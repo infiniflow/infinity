@@ -84,6 +84,87 @@ fn sorted_ids(result: &[QueryResult]) -> Vec<i64> {
 }
 
 #[tokio::test]
+async fn multi_field_minimum_should_match_counts_field_clauses() {
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+    tokio::fs::create_dir_all(&scratch).await.unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let engine = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    engine
+        .execute("CREATE TABLE m (id INTEGER, f1 VARCHAR, f2 VARCHAR, f3 VARCHAR);")
+        .await
+        .unwrap();
+    for field in ["f1", "f2", "f3"] {
+        engine
+            .execute(&format!(
+                "CREATE INDEX idx_{field} ON m ({field}) USING FULLTEXT;"
+            ))
+            .await
+            .unwrap();
+    }
+    let terms = "alpha bravo charlie delta echo foxtrot golf hotel";
+    engine
+        .execute(&format!(
+            "INSERT INTO m VALUES
+        (1,'alpha bravo','',''), (2,'alpha bravo charlie delta echo foxtrot golf','',''),
+        (3,'{terms}','',''), (4,'alpha','bravo','charlie'), (5,'alpha','alpha','alpha'),
+        (6,'alpha bravo charlie delta echo foxtrot','',''), (7,'zulu','zulu','zulu'),
+        (8,'{terms}','{terms}','{terms}');"
+        ))
+        .await
+        .unwrap();
+    for field in ["f1", "f2", "f3"] {
+        engine
+            .dump_index_transaction("m", &format!("idx_{field}"))
+            .await
+            .unwrap();
+    }
+    let explicit_or = format!(
+        "({})",
+        terms.split_whitespace().collect::<Vec<_>>().join(" OR ")
+    );
+    for query in [terms, &explicit_or] {
+        for (msm, expected) in [
+            ("30%", vec![2, 3, 8]),
+            ("100%", vec![8]),
+            ("2", vec![1, 2, 3, 4, 5, 6, 8]),
+        ] {
+            for algo in ["bmw", "false"] {
+                let sql = format!(
+                    "SELECT id FROM m SEARCH MATCH TEXT ('f1^3,f2,f3','{query}',\
+                    'topn=100;minimum_should_match={msm};block_max={algo}');"
+                );
+                assert_eq!(
+                    sorted_ids(&engine.execute(&sql).await.unwrap()),
+                    expected,
+                    "{sql}"
+                );
+            }
+        }
+    }
+    let qualified = engine
+        .execute(
+            "SELECT id FROM m SEARCH MATCH TEXT ('f1,f2,f3',
+        '(f1:alpha OR f2:bravo OR f3:charlie)', 'topn=100;minimum_should_match=2');",
+        )
+        .await
+        .unwrap();
+    assert_eq!(sorted_ids(&qualified), vec![4, 8]);
+    // Qualifying all eight terms to f1 asks for 30% of eight, not of 24.
+    let one_field = terms
+        .split_whitespace()
+        .map(|t| format!("f1:{t}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let sql = format!("SELECT id FROM m SEARCH MATCH TEXT ('','{one_field}','topn=100;minimum_should_match=30%');");
+    assert_eq!(
+        sorted_ids(&engine.execute(&sql).await.unwrap()),
+        vec![1, 2, 3, 6, 8]
+    );
+}
+
+#[tokio::test]
 async fn zero_minimum_should_match_is_accepted_with_query_syntax() {
     let (_dir, engine) = engine_with_rows().await;
     let result = engine
@@ -223,4 +304,71 @@ async fn rank_features_score_a_grammar_query() {
         .expect("a cold handle must accept a rankfeatures column");
     assert!((score_of(&cold, "1") - score_of(&ranked, "1")).abs() < 1e-4);
     assert!((score_of(&cold, "2") - score_of(&ranked, "2")).abs() < 1e-4);
+}
+
+#[tokio::test]
+async fn multi_field_msm_uses_the_index_analyzer_and_accepts_spaced_fields() {
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+    tokio::fs::create_dir_all(&scratch).await.unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE t (id INT, body VARCHAR, grams VARCHAR);",
+        "CREATE INDEX t_body ON t (body) USING FULLTEXT;",
+        "CREATE INDEX t_grams ON t (grams) USING FULLTEXT WITH (analyzer='ngram-2');",
+        "INSERT INTO t VALUES (1, 'abc', 'zzz'), (2, 'zzz', 'abc'), (3, 'zzz', 'ab');",
+    ] {
+        e.execute(sql).await.unwrap();
+    }
+    e.execute("CREATE INDEX t_grams_std ON t (grams) USING FULLTEXT WITH (analyzer='standard');")
+        .await
+        .unwrap();
+    for fields in [
+        "body,grams",
+        "body, grams",
+        "body,grams@t_grams",
+        "grams,grams@t_grams",
+    ] {
+        let sql = format!("SELECT id FROM t SEARCH MATCH TEXT ('{fields}','abc','topn=10;minimum_should_match=2');");
+        assert_eq!(sorted_ids(&e.execute(&sql).await.unwrap()), [2], "{sql}");
+    }
+    let sql = "SELECT id FROM t SEARCH MATCH TEXT ('body,grams@t_grams_std','abc','topn=10;minimum_should_match=2');";
+    assert!(sorted_ids(&e.execute(sql).await.unwrap()).is_empty());
+    // The standard index sees the whole token; the bigram index also finds
+    // "ab" inside "abc". Both streams count for the row present in both.
+    for (msm, expected) in [(1, vec![2, 3]), (2, vec![3])] {
+        let sql = format!("SELECT id FROM t SEARCH MATCH TEXT ('grams@t_grams_std,grams@t_grams','ab','minimum_should_match={msm}');");
+        assert_eq!(
+            sorted_ids(&e.execute(&sql).await.unwrap()),
+            expected,
+            "{sql}"
+        );
+    }
+    for algo in ["bmw", "false"] {
+        let sql = format!("SELECT id FROM t SEARCH MATCH TEXT ('body,grams^-100','abc','minimum_should_match=1;threshold=0.1;block_max={algo}');");
+        assert_eq!(sorted_ids(&e.execute(&sql).await.unwrap()), [1], "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn keyword_hits_boost_once_without_satisfying_msm() {
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+    tokio::fs::create_dir_all(&scratch).await.unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    for sql in ["CREATE TABLE t (id INT, body VARCHAR, tags VARCHAR);", "CREATE INDEX t_body ON t (body) USING FULLTEXT;", "CREATE INDEX t_tags ON t (tags) USING FULLTEXT WITH (analyzer='keyword');", "INSERT INTO t VALUES (1,'other','alpha'),(2,'alpha beta','other'),(3,'alpha beta','alpha beta');"] { e.execute(sql).await.unwrap(); }
+    let result=e.execute("SELECT id, SCORE() FROM t SEARCH MATCH TEXT ('body,tags^3','alpha beta','topn=10;minimum_should_match=100%');").await.unwrap();
+    assert_eq!(sorted_ids(&result), [2, 3]);
+    let rows = result[0].rows_text();
+    assert_eq!(rows[0][0], "3");
+    assert!(
+        (rows[0][1].parse::<f64>().unwrap() - rows[1][1].parse::<f64>().unwrap() - 3.0).abs()
+            < 1e-5
+    );
+    let result=e.execute("SELECT id FROM t SEARCH MATCH TEXT ('body,tags','alpha beta','minimum_should_match=0%');").await.unwrap();
+    assert_eq!(sorted_ids(&result), [1, 2, 3]);
 }

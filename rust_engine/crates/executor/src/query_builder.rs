@@ -34,6 +34,7 @@ pub const INVALID_DOC_ID: u64 = u64::MAX;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocIteratorType {
     TermDocIterator,
+    KeywordIterator,
     PhraseIterator,
     AndIterator,
     AndNotIterator,
@@ -128,6 +129,11 @@ pub struct PhraseQueryNode {
 pub enum QueryNode {
     Term(TermQueryNode),
     Phrase(PhraseQueryNode),
+    Keyword {
+        column: String,
+        terms: Vec<String>,
+        boost: f32,
+    },
     And(Vec<QueryNode>),
     Or(Vec<QueryNode>),
     Not(Vec<QueryNode>),
@@ -163,7 +169,7 @@ impl QueryNode {
     /// the node's own rewrite.
     pub fn optimize(self) -> Result<QueryNode, QueryError> {
         match self {
-            QueryNode::Term(_) | QueryNode::Phrase(_) => Ok(self),
+            QueryNode::Term(_) | QueryNode::Phrase(_) | QueryNode::Keyword { .. } => Ok(self),
             QueryNode::Not(_) => Err(QueryError::NotAtTopLevel),
             QueryNode::AndNot(_) => Err(QueryError::UnexpectedAndNot),
             QueryNode::And(_) | QueryNode::Or(_) => self.optimize_multi(),
@@ -172,7 +178,7 @@ impl QueryNode {
 
     fn optimize_child(child: QueryNode) -> Result<QueryNode, QueryError> {
         match child {
-            QueryNode::Term(_) | QueryNode::Phrase(_) => Ok(child),
+            QueryNode::Term(_) | QueryNode::Phrase(_) | QueryNode::Keyword { .. } => Ok(child),
             QueryNode::Not(_) | QueryNode::And(_) | QueryNode::Or(_) => child.optimize_multi(),
             QueryNode::AndNot(_) => Err(QueryError::UnexpectedAndNot),
         }
@@ -203,9 +209,10 @@ impl QueryNode {
                     let child = QueryNode::optimize_child(child)?;
                     match child {
                         QueryNode::And(grandchildren) => and_list.extend(grandchildren),
-                        QueryNode::Term(_) | QueryNode::Phrase(_) | QueryNode::Or(_) => {
-                            and_list.push(child)
-                        }
+                        QueryNode::Term(_)
+                        | QueryNode::Phrase(_)
+                        | QueryNode::Keyword { .. }
+                        | QueryNode::Or(_) => and_list.push(child),
                         QueryNode::Not(not_children) => not_list.extend(not_children),
                         QueryNode::AndNot(and_not_children) => {
                             let mut remaining = and_not_children.into_iter();
@@ -250,6 +257,7 @@ impl QueryNode {
                         QueryNode::Or(grandchildren) => or_list.extend(grandchildren),
                         QueryNode::Term(_)
                         | QueryNode::Phrase(_)
+                        | QueryNode::Keyword { .. }
                         | QueryNode::And(_)
                         | QueryNode::AndNot(_) => {
                             or_list.push(child);
@@ -273,6 +281,23 @@ impl QueryNode {
                     let optimized = QueryNode::And(and_children).optimize_multi()?;
                     Ok(QueryNode::Not(vec![optimized]))
                 } else if not_list.is_empty() {
+                    // The same field-qualified term can appear in several field
+                    // expansions. It contributes its combined boost but only
+                    // one optional clause (OrQueryNode's duplicate-term merge).
+                    let mut unique = Vec::with_capacity(or_list.len());
+                    let mut positions = std::collections::HashMap::new();
+                    for child in or_list {
+                        if let QueryNode::Term(term) = &child {
+                            let key = (term.column.clone(), term.term.clone());
+                            let pos = *positions.entry(key).or_insert(unique.len());
+                            if let Some(QueryNode::Term(first)) = unique.get_mut(pos) {
+                                first.boost += term.boost;
+                                continue;
+                            }
+                        }
+                        unique.push(child);
+                    }
+                    let mut or_list = unique;
                     if or_list.len() == 1 {
                         Ok(or_list.pop().expect("length checked"))
                     } else {
@@ -282,9 +307,10 @@ impl QueryNode {
                     Err(QueryError::OrWithNotAndNonNot)
                 }
             }
-            QueryNode::Term(_) | QueryNode::Phrase(_) | QueryNode::AndNot(_) => {
-                Err(QueryError::UnexpectedAndNot)
-            }
+            QueryNode::Term(_)
+            | QueryNode::Phrase(_)
+            | QueryNode::Keyword { .. }
+            | QueryNode::AndNot(_) => Err(QueryError::UnexpectedAndNot),
         }
     }
 
@@ -295,6 +321,7 @@ impl QueryNode {
     pub fn leaf_count(&self) -> usize {
         match self {
             QueryNode::Term(_) | QueryNode::Phrase(_) => 1,
+            QueryNode::Keyword { .. } => 0,
             QueryNode::And(children) | QueryNode::Or(children) | QueryNode::Not(children) => {
                 children.iter().map(QueryNode::leaf_count).sum()
             }
@@ -307,6 +334,22 @@ impl QueryNode {
     fn create_search(&self, lookup: &dyn TermLookup) -> Option<Box<dyn DocIterator>> {
         match self {
             QueryNode::Term(term) => lookup.lookup(&term.column, &term.term, f64::from(term.boost)),
+            QueryNode::Keyword {
+                column,
+                terms,
+                boost,
+            } => {
+                let children: Vec<_> = terms
+                    .iter()
+                    .filter_map(|term| lookup.lookup(column, term, 1.0))
+                    .collect();
+                if children.is_empty() {
+                    return None;
+                }
+                let mut keyword = OrIterator::new(children);
+                keyword.constant_score = Some(f64::from(*boost));
+                Some(Box::new(keyword))
+            }
             QueryNode::Phrase(phrase) => lookup.lookup_phrase(
                 &phrase.column,
                 &phrase.terms,
@@ -432,7 +475,8 @@ impl<'a> QueryBuilder<'a> {
             .as_deref()
             .map(|spec| crate::engine::state::minimum_should_match(spec, optimized.leaf_count()))
             .unwrap_or(0);
-        if minimum_should_match > 1 {
+        let has_keyword = matches!(&optimized, QueryNode::Or(children) if children.iter().any(|c| matches!(c, QueryNode::Keyword { .. })));
+        if minimum_should_match > 1 || (has_keyword && minimum_should_match == 1) {
             match &optimized {
                 QueryNode::Or(children) => {
                     let mut iterators = Vec::with_capacity(children.len());
@@ -465,6 +509,7 @@ impl<'a> QueryBuilder<'a> {
                 // A single leaf carries no optional clause of its own.
                 QueryNode::Term(_)
                 | QueryNode::Phrase(_)
+                | QueryNode::Keyword { .. }
                 | QueryNode::AndNot(_)
                 | QueryNode::Not(_) => {}
             }
@@ -513,11 +558,15 @@ fn minimum_should_match_search(
     iterators: Vec<Box<dyn DocIterator>>,
     minimum: usize,
 ) -> Option<Box<dyn DocIterator>> {
-    let children = iterators.len();
-    if children == 0 || minimum > children {
+    // Keyword fields contribute their fixed score, but no optional clause.
+    let eligible = iterators
+        .iter()
+        .filter(|it| it.iterator_type() != DocIteratorType::KeywordIterator)
+        .count();
+    if eligible < minimum {
         return None;
     }
-    if minimum >= children {
+    if minimum == iterators.len() {
         return Some(Box::new(AndIterator::new(iterators)));
     }
     Some(Box::new(MinimumShouldMatchIterator::new(
@@ -542,10 +591,12 @@ pub struct MinimumShouldMatchIterator {
 
 impl MinimumShouldMatchIterator {
     pub fn new(children: Vec<Box<dyn DocIterator>>, minimum_should_match: usize) -> Self {
-        debug_assert!(minimum_should_match > 1);
+        debug_assert!(minimum_should_match >= 1);
         let mut matched: std::collections::BTreeMap<u64, (usize, f64)> =
             std::collections::BTreeMap::new();
         for mut child in children {
+            let clause_count =
+                usize::from(child.iterator_type() != DocIteratorType::KeywordIterator);
             let mut target = 0u64;
             while child.next(target) {
                 let doc = child.doc_id();
@@ -554,7 +605,7 @@ impl MinimumShouldMatchIterator {
                 }
                 target = doc + 1;
                 let entry = matched.entry(doc).or_insert((0, 0.0));
-                entry.0 += 1;
+                entry.0 += clause_count;
                 entry.1 += child.score();
             }
         }
@@ -1279,6 +1330,7 @@ impl DocIterator for AndIterator {
 
 /// `OrIterator`: the heap's current minimum is the next document.
 pub struct OrIterator {
+    constant_score: Option<f64>,
     children: Vec<Box<dyn DocIterator>>,
     doc_id: u64,
 }
@@ -1286,6 +1338,7 @@ pub struct OrIterator {
 impl OrIterator {
     pub fn new(children: Vec<Box<dyn DocIterator>>) -> Self {
         Self {
+            constant_score: None,
             children,
             doc_id: INVALID_DOC_ID,
         }
@@ -1342,10 +1395,17 @@ impl DocIterator for OrIterator {
     }
 
     fn iterator_type(&self) -> DocIteratorType {
-        DocIteratorType::OrIterator
+        if self.constant_score.is_some() {
+            DocIteratorType::KeywordIterator
+        } else {
+            DocIteratorType::OrIterator
+        }
     }
 
     fn score(&mut self) -> f64 {
+        if let Some(score) = self.constant_score {
+            return score;
+        }
         // `OrIterator::Score`: only children positioned at the current document
         // contribute; the others sit on later postings.
         let doc_id = self.doc_id;
