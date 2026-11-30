@@ -635,16 +635,18 @@ impl RAGAnalyzer {
                 .collect();
             sorted.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
             let stk = &sorted[1].1;
-            // In every branch, each part of a token NFC changed gets the span of
-            // the whole token, which never ends before it starts. NFC can change
-            // lengths and move combining marks, so offsets inside such a token do
-            // not map to input bytes.
-            let changed = token_composed((start_pos, end_pos));
+            // The parts add up the token's own byte lengths, which are input
+            // offsets only if NFC left the token as it is and it is as long as its
+            // span. StrQ2B, folding, stemming and merges can change the length
+            // (lowercasing keeps it); then every part gets the span of the whole
+            // token, which never ends before it starts.
+            let own_offsets = !token_composed((start_pos, end_pos))
+                && end_pos.checked_sub(start_pos) == Some(token.len() as u32);
             let part_span = |sub_pos, sub_end| {
-                if changed {
-                    (start_pos, end_pos.max(start_pos))
-                } else {
+                if own_offsets {
                     (sub_pos, sub_end)
+                } else {
+                    (start_pos, end_pos.max(start_pos))
                 }
             };
             if stk.len() == token_len {
@@ -660,7 +662,7 @@ impl RAGAnalyzer {
                 } else {
                     let mut sub_pos = start_pos;
                     for part in stk {
-                        let sub_end = sub_pos + char_len(part) as u32;
+                        let sub_end = sub_pos + part.len() as u32;
                         fine_tokens.push(part.clone());
                         fine_positions.push(part_span(sub_pos, sub_end));
                         sub_pos = sub_end;

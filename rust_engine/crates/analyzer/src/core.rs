@@ -3751,6 +3751,48 @@ mod rag_analyzer_tests {
         }
     }
 
+    /// C++: `test_fine_grained_split_span_counts_bytes` — the parts of a token
+    /// with an ASCII letter add up their byte lengths from the start of the
+    /// coarse span, like the parts of other tokens ("大学生" is 3 characters, 9
+    /// bytes). A token that is not as long as its span gives every part the
+    /// coarse span: StrQ2B makes the full-width "ｉ" (3 bytes) "i" (1 byte).
+    #[test]
+    fn test_fine_grained_split_span_counts_bytes() {
+        let analyzer = load_analyzer();
+        let cases: [PositionCase; 3] = [
+            ("大学生I豆网", &["大学生", "i豆网"], &[(0, 9), (9, 16)]),
+            (
+                "易马达e换电 小扳手e维网",
+                &["易马达", "e换电", "小扳手", "e维网"],
+                &[(0, 9), (9, 16), (17, 26), (26, 33)],
+            ),
+            ("大学生ｉ豆网", &["大学生", "i豆网"], &[(0, 18), (0, 18)]),
+        ];
+        for (input, tokens, positions) in cases {
+            let (coarse_tokens, coarse_positions, composed) =
+                analyzer.tokenize_with_position_composed(input);
+            let (fine_tokens, fine_positions) = analyzer.fine_grained_tokenize_with_position(
+                input,
+                composed,
+                &coarse_tokens.join(" "),
+                &coarse_positions,
+            );
+            assert_eq!(fine_tokens, tokens, "input '{input}'");
+            assert_eq!(fine_positions, positions, "input '{input}'");
+        }
+
+        // The same holds for a token without an ASCII letter: "矩阵多元" is 12
+        // bytes, its span here 13.
+        let (tokens, positions) = analyzer.fine_grained_tokenize_with_position(
+            "矩阵 多元",
+            false,
+            "矩阵多元",
+            &[(0, 13)],
+        );
+        assert_eq!(tokens, ["矩阵", "多元"]);
+        assert_eq!(positions, [(0, 13), (0, 13)]);
+    }
+
     /// Fine-grained spans through `analyze`: the words NFC left as they are
     /// keep the spans they had before NFC, also in an input NFC changed.
     #[test]

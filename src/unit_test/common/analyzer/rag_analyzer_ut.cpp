@@ -900,6 +900,48 @@ TEST_F(RAGAnalyzerTest, test_fine_grained_chinese_split_span) {
     }
 }
 
+TEST_F(RAGAnalyzerTest, test_fine_grained_split_span_counts_bytes) {
+    if (!analyzer_) {
+        FAIL() << "RAGAnalyzer not loaded, skipping test";
+    }
+    // The parts of a token with an ASCII letter add up their byte lengths from the
+    // start of the coarse span, like the parts of other tokens ("大学生" is 3
+    // characters, 9 bytes). A token that is not as long as its span gives every part
+    // the coarse span: StrQ2B makes the full-width "ｉ" (3 bytes) "i" (1 byte).
+    using Spans = std::vector<std::pair<unsigned, unsigned>>;
+    struct Case {
+        std::string input;
+        std::vector<std::string> tokens;
+        Spans positions;
+    };
+    const Case cases[] = {
+        {"大学生I豆网", {"大学生", "i豆网"}, {{0, 9}, {9, 16}}},
+        {"易马达e换电 小扳手e维网", {"易马达", "e换电", "小扳手", "e维网"}, {{0, 9}, {9, 16}, {17, 26}, {26, 33}}},
+        {"大学生ｉ豆网", {"大学生", "i豆网"}, {{0, 18}, {0, 18}}},
+    };
+    for (const auto &[input, tokens, positions] : cases) {
+        bool composed = false;
+        auto [coarse_tokens, coarse_positions] = analyzer_->TokenizeWithPosition(input, &composed);
+        std::string coarse;
+        for (const auto &token : coarse_tokens) {
+            coarse += (coarse.empty() ? "" : " ") + token;
+        }
+        std::vector<std::string> fine_tokens;
+        Spans fine_positions;
+        analyzer_->FineGrainedTokenizeWithPosition(input, composed, coarse, coarse_positions, fine_tokens, fine_positions);
+        EXPECT_EQ(fine_tokens, tokens) << input;
+        EXPECT_EQ(fine_positions, positions) << input;
+    }
+
+    // The same holds for a token without an ASCII letter: "矩阵多元" is 12 bytes, its
+    // span here 13.
+    std::vector<std::string> fine_tokens;
+    Spans fine_positions;
+    analyzer_->FineGrainedTokenizeWithPosition("矩阵 多元", false, "矩阵多元", Spans{{0, 13}}, fine_tokens, fine_positions);
+    EXPECT_EQ(fine_tokens, (std::vector<std::string>{"矩阵", "多元"}));
+    EXPECT_EQ(fine_positions, (Spans{{0, 13}, {0, 13}}));
+}
+
 TEST_F(RAGAnalyzerTest, test_analyze_fine_grained_positions) {
     if (!analyzer_) {
         FAIL() << "RAGAnalyzer not loaded, skipping test";
