@@ -3435,7 +3435,13 @@ fn infer_column_type(rows: &[Vec<Value>], ci: usize) -> i32 {
     } else if boolean {
         0 // ColumnBool
     } else if int {
-        3 // ColumnInt32
+        // ColumnInt64, not ColumnInt32: an untyped integer result is a 64-bit
+        // value (the engine's `Value::Int` is `i64`). Announcing it as 32-bit
+        // made the wire writer truncate it, so `id + 0` on a row whose `id` is
+        // 4294967296 came back as 0 whenever the projection took this path
+        // (a mixed projection such as `id + 0, vec` does, because the block is
+        // not all-scalar and the row encoder is used).
+        4
     } else if flt {
         6 // ColumnFloat64
     } else {
