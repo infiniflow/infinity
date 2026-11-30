@@ -1054,6 +1054,16 @@ impl Parser {
                     Vec::new()
                 };
                 let having = if self.eat_kw("HAVING") {
+                    // C++ `parser.y:1575`: `HAVING` without `GROUP BY` is a
+                    // syntax error ("HAVING clause should follow after GROUP BY
+                    // clause"). Accepting it made `SELECT 1 FROM t HAVING
+                    // COUNT(*) > 100` return rows, which the reference rejects.
+                    if group_by.is_empty() {
+                        return Err(Error::Invalid(
+                            "syntax error: HAVING clause should follow after GROUP BY clause"
+                                .into(),
+                        ));
+                    }
                     Some(Box::new(self.predicate()?))
                 } else {
                     None
@@ -1680,7 +1690,22 @@ impl Parser {
                     self.expect(Token::RParen)?;
                     return Ok(ExprAst::Func { name: s, args });
                 }
-                Ok(ExprAst::Column(s.to_ascii_lowercase()))
+                // A qualified quoted column (`"t"."a"`, `t."a"`) is a name
+                // like any other; the identifier branch below already walks
+                // the dots, and this one used to return the first segment and
+                // leave the `.` to fail as trailing input.
+                let mut name = s;
+                while matches!(self.peek(), Token::Op(o) if o == ".") {
+                    self.advance();
+                    match self.advance() {
+                        Token::Ident(part) | Token::QuotedIdent(part) => {
+                            name.push('.');
+                            name.push_str(&part);
+                        }
+                        _ => break,
+                    }
+                }
+                Ok(ExprAst::Column(name.to_ascii_lowercase()))
             }
             Token::Ident(s) => {
                 if s.eq_ignore_ascii_case("CASE") {
@@ -1868,7 +1893,7 @@ impl Parser {
                     while matches!(self.peek(), Token::Op(o) if o == ".") {
                         self.advance();
                         match self.advance() {
-                            Token::Ident(part) => {
+                            Token::Ident(part) | Token::QuotedIdent(part) => {
                                 name.push('.');
                                 name.push_str(&part);
                             }
