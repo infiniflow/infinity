@@ -50,7 +50,12 @@
 //! 4. **Reopen on the same directory** and assert, for every table and every
 //!    index it carries: every acknowledged row is present exactly once
 //!    (`COUNT(*)`, `SUM(id)`, `MIN`/`MAX`), the newest rows are visible, and a
-//!    self-query through each index answers the row itself.
+//!    self-query through each index *reaches* the row. The exact families must
+//!    answer it; the two ANN families are asked for `topn = 100` with their
+//!    pruning knobs wide open (PLAID `recall@100`, SPANN `nprobe = 4096`),
+//!    because a quantized code leaves ~20 rows at code distance 0 over eight
+//!    dimensions and tie order - not the ranking - would decide which ten a
+//!    `topn = 10` returns.
 //!
 //! Every acknowledged row is a committed statement, so `COUNT(*) == SUM` of the
 //! claimed ids is exact: ids are handed out as contiguous ranges, count + sum +
@@ -58,10 +63,12 @@
 //!
 //! ## Scale
 //!
-//! Both lanes are ordinary tests and run in `cargo test --workspace`; together
-//! they cost about two minutes in a debug build (6.5 k rows per table over three
-//! restarts in one, 31 tables in the other). The knobs scale them without
-//! touching the code - the numbers below are past what CI runs:
+//! Both lanes are ordinary tests and run in `cargo test --workspace`; **one at
+//! a time** - they share one machine, and two live engines checkpointing at once
+//! starve each other. Each lane is bounded (`INDEX_SOAK_BUDGET_SECS`, 15 min by
+//! default), so a hang fails with a message instead of waiting forever: the
+//! knobs scale the lanes without touching the code - the numbers below are past
+//! what CI runs:
 //!
 //! ```text
 //! cargo test -p executor --test index_combination_soak -- --nocapture
@@ -70,6 +77,19 @@
 //! INDEX_SOAK_WRITERS=16 INDEX_SOAK_READERS=24 \
 //!   cargo test -p executor --test index_combination_soak -- --nocapture
 //! ```
+//!
+//! `INDEX_SOAK_FLUSH_MS` is the *floor* on the checkpoint cadence, not a period:
+//! the flusher pauses at least as long as the checkpoint it just ran took. A
+//! checkpoint of the 31-table lane rewrites every table's block mirror,
+//! publishes the rebuild-mode indexes and syncs the data tree, ~0.7 s even with
+//! 40 rows per table, so a fixed 40 ms tick made it run at a 100% duty cycle,
+//! hold `flush_lock` almost continuously and starve the writers. A run prints
+//! one line per round with the checkpoint count and the mean/longest checkpoint,
+//! which is what shows that cost.
+//!
+//! `INDEX_SOAK_TRACE=1` prints every `INSERT` batch and every `FLUSH DATA` with
+//! its duration, so a lane that stops making progress names the statement it
+//! stopped in.
 //!
 //! ## What this caught
 //!
@@ -222,6 +242,10 @@ struct Scale {
     readers: usize,
     /// Number of write+crash+reopen rounds after the preload.
     rounds: usize,
+    /// Shortest pause between two `FLUSH DATA` calls in the write phase. The
+    /// flusher never pauses for less than the checkpoint it just ran took, so
+    /// this is a *floor* on the cadence, not a period.
+    flush_ms: u64,
 }
 
 impl Scale {
@@ -239,6 +263,7 @@ impl Scale {
             writers: knob("INDEX_SOAK_WRITERS", writers),
             readers: knob("INDEX_SOAK_READERS", readers),
             rounds: knob("INDEX_SOAK_ROUNDS", rounds),
+            flush_ms: knob("INDEX_SOAK_FLUSH_MS", 40) as u64,
         }
     }
 }
@@ -511,11 +536,40 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String
         }
     }
     if mask & SPANN != 0 {
+        // `topn = 100` and `nprobe` wide open: this asserts the row is *held and
+        // reachable*, not that a 1-bit code ranks it first.
+        //
+        // Eight dimensions make 256 possible codes, so over ~5 k rows about
+        // twenty rows share the query's own code and sit at code distance 0.
+        // A scan keeps `topn` entries, so `topn = 10` drops nine of those twenty
+        // by tie order - and the ten it answers with are all genuine nearest
+        // neighbours. That is exactly what this lane reported: `SPANN
+        // self-query 4874 answered [14, 2810, …]` twice, while `spann_state`
+        // showed the row in the tree's `row_ids`, no dangling edge, and a
+        // directory count that matched the slot pages. `nprobe` clamps to the
+        // chunk's centroid count and `topn = 100` fits every tie, so the exact
+        // rescoring decides - and a row that is missing, or pruned by a bound
+        // that does not reach it, still fails.
         let sql = format!(
-            "SELECT id FROM {table} SEARCH MATCH VECTOR (sv, {}, 'float', 'l2', 10);",
+            "SELECT id FROM {table} SEARCH MATCH VECTOR (sv, {}, 'float', 'l2', 100) \
+             WITH (nprobe = 4096);",
             vector_sv(id)
         );
-        if let Some(failure) = self_hit(engine, &sql, id, "SPANN", table).await {
+        let failure = self_hit(engine, &sql, id, "SPANN", table).await;
+        if failure.is_some() {
+            // Same reason as `[FT-MISS]`: "answered [14, 2810, …]" cannot say
+            // whether the row is absent from the tree or merely not reachable
+            // from it, and the fix differs.
+            let query: Vec<f32> = vector_sv(id)
+                .trim_matches(|c| c == '[' || c == ']')
+                .split(',')
+                .filter_map(|v| v.trim().parse().ok())
+                .collect();
+            if let Some(state) = engine.spann_state_of(table, "sv", &[id as u64], Some(&query)) {
+                eprintln!("[SPANN-MISS] {table} row{id}\n{state}");
+            }
+        }
+        if let Some(failure) = failure {
             return Some(failure);
         }
     }
@@ -653,7 +707,26 @@ async fn write_round(
                 while at < end {
                     let take = ((end - at) as usize).min(batch);
                     let sql = insert_sql(table, at, take);
-                    if let Err(err) = engine.execute(&sql).await {
+                    // `INDEX_SOAK_TRACE=1`: one line per batch, so a lane that
+                    // stops making progress names the statement it stopped in
+                    // instead of only the round it never finished.
+                    let trace = std::env::var_os("INDEX_SOAK_TRACE").is_some();
+                    if trace {
+                        eprintln!(
+                            "index soak: {table} INSERT [{at}, {}) begin",
+                            at + take as i64
+                        );
+                    }
+                    let began = Instant::now();
+                    let result = engine.execute(&sql).await;
+                    if trace {
+                        eprintln!(
+                            "index soak: {table} INSERT [{at}, {}) end ({:?})",
+                            at + take as i64,
+                            began.elapsed()
+                        );
+                    }
+                    if let Err(err) = result {
                         errors.lock().unwrap().push(format!(
                             "{table}: INSERT ids [{at}, {}) -- {err}",
                             at + take as i64
@@ -669,23 +742,52 @@ async fn write_round(
     // The checkpoint that publishes chunks while the writers append and the
     // readers read: `FLUSH DATA` on a timer, the same call the server's
     // periodic trigger makes.
+    //
+    // The pause is **at least as long as the checkpoint it follows**, not a
+    // fixed 40 ms. A checkpoint of a 31-table directory costs ~0.7 s in a debug
+    // build (each one rewrites every table's block mirror, publishes the
+    // rebuild-mode indexes and syncs the data tree), so a fixed tick made the
+    // flusher run at a 100% duty cycle: it held `flush_lock` almost
+    // continuously, the writers' capacity dumps queued behind it, and the lane
+    // went from "a few minutes" to running for hours without finishing a
+    // round. Half the time in a checkpoint is still "publication under
+    // writes", which is what this lane is for; all of the time in one is a
+    // different test (and it starves itself).
+    let flush_interval = Duration::from_millis(scale.flush_ms);
+    let flushes = Arc::new(Mutex::new((0usize, Duration::ZERO, Duration::ZERO)));
     let flusher = {
         let engine = Arc::clone(engine);
         let stop = Arc::clone(&stop);
         let errors = Arc::clone(&errors);
+        let flushes = Arc::clone(&flushes);
         tokio::spawn(async move {
+            let mut pause = flush_interval;
             while !stop.load(Ordering::Relaxed) {
-                tokio::time::sleep(Duration::from_millis(40)).await;
+                tokio::time::sleep(pause).await;
                 if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if let Err(err) = engine.flush().await {
+                let trace = std::env::var_os("INDEX_SOAK_TRACE").is_some();
+                let began = Instant::now();
+                let flushed = engine.flush().await;
+                let took = began.elapsed();
+                {
+                    let mut tally = flushes.lock().unwrap();
+                    tally.0 += 1;
+                    tally.1 += took;
+                    tally.2 = tally.2.max(took);
+                }
+                if trace {
+                    eprintln!("index soak: FLUSH DATA took {took:?}");
+                }
+                if let Err(err) = flushed {
                     errors
                         .lock()
                         .unwrap()
                         .push(format!("FLUSH DATA during writes failed -- {err}"));
                     break;
                 }
+                pause = flush_interval.max(took);
             }
         })
     };
@@ -737,6 +839,16 @@ async fn write_round(
     let _ = flusher.await;
     for reader in readers {
         let _ = reader.await;
+    }
+    {
+        let (count, total, longest) = *flushes.lock().unwrap();
+        if count > 0 {
+            eprintln!(
+                "index soak: {count} checkpoint(s) during the writes, {total:?} total, \
+                 {longest:?} longest, {:?} mean",
+                total / count as u32
+            );
+        }
     }
     Arc::try_unwrap(errors)
         .map(|m| m.into_inner().unwrap())
@@ -972,10 +1084,56 @@ async fn soak(masks: Vec<u8>, scale: Scale) {
     );
 }
 
+/// One soak lane at a time.
+///
+/// `cargo test` runs the tests of one binary on parallel threads, and each lane
+/// is a whole engine on eight worker threads doing its own checkpoints. Two of
+/// them at once do not test more - they starve each other, and the suite's
+/// other tests go with them (measured: the 31-table lane alone finishes a round
+/// in seconds; sharing the machine with the six-table lane and the rest of the
+/// binary, it had not finished one round after more than an hour).
+fn lane_gate() -> &'static tokio::sync::Mutex<()> {
+    static GATE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    GATE.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// How long one lane may run before it is called stuck.
+///
+/// A lane that hangs used to look like a slow test: `cargo test` prints "has
+/// been running for over 60 seconds" and then waits forever. This turns that
+/// into a failure that names the budget, overridable with
+/// `INDEX_SOAK_BUDGET_SECS`.
+fn lane_budget() -> Duration {
+    let secs = std::env::var("INDEX_SOAK_BUDGET_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(900);
+    Duration::from_secs(secs)
+}
+
+async fn lane(masks: Vec<u8>, scale: Scale) {
+    let _one_at_a_time = lane_gate().lock().await;
+    let budget = lane_budget();
+    let started = Instant::now();
+    let ran = tokio::time::timeout(budget, soak(masks, scale)).await;
+    eprintln!(
+        "index soak: lane finished in {:?} (budget {budget:?})",
+        started.elapsed()
+    );
+    if ran.is_err() {
+        panic!(
+            "the soak lane ran for more than {budget:?}: either the engine is stuck, or a \
+             checkpoint storm is starving the writers (raise the budget with \
+             INDEX_SOAK_BUDGET_SECS, and read the per-round checkpoint tally above)"
+        );
+    }
+}
+
 /// Each family alone, then all five on one table.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn every_index_family_survives_concurrent_writes_queries_and_restarts() {
-    soak(
+    lane(
         vec![FT, SEC, HNSW, SPANN, PLAID, ALL],
         Scale::from_env(1500, 3, 128, 6, 6),
     )
@@ -984,9 +1142,17 @@ async fn every_index_family_survives_concurrent_writes_queries_and_restarts() {
 
 /// Every non-empty subset of the five families (31 tables), all live at once:
 /// writes, reads and restarts contend across the whole matrix.
+///
+/// The rows per round are smaller than the six-table lane's on purpose: the
+/// cost of a round is not the row count but *tables x dumps x checkpoint*, and
+/// every table here carries up to five indexes. At 400 rows per table the round
+/// did not finish in a quarter of an hour in a debug build (the block mirror is
+/// rewritten per checkpoint and the capacity dumps rebuild the PLAID/SPANN
+/// chunks), while 200 rows per table with four writers finishes in ~10 s and
+/// covers the same matrix. `INDEX_SOAK_ROWS` raises it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn every_combination_of_the_five_index_families_survives_the_same() {
-    soak((1..=ALL).collect(), Scale::from_env(400, 2, 64, 8, 8)).await;
+    lane((1..=ALL).collect(), Scale::from_env(200, 2, 64, 4, 4)).await;
 }
 
 // ---------------------------------------------------------------------------

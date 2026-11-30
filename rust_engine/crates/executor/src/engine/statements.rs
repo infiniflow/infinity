@@ -5087,6 +5087,142 @@ impl Engine {
         Some(self.text_index_state(table, index_id, probe))
     }
 
+    /// [`Self::spann_state`] for an **integration** test (same gating reason as
+    /// [`Self::text_index_state_of`]).
+    #[cfg(debug_assertions)]
+    pub fn spann_state_of(
+        &self,
+        table: &str,
+        column: &str,
+        probe: &[u64],
+        query: Option<&[f32]>,
+    ) -> Option<String> {
+        let index_id = self
+            .index_ids_on_column_of_kind(table, column, &["SPANN"])
+            .into_iter()
+            .next()?;
+        Some(self.spann_state(table, index_id, probe, query))
+    }
+
+    /// What this SPANN index holds, as three numbers a short `MATCH VECTOR`
+    /// answer has to be judged against.
+    ///
+    /// The query path decides "the tree covers the table" from the handle's
+    /// **directory count** (`ChunkChain::len`, the `members` of every reachable
+    /// leaf) and skips the exact scan for the rows it claims. That count is a
+    /// declaration, not a page read: a leaf whose `members` over-claims makes
+    /// the tree look complete while the rows behind the claim are in no slot
+    /// page - and then nothing answers for them, neither the tree (they are
+    /// not in it) nor the exact scan (they are "covered"). So the dump prints
+    /// the declaration (`len`) beside the rows the slot pages actually name
+    /// (`row_ids` / `coverage`), per chain.
+    #[cfg(debug_assertions)]
+    pub fn spann_state(
+        &self,
+        table: &str,
+        index_id: u64,
+        probe: &[u64],
+        query: Option<&[f32]>,
+    ) -> String {
+        use crate::spann_mem::SpannHandle;
+        let tkey = self.table_key(table);
+        let (handle, tail, live_rows) = {
+            let tables = self.tables.lock().unwrap();
+            let Some(entry) = tables.get(&tkey) else {
+                return format!("{table}: no table entry");
+            };
+            (
+                entry.spann.get(&index_id).cloned(),
+                entry.spann_mem.get(&index_id).cloned(),
+                entry.live_rows,
+            )
+        };
+        let mut out = format!(
+            "{table}#{index_id} live_rows={live_rows:?} handle={} tail={}",
+            handle
+                .as_ref()
+                .map(|h| h.len().to_string())
+                .unwrap_or_else(|| "absent".to_string()),
+            tail.as_ref()
+                .map(|t| t.len().to_string())
+                .unwrap_or_else(|| "absent".to_string()),
+        );
+        let mut covered: std::collections::HashSet<u64> = Default::default();
+        if let Some(handle) = &handle {
+            let ids = handle.row_ids();
+            covered.extend(ids.iter().copied());
+            out.push_str(&format!(
+                "\n  handle row_ids={} dim={}",
+                ids.len(),
+                handle.dim()
+            ));
+            if let SpannHandle::File(chains) = handle.as_ref() {
+                for (at, chain) in chains.iter().enumerate() {
+                    let cov = chain.coverage();
+                    out.push_str(&format!(
+                        "\n  chain{at} len={} leaves={} slot_rows={} duplicates={} dangling={}",
+                        chain.len(),
+                        chain.tree_meta().len(),
+                        cov.rows,
+                        cov.duplicates.len(),
+                        cov.dangling.len()
+                    ));
+                    let Some(query) = query else { continue };
+                    // Which leaf holds the probe row, and does the descent's
+                    // own bound (`|q − centroid| − radius`) already exclude it?
+                    // A row inside a leaf whose sphere does not reach it is
+                    // invisible no matter how wide the beam is.
+                    for meta in chain.tree_meta() {
+                        let rows = chain.slot_row_ids(meta.key).unwrap_or_default();
+                        if !rows.iter().any(|r| probe.contains(r)) {
+                            continue;
+                        }
+                        let centroid_distance: f32 = query
+                            .iter()
+                            .zip(&meta.centroid)
+                            .map(|(a, b)| (a - b) * (a - b))
+                            .sum::<f32>()
+                            .sqrt();
+                        // `slot_members` reads the codes as well as the ids: a
+                        // `None` here means the leaf's ids name the row but its
+                        // codes cannot be read, so every scan skips the leaf
+                        // while coverage counts the row as held.
+                        let members = chain.slot_members(meta.key);
+                        out.push_str(&format!(
+                            "\n  chain{at} leaf {} holds the probe: ids={} members={:?} \
+                             declared={} level={} radius={:.4} |q−centroid|={:.4} \
+                             bounded={} codes_readable={}",
+                            meta.key,
+                            rows.len(),
+                            members.as_ref().map(|m| m.len()),
+                            meta.members,
+                            meta.level,
+                            meta.radius,
+                            centroid_distance,
+                            centroid_distance <= meta.radius + 1e-4,
+                            members.is_some()
+                        ));
+                    }
+                    for topn in [10usize, 1024] {
+                        let hits = chain.search(query, topn, Some(usize::MAX));
+                        out.push_str(&format!(
+                            "\n  chain{at} search(topn={topn}, beam=all) -> {} rows, probe in={}",
+                            hits.len(),
+                            hits.iter().any(|(id, _)| probe.contains(id))
+                        ));
+                    }
+                }
+            }
+        }
+        if let Some(tail) = &tail {
+            covered.extend(tail.row_ids());
+        }
+        for row in probe {
+            out.push_str(&format!("\n  row {row}: covered={}", covered.contains(row)));
+        }
+        out
+    }
+
     /// The cached index for `index_id`, when it belongs to the current layout and
     /// already holds every one of the `reserved` live rows, plus the table's
     /// `text_epoch` - a build publishes at it.

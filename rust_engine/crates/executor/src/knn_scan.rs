@@ -405,28 +405,51 @@ impl Engine {
             // WAL replay re-buffers, so rows that were already in a block file
             // fall into `uncovered` below - an exact scan of exactly those rows,
             // which is correct and costs the gap, not the table.
+            let mut tail_answered: HashSet<usize> = HashSet::new();
             if let Some(tail) = &tail {
                 let tail_hits = match q.allowed {
                     Some(allowed) => tail.search_filtered(q.query, budget, None, allowed),
                     None => tail.search(q.query, budget, None),
                 };
-                candidates.extend(tail_hits.into_iter().map(|(id, _)| id as usize));
+                for (id, _) in tail_hits {
+                    tail_answered.insert(id as usize);
+                    candidates.insert(id as usize);
+                }
             }
             // The counts agree, so every member is a live row and the tree
             // covers the table. The shortcut is worth keeping: asking which rows
             // the tree holds means `row_ids()`, which walks every reachable
             // leaf's slot page - tens of milliseconds at 200k rows and ~1 s at
             // 2M - and this is the state of a table nobody deletes from.
+            //
+            // The tail's rows are the exception. Its descent is bounded by the
+            // same `budget` and beam as the tree's, so it can skip a pending row
+            // that is a slot of the tail and nothing of the tree - and calling
+            // that row covered is how it disappeared: measured as `SPANN
+            // self-query 4874 answered [14, 2810, …]`, twice, with 4874 in the
+            // tail's `row_ids` while the chunk held only the 4509 rows before
+            // it. So the rows the tail did **not** answer are handed to the
+            // exact scan: a scan of the pending rows (`max_partition_size × 64`
+            // at most), never of the table.
             if all_covered(q, members) {
-                return answered(candidates, Vec::new());
+                let pending: Vec<usize> = match &tail {
+                    Some(tail) => tail
+                        .row_ids()
+                        .into_iter()
+                        .map(|id| id as usize)
+                        .filter(|id| !tail_answered.contains(id))
+                        .collect(),
+                    None => Vec::new(),
+                };
+                return answered(candidates, pending);
             }
             // The counts disagree: the tree's own row list says exactly which
-            // rows it holds, and the rest are scored by the exact scan.
+            // rows it holds, and the rest are scored by the exact scan. The tail
+            // is covered only for the rows its descent answered; the rest fall
+            // into `uncovered` on their own.
             let mut covered: HashSet<usize> =
                 index.row_ids().into_iter().map(|id| id as usize).collect();
-            if let Some(tail) = &tail {
-                covered.extend(tail.row_ids().into_iter().map(|id| id as usize));
-            }
+            covered.extend(tail_answered);
             let uncovered = self.uncovered_rows(q, &covered);
             return answered(candidates, uncovered);
         }

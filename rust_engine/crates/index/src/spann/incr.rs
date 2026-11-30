@@ -583,11 +583,18 @@ impl IncIndex {
             let code = quantize::encode(&self.rot, &rot_centroid, vector);
             let radius = l2_sq(vector, &self.parts[idx].centroid).sqrt();
             let part = &mut self.parts[idx];
-            if radius > part.radius {
+            let grew = radius > part.radius;
+            if grew {
                 part.radius = radius;
             }
             part.push_member(row_id, code);
             self.rows += 1;
+            if grew {
+                // The leaf reaches further, so every ancestor's pruning bound
+                // has to reach that far as well (`widen_upwards`) - a row this
+                // insert made reachable must not be pruned by a stale parent.
+                self.widen_upwards(key);
+            }
         }
         // One page changed: this leaf's slot column takes the new row (or, for
         // the mutable root, the node exists for the first time).
@@ -875,7 +882,7 @@ impl IncIndex {
             return Ok(());
         }
 
-        let (vectors, ids) = self.gather_rows(idx, source);
+        let (vectors, ids, slacks) = self.gather_rows(idx, source);
         debug_assert_eq!(
             vectors.len(),
             len,
@@ -911,12 +918,13 @@ impl IncIndex {
         };
         let before = leaf_rows(&self.parts);
 
+        let mut targets: Vec<u64> = Vec::new();
         for (i, slot) in plan.iter().enumerate() {
             let at = candidates[*slot].0;
             let vector = &vectors[i];
             let rot_centroid = self.parts[at].rot_centroid(&self.rot).to_vec();
             let code = quantize::encode(&self.rot, &rot_centroid, vector);
-            let radius = l2_sq(vector, &self.parts[at].centroid).sqrt();
+            let radius = l2_sq(vector, &self.parts[at].centroid).sqrt() + slacks[i];
             let part = &mut self.parts[at];
             part.push_member(ids[i], code);
             if radius > part.radius {
@@ -924,6 +932,14 @@ impl IncIndex {
             }
             let target = part.key;
             self.dirty.insert(target);
+            if !targets.contains(&target) {
+                targets.push(target);
+            }
+        }
+        // A target leaf grew, so the bound its ancestors prune on has to grow
+        // with it (`widen_upwards`).
+        for target in targets {
+            self.widen_upwards(target);
         }
         for (at, _, _) in &candidates {
             self.parts[*at].fold_pending();
@@ -982,10 +998,12 @@ impl IncIndex {
         let part = &self.parts[idx];
         let depth = part.depth;
         let key = part.key;
-        let (vectors, ids) = self.gather_rows(idx, source);
+        let (vectors, ids, slacks) = self.gather_rows(idx, source);
         if vectors.len() < 2 {
             return Ok(());
         }
+        let slack_of: std::collections::HashMap<u64, f32> =
+            ids.iter().copied().zip(slacks.iter().copied()).collect();
 
         let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
         // A leaf that just crossed `max` (the common case: 129 rows) is cut in
@@ -1060,7 +1078,11 @@ impl IncIndex {
         let mut leaves = Vec::with_capacity(non_empty);
         for group in groups.iter().filter(|group| !group.is_empty()) {
             let child = self.alloc_key();
-            let leaf = self.make_leaf(child, depth + 1, Some(key), group);
+            let slack = group
+                .iter()
+                .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
+                .fold(0.0f32, f32::max);
+            let leaf = self.make_leaf(child, depth + 1, Some(key), group, slack);
             leaves.push((child, leaf));
         }
         for (child, leaf) in leaves {
@@ -1068,11 +1090,62 @@ impl IncIndex {
             self.parts.push(leaf);
             self.dirty.insert(child);
         }
+        // The node is an interior one now, so its radius bounds its **children's
+        // spheres** (`|c − p| + c.radius`), which can reach past the member
+        // radius it held as a leaf. Keeping the old value pruned every child
+        // that stuck out from the query's `radius_lower`, and the rows behind
+        // it were then counted as covered and never scanned.
+        let centroid = self.parts[idx].centroid.clone();
+        let mut reach = self.parts[idx].radius;
+        for child in self.parts[idx].children.clone() {
+            if let Some(child_idx) = self.find(child) {
+                let part = &self.parts[child_idx];
+                reach = reach.max(l2_sq(&centroid, &part.centroid).sqrt() + part.radius);
+            }
+        }
+        self.parts[idx].radius = reach;
         // The node itself changed level and children, and its slots are gone.
         self.dirty.insert(key);
         debug_assert_eq!(self.parts[idx].children.len(), non_empty);
         self.splits += 1;
+        self.widen_upwards(key);
         Ok(())
+    }
+
+    /// Widens the radius of every ancestor of `key` until each one still bounds
+    /// the rows below it.
+    ///
+    /// [`Self::search`] prunes a subtree on `|q − centroid| − radius`
+    /// (`super::search::radius_lower`), so a node's `radius` has to be an upper
+    /// bound of every row's distance to that node's centroid. Only a leaf
+    /// maintained it (`insert` and `merge` widen it); an interior node kept
+    /// whatever the leaf it was split from had, and a new sibling - or a leaf
+    /// that grew - could stick out of it. The rows beyond the bound are then
+    /// unreachable while still being in a leaf and still counted by `row_ids()`,
+    /// so the query path treats them as covered and does not scan them either.
+    ///
+    /// Monotone: the walk stops at the first ancestor that already bounds its
+    /// child, because nothing above it can have become too small.
+    fn widen_upwards(&mut self, mut key: u64) {
+        loop {
+            let Some(pos) = self.find(key) else {
+                return;
+            };
+            let Some(parent) = self.parts[pos].parent else {
+                return;
+            };
+            let Some(parent_pos) = self.find(parent) else {
+                return;
+            };
+            let reach = l2_sq(&self.parts[parent_pos].centroid, &self.parts[pos].centroid).sqrt()
+                + self.parts[pos].radius;
+            if reach <= self.parts[parent_pos].radius {
+                return;
+            }
+            self.parts[parent_pos].radius = reach;
+            self.dirty.insert(parent);
+            key = parent;
+        }
     }
 
     /// The rows of `idx`, from `raw` while the leaf still keeps them, else from
@@ -1082,26 +1155,41 @@ impl IncIndex {
     /// A leaf loaded from a chunk has neither `raw` nor `members`: its codes come
     /// from `slots(key)`, the published page. That is the read half of the
     /// read-modify-write the dirty-leaf dump performs.
-    fn gather_rows(&self, idx: usize, source: Option<RowSource<'_>>) -> (Vec<Vec<f32>>, Vec<u64>) {
+    /// `(vectors, ids, slacks)`: `slacks[i]` is how far the true row may lie
+    /// beyond `vectors[i]`, which is non-zero exactly where the row had to be
+    /// dequantized from its code (`quantize::direction_slack`). The leaf built
+    /// from these rows has to widen its radius by it, or `search`'s
+    /// `|q − centroid| − radius` prunes the row it cannot quite reach.
+    fn gather_rows(
+        &self,
+        idx: usize,
+        source: Option<RowSource<'_>>,
+    ) -> (Vec<Vec<f32>>, Vec<u64>, Vec<f32>) {
         let part = &self.parts[idx];
         let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(part.len());
         let mut ids: Vec<u64> = Vec::with_capacity(part.len());
+        let mut slacks: Vec<f32> = Vec::with_capacity(part.len());
         if let Some(raw) = part.raw.as_ref() {
             for (i, chunk) in raw.chunks_exact(self.dim).enumerate() {
                 vectors.push(chunk.to_vec());
                 ids.push(part.raw_ids.get(i).copied().unwrap_or(0));
+                slacks.push(0.0);
             }
-            return (vectors, ids);
+            return (vectors, ids, slacks);
         }
         for m in part.members.iter().chain(part.pending.iter()) {
-            let row = match source.and_then(|fetch| fetch(m.id)) {
-                Some(v) if v.len() == self.dim => v,
-                _ => dequantize_member(&self.rot, part.rot_centroid(&self.rot), m),
+            let (row, slack) = match source.and_then(|fetch| fetch(m.id)) {
+                Some(v) if v.len() == self.dim => (v, 0.0),
+                _ => (
+                    dequantize_member(&self.rot, part.rot_centroid(&self.rot), m),
+                    quantize::direction_slack(&m.code),
+                ),
             };
             vectors.push(row);
             ids.push(m.id);
+            slacks.push(slack);
         }
-        (vectors, ids)
+        (vectors, ids, slacks)
     }
 
     /// Splits a leaf that has run out of depth **sideways**: the two halves
@@ -1143,10 +1231,12 @@ impl IncIndex {
             return Ok(());
         }
 
-        let (vectors, ids) = self.gather_rows(idx, source);
+        let (vectors, ids, slacks) = self.gather_rows(idx, source);
         if vectors.len() < 2 {
             return Ok(());
         }
+        let slack_of: std::collections::HashMap<u64, f32> =
+            ids.iter().copied().zip(slacks.iter().copied()).collect();
         let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
         // The overflowing leaf keeps its key and moves to one half, so that half
         // has to stay in its region: pin the leaf's own centroid and only find
@@ -1169,8 +1259,30 @@ impl IncIndex {
         }
 
         let sibling_key = self.alloc_key();
-        let kept = self.make_leaf(key, depth, Some(parent_key), &halves[0]);
-        let sibling = self.make_leaf(sibling_key, depth, Some(parent_key), &halves[1]);
+        let slack = |half: &[(u64, &[f32])]| {
+            half.iter()
+                .map(|(id, _)| slack_of.get(id).copied().unwrap_or(0.0))
+                .fold(0.0f32, f32::max)
+        };
+        let kept = self.make_leaf(key, depth, Some(parent_key), &halves[0], slack(&halves[0]));
+        let sibling = self.make_leaf(
+            sibling_key,
+            depth,
+            Some(parent_key),
+            &halves[1],
+            slack(&halves[1]),
+        );
+        let sibling_centroid = sibling.centroid.clone();
+        let sibling_radius = sibling.radius;
+        // The parent gains a child, so its pruning bound has to reach the
+        // sibling's sphere (`widen_upwards`): a sibling at the far end of the
+        // region is exactly the case that grows it, and the rows it holds are
+        // pruned out of every query while the bound stops short of them.
+        let reach =
+            l2_sq(&self.parts[parent_pos].centroid, &sibling_centroid).sqrt() + sibling_radius;
+        if reach > self.parts[parent_pos].radius {
+            self.parts[parent_pos].radius = reach;
+        }
         self.parts[parent_pos].children.push(sibling_key);
         // `kept` goes in before the push so the index stays valid, and the
         // sibling is appended: its key is the largest in the tree.
@@ -1180,6 +1292,7 @@ impl IncIndex {
         self.dirty.insert(sibling_key);
         self.dirty.insert(parent_key);
         self.splits += 1;
+        self.widen_upwards(parent_key);
         Ok(())
     }
 
@@ -1190,6 +1303,7 @@ impl IncIndex {
         depth: u32,
         parent: Option<u64>,
         items: &[(u64, &[f32])],
+        slack: f32,
     ) -> IncPartition {
         let mut centroid = vec![0.0f32; self.dim];
         for (_, v) in items {
@@ -1203,9 +1317,13 @@ impl IncIndex {
         }
         let mut part =
             IncPartition::new_leaf(key, depth, parent, centroid, &self.rot, self.dim, false);
-        let mut radius = 0.0f32;
+        // `slack` is the largest `quantize::direction_slack` among `items`: a row
+        // that reached this cut as a dequantized estimate is that much further
+        // from the new centroid than the estimate says, and the radius is what
+        // keeps `search` from pruning it.
+        let mut radius = slack;
         for (id, v) in items {
-            radius = radius.max(l2_sq(v, &part.centroid).sqrt());
+            radius = radius.max(l2_sq(v, &part.centroid).sqrt() + slack);
             let code = quantize::encode(&self.rot, part.rot_centroid(&self.rot), v);
             part.push_member(*id, code);
         }

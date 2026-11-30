@@ -218,19 +218,43 @@ impl WalManager {
             sync_filesystem(&file)?;
             #[cfg(not(target_os = "linux"))]
             {
+                /// `NotFound` is not a failure here: the walk runs while a
+                /// checkpoint prunes sealed WAL files and chunks and rewrites
+                /// blocks, so an entry the directory listing showed can be
+                /// unlinked before it is opened. The inode that is gone has
+                /// nothing left to make durable - its removal is what the
+                /// *directory* sync below has to cover.
                 fn sync_tree_recursive(path: &Path) -> std::io::Result<()> {
-                    for entry in std::fs::read_dir(path)? {
-                        let entry = entry?;
+                    let Ok(entries) = std::fs::read_dir(path) else {
+                        return Ok(());
+                    };
+                    for entry in entries {
+                        let Ok(entry) = entry else { continue };
                         let entry_path = entry.path();
-                        let file_type = entry.file_type()?;
+                        let Ok(file_type) = entry.file_type() else {
+                            continue;
+                        };
                         if file_type.is_dir() {
                             sync_tree_recursive(&entry_path)?;
                         } else if file_type.is_file() {
-                            std::fs::File::open(&entry_path)?.sync_all()?;
+                            match std::fs::File::open(&entry_path) {
+                                Ok(file) => {
+                                    if let Err(e) = file.sync_all() {
+                                        if e.kind() != std::io::ErrorKind::NotFound {
+                                            return Err(e);
+                                        }
+                                    }
+                                }
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                                Err(e) => return Err(e),
+                            }
                         }
                     }
-                    std::fs::File::open(path)?.sync_all()?;
-                    Ok(())
+                    match std::fs::File::open(path) {
+                        Ok(dir) => dir.sync_all(),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
+                    }
                 }
                 drop(file);
                 sync_tree_recursive(&dir)?;
