@@ -2969,6 +2969,60 @@ mod tests {
         assert_eq!(index.doc_len_opt(1), Some(2), "row 1: beta + alpha");
     }
 
+    #[tokio::test]
+    async fn a_delayed_wal_sync_cannot_leave_a_hole_in_a_text_chunk() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.set_memindex_capacity(2);
+        e.execute("CREATE TABLE t (body VARCHAR)").await.unwrap();
+        e.execute("CREATE INDEX ft ON t (body) USING FULLTEXT")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO t VALUES ('zero')").await.unwrap();
+
+        {
+            // Suspend the lower row id during its WAL sync. The other writer
+            // can finish its WAL append before the first writer resumes.
+            let before = e.txn.total_committed_txn_count();
+            let committed = async |count| {
+                while e.txn.total_committed_txn_count() < count {
+                    tokio::task::yield_now().await;
+                }
+            };
+            // Hold publication itself until both appends have WAL entries,
+            // even on a filesystem where the first fsync completes at once.
+            let gate = e.bottom_gate("t");
+            let held = gate.lock().await;
+            e.txn.set_wal_flush(txn::WalFlush::FlushAtOnce);
+            let mut lower = std::pin::pin!(e.execute("INSERT INTO t VALUES ('one')"));
+            tokio::select! {
+                biased;
+                _ = &mut lower => panic!("insert finished with the bottom gate held"),
+                () = committed(before + 1) => {}
+            }
+            e.txn.set_wal_flush(txn::WalFlush::OnlyWrite);
+            let mut higher = std::pin::pin!(e.execute("INSERT INTO t VALUES ('two')"));
+            tokio::select! {
+                biased;
+                _ = &mut higher => panic!("insert finished with the bottom gate held"),
+                () = committed(before + 2) => {}
+            }
+            drop(held);
+            tokio::try_join!(lower, higher).unwrap();
+        }
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let rows = e
+            .execute("SELECT body FROM t SEARCH MATCH TEXT ('body', 'one', 'topn=1')")
+            .await
+            .unwrap();
+        assert_eq!(rows[0].rows_text(), vec![vec!["one".to_string()]]);
+    }
+
     /// The unsealed segment is written **with the column's lock released**
     /// (`seal_text_index_gated`), so the tail has to stay searchable while its
     /// segment is on disk: it moves to `TextIndex::inflight`, which every read

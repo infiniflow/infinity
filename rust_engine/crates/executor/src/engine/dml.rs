@@ -929,6 +929,10 @@ impl Engine {
         let alloc_table = table.to_string();
         let alloc_table_id = meta.id.to_string();
         let alloc_rows = rows.len();
+        // Even an exhausted cooperative budget must let the first poll reach
+        // the mutex. This future only acquires one lock.
+        let mut batch_turn = std::pin::pin!(tokio::task::unconstrained(gate.lock()));
+        let mut acquired = None;
         let ts = self
             .txn
             .commit_at_deferred_with(t, ts, async |txn| {
@@ -937,6 +941,16 @@ impl Engine {
                 // must not park (see `reserve_rows_at`).
                 let range = self.reserve_rows_at(&alloc_table, alloc_rows, new_segment, ts)?;
                 *allocated.lock().unwrap() = range;
+                // Join the table mutex's FIFO in row-allocation order. A later
+                // WAL sync can finish first; letting that writer seal a text
+                // chunk across these rows leaves a hole after restart. Poll
+                // once to acquire or enqueue, retaining the same pinned waiter.
+                // Waiting here would hold up the global WAL commit turn.
+                acquired = tokio::select! {
+                    biased;
+                    guard = &mut batch_turn => Some(guard),
+                    () = std::future::ready(()) => None,
+                };
                 if let Some(block) = typed {
                     txn.set_typed_commands(vec![self.append_command(
                         &alloc_table,
@@ -977,15 +991,11 @@ impl Engine {
         let bottom_row_count = rows.len();
         let bottom_rows = rows;
         let bottom_cells = cells;
-        // The gate now covers the **critical section only**: the index entries
-        // and the block append of this commit. Everything above it - validation,
-        // encoding, the WAL write and the row-range allocation - runs
-        // concurrently, and the rows of two commits may reach the bottom in
-        // either order (the block buffer keeps row order, `buffer_rows` explains
-        // how). Optimize/compact still exclude this section, which is what the
-        // gate guarantees for them.
         let gate_wait = std::time::Instant::now();
-        let _batch = gate.lock().await;
+        let _batch = match acquired {
+            Some(guard) => guard,
+            None => batch_turn.await,
+        };
         let gate_waited = gate_wait.elapsed();
         self.run_commit_bottom(&shard_key, move |engine: &Engine| {
             Box::pin(async move {
