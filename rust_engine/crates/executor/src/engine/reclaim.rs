@@ -728,7 +728,15 @@ impl Engine {
             // the same spelling `TableEntry` keys use.
             .map(|meta| (meta.name.to_ascii_lowercase(), meta.id))
             .collect();
-        let mapped = storage::mapped::mapped_bytes_by_table();
+        // The **extent** of each table's mappings, not how many of their pages
+        // are resident. A mapping no reader has faulted in reports zero
+        // resident bytes - a read served from the page cache never enters this
+        // process's page tables - and the candidate test below would then drop
+        // the one table this arm exists for (a table whose rows are all on
+        // disk but whose mappings are held). The extent is also what
+        // `unmap_idle_of` gives back, so the plan's promise and the release
+        // are the same quantity.
+        let mapped = storage::mapped::mapped_extent_by_table();
         let tables = self.tables.lock().unwrap();
         tables
             .iter()
