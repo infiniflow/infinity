@@ -19,6 +19,12 @@ use super::*;
 /// used by `RankFeatureDocIterator` to turn a posting's doc-payload back into
 /// the feature weight.
 pub fn uint16_to_float122(i: u16) -> f32 {
+    // `SmallFloat::UInt16ToFloat122` returns 0 for b == 0; the formula below
+    // would produce 0.25 for it, and the encoder maps every f <= 0 to 0, so
+    // the pair disagreed on the zero weight.
+    if i == 0 {
+        return 0.0;
+    }
     let bits = ((i as i32 + ((127 - 2) << 12)) << (23 - 12)) as u32;
     f32::from_bits(bits)
 }
@@ -78,5 +84,24 @@ impl RankFeaturesAnalyzer {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod smallfloat_tests {
+    use super::{float122_to_uint16, uint16_to_float122};
+
+    /// The zero weight survives the round trip.
+    ///
+    /// `UInt16ToFloat122(0)` is 0 in the reference (`smallfloat.cppm`); the
+    /// arithmetic form alone produced 0.25, so a stored zero weight came back
+    /// as a quarter and perturbed every rank-feature score.
+    #[test]
+    fn a_zero_weight_round_trips_to_zero() {
+        assert_eq!(uint16_to_float122(0), 0.0);
+        assert_eq!(float122_to_uint16(0.0), 0);
+        // A non-zero weight still round-trips approximately.
+        let encoded = float122_to_uint16(2.5);
+        assert!((uint16_to_float122(encoded) - 2.5).abs() < 1e-3);
     }
 }
