@@ -62,24 +62,22 @@ class TestSnapshot:
         operation_name="Snapshot operation",
         skip_on_checkpoint=True,
     ):
-        """Handle snapshot operation results with consistent error handling"""
-        if snapshot_result.error_code == ErrorCode.OK:
+        """Handle snapshot operation results with consistent error handling.
+
+        ``snapshot_result`` is the real SDK response (or the exception that
+        ``create_snapshot_with_retry`` gave up on). An exhausted checkpoint
+        retry loop is a failure: the only place that may skip is a caller that
+        explicitly says the platform cannot checkpoint the table, and even then
+        it has to say so with ``skip_on_checkpoint=True``.
+        """
+        error_code = getattr(snapshot_result, "error_code", ErrorCode.OK)
+        error_msg = getattr(snapshot_result, "error_msg", "")
+        if error_code == ErrorCode.OK:
             print(f"{operation_name} completed successfully")
             return True
-        elif snapshot_result.error_code == ErrorCode.CHECKPOINTING:
-            if skip_on_checkpoint:
-                pytest.skip(
-                    f"{operation_name} failed due to checkpointing: {snapshot_result.error_msg}"
-                )
-            else:
-                print(
-                    f"Warning: {operation_name} failed due to checkpointing: {snapshot_result.error_msg}"
-                )
-                return False
-        else:
-            assert False, (
-                f"{operation_name} failed with error: {snapshot_result.error_msg}"
-            )
+        if error_code == ErrorCode.CHECKPOINTING and skip_on_checkpoint:
+            pytest.skip(f"{operation_name} failed due to checkpointing: {error_msg}")
+        pytest.fail(f"{operation_name} failed with error {error_code}: {error_msg}")
 
     def verify_restored_table_functionality(
         self, table_name: str, db_obj, expected_row_count: int = None
@@ -439,24 +437,30 @@ class TestSnapshot:
 
     def create_snapshot_with_retry(
         self, db_obj, snapshot_name, table_name, max_retries=3, retry_delay=2
-    ) -> InfinityException:
-        """Create snapshot with retry logic for checkpoint failures"""
+    ):
+        """Create a snapshot, retrying only the ``CHECKPOINTING`` transient.
+
+        Returns the SDK's real response so callers can inspect it. Any other
+        error is raised immediately; an exhausted checkpoint retry loop raises
+        the last ``CHECKPOINTING`` error so a failure can never be mistaken for
+        a success value.
+        """
         assert max_retries > 0, "max_retries must be greater than 0"
-        snapshot_result = InfinityException(ErrorCode.OK, "")
+        last_error = None
         for attempt in range(max_retries):
             try:
-                _ = db_obj.create_table_snapshot(snapshot_name, table_name)
+                result = db_obj.create_table_snapshot(snapshot_name, table_name)
                 print(f"Snapshot created successfully on attempt {attempt + 1}")
-                return snapshot_result
+                return result
             except InfinityException as e:
-                snapshot_result = e
+                last_error = e
                 if e.error_code != ErrorCode.CHECKPOINTING:
-                    return snapshot_result
+                    raise
                 print(
                     f"Attempt {attempt + 1}: Checkpoint exception, retrying in {retry_delay}s..."
                 )
                 time.sleep(retry_delay)
-        return snapshot_result
+        raise last_error
 
     def test_basic_snapshot_operations(self, suffix):
         """Test basic snapshot create, list, drop operations with retry logic"""
@@ -544,14 +548,10 @@ class TestSnapshot:
         )
         snapshot_time = time.time() - start_time
 
-        if self.handle_snapshot_result(
+        self.handle_snapshot_result(
             snapshot_result, "Large table snapshot creation", skip_on_checkpoint=False
-        ):
-            print(f"Snapshot creation time: {snapshot_time:.2f} seconds")
-        else:
-            pytest.skip(
-                f"Large table snapshot failed due to checkpointing after retries: {snapshot_result.error_msg}"
-            )
+        )
+        print(f"Snapshot creation time: {snapshot_time:.2f} seconds")
 
         # Drop table
         db_obj.drop_table(table_name, ConflictType.Error)
@@ -617,14 +617,11 @@ class TestSnapshot:
                 db_obj, snapshot_name, table_name, max_retries=3, retry_delay=1
             )
 
-            if not self.handle_snapshot_result(
+            self.handle_snapshot_result(
                 result,
                 f"Snapshot creation with name '{snapshot_name}'",
                 skip_on_checkpoint=False,
-            ):
-                pytest.skip(
-                    f"Snapshot with name '{snapshot_name}' failed due to checkpointing: {result.error_msg}"
-                )
+            )
 
             db_obj.drop_table(table_name, ConflictType.Error)
 
