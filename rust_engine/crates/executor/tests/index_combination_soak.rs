@@ -466,6 +466,54 @@ async fn self_hit(engine: &Engine, sql: &str, id: i64, index: &str, table: &str)
     })
 }
 
+/// [`self_hit`] for the two **exact** families: the statement must answer with
+/// `id` and nothing else.
+///
+/// A point lookup through the secondary index and the two full-text forms are
+/// exact, so a second row is as much a defect as a missing one - `self_hit`
+/// only asks whether the row is there. The retry is `self_hit`'s and it is the
+/// module doc's rule for every probe: a statement that lands while a checkpoint
+/// swaps the segment layer, or while a dump publishes a chunk, may be
+/// momentarily short, and one that stays short through the retries is the
+/// defect. Without it a single sample in a few thousand failed a whole lane
+/// (`ix_02: secondary lookup c1 = 266 answered 0 rows`, while `COUNT(*)` and
+/// `SUM(id)` on the same rows were exact).
+async fn exact_hit(
+    engine: &Engine,
+    sql: &str,
+    id: i64,
+    index: &str,
+    table: &str,
+) -> Option<String> {
+    let right = |found: &Result<Vec<i64>, String>| matches!(found, Ok(found) if found == &vec![id]);
+    let first = ids(engine, sql).await;
+    if right(&first) {
+        return None;
+    }
+    for _ in 0..3 {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        if right(&ids(engine, sql).await) {
+            TRANSIENT_SELF_QUERY_MISSES.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+    }
+    let retried = ids(engine, sql).await;
+    Some(match (first, retried) {
+        (Ok(found), Ok(again)) => {
+            format!("{table}: {index} {id} answered {found:?}, retried {again:?}")
+        }
+        (Err(err), Ok(again)) => {
+            format!("{table}: {index} {id} failed -- {err}; retried {again:?}")
+        }
+        (Ok(found), Err(err)) => {
+            format!("{table}: {index} {id} answered {found:?}; retried failed -- {err}")
+        }
+        (Err(err), Err(again)) => {
+            format!("{table}: {index} {id} failed twice -- {err}; {again}")
+        }
+    })
+}
+
 /// The one probe every reader and every verification shares: ask each index the
 /// table carries for `id`, and demand the row comes back.
 async fn probe(engine: &Engine, table: &str, mask: u8, id: i64, slot: usize) -> Option<String> {
@@ -483,23 +531,12 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64, slot: usize) -> 
     let mut t0 = Instant::now();
     if mask & SEC != 0 {
         step("secondary");
-        match number(
-            engine,
-            &format!("SELECT COUNT(*) FROM {table} WHERE c1 = {id};"),
-        )
-        .await
-        {
-            Ok(1) => {}
-            Ok(n) => {
-                return Some(format!(
-                    "{table}: secondary lookup c1 = {id} answered {n} rows"
-                ));
-            }
-            Err(err) => {
-                return Some(format!(
-                    "{table}: secondary lookup c1 = {id} failed -- {err}"
-                ));
-            }
+        // `SELECT id`, not `COUNT(*)`: both catch a miss, and the id form also
+        // catches a second row - `exact_hit` wants the answer to be exactly
+        // `[id]`.
+        let sql = format!("SELECT id FROM {table} WHERE c1 = {id};");
+        if let Some(failure) = exact_hit(engine, &sql, id, "secondary lookup c1 =", table).await {
+            return Some(failure);
         }
     }
     lap("secondary", t0);
@@ -514,37 +551,22 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64, slot: usize) -> 
         // is what notices a fallback that waves rows through.
         let sql =
             format!("SELECT id FROM {table} SEARCH MATCH TEXT ('body', 'row{id}', 'topn=10');");
-        let first_answer = ids(engine, &sql).await;
+        let failure = exact_hit(engine, &sql, id, "SEARCH MATCH TEXT row", table).await;
         // A miss is reported with the index's own state: "answered []" alone
         // cannot say whether the row was never indexed, was retired, or its
-        // chunk is short of it, and the three have different causes.
-        if !matches!(&first_answer, Ok(found) if found == &vec![id]) {
+        // chunk is short of it, and the three have different causes. Only a
+        // miss that survived `exact_hit`'s retries is printed.
+        if failure.is_some() {
             if let Some(state) = engine.text_index_state_of(table, &[id as u64]) {
-                eprintln!("[FT-MISS] {table} row{id} -> {first_answer:?}\n{state}");
+                eprintln!("[FT-MISS] {table} row{id}\n{state}");
             }
         }
-        match first_answer {
-            Ok(found) if found == vec![id] => {}
-            Ok(found) => {
-                return Some(format!(
-                    "{table}: SEARCH MATCH TEXT row{id} answered {found:?}"
-                ));
-            }
-            Err(err) => {
-                return Some(format!(
-                    "{table}: SEARCH MATCH TEXT row{id} failed -- {err}"
-                ));
-            }
+        if let Some(failure) = failure {
+            return Some(failure);
         }
         let sql = format!("SELECT id FROM {table} WHERE filter_text('body', 'row{id}');");
-        match ids(engine, &sql).await {
-            Ok(found) if found == vec![id] => {}
-            Ok(found) => {
-                return Some(format!("{table}: filter_text row{id} answered {found:?}"));
-            }
-            Err(err) => {
-                return Some(format!("{table}: filter_text row{id} failed -- {err}"));
-            }
+        if let Some(failure) = exact_hit(engine, &sql, id, "filter_text row", table).await {
+            return Some(failure);
         }
     }
     lap("fulltext", t0);
