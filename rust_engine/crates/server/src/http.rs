@@ -100,7 +100,9 @@ impl HttpServer {
             let _ = stream.set_nodelay(true);
             let engine = Arc::clone(&self.engine);
             let peer = Arc::clone(&self.peer);
-            tokio::spawn(async move {
+            // Per connection, on the engine's runtime: one place owns every
+            // task and its shutdown, so a connection cannot outlive it.
+            executor::scheduler().spawn_task(async move {
                 let _ = handle_async(stream, engine, peer).await;
             });
         }
@@ -3535,6 +3537,7 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use tempfile::tempdir;

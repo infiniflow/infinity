@@ -42,6 +42,14 @@
 //! first torn / corrupt record. Appends are serialized by `&mut self` (single
 //! writer), matching the engine's serial `WriteWAL` stage.
 
+// The WAL is a **storage-layer** writer: it runs below `executor` (which owns
+// the scheduler and its session/read_ts carriers), so it cannot reach
+// `scheduler().spawn_blocking`, and it needs none of what that helper carries
+// - a WAL job touches one `File` and no statement state. Every call here is a
+// single bounded syscall (open / write / `sync_all` / rename) dispatched to
+// the pool so the async worker stays free, which is exactly `AGENTS.md` §7.3.
+#![allow(clippy::disallowed_methods)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

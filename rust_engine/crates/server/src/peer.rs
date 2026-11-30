@@ -2042,6 +2042,25 @@ pub const DEFAULT_PEER_RETRY_DELAY_MS: u64 = 1000;
 /// ([`PeerClient::process_pending`]) instead of spawning a thread, which keeps the
 /// dispatch deterministic and testable; [`PeerClient::send_sync`] gives the same
 /// enqueue / wait behaviour the cluster manager uses.
+///
+/// **Why this is synchronous, and why that is not a §7.2 violation.**
+/// `send_sync` runs `send` -> `process_pending` -> `wait`, and
+/// `process_pending` calls `task.complete()` before returning. By the time
+/// `wait` runs, `Completion::wait`'s `Condvar` predicate is already true, so it
+/// returns without ever parking. The RPC itself is `InProcessPeerTransport`,
+/// which invokes the in-process service directly: there is no socket, no
+/// `fsync`, and no lock held across the call. The one call that *would* park a
+/// runtime worker is the retry `sleep`, and every production caller sets the
+/// delay to `Duration::ZERO` (see `execute_with_retry`).
+///
+/// That holds because this port has no real peer transport yet: `PeerManager`
+/// is built in-process, and the cluster state machine it drives exists to keep
+/// the C++ surface (`ShowCurrentNode`, the `/admin/node/*` routes) answerable.
+/// A real network transport changes both facts (a socket read blocks, and a
+/// non-zero retry delay is the point). When one lands, this type must become
+/// async end to end - `process_pending` awaited, the retry `sleep` replaced by
+/// `tokio::time::sleep(..).await`, and `send_sync` replaced by `send().await` -
+/// rather than keeping the sync shape and dispatching it to the blocking pool.
 pub struct PeerClient {
     from_node_name: String,
     ip_address: String,
@@ -2200,6 +2219,25 @@ impl PeerClient {
         completed
     }
 
+    /// The call is synchronous by construction (C++ `PeerClient::Call`): the
+    /// task queue is drained inline, and a task's result is read right after
+    /// it, so the whole path is a blocking RPC rather than a future.
+    ///
+    /// This runs on a runtime worker when a front end reaches it (`route` ->
+    /// `terminate_peer` -> `send_sync` -> `process_pending`), so the shape is
+    /// the synchronous one §7.1 asks to convert. It is safe today only because
+    /// the transport is `InProcessPeerTransport`, whose `execute` calls the
+    /// in-process service directly: there is nothing to await and no lock held
+    /// across the call. The retry delay is the part that would actually park
+    /// the worker, and every production caller sets it to `Duration::ZERO`
+    /// (`with_retry_policy`). Converting this to `async` is owed when a real
+    /// network transport lands - at that point the `sleep` must become
+    /// `tokio::time::sleep(..).await` and the whole `PeerClient` queue becomes
+    /// awaited.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "synchronous in-process RPC by construction; production callers set the retry delay to zero, and a real network transport must convert this to async first"
+    )]
     fn execute_with_retry(&self, task: &dyn PeerTask) {
         for attempt in 0..=self.retry_count {
             match task.execute(self.transport.as_ref()) {

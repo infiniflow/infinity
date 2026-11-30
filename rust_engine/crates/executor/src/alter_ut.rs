@@ -22,6 +22,11 @@
 //! (segment id, block ids, per-block row counts, visible range, and every
 //! column cell) is preserved.
 
+// Tests here own their threads: `#[tokio::test(flavor = "multi_thread")]` and
+// `tokio::spawn` race statements on the test's own runtime, which is the shape
+// they are testing, not a worker the engine has to protect.
+#![allow(clippy::disallowed_methods)]
+
 use crate::{Engine, QueryResult};
 use parser::Literal;
 use tempfile::tempdir;

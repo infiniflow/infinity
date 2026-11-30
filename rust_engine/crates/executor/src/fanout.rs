@@ -14,15 +14,19 @@
 
 //! The engine's entry points into [`index::parallel`].
 //!
-//! The fan-out primitive spawns its tasks on the caller's runtime, or on the
-//! engine's when the calling thread has none entered. The engine's runtime is
-//! [`crate::scheduler::scheduler`], created and installed by `Engine::open`
-//! before any engine work runs, so a fan-out on a thread with no runtime of its
-//! own (a synchronous `Engine::execute_blocking`, a blocking-pool body) still
-//! lands on the engine's pool instead of collapsing to the caller's thread.
+//! The fan-out primitive builds no runtime of its own: it spawns on the
+//! **calling thread's** runtime, which on every engine path is the one
+//! [`crate::scheduler::scheduler`] owns. The `scheduler()` call in each entry
+//! point below is therefore not decoration - it creates that runtime on the
+//! first call, and `tokio::spawn` panics ("there is no reactor running") on a
+//! thread with none entered.
 //!
-//! `index::parallel` builds no runtime of its own: outside the engine, the
-//! caller brings one.
+//! It does **not** make a runtime appear on a thread that has none: entering a
+//! runtime is per-thread, so a bare `std::thread` that calls a fan-out without
+//! building its own runtime panics. `Engine::execute_blocking` and the
+//! blocking-pool bodies run on tokio's own threads, which carry the handle, so
+//! they are fine; a caller outside the engine brings a runtime (or drives the
+//! future through `block_on_runtime`).
 //!
 //! On a serving path the scheduler already exists, so this costs one atomic
 //! load.
@@ -41,6 +45,9 @@ where
     F: Fn(T) -> Fut + Send + Sync + 'static,
     Fut: std::future::Future<Output = common::Result<()>> + Send + 'static,
 {
+    // Creates the engine's runtime if this is the first engine call, so the
+    // `tokio::spawn` inside the fan-out has a reactor on this thread. It does
+    // not install one on a different thread - see the module note.
     let _ = crate::scheduler::scheduler();
     index::parallel::for_each_async(items, workers, f).await
 }
@@ -76,6 +83,8 @@ where
     U: Send + 'static,
     F: Fn(T) -> common::Result<U> + Send + Sync + 'static,
 {
+    // See `for_each_async`: creates the runtime on the first engine call, so
+    // the fan-out's `tokio::spawn` has a reactor on this thread.
     let _ = crate::scheduler::scheduler();
     index::parallel::map_cpu_bound(items, workers, f).await
 }

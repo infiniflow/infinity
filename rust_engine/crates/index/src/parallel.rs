@@ -37,6 +37,13 @@
 //! leaf that blocks on a lock, on I/O, or on another fan-out must not be put
 //! there, and a pure-CPU leaf must be, or it occupies a worker instead.
 
+// This module **is** the fan-out primitive: `tokio::spawn` and
+// `spawn_blocking` here are how every other call site reaches the pool, and
+// the bound (`Semaphore`) is what makes the fan-out map to one gate rather
+// than one job at a time. A caller must not spawn on its own; it calls into
+// this file.
+#![allow(clippy::disallowed_methods)]
+
 use std::future::Future;
 use std::sync::Arc;
 
@@ -166,12 +173,16 @@ async fn join_in_order<U>(tasks: Vec<JoinHandle<common::Result<U>>>) -> common::
     }
 }
 
-/// The process's runtime, recorded for the threads that have none entered.
+/// What a caller must have before it can fan out - stated here because this is
+/// where the old fallback used to be.
 ///
-/// The engine installs its scheduler's runtime here when it starts, which is
-/// the only runtime the process runs: a fan-out on a thread whose context is
-/// empty (the checkpoint trigger thread, a synchronous `Engine::execute_blocking`,
-/// a blocking-pool body) spawns there instead of on a pool of its own.
+/// Every entry point spawns on the **calling thread's** runtime. There is no
+/// process-wide handle to fall back on: `install_runtime` and the
+/// `FAN_OUT_RUNTIME` it filled were deleted, because "async all the way down"
+/// means the caller always has one. A bare `std::thread` that reaches a fan-out
+/// without building a runtime therefore panics in `tokio::spawn` - the fix is
+/// at the caller (bring a runtime, or drive the future through
+/// `scheduler().block_on_runtime`), not a fallback here.
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,55 @@
+# Lints that encode `AGENTS.md` §7 (async conventions).
+#
+# A rule belongs here only if it is **precise**: no legitimate site can trip it
+# by accident, because every hit has to be either fixed or annotated at the
+# site with `#[expect(..., reason = "...")]`. Two candidate rules are therefore
+# *not* here, and the reasons are worth keeping:
+#
+#   * `tokio::runtime::Runtime::block_on` and
+#     `tokio::runtime::Builder::new_current_thread` — `#[tokio::test]` expands
+#     into exactly `Builder::new_current_thread().build().unwrap()
+#     .block_on(...)`, so these two rules turn every async test into a
+#     violation (measured: 846 + 823 hits, all from the attribute). The
+#     suppressible surrogate is `tokio::runtime::Handle::block_on`, which
+#     `#[tokio::test]` never reaches — that one is below.
+#   * `std::thread_local` — `disallowed_macros` reports at the macro invocation
+#     and rustc ignores an `#[allow]` placed on a macro call site ("the
+#     built-in attribute `allow` will be ignored, since it's applied to the
+#     macro invocation"), so a sanctioned `thread_local!` cannot be exempted.
+#     The task-local rule stays prose in `AGENTS.md` §7 / `docs/THREADS_TO_TOKIO.md`
+#     and is checked in review.
+#
+# `--all-targets` includes `#[cfg(test)]` code, so test-only files carry a
+# file-level `#![allow(clippy::disallowed_methods)]` with a reason: a test may
+# build its own runtime and spawn threads, because it *is* the thread that owns
+# them.
+
+disallowed-methods = [
+    # The engine has one runtime. A statement runs on it, so parking a worker
+    # here stalls every task behind it (`AGENTS.md` §7.2, §7.6).
+    { path = "tokio::runtime::Handle::block_on", reason = "Call `scheduler().block_on_runtime` from a thread you own (a `main`, a test that built its own runtime); from inside the engine, await instead." },
+
+    # The blocking pool must see the statement's session and read timestamp:
+    # `scheduler().spawn_blocking` copies both onto the pool thread before
+    # running the job, and a raw `spawn_blocking` does not. A decode that
+    # resolves `db()` or filters by `read_ts` therefore sees the wrong state.
+    #
+    # A parallel fan-out over a body that provably touches neither may still
+    # call this directly - `scheduler().spawn_blocking` is awaited one job at a
+    # time, which would serialise the fan-out - but it has to say so with an
+    # `#[expect]` at the site.
+    { path = "tokio::task::spawn_blocking", reason = "Use `scheduler().spawn_blocking` - it carries the statement's session and read_ts onto the pool thread. A direct call is allowed only for a fan-out of pure-CPU bodies that touch neither, with `#[expect]` and that reason." },
+
+    # Every task has to be visible to the engine's runtime and its shutdown.
+    { path = "tokio::task::spawn", reason = "Use `scheduler().spawn_task` (or `spawn_tasklet` for a fragment), so the task lands on the engine's runtime." },
+
+    # A named thread is not a runtime worker, and nothing drains or cancels it.
+    { path = "std::thread::spawn", reason = "Use `scheduler().spawn_task` / `spawn_blocking`, or `spawn_worker` for a blocking consumer that outlives the runtime. Only a host that owns the thread (the embedded FFI entry) may build one." },
+
+    # A sleep parks whatever thread called it, including a runtime worker.
+    { path = "std::thread::sleep", reason = "Use `tokio::time::sleep(..).await` (or `scheduler::sleep`) so the worker stays free." },
+
+    # catch_unwind must go through the engine's wrapper, which names the task
+    # that panicked and restores the task-local scope.
+    { path = "std::panic::catch_unwind", reason = "Use `executor::panic_guard` so the panic is attributed and the task-local scope is restored." },
+]

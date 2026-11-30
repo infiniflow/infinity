@@ -6402,8 +6402,8 @@ pub fn format_byte_size(byte_size: u64) -> String {
 /// The reference sums the sizes of the files a `SegmentInfo`/`BlockInfo`
 /// carries (`physical_show_blocks_impl.cpp:60`, `Utility::FormatByteSize`).
 ///
-/// **The I/O only** - walking the mirror tree and stat-ing each file - is
-/// [`Self::segment_block_bytes_io`], which the caller dispatches. Everything
+/// **The I/O only** - walking the mirror tree and stat-ing each file - is the
+/// blocking job the caller dispatches. Everything
 /// below is pure arithmetic over `(path, size)` pairs, so it stays on the
 /// async side instead of burning a blocking-pool slot for a hash insert.
 pub async fn segment_block_bytes(
@@ -8927,6 +8927,7 @@ fn read_import_args(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Imp
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 

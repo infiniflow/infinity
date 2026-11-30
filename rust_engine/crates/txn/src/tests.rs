@@ -14,6 +14,10 @@
 
 //! Tests for the commit pipeline, the typed WAL and the transaction manager.
 
+// A test owns its threads: `tokio::spawn` here creates the concurrent commit
+// the case asserts on, on the test's own runtime.
+#![allow(clippy::disallowed_methods)]
+
 use super::*;
 use storage::RocksMetaStore;
 use tempfile::tempdir;

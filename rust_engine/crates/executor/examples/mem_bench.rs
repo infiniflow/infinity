@@ -24,6 +24,11 @@
 //! `buffer_manager_size = budget_mb`, so the only thing that differs between
 //! runs is the budget.
 
+// A benchmark binary: `rt()` below builds the one runtime the process runs and
+// `main` drives it (an entry point, `AGENTS.md` §7.4 case 3). The `concurrent`
+// mode's own threads and sleeps are the load it measures.
+#![allow(clippy::disallowed_methods)]
+
 use common::Result;
 use std::io::Write;
 use std::path::Path;

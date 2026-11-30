@@ -219,10 +219,18 @@ async fn index_chain(
         }
         if engine.has_spann_fixups() {
             let engine = engine.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            // The background chain has no statement and therefore no session or
+            // read timestamp to carry: it runs on the engine's runtime but
+            // outside any statement's scope, so the raw pool job is the whole
+            // requirement.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "background chain: no statement, so no session or read_ts to carry"
+            )]
+            let drain = tokio::task::spawn_blocking(move || {
                 engine.spann_drain_fixups(crate::spann_mem::BACKGROUND_FIXUP_BUDGET)
-            })
-            .await;
+            });
+            let _ = drain.await;
         }
         drop(engine);
         tokio::time::sleep(TICK).await;

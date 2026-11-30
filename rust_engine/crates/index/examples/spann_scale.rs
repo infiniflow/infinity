@@ -28,6 +28,11 @@
 //! printed "index" figure is the build's own footprint.
 
 #![allow(clippy::too_many_arguments)]
+// A standalone benchmark binary, not engine code: the RSS sampler is a real OS
+// thread that sleeps between samples, which is the point - it must keep
+// sampling while the build under test runs. Nothing here runs on a runtime, so
+// nothing can park a worker.
+#![allow(clippy::disallowed_methods)]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;

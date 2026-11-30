@@ -129,7 +129,10 @@ impl BGTaskProcessor {
                 // reachable from a background dump). The `JoinHandle` reports
                 // the unwind; report it and keep serving the queue.
                 let name = task.name().to_string();
-                if let Err(error) = tokio::spawn(task.run()).await {
+                // The task runs on this worker's own runtime, so it is spawned
+                // through the engine's scheduler rather than `tokio::spawn` -
+                // one place that owns every task, and its shutdown.
+                if let Err(error) = crate::scheduler::scheduler().spawn_task(task.run()).await {
                     eprintln!("background task '{name}' failed: {error}");
                 }
                 // The decrement and the wake-up happen on **every** exit path,

@@ -910,7 +910,16 @@ impl Engine {
         let typed = if rows.len() >= 16 {
             let rows_bg = Arc::clone(&rows);
             let types_bg = types.clone();
-            tokio::task::spawn_blocking(move || typed_append_block(&rows_bg, &types_bg))
+            // `typed_append_block` is a pure-CPU leaf: it reads only the rows
+            // and the declared types, so it needs neither the session nor
+            // `read_ts` that `scheduler().spawn_blocking` would carry over.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
+            )]
+            let handle =
+                tokio::task::spawn_blocking(move || typed_append_block(&rows_bg, &types_bg));
+            handle
                 .await
                 .unwrap_or_else(|_| typed_append_block(&rows, &types))
         } else {
@@ -2293,7 +2302,16 @@ impl Engine {
             let mut handles = Vec::with_capacity(jobs.len());
             for (key, ci, tokenizer) in jobs {
                 let cells = Arc::clone(cells);
-                handles.push(tokio::task::spawn_blocking(move || {
+                // One job per column, all awaited together: a fan-out, so it
+                // cannot go through `scheduler().spawn_blocking` (which is
+                // awaited one job at a time and would serialise it). The body
+                // is `cells` + `prepare_doc`, neither of which reads the
+                // session or `read_ts`.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "fan-out of pure-CPU tokeniser bodies: no session or read_ts, and the helper would serialise them"
+                )]
+                let handle = tokio::task::spawn_blocking(move || {
                     let rows = cells
                         .iter()
                         .map(|row| {
@@ -2303,7 +2321,8 @@ impl Engine {
                         })
                         .collect();
                     (key, rows)
-                }));
+                });
+                handles.push(handle);
             }
             let mut out = Vec::with_capacity(handles.len());
             for handle in handles {
@@ -2630,14 +2649,21 @@ impl Engine {
                 }
                 if !to_analyse.is_empty() {
                     let tokenizer = tokenizer.clone();
-                    let analyzed = tokio::task::spawn_blocking(move || {
+                    // `prepare_doc` is a pure-CPU leaf over the collected
+                    // (slot, seq, text) triples; no session or `read_ts`.
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "pure-CPU tokeniser batch: reads only the collected texts, so it needs no session or read_ts"
+                    )]
+                    let handle = tokio::task::spawn_blocking(move || {
                         to_analyse
                             .into_iter()
                             .map(|(slot, seq, text)| (slot, prepare_doc(seq, &text, &tokenizer)))
                             .collect::<Vec<_>>()
-                    })
-                    .await
-                    .expect("text analysis must not fail the publish");
+                    });
+                    let analyzed = handle
+                        .await
+                        .expect("text analysis must not fail the publish");
                     for (slot, doc) in analyzed {
                         if let Some(cell) = slots.get_mut(slot) {
                             *cell = Some(doc);

@@ -483,7 +483,8 @@ comment, not the history.
 - `cargo check --workspace --all-targets`
 - `cargo test --workspace` (default stack; `RUST_MIN_STACK` should not be
   needed)
-- `cargo clippy --workspace --all-targets`
+- `cargo clippy --workspace --all-targets` — this now includes the §7 rules in
+  `rust_engine/clippy.toml` (see §7.14)
 - `cargo fmt --all`
 - **Start the server and run a query.** Unit tests cannot catch a nested
   `block_on` or a startup ordering mistake; the crash only shows when the front
@@ -501,3 +502,39 @@ more.
 
 "Make it compile" is the wrong default; "does this still belong here" is the
 maintenance question. Deleting is part of the conversion, not a follow-up.
+
+### 7.14 The rules that are machine-checked
+
+`rust_engine/clippy.toml` turns part of this section into a build error. The
+workspace sets `warnings = "deny"`, so any hit fails `cargo clippy --workspace
+--all-targets`, which CI and lefthook both run. A hit has two remedies:
+
+- **Fix it** — call the successor the `reason` names (`spawn_task`,
+  `scheduler().spawn_blocking`, `scheduler().block_on_runtime`,
+  `tokio::time::sleep`, `executor::panic_guard`).
+- **Annotate it** — `#[expect(clippy::disallowed_methods, reason = "…")]` on
+  the statement, or `#[allow(...)]` with a comment at the top of a file that is
+  *entirely* an exception (a C ABI crate, the fan-out primitive itself, a test
+  file). `#[expect]` is preferred: it fails once the call is gone, so the
+  annotation cannot rot.
+
+What is checked:
+
+| Call | Successor | Why (§) |
+|---|---|---|
+| `tokio::runtime::Handle::block_on` | `scheduler().block_on_runtime` | 7.2, 7.6 |
+| `tokio::task::spawn_blocking` | `scheduler().spawn_blocking` (carries session + `read_ts`) | 7.5, 7.10 |
+| `tokio::task::spawn` | `scheduler().spawn_task` / `spawn_tasklet` | 7.11 |
+| `std::thread::spawn` | `spawn_task` / `spawn_blocking` / `spawn_worker` | 7.5 |
+| `std::thread::sleep` | `tokio::time::sleep(..).await` | 7.2 |
+| `std::panic::catch_unwind` | `executor::panic_guard` | 7.5 |
+
+Two rules deliberately **stay prose**, and the reasons are in `clippy.toml`:
+
+- `tokio::runtime::Runtime::block_on` and
+  `tokio::runtime::Builder::new_current_thread` — `#[tokio::test]` expands into
+  exactly those two calls, so the rule would flag every async test.
+- `std::thread_local!` — clippy reports `disallowed_macros` at the invocation
+  and rustc ignores an `#[allow]` on a macro call site, so a sanctioned
+  `thread_local!` cannot be exempted. Statement state in a `thread_local` is
+  still a defect (§7.x / `docs/THREADS_TO_TOKIO.md`), caught in review.

@@ -184,6 +184,10 @@
 //! the reopen - do **not** retry. Nothing is in flight there, so a mismatch is
 //! durable loss and has to fail.
 
+// A soak test is the thread that owns its work: the writers and readers below
+// are the concurrency the case asserts on, spawned on the test's own runtime.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

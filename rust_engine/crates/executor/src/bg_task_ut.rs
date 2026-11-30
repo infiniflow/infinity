@@ -27,6 +27,11 @@
 //!
 //! The reference disables 288/289 (`DISABLED_SLOW_`), so their Rust ports keep
 //! `#[ignore]`; they still run under `--ignored`.
+
+// The test owns the tasks it drives: `tokio::spawn` here creates the
+// concurrency the case asserts on, and it runs on the test's runtime.
+#![allow(clippy::disallowed_methods)]
+
 use crate::bg_task::{BGTaskProcessor, BgTask};
 use crate::{Engine, QueryResult};
 use parser::Literal;

@@ -18,6 +18,9 @@
 //! base. Recovery must then still reconstruct the full state, and mutations
 //! made after recovery must themselves survive a further restart.
 
+// The restart test drives concurrent writers on the test's own runtime.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::Arc;
 
