@@ -272,14 +272,25 @@ class TestAlter:
             )
             table_obj.insert([{"c1": 1, "c2": 2, "c3": "test"}])
 
-            table_obj.add_columns({"c4": {"type": "varchar", "default": "tttt"}})
-            table_obj.drop_columns(["c2"])
+            res = table_obj.add_columns({"c4": {"type": "varchar", "default": "tttt"}})
+            assert res.error_code == ErrorCode.OK
+            res = table_obj.drop_columns(["c2"])
+            assert res.error_code == ErrorCode.OK
+
+            # `infinity_obj.flush_data()` returns `None` (it discards the
+            # response), so the alter calls are the ones whose code matters.
+            infinity_obj.flush_data()
+
+            res = table_obj.drop_columns(["c3"])
+            assert res.error_code == ErrorCode.OK
 
             infinity_obj.flush_data()
 
-            table_obj.drop_columns(["c3"])
-
-            infinity_obj.flush_data()
+            # The surviving columns must still be readable before the restart,
+            # including the added one that never existed in the original schema.
+            rows, _ = table_obj.output(["c1", "c4"]).to_df()
+            assert rows["c1"].tolist() == [1], f"{rows}"
+            assert rows["c4"].tolist() == ["tttt"], f"{rows}"
 
         part1()
 
@@ -292,5 +303,16 @@ class TestAlter:
 
             dropped_column_dirs = pathlib.Path(data_dir).rglob("2.col")
             assert len(list(dropped_column_dirs)) == 0
+
+            # Column files reaching zero is not enough: read the table back and
+            # confirm the data survived the drop/flush/restart sequence.
+            db_obj = infinity_obj.get_database("default_db")
+            table_obj = db_obj.get_table(table_name)
+            rows, _ = table_obj.output(["c1", "c4"]).to_df()
+            assert rows["c1"].tolist() == [1], f"{rows}"
+            assert rows["c4"].tolist() == ["tttt"], f"{rows}"
+            # the dropped columns must be gone from the schema
+            schema = table_obj.show_columns()
+            assert schema["name"].to_list() == ["c1", "c4"], schema
 
         part2()
