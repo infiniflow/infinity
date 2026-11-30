@@ -1261,6 +1261,119 @@ mod tests {
         );
     }
 
+    /// One batch, several full-text indexes, all of them complete.
+    ///
+    /// The batch's columns are published concurrently now (one task per index,
+    /// each with its own lock, `dir_gate` and chunk files) instead of one after
+    /// another. Parallelism must not cost correctness: every index has to hold
+    /// exactly the rows the batch carried, and each row must still answer from
+    /// its own column. The failure this guards against is a fan-out that hands
+    /// one task another column's terms - the terms are per column, and the
+    /// pre-computed path is the one every ordinary INSERT takes.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn several_text_indexes_are_published_completely_in_one_batch() {
+        let dir = tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE multi_ft (id INTEGER, a VARCHAR, b VARCHAR, c VARCHAR)")
+            .await
+            .unwrap();
+        for col in ["a", "b", "c"] {
+            e.execute(&format!(
+                "CREATE INDEX mf_{col} ON multi_ft ({col}) USING FULLTEXT WITH (analyzer='rag-coarse');"
+            ))
+            .await
+            .unwrap();
+        }
+        // Distinct vocabulary per column, so a task that took the wrong column's
+        // terms answers nothing for the word its own column holds.
+        let mut values = Vec::new();
+        for i in 0..400 {
+            values.push(format!(
+                "({i}, 'alpha{i} shared', 'beta{i} shared', 'gamma{i} shared')"
+            ));
+        }
+        e.execute(&format!(
+            "INSERT INTO multi_ft VALUES {};",
+            values.join(", ")
+        ))
+        .await
+        .unwrap();
+
+        for (col, word) in [("a", "alpha"), ("b", "beta"), ("c", "gamma")] {
+            let rows = rows(
+                &e,
+                &format!("SELECT id FROM multi_ft SEARCH MATCH TEXT ({col}, '{word}17', 10);"),
+            )
+            .await;
+            assert_eq!(rows, vec![vec!["17".to_string()]], "{col} lost its own row");
+        }
+        // And the shared term answers from every index.
+        for col in ["a", "b", "c"] {
+            let rows = rows(
+                &e,
+                &format!("SELECT id FROM multi_ft SEARCH MATCH TEXT ({col}, 'shared', 1000);"),
+            )
+            .await;
+            assert_eq!(rows.len(), 400, "{col} is short of the batch");
+        }
+    }
+
+    /// Two analyzers on **one** column both receive the batch.
+    ///
+    /// RAGFlow's `content` carries `rag-coarse` and `rag-fine` together, so the
+    /// fan-out's prepared-terms hand-off has to give the second index its own
+    /// copy of the same column's terms. Taking the column out by name would
+    /// starve whichever index ran second, and the loss would be silent: the
+    /// index still exists, still answers, and simply misses the rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_analyzers_on_one_column_both_get_the_batch() {
+        let dir = tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE dup_body (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        for (name, analyzer) in [("dup_coarse", "rag-coarse"), ("dup_fine", "rag-fine")] {
+            e.execute(&format!(
+                "CREATE INDEX {name} ON dup_body (body) USING FULLTEXT WITH (analyzer='{analyzer}');"
+            ))
+            .await
+            .unwrap();
+        }
+        let mut values = Vec::new();
+        for i in 0..200 {
+            values.push(format!("({i}, 'harmful chemical social custom row{i}')"));
+        }
+        e.execute(&format!(
+            "INSERT INTO dup_body VALUES {};",
+            values.join(", ")
+        ))
+        .await
+        .unwrap();
+
+        // Both the record's own query path and the filter form have to see every
+        // row; a starved index answers a prefix of them.
+        let direct = rows(
+            &e,
+            "SELECT id FROM dup_body SEARCH MATCH TEXT (body, 'chemical', 1000);",
+        )
+        .await;
+        assert_eq!(direct.len(), 200, "the MATCH path is short");
+        let filtered = rows(
+            &e,
+            "SELECT id FROM dup_body WHERE filter_fulltext('body', 'chemical');",
+        )
+        .await;
+        assert_eq!(filtered.len(), 200, "the filter path is short");
+    }
+
     /// The parallel gate's shape: writers keep appending while the optimizer
     /// compacts, and the reader asks for three rows only. Every query must
     /// return three fetchable rows - a retired id in the postings eats a slot.
@@ -5453,6 +5566,261 @@ mod tests {
         )
         .await;
         assert_eq!(regular.len(), 2);
+    }
+
+    /// A vector search whose filter mixes a secondary predicate with
+    /// `filter_fulltext` must still build a candidate mask.
+    ///
+    /// `columnar_filter::predicate_mask` has no `Expr::FullText` arm, so before
+    /// this test's fix the whole mask came back `None` and the search fell back
+    /// to the exact scan: correct rows, but every live row materialised - the
+    /// compound-filter latency that did not improve when the pre-search row
+    /// fetches were removed. The assertion is on the mask itself, because the
+    /// returned rows are the same either way.
+    #[tokio::test]
+    async fn fulltext_conjunct_still_yields_a_candidate_mask() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cm (id INT, avail INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO cm VALUES (1,1,'alpha chemical'),(2,1,'beta'),\
+             (3,0,'alpha'),(4,1,'gamma chemical');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX cm_ft ON cm (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX cm_av ON cm (avail) USING SECONDARY;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let schema = e.table_schema("cm").unwrap();
+        let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
+        let cmp = |col: &str, v: i64| {
+            Expr::Cmp(
+                Box::new(Expr::Column(pos(col))),
+                parser::CmpOp::Eq,
+                Box::new(Expr::Literal(Value::Int(v))),
+            )
+        };
+        let fulltext = Expr::FullText(pos("body"), "alpha".into(), String::new());
+        let both = Expr::And(Box::new(cmp("avail", 1)), Box::new(fulltext));
+
+        // The mask now exists, and admits exactly the rows both conjuncts keep:
+        // id 1 (`avail=1` and `alpha`) - not 2 (no `alpha`), not 3 (`avail=0`).
+        let mask = e
+            .columnar_mask_rows("cm", &[&both])
+            .await
+            .expect("a fulltext conjunct must not defeat the whole mask");
+        let mut admitted: Vec<u64> = mask.iter().collect();
+        admitted.sort_unstable();
+        // Row 0 is `(1,1,'alpha chemical')`: the only one both conjuncts keep.
+        assert_eq!(admitted, vec![0]);
+
+        // And the same predicate through the full SELECT path keeps that row
+        // and drops the other three.
+        let got = ids_of(&e, "cm", "avail = 1 AND filter_fulltext('body','alpha')").await;
+        assert_eq!(got, vec![1]);
+    }
+
+    /// A column-free conjunct in an `AND` with `filter_fulltext` must still be
+    /// evaluated.
+    ///
+    /// `collect_columns` names no column for `1 = 0`, so the "nothing to
+    /// project" branch returned the full-text row set alone - and `1 = 0` then
+    /// admitted every row instead of none. Search consumers trust the mask
+    /// without a residual check, so the query answered rows it must not.
+    #[tokio::test]
+    async fn column_free_conjunct_is_not_dropped_next_to_fulltext() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cf (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO cf VALUES (1,'alpha'),(2,'alpha beta');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX cf_ft ON cf (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let schema = e.table_schema("cf").unwrap();
+        let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
+        let never = Expr::Cmp(
+            Box::new(Expr::Literal(Value::Int(1))),
+            parser::CmpOp::Eq,
+            Box::new(Expr::Literal(Value::Int(0))),
+        );
+        let fulltext = Expr::FullText(pos("body"), "alpha".into(), String::new());
+        let both = Expr::And(Box::new(never), Box::new(fulltext));
+
+        // `1 = 0` admits nothing, so the mask must exist and be empty - not the
+        // full-text row set with the constant silently dropped.
+        let mask = e
+            .columnar_mask_rows("cf", &[&both])
+            .await
+            .expect("a constant-false conjunct must still yield a candidate mask");
+        let admitted: Vec<u64> = mask.iter().collect();
+        assert!(
+            admitted.is_empty(),
+            "1 = 0 must admit nothing, got {admitted:?}"
+        );
+
+        // And the statement path agrees.
+        let got = ids_of(&e, "cf", "1 = 0 AND filter_fulltext('body','alpha')").await;
+        assert!(got.is_empty(), "1 = 0 must admit nothing, got {got:?}");
+    }
+
+    /// The full-text conjunct's row set must agree with what the row path
+    /// computes for the same predicate, including `operator=and` and a term
+    /// that matches nothing.
+    #[tokio::test]
+    async fn fulltext_conjunct_agrees_with_the_row_path() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fr (id INT, avail INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO fr VALUES (1,1,'harmful chemical'),(2,1,'chemical inert'),\
+             (3,0,'harmful'),(4,1,'unrelated text'),(5,0,'harmful chemical');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX fr_ft ON fr (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fr_av ON fr (avail) USING SECONDARY;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let schema = e.table_schema("fr").unwrap();
+        let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
+        for (query, opts) in [
+            ("harmful", ""),
+            ("harmful chemical", "operator=and"),
+            ("nosuchterm", ""),
+        ] {
+            let fulltext = Expr::FullText(pos("body"), query.into(), opts.into());
+            let both = Expr::And(
+                Box::new(Expr::Cmp(
+                    Box::new(Expr::Column(pos("avail"))),
+                    parser::CmpOp::Eq,
+                    Box::new(Expr::Literal(Value::Int(1))),
+                )),
+                Box::new(fulltext),
+            );
+            let mask = e.columnar_mask_rows("fr", &[&both]).await;
+            // The row path over the same predicate, independent of the mask.
+            let row_path: Vec<u64> = e
+                .fetch_rows_with_ids("fr")
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|(_, row)| row[pos("avail")] == Value::Int(1) && both.eval_predicate(row))
+                .map(|(seq, _)| seq as u64)
+                .collect();
+            let mut got: Vec<u64> = mask.expect("mask").iter().collect();
+            got.sort_unstable();
+            assert_eq!(got, row_path, "query {query:?} opts {opts:?}");
+        }
+    }
+
+    /// The mask must analyze a `filter_fulltext` query exactly as `MATCH TEXT`
+    /// does, so the two never disagree on which rows a term keeps.
+    ///
+    /// The analyzer emits the word and its stem at one offset and the query
+    /// keeps the shorter (the earlier on a tie), so `families` folds to
+    /// `famili` while `family` stays `family` - which is why the two spellings
+    /// do not answer the same documents here. What matters for the mask is that
+    /// it reaches the same rows as the indexed scan, whatever the analyzer
+    /// decides.
+    #[tokio::test]
+    async fn fulltext_mask_agrees_with_match_text_on_analyzed_terms() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE st (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO st VALUES (1,'two families here'),(2,'unrelated');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX st_ft ON st (body) USING FULLTEXT WITH (analyzer='standard');")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let schema = e.table_schema("st").unwrap();
+        let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
+        for word in ["families", "famili", "family", "unrelated"] {
+            let fulltext = Expr::FullText(pos("body"), word.into(), String::new());
+            let mut mask: Vec<u64> = e
+                .columnar_mask_rows("st", &[&fulltext])
+                .await
+                .expect("mask")
+                .iter()
+                .collect();
+            mask.sort_unstable();
+            // `ROW_ID()`, not `id`: two different rows can be the same count,
+            // and this has to compare the rows themselves.
+            let mut matched: Vec<u64> = query_column(
+                &e,
+                &format!("SELECT ROW_ID() FROM st SEARCH MATCH TEXT ('body','{word}','topn=10');"),
+            )
+            .await
+            .into_iter()
+            .map(|v| v.parse().expect("row id"))
+            .collect();
+            matched.sort_unstable();
+            assert_eq!(mask, matched, "mask and MATCH TEXT disagree on {word:?}");
+        }
+    }
+
+    /// A `filter_fulltext` with a positive `threshold` must not take the mask
+    /// path: it needs a BM25 score, and the mask's provider supplies none, so
+    /// every candidate would be rejected and the filter would answer nothing.
+    #[tokio::test]
+    async fn threshold_fulltext_filter_declines_the_mask() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE th (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO th VALUES (1,'alpha beta gamma'),(2,'unrelated');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX th_ft ON th (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let schema = e.table_schema("th").unwrap();
+        let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
+        let scored = Expr::FullText(pos("body"), "alpha".into(), "threshold=0.5".into());
+        assert!(
+            e.fulltext_filter_rows("th", &scored).await.is_none(),
+            "a threshold filter must defer to the exact scan"
+        );
+
+        // The query still answers the matching row.
+        let got = ids_of(&e, "th", "filter_fulltext('body','alpha','threshold=0.5')").await;
+        assert_eq!(got, vec![1]);
     }
 
     /// The index filter answers a term from the column's postings

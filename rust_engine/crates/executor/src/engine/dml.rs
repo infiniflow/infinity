@@ -40,10 +40,46 @@ impl PreparedText {
 
     /// The terms for `seq`, taken out of the batch. `None` when the position is
     /// outside the batch or another pass already took it.
-    fn take(&mut self, column: &str, seq: usize) -> Option<PreparedTerms> {
+    ///
+    /// `index_id` disambiguates two indexes that read the same column: the
+    /// entries are keyed `(index_id, column)` (see [`Self::column_key`]).
+    fn take(&mut self, index_id: u64, column: &str, seq: usize) -> Option<PreparedTerms> {
         let position = self.seqs.binary_search(&seq).ok()?;
-        let (_, rows) = self.columns.iter_mut().find(|(name, _)| name == column)?;
+        let key = Self::column_key(index_id, column);
+        let (_, rows) = self.columns.iter_mut().find(|(name, _)| name == &key)?;
         rows.get_mut(position)?.take()
+    }
+
+    /// Moves **one column's** terms into a `PreparedText` of its own.
+    ///
+    /// The batch fan-out hands each index a separate task, and a `&mut` cannot
+    /// be shared between them; giving every task the one column it reads keeps
+    /// the pre-computed terms without sharing anything. The row ids travel with
+    /// the terms, so the task's `take` resolves exactly as the serial path did.
+    pub(crate) fn take_column(&mut self, column: &str, index_id: u64) -> Option<PreparedText> {
+        // Two full-text indexes on **one** column (RAGFlow's `content` carries
+        // `rag-coarse` and `rag-fine`) have the **same** column name but
+        // different analyzers whose terms differ. The map was keyed by column
+        // alone, so whichever index took it first starved the other: `take`
+        // returned `None` for the second and its documents fell back to being
+        // tokenised inside the publish, on the critical path. Key the entry by
+        // `(index_id, column)` so each index gets its own terms.
+        let position = self
+            .columns
+            .iter()
+            .position(|(key, _)| key == &Self::column_key(index_id, column))?;
+        let (name, rows) = self.columns.swap_remove(position);
+        // `name` stays the `(index_id, column)` key; `take` looks it up the same
+        // way, so the task reads only its own column.
+        Some(PreparedText {
+            seqs: self.seqs.clone(),
+            columns: vec![(name, rows)],
+        })
+    }
+
+    /// The key `columns` is stored under: an index id plus the column it reads.
+    fn column_key(index_id: u64, column: &str) -> String {
+        format!("{index_id}\x00{column}")
     }
 }
 
@@ -101,6 +137,18 @@ impl Drop for PublishTicket {
             index.write().await.finish_publish(from_row);
         });
     }
+}
+
+/// One index's share of a batch: everything the publish needs, so the
+/// fan-out can hand each task an owned value instead of eight arguments.
+struct TextIndexJob<'a> {
+    table: &'a str,
+    index_id: u64,
+    column: &'a str,
+    shared: SharedTextIndex,
+    schema: &'a [String],
+    rows: &'a [(usize, &'a [String])],
+    prepared: Option<&'a PreparedText>,
 }
 
 impl Engine {
@@ -2188,7 +2236,7 @@ impl Engine {
         // Clone the handles, then drop `tables`: an index lock is only ever taken
         // after it (see `batch_gate`'s lock-order note).
         let by_id = self.index_column_map(table);
-        let indexes: Vec<(String, SharedTextIndex)> = self
+        let indexes: Vec<(u64, String, SharedTextIndex)> = self
             .tables
             .lock()
             .unwrap()
@@ -2196,7 +2244,7 @@ impl Engine {
             .map(|e| {
                 e.text
                     .iter()
-                    .filter_map(|(id, v)| Some((by_id.get(id)?.clone(), v.clone())))
+                    .filter_map(|(id, v)| Some((*id, by_id.get(id)?.clone(), v.clone())))
                     .collect()
             })
             .unwrap_or_default();
@@ -2205,7 +2253,7 @@ impl Engine {
         }
         let schema = self.table_schema(table).unwrap_or_default();
         let mut jobs = Vec::new();
-        for (column, shared) in indexes {
+        for (index_id, column, shared) in indexes {
             let Some(ci) = schema.iter().position(|c| c == &column) else {
                 continue;
             };
@@ -2213,35 +2261,56 @@ impl Engine {
                 let index = shared.read().await;
                 index.tokenizer.clone()
             };
-            jobs.push((column, ci, tokenizer));
+            // Keyed by index id: two indexes may share a column (`rag-coarse`
+            // and `rag-fine` on RAGFlow's `content`) and their terms differ.
+            jobs.push((PreparedText::column_key(index_id, &column), ci, tokenizer));
         }
         if jobs.is_empty() {
             return None;
         }
-        let prepare = {
-            let cells = Arc::clone(cells);
-            move || {
-                jobs.into_iter()
-                    .map(|(column, ci, tokenizer)| {
-                        let rows = cells
-                            .iter()
-                            .map(|row| {
-                                let text = row.get(ci)?;
-                                let doc = prepare_doc(0, text, &tokenizer);
-                                Some((doc.terms, doc.cost))
-                            })
-                            .collect();
-                        (column, rows)
-                    })
-                    .collect::<Vec<_>>()
-            }
-        };
+        // One blocking job **per column**, not one for all of them. The columns
+        // are independent (each has its own tokenizer and reads a different
+        // cell), and the analyzer is the most expensive step of a write: a table
+        // carrying eight `rag-*` columns used to run eight analyses back to back
+        // on one pool thread. `spawn_blocking` is the right pool for this - the
+        // body is pure CPU (`AGENTS.md` §7.10) and holds no lock across a wait.
         let columns = if cells.len() >= 16 {
-            tokio::task::spawn_blocking(prepare)
-                .await
-                .unwrap_or_default()
+            let mut handles = Vec::with_capacity(jobs.len());
+            for (key, ci, tokenizer) in jobs {
+                let cells = Arc::clone(cells);
+                handles.push(tokio::task::spawn_blocking(move || {
+                    let rows = cells
+                        .iter()
+                        .map(|row| {
+                            let text = row.get(ci)?;
+                            let doc = prepare_doc(0, text, &tokenizer);
+                            Some((doc.terms, doc.cost))
+                        })
+                        .collect();
+                    (key, rows)
+                }));
+            }
+            let mut out = Vec::with_capacity(handles.len());
+            for handle in handles {
+                if let Ok(prepared) = handle.await {
+                    out.push(prepared);
+                }
+            }
+            out
         } else {
-            prepare()
+            jobs.into_iter()
+                .map(|(key, ci, tokenizer)| {
+                    let rows = cells
+                        .iter()
+                        .map(|row| {
+                            let text = row.get(ci)?;
+                            let doc = prepare_doc(0, text, &tokenizer);
+                            Some((doc.terms, doc.cost))
+                        })
+                        .collect();
+                    (key, rows)
+                })
+                .collect::<Vec<_>>()
         };
         if columns.is_empty() {
             return None;
@@ -2347,124 +2416,288 @@ impl Engine {
                 }
             }
         }
-        for (index_id, column, shared) in indexes {
-            let Some(ci) = schema.iter().position(|c| c == &column) else {
-                continue;
-            };
-            // Phase 1, no lock held: snapshot the tokenizer, then tokenise.
-            let tokenizer = {
-                let index = shared.read().await;
-                index.tokenizer.clone()
-            };
-            // The batch is bounded: a COPY of a million rows tokenises
-            // `TEXT_BATCH_ROWS` documents at a time instead of holding every
-            // document's terms in the heap, and the column lock is released
-            // between chunks. This is the same bounded shape the reference's
-            // inverter ring gives (a full ring is its backpressure), without the
-            // ring's handshake.
-            for chunk in rows.chunks(Self::TEXT_BATCH_ROWS) {
-                // A chunk is written under one `base_row_id` and its `.len` spans
-                // `base_row_id..=last_row`, so an unsealed segment may only hold
-                // rows of a single `ROW_ID` segment (`row >> 32`). A `COPY` that
-                // rolled over into a new segment hands this loop rows of the next
-                // one: the previous tail is sealed before they are inserted, and
-                // each segment run is handled on its own.
-                let segment_of = |seq: usize| (seq as u64) >> 32;
-                let mut at = 0usize;
-                while at < chunk.len() {
-                    let segment = segment_of(chunk[at].0);
-                    let mut end = at + 1;
-                    while end < chunk.len() && segment_of(chunk[end].0) == segment {
-                        end += 1;
+        // One task per index, joined here. The indices touch disjoint state -
+        // each owns its `TextIndex` lock, its `dir_gate` (keyed `idx_{id}`) and
+        // its own chunk files - so running them one after another only wasted
+        // cores: a column set carrying eight `rag-*` indexes serialised eight
+        // analyses per batch.
+        //
+        // This is the path **every** write takes. `prepared` only exists when
+        // the caller tokenised ahead of the table's write gate
+        // (`prepare_text_terms` for a batch of at most `TEXT_BATCH_ROWS`), and
+        // an earlier version of this fan-out skipped exactly those batches -
+        // which is the steady state, so it never ran. The prepared terms are
+        // handed out per column instead: each index takes its own column's
+        // `Vec`, so nothing is tokenised twice and no `&mut` is shared.
+        let parallel = indexes.len() > 1 && self.engine_handle().is_some();
+        if parallel {
+            let owned: std::sync::Arc<Vec<(usize, Vec<String>)>> = std::sync::Arc::new(
+                rows.iter()
+                    .map(|(seq, cells)| (*seq, cells.to_vec()))
+                    .collect(),
+            );
+            // Split the pre-computed columns into one owned map per index.
+            let mut prepared_by_index: std::collections::HashMap<u64, PreparedText> =
+                std::collections::HashMap::new();
+            if let Some(prepared) = prepared.as_deref_mut() {
+                for (index_id, column, _) in &indexes {
+                    if let Some(terms) = prepared.take_column(column, *index_id) {
+                        prepared_by_index.insert(*index_id, terms);
                     }
-                    let run = &chunk[at..end];
-                    at = end;
-                    // Publication barrier: from here until the seal below, this
-                    // run's rows are "text pending". A seal that ran meanwhile
-                    // must not span them - it would write length 0 for a row
-                    // whose text arrives a moment later, and the chunk that
-                    // publishes it would then overlap this one.
-                    let first_row = run[0].0 as u64;
-                    let ticket = PublishTicket::announce(&shared, first_row).await;
-                    let prepared: Vec<PreparedDoc> = run
+                }
+            }
+            let mut tasks = Vec::with_capacity(indexes.len());
+            // `spawn_task` runs on the runtime and does **not** inherit the
+            // task-local session, and `active_session()` treats "inside a task
+            // with no binding" as "belongs to no session" rather than falling
+            // back to the pool thread's. A bare name would then resolve against
+            // `current_db` instead of the writer's own database, so qualify it
+            // here, where the session is still visible.
+            let qualified = self.table_key(table);
+            for (index_id, column, shared) in indexes {
+                let owned = std::sync::Arc::clone(&owned);
+                let column = column.clone();
+                let schema = schema.to_vec();
+                let table = qualified.clone();
+                let engine = self.engine_handle().expect("checked above");
+                let prepared = prepared_by_index.remove(&index_id);
+                tasks.push(crate::scheduler::scheduler().spawn_task(async move {
+                    let rows: Vec<(usize, &[String])> = owned
                         .iter()
-                        .filter_map(|(seq, cells)| {
-                            // Terms tokenised before the table's gate was taken.
-                            if let Some(pre) = prepared.as_mut() {
-                                if let Some((terms, cost)) = pre.take(&column, *seq) {
-                                    return Some(PreparedDoc {
-                                        seq: *seq as u64,
-                                        terms,
-                                        cost,
-                                    });
-                                }
-                            }
-                            let text = cells.get(ci)?;
-                            Some(prepare_doc(*seq as u64, text, &tokenizer))
-                        })
+                        .map(|(seq, cells)| (*seq, cells.as_slice()))
                         .collect();
-                    if prepared.is_empty() {
-                        continue;
-                    }
-                    // Phase 2, one lock acquisition for the run.
-                    let capacity = self.memindex_capacity();
-                    let mut index = shared.write().await;
-                    if index.unsealed_segment().is_some_and(|held| held != segment) {
-                        // Crossed into the next `ROW_ID` segment: seal the old
-                        // rows in place. This happens once per 2^32 rows, so the
-                        // lock-held write costs nothing measurable.
-                        //
-                        // This is the one seal that writes with the index lock
-                        // held, so it must not take the directory's write gate -
-                        // that would invert the `gate -> index` order every other
-                        // writer uses (`crate::engine::text_index::dir_gate`). The
-                        // chunk it writes is named after its own tail's first row
-                        // id, and no concurrent merge or rebuild reaches that tail
-                        // before this seal: both hold the gate and only see the
-                        // tail once it is sealed.
-                        index.seal().await;
-                    }
-                    for doc in &prepared {
-                        index_delete_row(&mut index, doc.seq);
-                    }
-                    // `index_rows_prepared` takes the shared handle and locks
-                    // per document: the spill it may run awaits its encode
-                    // fan-out, so no guard of ours may be held across it.
-                    drop(index);
-                    index_rows_prepared(&shared, &prepared).await;
-                    let mut index = shared.write().await;
-                    // The rows are in the tail: the barrier can lift before the
-                    // seal below, which is this writer's own and covers exactly
-                    // the rows it just published. (Through the same guard - the
-                    // ticket's `Drop` would re-enter the lock.)
-                    index.finish_publish(first_row);
-                    let seal = index.should_seal(capacity);
-                    drop(index);
-                    // The chunk above may already have been sealed inside the
-                    // index, but the rows are unsealed from this loop's point of
-                    // view until a dump publishes their chunk; recording them
-                    // here is what lets the periodic loop find the table. A seal
-                    // that just happened only makes the mark conservative.
-                    self.note_unsealed(table, index_id, prepared.len() as u64);
-                    if seal {
-                        // The segment is written with the lock released: the
-                        // tail moves to `TextIndex::inflight`, where queries keep
-                        // reading it, so nobody waits for the fsync.
-                        //
-                        // The chunk is only reachable through its catalog record,
-                        // so the file and the record are published together under
-                        // the directory's write gate: a build that loaded the
-                        // chunk list between the two would not see the chunk,
-                        // re-index its rows and write the same
-                        // `ft_{base_row_id}` name (`Engine::with_text_dir_gate`).
-                        Self::with_text_dir_gate(&shared, async {
-                            crate::engine::state::seal_text_index_gated(&shared).await;
-                            self.record_sealed_text_chunks(table, &column).await;
+                    engine
+                        .update_one_text_index(TextIndexJob {
+                            table: &table,
+                            index_id,
+                            column: &column,
+                            shared,
+                            schema: &schema,
+                            rows: &rows,
+                            prepared: prepared.as_ref(),
                         })
                         .await;
+                }));
+            }
+            // Every task is awaited before a panic leaves this function: the
+            // caller's unwind (`ImportStaging::drop` during an import) runs
+            // rollback, which does not wait for a detached publish. Resuming as
+            // soon as one task fails would let the rest keep writing postings
+            // for rows the statement never committed.
+            let mut panic: Option<Box<dyn std::any::Any + Send>> = None;
+            for task in tasks {
+                // A panicking publish must not be swallowed: the serial path
+                // unwinds into the insert, so the parallel one has to as well,
+                // or the insert reports success with an index missing part of
+                // the batch. Only the first panic is kept - the others come from
+                // the same failure. A cancelled task means the scheduler is
+                // shutting this work down and is not a failure of the insert.
+                if let Err(err) = task.await {
+                    if err.is_panic() && panic.is_none() {
+                        panic = Some(err.into_panic());
                     }
-                    drop(ticket);
                 }
+            }
+            if let Some(payload) = panic {
+                std::panic::resume_unwind(payload);
+            }
+            return;
+        }
+        for (index_id, column, shared) in indexes {
+            let owned_prepared = prepared
+                .as_deref_mut()
+                .and_then(|p| p.take_column(&column, index_id));
+            self.update_one_text_index(TextIndexJob {
+                table,
+                index_id,
+                column: &column,
+                shared,
+                schema,
+                rows,
+                prepared: owned_prepared.as_ref(),
+            })
+            .await;
+        }
+    }
+
+    /// Publishes one batch's documents into **one** text index.
+    ///
+    /// Split out of the batch loop so the columns can run concurrently: a table
+    /// with eight `rag-*` columns tokenised them one after another, and the
+    /// analyzer is the most expensive step of a write. Every call owns one
+    /// index's lock and one `dir_gate` (keyed `idx_{id}`), so two indices share
+    /// nothing and their order relative to each other carries no meaning; the
+    /// order **within** one index is preserved because each call still walks its
+    /// batches and segments in row order.
+    async fn update_one_text_index(&self, job: TextIndexJob<'_>) {
+        let TextIndexJob {
+            table,
+            index_id,
+            column,
+            shared,
+            schema,
+            rows,
+            prepared,
+        } = job;
+        let Some(ci) = schema.iter().position(|c| c == column) else {
+            return;
+        };
+        let column = column.to_string();
+        let mut prepared = prepared.map(|p| PreparedText {
+            seqs: p.seqs.clone(),
+            columns: p.columns.clone(),
+        });
+        // Phase 1, no lock held: snapshot the tokenizer, then tokenise.
+        let tokenizer = {
+            let index = shared.read().await;
+            index.tokenizer.clone()
+        };
+        // The batch is bounded: a COPY of a million rows tokenises
+        // `TEXT_BATCH_ROWS` documents at a time instead of holding every
+        // document's terms in the heap, and the column lock is released
+        // between chunks. This is the same bounded shape the reference's
+        // inverter ring gives (a full ring is its backpressure), without the
+        // ring's handshake.
+        for chunk in rows.chunks(Self::TEXT_BATCH_ROWS) {
+            // A chunk is written under one `base_row_id` and its `.len` spans
+            // `base_row_id..=last_row`, so an unsealed segment may only hold
+            // rows of a single `ROW_ID` segment (`row >> 32`). A `COPY` that
+            // rolled over into a new segment hands this loop rows of the next
+            // one: the previous tail is sealed before they are inserted, and
+            // each segment run is handled on its own.
+            let segment_of = |seq: usize| (seq as u64) >> 32;
+            let mut at = 0usize;
+            while at < chunk.len() {
+                let segment = segment_of(chunk[at].0);
+                let mut end = at + 1;
+                while end < chunk.len() && segment_of(chunk[end].0) == segment {
+                    end += 1;
+                }
+                let run = &chunk[at..end];
+                at = end;
+                // Publication barrier: from here until the seal below, this
+                // run's rows are "text pending". A seal that ran meanwhile
+                // must not span them - it would write length 0 for a row
+                // whose text arrives a moment later, and the chunk that
+                // publishes it would then overlap this one.
+                let first_row = run[0].0 as u64;
+                // The announce awaits the index lock: a `try_write` here would
+                // silently skip the barrier, and the seal this run's rows must
+                // not straddle would then be claimed without it (see
+                // `PublishTicket`).
+                let ticket = PublishTicket::announce(&shared, first_row).await;
+                // Split the run into rows whose terms were tokenised before the
+                // gate was taken and rows whose text still has to be analysed.
+                // The leftover analysis is pure CPU over up to `TEXT_BATCH_ROWS`
+                // documents, so it runs as one blocking job instead of holding
+                // an async worker (`AGENTS.md` §7.10).
+                let mut slots: Vec<Option<PreparedDoc>> = Vec::with_capacity(run.len());
+                let mut to_analyse: Vec<(usize, u64, String)> = Vec::new();
+                for (seq, cells) in run {
+                    // Terms tokenised before the table's gate was taken.
+                    if let Some(pre) = prepared.as_mut() {
+                        if let Some((terms, cost)) = pre.take(index_id, &column, *seq) {
+                            slots.push(Some(PreparedDoc {
+                                seq: *seq as u64,
+                                terms,
+                                cost,
+                            }));
+                            continue;
+                        }
+                    }
+                    match cells.get(ci) {
+                        Some(text) => {
+                            to_analyse.push((slots.len(), *seq as u64, text.clone()));
+                            slots.push(None);
+                        }
+                        None => slots.push(None),
+                    }
+                }
+                if !to_analyse.is_empty() {
+                    let tokenizer = tokenizer.clone();
+                    let analyzed = tokio::task::spawn_blocking(move || {
+                        to_analyse
+                            .into_iter()
+                            .map(|(slot, seq, text)| (slot, prepare_doc(seq, &text, &tokenizer)))
+                            .collect::<Vec<_>>()
+                    })
+                    .await
+                    .expect("text analysis must not fail the publish");
+                    for (slot, doc) in analyzed {
+                        if let Some(cell) = slots.get_mut(slot) {
+                            *cell = Some(doc);
+                        }
+                    }
+                }
+                let prepared: Vec<PreparedDoc> = slots.into_iter().flatten().collect();
+                if prepared.is_empty() {
+                    return;
+                }
+                // Phase 2, one lock acquisition for the run.
+                let capacity = self.memindex_capacity();
+                let mut index = shared.write().await;
+                if index.unsealed_segment().is_some_and(|held| held != segment) {
+                    // Crossed into the next `ROW_ID` segment: seal the old
+                    // rows in place. This happens once per 2^32 rows, so the
+                    // lock-held write costs nothing measurable.
+                    //
+                    // This is the one seal that writes with the index lock
+                    // held, so it must not take the directory's write gate -
+                    // that would invert the `gate -> index` order every other
+                    // writer uses (`crate::engine::text_index::dir_gate`). The
+                    // chunk it writes is named after its own tail's first row
+                    // id, and no concurrent merge or rebuild reaches that tail
+                    // before this seal: both hold the gate and only see the
+                    // tail once it is sealed.
+                    index.seal().await;
+                }
+                for doc in &prepared {
+                    index_delete_row(&mut index, doc.seq);
+                }
+                // `index_rows_prepared` takes the shared handle and locks
+                // per document: the spill it may run awaits its encode
+                // fan-out, so no guard of ours may be held across it.
+                drop(index);
+                index_rows_prepared(&shared, &prepared).await;
+                let mut index = shared.write().await;
+                // The rows are in the tail: the barrier can lift before the
+                // seal below, which is this writer's own and covers exactly
+                // the rows it just published. (Through the same guard - the
+                // ticket's `Drop` would re-enter the lock.)
+                index.finish_publish(first_row);
+                let seal = index.should_seal(capacity);
+                drop(index);
+                // The chunk above may already have been sealed inside the
+                // index, but the rows are unsealed from this loop's point of
+                // view until a dump publishes their chunk; recording them
+                // here is what lets the periodic loop find the table. A seal
+                // that just happened only makes the mark conservative.
+                self.note_unsealed(table, index_id, prepared.len() as u64);
+                if seal {
+                    // The segment is written with the lock released: the
+                    // tail moves to `TextIndex::inflight`, where queries keep
+                    // reading it, so nobody waits for the fsync.
+                    //
+                    // The chunk is only reachable through its catalog record,
+                    // so the file and the record are published together under
+                    // the directory's write gate: a build that loaded the
+                    // chunk list between the two would not see the chunk,
+                    // re-index its rows and write the same
+                    // `ft_{base_row_id}` name (`Engine::with_text_dir_gate`).
+                    Self::with_text_dir_gate(&shared, async {
+                        crate::engine::state::seal_text_index_gated(&shared).await;
+                        // Only this index's own chunks. The recorder is reached
+                        // under this index's gate, but a column-wide record
+                        // would drain a sibling index's `unrecorded` queue too:
+                        // that catalog write would then run under the wrong
+                        // gate, and the sibling could release its gate and be
+                        // rebuilt from a catalog missing a finished chunk.
+                        self.record_sealed_text_chunks_of_at(table, index_id, None)
+                            .await;
+                    })
+                    .await;
+                }
+                drop(ticket);
             }
         }
     }
@@ -3333,4 +3566,61 @@ fn decode_slot_values(types: &[String], slots: &[Option<Vec<u8>>]) -> Vec<Value>
                 .unwrap_or(Value::Null)
         })
         .collect()
+}
+
+#[cfg(test)]
+mod prepared_text_tests {
+    use super::*;
+
+    fn terms(word: &str) -> PreparedTerms {
+        (vec![(word.to_string(), 0u32, 0u16)], word.len() + 32)
+    }
+
+    /// Two indexes on one column each keep **their own** terms.
+    ///
+    /// This is the invariant the fan-out depends on: RAGFlow's `content` has
+    /// `rag-coarse` and `rag-fine` on the same column, and the two produce
+    /// different terms for the same text. Keying the batch by column alone made
+    /// the second index's `take` miss, so its documents were re-tokenised inside
+    /// the publish - correct, but on the critical path, and the regression that
+    /// took `ft3` from 37k back to 24k rows/s. Asserting it here keeps the key
+    /// honest without a timing test.
+    #[test]
+    fn two_indexes_on_one_column_keep_separate_terms() {
+        let mut batch = PreparedText {
+            seqs: vec![7],
+            columns: vec![
+                (
+                    PreparedText::column_key(1, "body"),
+                    vec![Some(terms("coarse"))],
+                ),
+                (
+                    PreparedText::column_key(2, "body"),
+                    vec![Some(terms("fine"))],
+                ),
+            ],
+        };
+        let mut first = batch.take_column("body", 1).expect("index 1 has terms");
+        assert_eq!(
+            first.take(1, "body", 7).expect("row is present").0[0].0,
+            "coarse"
+        );
+        // The second index still has its own copy after the first took its.
+        let mut second = batch.take_column("body", 2).expect("index 2 has terms");
+        assert_eq!(
+            second.take(2, "body", 7).expect("row is present").0[0].0,
+            "fine"
+        );
+    }
+
+    /// A column with no prepared entry yields `None`, so the caller tokenises.
+    #[test]
+    fn a_missing_column_has_no_entry() {
+        let mut batch = PreparedText {
+            seqs: vec![1],
+            columns: vec![(PreparedText::column_key(1, "body"), vec![Some(terms("x"))])],
+        };
+        assert!(batch.take_column("other", 1).is_none());
+        assert!(batch.take_column("body", 9).is_none());
+    }
 }
