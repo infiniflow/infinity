@@ -2109,10 +2109,15 @@ impl Engine {
         } else if meta.index_type.eq_ignore_ascii_case("BMP") {
             self.seal_sparse_index(&table, meta.id).await;
         } else if meta.index_type.eq_ignore_ascii_case("HNSW") {
-            if self.dump_hnsw_index(&table, &meta.name).await.is_ok() {
-                // The graph belongs to this index (the registry is keyed by
-                // index id), so its dump is what releases it.
-                self.release_hnsw_memory(&table, meta.id);
+            // The rewrites say which segments reached a chunk; the graphs of the
+            // rest must stay, or the rows only they hold are lost.
+            if let Ok((_, rewrites)) = self.write_hnsw_chunk(&table, &meta.name, true, false).await
+            {
+                let done: std::collections::HashSet<u32> =
+                    rewrites.iter().map(|r| r.segment).collect();
+                if !done.is_empty() {
+                    self.release_hnsw_memory(&table, meta.id, Some(&done));
+                }
             }
         } else if meta.index_type.eq_ignore_ascii_case("IVF") {
             // A `DumpIndex` seals the segment's memory tail, not a fresh
@@ -2208,19 +2213,37 @@ impl Engine {
         }
     }
 
-    /// Releases the memory graph an index's dump just sealed.
+    /// Releases the memory graphs an index's dump just sealed.
     ///
     /// Keyed by index id, so two HNSW indexes on one column own two graphs and
     /// the first dump cannot starve the second (`MemIndex` identity is
     /// `(index_id, segment)` in the reference).
-    pub(crate) fn release_hnsw_memory(&self, table: &str, index_id: u64) {
+    ///
+    /// `sealed` names the segments that reached a chunk file; `None` means the
+    /// caller rewrote every segment (`PopulateIndex(…, kCompact)` rebuilds the
+    /// graph before its dump). Clearing the whole index regardless was wrong: a
+    /// segment `write_hnsw_chunk` skipped - its graph was locked by a reader, or
+    /// its recorded chunk already looked like it covered the segment - kept its
+    /// rows nowhere else once this cleared it.
+    pub(crate) fn release_hnsw_memory(
+        &self,
+        table: &str,
+        index_id: u64,
+        sealed: Option<&std::collections::HashSet<u32>>,
+    ) {
         let key = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
         if let Some(e) = tables.get_mut(&key) {
-            // Every segment's graph of this index, not one: the key is
-            // `(index_id, segment)`.
-            e.hnsw_mem.retain(|(id, _), _| *id != index_id);
-            e.index_pending_bytes.insert(index_id, 0);
+            e.hnsw_mem.retain(|(id, seg), _| {
+                *id != index_id || sealed.is_some_and(|done| !done.contains(seg))
+            });
+            // The charge covers the index, so it may only zero once no graph of
+            // this index is left - which is the case whenever the dump sealed
+            // every segment that held rows.
+            let emptied = !e.hnsw_mem.keys().any(|(id, _)| *id == index_id);
+            if emptied || sealed.is_none() {
+                e.index_pending_bytes.insert(index_id, 0);
+            }
             e.hnsw_topup = true;
         }
     }
@@ -5448,7 +5471,9 @@ impl Engine {
             return;
         }
         let tkey = self.table_key(table);
-        let full: Vec<u64> = {
+        // `(index id, segment)` of the graphs that are over the bound. The
+        // segment is kept: what a dump may clear is decided per segment below.
+        let full: Vec<(u64, u32)> = {
             let tables = self.tables.lock().unwrap();
             tables
                 .get(&tkey)
@@ -5456,7 +5481,7 @@ impl Engine {
                     e.hnsw_mem
                         .iter()
                         .filter(|(_, m)| m.try_lock().map(|g| g.len() >= capacity).unwrap_or(false))
-                        .map(|((id, _), _)| *id)
+                        .map(|((id, seg), _)| (*id, *seg))
                         .collect()
                 })
                 .unwrap_or_default()
@@ -5469,18 +5494,42 @@ impl Engine {
         };
         let mut dumped = false;
         for im in indexes {
-            if !im.index_type.eq_ignore_ascii_case("HNSW") || !full.contains(&im.id) {
+            if !im.index_type.eq_ignore_ascii_case("HNSW")
+                || !full.iter().any(|(id, _)| *id == im.id)
+            {
                 continue;
             }
-            if self.dump_hnsw_index(&im.table, &im.name).await.is_ok() {
-                dumped = true;
+            // `write_hnsw_chunk`, not `dump_hnsw_index`: the rewrites say which
+            // segments actually reached a chunk file.
+            let Ok((_, rewrites)) = self
+                .write_hnsw_chunk(&im.table, &im.name, true, false)
+                .await
+            else {
+                continue;
+            };
+            let done: std::collections::HashSet<u32> = rewrites.iter().map(|r| r.segment).collect();
+            if done.is_empty() {
+                continue;
+            }
+            dumped = true;
+            // `index_pending_bytes` is the whole index's charge, so it may only
+            // drop to zero when every over-capacity segment made it into a chunk.
+            let all = full
+                .iter()
+                .filter(|(id, _)| *id == im.id)
+                .all(|(_, seg)| done.contains(seg));
+            // Only the segments the dump emptied into a chunk. Clearing the
+            // whole index was wrong: a segment `write_hnsw_chunk` skipped - its
+            // graph was locked by a reader (`try_lock`), or its recorded chunk
+            // already looked like it covered the segment - kept its rows nowhere
+            // else once this cleared it, and they stayed unanswerable
+            // (`ix_31: HNSW self-query 1168` missing on every retry, with
+            // `COUNT(*)` and `SUM(id)` exact).
+            self.release_hnsw_memory(table, im.id, Some(&done));
+            if all {
                 let mut tables = self.tables.lock().unwrap();
                 if let Some(e) = tables.get_mut(&tkey) {
-                    // Every segment's graph of this index: the dump emptied
-                    // them all into their own chunks.
-                    e.hnsw_mem.retain(|(id, _), _| *id != im.id);
                     e.index_pending_bytes.insert(im.id, 0);
-                    e.hnsw_topup = true;
                 }
             }
         }

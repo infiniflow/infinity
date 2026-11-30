@@ -6864,12 +6864,28 @@ impl Engine {
             .get_table_by_name(&table)?
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
         let index_id = self.index_position(&table, index_name)?;
-        let column = self
+        let index_meta = self
             .storage
             .catalog
             .index_by_name(&table, index_name)?
-            .map(|im| im.column)
             .ok_or_else(|| Error::NotFound(format!("index '{index_name}'")))?;
+        let column = index_meta.column.clone();
+        // One dump of this index at a time. `flush_lock` is taken for **reading**
+        // by every dump and deliberately lets a bulk FLUSH seal many indexes at
+        // once, so it does not exclude a checkpoint's `DumpMemIndex` from an
+        // insert's capacity dump on the same index: both read the one graph and
+        // write a chunk each, and `knn_scan::all_covered`'s label count then sees
+        // the same row twice, believes the index covers the table, and answers
+        // short (`ix_31: HNSW self-query 1168`).
+        let dump_gate = self
+            .storage
+            .hnsw_dump_locks
+            .lock()
+            .unwrap()
+            .entry((meta.id, index_meta.id))
+            .or_default()
+            .clone();
+        let _dump_held = dump_gate.lock().await;
         // A MULTIVECTOR holds several sub-vectors per row; the C++ mirror is a
         // single-vector graph, so there is nothing to write for it.
         if let Some(i) = meta.columns.iter().position(|c| c == &column) {

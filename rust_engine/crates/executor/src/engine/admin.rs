@@ -480,8 +480,11 @@ impl Engine {
                     let _ = self
                         .build_hnsw_index_of(table, &im.column, Some(im.id))
                         .await;
+                    // `build_hnsw_index_of` above rebuilt **every** segment's
+                    // graph, so this dump covers all of them and the whole
+                    // index may be released (`None` = all).
                     let _ = self.dump_hnsw_index(table, &im.name).await;
-                    self.release_hnsw_memory(table, im.id);
+                    self.release_hnsw_memory(table, im.id, None);
                 } else if im.index_type.eq_ignore_ascii_case("IVF") {
                     let _ = self.write_ivf_index(table, &im.name).await;
                     let key = self.table_key(table);

@@ -22149,4 +22149,66 @@ mod tests {
             "the skipped dump had nothing to seal, so the cycle was never reached"
         );
     }
+
+    /// Two dumps of one HNSW index must not run together.
+    ///
+    /// `flush_lock` is taken for **reading** by every dump so a bulk FLUSH can
+    /// seal many indexes at once, which leaves a checkpoint's `DumpMemIndex` and
+    /// an insert's capacity dump free to run on the same index. Both then read
+    /// the one memory graph and write a chunk each, so the same row is labelled
+    /// in two chunks - and `knn_scan::all_covered` decides coverage from the
+    /// label **count**, so the duplicates make the index look complete and the
+    /// query answers short instead of falling back to the exact scan (the soak
+    /// lane's `ix_31: HNSW self-query 1168`, missing on all four retries while
+    /// `COUNT(*)` and `SUM(id)` answered).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_hnsw_dumps_of_one_index_are_serialised() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE hd (id INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO hd VALUES (0, [0.0,1.0,2.0,3.0]);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX hd_i ON hd (v) USING HNSW WITH (metric='l2');")
+            .await
+            .unwrap();
+        let index_id = e
+            .index_ids_on_column_of_kind("hd", "v", &["HNSW"])
+            .into_iter()
+            .next()
+            .unwrap();
+        let table_id = e
+            .storage
+            .catalog
+            .get_table_by_name(&e.qualified_table("hd"))
+            .unwrap()
+            .unwrap()
+            .id;
+        let gate = e
+            .storage
+            .hnsw_dump_locks
+            .lock()
+            .unwrap()
+            .entry((table_id, index_id))
+            .or_default()
+            .clone();
+        // A checkpoint is dumping this index: the second dump must wait for it
+        // rather than read the same graph.
+        let held = gate.lock().await;
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            e.dump_hnsw_index("hd", "hd_i"),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "a second dump of the same index ran beside the first"
+        );
+        drop(held);
+        e.dump_hnsw_index("hd", "hd_i").await.unwrap();
+    }
 }

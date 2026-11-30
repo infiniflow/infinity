@@ -5299,6 +5299,16 @@ pub struct Storage {
     /// a bulk FLUSH has many independent indexes to seal, and serialising them
     /// behind one mutex made the wall time grow with the table count.
     pub(crate) flush_lock: tokio::sync::RwLock<()>,
+    /// One lock per `(table id, index id)`, held for the whole of a HNSW dump.
+    ///
+    /// `flush_lock`'s read half is what lets a bulk FLUSH seal many indexes at
+    /// once, and it deliberately does **not** exclude two dumps of the *same*
+    /// index: a checkpoint's `DumpMemIndex` and an insert's capacity dump could
+    /// both read one memory graph and write a chunk each, which leaves the same
+    /// row labelled in two chunks. `knn_scan::all_covered` decides coverage from
+    /// the label **count**, so duplicates inflate it, the index looks complete,
+    /// and the query answers short instead of falling back to the exact scan.
+    pub(crate) hnsw_dump_locks: Mutex<HashMap<(u64, u64), Arc<tokio::sync::Mutex<()>>>>,
     /// The lifecycle mode (`Storage::current_storage_mode_`).
     pub(crate) mode: Mutex<StorageMode>,
 }
