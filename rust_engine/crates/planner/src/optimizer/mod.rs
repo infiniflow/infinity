@@ -505,6 +505,7 @@ mod tests {
             &[],
             Some(10),
             None,
+            false,
         )
         .unwrap();
         let optimized = normalize(plan);

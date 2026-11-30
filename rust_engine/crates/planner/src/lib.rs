@@ -1036,12 +1036,14 @@ pub fn plan_select(
     order_by: &[OrderKey],
     limit: Option<u64>,
     offset: Option<u64>,
+    distinct: bool,
 ) -> Result<LogicalPlan> {
     // C++ `BindSelect` opens a root bind context and registers one table
     // binding per FROM/JOIN entry before any expression is bound.
     let context = BindContext::from_tables(tables);
     plan_select_bound(
         &context, items, tables, join, where_pred, group_by, having, order_by, limit, offset,
+        distinct,
     )
 }
 
@@ -1058,6 +1060,7 @@ pub(crate) fn plan_select_bound(
     order_by: &[OrderKey],
     limit: Option<u64>,
     offset: Option<u64>,
+    distinct: bool,
 ) -> Result<LogicalPlan> {
     // Nested queries reach the planner as `EXISTS`/`SUBQUERY` pseudo-functions
     // carrying SQL text. The planner has no storage engine, so it cannot
@@ -1359,6 +1362,28 @@ pub(crate) fn plan_select_bound(
         out_names = names;
     }
 
+    // `SELECT DISTINCT` with an ORDER BY: the reference plans
+    // `AGGREGATE(DISTINCT) -> SORT/TOP -> PROJECT` (`bound_select_statement_impl.cpp:821-841`),
+    // so DISTINCT sits **below** the sort and the limit. Applying it after the
+    // whole plan (the executor used to do that) let `LIMIT 2` truncate before
+    // the duplicates were removed, so the query returned one row instead of
+    // two.
+    if distinct && !has_agg && !is_star && !order_by.is_empty() {
+        // Only the **visible** columns decide identity; an ORDER BY column
+        // carried as a hidden trailing column must not split a group.
+        let width = hidden_order.as_ref().map_or(out_names.len(), |(v, _)| *v);
+        let keys: Vec<Expr> = (0..width).map(Expr::Column).collect();
+        plan = LogicalPlan::Aggregate {
+            input: Box::new(plan),
+            group_keys: keys,
+            group_names: out_names[..width].to_vec(),
+            aggs: Vec::new(),
+        };
+        // The aggregate emits exactly the visible columns, so the hidden ORDER
+        // BY column is gone; a later ORDER BY references only visible names.
+        out_names.truncate(width);
+    }
+
     if !order_by.is_empty() {
         let keys: Vec<(Expr, bool)> = order_by
             .iter()
@@ -1435,6 +1460,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1468,6 +1494,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -1495,6 +1522,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -1517,6 +1545,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -1539,6 +1568,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -1565,6 +1595,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
             )
             .unwrap();
             let exprs = match p {
@@ -1595,7 +1626,19 @@ mod tests {
                 distinct: false,
             }),
         ];
-        let p = plan_select(&items, &tables(), None, None, &[], None, &[], None, None).unwrap();
+        let p = plan_select(
+            &items,
+            &tables(),
+            None,
+            None,
+            &[],
+            None,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         // the select list is always projected over the aggregate output
         let inner = match p {
             LogicalPlan::Projection { input, .. } => *input,
@@ -1635,6 +1678,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap();
         match p {
@@ -1669,6 +1713,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap();
         match p {
@@ -1703,6 +1748,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap();
         match p {
@@ -1740,7 +1786,8 @@ mod tests {
             None,
             &[],
             None,
-            None
+            None,
+            false,
         )
         .is_err());
         let dup = vec![
@@ -1756,7 +1803,8 @@ mod tests {
             None,
             &[],
             None,
-            None
+            None,
+            false,
         )
         .is_err());
     }

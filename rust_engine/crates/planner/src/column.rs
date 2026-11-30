@@ -849,6 +849,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap();
         let pruned = ColumnPruner::prune(plan).unwrap();

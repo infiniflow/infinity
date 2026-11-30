@@ -82,6 +82,7 @@ impl QueryBinder {
 
     /// C++ `BindSelect`: binds a parsed `SELECT`.
     #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments)]
     pub fn bind_select(
         &self,
         items: &[SelectItem],
@@ -93,6 +94,7 @@ impl QueryBinder {
         order_by: &[OrderKey],
         limit: Option<u64>,
         offset: Option<u64>,
+        distinct: bool,
     ) -> Result<BoundSelectStatement> {
         // Step 1 of `BindSelect`: the root bind context, with one table binding
         // per FROM/JOIN entry. Every column of the statement is then resolved
@@ -101,6 +103,7 @@ impl QueryBinder {
         let context = BindContext::from_tables(tables);
         let plan = crate::plan_select_bound(
             &context, items, tables, join, where_pred, group_by, having, order_by, limit, offset,
+            distinct,
         )?;
         Ok(BoundSelectStatement::new(plan))
     }
@@ -543,6 +546,7 @@ mod tests {
                 &[],
                 Some(10),
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(bound.output_names, vec!["id".to_string()]);
@@ -619,6 +623,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(bound.output_names, vec!["name".to_string()]);
@@ -647,6 +652,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(
@@ -668,6 +674,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
             )
             .unwrap_err();
         assert!(
@@ -687,6 +694,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
             )
             .is_ok());
     }
