@@ -1547,9 +1547,8 @@ impl Engine {
             }
         }
         let mut dump_txn = self.txn.begin();
-        // `NewTxn::DumpMemIndex`: two dumps never run together (the reference
-        // calls it unrecoverable), and an update on the same segment conflicts
-        // with it.
+        // Conflict with a competing dump of this index; other indexes publish
+        // independent chunks and WAL commands.
         dump_txn.set_op(TxnOp::DumpMemIndex {
             table: table.to_string(),
             index: index.to_string(),
