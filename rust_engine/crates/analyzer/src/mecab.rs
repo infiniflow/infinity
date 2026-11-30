@@ -822,7 +822,14 @@ impl MecabEngine {
             while end < bytes.len() && (bytes[end] & 0xc0) == 0x80 {
                 end -= 1;
             }
-            morphemes.extend(self.tokenize_one(&bytes[start..end]));
+            // `tokenize_one` reports each morpheme's offset **within the slice**
+            // it was handed; rebase it onto the whole input, or every morpheme
+            // of the second and later chunks points into the first one (the
+            // caller slices the original text with it).
+            for mut morpheme in self.tokenize_one(&bytes[start..end]) {
+                morpheme.start += start;
+                morphemes.push(morpheme);
+            }
             start = end;
         }
         morphemes
