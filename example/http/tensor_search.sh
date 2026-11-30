@@ -2,10 +2,21 @@
 
 ## Define base URL and database name
 BASE_URL="http://127.0.0.1:23820"
-DATABASE_NAME="default_db"
+DATABASE_NAME="example_db"
 TABLE_NAME="my_table"
 
-## Drop table 'my_table' if it exists
+## The example works in a database of its own: the DELETE below targets a table
+# named `my_table`, and running that against `default_db` would delete a user's
+# table that happens to share the name.
+echo -e '-- Create example_db if it does not exist'
+curl --request POST \
+     --url http://localhost:23820/databases/example_db \
+     --header 'accept: application/json' \
+     --header 'content-type: application/json' \
+     --data '{"create_option": "ignore_if_exists"}'
+echo ""
+
+# Drop table 'my_table' if it exists
 echo -e '-- Drop table my_table if exists'
 curl --request DELETE \
      --url "${BASE_URL}/databases/${DATABASE_NAME}/tables/${TABLE_NAME}" \
@@ -78,6 +89,15 @@ curl --request GET \
              }
          ]
      }'
+echo ""
+
+# Leave the server as it was found: drop the example database and its table.
+echo -e '\n-- Drop example_db'
+curl --request DELETE \
+     --url http://localhost:23820/databases/example_db \
+     --header 'accept: application/json' \
+     --header 'content-type: application/json' \
+     --data '{"drop_option": "ignore_if_not_exists"}'
 echo ""
 
 echo -e '\n-- Test done'

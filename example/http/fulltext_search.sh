@@ -12,10 +12,21 @@
 ## See the License for the specific language governing permissions and
 ## limitations under the License.
 
+# The example works in a database of its own: the DELETE below targets a table
+# named `my_table`, and running that against `default_db` would delete a user's
+# table that happens to share the name.
+echo -e '-- Create example_db if it does not exist'
+curl --request POST \
+     --url http://localhost:23820/databases/example_db \
+     --header 'accept: application/json' \
+     --header 'content-type: application/json' \
+     --data '{"create_option": "ignore_if_exists"}'
+echo ""
+
 ## Drop table 'my_table' if it already exists
 echo -e '-- Drop table my_table if exists'
 curl --request DELETE \
-     --url http://localhost:23820/databases/default_db/tables/my_table \
+     --url http://localhost:23820/databases/example_db/tables/my_table \
      --header 'accept: application/json' \
      --header 'content-type: application/json' \
      --data '{"drop_option": "ignore_if_not_exists"}'
@@ -23,7 +34,7 @@ curl --request DELETE \
 ## Create table 'my_table'
 echo -e '\n-- Create table my_table'
 curl --request POST \
-     --url http://localhost:23820/databases/default_db/tables/my_table \
+     --url http://localhost:23820/databases/example_db/tables/my_table \
      --header 'accept: application/json' \
      --header 'content-type: application/json' \
      --data '{
@@ -38,7 +49,7 @@ curl --request POST \
 ## Insert 3 rows into 'my_table'
 echo -e '\n-- Insert 3 rows into my_table'
 curl --request POST \
-     --url http://localhost:23820/databases/default_db/tables/my_table/docs \
+     --url http://localhost:23820/databases/example_db/tables/my_table/docs \
      --header 'accept: application/json' \
      --header 'content-type: application/json' \
      --data '[
@@ -51,7 +62,7 @@ curl --request POST \
 ## Create fulltext index on 'body' column
 echo -e '\n-- Create fulltext index on body column'
 curl --request POST \
-     --url http://localhost:23820/databases/default_db/tables/my_table/indexes/my_index \
+     --url http://localhost:23820/databases/example_db/tables/my_table/indexes/my_index \
      --header 'accept: application/json' \
      --header 'content-type: application/json' \
      --data '{
@@ -80,7 +91,7 @@ for question in "${questions[@]}"; do
     # for JSON or the server answers `{"error":"bad json"}`.
     escaped=${question//\"/\\\"}
     curl --silent --request GET \
-         --url http://localhost:23820/databases/default_db/tables/my_table/docs \
+         --url http://localhost:23820/databases/example_db/tables/my_table/docs \
          --header 'accept: application/json' \
          --header 'content-type: application/json' \
          --data "$(printf '{
@@ -97,5 +108,14 @@ for question in "${questions[@]}"; do
          }' "$escaped")"
     echo
 done
+
+# Leave the server as it was found: drop the example database and its table.
+echo -e '\n-- Drop example_db'
+curl --request DELETE \
+     --url http://localhost:23820/databases/example_db \
+     --header 'accept: application/json' \
+     --header 'content-type: application/json' \
+     --data '{"drop_option": "ignore_if_not_exists"}'
+echo ""
 
 echo -e "\n-- Test done"
