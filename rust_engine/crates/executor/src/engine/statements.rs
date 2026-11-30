@@ -3095,11 +3095,24 @@ impl Engine {
                 offset_expr,
                 search,
                 distinct,
+                cross_tables,
                 ..
             } = stmt
             else {
                 return Err(Error::Invalid("run_select requires a SELECT".into()));
             };
+            // `FROM a, b` used to be dropped here: only `from` was planned, so
+            // the query silently answered from the first table (and
+            // `FROM a, no_such_table` did not even report the missing table).
+            // The reference builds a cross product; until this engine does,
+            // reject the statement instead of answering a different question.
+            if !cross_tables.is_empty() {
+                return Err(Error::Invalid(format!(
+                    "cross join in FROM ({}, {}) is not supported",
+                    from.clone().unwrap_or_default(),
+                    cross_tables.join(", ")
+                )));
+            }
             // A non-literal LIMIT/OFFSET is evaluated here, before the fast paths
             // below inspect the resolved values.
             let limit_value: Option<u64> = match (limit, limit_expr) {
@@ -10502,6 +10515,16 @@ impl Engine {
                 ExprAst::Column(_) => Err(Error::Invalid(
                     "filter requires a boolean expression".into(),
                 )),
+                // A boolean-valued literal is a predicate on its own:
+                // `WHERE TRUE`, and the NULL that `NULL OR a = 1` puts on the
+                // left of a connective. NULL means UNKNOWN, which the
+                // evaluation already turns into "row does not match".
+                ExprAst::Literal(parser::Literal::Null) => Ok(()),
+                ExprAst::Literal(parser::Literal::Str(s))
+                    if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") =>
+                {
+                    Ok(())
+                }
                 // A function call may yield a boolean (CONTAINS, FILTER_TEXT…);
                 // its own validation applies. The numeric pseudo-columns do not.
                 ExprAst::Func { name, .. }

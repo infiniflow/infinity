@@ -22328,4 +22328,75 @@ mod tests {
             .collect();
         assert_eq!(groups, vec![2], "only c1=2 has three rows");
     }
+
+    /// A boolean literal is a predicate on its own.
+    ///
+    /// `comparison_from` wraps a term with no comparison operator in
+    /// `IsTrue(expr)`, and the validator then demanded a boolean **column**,
+    /// so `WHERE TRUE` and the NULL on the left of `NULL OR a = 1` were both
+    /// rejected. NULL is UNKNOWN, which the evaluator already treats as "does
+    /// not match".
+    #[tokio::test]
+    async fn a_boolean_literal_is_a_valid_where_term() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE bool_t (a INT);").await.unwrap();
+        e.execute("INSERT INTO bool_t VALUES (1), (2);")
+            .await
+            .unwrap();
+
+        let count = async |sql: &str| -> usize {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows().len()
+        };
+        assert_eq!(count("SELECT a FROM bool_t WHERE TRUE;").await, 2);
+        assert_eq!(count("SELECT a FROM bool_t WHERE FALSE;").await, 0);
+        // NULL is UNKNOWN: the OR falls back to the other term.
+        assert_eq!(count("SELECT a FROM bool_t WHERE NULL OR a = 1;").await, 1);
+    }
+
+    /// `FROM a, b` must not silently answer from `a` alone.
+    ///
+    /// The parser recorded the extra tables in `cross_tables` and the executor
+    /// destructured them away with `..`, so `SELECT count(*) FROM a, b` returned
+    /// `a`'s row count and `FROM a, no_such_table` did not even report the
+    /// missing table. The reference builds a cross product; until this engine
+    /// does, the statement is rejected rather than answered differently.
+    #[tokio::test]
+    async fn a_comma_join_is_rejected_instead_of_dropping_a_table() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cj_a (x INT);").await.unwrap();
+        e.execute("CREATE TABLE cj_b (y INT);").await.unwrap();
+        e.execute("INSERT INTO cj_a VALUES (1), (2), (3);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO cj_b VALUES (10), (20);")
+            .await
+            .unwrap();
+
+        for sql in [
+            "SELECT count(*) FROM cj_a, cj_b;",
+            "SELECT * FROM cj_a, cj_b;",
+        ] {
+            let err = e
+                .execute(sql)
+                .await
+                .expect_err("a comma join must not be answered from one table");
+            assert!(
+                err.to_string().contains("cross join"),
+                "{sql}: unexpected error {err}"
+            );
+        }
+    }
 }

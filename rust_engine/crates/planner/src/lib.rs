@@ -394,6 +394,17 @@ fn predicate_expr_in(pred: &Predicate, scope: &ColumnScope<'_>) -> Result<Expr> 
             *op,
             Box::new(compile_expr_in(r, scope)?),
         ),
+        // `TRUE`/`FALSE` are parsed as their text form (the literal enum has no
+        // boolean), so a bare one has to become a real boolean here; otherwise
+        // `WHERE TRUE` evaluates as a non-empty string and selects nothing.
+        // NULL is UNKNOWN, which the evaluator already turns into "no match".
+        Predicate::IsTrue(ExprAst::Literal(Literal::Str(s))) if s.eq_ignore_ascii_case("true") => {
+            Expr::Literal(Value::Bool(true))
+        }
+        Predicate::IsTrue(ExprAst::Literal(Literal::Str(s))) if s.eq_ignore_ascii_case("false") => {
+            Expr::Literal(Value::Bool(false))
+        }
+        Predicate::IsTrue(ExprAst::Literal(Literal::Null)) => Expr::Literal(Value::Null),
         Predicate::IsTrue(e) => compile_expr_in(e, scope)?,
         Predicate::IsNull(e, neg) => Expr::IsNull(Box::new(compile_expr_in(e, scope)?), *neg),
         Predicate::Like(a, pat, esc, neg) => Expr::Like(
