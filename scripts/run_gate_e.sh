@@ -17,9 +17,23 @@ cd "$ROOT"
 
 ROWS=${ROWS:-20000}
 PORT=${PORT:-23917}
-WORK=${WORK:-/tmp/gate_e}
+# Scratch lives inside the checkout (AGENTS.md §4): a run must not write to
+# /tmp, which shares a filesystem with the system and whose pages a memory
+# measurement cannot separate from the process's own.
+WORK=${WORK:-$ROOT/.scratch/gate_e}
 BIN="$ROOT/rust_engine/target/release/infinity"
 PY=${PY:-$ROOT/.venv/bin/python}
+
+# `WORK` is `rm -rf`ed below, so require an explicit path under `.scratch/`
+# before touching it: an exported WORK=/ or WORK=$HOME would otherwise delete
+# it wholesale.
+case "$WORK" in
+    "$ROOT/.scratch/"*|"$ROOT"/.scratch/*) ;;
+    *)
+        echo "WORK must be under $ROOT/.scratch, got: $WORK" >&2
+        exit 1
+        ;;
+esac
 
 mkdir -p "$WORK"
 rm -rf "$WORK/data" "$WORK/baseline.log" "$WORK/latest.log"
