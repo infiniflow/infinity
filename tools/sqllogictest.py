@@ -155,8 +155,10 @@ if __name__ == "__main__":
     parser.add_argument("--loop", type=int, required=False, default=1)
     parser.add_argument("-d", "--data", type=str, default=data_dir, dest="data")
     parser.add_argument("-c", "--copy", type=str, default=copy_dir, dest="copy")
+    # `type=bool` makes every non-empty string true, so `-jc=0` still enabled
+    # the flag; `store_true` is the only spelling that means what it says.
     parser.add_argument(
-        "-jc", "--just_copy", type=bool, default=False, dest="just_copy_all_data"
+        "-jc", "--just_copy", action="store_true", dest="just_copy_all_data"
     )
 
     args = parser.parse_args()
@@ -203,7 +205,7 @@ if __name__ == "__main__":
     os.makedirs("/var/infinity/test_data/tmp")
 
     print("Start copying data...")
-    if args.just_copy_all_data is True:
+    if args.just_copy_all_data:
         copy_all(args.data, args.copy)
     else:
         copy_all(args.data, args.copy)

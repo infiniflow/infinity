@@ -101,6 +101,30 @@ pub(crate) async fn trigger_loop(
 /// step with each other and with the reference's one-second trigger.
 const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 
+/// Seconds from a config value.
+///
+/// The map is seeded from `Config::config_values`, which renders intervals as
+/// `"120s"` / `"1m"` (the spelling the file accepts), while `SET CONFIG`
+/// stores whatever the client sent. A bare `parse::<u64>()` therefore failed on
+/// every seeded value and the chain silently fell back to its `default` - which
+/// for `compact_interval` is `0`, i.e. compaction off, while `SHOW CONFIGS`
+/// reported the 120 s it could not parse.
+pub(crate) fn interval_secs(value: &str) -> Option<u64> {
+    let value = value.trim();
+    let (digits, unit) = match value.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((at, _)) => value.split_at(at),
+        None => (value, ""),
+    };
+    let n: u64 = digits.parse().ok()?;
+    let secs = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "s" | "sec" | "secs" | "second" | "seconds" => n,
+        "m" | "min" | "mins" | "minute" | "minutes" => n.checked_mul(60)?,
+        "h" | "hour" | "hours" => n.checked_mul(3600)?,
+        _ => return None,
+    };
+    Some(secs)
+}
+
 /// The interval for `key`, from the live config (which a `SET` can change) or
 /// the value resolved at start-up.
 fn chain_interval(engine: &Engine, key: &str, default: std::time::Duration) -> std::time::Duration {
@@ -110,7 +134,7 @@ fn chain_interval(engine: &Engine, key: &str, default: std::time::Duration) -> s
         .lock()
         .unwrap()
         .get(key)
-        .and_then(|value| value.parse().ok())
+        .and_then(interval_secs)
         .map_or(default, std::time::Duration::from_secs)
 }
 
@@ -234,5 +258,27 @@ async fn index_chain(
         }
         drop(engine);
         tokio::time::sleep(TICK).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::interval_secs;
+
+    /// The config map is seeded from `Config::config_values`, which renders
+    /// intervals with a unit suffix; `SET CONFIG` may store a bare number.
+    /// Both spellings must resolve, or the chain quietly runs with its own
+    /// default (compaction's is "off") while `SHOW CONFIGS` reports the value
+    /// it failed to parse.
+    #[test]
+    fn config_intervals_are_read_in_both_spellings() {
+        assert_eq!(interval_secs("120s"), Some(120));
+        assert_eq!(interval_secs("120"), Some(120));
+        assert_eq!(interval_secs("2m"), Some(120));
+        assert_eq!(interval_secs("1h"), Some(3600));
+        assert_eq!(interval_secs(" 30 "), Some(30));
+        assert_eq!(interval_secs("0s"), Some(0));
+        assert_eq!(interval_secs("off"), None);
+        assert_eq!(interval_secs(""), None);
     }
 }
