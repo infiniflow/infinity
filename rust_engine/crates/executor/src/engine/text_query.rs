@@ -213,6 +213,86 @@ impl RankFeatureScores {
     }
 }
 
+/// Stream a flat, field-expanded OR through block-max WAND. Resolve the share
+/// before removing leaves with empty postings: they still count in the query.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn flat_or_hits(
+    tree: &QueryNode,
+    indexes: &HashMap<String, SharedTextIndex>,
+    msm: &str,
+    topn: usize,
+    dead: &common::RowBitmap,
+    allowed: Option<&crate::engine::wand::DocFilter>,
+    threshold: Option<f64>,
+    bm25: (f64, f64),
+    delta: f64,
+    naive_scan: bool,
+) -> Option<Vec<(u64, f64)>> {
+    use crate::engine::wand::{BlockMaxWandIterator, Bm25Ranker, WandMode};
+    use crate::{WandField, WandStream, WandUnit};
+
+    let QueryNode::Or(leaves) = tree.clone().optimize().ok()? else {
+        return None;
+    };
+    let minimum = super::state::minimum_should_match(msm, leaves.len());
+    let mut groups = Vec::new();
+    let mut positions = HashMap::new();
+    for leaf in &leaves {
+        let QueryNode::Term(term) = leaf else {
+            return None;
+        };
+        let i = *positions.entry(&term.column).or_insert_with(|| {
+            groups.push((&term.column, Vec::new()));
+            groups.len() - 1
+        });
+        groups[i].1.push(term);
+    }
+    let mut guards = Vec::with_capacity(groups.len());
+    for (column, _) in &groups {
+        guards.push(indexes.get(*column)?.read().await);
+    }
+    let ranker = Bm25Ranker::with_params(bm25.0 as f32, bm25.1 as f32, delta as f32);
+    let fields = groups
+        .into_iter()
+        .zip(&guards)
+        .map(|((_, terms), text)| {
+            let n_docs = text.total_docs();
+            let units = terms
+                .into_iter()
+                .map(|term| WandUnit {
+                    stream: WandStream::Term(text.term_stream(&term.term)),
+                    weight: term.boost,
+                    idf: ranker.idf(n_docs.max(1) as f32, text.term_df(&term.term).max(1) as f32),
+                    delta: None,
+                })
+                .collect();
+            WandField {
+                n_docs,
+                total_len: text.corpus_len(),
+                units,
+            }
+        })
+        .collect();
+    let mut iter =
+        BlockMaxWandIterator::new(fields, topn, dead, delta as f32, minimum, WandMode::Bm25)
+            .with_field_clauses()
+            .with_bm25_params(ranker.k1, ranker.b);
+    if let Some(filter) = allowed {
+        iter = iter.with_filter(filter);
+    }
+    if naive_scan {
+        iter = iter.with_naive();
+    }
+    if let Some(threshold) = threshold {
+        iter = iter.with_threshold(threshold as f32);
+    }
+    let mut hits = iter.run();
+    if let Some(threshold) = threshold {
+        hits.retain(|(_, score)| *score > f64::from(threshold as f32));
+    }
+    Some(hits)
+}
+
 /// Runs a parsed query tree and returns the top `topn` `(row, score)` pairs,
 /// ordered by score descending and row ascending (the reference's
 /// `ScoreResultHeap` order).

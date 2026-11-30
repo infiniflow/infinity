@@ -273,6 +273,23 @@ impl QueryNode {
                     let optimized = QueryNode::And(and_children).optimize_multi()?;
                     Ok(QueryNode::Not(vec![optimized]))
                 } else if not_list.is_empty() {
+                    // The same field-qualified term can appear in several field
+                    // expansions. It contributes its combined boost but only
+                    // one optional clause (OrQueryNode's duplicate-term merge).
+                    let mut unique = Vec::with_capacity(or_list.len());
+                    let mut positions = std::collections::HashMap::new();
+                    for child in or_list {
+                        if let QueryNode::Term(term) = &child {
+                            let key = (term.column.clone(), term.term.clone());
+                            let pos = *positions.entry(key).or_insert(unique.len());
+                            if let Some(QueryNode::Term(first)) = unique.get_mut(pos) {
+                                first.boost += term.boost;
+                                continue;
+                            }
+                        }
+                        unique.push(child);
+                    }
+                    let mut or_list = unique;
                     if or_list.len() == 1 {
                         Ok(or_list.pop().expect("length checked"))
                     } else {

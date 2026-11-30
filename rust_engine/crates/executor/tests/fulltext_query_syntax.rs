@@ -84,6 +84,85 @@ fn sorted_ids(result: &[QueryResult]) -> Vec<i64> {
 }
 
 #[tokio::test]
+async fn multi_field_minimum_should_match_counts_field_clauses() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    engine
+        .execute("CREATE TABLE m (id INTEGER, f1 VARCHAR, f2 VARCHAR, f3 VARCHAR);")
+        .await
+        .unwrap();
+    for field in ["f1", "f2", "f3"] {
+        engine
+            .execute(&format!(
+                "CREATE INDEX idx_{field} ON m ({field}) USING FULLTEXT;"
+            ))
+            .await
+            .unwrap();
+    }
+    let terms = "alpha bravo charlie delta echo foxtrot golf hotel";
+    engine
+        .execute(&format!(
+            "INSERT INTO m VALUES
+        (1,'alpha bravo','',''), (2,'alpha bravo charlie delta echo foxtrot golf','',''),
+        (3,'{terms}','',''), (4,'alpha','bravo','charlie'), (5,'alpha','alpha','alpha'),
+        (6,'alpha bravo charlie delta echo foxtrot','',''), (7,'zulu','zulu','zulu'),
+        (8,'{terms}','{terms}','{terms}');"
+        ))
+        .await
+        .unwrap();
+    for field in ["f1", "f2", "f3"] {
+        engine
+            .dump_index_transaction("m", &format!("idx_{field}"))
+            .await
+            .unwrap();
+    }
+    let explicit_or = format!(
+        "({})",
+        terms.split_whitespace().collect::<Vec<_>>().join(" OR ")
+    );
+    for query in [terms, &explicit_or] {
+        for (msm, expected) in [
+            ("30%", vec![2, 3, 8]),
+            ("100%", vec![8]),
+            ("2", vec![1, 2, 3, 4, 5, 6, 8]),
+        ] {
+            for algo in ["bmw", "false"] {
+                let sql = format!(
+                    "SELECT id FROM m SEARCH MATCH TEXT ('f1^3,f2,f3','{query}',\
+                    'topn=100;minimum_should_match={msm};block_max={algo}');"
+                );
+                assert_eq!(
+                    sorted_ids(&engine.execute(&sql).await.unwrap()),
+                    expected,
+                    "{sql}"
+                );
+            }
+        }
+    }
+    let qualified = engine
+        .execute(
+            "SELECT id FROM m SEARCH MATCH TEXT ('f1,f2,f3',
+        '(f1:alpha OR f2:bravo OR f3:charlie)', 'topn=100;minimum_should_match=2');",
+        )
+        .await
+        .unwrap();
+    assert_eq!(sorted_ids(&qualified), vec![4, 8]);
+    // Qualifying all eight terms to f1 asks for 30% of eight, not of 24.
+    let one_field = terms
+        .split_whitespace()
+        .map(|t| format!("f1:{t}"))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let sql = format!("SELECT id FROM m SEARCH MATCH TEXT ('','{one_field}','topn=100;minimum_should_match=30%');");
+    assert_eq!(
+        sorted_ids(&engine.execute(&sql).await.unwrap()),
+        vec![1, 2, 3, 6, 8]
+    );
+}
+
+#[tokio::test]
 async fn zero_minimum_should_match_is_accepted_with_query_syntax() {
     let (_dir, engine) = engine_with_rows().await;
     let result = engine

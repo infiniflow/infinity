@@ -537,6 +537,7 @@ pub(crate) struct BlockMaxWandIterator<'a> {
     filter: Option<&'a DocFilter>,
     k: usize,
     min_should: usize,
+    count_field_clauses: bool,
     mode: WandMode,
     ranker: Bm25Ranker,
     cursors: Vec<Cursor<'a>>,
@@ -693,6 +694,7 @@ impl<'a> BlockMaxWandIterator<'a> {
             filter: None,
             k,
             min_should,
+            count_field_clauses: mode == WandMode::Boolean,
             mode,
             ranker,
             cursors,
@@ -858,21 +860,21 @@ impl<'a> BlockMaxWandIterator<'a> {
         }
     }
 
-    /// How many query units the current candidate matched, in [`Self::offer`]'s
-    /// definition: distinct terms for BM25, `(field, term)` pairs for boolean.
-    #[cfg(test)]
+    /// Each cursor in an expanded OR represents a separate field clause.
+    pub fn with_field_clauses(mut self) -> Self {
+        self.count_field_clauses = true;
+        self
+    }
+
     fn matched_units(&self) -> usize {
-        match self.mode {
-            WandMode::Bm25 => {
-                let mut seen = HashSet::new();
-                for &entry in &self.order[..self.prefix_len] {
-                    let i = (entry & 0xffff_ffff) as usize;
-                    seen.insert(self.cursors[i].term);
-                }
-                seen.len()
-            }
-            WandMode::Boolean => self.prefix_len,
+        if self.count_field_clauses || self.min_should <= 1 {
+            return self.prefix_len;
         }
+        self.order[..self.prefix_len]
+            .iter()
+            .map(|entry| self.cursors[(*entry & 0xffff_ffff) as usize].term)
+            .collect::<HashSet<_>>()
+            .len()
     }
 
     /// The document and exact score `step` stopped on.
@@ -1031,20 +1033,7 @@ impl<'a> BlockMaxWandIterator<'a> {
     /// Keeps the candidate if it survives minimum_should_match, the tombstone
     /// filter and the k-th score (ties broken by the smaller doc id).
     fn offer(&mut self, doc_id: u64, score: f64) {
-        // minimum_should_match: BM25 counts distinct query units across fields;
-        // boolean counts every (field, term) match.
-        let matched = match self.mode {
-            WandMode::Bm25 => {
-                let mut seen = HashSet::new();
-                for &entry in &self.order[..self.prefix_len] {
-                    let i = (entry & 0xffff_ffff) as usize;
-                    seen.insert(self.cursors[i].term);
-                }
-                seen.len()
-            }
-            WandMode::Boolean => self.prefix_len,
-        };
-        if matched < self.min_should.max(1) || self.dead.contains(doc_id) {
+        if self.matched_units() < self.min_should.max(1) || self.dead.contains(doc_id) {
             return;
         }
         let better = if self.best.len() < self.k {

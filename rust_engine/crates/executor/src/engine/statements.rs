@@ -8835,66 +8835,6 @@ impl Engine {
                 None => return Ok((Vec::new(), hidden.to_vec())),
             }
         }
-        // `whitespace`/`keyword` split only on whitespace (so `2023-01-01` stays
-        // one token); `whitespace-<chars>` splits **only** on the listed
-        // delimiters (the C++ `WhitespaceAnalyzer` does not also split on
-        // whitespace — see `whitespace_analyzer_impl.cpp`); a column indexed
-        // with a real analyzer (`ik`, `rag-chinese`, `ngram`, …) tokenises with
-        // that analyzer; anything else uses the standard tokenizer.
-        let tokenizer: TextTokenizer = match_columns(&m.column)
-            .iter()
-            .map(|c| self.index_tokenizer(table, c))
-            .find(|tok| tok.delims.is_some() || tok.analyzer.is_some())
-            .unwrap_or_default();
-        // One unit per quoted phrase / bare word. The analyzer decides what a
-        // `"a b"` group tokenises to, so quotes are stripped first.
-        let units: Vec<(bool, Vec<String>, f64, u32)> = query_units(&query)
-            .into_iter()
-            .map(|(phrase, text, boost, slop)| {
-                (phrase, tokenize_text(&text, &tokenizer), boost, slop)
-            })
-            .filter(|(_, toks, _, _)| !toks.is_empty())
-            .collect();
-        // One entry per matched column: `(schema index, field boost, tokeniser)`.
-        // `similarity=boolean` scores each field on its own, so a `keyword`
-        // column next to a `standard` one must not share the other's analyzer.
-        let field_specs: Vec<(usize, f64, TextTokenizer)> = m
-            .column
-            .split(',')
-            .filter_map(|spec| {
-                let name = spec
-                    .split('^')
-                    .next()
-                    .unwrap_or(spec)
-                    .split('@')
-                    .next()
-                    .unwrap_or(spec)
-                    .trim();
-                let boost = spec
-                    .split('^')
-                    .nth(1)
-                    .and_then(|v| v.trim().parse::<f64>().ok())
-                    .unwrap_or(1.0);
-                let ci = schema.iter().position(|s| s == name)?;
-                Some((ci, boost, self.index_tokenizer(table, name)))
-            })
-            .collect();
-        let terms: Vec<String> = units
-            .iter()
-            .flat_map(|(_, u, _, _)| u.iter().cloned())
-            .collect();
-        if terms.is_empty() {
-            return Ok((Vec::new(), hidden.to_vec()));
-        }
-        let min_should = params
-            .split(';')
-            .filter_map(|p| p.split_once('='))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case("minimum_should_match"))
-            .map(|(_, v)| minimum_should_match(v.trim(), terms.len()))
-            .unwrap_or(1);
-        // With `operator=and`, each OR-separated group is a clause: a run of
-        // several words must appear as a phrase (iresearch's `AndQuery`).
-        let min_should = if require_all { units.len() } else { min_should };
         let topn = parse_topn_param(&params).or(topn_positional).unwrap_or(10);
         // `block_max=…`: the reference's `EarlyTermAlgo` switch
         // (`bound_select_statement_impl.cpp:168-183`). The port has one block-max
@@ -8954,7 +8894,14 @@ impl Engine {
         // (`bound_select_statement_impl.cpp:200-210`), so the query string is
         // analysed into terms instead of being parsed. `TO BE OR NOT` with
         // `operator=and` is four ANDed terms, not a boolean expression.
-        if !has_operator_opt && super::text_query::has_query_syntax(&query) {
+        let msm_spec = super::state::search_option(&params, "minimum_should_match");
+        // Parse once per field with its own analyzer. Both the percentage and
+        // the matching clauses must refer to the same expanded query tree.
+        let multi_field_msm = !boolean && cols.len() > 1 && msm_spec.is_some();
+        if query.trim().is_empty() {
+            return Ok((Vec::new(), hidden.to_vec()));
+        }
+        if multi_field_msm || (!has_operator_opt && super::text_query::has_query_syntax(&query)) {
             // `similarity=boolean` has no definition on the tree path (it scores
             // each field separately and counts matched terms, which is the WAND
             // path's channel), so it stays an error instead of being silently
@@ -8980,6 +8927,14 @@ impl Engine {
             let allowed = self
                 .allowed_rows(table, pred, in_filter.as_ref(), opt_filter.as_ref(), &dead)
                 .await?;
+            use crate::invertedindex::search::query_builder::OperatorOption;
+            let operator = if require_all {
+                OperatorOption::And
+            } else if has_operator_opt {
+                OperatorOption::Or
+            } else {
+                OperatorOption::InfinitySyntax
+            };
             if let Some(hits) = self
                 .search_text_query_tree(
                     table,
@@ -8991,8 +8946,10 @@ impl Engine {
                     threshold,
                     (bm25_k1, bm25_b),
                     allowed.as_ref(),
-                    super::state::search_option(&params, "minimum_should_match").as_deref(),
+                    msm_spec.as_deref(),
                     &rank_features,
+                    operator,
+                    naive_scan,
                 )
                 .await?
             {
@@ -9015,6 +8972,64 @@ impl Engine {
                 return Ok((out, hidden.to_vec()));
             }
         }
+        // `whitespace`/`keyword` split only on whitespace (so `2023-01-01` stays
+        // one token); `whitespace-<chars>` splits **only** on the listed
+        // delimiters (the C++ `WhitespaceAnalyzer` does not also split on
+        // whitespace — see `whitespace_analyzer_impl.cpp`); a column indexed
+        // with a real analyzer (`ik`, `rag-chinese`, `ngram`, …) tokenises with
+        // that analyzer; anything else uses the standard tokenizer.
+        let tokenizer: TextTokenizer = match_columns(&m.column)
+            .iter()
+            .map(|c| self.index_tokenizer(table, c))
+            .find(|tok| tok.delims.is_some() || tok.analyzer.is_some())
+            .unwrap_or_default();
+        // One unit per quoted phrase / bare word. The analyzer decides what a
+        // `"a b"` group tokenises to, so quotes are stripped first.
+        let units: Vec<(bool, Vec<String>, f64, u32)> = query_units(&query)
+            .into_iter()
+            .map(|(phrase, text, boost, slop)| {
+                (phrase, tokenize_text(&text, &tokenizer), boost, slop)
+            })
+            .filter(|(_, toks, _, _)| !toks.is_empty())
+            .collect();
+        // One entry per matched column: `(schema index, field boost, tokeniser)`.
+        // `similarity=boolean` scores each field on its own, so a `keyword`
+        // column next to a `standard` one must not share the other's analyzer.
+        let field_specs: Vec<(usize, f64, TextTokenizer)> = m
+            .column
+            .split(',')
+            .filter_map(|spec| {
+                let name = spec
+                    .split('^')
+                    .next()
+                    .unwrap_or(spec)
+                    .split('@')
+                    .next()
+                    .unwrap_or(spec)
+                    .trim();
+                let boost = spec
+                    .split('^')
+                    .nth(1)
+                    .and_then(|v| v.trim().parse::<f64>().ok())
+                    .unwrap_or(1.0);
+                let ci = schema.iter().position(|s| s == name)?;
+                Some((ci, boost, self.index_tokenizer(table, name)))
+            })
+            .collect();
+        let terms: Vec<String> = units
+            .iter()
+            .flat_map(|(_, u, _, _)| u.iter().cloned())
+            .collect();
+        if terms.is_empty() {
+            return Ok((Vec::new(), hidden.to_vec()));
+        }
+        let min_should = if require_all {
+            units.len()
+        } else {
+            msm_spec
+                .as_deref()
+                .map_or(1, |spec| minimum_should_match(spec, terms.len()))
+        };
         // `rank_features`: the WAND loop below adds the per-document bonus.
         let rank_features = self.parse_rank_features(table, &schema, &params)?;
         // Block-max WAND: an OR query over one or more fields never needs a
@@ -9698,8 +9713,10 @@ impl Engine {
         // `rank_features` groups (`schema index, [(tag, weight)]`), added to each
         // hit's score from the tag payloads.
         rank_features: &[(usize, Vec<(String, f64)>)],
+        operator: crate::invertedindex::search::query_builder::OperatorOption,
+        naive_scan: bool,
     ) -> Result<Option<Vec<(u64, f64)>>> {
-        use crate::invertedindex::search::query_builder::SearchDriver;
+        use crate::invertedindex::search::query_builder::{QueryParseError, SearchDriver};
         let tkey = self.table_key(table);
         // Load or refresh every field's index *before* taking the `tables` guard:
         // opening one may seal the tail or rebuild it from rows, and
@@ -9782,9 +9799,12 @@ impl Engine {
         let Some(default_field) = default_field else {
             return Ok(None);
         };
-        let driver = SearchDriver::new(field2analyzer, default_field);
+        let driver = SearchDriver::new(field2analyzer, default_field).with_operator(operator);
         let tree = match driver.parse_single_with_fields(columns, query) {
             Ok(tree) => tree,
+            Err(QueryParseError::EmptyQuery) if !super::text_query::has_query_syntax(query) => {
+                return Ok(Some(Vec::new()));
+            }
             Err(err) => {
                 // A `column:term` naming a column outside `columns` is not "no
                 // syntax": falling back would search `title:foo` as ordinary text and
@@ -9801,6 +9821,17 @@ impl Engine {
             }
         };
         let dead = self.tombstone_set(table)?;
+        if let Some(msm) =
+            minimum_should_match.filter(|_| lookup.len() > 1 && rank_features.is_empty())
+        {
+            if let Some(hits) = super::text_query::flat_or_hits(
+                &tree, &lookup, msm, topn, &dead, allowed, threshold, bm25, delta_term, naive_scan,
+            )
+            .await
+            {
+                return Ok(Some(hits));
+            }
+        }
         let schema = self.table_schema(table)?;
         let rank_scores = self
             .rank_feature_scores(table, &schema, rank_features)
