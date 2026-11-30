@@ -969,6 +969,17 @@ impl<'a> PageTree<'a> {
                 vectors.len()
             )));
         }
+        // The parent's child list is what **retires** the source, so it has to
+        // be reserved in the dirty set *before* a single row moves. `mark_dirty`
+        // is the one call here that can refuse (`PageTreeError::Full`), and it
+        // used to happen after the rows were appended to the targets: a refusal
+        // then left them in two reachable leaves - the targets' copies and the
+        // source, which the unwritten parent still names - i.e. `Coverage::
+        // duplicates`, and 44 such rows were the state a soak lane reported
+        // (`SPANN self-query 2760` answered a hundred neighbours without it, and
+        // the row's second copy ranked outside the cut). Refusing here instead
+        // leaves the tree untouched.
+        self.mark_dirty(parent)?;
         let mut room: Vec<usize> = candidates.iter().map(|c| c.2).collect();
         let mut plan: Vec<usize> = Vec::with_capacity(vectors.len());
         for vector in &vectors {
