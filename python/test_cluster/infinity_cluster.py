@@ -132,6 +132,11 @@ class InfinityRunner(BaseInfinityRunner):
         if self.process is None:
             return
         self.process.kill()
+        # `kill` only sends the signal: without reaping, the port the child
+        # held may still be bound when a node with the same config is started
+        # right after (member-change tests rebuild a node immediately), and
+        # the new process fails to bind.
+        self.process.wait()
 
     def add_client(self, http_addr: str):
         net = http_network_util(http_addr)
