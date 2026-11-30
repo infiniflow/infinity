@@ -1,6 +1,7 @@
 import time
 
 import pandas as pd
+import pytest
 from infinity.common import ConflictType, InfinityException
 from infinity.errors import ErrorCode
 from infinity_cluster import InfinityCluster
@@ -128,11 +129,9 @@ class TestUpdate:
             time.sleep(1)
             db_obj_2 = infinity2.get_database("default_db")
             table_obj_2 = db_obj_2.get_table("test_update")
-            try:
+            with pytest.raises(InfinityException) as ei:
                 table_obj_2.update("c1 = 1", {"c2": 90, "c3": 900})
-            except InfinityException as e:
-                print(e)
-                assert e.error_code == 8007
+            assert ei.value.error_code == 8007
 
             res = db_obj.drop_table("test_update", ConflictType.Error)
             assert res.error_code == ErrorCode.OK
