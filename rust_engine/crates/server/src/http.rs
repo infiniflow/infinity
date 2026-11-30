@@ -1198,6 +1198,22 @@ fn docs_select(
     if let Some(list) = body.get("search").and_then(Json::as_arr) {
         let mut clause = SearchClause::default();
         for e in list {
+            // A fusion entry travels **inside** the search array: the SDK
+            // appends `{fusion_method, topn, params}` there (`infinity_http.py`)
+            // and the reference reads it from the same place
+            // (`http_search_impl.cpp:800-813`). Reading only the top-level
+            // `fusion` key ignored every SDK request and silently degraded a
+            // multi-match query to a weighted sum.
+            if let Some(m) = e.get("fusion_method").and_then(Json::as_str) {
+                let params = match e.get("params") {
+                    None | Some(Json::Null) => String::new(),
+                    Some(Json::Str(s)) => s.clone(),
+                    Some(_) => String::new(),
+                };
+                clause.fusions.push((m.to_string(), params));
+                clause.fusion = Some(m.to_string());
+                continue;
+            }
             let method = e.get("match_method").and_then(Json::as_str).unwrap_or("");
             // An integer topn ≥ 1; anything else becomes -1 so the engine
             // reports the reference's invalid-topn error.
@@ -1335,6 +1351,16 @@ fn docs_select(
             }
         }
         if !clause.matches.is_empty() {
+            // More than one match with no fusion is ambiguous, and the
+            // reference rejects it rather than picking a default
+            // (`search_expr.cpp:70-77`). A silent weighted sum would answer a
+            // query the client never asked.
+            if clause.matches.len() > 1 && clause.fusion.is_none() {
+                return Err(err_response(
+                    3075,
+                    "more than one match expression requires a fusion method",
+                ));
+            }
             search = Some(Box::new(clause));
         }
     }
@@ -3541,6 +3567,46 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// A fusion entry arrives **inside** the search array, which is how the SDK
+    /// sends it; the top-level `fusion` key is only a fallback.
+    ///
+    /// Reading only the top-level key ignored every SDK request, so a
+    /// two-match query answered as a weighted sum with the default topn
+    /// instead of the fusion the client asked for — and answered 200.
+    #[test]
+    fn a_search_array_fusion_entry_is_honoured() {
+        let body = parse_json(
+            r#"{"search":[
+                 {"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3},
+                 {"match_method":"text","fields":"c2","matching_text":"x","topn":4},
+                 {"fusion_method":"rrf","topn":10}
+               ]}"#,
+        )
+        .unwrap();
+        let Statement::Select { search, .. } = docs_select(&body, "db", "t").unwrap() else {
+            panic!("expected a SELECT");
+        };
+        let clause = search.expect("the search clause must survive");
+        assert_eq!(clause.matches.len(), 2, "two matches, not three");
+        assert_eq!(clause.fusion.as_deref(), Some("rrf"));
+        assert_eq!(clause.fusions.len(), 1);
+    }
+
+    /// Two matches without a fusion are ambiguous; the reference rejects the
+    /// request instead of picking a default (`search_expr.cpp:70-77`).
+    #[test]
+    fn two_matches_without_fusion_are_rejected() {
+        let body = parse_json(
+            r#"{"search":[
+                 {"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3},
+                 {"match_method":"text","fields":"c2","matching_text":"x","topn":4}
+               ]}"#,
+        )
+        .unwrap();
+        let err = docs_select(&body, "db", "t").expect_err("must be rejected");
+        assert_eq!(err.0, 3075);
+    }
 
     /// A standalone node, the same registry `Server::bind` installs.
     fn leader() -> PeerManager {
