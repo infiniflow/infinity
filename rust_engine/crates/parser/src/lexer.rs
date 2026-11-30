@@ -20,6 +20,14 @@ use common::{Error, Result};
 #[derive(Debug, Clone, PartialEq)]
 pub enum Token {
     Ident(String),
+    /// A name written in double quotes (`"a"`), which the reference's lexer
+    /// returns as `IDENTIFIER` (`lexer.l:260-266`).
+    ///
+    /// Kept apart from [`Token::Str`] because the two are not interchangeable:
+    /// `SELECT "a"` names a column, `SELECT 'a'` is the constant `a`. Positions
+    /// that want a name accept either (a quoted name is also a legal name), and
+    /// positions that want a value accept only [`Token::Str`].
+    QuotedIdent(String),
     Int(i64),
     Float(f64),
     Str(String),
@@ -44,6 +52,7 @@ fn prev_is_value(out: &[Token]) -> bool {
         out.last(),
         Some(
             Token::Ident(_)
+                | Token::QuotedIdent(_)
                 | Token::Int(_)
                 | Token::Float(_)
                 | Token::Str(_)
@@ -101,7 +110,7 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token>> {
                 if i >= len {
                     return Err(Error::Invalid("unterminated quoted identifier".into()));
                 }
-                out.push(Token::Str(sql[start..i].to_owned()));
+                out.push(Token::QuotedIdent(sql[start..i].to_owned()));
                 i += 1;
             }
             b':' => {

@@ -249,17 +249,22 @@ impl Parser {
                 }
                 Ok(s)
             }
+            // A quoted name is a name: `SELECT "a"`, `CREATE TABLE "t" (…)`.
+            // The reference's lexer returns `IDENTIFIER` for both forms
+            // (`lexer.l:260-272`).
+            Token::QuotedIdent(s) => Ok(s),
             _ => self.err("expected identifier"),
         }
     }
 
-    /// A name that may also be written as a double-quoted literal
-    /// (`CREATE SNAPSHOT "snap-1" …`): snapshot/table names in the reference
-    /// come straight from the RPC and may contain dashes.
+    /// A name that may also be written as a double-quoted literal or a plain
+    /// one (`CREATE SNAPSHOT "snap-1" …`, `SET CONFIG k "on"`): snapshot and
+    /// table names in the reference come straight from the RPC and may contain
+    /// dashes, and a config value may be quoted as a word.
     fn expect_name(&mut self) -> Result<String> {
         match self.peek() {
-            Token::Str(_) => match self.advance() {
-                Token::Str(s) => Ok(s),
+            Token::Str(_) | Token::QuotedIdent(_) => match self.advance() {
+                Token::Str(s) | Token::QuotedIdent(s) => Ok(s),
                 _ => unreachable!(),
             },
             _ => self.expect_ident(),
@@ -325,14 +330,15 @@ impl Parser {
 
     fn expect_table_name(&mut self) -> Result<String> {
         match self.advance() {
-            Token::Ident(mut s) => {
+            Token::Ident(mut s) | Token::QuotedIdent(mut s) => {
                 while self.peek() == &Token::Op(".".into()) {
                     self.advance();
-                    if let Token::Ident(next) = self.advance() {
-                        s.push('.');
-                        s.push_str(&next);
-                    } else {
-                        break;
+                    match self.advance() {
+                        Token::Ident(next) | Token::QuotedIdent(next) => {
+                            s.push('.');
+                            s.push_str(&next);
+                        }
+                        _ => break,
                     }
                 }
                 Ok(s)
@@ -726,6 +732,7 @@ impl Parser {
                 let key = self.expect_ident()?;
                 let value = match self.advance() {
                     Token::Ident(v) => v,
+                    Token::QuotedIdent(v) => v,
                     Token::Int(i) => i.to_string(),
                     Token::Float(f) => f.to_string(),
                     Token::Str(v) => v,
@@ -1645,6 +1652,30 @@ impl Parser {
             }
             Token::LBracket => Ok(ExprAst::Literal(self.array_literal()?)),
             Token::LBrace => Ok(ExprAst::Literal(self.brace_literal()?)),
+            // A quoted name is always a **name**: never a keyword and never a
+            // literal. `"null"` is the column called `null`; `"abs"(a)` is a
+            // call to the function named `abs`. Rewriting it to `Ident` here
+            // and skipping the keyword arms below is what keeps it a name.
+            Token::QuotedIdent(s) => {
+                self.advance();
+                if matches!(self.toks.get(self.pos), Some(Token::LParen)) {
+                    self.expect(Token::LParen)?;
+                    let mut args = Vec::new();
+                    if self.peek() != &Token::RParen {
+                        loop {
+                            args.push(self.expr()?);
+                            if self.peek() == &Token::Comma {
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(Token::RParen)?;
+                    return Ok(ExprAst::Func { name: s, args });
+                }
+                Ok(ExprAst::Column(s.to_ascii_lowercase()))
+            }
             Token::Ident(s) => {
                 if s.eq_ignore_ascii_case("CASE") {
                     self.advance();
@@ -2074,6 +2105,7 @@ impl Parser {
                 Token::LBrace => parts.push("{".into()),
                 Token::RBrace => parts.push("}".into()),
                 Token::Ident(s) => parts.push(s),
+                Token::QuotedIdent(s) => parts.push(format!("\"{s}\"")),
                 Token::Int(i) => parts.push(i.to_string()),
                 Token::Float(f) => parts.push(fmt_float(f)),
                 Token::Str(s) => parts.push(s),
@@ -2360,6 +2392,13 @@ impl Parser {
                 Token::Int(_) | Token::Float(_) | Token::Str(_) => {
                     SelectItem::Literal(self.literal()?)
                 }
+                // A quoted name is a select-list name, so it can be aggregated
+                // (`SELECT "c"`), projected as an expression (`SELECT "c" + 1`)
+                // or, with no operator, a plain column.
+                Token::QuotedIdent(_) => match self.expr()? {
+                    ExprAst::Column(c) => SelectItem::Column(c),
+                    other => SelectItem::Expr(other),
+                },
                 // A leading unary sign (`SELECT -a`, `SELECT -1`).
                 Token::Op(op) if op == "-" || op == "+" => SelectItem::Expr(self.expr()?),
                 Token::Ident(s) if s.eq_ignore_ascii_case("NULL") => {
@@ -2784,6 +2823,14 @@ pub fn render_tokens_as_sql(toks: &[Token]) -> String {
                 out.push('\'');
             }
             Token::Ident(s) => out.push_str(s),
+            // A quoted name keeps its quotes: the text is re-parsed, and an
+            // unquoted rendering would let a name that needs quoting (a dash,
+            // a keyword) change meaning.
+            Token::QuotedIdent(s) => {
+                out.push('"');
+                out.push_str(s);
+                out.push('"');
+            }
             Token::Int(i) => out.push_str(&i.to_string()),
             Token::Float(f) => out.push_str(&fmt_float(*f)),
             Token::Op(o) => out.push_str(o),
@@ -3695,6 +3742,46 @@ mod tests {
             other => panic!("expected copy, got {other:?}"),
         }
         assert!(matches!(one("SET CONFIG a 1"), Statement::SetConfig { .. }));
+    }
+
+    /// A double-quoted name is a name, and a single-quoted one is a value.
+    ///
+    /// The reference's lexer returns `IDENTIFIER` for `"a"` and a string token
+    /// for `'a'` (`lexer.l:260-274`), so `SELECT "a"` reads the column and
+    /// `SELECT 'a'` returns the constant. Sharing one token for both made the
+    /// quoted form a constant, which silently turned `WHERE "a" = 'a'` into a
+    /// comparison of two constants (every row matched).
+    #[test]
+    fn a_quoted_name_is_a_column_and_a_quoted_value_is_a_literal() {
+        let Statement::Select { items, .. } = one("SELECT \"a\" FROM t") else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(items, vec![SelectItem::Column("a".into())]);
+
+        let Statement::Select { items, .. } = one("SELECT 'a' FROM t") else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(items, vec![SelectItem::Literal(Literal::Str("a".into()))]);
+
+        // A quoted name stays a name even when it spells a keyword: `"null"`
+        // is the column, not the NULL literal.
+        let Statement::Select { items, .. } = one("SELECT \"null\" FROM t") else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(items, vec![SelectItem::Column("null".into())]);
+    }
+
+    /// `SET CONFIG result_cache "on"` is how `test/sql/config/cache_config.slt`
+    /// spells its values (`ref` spellings come from the C++ lexer, where a
+    /// double-quoted word is an IDENTIFIER). The value position therefore has
+    /// to accept a quoted name as well as a string.
+    #[test]
+    fn set_config_accepts_a_quoted_value() {
+        let Statement::SetConfig { key, value } = one("SET CONFIG result_cache \"on\"") else {
+            panic!("expected SET CONFIG");
+        };
+        assert_eq!(key, "result_cache");
+        assert_eq!(value, "on");
     }
 
     // C++: src/unit_test/parser/sql_parser_ut.cpp:good_create_index_1
