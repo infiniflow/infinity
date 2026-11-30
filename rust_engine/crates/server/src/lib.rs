@@ -7423,15 +7423,37 @@ fn read_parsed_expr(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Val
             break;
         }
         if fd.id == Some(1) {
-            // ParsedExprType union: field 1 = constant_expr
+            // `ParsedExprType` union: dispatch on the **arm id**, not on the
+            // field type. Every arm is a struct, so testing the type sent a
+            // `function_expr` (arm 3) into `read_constant_expr`, which read the
+            // function name's length as an i32 and then decoded garbage — the
+            // request failed at the protocol layer.
             ip.read_struct_begin().map_err(tw)?;
             let uf = ip.read_field_begin().map_err(tw)?;
-            if uf.field_type == TType::Struct {
-                val = read_constant_expr(ip)?;
+            let supported = match (uf.id, uf.field_type) {
+                (Some(1), TType::Struct) => {
+                    val = read_constant_expr(ip)?;
+                    true
+                }
+                // `FunctionExpr`: this port has no FDE value type, so the
+                // insert is refused with a clear error instead of decoding the
+                // payload as a constant and failing somewhere unrelated.
+                (Some(3), TType::Struct) => {
+                    return Err(Error::NotSupport(
+                        "function expression values (FDE) are not supported".into(),
+                    ));
+                }
+                _ => false,
+            };
+            if supported {
+                let _ = ip.read_field_end();
+                let _ = ip.read_field_begin(); // stop of union
+                ip.read_struct_end().map_err(tw)?;
+            } else {
+                let _ = ip.read_field_end();
+                let _ = ip.read_field_begin();
+                ip.read_struct_end().map_err(tw)?;
             }
-            let _ = ip.read_field_end();
-            let _ = ip.read_field_begin(); // stop of union
-            ip.read_struct_end().map_err(tw)?;
         } else {
             ip.skip(fd.field_type).map_err(tw)?;
         }
