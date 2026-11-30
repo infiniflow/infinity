@@ -22614,4 +22614,67 @@ mod tests {
             vec![1]
         );
     }
+
+    /// A statement spends exactly one transaction id, however many workers it
+    /// runs across.
+    ///
+    /// The id an RPC took with `begin_statement` lived in a `thread_local`. A
+    /// statement awaits (the WAL, the allocator) and is resumed on whichever
+    /// worker is free, so the write path looked for the id on a thread that
+    /// never saw it, took a second one, and the WAL frame carried a value the
+    /// reference never produces. The scope now rides on the task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_statement_spends_one_transaction_id_across_workers() {
+        let dir = tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE tid (a INT);").await.unwrap();
+
+        let id = || -> u64 {
+            let out = e
+                .show_variable("next_transaction_id", crate::variables::SetScope::Global)
+                .unwrap();
+            let QueryResult::Rows { rows, .. } = out else {
+                panic!("next_transaction_id must return a row");
+            };
+            rows.rows()[0][0].to_slt_string().parse().unwrap()
+        };
+
+        const STATEMENTS: u64 = 40;
+        let before = id();
+        let mut handles = Vec::new();
+        for _ in 0..STATEMENTS {
+            let engine = std::sync::Arc::clone(&e);
+            handles.push(tokio::spawn(async move {
+                // The scope is what an RPC opens around its handler.
+                Engine::with_pending_txn(async move {
+                    engine.begin_statement();
+                    // Force the task to be rescheduled between taking the id and
+                    // using it: that is the hop the id has to survive. A plain
+                    // `thread_local` slot is what makes it fail.
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                    engine
+                        .insert_literals("tid", None, vec![vec![Literal::Int(1)]])
+                        .await
+                        .unwrap();
+                    engine.end_statement();
+                })
+                .await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let after = id();
+        assert_eq!(
+            after - before,
+            STATEMENTS,
+            "each statement must spend exactly one id (before={before}, after={after})"
+        );
+    }
 }

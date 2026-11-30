@@ -115,7 +115,11 @@ impl Service {
         let sessions = Arc::clone(&self.sessions);
         let next_session = Arc::clone(&self.next_session);
         let peer = Arc::clone(&self.peer);
-        let job = async move {
+        // The statement scope wraps the **whole** handler future: the id
+        // `begin_statement` takes below has to be visible to the write path
+        // after the statement suspends and resumes on another worker. A thread
+        // local would lose it there and the write would spend a second id.
+        let job = executor::Engine::with_pending_txn(async move {
             if std::env::var_os("INF_DEBUG_SQL").is_some() {
                 eprintln!("[RPC] {name}");
             }
@@ -196,7 +200,7 @@ impl Service {
                 eng.end_statement();
             }
             out.map_err(|e| e.to_string())
-        };
+        });
         // The statement chain is awaited on this task: no blocking thread is
         // held for the request's lifetime, so 100k in-flight connections remain
         // futures rather than threads (plan 6.12).

@@ -2640,31 +2640,40 @@ pub async fn route(
                 prepared.push((cols, vals));
             }
             // One statement for the whole request (`InsertHandler` runs one
-            // `QueryStatement`), so the batch spends one transaction id.
-            engine.begin_statement();
-            // Rows that share a column list go in one call: the executor takes
-            // one column list per batch, and the Thrift `Insert` RPC groups the
-            // same way.
-            let mut n = 0i64;
-            let mut i = 0usize;
-            let mut failed = None;
-            while i < prepared.len() && failed.is_none() {
-                let cols = prepared[i].0.clone();
-                let mut batch: Vec<Vec<Literal>> = Vec::new();
-                while i < prepared.len() && prepared[i].0 == cols {
-                    batch.push(std::mem::take(&mut prepared[i].1));
-                    i += 1;
+            // `QueryStatement`), so the batch spends one transaction id. The
+            // scope has to wrap the awaited inserts: they suspend on the WAL
+            // and the allocator and resume on another worker, where a thread
+            // local would no longer hold the id.
+            let engine_ref = engine.clone();
+            let full_ref = full.clone();
+            let (n, failed) = executor::Engine::with_pending_txn(async move {
+                engine_ref.begin_statement();
+                // Rows that share a column list go in one call: the executor
+                // takes one column list per batch, and the Thrift `Insert` RPC
+                // groups the same way.
+                let mut n = 0i64;
+                let mut i = 0usize;
+                let mut failed = None;
+                while i < prepared.len() && failed.is_none() {
+                    let cols = prepared[i].0.clone();
+                    let mut batch: Vec<Vec<Literal>> = Vec::new();
+                    while i < prepared.len() && prepared[i].0 == cols {
+                        batch.push(std::mem::take(&mut prepared[i].1));
+                        i += 1;
+                    }
+                    match engine_ref
+                        .insert_literals_retrying(&full_ref, Some(&cols), batch)
+                        .await
+                    {
+                        Ok(QueryResult::Inserted { count }) => n += count as i64,
+                        Ok(_) => {}
+                        Err(e) => failed = Some(engine_err(&e)),
+                    }
                 }
-                match engine
-                    .insert_literals_retrying(&full, Some(&cols), batch)
-                    .await
-                {
-                    Ok(QueryResult::Inserted { count }) => n += count as i64,
-                    Ok(_) => {}
-                    Err(e) => failed = Some(engine_err(&e)),
-                }
-            }
-            engine.end_statement();
+                engine_ref.end_statement();
+                (n, failed)
+            })
+            .await;
             if let Some(e) = failed {
                 return e;
             }

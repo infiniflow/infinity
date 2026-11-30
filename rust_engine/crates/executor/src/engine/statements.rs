@@ -7615,6 +7615,16 @@ impl Engine {
         self.txn.end_statement();
     }
 
+    /// Runs one request inside a statement scope.
+    ///
+    /// The id [`Self::begin_statement`] takes has to survive the statement's
+    /// awaits, which resume it on whichever worker is free; the scope keeps it
+    /// on the task, so the write path reuses the id instead of spending a
+    /// second one (`txn::TxnManager::with_pending_txn`).
+    pub async fn with_pending_txn<F: std::future::Future>(future: F) -> F::Output {
+        txn::TxnManager::with_pending_txn(future).await
+    }
+
     /// C++ `NewTxnManager::PrepareCommitTS`: the high-water mark committers
     /// take from.
     pub fn prepare_commit_ts(&self) -> u64 {
