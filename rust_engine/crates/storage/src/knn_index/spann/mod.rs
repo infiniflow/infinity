@@ -1034,7 +1034,7 @@ impl FileIndex {
                 // scans exactly one leaf. Only a leaf that admits at least one
                 // row is charged: a leaf the mask rejects cannot contribute, and
                 // charging it made a selective filter come back short.
-                if allowed.is_some() && scanned >= budget {
+                if scanned >= budget {
                     break;
                 }
                 let admitted = self.scan_leaf(&chunk, key, q, metric, dims, allowed, &mut set);
