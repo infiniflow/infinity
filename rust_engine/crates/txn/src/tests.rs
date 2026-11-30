@@ -468,6 +468,61 @@ async fn a_snapshot_that_saw_a_commit_does_not_conflict_with_it() {
     assert!(matches!((m.commit(c)).await, Err(Error::TxnConflict(_))));
 }
 
+/// A bottom half that is still running holds `current_ts` back, and that used
+/// to make a **strictly serial** statement sequence conflict with itself.
+///
+/// The hub's SDK lane hit it as `drop_table` -> `create_table` ->
+/// `create_index` answering `4005 ... conflicts with DropTable`: the drop had
+/// committed, but a capacity dump an earlier `INSERT` had handed to the bottom
+/// kept `current_ts` below it, so the next statement began with a `begin_ts`
+/// older than the drop and the matrix read the pair as concurrent.
+#[tokio::test]
+async fn a_commit_whose_bottom_half_still_runs_does_not_conflict_with_later_work() {
+    let dir = tempdir().unwrap();
+    let m = manager(dir.path()).await;
+
+    // A appends its WAL record and leaves its bottom half for later, so
+    // `current_ts` cannot move past A. It writes another table, so the only
+    // conflict C could see is the drop below.
+    let mut a = m.begin();
+    a.set_op(TxnOp::Append {
+        table: "default_db.other".into(),
+    });
+    a.put(row("default_db.other", 1), b"a".to_vec());
+    let turn = m.reserve_commit_ts();
+    let a_ts = turn.ts();
+    m.commit_at_deferred(a, a_ts).await.unwrap();
+    assert!(m.current_ts() < a_ts, "the clock waits for A's bottom half");
+
+    // B drops the table and finishes its own bottom half - the clock still
+    // cannot move, because A is in front of it.
+    let mut b = m.begin();
+    b.set_op(TxnOp::DropTable {
+        db: "default_db".into(),
+        table: "default_db.t".into(),
+    });
+    b.delete(row("default_db.t", 1));
+    let b_ts = (m.commit(b)).await.unwrap();
+    assert!(b_ts > a_ts);
+    assert!(m.current_ts() < b_ts, "A still holds the clock back");
+
+    // C is the next statement of the same client. B was in the WAL before C
+    // began, so C must go through.
+    let mut c = m.begin();
+    c.set_op(TxnOp::CreateIndex {
+        table: "default_db.t".into(),
+        index: "default_db.t_idx".into(),
+        columns: vec!["c1".into()],
+    });
+    c.put(b"idx".to_vec(), b"c".to_vec());
+    (m.commit(c))
+        .await
+        .expect("B was appended before C began, so it cannot conflict");
+
+    m.finish_bottom(a_ts);
+    drop(turn);
+}
+
 #[tokio::test]
 async fn read_sets_and_ranges_conflict() {
     let dir = tempdir().unwrap();

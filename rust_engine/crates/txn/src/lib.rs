@@ -113,6 +113,18 @@ pub struct Txn {
     /// (`NewTxnManager::GetCheckCandidateTxns`).
     last_system_kv_commit_ts: TxnTimeStamp,
     last_system_commit_ts: TxnTimeStamp,
+    /// The highest commit ts whose WAL record had been appended when this
+    /// transaction began (`TxnManager::last_appended`).
+    ///
+    /// `begin_ts` is `current_ts + 1`, and `current_ts` only moves when the
+    /// bottom halves finish **in commit-ts order** (`finish_bottom` walks the
+    /// chain from the front), so a bottom half that is still running leaves
+    /// `begin_ts` *below* commits that already reached the WAL. A transaction
+    /// that appended before this one began is committed history and cannot be a
+    /// conflict; the matrix needs this watermark to say so, because the pair
+    /// frozen at begin (`last_system_*`) is read from `kv_clock` and moves with
+    /// the same lag.
+    last_appended_commit_ts: TxnTimeStamp,
     /// The manager's active-transaction registry (C++ `txn_map_`). Dropping a
     /// transaction that was neither committed nor rolled back releases its
     /// slot, as `~NewTxn` calls `RollBackTxn` in the reference.
@@ -583,6 +595,10 @@ impl TxnManager {
         // transaction's own commit timestamp (which is `current_ts_ + 2`) and
         // above every commit that finished before it began.
         let begin_ts = self.current_ts.load(Ordering::SeqCst) + 1;
+        // What had already reached the WAL when this statement began. It is the
+        // floor the conflict check uses: anything appended before this is
+        // committed history, however far behind `current_ts` is (see the field).
+        let last_appended_commit_ts = self.last_appended.load(Ordering::SeqCst);
         // `BeginTxnShared` hands the transaction the manager's
         // `last_kv_commit_ts_` / `last_commit_ts_` as they are right now.
         let (last_system_kv_commit_ts, last_system_commit_ts) = *self.kv_clock.lock().unwrap();
@@ -604,6 +620,7 @@ impl TxnManager {
             op: TxnOp::Other,
             last_system_kv_commit_ts,
             last_system_commit_ts,
+            last_appended_commit_ts,
             active: self.active.clone(),
         }
     }
@@ -652,6 +669,24 @@ impl TxnManager {
         let candidates = self.candidates.lock().unwrap();
         for (ts, candidate) in candidates.iter() {
             if candidate.txn_id == txn.id {
+                continue;
+            }
+            if *ts <= txn.last_appended_commit_ts {
+                // Its WAL record was appended before this transaction began, so
+                // it is committed history rather than a concurrent writer.
+                //
+                // `begin_ts` cannot make that call on its own: it is
+                // `current_ts + 1`, and `current_ts` waits for the bottom halves
+                // in commit-ts order, so one bottom half that is still running -
+                // an `INSERT` dumping an index, a `COPY` populating segments -
+                // leaves `begin_ts` below commits that finished long before this
+                // statement. The pair frozen at begin does not help either: it
+                // comes from `kv_clock`, which moves on the same lag.
+                //
+                // Without this skip a strictly serial client is rejected. The
+                // hub saw it with the SDK's `drop_table` -> `create_table` ->
+                // `create_index`: the last one answered `4005` against the drop
+                // its own previous statement had committed.
                 continue;
             }
             if candidate.kv_commit_ts < txn.begin_ts {
