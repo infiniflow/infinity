@@ -3510,14 +3510,37 @@ async fn handle_async(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
-    let content_length = head
-        .lines()
-        .find_map(|l| {
-            let l = l.to_ascii_lowercase();
-            l.strip_prefix("content-length:")
-                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-        })
-        .unwrap_or(0);
+    // A body is bounded like the header is: the reader below grows `buf` by
+    // whatever the client claims, so one connection could otherwise ask the
+    // server to allocate until it dies. A `Content-Length` that does not parse
+    // is a malformed request, not a zero-length body.
+    const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+    let content_length = match head.lines().find_map(|l| {
+        let l = l.to_ascii_lowercase();
+        l.strip_prefix("content-length:")
+            .map(|v| v.trim().to_string())
+    }) {
+        None => 0,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n <= MAX_BODY_BYTES => n,
+            Ok(_) => {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return Ok(());
+            }
+            Err(_) => {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return Ok(());
+            }
+        },
+    };
     while buf.len() < header_end + content_length {
         let n = stream
             .read(&mut tmp)
@@ -3605,7 +3628,12 @@ mod tests {
         )
         .unwrap();
         let err = docs_select(&body, "db", "t").expect_err("must be rejected");
-        assert_eq!(err.0, 3075);
+        // `err_response` answers HTTP 500 and puts the engine code in the body.
+        assert!(
+            err.1.contains("\"error_code\":3075"),
+            "unexpected error body: {}",
+            err.1
+        );
     }
 
     /// A standalone node, the same registry `Server::bind` installs.
