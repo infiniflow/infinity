@@ -527,6 +527,31 @@ fn collect_agg_pre_exprs(
     }
 }
 
+/// Every leaf expression of a predicate, in source order.
+fn predicate_exprs(p: &Predicate) -> Vec<&ExprAst> {
+    let mut out = Vec::new();
+    fn walk<'a>(p: &'a Predicate, out: &mut Vec<&'a ExprAst>) {
+        match p {
+            Predicate::Cmp(a, _, b) | Predicate::Like(a, b, _, _) => {
+                out.push(a);
+                out.push(b);
+            }
+            Predicate::IsTrue(e) | Predicate::IsNull(e, _) => out.push(e),
+            Predicate::In(a, values, _) => {
+                out.push(a);
+                out.extend(values.iter());
+            }
+            Predicate::Bool(a, _, b) => {
+                walk(a, out);
+                walk(b, out);
+            }
+            Predicate::Not(a) => walk(a, out),
+        }
+    }
+    walk(p, &mut out);
+    out
+}
+
 /// True if `e` contains an aggregate call.
 fn expr_has_agg(e: &ExprAst) -> bool {
     match e {
@@ -1155,6 +1180,17 @@ pub(crate) fn plan_select_bound(
                 collect_agg_pre_exprs(e, &mut pre_exprs, &mut pre_pos);
             }
         }
+        // `HAVING` can carry an aggregate the select list never mentions
+        // (`HAVING SUM(b + 1) > 1`). Its computed argument has to be
+        // materialised too, or the aggregate is compiled against an input
+        // without that column ("aggregate argument '(b + 1)' was not
+        // projected"). `gather_having_aggs` registers the aggregate itself a
+        // few lines below and reads `pre_pos` for the argument index.
+        if let Some(h) = having {
+            for e in predicate_exprs(h) {
+                collect_agg_pre_exprs(e, &mut pre_exprs, &mut pre_pos);
+            }
+        }
         let base_cols = schema.len();
         let mut agg_schema = schema.clone();
         agg_schema.extend(pre_exprs.iter().map(key_text));
@@ -1368,9 +1404,14 @@ pub(crate) fn plan_select_bound(
     // whole plan (the executor used to do that) let `LIMIT 2` truncate before
     // the duplicates were removed, so the query returned one row instead of
     // two.
-    if distinct && !has_agg && !is_star && !order_by.is_empty() {
+    if distinct && !has_agg && !order_by.is_empty() {
         // Only the **visible** columns decide identity; an ORDER BY column
         // carried as a hidden trailing column must not split a group.
+        //
+        // `SELECT DISTINCT *` takes this branch too: `out_names` is the whole
+        // schema in that case, so the group keys are every visible column. The
+        // old `!is_star` guard skipped the aggregate for the star form and the
+        // duplicates survived.
         let width = hidden_order.as_ref().map_or(out_names.len(), |(v, _)| *v);
         let keys: Vec<Expr> = (0..width).map(Expr::Column).collect();
         plan = LogicalPlan::Aggregate {
