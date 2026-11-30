@@ -899,10 +899,19 @@ jobs:
           fi
 
       - name: Upload coverage to Codecov
+        env:
+          # The token is read from the environment, never from argv: a command
+          # line shows up in the process table and in any `set -x` trace.
+          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         run: |
-          curl -Os https://uploader.codecov.io/latest/linux/codecov
+          # Pinned version, verified against the published checksum. `latest`
+          # is a floating binary fetched and executed in CI on every run.
+          CODECOV_VERSION=v0.8.0
+          curl -Os "https://uploader.codecov.io/${CODECOV_VERSION}/linux/codecov"
+          curl -Os "https://uploader.codecov.io/${CODECOV_VERSION}/linux/codecov.SHA256SUM"
+          sha256sum --check --ignore-missing codecov.SHA256SUM
           chmod +x codecov
-          ./codecov -t ${{ secrets.CODECOV_TOKEN }} \
+          ./codecov \
             -f merged_coverage/coverage.lcov \
             -F "debug_amd64" \
             -C ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.pull_request.head.sha || github.sha }} \

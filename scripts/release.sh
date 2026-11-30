@@ -89,7 +89,13 @@ function build() {
 
 function publish_sdk() {
     if [[ "$PRERELEASE" == "false" ]]; then
-        cd $WORKSPACE && uv publish --token $PYPI_API_TOKEN
+        # The script runs with `set -x`, which would print the token as part
+        # of the command. Inside the guarded section add `set +x` is not
+        # enough (the shell echoes the `set +x` line either way), so pass the
+        # secret through the environment `uv` reads instead of argv.
+        set +x
+        cd "$WORKSPACE" && UV_PUBLISH_TOKEN="$PYPI_API_TOKEN" uv publish
+        set -x
     else
         echo "Skipping twine upload because $RELEASE_TAG is a prerelease."
     fi

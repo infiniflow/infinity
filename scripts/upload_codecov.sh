@@ -11,25 +11,35 @@ upload_file() {
     return 1
   fi
 
-  upload_cmd="codecov upload-process --disable-search --fail-on-error -t '$CODECOV_TOKEN' -n '$name' -F '$flag' -f '$file' -C '$CODECOV_COMMIT_SHA' --branch '$GITHUB_REF_NAME'"
+  # The token goes in through the environment only. Building a string and
+  # `eval`ing it put the value in a variable that `echo` printed on every
+  # attempt, so the secret ended up in the CI log.
+  local args=(
+    upload-process
+    --disable-search
+    --fail-on-error
+    -n "$name"
+    -F "$flag"
+    -f "$file"
+    -C "$CODECOV_COMMIT_SHA"
+    --branch "$GITHUB_REF_NAME"
+  )
   if [ -n "$PR_NUMBER" ] ; then
-    upload_cmd="$upload_cmd --pr '$PR_NUMBER'"
+    args+=(--pr "$PR_NUMBER")
   fi
 
   RETRY_COUNT=0
   while [ $RETRY_COUNT -lt 5 ]; do
-    echo "Executing: $upload_cmd"
-    if eval $upload_cmd; then
+    echo "Uploading $file (flag: $flag), attempt $((RETRY_COUNT + 1))"
+    if CODECOV_TOKEN="$CODECOV_TOKEN" codecov "${args[@]}"; then
       echo "Upload successful for $flag"
       return 0
     fi
     RETRY_COUNT=$((RETRY_COUNT+1))
     sleep 10
   done
-  if [ $RETRY_COUNT -eq 5 ]; then
-    echo "Upload failed for $flag"
-    return 1
-  fi 
+  echo "Upload failed for $flag"
+  return 1
 }
 
 success=true
