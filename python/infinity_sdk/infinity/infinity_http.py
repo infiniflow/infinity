@@ -3,7 +3,6 @@ import logging
 import re
 import time
 from collections import namedtuple
-from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -1474,8 +1473,26 @@ class table_http_result:
         return pa.Table.from_pandas(dataframe), extra_result
 
 
-@dataclass
 class database_result:
+    _FIELDS = (
+        "db_names",
+        "database_name",
+        "error_code",
+        "columns",
+        "index_names",
+        "node_name",
+        "node_role",
+        "node_status",
+        "index_type",
+        "index_comment",
+        "deleted_rows",
+        "data",
+        "nodes",
+        "error_msg",
+        "snapshots",
+        "config_value",
+    )
+
     def __init__(
         self,
         list=[],
@@ -1511,6 +1528,21 @@ class database_result:
         self.error_msg = error_msg
         self.snapshots = snapshots
         self.config_value = config_value
+
+    def __eq__(self, other):
+        if not isinstance(other, database_result):
+            return NotImplemented
+        return all(getattr(self, name) == getattr(other, name) for name in self._FIELDS)
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __repr__(self):
+        inner = ", ".join(f"{name}={getattr(self, name)!r}" for name in self._FIELDS)
+        return f"database_result({inner})"
 
 
 list_tables_result = namedtuple(
