@@ -168,6 +168,12 @@ pub(crate) struct IdHasher(pub(crate) u64);
 /// `row id -> document length`, with [`IdHasher`].
 pub(crate) type DocLenMap = HashMap<u64, u32, std::hash::BuildHasherDefault<IdHasher>>;
 
+/// A set of row ids, hashed by identity for the same reason as [`DocLenMap`]:
+/// these are probed once per document on the write path, and SipHash on a
+/// 32-bit-key space cost more than the membership test it protects (it was
+/// 3.6% of a 100k-row `ft3` ingest).
+pub(crate) type IdSet = std::collections::HashSet<u64, std::hash::BuildHasherDefault<IdHasher>>;
+
 /// rustc's FxHash: a rotate-xor-multiply hash that is much cheaper than SipHash
 /// for the short string keys the inverted index is keyed by.
 #[derive(Default)]
@@ -239,7 +245,7 @@ pub(crate) struct MemoryIndexer {
     /// process opens a directory.
     pub(crate) term_ids: FastMap<String, u32>,
     pub(crate) term_names: Vec<String>,
-    pub(crate) live: std::collections::HashSet<u64>,
+    pub(crate) live: IdSet,
     /// Rows this tail is responsible for and that were deleted after their text
     /// reached it (the resident postings or a spilled run).
     ///
@@ -248,7 +254,7 @@ pub(crate) struct MemoryIndexer {
     /// they spill, so the seal path needs its own record to leave them out of
     /// the chunk it writes. Inserting the row again clears its entry: the new
     /// text is what the tail holds.
-    pub(crate) deleted: std::collections::HashSet<u64>,
+    pub(crate) deleted: IdSet,
     pub(crate) n_docs: usize,
     pub(crate) total_len: u64,
     /// Approximate bytes held by this segment, for the memindex budget.
@@ -1205,7 +1211,7 @@ pub(crate) struct TextIndex {
     pub(crate) dir: String,
     /// Rows re-indexed after their segment was sealed; the sealed copy is stale
     /// and must not be scored (the memory index holds the new text).
-    pub(crate) overridden: std::collections::HashSet<u64>,
+    pub(crate) overridden: IdSet,
     /// The `ROW_ID` segments the catalog listed the last time this index was
     /// told (a compaction's `drop_segments_not_in`, or the build's
     /// `load_sealed_scoped`); `None` means "not told yet".

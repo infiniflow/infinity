@@ -6286,7 +6286,11 @@ impl Engine {
     /// the predicate produced (`common_query_filter_impl.cpp:234-241`). One
     /// filter reaches the index, so a delete that leaves a row at the top of an
     /// index's ranking hides it instead of making the answer one row short.
-    async fn columnar_mask_rows(&self, table: &str, filters: &[&Expr]) -> Option<common::RowMask> {
+    pub(crate) async fn columnar_mask_rows(
+        &self,
+        table: &str,
+        filters: &[&Expr],
+    ) -> Option<common::RowMask> {
         if filters.is_empty() {
             return None;
         }
@@ -6299,14 +6303,68 @@ impl Engine {
         if let Some(rows) = self.indexed_filter_rows(table, filters) {
             return Some(common::RowMask::from_rows(rows.into_iter().collect()));
         }
-        let mut wanted: Vec<usize> = Vec::new();
+        // A `filter_fulltext` conjunct is answered by the column's inverted
+        // index, never by decoding the text column and matching terms per row.
+        // Left to the columnar mask, its `Expr::FullText` shape returned `None`
+        // for the whole predicate tree, so a vector search with
+        // `filter=(available_int = 1) AND filter_fulltext(...)` had no mask to
+        // push down and fell back to the exact scan - which is why the
+        // compound-filter latency never improved when the other pre-search
+        // fetches were removed.
+        //
+        // Only a top-level `AND` can be split: under an `OR` the two sides are
+        // not separable, and a tree this splitter cannot take apart falls back
+        // to the exact scan (`None`), which is what the caller already does for
+        // a shape the mask does not cover.
+        let mut fulltext_filters: Vec<&Expr> = Vec::new();
+        let mut other_filters: Vec<&Expr> = Vec::new();
+        let mut conjuncts: Vec<&Expr> = Vec::new();
         for filter in filters {
+            flatten_and(filter, &mut conjuncts);
+        }
+        for conjunct in conjuncts {
+            if pure_fulltext(conjunct) {
+                fulltext_filters.push(conjunct);
+            } else if crate::engine::state::fulltext_column(conjunct).is_some() {
+                // A `filter_fulltext` nested under an `OR`: not separable.
+                return None;
+            } else {
+                other_filters.push(conjunct);
+            }
+        }
+        let mut admitted: Option<std::collections::HashSet<u64>> = None;
+        for filter in &fulltext_filters {
+            let set = self.fulltext_filter_rows(table, filter).await?;
+            admitted = Some(match admitted {
+                None => set,
+                Some(prev) => prev.intersection(&set).copied().collect(),
+            });
+        }
+        let mut wanted: Vec<usize> = Vec::new();
+        for filter in &other_filters {
             collect_columns(filter, &mut wanted);
         }
         wanted.sort_unstable();
         wanted.dedup();
         if wanted.is_empty() {
-            return None;
+            // Nothing to project, but that is only an answer when there is
+            // nothing left to evaluate either: `filter_fulltext(…) AND 1 = 0`
+            // names no column and still admits no row. Evaluating the remaining
+            // conjuncts is what keeps the constant honest; a mask that dropped
+            // it admits every row, and a search trusts the mask without a
+            // residual check.
+            //
+            // A conjunct that reads no column cannot read a row: evaluate it
+            // against an empty one. A constant admits either every row or none.
+            if other_filters
+                .iter()
+                .all(|filter| filter.eval_predicate(&[]))
+            {
+                return admitted.map(|rows| {
+                    common::RowMask::from_rows(rows.into_iter().collect::<common::RowBitmap>())
+                });
+            }
+            return Some(common::RowMask::from_rows(Default::default()));
         }
         // A column the mask cannot read exactly must not be guessed at: a
         // hidden `#_row_id` (past the catalog's columns) or a vector/tensor
@@ -6330,7 +6388,7 @@ impl Engine {
         let width = batch.width();
         let column = |pos: usize| (pos < width).then_some(pos);
         let mut keep: Option<Vec<bool>> = None;
-        for filter in filters {
+        for filter in &other_filters {
             let mask = crate::columnar_filter::predicate_mask(filter, &batch, &column)?;
             let kept = crate::columnar_filter::matches(&mask);
             keep = Some(match keep {
@@ -6343,12 +6401,123 @@ impl Engine {
         // tombstones are already gone from `seqs`. Folding the journal in again
         // would be redundant work on every filtered query; `with_excluded` is
         // left for the caller that has no predicate to read the rows through.
+        //
+        // When the tree also carried `filter_fulltext` conjuncts, their row set
+        // is the intersection of the index answer with the columns above.
+        let mut rows: std::collections::HashSet<u64> = seqs
+            .into_iter()
+            .zip(keep)
+            .filter_map(|(seq, kept)| kept.then_some(seq as u64))
+            .collect();
+        if let Some(admitted) = &admitted {
+            rows.retain(|seq| admitted.contains(seq));
+        }
         Some(common::RowMask::from_rows(
-            seqs.into_iter()
-                .zip(keep)
-                .filter_map(|(seq, kept)| kept.then_some(seq as u64))
-                .collect::<common::RowBitmap>(),
+            rows.into_iter().collect::<common::RowBitmap>(),
         ))
+    }
+
+    /// The rows a `filter_fulltext` predicate admits, from the column's
+    /// inverted index.
+    ///
+    /// The query tree, `minimum_should_match`, the analyzer and the
+    /// `index=` hint all come from
+    /// [`planner::index_scan::FilterExpressionPushDown`], which is the same
+    /// push-down a plain indexed scan uses, so the two agree on which rows
+    /// match. The postings are then read through
+    /// [`crate::engine::state::RowFulltextProvider`], the same provider the
+    /// scan-side index filter uses, so a term lookup cannot disagree with it
+    /// either.
+    pub(crate) async fn fulltext_filter_rows(
+        &self,
+        table: &str,
+        filter: &Expr,
+    ) -> Option<std::collections::HashSet<u64>> {
+        use planner::index_scan::IndexFilterEvaluator;
+
+        let columns = self.table_schema(table).ok()?;
+        let column = columns
+            .get(crate::engine::state::fulltext_column(filter)?)?
+            .clone();
+        // The analyzer is what the index stores, so the query tree has to hold
+        // its analyzed terms: a standard analyzer stores the stem `famili` for
+        // `families`, and a lookup for the raw `family` finds neither. The
+        // indexed-scan path does this at its own push-down; skipping it here
+        // made the mask answer fewer rows than the scan and the row evaluator.
+        // The analyzed form of the query, as the indexed scan builds it: the
+        // evaluator's query tree must hold the terms the index itself stores,
+        // not the words as written.
+        let mut catalog = self.index_catalog(table, &columns);
+        catalog.fulltext_terms = self.fulltext_query_terms(table, &columns, filter);
+        let pushed = planner::index_scan::FilterExpressionPushDown::push_down_to_index_scan(
+            filter, &catalog,
+        )
+        .ok()?;
+        let IndexFilterEvaluator::Fulltext(evaluator) = pushed.index_filter_evaluator else {
+            return None;
+        };
+        // A positive `threshold=` needs a BM25 score, and `LockedFulltext`
+        // supplies none (`FulltextIndex::score` defaults to 0.0), so every
+        // candidate would fail `score < threshold` and the mask would answer
+        // "nothing" with confidence. Leave threshold filters to the exact scan,
+        // which scores from the rows.
+        if evaluator.score_threshold > 0.0 {
+            return None;
+        }
+        // The column's index and the tokenizer its postings were written with:
+        // a column carrying two `FULLTEXT` records tokenizes each one its own
+        // way, and a term looked up with the other one finds nothing.
+        let tokenizer = self.index_tokenizer(table, &column);
+        let (index, tokenizer) = self
+            .text_index_with_tokenizer(table, &column, tokenizer)
+            .await
+            .ok()?;
+        // A writer holding the column invalidates this whole answer, and the
+        // `FulltextIndex` trait cannot report it: `postings` returns positions
+        // only. `RowFulltextProvider` falls back to `local_hit` on a busy index,
+        // which reads each row's text - and the rows here are placeholders with
+        // no text, so every one of them would read as "no match". A busy index
+        // would therefore become a confident empty answer, silently dropping
+        // rows the filter must keep.
+        //
+        // Hold the read lock across the whole evaluation instead: a writer then
+        // waits rather than being mistaken for an empty result. The guard cannot
+        // cross an `await`, and none of the evaluation below awaits.
+        let guard = match index.try_read() {
+            Ok(guard) => guard,
+            // Busy: leave it to the exact scan, which reads the rows' text.
+            Err(_) => return None,
+        };
+        if guard.tokenizer != tokenizer {
+            return None;
+        }
+        // The live population, from the block layer's own set (blocks plus the
+        // append buffer, tombstones removed) - not a full row read of the table,
+        // which is exactly the cost this mask exists to avoid.
+        let mut live: Vec<usize> = self.live_row_ids(table).into_iter().collect();
+        live.sort_unstable();
+        let position: std::collections::HashMap<usize, u32> = live
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect();
+        // Drive the same query tree the plain scan's evaluator would, over a
+        // provider whose postings are answered from the guard held above: the
+        // provider's own lookup would `try_read` again and, on a miss, fall back
+        // to per-row text this mask does not decode.
+        let provider = LockedFulltext {
+            guard: &guard,
+            position: &position,
+        };
+        let ctx =
+            planner::index_scan::IndexEvalContext::new(live.len() as u32).with_fulltext(&provider);
+        let mask = evaluator.evaluate(&ctx).ok()?;
+        Some(
+            (0..live.len() as u32)
+                .filter(|i| mask.is_true(*i))
+                .map(|i| live[i as usize] as u64)
+                .collect(),
+        )
     }
 
     /// The row ids whose tensor parses, ascending: the document order a PLAID
@@ -13237,6 +13406,68 @@ fn query_field_qualifiers(query: &str) -> Vec<&str> {
         out.push(field);
     }
     out
+}
+
+/// [`planner::index_scan::FulltextIndex`] answered from a `TextIndex` the
+/// caller already holds a read guard on.
+///
+/// `RowFulltextProvider` opens the index itself and, on a writer holding it,
+/// falls back to matching each row's text - which needs the text column
+/// decoded. A caller that only has row ids (the candidate-mask path) cannot
+/// afford that and must not turn a busy index into "nothing matches"; it holds
+/// the guard and passes it here instead.
+struct LockedFulltext<'a> {
+    guard: &'a crate::engine::TextIndex,
+    /// `row id -> position in live`. A posting names a storage row id, so it
+    /// has to be mapped back to the position the evaluator speaks in.
+    position: &'a std::collections::HashMap<usize, u32>,
+}
+
+impl planner::index_scan::FulltextIndex for LockedFulltext<'_> {
+    fn postings(&self, term: &str) -> Vec<u32> {
+        let merged = self.guard.merge(&[term.to_string()]);
+        let Some(list) = merged.postings.get(term) else {
+            return Vec::new();
+        };
+        let mut out: Vec<u32> = list
+            .iter()
+            .filter_map(|(doc, _)| self.position.get(&(*doc as usize)).copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// Splits a top-level conjunction into its conjuncts, leaving anything that is
+/// not an `AND` at that level whole.
+///
+/// A filter tree from a vector search is an `AND` of independent predicates
+/// (`available_int = 1 AND filter_fulltext(…)`), and the mask builder answers
+/// each one from a different source. Splitting them is what lets the full-text
+/// side go to the inverted index instead of forcing the columnar evaluator to
+/// handle a shape it does not have.
+fn flatten_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::And(a, b) => {
+            flatten_and(a, out);
+            flatten_and(b, out);
+        }
+        other => out.push(other),
+    }
+}
+
+/// Whether `expr` is nothing but `filter_fulltext` predicates joined by `AND`.
+///
+/// `Or` over a full-text predicate is not: the index can only say which rows a
+/// term matches, and an `OR` with a plain predicate would need the union, not
+/// the intersection, of two different sources.
+fn pure_fulltext(expr: &Expr) -> bool {
+    match expr {
+        Expr::FullText(..) => true,
+        Expr::And(a, b) => pure_fulltext(a) && pure_fulltext(b),
+        _ => false,
+    }
 }
 
 /// Every column position `expr` reads, appended to `out`.

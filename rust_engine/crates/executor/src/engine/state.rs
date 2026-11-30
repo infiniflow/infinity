@@ -2434,7 +2434,7 @@ pub(crate) struct MergeCursor<'a> {
     pub(crate) sources: Vec<Source<'a>>,
     /// Row ids that must not be returned by any source: a re-indexed row's old
     /// copy, or an id a compaction renumbered.
-    pub(crate) overridden: Option<&'a std::collections::HashSet<u64>>,
+    pub(crate) overridden: Option<&'a crate::engine::text_index::IdSet>,
     /// (row, tf, length, winning source)
     pub(crate) cur: Option<(u64, u32, u32, usize)>,
     /// The smallest document still has to be recomputed (a source moved).
@@ -2457,7 +2457,7 @@ impl<'a> MergeCursor<'a> {
     pub(crate) fn new(
         sources: Vec<Source<'a>>,
         _segment_from: usize,
-        overridden: Option<&'a std::collections::HashSet<u64>>,
+        overridden: Option<&'a crate::engine::text_index::IdSet>,
     ) -> Self {
         let df = sources.iter().map(|s| s.df()).sum();
         // `overridden` is filtered on every source (`settle`), so a single source
