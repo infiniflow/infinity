@@ -68,40 +68,48 @@ pub(crate) enum SortKey<'a> {
 }
 
 impl SortKey<'_> {
-    /// `a` vs `b` at this key; `None` means "unknown" - a NULL on either side,
-    /// or a NaN - which the caller treats as a tie and moves to the next key.
-    pub(crate) fn compare(&self, a: usize, b: usize) -> Option<Ordering> {
+    /// `a` vs `b` at this key.
+    ///
+    /// NULL orders before every non-NULL, exactly as the row path's
+    /// `compare_rows` does (so ASC is NULLS FIRST and the caller's `reverse`
+    /// for DESC makes it NULLS LAST). Returning `None` here used to leave NULL
+    /// rows in place, which gave the columnar path a different order from the
+    /// row path for the same query.
+    pub(crate) fn compare(&self, a: usize, b: usize) -> Ordering {
+        // A NULL on either side decides the key on its own.
+        let na = !self.valid(a);
+        let nb = !self.valid(b);
+        if na || nb {
+            return match (na, nb) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Less,
+                (false, true) => Ordering::Greater,
+                (false, false) => unreachable!(),
+            };
+        }
         match self {
-            SortKey::Int32 { values, valid } => {
-                if !valid.get(a) || !valid.get(b) {
-                    return None;
-                }
-                Some(values[a].cmp(&values[b]))
-            }
-            SortKey::Int64 { values, valid } => {
-                if !valid.get(a) || !valid.get(b) {
-                    return None;
-                }
-                (values[a] as f64).partial_cmp(&(values[b] as f64))
-            }
-            SortKey::Float64 { values, valid } => {
-                if !valid.get(a) || !valid.get(b) {
-                    return None;
-                }
-                values[a].partial_cmp(&values[b])
-            }
-            SortKey::Bool { values, valid } => {
-                if !valid.get(a) || !valid.get(b) {
-                    return None;
-                }
-                Some(values[a].cmp(&values[b]))
-            }
-            SortKey::Utf8 { text, valid } => {
-                if !valid.get(a) || !valid.get(b) {
-                    return None;
-                }
-                Some(text.get(a).cmp(text.get(b)))
-            }
+            SortKey::Int32 { values, .. } => values[a].cmp(&values[b]),
+            SortKey::Int64 { values, .. } => (values[a] as f64)
+                .partial_cmp(&(values[b] as f64))
+                .unwrap_or(Ordering::Equal),
+            // `compare_rows` falls back to the text form when the numeric
+            // comparison is unordered (NaN), so the columnar path does too.
+            SortKey::Float64 { values, .. } => values[a]
+                .partial_cmp(&values[b])
+                .unwrap_or_else(|| values[a].to_string().cmp(&values[b].to_string())),
+            SortKey::Bool { values, .. } => values[a].cmp(&values[b]),
+            SortKey::Utf8 { text, .. } => text.get(a).cmp(text.get(b)),
+        }
+    }
+
+    /// Whether row `i` holds a value (rather than NULL) for this key.
+    fn valid(&self, i: usize) -> bool {
+        match self {
+            SortKey::Int32 { valid, .. }
+            | SortKey::Int64 { valid, .. }
+            | SortKey::Float64 { valid, .. }
+            | SortKey::Bool { valid, .. }
+            | SortKey::Utf8 { valid, .. } => valid.get(i),
         }
     }
 }
@@ -134,18 +142,15 @@ mod tests {
     use crate::columnar::Batch;
     use expression::Value;
 
-    /// The row path this module replaces, verbatim: `partial_cmp_value` on the
-    /// cells, `None` = tie, ties broken by the original row index.
+    /// The row path this module replaces: the engine's own `compare_rows`,
+    /// which orders NULL before non-NULL and reverses that for DESC.
     fn row_path_order(rows: &[Vec<Value>], keys: &[(usize, bool)]) -> Vec<usize> {
+        let keys: Vec<(Expr, bool)> = keys.iter().map(|(p, a)| (Expr::Column(*p), *a)).collect();
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by(|a, b| {
-            for (pos, asc) in keys {
-                let Some(ord) = rows[*a][*pos].partial_cmp_value(&rows[*b][*pos]) else {
-                    continue;
-                };
-                if ord != Ordering::Equal {
-                    return if *asc { ord } else { ord.reverse() };
-                }
+            let ord = crate::engine::state::compare_rows(&rows[*a], &rows[*b], &keys);
+            if ord != Ordering::Equal {
+                return ord;
             }
             a.cmp(b)
         });
@@ -164,9 +169,7 @@ mod tests {
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by(|a, b| {
             for (k, (_, asc)) in keys.iter().enumerate() {
-                let Some(ord) = sort_keys[k].compare(*a, *b) else {
-                    continue;
-                };
+                let ord = sort_keys[k].compare(*a, *b);
                 if ord != Ordering::Equal {
                     return if *asc { ord } else { ord.reverse() };
                 }

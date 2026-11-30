@@ -915,9 +915,10 @@ impl Engine {
                 Some(sort_keys) => {
                     order.sort_by(|a, b| {
                         for (k, (_, asc)) in keys.iter().enumerate() {
-                            let Some(ord) = sort_keys[k].compare(*a, *b) else {
-                                continue;
-                            };
+                            // `compare` orders NULL before non-NULL, so the
+                            // direction's `reverse` below makes DESC NULLS
+                            // LAST — the row path's rule.
+                            let ord = sort_keys[k].compare(*a, *b);
                             if ord != std::cmp::Ordering::Equal {
                                 return if *asc { ord } else { ord.reverse() };
                             }
