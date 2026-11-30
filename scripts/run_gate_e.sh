@@ -24,16 +24,23 @@ WORK=${WORK:-$ROOT/.scratch/gate_e}
 BIN="$ROOT/rust_engine/target/release/infinity"
 PY=${PY:-$ROOT/.venv/bin/python}
 
-# `WORK` is `rm -rf`ed below, so require an explicit path under `.scratch/`
+# `WORK` is `rm -rf`ed below, so require it to resolve inside `.scratch/`
 # before touching it: an exported WORK=/ or WORK=$HOME would otherwise delete
-# it wholesale.
-case "$WORK" in
-    "$ROOT/.scratch/"*|"$ROOT"/.scratch/*) ;;
+# it wholesale. Compare canonicalised paths, not the exported string: `.scratch/x/..`
+# and a directory symlink both match a prefix test while resolving elsewhere,
+# so the delete would land there. `realpath -m` resolves what exists and
+# normalises the rest, and the project's coreutils is GNU, where it also
+# follows a symlink whose target does not exist yet.
+SCRATCH=$(realpath -m -- "$ROOT/.scratch")
+resolved=$(realpath -m -- "$WORK")
+case "$resolved" in
+    "$SCRATCH"/*) ;;
     *)
-        echo "WORK must be under $ROOT/.scratch, got: $WORK" >&2
+        echo "WORK must resolve inside $SCRATCH, got: $WORK -> $resolved" >&2
         exit 1
         ;;
 esac
+WORK=$resolved
 
 mkdir -p "$WORK"
 rm -rf "$WORK/data" "$WORK/baseline.log" "$WORK/latest.log"
