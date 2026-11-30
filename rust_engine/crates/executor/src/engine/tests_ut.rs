@@ -22027,4 +22027,70 @@ mod tests {
             "nothing was drained"
         );
     }
+
+    /// A capacity dump that runs inside a commit's bottom half must not wait for
+    /// a checkpoint's `flush_lock`.
+    ///
+    /// `Engine::flush_table` takes `flush_lock` **for writing first** and asks
+    /// for the table's bottom gate only afterwards, so a bottom half that blocks
+    /// on the read closes the cycle commit -> flush_lock, checkpoint -> bottom
+    /// gate: both park with no error and no timeout. The soak lane hit exactly
+    /// that on a two-core runner - every writer idle on its first `INSERT` of
+    /// the round while the flusher sat on its first `FLUSH DATA`, for the whole
+    /// budget - and `dump_secondary_over_capacity_blocking` documents the same
+    /// trap for the secondary tails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_capacity_dump_in_a_commit_bottom_does_not_wait_for_the_checkpoint() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        // Large enough that the insert below does not dump on its own; the test
+        // calls the dump itself so the two halves are the only difference.
+        e.set_memindex_capacity(1000);
+        e.execute("CREATE TABLE bd (id INTEGER, sv EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE INDEX i_bd ON bd (sv) USING SPANN WITH (min_rows=1, metric='l2', \
+             max_partition_size=16, num_centroids=4);",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO bd VALUES (0, [0.1, 0.2, 0.3, 0.4]);")
+            .await
+            .unwrap();
+
+        let table = e.qualified_table("bd");
+        let key = e.table_key(&table);
+        // A checkpoint has started and holds the write half.
+        let held = e.storage.flush_lock.write().await;
+
+        // Outside a bottom half the dump waits for it - which is what makes the
+        // second half of this test meaningful rather than vacuous.
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            e.dump_index_transaction(&table, "i_bd"),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "the dump never reached flush_lock (nothing to seal?), so this test proves nothing"
+        );
+
+        // Inside the bottom half it must skip instead of waiting.
+        let jumped = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            crate::engine::statements::HeldBottom::scope(
+                &key,
+                e.dump_index_transaction(&table, "i_bd"),
+            ),
+        )
+        .await;
+        drop(held);
+        assert!(
+            jumped.is_ok(),
+            "a capacity dump inside a commit's bottom half waited for the checkpoint's flush_lock"
+        );
+    }
 }
