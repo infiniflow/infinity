@@ -691,14 +691,22 @@ impl Engine {
         for meta in engine.storage.catalog.list_tables().unwrap_or_default() {
             let key = engine.table_key(&meta.name);
             let counts = engine.block_segment_row_counts(&key);
+            // The rows the replay put back sit **above** the rows the files
+            // hold, and the map has to cover them: it is what the mirror sizes
+            // each block's window from, so a map that stops at the on-disk
+            // extent left every replayed row in the append buffer while the
+            // checkpoint still raised the floor `CLEANUP` prunes the WAL by -
+            // and the next restart found only the rows the files had.
+            let buffered = engine.buffered_segment_extents(&meta.name);
             let next = engine.next_row_seq(&key).unwrap_or(0);
             let mut tables = engine.tables.lock().unwrap();
             let entry = tables.entry(key).or_default();
-            for (id, rows) in counts {
-                entry.segments.entry(id).or_insert(SegmentEntry {
-                    id,
-                    rows: rows.min(u32::MAX as u64) as u32,
-                });
+            for (id, rows) in counts.into_iter().chain(buffered) {
+                let segment = entry
+                    .segments
+                    .entry(id)
+                    .or_insert(SegmentEntry { id, rows: 0 });
+                segment.rows = segment.rows.max(rows.min(u32::MAX as u64) as u32);
             }
             if next > 0 {
                 entry.row_counter = Some(((next >> 32) as u32, (next & 0xffff_ffff) as u32, false));

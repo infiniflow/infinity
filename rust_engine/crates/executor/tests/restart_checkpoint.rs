@@ -158,6 +158,51 @@ async fn deleting_the_wal_file_after_checkpoint_keeps_state() {
     );
 }
 
+/// A checkpoint taken **after a replay** must write the replayed rows into the
+/// block files, not just the window the files already held.
+///
+/// The rows a crash leaves in the log are replayed into the append buffer at
+/// open, so `count(*)` answers with them before any mirror runs. The mirror
+/// still sizes its window from the segment map, which a directory loaded from
+/// disk fills from the block `version` files - the rows *below* the replay. A
+/// write bounded by that window leaves the replayed rows in the buffer while
+/// the checkpoint claims their timestamp (`Engine::mirrored_ts`), and the next
+/// `CLEANUP` prunes the segments that were their only copy.
+#[tokio::test]
+async fn a_checkpoint_after_a_replay_mirrors_the_replayed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let e = open(dir.path()).await;
+        e.execute("CREATE TABLE t (id INTEGER);").await.unwrap();
+        e.execute("INSERT INTO t VALUES (0), (1), (2);")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        // Five more rows, and no checkpoint: the state a `kill -9` leaves.
+        e.execute("INSERT INTO t VALUES (3), (4), (5), (6), (7);")
+            .await
+            .unwrap();
+    }
+    {
+        // The reopen replays the five rows into the buffer.
+        let e = open(dir.path()).await;
+        assert_eq!(count(&e).await, 8, "the replay itself lost a row");
+        e.flush().await.unwrap();
+        assert_eq!(
+            e.segment_row_counts("t"),
+            vec![(0u32, 8u64)],
+            "the segment map stopped below the rows the replay put back"
+        );
+        e.cleanup().await.unwrap();
+    }
+    let e = open(dir.path()).await;
+    assert_eq!(
+        count(&e).await,
+        8,
+        "a cleanup pruned rows the checkpoint never mirrored"
+    );
+}
+
 /// The `restart_test` shape: one directory, iteration after iteration. Each
 /// round inserts 8192 rows per statement on one connection while a checkpoint
 /// runs under it, then the process is "killed" (dropped without `close`), and
