@@ -973,20 +973,30 @@ pub fn explain_select(p: &SelectPlan) -> Vec<String> {
                     .order_by
                     .iter()
                     .map(|k| {
-                        let col = match &k.expr {
-                            Some(e) if !matches!(e, ExprAst::Column(_)) => {
-                                render_expr_m(e, &ids, p.logical)
+                        // `ORDER BY row_id()` is the synthetic `__rowid` and
+                        // the reference prints it as `ROW_ID (#id)`. The parser
+                        // keeps the plain text of a non-column term in
+                        // `k.column`, so the func form must be recognised before
+                        // the generic expression branch takes it.
+                        let is_row_id = k.column.eq_ignore_ascii_case("row_id")
+                            || matches!(&k.expr,
+                                Some(ExprAst::Func { name, args })
+                                    if args.is_empty() && name.eq_ignore_ascii_case("row_id"));
+                        let col = if is_row_id {
+                            match ids.get("__rowid") {
+                                Some(id) => format!("ROW_ID (#{id})"),
+                                None => "ROW_ID".to_string(),
                             }
-                            _ if k.column.eq_ignore_ascii_case("row_id") => {
-                                match ids.get("__rowid") {
-                                    Some(id) => format!("ROW_ID (#{id})"),
-                                    None => "ROW_ID".to_string(),
+                        } else {
+                            match &k.expr {
+                                Some(e) if !matches!(e, ExprAst::Column(_)) => {
+                                    render_expr_m(e, &ids, p.logical)
                                 }
+                                _ => match ids.get(&k.column) {
+                                    Some(id) => format!("{} (#{id})", k.column),
+                                    None => k.column.clone(),
+                                },
                             }
-                            _ => match ids.get(&k.column) {
-                                Some(id) => format!("{} (#{id})", k.column),
-                                None => k.column.clone(),
-                            },
                         };
                         format!("{col} {}", if k.asc { "ASC" } else { "DESC" })
                     })
