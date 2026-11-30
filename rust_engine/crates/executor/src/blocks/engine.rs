@@ -5524,6 +5524,35 @@ impl Engine {
             .unwrap_or(0)
     }
 
+    /// The per-segment extent of the rows the append buffer holds.
+    ///
+    /// A directory reopened after a crash keeps its rows in two places: the
+    /// block files, up to the newest `create` their `version` files name
+    /// ([`Self::block_segment_row_counts`]), and the append buffer the WAL
+    /// replay refilled. The segment map is built from the first at open, and
+    /// the mirror sizes its block window from that map - so a map that stops
+    /// at the on-disk extent leaves every replayed row in the buffer, and the
+    /// checkpoint still claims its timestamp for the log that held them.
+    ///
+    /// Ids only: the buffer is columnar, and materialising the cells here
+    /// would copy the table's whole unflushed tail on every open.
+    pub(crate) fn buffered_segment_extents(&self, table: &str) -> Vec<(u32, u64)> {
+        let key = self.table_key(table);
+        let mut out: std::collections::BTreeMap<u32, u64> = Default::default();
+        let tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get(&key) else {
+            return Vec::new();
+        };
+        for k in 0..entry.pending_rows.len() {
+            let seq = entry.pending_rows.row_id(k) as u64;
+            let end = (seq & 0xffff_ffff) + 1;
+            out.entry((seq >> 32) as u32)
+                .and_modify(|e| *e = (*e).max(end))
+                .or_insert(end);
+        }
+        out.into_iter().collect()
+    }
+
     /// The rows the commits since the last checkpoint appended, by row id
     /// (the reference's `BufferObject` for the blocks they land in).
     pub(crate) fn pending_rows_of(&self, table: &str) -> Vec<(usize, Vec<Value>)> {

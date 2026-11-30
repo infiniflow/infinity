@@ -26,6 +26,7 @@
 //! rows survive.
 
 use std::collections::BinaryHeap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 use super::PartitionKey;
@@ -138,7 +139,18 @@ pub struct SearchSet {
     /// (`pruning_threshold` in the reference).
     capacity: usize,
     heap: BinaryHeap<Entry>,
-    seen: HashSet<u64>,
+    /// Per row id, the best lower bound (`score - err`) any copy of it was
+    /// offered with.
+    ///
+    /// A map rather than a set because a chain **can** name one row twice: a
+    /// leaf a merge copied rows out of without retiring it leaves the same row
+    /// in two reachable leaves (`Coverage::duplicates`, 44 of them in one
+    /// measured soak run). A set froze such a row at whichever copy the walk
+    /// reached first - and the first copy is not the better one: it is whichever
+    /// leaf the descent happened to scan, while the other copy can carry a code
+    /// from a centroid that ranks the row first. Dropping the better copy loses
+    /// a row the exact rescoring would have answered with.
+    best: HashMap<u64, f32>,
     /// Candidates offered, for the metrics in §16.4.
     offered: usize,
 }
@@ -151,7 +163,7 @@ impl SearchSet {
             k,
             capacity,
             heap: BinaryHeap::with_capacity(capacity + 1),
-            seen: HashSet::new(),
+            best: HashMap::new(),
             offered: 0,
         }
     }
@@ -199,9 +211,16 @@ impl SearchSet {
             return;
         }
         self.offered += 1;
-        if !self.seen.insert(id) {
-            return;
+        // A second copy of a row the index names twice is kept when it beats
+        // the first one and dropped when it cannot: `into_sorted` collapses the
+        // copies, so the row is ranked by its **best** code, not by whichever
+        // leaf the walk reached first.
+        let lower = score - err;
+        match self.best.get(&id) {
+            Some(&seen) if seen <= lower => return,
+            _ => {}
         }
+        self.best.insert(id, lower);
         if self.heap.len() < self.capacity {
             self.heap.push(Entry { score, err, id });
             return;
@@ -218,12 +237,19 @@ impl SearchSet {
     }
 
     /// The surviving entries, best first, truncated to `k`.
+    ///
+    /// One entry per row id: the pops come out worst-first, so after the
+    /// reverse the **first** copy of an id is its best one and the rest are
+    /// dropped (`add` kept them only because a copy that beats the first one
+    /// has to be able to displace it).
     pub fn into_sorted(mut self) -> Vec<(u64, f32)> {
         let mut out: Vec<(u64, f32)> = Vec::with_capacity(self.heap.len());
         while let Some(e) = self.heap.pop() {
             out.push((e.id, e.score));
         }
         out.reverse();
+        let mut taken: HashSet<u64> = HashSet::with_capacity(self.k);
+        out.retain(|(id, _)| taken.insert(*id));
         out.truncate(self.k);
         out
     }
@@ -336,17 +362,30 @@ impl Beam {
 mod tests {
     use super::*;
 
+    /// A row the index names twice - a leaf a merge copied rows out of without
+    /// retiring, so the same id sits in two reachable leaves
+    /// (`Coverage::duplicates`; one soak run had 44) - is ranked by its
+    /// **better** copy.
+    ///
+    /// The walk reaches leaves in bound order, so the first copy offered is not
+    /// the one whose code places the row first. Freezing the row at it answers a
+    /// query without a row that the exact rescoring would have ranked first: a
+    /// self-query's own copy scored 1.03 while its other copy scored 0, and at
+    /// `topn = 100` the first never made the cut.
     #[test]
-    fn keeps_the_k_best_and_dedupes() {
-        let mut set = SearchSet::new(3, 0);
-        for (id, score) in [(1u64, 0.5f32), (2, 0.1), (3, 0.9), (4, 0.05), (2, 0.0)] {
+    fn a_row_named_twice_is_ranked_by_its_better_copy() {
+        let mut set = SearchSet::new(2, 4);
+        for (id, score) in [(1u64, 0.5f32), (2, 0.1), (3, 0.9), (4, 0.05)] {
             set.add(score, 0.0, id);
         }
+        // The worse copy cannot help; the better one has to displace it.
+        set.add(0.8, 0.0, 2);
+        set.add(0.0, 0.0, 2);
         let got = set.into_sorted();
         assert_eq!(
             got.iter().map(|(id, _)| *id).collect::<Vec<_>>(),
-            vec![4, 2, 1],
-            "the second offer of id 2 is a duplicate and is ignored (first one wins)"
+            vec![2, 4],
+            "id 2 is ranked by its best copy and appears once: {got:?}"
         );
     }
 

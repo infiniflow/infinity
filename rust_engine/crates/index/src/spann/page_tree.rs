@@ -421,21 +421,70 @@ impl<'a> PageTree<'a> {
             if self.ensure_slots(key).is_err() {
                 return None;
             }
-            let Some(page) = self.pages.get_mut(&key) else {
-                continue;
+            let (members, level, centroid, children, radius, rot_centroid) = {
+                let Some(page) = self.pages.get_mut(&key) else {
+                    continue;
+                };
+                let members = std::mem::take(&mut page.members);
+                page.published = 0;
+                page.recount(self.per_member);
+                (
+                    members,
+                    page.level,
+                    page.centroid.clone(),
+                    page.children.clone(),
+                    page.radius,
+                    page.rot_centroid(&self.rot).to_vec(),
+                )
             };
-            let members = std::mem::take(&mut page.members);
-            page.published = 0;
-            page.recount(self.per_member);
+            // The radius this page is written with is recomputed from what it
+            // actually names, not taken from the incremental bookkeeping.
+            //
+            // The reader prunes a subtree on `|q − centroid| − radius`
+            // (`radius_lower`), so the number has to reach every row the page
+            // stands for, and a shadowed page mixes rows this checkpoint added
+            // with rows published long ago. One leaf written short is enough to
+            // lose its rows at a tight `k` and keep them at a loose one - the
+            // soak lane answered `SPANN self-query 2791` without it while
+            // `leaf 247` claimed `radius = 0.6232` against `|q − centroid| =
+            // 1.3692`. A leaf bounds its members' own `‖x − c‖`, which the
+            // codes carry; a branch bounds `|c − c_child| + r_child`, the same
+            // rule `widen_upwards` maintains on the way up.
+            let reach = if level <= 1 {
+                members
+                    .iter()
+                    .fold(radius, |reach, member| reach.max(member.code.norm))
+            } else {
+                children.iter().fold(radius, |reach, child| {
+                    let bound = self
+                        .pages
+                        .get(child)
+                        .map(|page| (page.centroid.clone(), page.radius))
+                        .or_else(|| {
+                            self.src
+                                .page(*child)
+                                .map(|meta| (meta.centroid, meta.radius))
+                        });
+                    match bound {
+                        Some((bound_centroid, bound_radius)) => {
+                            reach.max(l2_sq(&centroid, &bound_centroid).sqrt() + bound_radius)
+                        }
+                        None => reach,
+                    }
+                })
+            };
+            if let Some(page) = self.pages.get_mut(&key) {
+                page.radius = reach;
+            }
             partitions.push(Partition::from_decoded(
                 key as PartitionKey,
-                page.level,
+                level,
                 self.dim,
-                page.centroid.clone(),
-                page.radius,
-                page.rot_centroid(&self.rot).to_vec(),
+                centroid,
+                reach,
+                rot_centroid,
                 members,
-                page.children
+                children
                     .iter()
                     .map(|child| *child as PartitionKey)
                     .collect(),
@@ -969,6 +1018,17 @@ impl<'a> PageTree<'a> {
                 vectors.len()
             )));
         }
+        // The parent's child list is what **retires** the source, so it has to
+        // be reserved in the dirty set *before* a single row moves. `mark_dirty`
+        // is the one call here that can refuse (`PageTreeError::Full`), and it
+        // used to happen after the rows were appended to the targets: a refusal
+        // then left them in two reachable leaves - the targets' copies and the
+        // source, which the unwritten parent still names - i.e. `Coverage::
+        // duplicates`, and 44 such rows were the state a soak lane reported
+        // (`SPANN self-query 2760` answered a hundred neighbours without it, and
+        // the row's second copy ranked outside the cut). Refusing here instead
+        // leaves the tree untouched.
+        self.mark_dirty(parent)?;
         let mut room: Vec<usize> = candidates.iter().map(|c| c.2).collect();
         let mut plan: Vec<usize> = Vec::with_capacity(vectors.len());
         for vector in &vectors {
@@ -1218,6 +1278,85 @@ mod tests {
             tree.to_spann_delta().is_some(),
             "the accepted rows are a delta"
         );
+    }
+
+    /// A page is written with a radius that reaches **everything it names**.
+    ///
+    /// The reader prunes a subtree on `|q − centroid| − radius`
+    /// (`search::radius_lower`), so a leaf whose sphere is tighter than its own
+    /// members hides them from a tight `k` and shows them at a loose one - the
+    /// soak lane answered `SPANN self-query 2791` without a row that sat in
+    /// `leaf 247` at `radius = 0.6232`, `|q − centroid| = 1.3692`. The rows here
+    /// land on one leaf, deliberately further from its centroid than the
+    /// fixture's published radius, and a fixup pass with **no source at all**
+    /// settles them - the dequantized path, which has to widen for the error it
+    /// cannot see.
+    #[test]
+    fn a_delta_page_bounds_every_row_it_names() {
+        let opts = Options {
+            max_partition_size: 64,
+            min_partition_size: 2,
+            ..Options::default()
+        };
+        let src = published_tree(2, 4);
+        let rot = Rotation::new(DIM, opts.seed);
+        let mut tree =
+            PageTree::new(DIM, opts, rot, &src, 0, 1000, 1 << 20, 1 << 20).expect("fixture opens");
+        let mut appended: Vec<(u64, Vec<f32>)> = Vec::new();
+        for i in 0..6u64 {
+            // Leaf 1's centroid is `[100, 0, …]`, so these sit 3–8 away from it
+            // while the fixture publishes `radius = 1.0`.
+            let mut vector = vec![0.0f32; DIM];
+            vector[0] = 103.0 + i as f32;
+            let id = 1_000 + i;
+            tree.insert(id, &vector).expect("the row is taken");
+            appended.push((id, vector));
+        }
+        tree.run_fixups(None, 8);
+        let delta = tree
+            .to_spann_delta()
+            .expect("the appended rows are a delta");
+        let all = delta.partitions();
+        for part in all {
+            if part.level <= 1 {
+                let reach = part
+                    .members
+                    .iter()
+                    .fold(0.0f32, |reach, member| reach.max(member.code.norm));
+                assert!(
+                    part.radius + 1e-4 >= reach,
+                    "leaf {} claims radius {}, its codes reach {reach}",
+                    part.key,
+                    part.radius
+                );
+            }
+            for (id, vector) in &appended {
+                if part.members.iter().any(|member| member.id == *id) {
+                    let distance = l2_sq(vector, &part.centroid).sqrt();
+                    assert!(
+                        part.radius + 1e-4 >= distance,
+                        "leaf {} claims radius {} but holds row {id} at {distance}",
+                        part.key,
+                        part.radius
+                    );
+                }
+            }
+            if part.level > 1 {
+                for child in &part.children {
+                    let Some(child) = all.iter().find(|part| part.key == *child) else {
+                        continue;
+                    };
+                    let bound = l2_sq(&part.centroid, &child.centroid).sqrt() + child.radius;
+                    assert!(
+                        part.radius + 1e-4 >= bound,
+                        "branch {} claims radius {} but child {} reaches {bound}",
+                        part.key,
+                        part.radius,
+                        child.key
+                    );
+                }
+            }
+        }
     }
 
     /// At the height cap a split cannot add a level: the second half becomes a

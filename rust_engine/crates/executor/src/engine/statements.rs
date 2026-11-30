@@ -691,14 +691,22 @@ impl Engine {
         for meta in engine.storage.catalog.list_tables().unwrap_or_default() {
             let key = engine.table_key(&meta.name);
             let counts = engine.block_segment_row_counts(&key);
+            // The rows the replay put back sit **above** the rows the files
+            // hold, and the map has to cover them: it is what the mirror sizes
+            // each block's window from, so a map that stops at the on-disk
+            // extent left every replayed row in the append buffer while the
+            // checkpoint still raised the floor `CLEANUP` prunes the WAL by -
+            // and the next restart found only the rows the files had.
+            let buffered = engine.buffered_segment_extents(&meta.name);
             let next = engine.next_row_seq(&key).unwrap_or(0);
             let mut tables = engine.tables.lock().unwrap();
             let entry = tables.entry(key).or_default();
-            for (id, rows) in counts {
-                entry.segments.entry(id).or_insert(SegmentEntry {
-                    id,
-                    rows: rows.min(u32::MAX as u64) as u32,
-                });
+            for (id, rows) in counts.into_iter().chain(buffered) {
+                let segment = entry
+                    .segments
+                    .entry(id)
+                    .or_insert(SegmentEntry { id, rows: 0 });
+                segment.rows = segment.rows.max(rows.min(u32::MAX as u64) as u32);
             }
             if next > 0 {
                 entry.row_counter = Some(((next >> 32) as u32, (next & 0xffff_ffff) as u32, false));
@@ -5284,10 +5292,48 @@ impl Engine {
                         // codes cannot be read, so every scan skips the leaf
                         // while coverage counts the row as held.
                         let members = chain.slot_members(meta.key);
+                        // Each member's own declaration, `‖x − c‖` in its code,
+                        // against the radius the same page claims. `radius` is
+                        // written as the max over the members (`make_leaf`,
+                        // `insert`, `merge` all widen it), so a member outside it
+                        // says the radius was written short - the one violation
+                        // `partition`'s own test forbids and a chunk has no test
+                        // for.
+                        let (mut worst_norm, mut outside) = (0.0f32, 0usize);
+                        for member in members.iter().flatten() {
+                            worst_norm = worst_norm.max(member.code.norm);
+                            if member.code.norm > meta.radius + 1e-4 {
+                                outside += 1;
+                            }
+                        }
+                        // `tree_meta()` lists every key the chain can name,
+                        // retired leaves included: a leaf a merge emptied keeps
+                        // its old slot page in an older layer and is named there
+                        // while no descent from the root reaches it. A row whose
+                        // only copy sits in such a leaf is `covered` and
+                        // unanswerable at the same time, which is the difference
+                        // between "the tree lost it" and "the tree hides it".
+                        let reachable = {
+                            let mut seen = std::collections::HashSet::new();
+                            let mut stack = vec![chain.root()];
+                            let mut found = false;
+                            while let Some(key) = stack.pop() {
+                                if !seen.insert(key) {
+                                    continue;
+                                }
+                                if key == meta.key {
+                                    found = true;
+                                    break;
+                                }
+                                stack.extend(chain.children(key));
+                            }
+                            found
+                        };
                         out.push_str(&format!(
                             "\n  chain{at} leaf {} holds the probe: ids={} members={:?} \
                              declared={} level={} radius={:.4} |q−centroid|={:.4} \
-                             bounded={} codes_readable={}",
+                             bounded={} codes_readable={} reachable={} \
+                             max_member_norm={:.4} members_outside_radius={}",
                             meta.key,
                             rows.len(),
                             members.as_ref().map(|m| m.len()),
@@ -5296,7 +5342,10 @@ impl Engine {
                             meta.radius,
                             centroid_distance,
                             centroid_distance <= meta.radius + 1e-4,
-                            members.is_some()
+                            members.is_some(),
+                            reachable,
+                            worst_norm,
+                            outside
                         ));
                     }
                     for topn in [10usize, 1024] {

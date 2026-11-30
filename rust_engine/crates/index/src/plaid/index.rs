@@ -1460,7 +1460,7 @@ impl PlaidIndex {
         if n_rerank == 0 {
             return PlaidQueryResult::default();
         }
-        select_best(&mut doc_scores, n_rerank);
+        let n_rerank = select_with_ties(&mut doc_scores, n_rerank, n_doc_to_score.max(n_rerank));
         let rerank_ids: Vec<u32> = doc_scores[..n_rerank].iter().map(|x| x.1).collect();
         let exact = self.exact_score_batch(query, n_query_tokens, &rerank_ids);
         let mut final_scores: Vec<(f32, u32)> = exact.into_iter().zip(rerank_ids).collect();
@@ -1526,7 +1526,7 @@ impl PlaidIndex {
         if n_rerank == 0 {
             return PlaidQueryResult::default();
         }
-        select_best(&mut doc_scores, n_rerank);
+        let n_rerank = select_with_ties(&mut doc_scores, n_rerank, n_doc_to_score.max(n_rerank));
         let rerank_ids: Vec<u32> = doc_scores[..n_rerank].iter().map(|x| x.1).collect();
         let exact = self.exact_score_batch(query, n_query_tokens, &rerank_ids);
         let mut final_scores: Vec<(f32, u32)> = exact.into_iter().zip(rerank_ids).collect();
@@ -2125,6 +2125,39 @@ fn select_best(scores: &mut Vec<(f32, u32)>, keep: usize) {
     sort_desc(scores);
 }
 
+/// [`select_best`], but the cut falls **after** every entry tied with the last
+/// one kept, up to `cap`.
+///
+/// The first pass scores a document by the centroids its tokens fell in
+/// ([`PlaidIndex::approximate_score`]), which is one value per centroid list:
+/// every document sharing a probed centroid carries exactly the same score.
+/// Cutting such a tie at `n_full_scores` keeps an arbitrary slice of it -
+/// `sort_desc` breaks ties by document id - so the document the exact pass
+/// would have ranked first is usually left outside the slice. A 900-document
+/// column trained to 8 centroids answered `176, 177, 178` for a query whose
+/// answer was `133, 132, 134`, every time, because the rerank never saw the
+/// right list. `n_doc_to_score` is the budget for exact scoring, so the tie is
+/// what that budget is spent on.
+///
+/// Returns the number of entries kept; `scores` is truncated to them.
+fn select_with_ties(scores: &mut Vec<(f32, u32)>, keep: usize, cap: usize) -> usize {
+    if keep >= scores.len() {
+        sort_desc(scores);
+        return scores.len();
+    }
+    let cmp = |a: &(f32, u32), b: &(f32, u32)| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1));
+    scores.select_nth_unstable_by(keep, cmp);
+    let borderline = scores[keep].0;
+    let tied = scores.iter().filter(|entry| entry.0 >= borderline).count();
+    let keep = tied.clamp(keep, cap.max(keep)).min(scores.len());
+    if keep < scores.len() {
+        scores.select_nth_unstable_by(keep, cmp);
+        scores.truncate(keep);
+    }
+    sort_desc(scores);
+    scores.len()
+}
+
 /// Reservoir sampling of `count` embedding indices (`RandomPermutatePartially` +
 /// reservoir in the reference).
 fn sample_indices(n: usize, count: usize) -> Vec<usize> {
@@ -2214,6 +2247,57 @@ mod tests {
             }
         }
         assert!(index.quantizer().unwrap().is_trained());
+    }
+
+    /// The first pass scores a document by the centroids its tokens landed in,
+    /// so every document of one centroid list is an exact tie; the exact pass
+    /// used to be handed an arbitrary slice of that tie (ties broke by document
+    /// id, highest first). The answer then came from the wrong part of the
+    /// table every time: 900 unit vectors on a circle answered `176, 177, 178`
+    /// for a query whose answer is `133, 132, 134`.
+    #[test]
+    fn the_exact_pass_sees_the_whole_tie_at_its_cut() {
+        const DIM: u32 = 4;
+        const K: u32 = 8;
+        const DOCS: usize = 900;
+        let mut flat = Vec::with_capacity(DOCS * DIM as usize);
+        let mut angles = Vec::with_capacity(DOCS);
+        for i in 0..DOCS {
+            let angle = std::f32::consts::TAU * i as f32 / DOCS as f32;
+            angles.push(angle);
+            flat.extend_from_slice(&[angle.cos(), angle.sin(), 0.0, 0.0]);
+        }
+        let mut index = PlaidIndex::new(0, DIM, 4, K, false).unwrap();
+        index.train(K, &flat, DOCS, 4).unwrap();
+        index
+            .add_multiple_docs_embeddings(&flat, &vec![1u32; DOCS])
+            .unwrap();
+
+        // `SEARCH MATCH TENSOR (... 'topn=3')` with the statement's defaults.
+        let query = [0.6f32, 0.8, 0.0, 0.0];
+        let bitmask = Bitmask::new_all_true(DOCS);
+        let result = index.search_with_bitmask(&query, 1, 3, &bitmask, 8, 0.0, 300, 30);
+        // What the query's own score is, per document, out of the column: the
+        // ranking the index approximates.
+        let score = |id: usize| 0.6f32 * angles[id].cos() + 0.8 * angles[id].sin();
+        let mut exact: Vec<usize> = (0..DOCS).collect();
+        exact.sort_by(|a, b| score(*b).total_cmp(&score(*a)));
+        // 900 points 0.4 degrees apart: a 4-bit code cannot order the four
+        // documents around the query, so the assertion is that the answer is a
+        // genuine neighbour set - every hit within 1e-2 of the best score -
+        // not that it reproduces the exact ranking. The arbitary slice failed
+        // this by 0.04 (documents 17 degrees away scored 0.955 against 0.999).
+        let best = score(exact[0]);
+        assert_eq!(result.ids.len(), 3);
+        assert!(
+            result
+                .ids
+                .iter()
+                .all(|id| score(*id as usize) >= best - 1e-2),
+            "the answer came from outside the tie the cut fell in: {:?} (best {:?})",
+            result.ids,
+            &exact[..3]
+        );
     }
 
     /// C++: `PlaidIndexTest.test_search` plus a recall assertion: querying a
