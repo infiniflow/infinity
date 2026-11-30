@@ -288,10 +288,7 @@ impl QueryNode {
                     let mut positions = std::collections::HashMap::new();
                     for child in or_list {
                         if let QueryNode::Term(term) = &child {
-                            // An index hint selects postings; the reference
-                            // identifies a clause by its column and term.
-                            let column = term.column.split('@').next().unwrap_or(&term.column);
-                            let key = (column.to_owned(), term.term.clone());
+                            let key = (term.column.clone(), term.term.clone());
                             let pos = *positions.entry(key).or_insert(unique.len());
                             if let Some(QueryNode::Term(first)) = unique.get_mut(pos) {
                                 first.boost += term.boost;

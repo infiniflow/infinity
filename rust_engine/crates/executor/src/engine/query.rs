@@ -2273,7 +2273,7 @@ impl Engine {
                 if has_rows && index_type.eq_ignore_ascii_case("FULLTEXT") {
                     let tokenizer = self.index_tokenizer(table, column);
                     if let Some(index_id) = created_index_id {
-                        self.text_index_for_id(table, index_id, column, tokenizer)
+                        self.text_index_with_tokenizer_of_id(table, index_id, column, tokenizer)
                             .await?;
                     }
                 }

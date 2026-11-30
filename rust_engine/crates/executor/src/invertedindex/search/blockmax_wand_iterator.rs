@@ -576,8 +576,7 @@ pub(crate) struct BlockMaxWandIterator<'a> {
     prefix: Vec<usize>,
     /// Score every candidate instead of pruning (the reference's
     /// `EarlyTermAlgo::kNaive`, i.e. `block_max=false`): no pivot, no block
-    /// bound, no early termination. It exists to measure what the pruning is
-    /// worth, and is never selected unless asked for.
+    /// bound, no early termination. Signed weights also require this mode.
     naive: bool,
     /// Top-k, sorted by score (desc) then doc id (asc), like the scan path.
     best: Vec<(u64, f64)>,
@@ -688,6 +687,9 @@ impl<'a> BlockMaxWandIterator<'a> {
         order.sort_unstable();
         let order_scratch = vec![0u128; order.len()];
         let num_cursors = cursors.len();
+        // A document can skip a negative clause and score zero for it. Adding
+        // its negative bound would let WAND prune a qualifying document.
+        let naive = cursors.iter().any(|cursor| cursor.weight < 0.0);
         Self {
             fields: field_count,
             dead,
@@ -705,7 +707,7 @@ impl<'a> BlockMaxWandIterator<'a> {
             prefix_len: 0,
             total_upper,
             prefix: Vec::new(),
-            naive: false,
+            naive,
             best: Vec::new(),
             threshold: f32::NEG_INFINITY,
             doc_id: None,

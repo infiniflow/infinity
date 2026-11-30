@@ -336,6 +336,20 @@ async fn multi_field_msm_uses_the_index_analyzer_and_accepts_spaced_fields() {
     }
     let sql = "SELECT id FROM t SEARCH MATCH TEXT ('body,grams@t_grams_std','abc','topn=10;minimum_should_match=2');";
     assert!(sorted_ids(&e.execute(sql).await.unwrap()).is_empty());
+    // The standard index sees the whole token; the bigram index also finds
+    // "ab" inside "abc". Both streams count for the row present in both.
+    for (msm, expected) in [(1, vec![2, 3]), (2, vec![3])] {
+        let sql = format!("SELECT id FROM t SEARCH MATCH TEXT ('grams@t_grams_std,grams@t_grams','ab','minimum_should_match={msm}');");
+        assert_eq!(
+            sorted_ids(&e.execute(&sql).await.unwrap()),
+            expected,
+            "{sql}"
+        );
+    }
+    for algo in ["bmw", "false"] {
+        let sql = format!("SELECT id FROM t SEARCH MATCH TEXT ('body,grams^-100','abc','minimum_should_match=1;threshold=0.1;block_max={algo}');");
+        assert_eq!(sorted_ids(&e.execute(&sql).await.unwrap()), [1], "{sql}");
+    }
 }
 
 #[tokio::test]

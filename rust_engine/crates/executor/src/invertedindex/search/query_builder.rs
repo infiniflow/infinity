@@ -33,7 +33,7 @@
 //! than one analysed term becomes a phrase carrying `~slop` (default 0), while
 //! an unquoted run becomes an `OR` of its terms.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use crate::query_builder::{
     DocIterator, PhraseDocIterator, PhrasePostings, PhraseQueryNode, QueryNode, TermDocIterator,
@@ -87,6 +87,7 @@ pub struct SearchDriver {
     /// `column -> index -> analyzer`; an empty inner map means `standard`.
     field2analyzer: HashMap<String, HashMap<String, String>>,
     default_field: String,
+    default_index_aliases: HashSet<String>,
     operator_option: OperatorOption,
 }
 
@@ -98,8 +99,14 @@ impl SearchDriver {
         Self {
             field2analyzer,
             default_field: default_field.into(),
+            default_index_aliases: HashSet::new(),
             operator_option: OperatorOption::InfinitySyntax,
         }
+    }
+
+    pub(crate) fn with_default_index_aliases(mut self, aliases: HashSet<String>) -> Self {
+        self.default_index_aliases = aliases;
+        self
     }
 
     pub fn with_operator(mut self, operator_option: OperatorOption) -> Self {
@@ -193,12 +200,13 @@ impl SearchDriver {
 
     fn lookup_column<'a>(&self, spec: &'a str) -> &'a str {
         // A column-only lookup (the row evaluator) keys all postings by column.
-        // A catalog-backed lookup preserves the named record on the leaf.
+        // In the catalog, only the default index shares the bare column's postings.
         if let Some((column, _)) = spec.split_once('@') {
-            if self
-                .field2analyzer
-                .get(column)
-                .is_some_and(|names| names.len() == 1 && names.contains_key(""))
+            if self.default_index_aliases.contains(spec)
+                || self
+                    .field2analyzer
+                    .get(column)
+                    .is_some_and(|names| names.len() == 1 && names.contains_key(""))
             {
                 return column;
             }

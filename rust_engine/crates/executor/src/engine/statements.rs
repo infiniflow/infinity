@@ -9715,7 +9715,16 @@ impl Engine {
                 )));
             }
         }
-        let driver = SearchDriver::new(field2analyzer, default_field).with_operator(operator);
+        let aliases = bindings
+            .iter()
+            .filter_map(|(spec, id)| {
+                let (column, _) = spec.split_once('@')?;
+                (bindings.get(column) == Some(id)).then(|| spec.clone())
+            })
+            .collect();
+        let driver = SearchDriver::new(field2analyzer, default_field)
+            .with_operator(operator)
+            .with_default_index_aliases(aliases);
         let tree = match driver.parse_single_with_fields(columns, query) {
             Ok(tree) => tree,
             Err(QueryParseError::EmptyQuery) if !super::text_query::has_query_syntax(query) => {
