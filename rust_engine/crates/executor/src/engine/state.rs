@@ -10808,6 +10808,11 @@ impl FieldGroupField {
 /// Depth-first list of the columns a query tree names (`GetQueryColumnsTerms`).
 pub(crate) fn collect_query_columns(node: &QueryNode, out: &mut Vec<String>) {
     match node {
+        QueryNode::Keyword { column, .. } => {
+            if !out.contains(column) {
+                out.push(column.clone());
+            }
+        }
         QueryNode::Term(term) => {
             if !out.contains(&term.column) {
                 out.push(term.column.clone());
@@ -10837,6 +10842,10 @@ pub(crate) fn collect_query_columns(node: &QueryNode, out: &mut Vec<String>) {
 pub(crate) fn query_leaf_terms(tree: &QueryNode) -> Option<Vec<(String, String)>> {
     fn walk(node: &QueryNode, out: &mut Vec<(String, String)>) -> bool {
         match node {
+            QueryNode::Keyword { column, terms, .. } => {
+                out.extend(terms.iter().map(|t| (column.clone(), t.clone())));
+                true
+            }
             QueryNode::Term(term) => {
                 out.push((term.column.clone(), term.term.clone()));
                 true
@@ -10861,6 +10870,7 @@ pub(crate) fn query_leaf_terms(tree: &QueryNode) -> Option<Vec<(String, String)>
 /// `minimum_should_match` when it is given as a percentage.
 pub(crate) fn query_term_count(node: &QueryNode) -> usize {
     match node {
+        QueryNode::Keyword { .. } => 0,
         QueryNode::Term(_) => 1,
         QueryNode::Phrase(phrase) => phrase.terms.len(),
         QueryNode::And(children)
@@ -10912,6 +10922,17 @@ pub(crate) fn eval_field_query_node(
 ) -> Option<(f64, usize)> {
     let (k1, b) = bm25;
     match node {
+        QueryNode::Keyword {
+            column,
+            terms,
+            boost,
+        } => {
+            let fi = fields.iter().position(|field| &field.name == column)?;
+            tokens[fi]
+                .iter()
+                .any(|(token, _)| terms.contains(token))
+                .then_some((f64::from(*boost), 0))
+        }
         QueryNode::Term(term) => {
             let fi = fields.iter().position(|field| field.name == term.column)?;
             let field = &fields[fi];

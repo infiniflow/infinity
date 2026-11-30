@@ -72,14 +72,37 @@ pub(crate) fn has_query_syntax(query: &str) -> bool {
     matches!(token.as_str(), "AND" | "OR" | "NOT") || token.contains(':')
 }
 
+/// Acquire each physical index once, in the same order for every multi-field
+/// reader. Otherwise queued writers can make two opposite read orders deadlock.
+pub(crate) struct LockedTextIndexes<'a>(
+    HashMap<usize, tokio::sync::RwLockReadGuard<'a, crate::TextIndex>>,
+);
+
+impl<'a> LockedTextIndexes<'a> {
+    pub(crate) async fn read(indexes: impl IntoIterator<Item = &'a SharedTextIndex>) -> Self {
+        let mut ordered: Vec<_> = indexes.into_iter().collect();
+        ordered.sort_unstable_by_key(|index| std::sync::Arc::as_ptr(index) as usize);
+        ordered.dedup_by(|a, b| std::sync::Arc::ptr_eq(a, b));
+        let mut guards = HashMap::with_capacity(ordered.len());
+        for index in ordered {
+            guards.insert(std::sync::Arc::as_ptr(index) as usize, index.read().await);
+        }
+        Self(guards)
+    }
+
+    pub(crate) fn get(&self, index: &SharedTextIndex) -> &crate::TextIndex {
+        &self.0[&(std::sync::Arc::as_ptr(index) as usize)]
+    }
+}
+
 /// `TermLookup` over a table's full-text columns.
 ///
-/// A leaf resolves to a materialised `TermDocIterator`/`PhraseDocIterator`, so
-/// the returned iterator owns its postings and the index lock is only held for
-/// the duration of the lookup.
-pub(crate) struct TextTermLookup {
+/// Wait for the selected indexes before resolving leaves. Materialised iterators
+/// own their postings and can release these guards before ranking.
+pub(crate) struct TextTermLookup<'a> {
     /// Column name (`m.column` entry, boost stripped) to its index.
-    indexes: HashMap<String, SharedTextIndex>,
+    fields: &'a HashMap<String, SharedTextIndex>,
+    guards: LockedTextIndexes<'a>,
     delta_term: f64,
     delta_phrase: f64,
     /// `bm25_param_k1` / `bm25_param_b`.
@@ -87,30 +110,35 @@ pub(crate) struct TextTermLookup {
     b: f64,
 }
 
-impl TextTermLookup {
-    pub(crate) fn new(
-        indexes: HashMap<String, SharedTextIndex>,
+impl<'a> TextTermLookup<'a> {
+    pub(crate) async fn new(
+        indexes: &'a HashMap<String, SharedTextIndex>,
         delta_term: f64,
         delta_phrase: f64,
         bm25: (f64, f64),
     ) -> Self {
+        let guards = LockedTextIndexes::read(indexes.values()).await;
         Self {
-            indexes,
+            fields: indexes,
+            guards,
             delta_term,
             delta_phrase,
             k1: bm25.0,
             b: bm25.1,
         }
     }
+
+    fn index(&self, column: &str) -> Option<&crate::TextIndex> {
+        Some(self.guards.get(self.fields.get(column)?))
+    }
 }
 
-impl TermLookup for TextTermLookup {
+impl TermLookup for TextTermLookup<'_> {
     /// `TermQueryNode::CreateSearch` (`query_builder_impl.cpp`): one term's
     /// posting list, scored by `TermDocIterator` (BM25 with the column's corpus
     /// statistics).
     fn lookup(&self, column: &str, term: &str, boost: f64) -> Option<Box<dyn DocIterator>> {
-        let index = self.indexes.get(column)?;
-        let text = index.try_read().ok()?;
+        let text = self.index(column)?;
         // `TextIndex::merge` is the port's `ColumnIndexReader::Lookup`: every
         // sealed segment plus the unsealed tail, with stale duplicates resolved.
         let merged = text.merge(&[term.to_string()]);
@@ -145,8 +173,7 @@ impl TermLookup for TextTermLookup {
         slop: u32,
         boost: f64,
     ) -> Option<Box<dyn DocIterator>> {
-        let index = self.indexes.get(column)?;
-        let text = index.try_read().ok()?;
+        let text = self.index(column)?;
         let mut postings: Vec<PhrasePostings> = Vec::with_capacity(terms.len());
         let mut rows: HashSet<u64> = HashSet::new();
         for term in terms {
@@ -182,9 +209,6 @@ impl TermLookup for TextTermLookup {
             .with_bm25(self.k1, self.b),
         ))
     }
-
-    // The block-max WAND path is the fast path and stays in `statements.rs`; a
-    // tree query is not a flat OR of term leaves.
 }
 
 /// `rank_features=<col>^<tag>^<weight>`: each listed tag's per-row index
@@ -216,9 +240,9 @@ impl RankFeatureScores {
 /// Stream a flat, field-expanded OR through block-max WAND. Resolve the share
 /// before removing leaves with empty postings: they still count in the query.
 #[allow(clippy::too_many_arguments)]
-pub(crate) async fn flat_or_hits(
+pub(crate) fn flat_or_hits(
     tree: &QueryNode,
-    indexes: &HashMap<String, SharedTextIndex>,
+    lookup: &TextTermLookup<'_>,
     msm: &str,
     topn: usize,
     dead: &common::RowBitmap,
@@ -247,15 +271,12 @@ pub(crate) async fn flat_or_hits(
         });
         groups[i].1.push(term);
     }
-    let mut guards = Vec::with_capacity(groups.len());
-    for (column, _) in &groups {
-        guards.push(indexes.get(*column)?.read().await);
-    }
+
     let ranker = Bm25Ranker::with_params(bm25.0 as f32, bm25.1 as f32, delta as f32);
     let fields = groups
         .into_iter()
-        .zip(&guards)
-        .map(|((_, terms), text)| {
+        .map(|(column, terms)| {
+            let text = lookup.index(column)?;
             let n_docs = text.total_docs();
             let units = terms
                 .into_iter()
@@ -266,17 +287,23 @@ pub(crate) async fn flat_or_hits(
                     delta: None,
                 })
                 .collect();
-            WandField {
+            Some(WandField {
                 n_docs,
                 total_len: text.corpus_len(),
                 units,
-            }
+            })
         })
-        .collect();
-    let mut iter =
-        BlockMaxWandIterator::new(fields, topn, dead, delta as f32, minimum, WandMode::Bm25)
-            .with_field_clauses()
-            .with_bm25_params(ranker.k1, ranker.b);
+        .collect::<Option<Vec<_>>>()?;
+    let mut iter = BlockMaxWandIterator::new(
+        fields,
+        topn.max(1),
+        dead,
+        delta as f32,
+        minimum,
+        WandMode::Bm25,
+    )
+    .with_field_clauses()
+    .with_bm25_params(ranker.k1, ranker.b);
     if let Some(filter) = allowed {
         iter = iter.with_filter(filter);
     }
@@ -305,7 +332,7 @@ pub(crate) async fn flat_or_hits(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_query_tree(
     root: QueryNode,
-    indexes: HashMap<String, SharedTextIndex>,
+    lookup: TextTermLookup<'_>,
     topn: usize,
     dead: &common::RowBitmap,
     // Rows the predicate / `filter=` / `IN (…)` admit. Applied before the sort
@@ -318,11 +345,7 @@ pub(crate) fn run_query_tree(
     // count inside `QueryBuilder::create_search`.
     minimum_should_match: Option<&str>,
     rank_features: Option<&RankFeatureScores>,
-    delta_term: f64,
-    delta_phrase: f64,
-    bm25: (f64, f64),
 ) -> Option<Vec<(u64, f64)>> {
-    let lookup = TextTermLookup::new(indexes, delta_term, delta_phrase, bm25);
     let mut iterator = match QueryBuilder::new(&lookup).create_search(
         FullTextQueryContext::new(root)
             .with_topn(topn)
@@ -334,6 +357,7 @@ pub(crate) fn run_query_tree(
         // A rejected tree keeps the caller's fallback.
         Err(_) => return None,
     };
+    drop(lookup); // Leaf iterators own their postings.
     let mut hits: Vec<(u64, f64)> = Vec::new();
     let mut target = 0u64;
     while iterator.next(target) {
@@ -366,6 +390,35 @@ pub(crate) fn run_query_tree(
 #[cfg(test)]
 mod tests {
     use super::has_query_syntax;
+
+    #[tokio::test]
+    async fn query_reader_waits_for_the_writer_and_reuses_aliases() {
+        use crate::query_builder::TermLookup;
+        use crate::{TextIndex, TextTokenizer};
+        let tokenizer = TextTokenizer::default();
+        let text = TextIndex::new(String::new(), tokenizer.clone());
+        let shared = std::sync::Arc::new(tokio::sync::RwLock::new(text));
+        let fields = std::collections::HashMap::from([
+            ("body".into(), shared.clone()),
+            ("body@idx".into(), shared.clone()),
+        ]);
+        let mut writer = shared.write().await;
+        assert!(writer.mem.insert(7, "alpha beta", &tokenizer, usize::MAX));
+        let reader = super::TextTermLookup::new(&fields, 0.0, 0.0, (1.2, 0.75));
+        tokio::pin!(reader);
+        tokio::select! { biased;
+            _ = &mut reader => panic!("a busy index was treated as empty"),
+            _ = std::future::ready(()) => {}
+        }
+        drop(writer);
+        let reader = reader.await;
+        assert_eq!(reader.guards.0.len(), 1);
+        for field in fields.keys() {
+            let mut it = reader.lookup(field, "alpha", 1.0).unwrap();
+            assert!(it.next(0));
+            assert_eq!(it.doc_id(), 7);
+        }
+    }
 
     #[test]
     fn plain_queries_stay_on_the_fast_path() {

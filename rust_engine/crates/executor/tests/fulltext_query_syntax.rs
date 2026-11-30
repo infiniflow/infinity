@@ -305,3 +305,56 @@ async fn rank_features_score_a_grammar_query() {
     assert!((score_of(&cold, "1") - score_of(&ranked, "1")).abs() < 1e-4);
     assert!((score_of(&cold, "2") - score_of(&ranked, "2")).abs() < 1e-4);
 }
+
+#[tokio::test]
+async fn multi_field_msm_uses_the_index_analyzer_and_accepts_spaced_fields() {
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+    tokio::fs::create_dir_all(&scratch).await.unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    for sql in [
+        "CREATE TABLE t (id INT, body VARCHAR, grams VARCHAR);",
+        "CREATE INDEX t_body ON t (body) USING FULLTEXT;",
+        "CREATE INDEX t_grams ON t (grams) USING FULLTEXT WITH (analyzer='ngram-2');",
+        "INSERT INTO t VALUES (1, 'abc', 'zzz'), (2, 'zzz', 'abc'), (3, 'zzz', 'ab');",
+    ] {
+        e.execute(sql).await.unwrap();
+    }
+    e.execute("CREATE INDEX t_grams_std ON t (grams) USING FULLTEXT WITH (analyzer='standard');")
+        .await
+        .unwrap();
+    for fields in [
+        "body,grams",
+        "body, grams",
+        "body,grams@t_grams",
+        "grams,grams@t_grams",
+    ] {
+        let sql = format!("SELECT id FROM t SEARCH MATCH TEXT ('{fields}','abc','topn=10;minimum_should_match=2');");
+        assert_eq!(sorted_ids(&e.execute(&sql).await.unwrap()), [2], "{sql}");
+    }
+    let sql = "SELECT id FROM t SEARCH MATCH TEXT ('body,grams@t_grams_std','abc','topn=10;minimum_should_match=2');";
+    assert!(sorted_ids(&e.execute(sql).await.unwrap()).is_empty());
+}
+
+#[tokio::test]
+async fn keyword_hits_boost_once_without_satisfying_msm() {
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+    tokio::fs::create_dir_all(&scratch).await.unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    for sql in ["CREATE TABLE t (id INT, body VARCHAR, tags VARCHAR);", "CREATE INDEX t_body ON t (body) USING FULLTEXT;", "CREATE INDEX t_tags ON t (tags) USING FULLTEXT WITH (analyzer='keyword');", "INSERT INTO t VALUES (1,'other','alpha'),(2,'alpha beta','other'),(3,'alpha beta','alpha beta');"] { e.execute(sql).await.unwrap(); }
+    let result=e.execute("SELECT id, SCORE() FROM t SEARCH MATCH TEXT ('body,tags^3','alpha beta','topn=10;minimum_should_match=100%');").await.unwrap();
+    assert_eq!(sorted_ids(&result), [2, 3]);
+    let rows = result[0].rows_text();
+    assert_eq!(rows[0][0], "3");
+    assert!(
+        (rows[0][1].parse::<f64>().unwrap() - rows[1][1].parse::<f64>().unwrap() - 3.0).abs()
+            < 1e-5
+    );
+    let result=e.execute("SELECT id FROM t SEARCH MATCH TEXT ('body,tags','alpha beta','minimum_should_match=0%');").await.unwrap();
+    assert_eq!(sorted_ids(&result), [1, 2, 3]);
+}

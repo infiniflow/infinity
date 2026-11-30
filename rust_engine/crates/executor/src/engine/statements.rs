@@ -9065,14 +9065,12 @@ impl Engine {
                 let name = schema[*ci].clone();
                 indexes.push((*boost, self.text_index_for(table, &name, d.clone()).await?));
             }
-            // The guards borrow the arcs, so both stay alive for the scan.
-            let mut held = Vec::with_capacity(indexes.len());
+            let held =
+                super::text_query::LockedTextIndexes::read(indexes.iter().map(|(_, index)| index))
+                    .await;
+            let mut fields: Vec<WandField<'_>> = Vec::with_capacity(indexes.len());
             for (boost, index) in &indexes {
-                held.push((*boost, index.read().await));
-            }
-            let mut fields: Vec<WandField<'_>> = Vec::with_capacity(held.len());
-            for (boost, guard) in &held {
-                let text: &TextIndex = guard;
+                let text = held.get(index);
                 // `TermDocIterator::InitBM25Info` (`term_doc_iterator_impl.cpp:
                 // 62-71`): `total_df_` is the document count, the division is
                 // `float`, and the result is stored back into a `float`.
@@ -9302,16 +9300,18 @@ impl Engine {
             let name = schema[*ci].clone();
             indexes.push((*boost, self.text_index_for(table, &name, d.clone()).await?));
         }
-        let mut held = Vec::with_capacity(indexes.len());
-        for (boost, index) in &indexes {
-            held.push((*boost, index.read().await));
-        }
-        let mut field_texts: Vec<&TextIndex> = Vec::with_capacity(held.len());
-        let mut field_cursors: Vec<Vec<MergeCursor<'_>>> = Vec::with_capacity(held.len());
-        let mut field_stats: Vec<(usize, f64)> = Vec::with_capacity(held.len());
-        let mut dfs: Vec<Vec<usize>> = Vec::with_capacity(held.len());
-        for (_, guard) in &held {
-            let text: &TextIndex = guard;
+        let rank_scores = self
+            .rank_feature_scores(table, &schema, &rank_features)
+            .await?;
+        let held =
+            super::text_query::LockedTextIndexes::read(indexes.iter().map(|(_, index)| index))
+                .await;
+        let mut field_texts: Vec<&TextIndex> = Vec::with_capacity(indexes.len());
+        let mut field_cursors: Vec<Vec<MergeCursor<'_>>> = Vec::with_capacity(indexes.len());
+        let mut field_stats: Vec<(usize, f64)> = Vec::with_capacity(indexes.len());
+        let mut dfs: Vec<Vec<usize>> = Vec::with_capacity(indexes.len());
+        for (_, index) in &indexes {
+            let text = held.get(index);
             let cursors: Vec<MergeCursor<'_>> =
                 query_terms.iter().map(|t| text.term_cursor(t)).collect();
             let n = text.total_docs();
@@ -9335,31 +9335,6 @@ impl Engine {
         // A `keyword`/`whitespace` field scores constantly: one field-boost
         // point per matching document (not per query term).
         let keyword_field = tokenizer.keyword();
-        // `rank_features`: each listed tag's weight is the posting's doc-payload
-        // column, written by the `rankfeatures` analyzer as
-        // `SmallFloat::Float122ToUInt16`. Reading it from the index is what
-        // `RankFeatureDocIterator` does; it keeps the reference's number (and
-        // saves a row fetch plus a JSON parse per candidate).
-        #[allow(clippy::type_complexity)]
-        let mut rank_payloads: Vec<(
-            usize,
-            Vec<(String, f64, std::collections::BTreeMap<u64, u16>)>,
-        )> = Vec::with_capacity(rank_features.len());
-        if !rank_features.is_empty() {
-            if let Some((_, _, decoded)) = field_specs.first() {
-                for (ci, tags) in &rank_features {
-                    let name = schema[*ci].clone();
-                    let index = self.text_index_for(table, &name, decoded.clone()).await?;
-                    let guard = index.read().await;
-                    let per_tag = tags
-                        .iter()
-                        .map(|(tag, weight)| (tag.clone(), *weight, guard.doc_payloads(tag)))
-                        .collect();
-                    rank_payloads.push((*ci, per_tag));
-                }
-            }
-        }
-
         let mut scored: Vec<(usize, f64)> = Vec::new();
         // Reused per document: each phrase unit's terms' positions.
         let mut phrase_positions: Vec<Vec<u32>> = Vec::new();
@@ -9394,21 +9369,7 @@ impl Engine {
                 // `rank_features=<col>^<tag>^<weight>` adds `weight_of_tag * weight`,
                 // where `weight_of_tag` is the posting's doc payload decoded with
                 // `SmallFloat::UInt16ToFloat122`.
-                let rank_bonus: f64 = rank_payloads
-                    .iter()
-                    .map(|(_, per_tag)| {
-                        per_tag
-                            .iter()
-                            .map(|(_, weight, rows)| {
-                                rows.get(&doc)
-                                    .map(|payload| {
-                                        f64::from(analyzer::uint16_to_float122(*payload)) * weight
-                                    })
-                                    .unwrap_or(0.0)
-                            })
-                            .sum::<f64>()
-                    })
-                    .sum();
+                let rank_bonus = rank_scores.bonus(doc);
                 // `similarity=boolean` scores each field on its own: a
                 // `keyword`/`whitespace` field contributes its boost once, a
                 // standard field one boost per matching term.
@@ -9717,88 +9678,43 @@ impl Engine {
         naive_scan: bool,
     ) -> Result<Option<Vec<(u64, f64)>>> {
         use crate::invertedindex::search::query_builder::{QueryParseError, SearchDriver};
-        let tkey = self.table_key(table);
-        // Load or refresh every field's index *before* taking the `tables` guard:
-        // opening one may seal the tail or rebuild it from rows, and
-        // `text_index_for` takes the table guard itself. This also makes sure the
-        // index covers the published row count before the tree is built.
-        for spec in columns.split(',') {
-            let name = spec
-                .split('^')
-                .next()
-                .unwrap_or(spec)
-                .split('@')
-                .next()
-                .unwrap_or(spec)
-                .trim();
-            if name.is_empty() {
-                continue;
-            }
-            let tokenizer = self.index_tokenizer(table, name);
-            let _ = self.text_index_for(table, name, tokenizer).await?;
-        }
-        // The registry is keyed by index id; the query names columns, so build
-        // the `column -> shared index` view once from the catalog.
-        let (indexes, analyzers) = {
-            let by_id: std::collections::HashMap<u64, String> = self
-                .storage
-                .catalog
-                .indexes_of_table(&self.qualified_table(table))
-                .unwrap_or_default()
-                .into_iter()
-                .map(|im| (im.id, im.column))
-                .collect();
-            let tables = self.tables.lock().unwrap();
-            let Some(entry) = tables.get(&tkey) else {
-                return Ok(None);
-            };
-            // A column can carry more than one full-text record. Keep the
-            // **first** one, which is what `text_index_for` resolves for a plain
-            // `MATCH TEXT` (`TableIndexMeta::GetIndexBase`); a `collect` over
-            // both made the later one overwrite it, so a query could be answered
-            // by an index the planner had not selected.
-            let mut by_column: HashMap<String, super::state::SharedTextIndex> = HashMap::new();
-            for (id, v) in entry.text.iter() {
-                let Some(column) = by_id.get(id) else {
-                    continue;
-                };
-                by_column.entry(column.clone()).or_insert_with(|| v.clone());
-            }
-            (by_column, entry.analyzers.clone())
-        };
-        if indexes.is_empty() {
+        let qualified = self.qualified_table(table);
+        let fields = match_columns(columns);
+        let Some(default_field) = fields.first() else {
             return Ok(None);
-        }
+        };
         let mut field2analyzer: HashMap<String, HashMap<String, String>> = HashMap::new();
-        let mut lookup: HashMap<String, super::state::SharedTextIndex> = HashMap::new();
-        let mut default_field: Option<String> = None;
-        for spec in columns.split(',') {
-            let name = spec
-                .split('^')
-                .next()
-                .unwrap_or(spec)
-                .split('@')
-                .next()
-                .unwrap_or(spec)
-                .trim();
-            let Some(shared) = indexes.get(name) else {
+        let mut bindings = HashMap::new();
+        for record in self.storage.catalog.indexes_of_table(&qualified)? {
+            if record.id == 0
+                || !record.index_type.eq_ignore_ascii_case("FULLTEXT")
+                || !fields.contains(&record.column)
+            {
                 continue;
-            };
-            // `SearchDriver::analyzer_name` reads the first entry of the inner
-            // map when the field carries no `index` suffix, which is how the
-            // reference looks a column up.
-            let mut per_index: HashMap<String, String> = HashMap::new();
-            per_index.insert(
-                String::new(),
-                analyzers.get(name).cloned().unwrap_or_default(),
-            );
-            field2analyzer.insert(name.to_string(), per_index);
-            lookup.insert(name.to_string(), shared.clone());
-            default_field.get_or_insert_with(|| name.to_string());
+            }
+            let analyzer = self
+                .analyzer_of_index(&qualified, &record.name)
+                .unwrap_or_else(|| "standard".to_owned());
+            // Same default as fulltext_record: prefer the first regular index
+            // over a sparse-gram index. Keep its id and analyzer together.
+            let names = field2analyzer.entry(record.column.clone()).or_default();
+            if names.get("").is_none_or(|default| {
+                default.starts_with("sparsegram") && !analyzer.starts_with("sparsegram")
+            }) {
+                bindings.insert(record.column.clone(), record.id);
+                names.insert(String::new(), analyzer.clone());
+            }
+            bindings.insert(format!("{}@{}", record.column, record.name), record.id);
+            names.insert(record.name, analyzer);
         }
-        let Some(default_field) = default_field else {
-            return Ok(None);
-        };
+        for spec in columns.split(',') {
+            let field = spec.split('^').next().unwrap_or(spec).trim();
+            if !field.is_empty() && !bindings.contains_key(field) {
+                return Err(Error::Invalid(format!(
+                    "fulltext index does not exist for '{field}'"
+                )));
+            }
+        }
         let driver = SearchDriver::new(field2analyzer, default_field).with_operator(operator);
         let tree = match driver.parse_single_with_fields(columns, query) {
             Ok(tree) => tree,
@@ -9820,34 +9736,49 @@ impl Engine {
                 return Err(Error::Invalid(format!("parser: {err}")));
             }
         };
-        let dead = self.tombstone_set(table)?;
-        if let Some(msm) =
-            minimum_should_match.filter(|_| lookup.len() > 1 && rank_features.is_empty())
-        {
-            if let Some(hits) = super::text_query::flat_or_hits(
-                &tree, &lookup, msm, topn, &dead, allowed, threshold, bm25, delta_term, naive_scan,
-            )
-            .await
-            {
-                return Ok(Some(hits));
-            }
+        let mut used = Vec::new();
+        collect_query_columns(&tree, &mut used);
+        let mut lookup = HashMap::new();
+        for field in used {
+            let column = column_of(&field);
+            let Some(&id) = bindings.get(&field) else {
+                continue;
+            };
+            let (index, _) = self
+                .text_index_with_tokenizer_of_id(
+                    &qualified,
+                    id,
+                    column,
+                    self.index_tokenizer(&qualified, column),
+                )
+                .await?;
+            lookup.insert(field, index);
         }
+        let dead = self.tombstone_set(table)?;
         let schema = self.table_schema(table)?;
         let rank_scores = self
             .rank_feature_scores(table, &schema, rank_features)
             .await?;
+        let reader =
+            super::text_query::TextTermLookup::new(&lookup, delta_term, delta_phrase, bm25).await;
+        if let Some(msm) =
+            minimum_should_match.filter(|_| lookup.len() > 1 && rank_features.is_empty())
+        {
+            if let Some(hits) = super::text_query::flat_or_hits(
+                &tree, &reader, msm, topn, &dead, allowed, threshold, bm25, delta_term, naive_scan,
+            ) {
+                return Ok(Some(hits));
+            }
+        }
         let Some(hits) = super::text_query::run_query_tree(
             tree,
-            lookup,
+            reader,
             topn,
             &dead,
             allowed,
             threshold,
             minimum_should_match,
             Some(&rank_scores),
-            delta_term,
-            delta_phrase,
-            bm25,
         ) else {
             return Ok(None);
         };
@@ -10205,7 +10136,7 @@ impl Engine {
             .filter_map(|p| p.split_once('='))
             .find(|(k, _)| k.trim().eq_ignore_ascii_case("minimum_should_match"))
             .map(|(_, v)| minimum_should_match(v.trim(), total_terms))
-            .unwrap_or(1);
+            .unwrap_or(0);
         let topn = parse_topn_param(params).unwrap_or(10);
         let mut scored: Vec<(usize, f64)> = Vec::new();
         for (seq, live, passes, tokens) in &docs {
@@ -10223,7 +10154,7 @@ impl Engine {
             ) else {
                 continue;
             };
-            if units >= min_should && units > 0 && threshold.map(|t| score > t).unwrap_or(true) {
+            if units >= min_should && threshold.map(|t| score > t).unwrap_or(true) {
                 scored.push((*seq, score));
             }
         }
