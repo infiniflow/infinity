@@ -49,22 +49,39 @@ class TestKnn:
             res = table_obj.import_data(test_csv_dir, None)
             assert res.error_code == ErrorCode.OK
 
-            res, extra_result = (
+            leader_result, _ = (
                 table_obj.output(["variant_id", "_row_id"])
                 .match_dense("gender_vector", [1.0] * 4, "float", "ip", 10)
                 .to_pl()
             )
-            print(res)
+            print(leader_result)
+            assert len(leader_result) > 0, "leader KNN returned no rows"
 
             time.sleep(1)
             db_obj_2 = infinity2.get_database("default_db")
             table_obj_2 = db_obj_2.get_table("test_knn")
-            res, extra_result = (
+            follower_result, _ = (
                 table_obj_2.output(["variant_id", "_row_id"])
                 .match_dense("gender_vector", [1.0] * 4, "float", "ip", 10)
                 .to_pl()
             )
-            print(res)
+            print(follower_result)
+
+            # The follower must see the imported rows and return the same
+            # neighbours as the leader for the same query.
+            assert len(follower_result) > 0, "follower KNN returned no rows"
+            assert follower_result.height == leader_result.height, (
+                f"leader returned {leader_result.height} rows, "
+                f"follower {follower_result.height}"
+            )
+            assert (
+                follower_result["_row_id"].to_list()
+                == leader_result["_row_id"].to_list()
+            ), "follower and leader disagree on the KNN ordering"
+            assert (
+                follower_result["variant_id"].to_list()
+                == leader_result["variant_id"].to_list()
+            )
 
             res = db_obj.drop_table("test_knn", ConflictType.Error)
             assert res.error_code == ErrorCode.OK
