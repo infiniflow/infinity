@@ -5292,10 +5292,48 @@ impl Engine {
                         // codes cannot be read, so every scan skips the leaf
                         // while coverage counts the row as held.
                         let members = chain.slot_members(meta.key);
+                        // Each member's own declaration, `‖x − c‖` in its code,
+                        // against the radius the same page claims. `radius` is
+                        // written as the max over the members (`make_leaf`,
+                        // `insert`, `merge` all widen it), so a member outside it
+                        // says the radius was written short - the one violation
+                        // `partition`'s own test forbids and a chunk has no test
+                        // for.
+                        let (mut worst_norm, mut outside) = (0.0f32, 0usize);
+                        for member in members.iter().flatten() {
+                            worst_norm = worst_norm.max(member.code.norm);
+                            if member.code.norm > meta.radius + 1e-4 {
+                                outside += 1;
+                            }
+                        }
+                        // `tree_meta()` lists every key the chain can name,
+                        // retired leaves included: a leaf a merge emptied keeps
+                        // its old slot page in an older layer and is named there
+                        // while no descent from the root reaches it. A row whose
+                        // only copy sits in such a leaf is `covered` and
+                        // unanswerable at the same time, which is the difference
+                        // between "the tree lost it" and "the tree hides it".
+                        let reachable = {
+                            let mut seen = std::collections::HashSet::new();
+                            let mut stack = vec![chain.root()];
+                            let mut found = false;
+                            while let Some(key) = stack.pop() {
+                                if !seen.insert(key) {
+                                    continue;
+                                }
+                                if key == meta.key {
+                                    found = true;
+                                    break;
+                                }
+                                stack.extend(chain.children(key));
+                            }
+                            found
+                        };
                         out.push_str(&format!(
                             "\n  chain{at} leaf {} holds the probe: ids={} members={:?} \
                              declared={} level={} radius={:.4} |q−centroid|={:.4} \
-                             bounded={} codes_readable={}",
+                             bounded={} codes_readable={} reachable={} \
+                             max_member_norm={:.4} members_outside_radius={}",
                             meta.key,
                             rows.len(),
                             members.as_ref().map(|m| m.len()),
@@ -5304,7 +5342,10 @@ impl Engine {
                             meta.radius,
                             centroid_distance,
                             centroid_distance <= meta.radius + 1e-4,
-                            members.is_some()
+                            members.is_some(),
+                            reachable,
+                            worst_norm,
+                            outside
                         ));
                     }
                     for topn in [10usize, 1024] {
