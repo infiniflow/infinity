@@ -1676,28 +1676,30 @@ pub fn read_embedding_element(bytes: &[u8], element_type: i32) -> Option<f64> {
     })
 }
 
-/// IEEE-754 binary16 bits back to `f32`.
 fn f16_bits_to_f32(half: u16) -> f32 {
+    // Standard binary16 -> binary32 widening. Subnormals are renormalised by
+    // shifting the implicit one into bit 10, which lowers the target exponent
+    // by one per shift; treating them as `mant << 13` (the old form) left the
+    // value off by a factor of two.
     let sign = u32::from(half & 0x8000) << 16;
-    let exp = (half >> 10) & 0x1f;
+    let exp = u32::from((half >> 10) & 0x1f);
     let mant = u32::from(half & 0x03ff);
     let bits = if exp == 0 {
         if mant == 0 {
             sign
         } else {
-            // Subnormal: normalise into a f32 exponent.
-            let mut e = -1i32;
+            let mut e = 127 - 15 + 1;
             let mut m = mant;
             while m & 0x400 == 0 {
                 m <<= 1;
                 e -= 1;
             }
-            sign | (((127 - 15 + e + 1) as u32) << 23) | ((m & 0x3ff) << 13)
+            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
         }
     } else if exp == 0x1f {
         sign | 0x7f80_0000 | (mant << 13)
     } else {
-        sign | ((u32::from(exp) + 127 - 15) << 23) | (mant << 13)
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
     };
     f32::from_bits(bits)
 }
@@ -2334,6 +2336,28 @@ mod tests {
                 BlockVersionFile::decode_mapped(&bytes, backing).is_err(),
                 "a short delete section must not decode"
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod f16_tests {
+        use super::f16_bits_to_f32;
+
+        /// Subnormals widen to the right value, and the ordinary cases still hold.
+        ///
+        /// `0x0001` is the smallest positive subnormal, 2^-24 = 5.9604645e-8; the
+        /// old form returned exactly half of that, and the WAL decoder returned 0.
+        #[test]
+        fn f16_subnormals_widen_correctly() {
+            assert_eq!(f16_bits_to_f32(0x0000), 0.0);
+            assert_eq!(f16_bits_to_f32(0x8000), -0.0);
+            assert!((f16_bits_to_f32(0x0001) - 5.9604645e-8).abs() < 1e-15);
+            assert!((f16_bits_to_f32(0x03ff) - 6.0975552e-5).abs() < 1e-10);
+            // Normals, infinity and NaN.
+            assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
+            assert_eq!(f16_bits_to_f32(0xc000), -2.0);
+            assert!(f16_bits_to_f32(0x7c00).is_infinite());
+            assert!(f16_bits_to_f32(0x7c01).is_nan());
         }
     }
 }

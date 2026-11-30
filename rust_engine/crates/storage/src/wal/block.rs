@@ -1225,17 +1225,32 @@ fn decode_embedding(raw: &[u8], type_info: &TypeInfo) -> Option<Vec<f32>> {
     Some(out)
 }
 
-fn f16_to_f32(bits: u16) -> f32 {
-    let sign = ((bits >> 15) & 1) as u32;
-    let exp = ((bits >> 10) & 0x1f) as i32;
-    let mant = (bits & 0x3ff) as u32;
-    if exp == 0 {
-        return f32::from_bits((sign << 31) | (mant << 13)) * 2f32.powi(-14);
-    }
-    if exp == 0x1f {
-        return f32::from_bits((sign << 31) | 0x7f80_0000 | (mant << 13));
-    }
-    f32::from_bits((sign << 31) | (((exp - 15 + 127) as u32) << 23) | (mant << 13))
+fn f16_to_f32(half: u16) -> f32 {
+    // Standard binary16 -> binary32 widening. Subnormals are renormalised by
+    // shifting the implicit one into bit 10, which lowers the target exponent
+    // by one per shift; treating them as `mant << 13` (the old form) left the
+    // value off by a factor of two.
+    let sign = u32::from(half & 0x8000) << 16;
+    let exp = u32::from((half >> 10) & 0x1f);
+    let mant = u32::from(half & 0x03ff);
+    let bits = if exp == 0 {
+        if mant == 0 {
+            sign
+        } else {
+            let mut e = 127 - 15 + 1;
+            let mut m = mant;
+            while m & 0x400 == 0 {
+                m <<= 1;
+                e -= 1;
+            }
+            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
+        }
+    } else if exp == 0x1f {
+        sign | 0x7f80_0000 | (mant << 13)
+    } else {
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
+    };
+    f32::from_bits(bits)
 }
 
 fn bf16_to_f32(bits: u16) -> f32 {
@@ -1571,5 +1586,21 @@ mod tests {
         assert_eq!(back.row_count(), 2);
         assert_eq!(back.get_value(0, 0), Some(BlockValue::Int32(7)));
         assert_eq!(back.get_value(1, 1), Some(BlockValue::Str("bb".into())));
+    }
+
+    #[cfg(test)]
+    mod f16_decode_tests {
+        use super::f16_to_f32;
+
+        /// The WAL decoder must agree with the column decoder on subnormals.
+        ///
+        /// `0x0001` is 2^-24; the old form shifted the mantissa into the f32
+        /// exponent field and returned 0.
+        #[test]
+        fn wal_f16_subnormals_widen_correctly() {
+            assert_eq!(f16_to_f32(0x0000), 0.0);
+            assert!((f16_to_f32(0x0001) - 5.9604645e-8).abs() < 1e-15);
+            assert_eq!(f16_to_f32(0x3c00), 1.0);
+        }
     }
 }
