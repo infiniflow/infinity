@@ -768,10 +768,13 @@ class ThriftInfinityClient:
     def set_config(self, config_name: str, config_value: any):
         if isinstance(config_value, str):
             value = ConfigValue(string_value=config_value)
+        elif isinstance(config_value, bool):
+            # `bool` is a subclass of `int`, so this arm must come first: with
+            # the `int` arm ahead of it every boolean was sent as an integer
+            # and the server rejected the value as a type mismatch
+            value = ConfigValue(bool_value=config_value)
         elif isinstance(config_value, int):
             value = ConfigValue(int_value=config_value)
-        elif isinstance(config_value, bool):
-            value = ConfigValue(bool_value=config_value)
         elif isinstance(config_value, float):
             value = ConfigValue(double_value=config_value)
         else:

@@ -62,3 +62,38 @@ def test_worker_result_is_returned_on_join():
     thread = util.RtnThread(target=lambda x: x * 2, args=[21])
     thread.start()
     assert thread.join() == 42
+
+
+def test_set_config_sends_bool_as_bool():
+    """`bool` is an `int` subclass, so the type dispatch order matters."""
+    from infinity.remote_thrift.client import ThriftInfinityClient
+    from infinity.remote_thrift.infinity_thrift_rpc.ttypes import ConfigValue
+
+    captured = {}
+
+    class FakeRpc:
+        def SetConfig(self, request):
+            captured["value"] = request.config_value
+            return "ok"
+
+    # `retry_wrapper` needs a live transport; call the undecorated function
+    client = object.__new__(ThriftInfinityClient)
+    client.session_id = 1
+    client.client = FakeRpc()
+
+    for value, field in (
+        (True, "bool_value"),
+        (False, "bool_value"),
+        (7, "int_value"),
+        (1.5, "double_value"),
+        ("on", "string_value"),
+    ):
+        ThriftInfinityClient.set_config.__wrapped__(client, "k", value)
+        sent = captured["value"]
+        assert isinstance(sent, ConfigValue)
+        filled = [
+            name
+            for name in ("string_value", "int_value", "bool_value", "double_value")
+            if getattr(sent, name, None) is not None
+        ]
+        assert filled == [field], f"{value!r} went out as {filled}"
