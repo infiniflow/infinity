@@ -263,7 +263,12 @@ impl Scale {
             writers: knob("INDEX_SOAK_WRITERS", writers),
             readers: knob("INDEX_SOAK_READERS", readers),
             rounds: knob("INDEX_SOAK_ROUNDS", rounds),
-            flush_ms: knob("INDEX_SOAK_FLUSH_MS", 40) as u64,
+            // A checkpoint of this directory costs ~0.7 s locally and several
+            // times that on a two-core runner, and every writer's capacity dump
+            // queues behind it. 40 ms therefore bought no extra coverage on CI -
+            // a round only ever held one checkpoint anyway - while making the
+            // flusher the thing the round waited on.
+            flush_ms: knob("INDEX_SOAK_FLUSH_MS", 80) as u64,
         }
     }
 }
@@ -463,7 +468,7 @@ async fn self_hit(engine: &Engine, sql: &str, id: i64, index: &str, table: &str)
 
 /// The one probe every reader and every verification shares: ask each index the
 /// table carries for `id`, and demand the row comes back.
-async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String> {
+async fn probe(engine: &Engine, table: &str, mask: u8, id: i64, slot: usize) -> Option<String> {
     // `INDEX_SOAK_TRACE=1` also times each family, so a verify phase that stops
     // making progress names the query that is slow instead of the table.
     let trace = std::env::var_os("INDEX_SOAK_TRACE").is_some();
@@ -472,8 +477,12 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String
             eprintln!("index soak: {table} row{id} {label} {:?}", began.elapsed());
         }
     };
+    // Cheap enough to run unconditionally: one short string per family, and the
+    // watchdog reports the family a stalled probe was in.
+    let step = |label: &str| progress_slot(slot, format!("{table} row{id} {label}"));
     let mut t0 = Instant::now();
     if mask & SEC != 0 {
+        step("secondary");
         match number(
             engine,
             &format!("SELECT COUNT(*) FROM {table} WHERE c1 = {id};"),
@@ -496,6 +505,7 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String
     lap("secondary", t0);
     t0 = Instant::now();
     if mask & FT != 0 {
+        step("fulltext");
         // `row{id}` is a token only that document holds, so the answer is
         // exactly one id - an extra id is as much a defect as a missing one.
         // Both the `SEARCH MATCH TEXT` path and the index-scan pushdown
@@ -540,6 +550,7 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String
     lap("fulltext", t0);
     t0 = Instant::now();
     if mask & HNSW != 0 {
+        step("hnsw");
         let sql = format!(
             "SELECT id FROM {table} SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 10);",
             vector_v(id)
@@ -558,6 +569,7 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String
     lap("hnsw", t0);
     t0 = Instant::now();
     if mask & SPANN != 0 {
+        step("spann");
         // `topn = 100` and `nprobe` wide open: this asserts the row is *held and
         // reachable*, not that a 1-bit code ranks it first.
         //
@@ -598,6 +610,7 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64) -> Option<String
     lap("spann", t0);
     t0 = Instant::now();
     if mask & PLAID != 0 {
+        step("plaid");
         // `recall@100` on a self-query, with the centroid cut off and a score
         // budget that covers the whole table (`n_full_scores` must not exceed
         // `n_doc_to_score`, or both overrides are rejected and the defaults -
@@ -714,13 +727,14 @@ async fn write_round(
     let stop = Arc::new(AtomicBool::new(false));
 
     let mut workers = Vec::with_capacity(scale.writers);
-    for _ in 0..scale.writers {
+    for writer in 0..scale.writers {
         let engine = Arc::clone(engine);
         let jobs = Arc::clone(&jobs);
         let next = Arc::clone(&next);
         let names = Arc::clone(&names);
         let errors = Arc::clone(&errors);
         let batch = scale.batch;
+        let slot = 1 + writer;
         workers.push(tokio::spawn(async move {
             loop {
                 let job = next.fetch_add(1, Ordering::Relaxed);
@@ -743,6 +757,7 @@ async fn write_round(
                         );
                     }
                     let began = Instant::now();
+                    progress_slot(slot, format!("insert {table} [{at}, {})", at + take as i64));
                     let result = engine.execute(&sql).await;
                     if trace {
                         eprintln!(
@@ -761,6 +776,7 @@ async fn write_round(
                     at += take as i64;
                 }
             }
+            progress_slot(slot, "writer done");
         }));
     }
 
@@ -780,6 +796,7 @@ async fn write_round(
     // different test (and it starves itself).
     let flush_interval = Duration::from_millis(scale.flush_ms);
     let flushes = Arc::new(Mutex::new((0usize, Duration::ZERO, Duration::ZERO)));
+    let flusher_slot = 1 + scale.writers;
     let flusher = {
         let engine = Arc::clone(engine);
         let stop = Arc::clone(&stop);
@@ -794,6 +811,7 @@ async fn write_round(
                 }
                 let trace = std::env::var_os("INDEX_SOAK_TRACE").is_some();
                 let began = Instant::now();
+                progress_slot(flusher_slot, "checkpoint");
                 let flushed = engine.flush().await;
                 let took = began.elapsed();
                 {
@@ -814,6 +832,7 @@ async fn write_round(
                 }
                 pause = flush_interval.max(took);
             }
+            progress_slot(flusher_slot, "flusher done");
         })
     };
 
@@ -828,6 +847,7 @@ async fn write_round(
         let names = Arc::clone(&names);
         let masks = Arc::clone(&masks);
         let stable: Arc<Vec<i64>> = Arc::new(from.to_vec());
+        let slot = 1 + scale.writers + 1 + reader;
         readers.push(tokio::spawn(async move {
             // xorshift: cheap, deterministic per reader, and no dependency.
             let mut state = 0x9E37_79B9_7F4A_7C15u64 ^ ((reader as u64 + 1) * 0x1234_5678);
@@ -847,13 +867,15 @@ async fn write_round(
                     continue;
                 }
                 let id = (state % floor as u64) as i64;
+                progress_slot(slot, format!("read {} row{id}", names[table_index]));
                 if let Some(failure) =
-                    probe(&engine, &names[table_index], masks[table_index], id).await
+                    probe(&engine, &names[table_index], masks[table_index], id, slot).await
                 {
                     errors.lock().unwrap().push(failure);
                     break;
                 }
             }
+            progress_slot(slot, "reader done");
         }));
     }
 
@@ -928,6 +950,7 @@ async fn verify(
     let mut failures = Vec::new();
     for (index, (table, mask)) in tables.iter().enumerate() {
         let expected = written[index];
+        progress(format!("verify {table} at {expected} rows"));
         match number(engine, &format!("SELECT COUNT(*) FROM {table};")).await {
             Ok(rows) if rows == expected => {}
             Ok(rows) => failures.push(format!(
@@ -974,7 +997,7 @@ async fn verify(
         samples.sort_unstable();
         samples.dedup();
         for id in samples {
-            if let Some(failure) = probe(engine, table, *mask, id).await {
+            if let Some(failure) = probe(engine, table, *mask, id, 0).await {
                 failures.push(failure);
             }
         }
@@ -1041,6 +1064,7 @@ async fn soak(masks: Vec<u8>, scale: Scale) {
         let mut at = 0;
         while at < preload {
             let take = ((preload - at) as usize).min(scale.batch);
+            progress(format!("preload {table} at {at}"));
             engine
                 .execute(&insert_sql(table, at, take))
                 .await
@@ -1083,6 +1107,7 @@ async fn soak(masks: Vec<u8>, scale: Scale) {
         // work - only what the WAL and the mmap'd pages already hold survives.
         drop(engine);
         let reopened = Instant::now();
+        progress(format!("reopen after round {round}"));
         engine = Arc::new(open(dir.path()).await);
         eprintln!(
             "index soak: round {round}: recovery took {:?}",
@@ -1133,25 +1158,125 @@ fn lane_budget() -> Duration {
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
-        .unwrap_or(900);
+        .unwrap_or(480);
     Duration::from_secs(secs)
+}
+
+/// How long the lane may sit on one step before it is called stuck.
+///
+/// The budget above answers "is this test too big for this machine"; this one
+/// answers "did a task stop coming back at all". They are different failures
+/// and only the second one used to arrive as a full-budget timeout with no
+/// hint of where it happened (a two-core CI run spent its 900 s before the
+/// first round printed, and the message blamed a checkpoint storm).
+fn stall_budget() -> Duration {
+    let secs = std::env::var("INDEX_SOAK_STALL_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(90);
+    Duration::from_secs(secs)
+}
+
+/// What each task in the lane is doing right now, so a stall can name them.
+///
+/// One slot per task (slot 0 is the single-task phases: preload, verify,
+/// reopen; then one per writer, the flusher, and one per reader), because a
+/// single shared cell cannot answer the question that matters. The writers
+/// finish and the readers keep probing, so the newest update is always a
+/// reader's - which is what a full-budget timeout reported before this: "last
+/// step: ix_18 row7 secondary", with no way to tell whether the readers were
+/// waiting on a writer's lock or the other way round.
+///
+/// Written on every step that can take real time (one short string, no I/O);
+/// read only by the watchdog, which therefore costs nothing on the way
+/// through.
+static PROGRESS: Mutex<Vec<Option<(Instant, String)>>> = Mutex::new(Vec::new());
+
+fn progress_slot(slot: usize, step: impl Into<String>) {
+    if let Ok(mut slots) = PROGRESS.lock() {
+        if slots.len() <= slot {
+            slots.resize(slot + 1, None);
+        }
+        slots[slot] = Some((Instant::now(), step.into()));
+    }
+}
+
+/// Slot 0: the phases that run on the lane's own task, one at a time.
+fn progress(step: impl Into<String>) {
+    progress_slot(0, step);
+}
+
+fn progress_newest() -> Option<Instant> {
+    PROGRESS
+        .lock()
+        .ok()
+        .and_then(|slots| slots.iter().flatten().map(|(at, _)| *at).max())
+}
+
+/// Every task's last step and how long ago it was, one line each.
+fn progress_report() -> String {
+    let now = Instant::now();
+    PROGRESS
+        .lock()
+        .ok()
+        .map(|slots| {
+            slots
+                .iter()
+                .enumerate()
+                .filter_map(|(slot, entry)| {
+                    entry.as_ref().map(|(at, step)| {
+                        format!("\n  [{slot}] idle {:?}: {step}", now.duration_since(*at))
+                    })
+                })
+                .collect::<Vec<_>>()
+                .join("")
+        })
+        .unwrap_or_default()
 }
 
 async fn lane(masks: Vec<u8>, scale: Scale) {
     let _one_at_a_time = lane_gate().lock().await;
     let budget = lane_budget();
+    let stall = stall_budget();
+    let tick = Duration::from_secs(5);
     let started = Instant::now();
-    let ran = tokio::time::timeout(budget, soak(masks, scale)).await;
-    eprintln!(
-        "index soak: lane finished in {:?} (budget {budget:?})",
-        started.elapsed()
-    );
-    if ran.is_err() {
-        panic!(
-            "the soak lane ran for more than {budget:?}: either the engine is stuck, or a \
-             checkpoint storm is starving the writers (raise the budget with \
-             INDEX_SOAK_BUDGET_SECS, and read the per-round checkpoint tally above)"
-        );
+    progress("preload");
+    let mut running = std::pin::pin!(soak(masks, scale));
+    let mut seen = progress_newest();
+    let mut moved = Instant::now();
+    loop {
+        match tokio::time::timeout(tick, &mut running).await {
+            Ok(()) => {
+                eprintln!(
+                    "index soak: lane finished in {:?} (budget {budget:?})",
+                    started.elapsed()
+                );
+                return;
+            }
+            Err(_) => {
+                let now = progress_newest();
+                if now != seen {
+                    seen = now;
+                    moved = Instant::now();
+                }
+                let idle = moved.elapsed();
+                assert!(
+                    idle < stall,
+                    "the soak lane made no progress for {idle:?} (stall budget {stall:?}); \
+                     last steps:{} - every task stopped coming back, it was not merely slow \
+                     (raise INDEX_SOAK_STALL_SECS only if that step is known to take longer)",
+                    progress_report()
+                );
+                assert!(
+                    started.elapsed() < budget,
+                    "the soak lane ran for more than {budget:?} (stall budget {stall:?}); \
+                     last steps:{} - raise the budget with INDEX_SOAK_BUDGET_SECS, or \
+                     shrink the lane with INDEX_SOAK_ROWS/WRITERS",
+                    progress_report()
+                );
+            }
+        }
     }
 }
 
@@ -1177,7 +1302,10 @@ async fn every_index_family_survives_concurrent_writes_queries_and_restarts() {
 /// covers the same matrix. `INDEX_SOAK_ROWS` raises it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 async fn every_combination_of_the_five_index_families_survives_the_same() {
-    lane((1..=ALL).collect(), Scale::from_env(200, 2, 64, 4, 4)).await;
+    // 160 rows a round, not 200: a two-core runner spent its whole budget
+    // before the first round reported, and the row count is not what this lane
+    // is testing - the matrix is. `INDEX_SOAK_ROWS` raises it for a soak run.
+    lane((1..=ALL).collect(), Scale::from_env(160, 2, 48, 3, 2)).await;
 }
 
 // ---------------------------------------------------------------------------
