@@ -11,6 +11,7 @@
 # Without a golden log it falls back to a within-machine self-baseline of the
 # CLI benchmark driver (two runs of the same binary).
 set -uo pipefail
+caller_pwd="$PWD"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 status=0
@@ -33,19 +34,41 @@ if [[ $# -ge 1 ]]; then
   # Official comparison: the golden was produced by the SDK driver against the
   # C++ engine, so the candidate must use the same driver and workload.
   golden="$1"
+  # A relative golden is relative to where the caller ran the script: the
+  # script changes directory below, and CI passes a repo-root path.
+  if [[ "$golden" != /* ]]; then
+    golden="$caller_pwd/$golden"
+  fi
+  if [[ ! -f "$golden" ]]; then
+    echo "golden log not found: $golden" >&2
+    exit 1
+  fi
   rows="${INFINITY_BENCH_ROWS:-20000}"
+  # The golden numbers are best-of-several; a single run carries the full
+  # ±20% machine noise. Take the best of three, per phase, so the comparison
+  # is against the same quantity.
+  runs="${INFINITY_BENCH_RUNS:-3}"
   data="$scratch/gate-e-data/infinity-bench"
   cargo build -q --release -p cli || exit 1
-  "$here/../target/release/infinity" serve "$data" >"$scratch/infinity-bench-server.log" 2>&1 &
-  srv=$!
-  trap 'kill "$srv" 2>/dev/null' EXIT
-  sleep 4
-  go -C "$root/go" run ./cmd/sdk_benchmark 127.0.0.1 23817 "$rows" \
-    | tee "$latest" || status=1
-  kill "$srv" 2>/dev/null
-  trap - EXIT
+  latest_runs=()
+  for i in $(seq 1 "$runs"); do
+    out="$scratch/infinity-bench.run$i.log"
+    rm -rf "$data"
+    "$here/../target/release/infinity" serve "$data" \
+      >"$scratch/infinity-bench-server.log" 2>&1 &
+    srv=$!
+    trap 'kill "$srv" 2>/dev/null' EXIT
+    sleep 4
+    go -C "$root/go" run ./cmd/sdk_benchmark 127.0.0.1 23817 "$rows" \
+      | tee "$out" || status=1
+    kill "$srv" 2>/dev/null
+    wait "$srv" 2>/dev/null || true
+    trap - EXIT
+    latest_runs+=("$out")
+  done
+  cp "${latest_runs[0]}" "$latest"
   echo "golden: $golden"
-  python3 "$checker" "$golden" "$latest" || status=1
+  python3 "$checker" "$golden" "${latest_runs[@]}" || status=1
 else
   # No golden: a within-machine regression detector over the CLI driver.
   run_bench() {

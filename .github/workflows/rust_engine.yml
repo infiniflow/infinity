@@ -1157,11 +1157,12 @@ jobs:
         with:
           go-version-file: go/go.mod
       - name: Gate E (performance)
-        # Two runs of the same CLI benchmark driver on the same machine; the
-        # checker fails on a >7% regression (tools/ci_tools/
-        # check_benchmark_result.py). A golden log can be passed instead, which
-        # is how the reference's own Gate E compares against the C++ numbers.
-        run: rust_engine/scripts/run_gate_e.sh
+        # Compare the SDK driver against the C++ 0.7.4 numbers recorded in
+        # `rust_engine/golden/cpp_0.7.4_bench.txt`, phase by phase
+        # (tools/ci_tools/check_benchmark_result.py). Without a golden argument
+        # the script falls back to comparing the engine against itself, which
+        # cannot detect a regression.
+        run: rust_engine/scripts/run_gate_e.sh rust_engine/golden/cpp_0.7.4_bench.txt
       - name: Cross-engine bytes and interop (Gate C)
         # The byte and hand-over suites open the same directory with the C++
         # engine, so they need the reference binary. The tests workflow
