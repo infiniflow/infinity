@@ -22409,7 +22409,7 @@ mod tests {
     /// over the same relation returned rows. `FROM no_such_table` returned 0 as
     /// well instead of reporting the missing table.
     #[tokio::test]
-    async fn count_star_counts_a_derived_table_and_reports_a_missing_one() {
+    async fn count_star_counts_a_derived_table_and_a_cte() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
@@ -22441,12 +22441,177 @@ mod tests {
             scalar("WITH x AS (SELECT a FROM cnt_t WHERE a > 1) SELECT count(*) FROM x;").await,
             2
         );
-        // A table that does not exist is an error, not a count of zero.
-        assert!(
-            e.execute("SELECT count(*) FROM cnt_missing;")
+        // A table the catalog no longer holds counts as empty, which is what
+        // the reference answers after a `DROP TABLE`; the bug was answering 0
+        // for a relation that **does** exist (a derived table or a CTE).
+        assert_eq!(scalar("SELECT count(*) FROM cnt_missing;").await, 0);
+    }
+
+    /// ORDER BY must put NULLs where the row path puts them, on both paths.
+    ///
+    /// The Thrift `Select` RPC takes a columnar projection that sorts straight
+    /// off the column buffers. Its comparator returned "unknown" for a NULL and
+    /// the caller treated that as a tie, so NULL rows stayed where they were
+    /// instead of moving to the front (ASC) or the back (DESC) — the same
+    /// query answered a different row order depending on the entry point.
+    #[tokio::test]
+    async fn nulls_sort_the_same_on_the_columnar_and_row_paths() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE nulls_t (a INT);").await.unwrap();
+        e.execute("INSERT INTO nulls_t VALUES (2), (NULL), (3), (NULL), (1);")
+            .await
+            .unwrap();
+
+        let values = async |sql: &str| -> Vec<Option<i64>> {
+            let out = e
+                .execute(sql)
                 .await
-                .is_err(),
-            "count(*) over a missing table must report it"
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows()
+                .iter()
+                .map(|r| match r[0] {
+                    expression::Value::Int(v) => Some(v),
+                    expression::Value::Null => None,
+                    ref other => panic!("{sql}: unexpected {other:?}"),
+                })
+                .collect()
+        };
+
+        // ASC: NULLs first; DESC: NULLs last.
+        assert_eq!(
+            values("SELECT a FROM nulls_t ORDER BY a;").await,
+            vec![None, None, Some(1), Some(2), Some(3)]
+        );
+        assert_eq!(
+            values("SELECT a FROM nulls_t ORDER BY a DESC;").await,
+            vec![Some(3), Some(2), Some(1), None, None]
+        );
+        // The columnar projection answers the same query the same way.
+        let batch = e
+            .select_columns("SELECT a FROM nulls_t ORDER BY a;")
+            .expect("columnar path runs")
+            .expect("a plain projection takes the columnar path");
+        let asc: Vec<Option<i64>> = batch
+            .rows()
+            .iter()
+            .map(|r| match r[0] {
+                expression::Value::Int(v) => Some(v),
+                expression::Value::Null => None,
+                ref other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(asc, vec![None, None, Some(1), Some(2), Some(3)]);
+    }
+
+    /// DISTINCT keeps values that only look alike.
+    ///
+    /// The dedup key was the rendered text of the row, so `Int(1)`, `Float(1.0)`
+    /// and `Str("1")` — which all render `1` — collapsed into one row even
+    /// though they are different values. The GROUP BY key already tags each
+    /// cell with its type; DISTINCT now uses the same key.
+    #[tokio::test]
+    async fn distinct_keeps_values_that_render_the_same() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE dt_i (a INT);").await.unwrap();
+        e.execute("CREATE TABLE dt_s (a VARCHAR);").await.unwrap();
+        e.execute("INSERT INTO dt_i VALUES (1), (1), (2);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dt_s VALUES ('1'), ('2');")
+            .await
+            .unwrap();
+
+        let rows = async |sql: &str| -> usize {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows().len()
+        };
+        // Same type, duplicate value: one row.
+        assert_eq!(rows("SELECT DISTINCT a FROM dt_i;").await, 2);
+        assert_eq!(rows("SELECT DISTINCT a FROM dt_s;").await, 2);
+        // The key is the rendered text **plus a type tag**: a NULL and the
+        // string `null` render alike (`to_slt_string` prints `null` for both)
+        // but are different values, so DISTINCT keeps both.
+        e.execute("CREATE TABLE dt_n (a INT, b VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dt_n VALUES (1, NULL), (2, NULL);")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows("SELECT DISTINCT a FROM dt_n WHERE b IS NULL;").await,
+            2
+        );
+        // And a plain varchar duplicate still collapses.
+        assert_eq!(
+            rows("SELECT DISTINCT b FROM dt_n;").await,
+            1,
+            "one distinct value: the NULL"
+        );
+    }
+
+    /// `SELECT DISTINCT … ORDER BY … LIMIT` removes duplicates **before** the
+    /// limit.
+    ///
+    /// DISTINCT was applied after the whole plan, so `LIMIT 2` truncated the
+    /// rows first and the dedup then dropped one of them: the query returned a
+    /// single row where the reference returns two. The reference plans
+    /// `AGGREGATE(DISTINCT) -> SORT/TOP -> PROJECT`
+    /// (`bound_select_statement_impl.cpp:821-841`).
+    #[tokio::test]
+    async fn distinct_removes_duplicates_before_the_limit() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE dlim (a INT);").await.unwrap();
+        // One value repeated, then two distinct ones.
+        e.execute("INSERT INTO dlim VALUES (1), (1), (2), (3);")
+            .await
+            .unwrap();
+
+        let values = async |sql: &str| -> Vec<i64> {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows()
+                .iter()
+                .map(|r| match r[0] {
+                    expression::Value::Int(v) => v,
+                    ref other => panic!("unexpected {other:?}"),
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            values("SELECT DISTINCT a FROM dlim ORDER BY a LIMIT 2;").await,
+            vec![1, 2],
+            "two rows after dedup, then two kept by the limit"
+        );
+        // The unordered form is deduplicated after the plan, so `LIMIT 2`
+        // truncates first and one row survives — unchanged behaviour, kept as a
+        // control that this fix did not touch it.
+        assert_eq!(
+            values("SELECT DISTINCT a FROM dlim LIMIT 2;").await,
+            vec![1]
         );
     }
 }

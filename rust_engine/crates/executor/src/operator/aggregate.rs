@@ -263,7 +263,7 @@ pub struct Aggregate {
 /// The rendering of a group key used for hashing. The type tag keeps
 /// `Value::PartialEq`'s variant sensitivity: `Int(1)` and `Str("1")` render the
 /// same text but are different keys.
-fn group_key(values: &[Value]) -> Vec<String> {
+pub(crate) fn group_key(values: &[Value]) -> Vec<String> {
     values
         .iter()
         .map(|value| {
@@ -696,5 +696,34 @@ mod tests {
                 vec![Value::Str("odd".into()), Value::Int(4)],
             ]
         );
+    }
+
+    /// The key carries a type tag, so values that render the same text are
+    /// still different keys.
+    ///
+    /// `to_slt_string` renders `Int(1)`, `Float(1.0)` and `Str("1")` alike, and
+    /// NULL as `null`; a key built from the text alone merged all of them, which
+    /// is what `SELECT DISTINCT` used to do.
+    #[test]
+    fn the_key_tags_each_cell_with_its_type() {
+        assert_ne!(
+            group_key(&[Value::Int(1)]),
+            group_key(&[Value::Str("1".into())]),
+            "an integer and its text form are different values"
+        );
+        assert_ne!(
+            group_key(&[Value::Float(1.0)]),
+            group_key(&[Value::Int(1)]),
+            "a float and an integer are different values"
+        );
+        assert_ne!(
+            group_key(&[Value::Null]),
+            group_key(&[Value::Str("null".into())]),
+            "NULL and the text `null` are different values"
+        );
+        // Equal values of the same type still collide, or DISTINCT could not
+        // deduplicate at all.
+        assert_eq!(group_key(&[Value::Int(7)]), group_key(&[Value::Int(7)]));
+        assert_eq!(group_key(&[Value::Null]), group_key(&[Value::Null]));
     }
 }

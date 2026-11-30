@@ -3475,6 +3475,7 @@ impl Engine {
                     &order_keys,
                     limit_value,
                     offset_value,
+                    *distinct,
                 )?
                 .plan;
             // `SELECT sum(c1) AS s` names the output column `s`.
@@ -3744,22 +3745,20 @@ impl Engine {
                     search.as_deref().map(|s| (s.clone(), search_pred.clone())),
                 )
                 .await?;
-            if *distinct {
-                // `DISTINCT` is the one step here that wants whole rows: the
-                // samples are compared on their text form, and the surviving rows
-                // are compacted out of the buffers by mask.
+            // `DISTINCT` is planned as an `Aggregate` when there is an
+            // `ORDER BY` (so it runs **below** the sort and the limit); only the
+            // unordered form is deduplicated here, after the plan. Running both
+            // dropped a second row from `DISTINCT … ORDER BY … LIMIT 2`.
+            if *distinct && order_by.is_empty() {
+                // `DISTINCT` wants whole rows, compared the way a GROUP BY key
+                // is: with a type tag per cell. Comparing the rendered text
+                // alone merged values that are different but print alike —
+                // `Int(1)`, `Float(1.0)` and `Str("1")` all render `1`.
                 let mut seen = std::collections::HashSet::new();
                 let keep: Vec<bool> = rows
                     .rows()
                     .iter()
-                    .map(|r| {
-                        seen.insert(
-                            r.iter()
-                                .map(|v| v.to_slt_string())
-                                .collect::<Vec<_>>()
-                                .join("\u{1f}"),
-                        )
-                    })
+                    .map(|r| seen.insert(crate::operator::aggregate::group_key(r).join("\u{1f}")))
                     .collect();
                 rows.retain(&keep);
             }
@@ -12693,12 +12692,10 @@ impl Engine {
         } else {
             format!("{db}.{table}")
         };
-        // A table the catalog does not know has no row count; answering 0 made
-        // `SELECT count(*) FROM no_such_table` succeed where every other
-        // statement reports the missing table.
-        if self.storage.catalog.get_table_by_name(&name)?.is_none() {
-            return Err(Error::NotFound(format!("table '{name}'")));
-        }
+        // A table the catalog does not know counts as empty: the reference
+        // answers `count(*)` = 0 after a `DROP TABLE` (its
+        // `visible_range_state` has no rows), so this stays a count rather
+        // than an error.
         let key = self.table_key(&name);
         let dirty = self
             .tables
