@@ -971,6 +971,15 @@ fn parse_byte_size(text: &str) -> Result<i64, ConfigError> {
 }
 
 /// C++: `Config::ParseTimeInfo`: `s`/`m`/`h` suffixes.
+///
+/// A **bare number** is seconds too, and `0` in particular is the documented
+/// "disable this interval". The reference rejects `"0"` (`info_size == 1` is
+/// `InvalidTimeInfo`), but its loader then applies the default, so a config
+/// that says `compact_interval = 0` compacts every 120 s either way. Operators
+/// write that value expecting compaction off (the engine treats 0 as "off"
+/// everywhere else), and here it was worse than the reference: the value
+/// failed to parse, the line was reported as an *unknown* entry and the 120 s
+/// default silently took over.
 fn parse_time_info(text: &str) -> Result<u64, ConfigError> {
     let lower = text.trim().to_ascii_lowercase();
     let (number, factor) = if let Some(v) = lower.strip_suffix('s') {
@@ -980,8 +989,13 @@ fn parse_time_info(text: &str) -> Result<u64, ConfigError> {
     } else if let Some(v) = lower.strip_suffix('h') {
         (v, 3600)
     } else {
-        return Err(ConfigError::InvalidTimeInfo);
+        // No suffix: seconds. Anything that is not a number (including an
+        // empty value) is still rejected.
+        (lower.as_str(), 1)
     };
+    if number.is_empty() {
+        return Err(ConfigError::InvalidTimeInfo);
+    }
     let number: u64 = number.parse().map_err(|_| ConfigError::InvalidTimeInfo)?;
     number
         .checked_mul(factor)
@@ -1086,6 +1100,39 @@ mod tests {
         assert_eq!(config.buffer_manager_size(), 3 * 1024 * 1024 * 1024);
         assert_eq!(config.mem_index_memory_quota(), 3 * 512 * 1024 * 1024);
         assert_eq!(config.lru_num(), 7);
+    }
+
+    /// A bare value is seconds, and `0` really does disable the interval.
+    ///
+    /// `compact_interval = 0` (no suffix) used to be rejected by
+    /// `parse_time_info`, the loader then reported the line as an *unknown*
+    /// entry, and the 120 s default applied - an operator who wrote "0" to turn
+    /// compaction off got compaction every two minutes.
+    #[test]
+    fn a_bare_interval_is_seconds_and_zero_disables() {
+        assert_eq!(parse_time_info("0").unwrap(), 0);
+        assert_eq!(parse_time_info("30").unwrap(), 30);
+        assert_eq!(parse_time_info("30s").unwrap(), 30);
+        assert_eq!(parse_time_info("2m").unwrap(), 120);
+        assert_eq!(parse_time_info("1h").unwrap(), 3600);
+        assert_eq!(parse_time_info(" 45 ").unwrap(), 45);
+        // Anything that is not a number is still an error, so a typo does not
+        // silently become "off".
+        assert!(parse_time_info("").is_err());
+        assert!(parse_time_info("s").is_err());
+        assert!(parse_time_info("abc").is_err());
+        assert!(parse_time_info("1.5m").is_err());
+
+        let mut config = Config::default();
+        config
+            .apply_toml("[storage]\ncompact_interval = 0\n")
+            .unwrap();
+        assert_eq!(config.compact_interval(), 0);
+        assert!(
+            config.warnings.is_empty(),
+            "a bare 0 is a known value, not an unknown entry: {:?}",
+            config.warnings
+        );
     }
 
     #[test]
