@@ -3621,20 +3621,81 @@ impl Engine {
             // Every source must be read: skipping an unreadable one and then
             // replacing the segment's whole chunk list would drop the rows it
             // held, and its file is deleted below with the others.
-            let mut complete = true;
+            let mut unreadable: Option<&std::path::PathBuf> = None;
             for (_, path) in &chunks {
                 match SecondarySegmentReader::open_with_kind(path, kind) {
                     Ok(reader) => pairs.extend(reader.pairs()),
                     Err(_) => {
-                        complete = false;
+                        unreadable = Some(path);
                         break;
                     }
                 }
             }
-            if !complete {
+            if let Some(missing) = unreadable {
+                // A record names a file that is gone (a chunk superseded by a
+                // later one whose record was never retired, or a file reclaimed
+                // out from under it). Skipping the segment leaves it stuck
+                // **forever**: the optimize tick retries, cannot read the same
+                // source again, and the segment is never folded - measured as
+                // one line every 30 s for nine hours, on a segment that listed
+                // two records (ids 0 and 1, same base row, same ts) with only
+                // `chunk_1.idx` on disk.
+                //
+                // The rows are still in the blocks, so the segment is
+                // rebuildable. `build_index_of_segment` writes a fresh chunk and
+                // records it; re-deriving the list from the directory then
+                // retires every name whose file no longer exists, which is what
+                // leaves the segment consistent again.
                 eprintln!(
-                    "[idx] merge {table} idx {index_id} seg {segment}: a source chunk could not be read"
+                    "[idx] merge {table} idx {index_id} seg {segment}: a source chunk could not \
+                     be read ({}), retiring the record",
+                    missing.display()
                 );
+                let seg_dir = self.index_segment_dir(table, index_id, segment);
+                let stamp = chunk_commit_ts(self);
+                // A record without a commit ts is not published at all
+                // (`replace_segment_chunks` skips it), so the derived list has
+                // to carry one.
+                let derive = || -> Vec<catalog::layout::IndexChunk> {
+                    crate::blocks::chunk::publish_secondary_chunks_from_dir(&seg_dir, kind, segment)
+                        .into_iter()
+                        .map(|chunk| catalog::layout::IndexChunk {
+                            commit_ts: stamp,
+                            ..chunk
+                        })
+                        .collect()
+                };
+                let mut derived = derive();
+                if derived.is_empty() {
+                    // Every file of the segment is gone, so its keys live only
+                    // in the blocks and have to be rebuilt from the rows.
+                    if self
+                        .build_index_of_segment(table, column, index_id, Some(segment))
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    derived = derive();
+                    if derived.is_empty() {
+                        continue;
+                    }
+                }
+                // Note: the rebuild is *not* run when a chunk file survives.
+                // `build_index_of_segment` re-emits the rows it is given, and
+                // the segment's published keys are already in the surviving
+                // chunk - running it doubled the chunk (measured: 4,194,304
+                // pairs for a 262,144-row segment). Retiring the dangling name
+                // is enough; folding what is left is the merge's own job.
+                let set = self.index_segment_set(table);
+                if self
+                    .storage
+                    .catalog
+                    .replace_segment_chunks(&set, index_id, segment, &derived)
+                    .is_err()
+                {
+                    continue;
+                }
+                merged = true;
                 continue;
             }
             if pairs.is_empty() {

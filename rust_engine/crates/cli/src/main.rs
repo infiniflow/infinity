@@ -686,26 +686,39 @@ fn parse_serve_args(args: &[String]) -> Result<(Option<String>, bool), String> {
     Ok((config, maintenance))
 }
 
-/// The `-f/--config` path among a subcommand's arguments, if one was given.
+/// Splits `serve`'s own arguments into its positionals and the `-f/--config`
+/// value.
 ///
-/// `parse_serve_args` only understands the flag set of the no-subcommand form,
-/// because `serve` carries a positional directory and host:port in front of it.
-/// This picks the option out of `serve <dir> [host:port] [-f <path>]` without
-/// claiming the positionals: only the value of `-f` is consumed.
-fn serve_config_path(args: &[String]) -> Option<String> {
+/// `parse_serve_args` only understands the flag set of the no-subcommand form:
+/// it rejects anything that is not a flag, and `serve` carries `<dir>` and an
+/// optional `host:port` in front of its options. So `serve` needs its own
+/// walker, and it has to be **one** pass over both kinds: taken separately,
+/// `serve /data -f c.toml 127.0.0.1:23817` would read `-f` as the address.
+///
+/// `-m/--maintenance` is accepted and has no effect here - `serve` starts the
+/// servers unconditionally, which is what the flag selects in the reference.
+fn parse_serve_subcommand(args: &[String]) -> (Vec<String>, Option<String>) {
+    let mut positionals = Vec::new();
+    let mut config = None;
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
         match a {
-            "-f" | "--config" => return args.get(i + 1).cloned(),
-            _ if a.starts_with("--config=") => {
-                return Some(a["--config=".len()..].to_string());
+            "-f" | "--config" => {
+                i += 1;
+                if let Some(path) = args.get(i) {
+                    config = Some(path.clone());
+                }
             }
-            _ => {}
+            "-m" | "--maintenance" => {}
+            _ if a.starts_with("--config=") => {
+                config = Some(a["--config=".len()..].to_string());
+            }
+            _ => positionals.push(args[i].clone()),
         }
         i += 1;
     }
-    None
+    (positionals, config)
 }
 
 async fn run(args: &[String]) -> common::Result<()> {
@@ -817,13 +830,17 @@ async fn run(args: &[String]) -> common::Result<()> {
             // argument parser and then silently ignored - every `[wal]`,
             // `[buffer]` and `[storage]` setting was lost on this entry point,
             // while the no-subcommand form honoured it.
-            let addr = args
-                .get(2)
+            //
+            // The address comes from the positionals rather than `args[2]`, so
+            // `-f` written before `host:port` is not read as the address.
+            let (positionals, config_path) = parse_serve_subcommand(&args[1..]);
+            let addr = positionals
+                .get(1)
                 .cloned()
                 .unwrap_or_else(|| "0.0.0.0:23817".into());
             let http_addr =
                 std::env::var("INFINITY_HTTP_BIND").unwrap_or_else(|_| "0.0.0.0:23820".into());
-            let text = match serve_config_path(args) {
+            let text = match config_path {
                 Some(path) => std::fs::read_to_string(&path).map_err(|e| common::Error::Io {
                     path: PathBuf::from(&path),
                     source: e,
@@ -1365,47 +1382,43 @@ mod config_parse_tests {
     }
 
     /// `serve <dir> [host:port] [-f <path>]` finds its config without
-    /// mistaking a positional for one.
+    /// mistaking a positional for one, wherever the option sits.
     ///
     /// The `serve` arm used to pass an empty string to `configure_server`, so a
     /// `-f` the operator wrote was parsed and then dropped: every `[wal]`
-    /// setting in the file was ignored on that entry point.
+    /// setting in the file was ignored on that entry point. The address was
+    /// read from `args[2]`, so `-f` before `host:port` became the address.
     #[test]
     fn serve_finds_its_config_among_the_positionals() {
         let argv = |s: &[&str]| s.iter().map(|v| v.to_string()).collect::<Vec<_>>();
+        let serve = |s: &[&str]| {
+            let (positionals, config) = parse_serve_subcommand(&argv(s)[1..]);
+            (positionals, config)
+        };
 
-        assert_eq!(
-            serve_config_path(&argv(&[
-                "serve",
-                "/data",
-                "127.0.0.1:23817",
-                "-f",
-                "c.toml"
-            ]))
-            .as_deref(),
-            Some("c.toml")
-        );
-        assert_eq!(
-            serve_config_path(&argv(&[
-                "serve",
-                "/data",
-                "-f",
-                "c.toml",
-                "127.0.0.1:23817"
-            ]))
-            .as_deref(),
-            Some("c.toml")
-        );
-        assert_eq!(
-            serve_config_path(&argv(&["serve", "/data", "--config=c.toml"])).as_deref(),
-            Some("c.toml")
-        );
+        // The option after the address.
+        let (p, config) = serve(&["serve", "/data", "127.0.0.1:23817", "-f", "c.toml"]);
+        assert_eq!(p, ["/data", "127.0.0.1:23817"]);
+        assert_eq!(config.as_deref(), Some("c.toml"));
+
+        // The option between the positionals: `-f` must not become the address.
+        let (p, config) = serve(&["serve", "/data", "-f", "c.toml", "127.0.0.1:23817"]);
+        assert_eq!(p, ["/data", "127.0.0.1:23817"]);
+        assert_eq!(config.as_deref(), Some("c.toml"));
+
+        let (p, config) = serve(&["serve", "/data", "--config=c.toml"]);
+        assert_eq!(p, ["/data"]);
+        assert_eq!(config.as_deref(), Some("c.toml"));
+
         // No flag: the engine's own defaults, not a missing-file error.
-        assert_eq!(serve_config_path(&argv(&["serve", "/data"])), None);
-        // A positional that merely contains the letters is not the flag.
-        assert_eq!(
-            serve_config_path(&argv(&["serve", "/data", "host-f:23817"])),
-            None
-        );
+        let (p, config) = serve(&["serve", "/data"]);
+        assert_eq!(p, ["/data"]);
+        assert_eq!(config, None);
+
+        // A positional that merely contains the letters is not the flag, and
+        // `-m` is accepted without becoming one.
+        let (p, config) = serve(&["serve", "/data", "host-f:23817", "-m"]);
+        assert_eq!(p, ["/data", "host-f:23817"]);
+        assert_eq!(config, None);
     }
 }
