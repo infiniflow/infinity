@@ -74,9 +74,24 @@ class TestKnn:
                 f"leader returned {leader_result.height} rows, "
                 f"follower {follower_result.height}"
             )
+            # `_row_id` in the request is the SDK's spelling of the `ROW_ID`
+            # function; the response column carries the function's name, as
+            # `test_update.py` does (`output(["_row_id"]).to_df()["ROW_ID"]`).
+            # Reading `_row_id` raised a `ColumnNotFound` at the comparison and
+            # hid whether the two nodes agreed at all.
+            assert list(follower_result.columns) == list(leader_result.columns), (
+                f"leader columns {leader_result.columns}, "
+                f"follower {follower_result.columns}"
+            )
+            row_id_column = next(
+                (c for c in leader_result.columns if c.upper() == "ROW_ID"), None
+            )
+            assert row_id_column is not None, (
+                f"no ROW_ID column in the KNN result: {leader_result.columns}"
+            )
             assert (
-                follower_result["_row_id"].to_list()
-                == leader_result["_row_id"].to_list()
+                follower_result[row_id_column].to_list()
+                == leader_result[row_id_column].to_list()
             ), "follower and leader disagree on the KNN ordering"
             assert (
                 follower_result["variant_id"].to_list()
