@@ -3,7 +3,7 @@ import numpy as np
 import pandas as pd
 import pytest
 from infinity import index
-from infinity.common import Array, ConflictType, InfinityException, SparseVector
+from infinity.common import FDE, Array, ConflictType, InfinityException, SparseVector
 from infinity.errors import ErrorCode
 from infinity.infinity_http import infinity_http
 
@@ -1261,6 +1261,30 @@ class TestInfinity:
         self._test_insert_array(suffix)
         self._test_insert_array_varchar(suffix)
         self._test_insert_array_embedding(suffix)
+
+    def test_fde_insert_read_and_search(self, suffix, http):
+        db = self.infinity_obj.get_database("default_db")
+        name = "test_fde_insert" + suffix
+        db.drop_table(name, ConflictType.Ignore)
+        table = db.create_table(
+            name, {"id": {"type": "int"}, "v": {"type": "vector,4,float"}}
+        )
+        try:
+            query = FDE([[0.0, 2.0]], 4)
+            result = table.insert([{"id": 1, "v": query}, {"id": 2, "v": [0.0] * 4}])
+            assert result.error_code == ErrorCode.OK
+            frame, _ = table.output(["v"]).filter("id = 1").to_df()
+            vector = list(frame["v"][0])
+            # The reference projects the second coordinate onto slot zero with sign -1.
+            assert vector == [-2.0, 0.0, 0.0, 0.0]
+            frame, _ = (
+                table.output(["id"])
+                .match_dense("v", vector if http else query, "float", "l2", 1)
+                .to_df()
+            )
+            assert frame["id"].tolist() == [1]
+        finally:
+            db.drop_table(name, ConflictType.Error)
 
     def test_insert_rows_mismatch(self, suffix):
         db_obj = self.infinity_obj.get_database("default_db")

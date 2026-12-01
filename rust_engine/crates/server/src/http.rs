@@ -707,14 +707,51 @@ fn insert_literal(v: &Json, ty: &str) -> std::result::Result<Literal, (u16, Stri
         // an object just as it takes an array, and the fallback below is only
         // meant for the object-as-function-expression case.
         Json::Obj(_) if up.starts_with("JSON") => Literal::Str(render_json(v)),
-        // A JSON object on a non-sparse column has no literal form here: an FDE
-        // value (`{"function":"fde",...}`) is the reference's function
-        // expression, which this port does not model. Storing its JSON text
-        // instead wrote a string where a vector belonged and reported success.
+        Json::Obj(_)
+            if v.get("function")
+                .and_then(Json::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("fde")) =>
+        {
+            let invalid = || {
+                err_response(
+                    3013,
+                    "FDE expects a rectangular numeric tensor and an integer target dimension",
+                )
+            };
+            let rows = v
+                .get("tensor_data")
+                .and_then(Json::as_arr)
+                .ok_or_else(invalid)?;
+            let width = rows
+                .first()
+                .and_then(Json::as_arr)
+                .ok_or_else(invalid)?
+                .len();
+            let size = rows
+                .len()
+                .checked_mul(width)
+                .filter(|n| (1..=100_000).contains(n))
+                .ok_or_else(invalid)?;
+            let Some(Json::Num(target)) = v.get("target_dimension") else {
+                return Err(invalid());
+            };
+            let target = target.parse::<i64>().map_err(|_| invalid())?;
+            let mut data = Vec::with_capacity(size);
+            for row in rows {
+                let row = row
+                    .as_arr()
+                    .filter(|row| row.len() == width)
+                    .ok_or_else(invalid)?;
+                for value in row {
+                    data.push(value.as_f64().ok_or_else(invalid)?);
+                }
+            }
+            Literal::Vector(crate::encode_fde(&data, target).map_err(|e| engine_err(&e))?)
+        }
         Json::Obj(_) => {
             return Err(err_response(
                 3013,
-                "unsupported object value: function expression (FDE) is not supported",
+                "unsupported object value for this column",
             ))
         }
     })
