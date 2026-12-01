@@ -111,7 +111,16 @@ class TestSystemSnapshotRestart:
     def verify_table_functionality(
         self, table_name: str, db_obj, expected_row_count: int | None = None
     ):
-        """Verify table functionality including queries and indexes"""
+        """Verify table functionality including queries and indexes.
+
+        Every table this helper is called on is created by
+        `create_comprehensive_table` and given its indexes by
+        `create_indexes_for_table`, so the indexes are **required**. Deciding
+        whether to search from the restored index list made a lost index look
+        like a table that never had one: both `idx_name_fts` and
+        `idx_vector_ivf` could disappear and every search assertion below was
+        skipped. Assert the indexes first, then exercise them.
+        """
         table_obj = db_obj.get_table(table_name)
 
         # Basic query
@@ -121,27 +130,27 @@ class TestSystemSnapshotRestart:
                 f"Expected {expected_row_count} rows, got {len(result)}"
             )
 
-        # Test full-text search. `RemoteTable` has no `query` method, so the
-        # call used to raise `AttributeError` and a blanket `except: pass` hid
-        # it: this check never ran. Use the real query builder, and only skip
-        # when the index itself is absent.
+        # `RemoteTable` has no `query` method, so the call used to raise
+        # `AttributeError` and a blanket `except: pass` hid it: this check never
+        # ran. Use the real query builder.
         index_names = db_obj.get_table(table_name).list_indexes().index_names
-        if "idx_name_fts" in index_names:
-            search_result, _ = (
-                table_obj.output(["name"]).match_text("name", "user_1", 10).to_df()
+        for required in ("idx_name_fts", "idx_vector_ivf"):
+            assert required in index_names, (
+                f"{table_name}: index {required} is missing after the restore; "
+                f"present indexes: {index_names}"
             )
-            assert len(search_result) > 0, "Full-text search should return results"
 
-        # Test vector similarity search, likewise only when its index exists.
-        if "idx_vector_ivf" in index_names:
-            vector_result, _ = (
-                table_obj.output(["id"])
-                .match_dense("vector_col", [0.5], "float", "l2", 10)
-                .to_df()
-            )
-            assert len(vector_result) > 0, (
-                "Vector similarity search should return results"
-            )
+        search_result, _ = (
+            table_obj.output(["name"]).match_text("name", "user_1", 10).to_df()
+        )
+        assert len(search_result) > 0, "Full-text search should return results"
+
+        vector_result, _ = (
+            table_obj.output(["id"])
+            .match_dense("vector_col", [0.5], "float", "l2", 10)
+            .to_df()
+        )
+        assert len(vector_result) > 0, "Vector similarity search should return results"
 
         print(f"   Table {table_name} functionality verified")
 
