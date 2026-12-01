@@ -451,6 +451,33 @@ impl SpannHandle {
     }
 
     pub(crate) async fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
+        let hits = self.search_bounded(q, k, beam).await;
+        // The beam is a **work** bound, not a correctness one: `beam`/`nprobe`
+        // caps how many leaves a query probes, so a value smaller than the rows
+        // `k` needs answers short. Before the budget applied to unfiltered
+        // queries the walk reached every leaf and this could not happen; the
+        // filtered path already widens and then falls back to the whole tree
+        // (`search_filtered`). Do the same here: when the candidates are fewer
+        // than `k` and the tree holds at least that many rows, rerun without a
+        // bound. The caller's exact rescoring still decides the order, so the
+        // only cost is the wider walk.
+        // `None` is the *default* beam at the index level, not "unbounded" -
+        // the filtered path spells the exhaustive retry as `Some(usize::MAX)`.
+        //
+        // "Short" is measured against what the tree can give, not against `k`:
+        // the caller passes a rerank **pool** size (up to
+        // `MAX_RERANK_CANDIDATES`), which can exceed the tree's row count, and
+        // comparing to it would never retry a tree that answered 19 of its own
+        // 600 rows.
+        let held = self.row_ids().len();
+        if hits.len() >= k || beam.is_none() || hits.len() >= held {
+            return hits;
+        }
+        self.search_bounded(q, k, Some(usize::MAX)).await
+    }
+
+    /// [`Self::search`] with the bound applied and no completion rule.
+    async fn search_bounded(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
         match self {
             SpannHandle::Memory(index) => index.search(q, k, beam),
             SpannHandle::File(chains) => {

@@ -13609,6 +13609,82 @@ mod tests {
         assert_eq!(rows(&e, q).await, vec![vec!["2".to_string()]]);
     }
 
+    /// A narrow `nprobe` still answers `k` rows when the tree holds them.
+    ///
+    /// `nprobe`/`beam` bounds how many leaves a query probes. That bound used to
+    /// apply only to filtered queries, which widened and then fell back to the
+    /// whole tree on a short answer; once it applied to every query, an
+    /// unfiltered query whose `k` exceeded what `width` leaves admit answered
+    /// short - silently, because the caller's exact rescoring only reorders what
+    /// it is given.
+    #[tokio::test]
+    async fn spann_answers_k_rows_even_with_a_narrow_nprobe() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE sn (id INT, v EMBEDDING(FLOAT,8));")
+            .await
+            .unwrap();
+        // `min_rows = 1` builds the tree at this size; the defaults defer it
+        // until the table is large, and then the query takes the exact scan.
+        e.execute(
+            "CREATE INDEX sn_i ON sn (v) USING SPANN WITH \
+             (min_rows = 1, max_partition_size = 32, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        let mut sql = String::from("INSERT INTO sn VALUES ");
+        for i in 0..600 {
+            // Spread out so the partitions hold distinct rows.
+            let v: Vec<String> = (0..8)
+                .map(|d| format!("{}", ((i * 37 + d * 11) % 101) as f32 / 10.0))
+                .collect();
+            sql.push_str(&format!("({i}, [{}])", v.join(",")));
+            if i < 599 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.dump_all_memory_indexes().await;
+
+        let rows = async |sql: &str| -> usize {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows().len()
+        };
+        // `nprobe = 1` scans a single leaf, so `k` far above one leaf's share
+        // is what a short answer needs; assert against the table size so the
+        // control below cannot pass by accident.
+        let total = rows("SELECT id FROM sn;").await;
+        assert_eq!(total, 600);
+        assert_eq!(
+            rows(&format!(
+                "SELECT id FROM sn SEARCH MATCH VECTOR \
+                 (v, [0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8], 'float', 'l2', {total}) \
+                 WITH (nprobe = 1);"
+            ))
+            .await,
+            total,
+            "a narrow nprobe must not answer short while rows remain"
+        );
+        // The default width already answers 10; this is the control.
+        assert_eq!(
+            rows(
+                "SELECT id FROM sn SEARCH MATCH VECTOR \
+                  (v, [0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8], 'float', 'l2', 10);"
+            )
+            .await,
+            10
+        );
+    }
+
     /// A sealed multi-vector chunk ranks with its persisted residual codes
     /// (EMVB stage 2) before the exact MaxSim re-score.
     #[tokio::test]
