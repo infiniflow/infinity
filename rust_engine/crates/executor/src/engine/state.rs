@@ -10436,6 +10436,29 @@ pub(crate) fn delim_token_spans(text: &str, delims: &[char]) -> Vec<(usize, usiz
     out
 }
 
+/// The analyzer `PhysicalProject` highlights a full-text field with. The
+/// reference binds `rag-coarse` to every highlighted field, whatever analyzer
+/// its index was created with (`bound_select_statement_impl.cpp:302`), and
+/// enables positions on it (`physical_project_impl.cpp:120-129`): only then are
+/// a term's `word_offset`/`end_offset` byte offsets into the text. The field's
+/// own analyzer cannot stand in. Without positions RAG reports the term's
+/// ordinal and 0, the other families report ordinals, and fine-grained RAG
+/// reports the length of the normalized token, not of its text.
+///
+/// Fails with the pool's error when the RAG resources cannot be loaded; the
+/// reference fails the statement there too (`physical_project_impl.cpp:121-123`).
+pub(crate) fn highlight_analyzer() -> std::result::Result<analyzer::Analyzer, String> {
+    let analyzer::Analyzer::Rag(mut rag) =
+        analyzer::AnalyzerPool::instance().get_analyzer("rag-coarse")?
+    else {
+        unreachable!("`rag-coarse` names the RAG family");
+    };
+    // The pool hands out a copy of its prototype, so this never reaches the
+    // analyzer an index or a query uses.
+    rag.set_enable_position(true);
+    Ok(analyzer::Analyzer::Rag(rag))
+}
+
 /// `Highlighter::GetHighlight`: analyses the query and the document with
 /// `analyzer`. ASCII query terms match the analyzer's own token stream
 /// (`GetASCIIWordHighlight`); non-ASCII terms match as substrings
@@ -10516,6 +10539,15 @@ pub(crate) fn apply_highlight_matches(text: &str, mut matches: Vec<(usize, usize
     if matches.is_empty() {
         return text.to_string();
     }
+    // Checked before the merge, which would fold a reversed span into its
+    // neighbour instead of failing on it. `is_char_boundary` is false past the
+    // end, so this also keeps every span inside the text.
+    debug_assert!(
+        matches
+            .iter()
+            .all(|&(a, b)| a <= b && text.is_char_boundary(a) && text.is_char_boundary(b)),
+        "highlight spans must be character ranges of the text: {matches:?}"
+    );
     matches.sort_unstable();
     let mut merged: Vec<(usize, usize)> = Vec::new();
     for (a, b) in matches {

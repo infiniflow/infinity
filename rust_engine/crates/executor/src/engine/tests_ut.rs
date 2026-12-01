@@ -14564,13 +14564,14 @@ mod tests {
         assert_eq!(highlight_text("concatenate", &q, &delims), "concatenate");
     }
 
-    /// `HIGHLIGHT` analyses the document with the **column's** analyzer
-    /// (`Highlighter::GetHighlight` takes the analyzer the project operator
-    /// fetched for the index), so an `ngram` field is highlighted through its
-    /// n-grams: `qui` is a term of the index, while the standard byte scanner
-    /// never produces it out of `quick` and the cell would stay unmarked.
+    /// A field of a family other than `rag` is highlighted with `rag-coarse`,
+    /// the analyzer the reference binds to every highlighted field
+    /// (`bound_select_statement_impl.cpp:302`). The n-gram analyzer reports a
+    /// token ordinal as `word_offset`, so highlighting with it marked
+    /// `ck brown` for `brown`. A partial word the index matches through its
+    /// n-grams stays unmarked, as in the reference.
     #[tokio::test]
-    async fn highlight_uses_the_columns_analyzer() {
+    async fn highlight_marks_a_non_rag_field_with_rag_coarse() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
@@ -14581,16 +14582,93 @@ mod tests {
         e.execute("CREATE INDEX hg_idx ON hg (body) USING FULLTEXT WITH (analyzer='ngram-3')")
             .await
             .unwrap();
-        e.execute("INSERT INTO hg VALUES (1, 'quick brown');")
+        e.execute("INSERT INTO hg VALUES (1, 'quick brown fox');")
             .await
             .unwrap();
         e.flush().await.unwrap();
         let out = rows(
             &e,
+            "SELECT body HIGHLIGHT body FROM hg SEARCH MATCH TEXT (body, 'brown', 10);",
+        )
+        .await;
+        assert_eq!(out, vec![vec!["quick <em>brown</em> fox".to_string()]]);
+        let out = rows(
+            &e,
             "SELECT body HIGHLIGHT body FROM hg SEARCH MATCH TEXT (body, 'qui', 10);",
         )
         .await;
-        assert_eq!(out, vec![vec!["<em>qui</em>ck brown".to_string()]]);
+        assert_eq!(out, vec![vec!["quick brown fox".to_string()]]);
+    }
+
+    /// A `rag` field is highlighted at the byte offsets of its terms. The
+    /// project operator enables positions on the RAG analyzer before it
+    /// highlights (`physical_project_impl.cpp:129`); without them the analyzer
+    /// reports a term's ordinal and an end offset of 0, and a hit after the
+    /// first term became a reversed span that panicked when it was sliced.
+    #[tokio::test]
+    async fn highlight_marks_a_rag_fields_terms_at_their_byte_offsets() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE hg_rag (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX hg_rag_idx ON hg_rag (body) USING FULLTEXT WITH (analyzer='rag')")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO hg_rag VALUES (1, 'The quick brown fox jumps over the lazy dog.');")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        let out = rows(
+            &e,
+            "SELECT body HIGHLIGHT body FROM hg_rag SEARCH MATCH TEXT (body, 'fox dog', 10);",
+        )
+        .await;
+        assert_eq!(
+            out,
+            vec![vec![
+                "The quick brown <em>fox</em> jumps over the lazy <em>dog</em>.".to_string()
+            ]]
+        );
+    }
+
+    /// A `rag-fine` field is highlighted with `rag-coarse` too. Fine-grained
+    /// RAG reports a token's span as its start plus the length of the
+    /// normalized token, which marked `run` in `running` and cut `…` in half.
+    #[tokio::test]
+    async fn highlight_marks_a_rag_fine_field_with_rag_coarse() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE hg_fine (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE INDEX hg_fine_idx ON hg_fine (body) USING FULLTEXT WITH (analyzer='rag-fine')",
+        )
+        .await
+        .unwrap();
+        e.execute(
+            "INSERT INTO hg_fine VALUES (1, 'He was running fast.'), (2, 'media… more words');",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let out = rows(
+            &e,
+            "SELECT body HIGHLIGHT body FROM hg_fine SEARCH MATCH TEXT (body, 'running', 10);",
+        )
+        .await;
+        assert_eq!(out, vec![vec!["He was <em>running</em> fast.".to_string()]]);
+        let out = rows(
+            &e,
+            "SELECT body HIGHLIGHT body FROM hg_fine SEARCH MATCH TEXT (body, 'media', 10);",
+        )
+        .await;
+        assert_eq!(out, vec![vec!["<em>media</em>… more words".to_string()]]);
     }
 
     /// A column indexed with `ik` must be tokenised by the IK analyzer on both
