@@ -406,6 +406,16 @@ fn remove_socket_owned_by(path: &std::path::Path, ino: Option<u64>) {
 pub struct LiveSession {
     pub client_version: i64,
     pub last_active_ms: u64,
+    /// RPCs currently running under this session.
+    ///
+    /// A reaper that looked only at `last_active_ms` could take a session away
+    /// from a client that was in the middle of one long statement: the
+    /// timestamp is written when an RPC **starts**, so an RPC running past
+    /// `SESSION_TTL_MS` looks exactly like a client that vanished, and the next
+    /// `Connect` reaped it while it was working - the follow-up call then got
+    /// `SessionNotFound`. A session with a request in flight is never idle by
+    /// definition.
+    pub in_flight: usize,
 }
 
 /// How long a session may stay silent before a new connection reaps it.
@@ -429,7 +439,10 @@ fn reap_idle_sessions(open: &mut HashMap<i64, LiveSession>, now: u64) -> Vec<i64
     let before = open.len();
     let mut dead = Vec::with_capacity(before);
     open.retain(|id, live| {
-        let keep = now.saturating_sub(live.last_active_ms) < SESSION_TTL_MS;
+        let silent = now.saturating_sub(live.last_active_ms) >= SESSION_TTL_MS;
+        // Only a session with nothing running can have vanished: a request in
+        // flight is proof the client is still there.
+        let keep = !silent || live.in_flight > 0;
         if !keep {
             dead.push(*id);
         }
@@ -802,6 +815,7 @@ async fn dispatch_arm(
                         LiveSession {
                             client_version: cv,
                             last_active_ms: now,
+                            in_flight: 0,
                         },
                     );
                     reaped
@@ -10402,6 +10416,7 @@ mod tests {
             LiveSession {
                 client_version: 1,
                 last_active_ms: 1_000,
+                in_flight: 0,
             },
         );
         open.insert(
@@ -10409,12 +10424,27 @@ mod tests {
             LiveSession {
                 client_version: 1,
                 last_active_ms: 1_000 + SESSION_TTL_MS + 1,
+                in_flight: 0,
+            },
+        );
+        // A third session expired too, but has a request in flight: a statement
+        // running past the TTL is proof the client is there, so it stays.
+        open.insert(
+            3,
+            LiveSession {
+                client_version: 1,
+                last_active_ms: 1_000,
+                in_flight: 1,
             },
         );
         // At a moment after session 1 expired but while session 2 is fresh.
         let reaped = reap_idle_sessions(&mut open, 1_000 + SESSION_TTL_MS);
         assert!(!open.contains_key(&1), "the silent session must be dropped");
         assert!(open.contains_key(&2), "the live session must stay");
+        assert!(
+            open.contains_key(&3),
+            "a session running a request must not be reaped"
+        );
         // The ids are returned so the caller can release the engine's half:
         // without them the engine kept the session (and its database binding)
         // for every client that vanished.
@@ -10437,6 +10467,7 @@ mod tests {
             LiveSession {
                 client_version: 1,
                 last_active_ms: 0,
+                in_flight: 0,
             },
         );
         let sessions = std::sync::RwLock::new(map);

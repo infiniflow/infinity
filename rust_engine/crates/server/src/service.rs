@@ -134,10 +134,16 @@ impl Service {
                     eng.begin_statement();
                 }
                 // Touch the session so an idle-but-live client is not reaped
-                // by the next `Connect` (see `SESSION_TTL_MS`).
+                // by the next `Connect` (see `SESSION_TTL_MS`), and hold one
+                // in-flight slot for the duration of this RPC: a statement that
+                // runs longer than the TTL would otherwise look idle, and the
+                // next `Connect` would reap it **while it is working**, so the
+                // client's follow-up call answered `SessionNotFound`.
                 if sid != 0 {
-                    if let Some(live) = sessions.write().unwrap().get_mut(&sid) {
+                    let mut open = sessions.write().unwrap();
+                    if let Some(live) = open.get_mut(&sid) {
                         live.last_active_ms = crate::now_ms();
+                        live.in_flight += 1;
                     }
                 }
             }
@@ -205,6 +211,16 @@ impl Service {
             .unwrap_or_else(|payload| Err(executor::panic_guard::to_error(payload)));
             if let Some(eng) = engine.as_ref() {
                 eng.end_statement();
+            }
+            // Release the in-flight slot and stamp the session again: the
+            // request just proved the client is alive, and the TTL should count
+            // from the end of it, not from its start.
+            if sid != 0 {
+                let mut open = sessions.write().unwrap();
+                if let Some(live) = open.get_mut(&sid) {
+                    live.in_flight = live.in_flight.saturating_sub(1);
+                    live.last_active_ms = crate::now_ms();
+                }
             }
             out.map_err(|e| e.to_string())
         });
