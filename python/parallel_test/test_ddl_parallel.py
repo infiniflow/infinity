@@ -80,8 +80,14 @@ class TestDDLParallel:
         connection_pool = get_infinity_connection_pool
         self.failures = []
         self.failures_lock = Lock()
-        self.ops = {"create_db": 0, "drop_db": 0, "create_table": 0,
-                    "drop_table": 0, "create_index": 0, "drop_index": 0}
+        self.ops = {
+            "create_db": 0,
+            "drop_db": 0,
+            "create_table": 0,
+            "drop_table": 0,
+            "create_index": 0,
+            "drop_index": 0,
+        }
 
         threads = []
         end_time = time.time() + kRunningTime

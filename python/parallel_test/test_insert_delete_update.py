@@ -116,7 +116,7 @@ def random_exec(
         assert name in ops
         try:
             code = func(table_obj)
-        except Exception as e:  # noqa: BLE001 - reported, not swallowed
+        except Exception as e:
             failures.append(f"thread {thread_id} {name}: {e!r}")
             return
         if code != ErrorCode.OK:

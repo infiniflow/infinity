@@ -298,9 +298,7 @@ def delete(table_obj):
     global operation_stats
     pos = random.randint(0, int(data_size / insert_delete_size) - 1)
     try:
-        res = table_obj.delete(
-            f"index >= {pos} and index < {pos + insert_delete_size}"
-        )
+        res = table_obj.delete(f"index >= {pos} and index < {pos + insert_delete_size}")
         if res.error_code != ErrorCode.OK:
             raise InfinityException(res.error_code, f"delete failed: {res}")
         with operation_stats_lock:
