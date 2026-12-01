@@ -211,6 +211,11 @@ impl Engine {
         // afterwards leaves the largest table in memory while reporting the rest
         // as the remaining total - with one table, or with a total just over
         // `low`, nothing was picked at all.
+        //
+        // A backed-off table's bytes never leave `remaining`, so a round where
+        // one is failing selects every eligible table rather than stopping early.
+        // That is the safe direction - it dumps more, not less - and the next
+        // round finds the ledger genuinely lower.
         let mut chosen = Vec::new();
         for stat in stats {
             if remaining <= low {
