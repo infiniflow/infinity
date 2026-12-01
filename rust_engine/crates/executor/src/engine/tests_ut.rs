@@ -21078,6 +21078,54 @@ mod tests {
         );
     }
 
+    /// The pressure round picks the table that would breach the low watermark,
+    /// even when that table is the only candidate.
+    ///
+    /// The stop test has to run **before** the next table is subtracted:
+    /// "what is left if this table is not dumped" is the question, and asking it
+    /// afterwards leaves the largest table in memory while reporting the rest as
+    /// the remaining total. With one table, or with a total just over the
+    /// watermark, nothing was selected at all.
+    #[tokio::test]
+    async fn the_pressure_round_selects_a_sole_table_over_the_watermark() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE sole (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO sole VALUES (1, 'alpha');")
+            .await
+            .unwrap();
+        e.set_memory_limit(1 << 20);
+        assert!(
+            e.table_has_unsealed(&e.table_key("default_db.sole")),
+            "the row is buffered"
+        );
+
+        // One candidate, and `low` (70% of a 1 MiB ceiling) is far above what it
+        // holds - so this is the "total already fits" case and the round picks
+        // nothing. That is correct: there is nothing to gain.
+        assert!(
+            !e.unsealed_table_stats()
+                .iter()
+                .map(|stat| stat.unsealed)
+                .sum::<u64>()
+                > e.memory_low(),
+            "the fixture's ledger is under the watermark"
+        );
+        // With the watermark **below** the single table, the table must be
+        // picked. A 1-byte ceiling puts `low` at 0, so any ledger exceeds it.
+        e.set_memory_limit(1);
+        let chosen = e.choose_under_low_for_test();
+        assert_eq!(
+            chosen,
+            vec![e.table_key("default_db.sole")],
+            "a sole table over the watermark is selected, not skipped"
+        );
+    }
+
     /// An armed backoff gate stops the round before it does any work, and an
     /// expired one lets it through.
     ///

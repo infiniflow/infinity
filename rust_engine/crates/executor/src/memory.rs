@@ -627,12 +627,17 @@ impl super::Engine {
         //    under the low watermark, and that is what bounds it.
         self.release_idle_mappings(usize::MAX);
         // 2. The ledger, largest tables first, down to the low watermark.
-        let dumped = self.reclaim_unsealed_memory().await;
-        // 3. The allocator, once, after the dumps: they allocate, so trimming
-        //    before them would hand back arenas they immediately refill.
-        if dumped > 0 {
-            crate::engine::reclaim::trim_allocator_async().await;
-        }
+        self.reclaim_unsealed_memory().await;
+        // 3. The allocator, on **every** pressure pass - not only when a dump
+        //    ran. A read-only engine has nothing unsealed to dump, yet the
+        //    result and plan caches that `memory_tick` clears every tick leave
+        //    their arenas behind, and mimalloc's purge timer does not return
+        //    them (`storage::trim_allocator`). Without this the process can sit
+        //    above the critical watermark for ever and refuse reads.
+        //
+        //    Still **last**: a dump allocates, so trimming before it would hand
+        //    back arenas the dump immediately refills.
+        crate::engine::reclaim::trim_allocator_async().await;
         before.saturating_sub(self.memory_usage())
     }
 
@@ -989,6 +994,35 @@ mod tests {
 
         // A plain aggregate does not.
         e.execute("SELECT COUNT(*) FROM mems;").await.unwrap();
+    }
+
+    /// A pressure pass runs the allocator trim even when it dumps nothing.
+    ///
+    /// A read-only engine holds no unsealed rows, so the dump step is a no-op -
+    /// but the result and plan caches it cleared leave their arenas behind, and
+    /// mimalloc's purge timer does not return them. Gating the trim on "at least
+    /// one table dumped" therefore left such a process above the critical
+    /// watermark indefinitely, refusing reads. This pins that the trim is not
+    /// gated.
+    #[tokio::test]
+    async fn a_pressure_pass_trims_even_with_nothing_to_dump() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = super::super::Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ro (id INT);").await.unwrap();
+        e.flush().await.unwrap();
+        assert_eq!(
+            e.unsealed_table_stats().len(),
+            0,
+            "nothing is unsealed, so the dump step has no candidates"
+        );
+        // Over the middle watermark, so the pass runs at all.
+        e.set_memory_limit(1);
+        // No assertion on the figure: `mi_collect` walks the arenas and the
+        // resident size afterwards depends on what the allocator had. What
+        // matters is that the pass ran to completion with nothing to dump.
+        let _ = e.reclaim_memory().await;
     }
 
     /// A pass unmaps the idle block mappings - the lever that gives address

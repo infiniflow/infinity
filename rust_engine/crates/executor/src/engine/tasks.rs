@@ -153,6 +153,15 @@ async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std
             last = std::time::Instant::now();
             engine.checkpoint_wal_async().await;
             let _ = engine.checkpoint().await;
+            // The WAL timer comes **before** the dump, not after it. A dump
+            // seals every table's index tails, which can take minutes; the
+            // `flush_per_second` half exists so that the last commit of a quiet
+            // window still reaches the disk, and leaving it behind a long dump
+            // would keep every commit made during the dump unsynced - exactly
+            // the window a crash eats.
+            if let Err(err) = engine.txn.flush_wal_if_due().await {
+                eprintln!("wal flush_per_second: {err}");
+            }
             // A checkpoint and a memory-index dump are independent transactions
             // (blocks vs chunks), so they compose here rather than inside
             // `checkpoint`. Dumping every table on this cadence is what bounds
@@ -160,6 +169,8 @@ async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std
             // (`recover_mem_index`). `FLUSH DATA` deliberately does not do this:
             // the reference's `PhysicalFlush` only checkpoints.
             engine.dump_unsealed_all().await;
+            // Commits made *during* the dump are covered by the next tick's
+            // check, which is at most one `TICK` away.
         }
         // `flush_per_second`'s timer half: the commit path syncs the first
         // commit of each one-second window and returns without syncing the

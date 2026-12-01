@@ -197,16 +197,28 @@ impl Engine {
         self.log_reclaim_plan(&stats);
 
         let low = self.memory_low();
+        // Check before subtracting: the test is "what would be left *if this
+        // table were not dumped*". Taking the table first and stopping
+        // afterwards leaves the largest table in memory while reporting the
+        // rest as the remaining total - with one table, or with a total just
+        // over `low`, nothing was picked at all.
         let mut remaining: u64 = stats.iter().map(|s| s.unsealed).sum();
         let mut chosen = Vec::new();
         for stat in stats {
-            remaining = remaining.saturating_sub(stat.unsealed);
             if remaining <= low {
                 break;
             }
+            remaining = remaining.saturating_sub(stat.unsealed);
             chosen.push(stat.key);
         }
         chosen
+    }
+
+    /// [`Self::choose_under_low`], for a test that asserts the selection directly
+    /// instead of inferring it from what ended up dumped.
+    #[cfg(test)]
+    pub(crate) fn choose_under_low_for_test(&self) -> Vec<String> {
+        self.choose_under_low()
     }
 
     /// Dumps `keys` concurrently, **without a concurrency limit**, and returns how    /// many released anything.
@@ -479,8 +491,13 @@ impl Engine {
                     .await;
             }
             // No self-handle (an engine not held in an `Arc`): no pool to hand
-            // it to, so run the write here.
+            // it to, and no way to build a `'static` job, so the write runs
+            // here. It still needs the table's bottom gate - the contract of
+            // `write_blocks_bounded_locked` - or an append of the same table
+            // could reach the buffer while `bound_ts` is being applied.
             None => {
+                let gate = self.bottom_gate(key);
+                let _turn = gate.lock().await;
                 let _ = self.write_blocks_bounded_locked(key, bound_ts);
             }
         }
