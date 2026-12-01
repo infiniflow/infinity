@@ -35,7 +35,7 @@ try:
 
     #  Use infinity module to connect a remote server
     infinity_instance = infinity.connect(
-        infinity.common.NetworkAddress("127.0.0.1", 23817)
+        infinity.common.NetworkAddress("127.0.0.1", 23831)
     )
 
     # 'default_db' is the default database
@@ -139,9 +139,11 @@ try:
         infinity.common.ConflictType.Error,
     )
     if args.crabitq:
-        # `RemoteTable.optimize()` takes no arguments: the per-index options go
-        # through `alter_index`, which is what the SDK exposes for them.
-        table_instance.optimize()
+        # `RemoteTable.optimize()` takes no arguments and sends no per-index
+        # option, so it did not compress anything. `compress_to_rabitq` is an
+        # `ALTER INDEX` option (`HnswUtil::ParseOptimizeOptions`), and
+        # `alter_index` is the SDK call that carries it.
+        table_instance.alter_index("index1", {"compress_to_rabitq": ""})
 
     # Search with hnsw index
     hnsw_res, extra_result = (
