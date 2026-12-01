@@ -470,10 +470,30 @@ pub(crate) fn strtol_prefix(text: &str) -> i64 {
     }
 }
 
+/// Why C++ `AnalyzerPool::GetAnalyzer` refuses a name. Each carries its message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AnalyzerNameError {
+    /// `Status::AnalyzerNotFound`: no family has this name.
+    NotFound(String),
+    /// `Status::InvalidAnalyzerName`: the family exists, its suffix is malformed
+    /// (`analyzer_pool_impl.cpp:334-356`).
+    Invalid(String),
+}
+
+impl std::fmt::Display for AnalyzerNameError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound(message) | Self::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+impl std::error::Error for AnalyzerNameError {}
+
 /// Parses `name` exactly like C++ `AnalyzerPool::GetAnalyzer` selects a family
 /// and interprets its suffix. Shared by the pool and by the DDL validation so
 /// the two cannot drift (the reference validates by constructing the analyzer).
-pub fn parse_analyzer_name(name: &str) -> Result<AnalyzerName<'_>, String> {
+pub fn parse_analyzer_name(name: &str) -> Result<AnalyzerName<'_>, AnalyzerNameError> {
     let split = name.split_once('-');
     let (family, suffix_option) = match split {
         Some((family, suffix)) => (family, Some(suffix)),
@@ -501,29 +521,32 @@ pub fn parse_analyzer_name(name: &str) -> Result<AnalyzerName<'_>, String> {
             // No '-' at all is the reference's own error message; with one, a
             // non-positive (after the `u32` truncation) value is rejected.
             let Some(rest) = suffix_option else {
-                return Err(format!("NGRAM-number, but it is {name}."));
+                return Err(AnalyzerNameError::Invalid(format!(
+                    "NGRAM-number, but it is {name}."
+                )));
             };
             let n = strtol_prefix(rest) as u32;
             if n == 0 {
-                return Err(format!("NGRAM-number, number > 0, but it is {name}."));
+                return Err(AnalyzerNameError::Invalid(format!(
+                    "NGRAM-number, number > 0, but it is {name}."
+                )));
             }
             Ok(AnalyzerName::NGram { n })
         }
         "sparsegram" => {
             let (min_n, max_n, fold) = SparseGramAnalyzer::from_name(name)
                 .map(|analyzer| (analyzer.min_n, analyzer.max_n, analyzer.fold))
-                .ok_or_else(|| format!("SPARSEGRAM[-min[-max]][-fold], but it is {name}."))?;
+                .ok_or_else(|| {
+                    AnalyzerNameError::Invalid(format!(
+                        "SPARSEGRAM[-min[-max]][-fold], but it is {name}."
+                    ))
+                })?;
             Ok(AnalyzerName::SparseGram { min_n, max_n, fold })
         }
-        _ => Err(unsupported_analyzer_message(name)),
+        _ => Err(AnalyzerNameError::NotFound(unsupported_analyzer_message(
+            name,
+        ))),
     }
-}
-
-/// Whether [`AnalyzerPool::get_analyzer`] accepts `name` (ignoring resource
-/// availability). DDL validation uses this so it never accepts a name the pool
-/// will later reject.
-pub fn is_constructible_analyzer_name(name: &str) -> bool {
-    parse_analyzer_name(name).is_ok()
 }
 
 impl AnalyzerPool {
@@ -552,8 +575,11 @@ impl AnalyzerPool {
 
     /// C++: `AnalyzerPool::GetAnalyzer`.
     pub fn get_analyzer(&self, name: &str) -> Result<Analyzer, String> {
-        match parse_analyzer_name(name)? {
-            AnalyzerName::Rag => self.get_rag(name),
+        match parse_analyzer_name(name).map_err(|error| error.to_string())? {
+            AnalyzerName::Rag => self
+                .get_rag(name)
+                .map(Analyzer::Rag)
+                .map_err(|error| error.to_string()),
             AnalyzerName::Standard { language } => {
                 // C++: divide `@#$`, unite `/`, then InitStemmer(<language>).
                 let mut analyzer = StandardAnalyzer::new();
@@ -664,11 +690,8 @@ impl AnalyzerPool {
     /// C++: the `case Str2Int(RAG)` branch — `rag` optionally followed by
     /// `-`-separated segments that are either `fine` or a language name, in
     /// any order. Unrecognized segments are ignored and keep the defaults.
-    pub(crate) fn get_rag(&self, name: &str) -> Result<Analyzer, String> {
-        let mut prototype = self
-            .rag_prototype
-            .lock()
-            .map_err(|_| "analyzer pool was poisoned".to_string())?;
+    pub(crate) fn get_rag(&self, name: &str) -> Result<RAGAnalyzer, RagError> {
+        let mut prototype = self.rag_prototype.lock().map_err(|_| RagError::Poisoned)?;
         if prototype.is_none() {
             *prototype = Some(Arc::new(RAGAnalyzer::load(&self.resource)?));
         }
@@ -694,7 +717,14 @@ impl AnalyzerPool {
             }
         }
         analyzer.set_fine_grained(fine_grained);
-        Ok(Analyzer::Rag(analyzer))
+        Ok(analyzer)
+    }
+
+    /// The analyzer `rag-coarse` names: the one the reference highlights with.
+    /// The error is typed so that a caller can word a load failure as
+    /// `RAGAnalyzer::Load` does.
+    pub fn get_rag_coarse(&self) -> Result<RAGAnalyzer, RagError> {
+        self.get_rag("rag-coarse")
     }
 }
 
@@ -2029,6 +2059,47 @@ mod analyzer_pool_tests {
         }
     }
 
+    /// A missing resource is reported by its path, before anything is loaded;
+    /// one that does not load carries the text C++ `RAGAnalyzer::Load` has for
+    /// it (`rag_analyzer_impl.cpp:823-892`).
+    #[test]
+    fn a_rag_load_failure_names_the_resource_that_failed() {
+        let root = std::env::temp_dir().join(format!("rag-load-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let failure = || match RAGAnalyzer::load(&root) {
+            Ok(_) => "loaded".to_string(),
+            Err(RagError::MissingFile(path)) => format!(
+                "missing {}",
+                path.strip_prefix(&root).expect("under the root").display()
+            ),
+            Err(RagError::Load { reference, .. }) => reference.to_string(),
+            Err(RagError::Poisoned) => "poisoned".to_string(),
+        };
+        let dict = root.join("rag/huqie.txt");
+        let pos_def = root.join("rag/pos-id.def");
+
+        std::fs::create_dir_all(root.join("rag")).unwrap();
+        assert_eq!(failure(), "missing rag/huqie.txt");
+        std::fs::write(&dict, "two fields\n").unwrap();
+        assert_eq!(failure(), "missing rag/pos-id.def");
+        // Present, but not a file that can be read: the lookups still come
+        // first.
+        std::fs::create_dir(&pos_def).unwrap();
+        assert_eq!(failure(), "missing wordnet");
+        std::fs::create_dir(root.join("wordnet")).unwrap();
+        assert_eq!(failure(), "missing opencc");
+        std::fs::create_dir(root.join("opencc")).unwrap();
+        assert_eq!(failure(), "Failed to load RAGAnalyzer POS definition");
+        std::fs::remove_dir(&pos_def).unwrap();
+        std::fs::write(&pos_def, "u\n").unwrap();
+        assert_eq!(failure(), "Failed to load RAGAnalyzer analyzer");
+        // The dictionary is good now; `opencc/` is still empty.
+        std::fs::write(&dict, "的 1000 u\n").unwrap();
+        assert_eq!(failure(), "Failed to load OpenCC");
+
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     /// C++: `AnalyzerPoolTest::AnalyzeToTokens` — `Analyze()` is the only place
     /// fine-grained tokenization is observable; `Tokenize()` is always coarse.
     fn analyze_to_tokens(analyzer: &RAGAnalyzer, text: &str) -> Vec<String> {
@@ -2418,7 +2489,6 @@ mod analyzer_pool_tests {
         ];
         for (name, expected) in accepted {
             assert_eq!(parse_analyzer_name(name), Ok(expected.clone()), "{name}");
-            assert!(is_constructible_analyzer_name(name), "{name}");
         }
 
         let rejected = [
@@ -2454,20 +2524,19 @@ mod analyzer_pool_tests {
                 parse_analyzer_name(name).is_err(),
                 "{name} must be rejected"
             );
-            assert!(!is_constructible_analyzer_name(name), "{name}");
         }
 
         // The two `ngram` failures are distinct in the reference.
         assert_eq!(
-            parse_analyzer_name("ngram").unwrap_err(),
+            parse_analyzer_name("ngram").unwrap_err().to_string(),
             "NGRAM-number, but it is ngram."
         );
         assert_eq!(
-            parse_analyzer_name("ngram-0").unwrap_err(),
+            parse_analyzer_name("ngram-0").unwrap_err().to_string(),
             "NGRAM-number, number > 0, but it is ngram-0."
         );
         assert_eq!(
-            parse_analyzer_name("sparsegram-0").unwrap_err(),
+            parse_analyzer_name("sparsegram-0").unwrap_err().to_string(),
             "SPARSEGRAM[-min[-max]][-fold], but it is sparsegram-0."
         );
     }
@@ -2583,7 +2652,7 @@ mod analyzer_pool_tests {
             ("sparsegram--3", None),
         ];
         for (name, expected) in cases {
-            let constructible = is_constructible_analyzer_name(name);
+            let constructible = parse_analyzer_name(name).is_ok();
             match expected {
                 Some(kind) => {
                     assert!(constructible, "{name} must be accepted by DDL validation");

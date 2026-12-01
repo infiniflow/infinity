@@ -14706,13 +14706,14 @@ mod tests {
         assert_eq!(highlight_text("concatenate", &q, &delims), "concatenate");
     }
 
-    /// `HIGHLIGHT` analyses the document with the **column's** analyzer
-    /// (`Highlighter::GetHighlight` takes the analyzer the project operator
-    /// fetched for the index), so an `ngram` field is highlighted through its
-    /// n-grams: `qui` is a term of the index, while the standard byte scanner
-    /// never produces it out of `quick` and the cell would stay unmarked.
+    /// A field of a family other than `rag` is highlighted with `rag-coarse`,
+    /// the analyzer the reference binds to every highlighted field
+    /// (`bound_select_statement_impl.cpp:302`). The n-gram analyzer reports a
+    /// token ordinal as `word_offset`, so highlighting with it marked
+    /// `ck brown` for `brown`. A partial word the index matches through its
+    /// n-grams stays unmarked, as in the reference.
     #[tokio::test]
-    async fn highlight_uses_the_columns_analyzer() {
+    async fn highlight_marks_a_non_rag_field_with_rag_coarse() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
@@ -14723,16 +14724,161 @@ mod tests {
         e.execute("CREATE INDEX hg_idx ON hg (body) USING FULLTEXT WITH (analyzer='ngram-3')")
             .await
             .unwrap();
-        e.execute("INSERT INTO hg VALUES (1, 'quick brown');")
+        e.execute("INSERT INTO hg VALUES (1, 'quick brown fox');")
             .await
             .unwrap();
         e.flush().await.unwrap();
         let out = rows(
             &e,
+            "SELECT body HIGHLIGHT body FROM hg SEARCH MATCH TEXT (body, 'brown', 10);",
+        )
+        .await;
+        assert_eq!(out, vec![vec!["quick <em>brown</em> fox".to_string()]]);
+        let out = rows(
+            &e,
             "SELECT body HIGHLIGHT body FROM hg SEARCH MATCH TEXT (body, 'qui', 10);",
         )
         .await;
-        assert_eq!(out, vec![vec!["<em>qui</em>ck brown".to_string()]]);
+        assert_eq!(out, vec![vec!["quick brown fox".to_string()]]);
+    }
+
+    /// `CREATE INDEX` refuses a bad analyzer name with the code of
+    /// `AnalyzerPool::GetAnalyzer`: 3077 for an unknown family, 3079 and the
+    /// reference's message for a malformed suffix.
+    #[tokio::test]
+    async fn create_index_refuses_an_analyzer_name_with_the_reference_code() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE an (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        for (name, code, text) in [
+            ("nosuch", 3077, None),
+            ("RAG", 3077, None),
+            ("ngram", 3079, Some("NGRAM-number, but it is ngram.")),
+            (
+                "ngram-0",
+                3079,
+                Some("NGRAM-number, number > 0, but it is ngram-0."),
+            ),
+            (
+                "sparsegram-5-2",
+                3079,
+                Some("SPARSEGRAM[-min[-max]][-fold], but it is sparsegram-5-2."),
+            ),
+        ] {
+            let error = e
+                .execute(&format!(
+                    "CREATE INDEX an_idx ON an (body) USING FULLTEXT WITH (analyzer='{name}')"
+                ))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{name} must be refused"));
+            assert_eq!(error.status_code(), code, "{name}");
+            if let Some(text) = text {
+                assert_eq!(error.to_string(), text, "{name}");
+            }
+        }
+    }
+
+    /// A RAG load failure reaches the client as `RAGAnalyzer::Load` words it:
+    /// 3079 with the bare path of a missing resource, or with the reference's
+    /// text for a resource that did not load. A poisoned pool is not an
+    /// analyzer file error.
+    #[test]
+    fn a_rag_load_failure_is_worded_as_the_reference_does() {
+        let missing = rag_load_error(analyzer::RagError::MissingFile("/r/rag/huqie.txt".into()));
+        assert_eq!(missing.status_code(), 3079);
+        assert_eq!(
+            missing.to_string(),
+            "Invalid analyzer file path: /r/rag/huqie.txt"
+        );
+        let broken = rag_load_error(analyzer::RagError::Load {
+            reference: "Failed to load OpenCC",
+            why: "missing analyzer file: /r/opencc/zht2zhs.ini".to_string(),
+        });
+        assert_eq!(broken.status_code(), 3079);
+        assert_eq!(
+            broken.to_string(),
+            "Invalid analyzer file path: Failed to load OpenCC"
+        );
+        assert_ne!(
+            rag_load_error(analyzer::RagError::Poisoned).status_code(),
+            3079
+        );
+    }
+
+    /// A `rag` field is highlighted at the byte offsets of its terms. The
+    /// project operator enables positions on the RAG analyzer before it
+    /// highlights (`physical_project_impl.cpp:129`); without them the analyzer
+    /// reports a term's ordinal and an end offset of 0, and a hit after the
+    /// first term became a reversed span that panicked when it was sliced.
+    #[tokio::test]
+    async fn highlight_marks_a_rag_fields_terms_at_their_byte_offsets() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE hg_rag (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX hg_rag_idx ON hg_rag (body) USING FULLTEXT WITH (analyzer='rag')")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO hg_rag VALUES (1, 'The quick brown fox jumps over the lazy dog.');")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        let out = rows(
+            &e,
+            "SELECT body HIGHLIGHT body FROM hg_rag SEARCH MATCH TEXT (body, 'fox dog', 10);",
+        )
+        .await;
+        assert_eq!(
+            out,
+            vec![vec![
+                "The quick brown <em>fox</em> jumps over the lazy <em>dog</em>.".to_string()
+            ]]
+        );
+    }
+
+    /// A `rag-fine` field is highlighted with `rag-coarse` too. Fine-grained
+    /// RAG reports a token's span as its start plus the length of the
+    /// normalized token, which marked `run` in `running` and cut `…` in half.
+    #[tokio::test]
+    async fn highlight_marks_a_rag_fine_field_with_rag_coarse() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE hg_fine (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE INDEX hg_fine_idx ON hg_fine (body) USING FULLTEXT WITH (analyzer='rag-fine')",
+        )
+        .await
+        .unwrap();
+        e.execute(
+            "INSERT INTO hg_fine VALUES (1, 'He was running fast.'), (2, 'media… more words');",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let out = rows(
+            &e,
+            "SELECT body HIGHLIGHT body FROM hg_fine SEARCH MATCH TEXT (body, 'running', 10);",
+        )
+        .await;
+        assert_eq!(out, vec![vec!["He was <em>running</em> fast.".to_string()]]);
+        let out = rows(
+            &e,
+            "SELECT body HIGHLIGHT body FROM hg_fine SEARCH MATCH TEXT (body, 'media', 10);",
+        )
+        .await;
+        assert_eq!(out, vec![vec!["<em>media</em>… more words".to_string()]]);
     }
 
     /// A column indexed with `ik` must be tokenised by the IK analyzer on both

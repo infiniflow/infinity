@@ -1219,7 +1219,7 @@ impl Engine {
         } = stmt
         {
             if !highlight.is_empty() {
-                self.apply_highlights(&mut res, highlight, search.as_deref(), from.as_deref());
+                self.apply_highlights(&mut res, highlight, search.as_deref(), from.as_deref())?;
             }
         }
         Ok(res)

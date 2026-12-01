@@ -78,6 +78,20 @@ pub enum Error {
     #[error("{0}")]
     InvalidNodeRole(String),
 
+    /// C++ `Status::InvalidAnalyzerName` (3079): an analyzer family with a
+    /// malformed suffix, such as `ngram-0`. It keeps the bare message
+    /// (`status_impl.cpp:445`), so `Display` does too.
+    #[error("{0}")]
+    InvalidAnalyzerName(String),
+
+    /// C++ `Status::InvalidAnalyzerFile`, which `RAGAnalyzer::Load` returns
+    /// when a resource file cannot be loaded. The reference builds it with
+    /// `kInvalidAnalyzerName` (3079), not `kInvalidAnalyzerFile` (3080), and
+    /// the text "Invalid analyzer file path: {detail}"
+    /// (`status_impl.cpp:447-448`).
+    #[error("Invalid analyzer file path: {0}")]
+    InvalidAnalyzerFile(String),
+
     /// C++ `Status::SnapshotAlreadyExists` (3100). The status keeps the bare
     /// message ("Snapshot: {name} already exists"), so `Display` does too.
     #[error("{0}")]
@@ -227,6 +241,9 @@ impl Error {
                 3076
             }
             Error::Invalid(_) => 3014,
+            // 3079 INVALID_ANALYZER_NAME, which the reference's
+            // `Status::InvalidAnalyzerFile` carries too.
+            Error::InvalidAnalyzerName(_) | Error::InvalidAnalyzerFile(_) => 3079,
             // 3013 SYNTAX_ERROR.
             Error::Syntax(_) => 3013,
             // 3016 DUPLICATE_DATABASE_NAME.
@@ -294,6 +311,19 @@ mod tests {
         let error = Error::InvalidNodeRole("Attempt to write on non-writable node".to_string());
         assert_eq!(error.status_code(), 8007);
         assert_eq!(error.to_string(), "Attempt to write on non-writable node");
+    }
+
+    /// A RAG resource the analyzer cannot load is the reference's
+    /// `Status::InvalidAnalyzerFile`, whose code is `kInvalidAnalyzerName`
+    /// (3079, `status_impl.cpp:447-448`).
+    #[test]
+    fn an_analyzer_file_error_maps_to_3079() {
+        let error = Error::InvalidAnalyzerFile("/r/rag/huqie.txt".to_string());
+        assert_eq!(error.status_code(), 3079);
+        assert_eq!(
+            error.to_string(),
+            "Invalid analyzer file path: /r/rag/huqie.txt"
+        );
     }
 
     /// `IndexSecondary::ValidateColumnDataType` rejects a column type that

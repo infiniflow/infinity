@@ -1430,14 +1430,14 @@ impl Engine {
         columns: &[String],
         search: Option<&SearchClause>,
         table: Option<&str>,
-    ) {
+    ) -> Result<()> {
         let QueryResult::Rows {
             columns: names,
             rows,
             ..
         } = res
         else {
-            return;
+            return Ok(());
         };
         let Some(query) = search.and_then(|s| {
             s.matches
@@ -1445,39 +1445,36 @@ impl Engine {
                 .find(|m| m.kind.eq_ignore_ascii_case("TEXT"))
                 .and_then(|m| arg_str(m.args.first()))
         }) else {
-            return;
+            return Ok(());
         };
-        let Some(table) = table else { return };
+        let Some(table) = table else { return Ok(()) };
         for (i, name) in names.iter().enumerate() {
             if !columns.iter().any(|c| c == name) {
                 continue;
             }
             let tokenizer = self.index_tokenizer(table, name);
-            // `Highlighter::GetHighlight` analyses **both** sides with the
-            // column's analyzer (`highlighter_impl.cpp:41-46`: the analyzer
-            // `physical_project_impl.cpp:123` fetches for the index), so an
-            // `ik`/`ngram`/`rag-chinese` field is highlighted with the tokeniser
-            // that produced its postings - otherwise the document side would be
-            // scanned by the standard tokenizer and a term the analyzer emitted
-            // could never be found.
+            // The reference highlights every analyzed field with `rag-coarse`,
+            // positions on, whatever analyzer its index uses: see
+            // [`highlight_analyzer`]. An `ik` or a `rag-fine` field is marked
+            // at the coarse RAG tokens, not at the terms of its postings.
             //
-            // The `standard` family and the delimiter families (`keyword`,
-            // `whitespace[-chars]`) keep the byte scanner instead: it is the
-            // measured form of the reference's output (its highlighter splits
-            // `com/anarchism` where the index side unites `/`) and it is what a
-            // column without an explicit analyzer already uses, so the default
-            // and `analyzer='standard'` stay identical.
-            let analyzer = tokenizer
-                .analyzer
-                .as_deref()
-                .filter(|name| {
-                    !name
-                        .split('-')
-                        .next()
-                        .is_some_and(|family| family.eq_ignore_ascii_case("standard"))
-                })
-                .and_then(|name| analyzer::AnalyzerPool::instance().get_analyzer(name).ok());
-            let qterms = tokenize_index_text(&query, &tokenizer);
+            // `index_tokenizer` has no analyzer for the `standard` family and
+            // the delimiter families (`keyword`, `whitespace[-chars]`), so they
+            // keep the byte scanner: it is the measured form of the
+            // reference's output (its highlighter splits `com/anarchism` where
+            // the index side unites `/`) and it is what a column without an
+            // explicit analyzer already uses, so the default and
+            // `analyzer='standard'` stay identical.
+            let analyzer = match tokenizer.analyzer {
+                Some(_) => Some(highlight_analyzer()?),
+                None => None,
+            };
+            // `highlight_with_analyzer` analyses the query itself; only the
+            // byte scanner reads these terms.
+            let qterms = match analyzer {
+                Some(_) => Vec::new(),
+                None => tokenize_index_text(&query, &tokenizer),
+            };
             // The column is rebuilt once rather than patched cell by cell: a
             // text column is one buffer plus offsets, so writing a cell in
             // place would shift every later offset.
@@ -1497,6 +1494,7 @@ impl Engine {
                 *column = ColumnData::text_from_cells(&cells);
             }
         }
+        Ok(())
     }
 
     /// Feeds one row into every secondary index of `table`, resolving the

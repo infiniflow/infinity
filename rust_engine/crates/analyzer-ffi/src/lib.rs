@@ -343,7 +343,7 @@ pub unsafe extern "C" fn RAGAnalyzer_Load(handle: *mut AnalyzerHandle) -> c_int 
                     handle.apply_settings();
                 }
                 Err(error) => {
-                    set_error(&error);
+                    set_error(error.to_string());
                     return -1;
                 }
             }
