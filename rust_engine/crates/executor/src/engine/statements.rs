@@ -3128,11 +3128,13 @@ impl Engine {
                 offset_expr,
                 search,
                 distinct,
+                cross_tables,
                 ..
             } = stmt
             else {
                 return Err(Error::Invalid("run_select requires a SELECT".into()));
             };
+            let single_table = join.is_none() && cross_tables.is_empty();
             // A non-literal LIMIT/OFFSET is evaluated here, before the fast paths
             // below inspect the resolved values.
             let limit_value: Option<u64> = match (limit, limit_expr) {
@@ -3147,7 +3149,17 @@ impl Engine {
             };
             // `SELECT count(*)` with no other clause is answered from the key
             // counts alone; the generic path materialises every row.
-            if join.is_none()
+            //
+            // The shortcut only applies to a **base table**: a derived table
+            // (`FROM (SELECT …) d`) and a CTE have no catalog row count, so
+            // `row_count` answered 0 and `SELECT count(*) FROM (SELECT …)`
+            // returned 0 rows while `SELECT *` returned the real ones.
+            let countable = from.as_ref().is_some_and(|t| {
+                !t.trim_start().to_ascii_uppercase().starts_with("SELECT ")
+                    && !cte_scope.contains_key(&t.to_ascii_lowercase())
+            });
+            if countable
+                && single_table
                 && where_pred.is_none()
                 && group_by.is_empty()
                 && having.is_none()
@@ -3163,6 +3175,16 @@ impl Engine {
                     // `AggFunc` is not re-exported; the debug name is stable.
                     if format!("{:?}", a.func) == "Count" && a.args.is_empty() && !a.distinct {
                         if let Some(t) = from.as_ref() {
+                            // `row_count` answers 0 for a table the catalog does
+                            // not know, which made `SELECT count(*) FROM typo`
+                            // indistinguishable from an empty table. The
+                            // reference reports the missing table (3022), so
+                            // check it before taking the shortcut.
+                            if !self.table_exists(t) {
+                                // The `table '<name>' does not exist` spelling
+                                // is the one `Error::status_code` maps to 3022.
+                                return Err(Error::Invalid(format!("table '{t}' does not exist")));
+                            }
                             let n = self.row_count(t)?;
                             let name = aliases
                                 .first()
@@ -3310,7 +3332,7 @@ impl Engine {
             // `FROM (SELECT …)`: run the subquery first and scan its result.
             // Its columns become a synthetic table so names resolve. A `FROM <cte>`
             // uses the rows materialised above the same way.
-            let from_derived: Option<String> = if derived.is_some() {
+            let from_derived: Option<String> = if derived.is_some() && cross_tables.is_empty() {
                 Some("__derived".to_string())
             } else {
                 from.clone()
@@ -3368,6 +3390,25 @@ impl Engine {
                 }
                 unnest_rows = Some(rows);
             }
+            for table in cross_tables {
+                let (name, columns) = if table
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("SELECT ")
+                {
+                    let relation = self.derived_table(table).await?;
+                    let columns = relation.0.clone();
+                    cte_scope.insert(table.clone(), relation);
+                    (table.clone(), columns)
+                } else if let Some((name, (columns, _))) =
+                    cte_scope.get_key_value(&table.to_ascii_lowercase())
+                {
+                    (name.clone(), columns.clone())
+                } else {
+                    (table.clone(), self.table_schema(table)?)
+                };
+                tables.push((name, columns));
+            }
             if let Some(JoinClause { table, .. }) = join {
                 tables.push((table.clone(), self.table_schema(table)?));
             }
@@ -3406,7 +3447,7 @@ impl Engine {
             // width the hidden-value pass expects.
             if override_rows.is_none()
                 && dependent.is_none()
-                && join.is_none()
+                && single_table
                 && search.is_none()
                 && where_pred.is_none()
                 && group_by.is_empty()
@@ -3444,6 +3485,51 @@ impl Engine {
                 }
             }
             let _ = rowid_col;
+            // `CREATE_TIMESTAMP()` / `DELETE_TIMESTAMP()` are hidden scan
+            // columns of every table, exactly like `ROW_ID()` above: the values
+            // come from each block's `version` file
+            // (`BlockVersion::GetCreateTS`/`GetDeleteTS` in the reference), so
+            // the scan appends them and the projection reads them by position.
+            if search.is_none() {
+                if let Some(t) = from.as_ref() {
+                    let (want_create, want_delete) = uses_timestamps(items);
+                    if unnest_rows.is_none() && (want_create || want_delete) {
+                        let mut stamps = self.row_timestamps(t);
+                        if let Some(entry) = tables.first_mut() {
+                            if want_create {
+                                entry.1.push("#_create_timestamp".into());
+                            }
+                            if want_delete {
+                                entry.1.push("#_delete_timestamp".into());
+                            }
+                        }
+                        let rows: Vec<Vec<Value>> = self
+                            .fetch_rows_with_ids(t)
+                            .await?
+                            .into_iter()
+                            .map(|(seq, mut r)| {
+                                // A row the blocks do not hold (still in the
+                                // append buffer) has no version record. The
+                                // reference answers `MAX_TIMESTAMP` past a
+                                // version's extent (`BlockVersion::GetCreateTS`
+                                // fills `u64::MAX`, which prints as `-1` through
+                                // the `kBigInt` column), so it does the same
+                                // here rather than inventing a ts.
+                                let (create_ts, delete_ts) =
+                                    stamps.remove(&seq).unwrap_or((u64::MAX, 0));
+                                if want_create {
+                                    r.push(Value::Int(create_ts as i64));
+                                }
+                                if want_delete {
+                                    r.push(Value::Int(delete_ts as i64));
+                                }
+                                r
+                            })
+                            .collect();
+                        override_rows = Some(rows);
+                    }
+                }
+            }
             // An ORDER BY key that names a select alias is rewritten to the
             // corresponding output label.
             let order_keys: Vec<parser::OrderKey> = order_by
@@ -3474,8 +3560,45 @@ impl Engine {
             }
             // C++ `QueryBinder::BindSelect` is the entry point that turns a parsed
             // `SELECT` into a bound plan; it owns the clause ordering.
+            // The SEARCH clause decides which pseudo-columns this statement may
+            // read (`SCORE` needs a fusion or a text/tensor match,
+            // `DISTANCE`/`SIMILARITY` need a vector match with a matching
+            // metric). Building the reduced `SearchExpr` here is what the
+            // reference's `BoundSearch` inspects.
+            let search_expr = search.as_ref().map(|clause| {
+                use planner::bind_context::{
+                    KnnDistanceType, MatchExpr, SearchExpr, SparseMetricType,
+                };
+                let mut match_exprs = Vec::with_capacity(clause.matches.len());
+                for m in &clause.matches {
+                    match m.kind.to_ascii_uppercase().as_str() {
+                        "DENSE" | "VECTOR" => {
+                            let metric = match m.args.get(2) {
+                                Some(ExprAst::Literal(parser::Literal::Str(s))) => {
+                                    s.to_ascii_lowercase()
+                                }
+                                _ => String::new(),
+                            };
+                            let kind = match metric.as_str() {
+                                "ip" | "inner_product" => KnnDistanceType::InnerProduct,
+                                "cosine" => KnnDistanceType::Cosine,
+                                "hamming" => KnnDistanceType::Hamming,
+                                _ => KnnDistanceType::L2,
+                            };
+                            match_exprs.push(MatchExpr::Knn(kind));
+                        }
+                        "SPARSE" => {
+                            match_exprs.push(MatchExpr::MatchSparse(SparseMetricType::InnerProduct))
+                        }
+                        "TENSOR" => match_exprs.push(MatchExpr::MatchTensor),
+                        "TEXT" => match_exprs.push(MatchExpr::Match),
+                        _ => {}
+                    }
+                }
+                SearchExpr::new(match_exprs, clause.fusion.is_some())
+            });
             let mut plan = planner::binder::QueryBinder::new()
-                .bind_select(
+                .bind_select_with_search(
                     items,
                     &tables,
                     join.as_ref(),
@@ -3485,6 +3608,8 @@ impl Engine {
                     &order_keys,
                     limit_value,
                     offset_value,
+                    *distinct,
+                    search_expr.as_ref(),
                 )?
                 .plan;
             // `SELECT sum(c1) AS s` names the output column `s`.
@@ -3492,7 +3617,7 @@ impl Engine {
             // A full-text `threshold=` filter is answered by the index: the
             // score needs corpus statistics a row-local predicate cannot see,
             // so resolve the qualifying rows once and feed them down.
-            if !is_search && override_rows.is_none() && join.is_none() {
+            if !is_search && override_rows.is_none() && single_table {
                 if let (Some(t), Some(p)) = (from.as_ref(), where_pred.as_ref()) {
                     if let Some((col, query, packed)) = fulltext_index_call(p) {
                         let (opts, hint) = packed.split_once('\u{1}').unwrap_or((&packed, ""));
@@ -3589,7 +3714,7 @@ impl Engine {
             }
             // index scan: an equality predicate on an indexed single-table
             // column fetches only the matching rows.
-            if !is_search && override_rows.is_none() && join.is_none() {
+            if !is_search && override_rows.is_none() && single_table {
                 if let (Some(t), Some(pred)) = (from.as_ref(), where_pred.as_ref()) {
                     if let Some((col, CmpOp::Eq, val)) = pred.as_column_literal() {
                         if let Some(ids) = self.index_lookup(t, col, val) {
@@ -3624,7 +3749,7 @@ impl Engine {
             // instead of the empty one `FastRoughFilterRule::default()` carries.
             let mut scan_catalog: Option<planner::index_scan::IndexCatalog> = None;
             let scan_source = plan_scan_of(&plan);
-            if join.is_none() && override_rows.is_none() {
+            if single_table && override_rows.is_none() {
                 if let (Some(t), Some((_, scan_columns))) = (from.as_ref(), scan_source.as_ref()) {
                     let mut catalog = self.index_catalog(t, scan_columns);
                     // The analyzed form of every `filter_fulltext` query, so the
@@ -3678,7 +3803,7 @@ impl Engine {
             // whole table. This has to run after `IndexScanBuilder` (the candidate
             // only exists from here on) and before `run_plan`; `=` never gets here
             // (see `index_scan_range_rows`).
-            if !is_search && override_rows.is_none() && join.is_none() {
+            if !is_search && override_rows.is_none() && single_table {
                 if let (Some(t), Some((_, scan_columns)), Some(candidate)) =
                     (from.as_ref(), scan_source.as_ref(), candidate.as_ref())
                 {
@@ -3740,9 +3865,10 @@ impl Engine {
             } else {
                 tables.first().map(|(_, columns)| columns.clone())
             };
-            let (columns, mut rows) = self
+            let (columns, rows) = self
                 .run_plan(
                     plan,
+                    &cte_scope,
                     override_rows,
                     override_block,
                     source_columns,
@@ -3754,25 +3880,6 @@ impl Engine {
                     search.as_deref().map(|s| (s.clone(), search_pred.clone())),
                 )
                 .await?;
-            if *distinct {
-                // `DISTINCT` is the one step here that wants whole rows: the
-                // samples are compared on their text form, and the surviving rows
-                // are compacted out of the buffers by mask.
-                let mut seen = std::collections::HashSet::new();
-                let keep: Vec<bool> = rows
-                    .rows()
-                    .iter()
-                    .map(|r| {
-                        seen.insert(
-                            r.iter()
-                                .map(|v| v.to_slt_string())
-                                .collect::<Vec<_>>()
-                                .join("\u{1f}"),
-                        )
-                    })
-                    .collect();
-                rows.retain(&keep);
-            }
             Ok((columns, rows))
         })
     }
@@ -7626,6 +7733,16 @@ impl Engine {
         self.txn.end_statement();
     }
 
+    /// Runs one request inside a statement scope.
+    ///
+    /// The id [`Self::begin_statement`] takes has to survive the statement's
+    /// awaits, which resume it on whichever worker is free; the scope keeps it
+    /// on the task, so the write path reuses the id instead of spending a
+    /// second one (`txn::TxnManager::with_pending_txn`).
+    pub async fn with_pending_txn<F: std::future::Future>(future: F) -> F::Output {
+        txn::TxnManager::with_pending_txn(future).await
+    }
+
     /// C++ `NewTxnManager::PrepareCommitTS`: the high-water mark committers
     /// take from.
     pub fn prepare_commit_ts(&self) -> u64 {
@@ -10535,6 +10652,16 @@ impl Engine {
                 ExprAst::Column(_) => Err(Error::Invalid(
                     "filter requires a boolean expression".into(),
                 )),
+                // A boolean-valued literal is a predicate on its own:
+                // `WHERE TRUE`, and the NULL that `NULL OR a = 1` puts on the
+                // left of a connective. NULL means UNKNOWN, which the
+                // evaluation already turns into "row does not match".
+                ExprAst::Literal(parser::Literal::Null) => Ok(()),
+                ExprAst::Literal(parser::Literal::Str(s))
+                    if s.eq_ignore_ascii_case("true") || s.eq_ignore_ascii_case("false") =>
+                {
+                    Ok(())
+                }
                 // A function call may yield a boolean (CONTAINS, FILTER_TEXT…);
                 // its own validation applies. The numeric pseudo-columns do not.
                 ExprAst::Func { name, .. }
@@ -12693,6 +12820,10 @@ impl Engine {
         } else {
             format!("{db}.{table}")
         };
+        // A table the catalog does not know counts as empty: the reference
+        // answers `count(*)` = 0 after a `DROP TABLE` (its
+        // `visible_range_state` has no rows), so this stays a count rather
+        // than an error.
         let key = self.table_key(&name);
         let dirty = self
             .tables

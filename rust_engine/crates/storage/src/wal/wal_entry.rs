@@ -502,6 +502,30 @@ pub enum WalCmd {
         snapshot_name: String,
         db_cmds: Vec<WalCmd>,
     },
+    /// C++ `WalCmdAlterIndexV2` (`wal_entry.cppm`).
+    ///
+    /// `params` are the `WITH (…)` options the statement carried
+    /// (`InitParameter`, `statement_common.h:66`), in statement order and with
+    /// the statement's own spelling (`compress_to_rabitq`). They are part of
+    /// the record's identity: dropping them made a replayed `ALTER INDEX` look
+    /// like a no-op, so an index re-optimised after the last checkpoint came
+    /// back with its old configuration.
+    AlterIndex {
+        db_name: String,
+        db_id: String,
+        table_name: String,
+        table_id: String,
+        index_name: String,
+        index_id: String,
+        params: Vec<(String, String)>,
+    },
+    /// C++ `WalCommandType::ALTER_INFO_V2` (12).
+    ///
+    /// The reference decodes no payload for this command (`WalCmd::ReadAdv`
+    /// has no arm for it), so a frame carrying it cannot be a commit the
+    /// reference wrote; the port keeps the type so the frame does not truncate
+    /// the log.
+    AlterInfo,
     /// Rust-engine extension: an exact KV write batch that could not be
     /// expressed as one of the typed commands above. Replay applies the writes
     /// atomically, so nothing is silently dropped.
@@ -536,6 +560,8 @@ impl WalCmd {
             WalCmd::RestoreTableSnapshot { .. } => WalCommandType::RestoreTableSnapshot,
             WalCmd::RestoreDatabaseSnapshot { .. } => WalCommandType::RestoreDatabaseSnapshot,
             WalCmd::RestoreSystemSnapshot { .. } => WalCommandType::RestoreSystemSnapshot,
+            WalCmd::AlterIndex { .. } => WalCommandType::AlterIndexV2,
+            WalCmd::AlterInfo => WalCommandType::AlterInfoV2,
             WalCmd::KvBatch { .. } => WalCommandType::KvBatch,
         }
     }
@@ -1696,6 +1722,28 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
                 encode_cmd(sink, cmd);
             }
         }
+        WalCmd::AlterIndex {
+            db_name,
+            db_id,
+            table_name,
+            table_id,
+            index_name,
+            index_id,
+            params,
+        } => {
+            put_str(sink, db_name);
+            put_str(sink, db_id);
+            put_str(sink, table_name);
+            put_str(sink, table_id);
+            put_str(sink, index_name);
+            put_str(sink, index_id);
+            put_len(sink, params.len());
+            for (name, value) in params {
+                put_str(sink, name);
+                put_str(sink, value);
+            }
+        }
+        WalCmd::AlterInfo => {}
         WalCmd::KvBatch { kind, writes } => {
             put_u8(sink, *kind as u8);
             put_len(sink, writes.len());
@@ -1974,6 +2022,41 @@ fn decode_cmd(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd
                 column_keys,
             }
         }
+        // `ALTER INDEX` carries an `InitParameter` list: `db`, `db_id`,
+        // `table`, `table_id`, `index`, `index_id`, then `i32 count` followed
+        // by `count` × (`name`, `value`) strings
+        // (`WalCmdAlterIndexV2::WriteAdv`, `wal_entry_impl.cpp:1394`). The
+        // parameters are the command's content - replay applies them - so they
+        // are decoded rather than skipped.
+        WalCommandType::AlterIndexV2 => {
+            let db_name = cursor.string()?;
+            let db_id = cursor.string()?;
+            let table_name = cursor.string()?;
+            let table_id = cursor.string()?;
+            let index_name = cursor.string()?;
+            let index_id = cursor.string()?;
+            let count = cursor.len()?;
+            let mut params = Vec::with_capacity(count);
+            for _ in 0..count {
+                let name = cursor.string()?;
+                let value = cursor.string()?;
+                params.push((name, value));
+            }
+            WalCmd::AlterIndex {
+                db_name,
+                db_id,
+                table_name,
+                table_id,
+                index_name,
+                index_id,
+                params,
+            }
+        }
+        // `ALTER INFO` has no payload the reference can decode
+        // (`WalCmd::ReadAdv` has no arm for it). It is kept as its own type so
+        // the frame does not truncate the log, and so nothing pretends to be a
+        // KV write it never was.
+        WalCommandType::AlterInfoV2 => WalCmd::AlterInfo,
         WalCommandType::Cleanup => WalCmd::Cleanup {
             timestamp: cursor.u64()?,
         },
@@ -3091,5 +3174,95 @@ mod tests {
             .unwrap();
         assert_eq!(iterator.files().len(), 1);
         assert_eq!(iterator.files()[0], wal_file2);
+    }
+
+    /// A command type the port does not model must not truncate the log.
+    ///
+    /// `ALTER_INDEX_V2` carries an `InitParameter` list; `decode_cmd` used to
+    /// return `None` for it, and `decode_entries` stops at the first `None`, so
+    /// every later commit in that log — the rows a restart has to replay — was
+    /// silently dropped.
+    #[test]
+    fn an_alter_index_frame_does_not_truncate_the_log() {
+        // One frame: ALTER_INDEX_V2 with six strings and one parameter, then a
+        // CHECKPOINT_V2 in the *next* frame.
+        let mut alter = Vec::new();
+        put_i32(&mut alter, 0); // size
+        put_u32(&mut alter, 0); // checksum
+        put_i64(&mut alter, 7); // txn id
+        put_u64(&mut alter, 20); // commit ts
+        put_i32(&mut alter, 1); // one command
+        put_i8(&mut alter, WalCommandType::AlterIndexV2 as i8);
+        for s in ["db", "1", "t", "2", "idx", "3"] {
+            put_str(&mut alter, s);
+        }
+        put_i32(&mut alter, 1); // one parameter
+        put_str(&mut alter, "compress_to_rabitq");
+        put_str(&mut alter, "");
+        put_i32(&mut alter, 0); // trailing size
+        let size = alter.len() as i32;
+        alter[0..4].copy_from_slice(&size.to_le_bytes());
+        let end = alter.len();
+        alter[end - 4..].copy_from_slice(&size.to_le_bytes());
+        let checksum = crc32_ieee(&alter);
+        alter[4..8].copy_from_slice(&checksum.to_le_bytes());
+
+        let mut checkpoint = Vec::new();
+        WalEntry::new(8, 22, vec![WalCmd::Checkpoint { max_commit_ts: 21 }])
+            .write_adv(&mut checkpoint);
+
+        let mut log = alter.clone();
+        log.extend_from_slice(&checkpoint);
+        let mut entries = Vec::new();
+        let mut rest: &[u8] = &log;
+        while let Some((entry, size)) = WalEntry::read_adv(rest) {
+            entries.push(entry);
+            rest = &rest[size..];
+        }
+        assert_eq!(
+            entries.len(),
+            2,
+            "the checkpoint after ALTER INDEX was lost"
+        );
+        assert_eq!(entries[1].commit_ts, 22);
+        assert!(entries[1].is_checkpoint());
+        // The parameters are the command's content: replay applies them, so a
+        // decode that dropped them left a re-optimised index with its old
+        // configuration.
+        assert_eq!(
+            entries[0].cmds,
+            vec![WalCmd::AlterIndex {
+                db_name: "db".into(),
+                db_id: "1".into(),
+                table_name: "t".into(),
+                table_id: "2".into(),
+                index_name: "idx".into(),
+                index_id: "3".into(),
+                params: vec![("compress_to_rabitq".into(), "".into())],
+            }]
+        );
+    }
+
+    /// `ALTER INDEX` must round-trip through the writer unchanged, parameters
+    /// included, and the bytes must be the reference's layout
+    /// (`wal_entry_impl.cpp:1394`).
+    #[test]
+    fn alter_index_roundtrips_through_write_adv() {
+        let cmd = WalCmd::AlterIndex {
+            db_name: "db".into(),
+            db_id: "7".into(),
+            table_name: "t".into(),
+            table_id: "9".into(),
+            index_name: "idx".into(),
+            index_id: "11".into(),
+            params: vec![
+                ("compress_to_lvq".into(), "".into()),
+                ("lvq_avg".into(), "".into()),
+            ],
+        };
+        let entry = WalEntry::new(5, 6, vec![cmd.clone()]);
+        let mut bytes = Vec::new();
+        entry.write_adv(&mut bytes);
+        assert_eq!(WalEntry::read_adv(&bytes), Some((entry, bytes.len())));
     }
 }

@@ -45,6 +45,10 @@ pub enum SourceKind {
         table: String,
         columns: Vec<String>,
     },
+    CrossProduct {
+        columns: Vec<String>,
+        tables: Vec<(String, Vec<String>)>,
+    },
     Join {
         columns: Vec<String>,
         left: String,
@@ -65,6 +69,7 @@ impl SourceKind {
         match self {
             SourceKind::Values { columns, .. }
             | SourceKind::Table { columns, .. }
+            | SourceKind::CrossProduct { columns, .. }
             | SourceKind::Join { columns, .. } => columns,
         }
     }
@@ -166,6 +171,18 @@ pub fn lower(plan: &LogicalPlan) -> Result<Lowered> {
                     source: SourceKind::Values {
                         columns: columns.clone(),
                         rows: rows.clone(),
+                    },
+                });
+            }
+            LogicalPlan::CrossProduct { tables } => {
+                let columns = planner::output_schema(cursor);
+                operators.reverse();
+                return Ok(Lowered {
+                    operators,
+                    names: names.unwrap_or_else(|| columns.clone()),
+                    source: SourceKind::CrossProduct {
+                        columns,
+                        tables: tables.clone(),
                     },
                 });
             }

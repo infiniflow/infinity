@@ -61,7 +61,7 @@ pub struct TxnInfo {
     pub begin_ts: TxnTimeStamp,
 }
 
-thread_local! {
+tokio::task_local! {
     /// The id the current statement already took.
     ///
     /// `NewTxnManager::BeginTxnShared` runs once per statement — a `SELECT`,
@@ -71,7 +71,54 @@ thread_local! {
     /// then calls [`TxnManager::begin`] reuses it instead of taking a second.
     /// A statement that begins several writes (a `CREATE DATABASE` that
     /// bootstraps `default_db` first) calls `begin_statement` again per write.
-    static PENDING_TXN_ID: std::cell::RefCell<Option<u64>> = const { std::cell::RefCell::new(None) };
+    ///
+    /// A **task** local, not a thread local: a statement awaits (the WAL, the
+    /// allocator, the CPU pool) and is resumed on whichever worker is free, so
+    /// a thread local taken on this one is gone by the time the write path
+    /// looks for it — it then spends a second id, and the WAL frame carries a
+    /// value the reference never produces.
+    ///
+    /// The scope is opened by the front end that owns the request
+    /// ([`Self::with_pending_txn`]); the accessors fall back to an engine-wide
+    /// slot when no scope is active, which is how a plain `#[tokio::test]` or a
+    /// synchronous caller keeps working.
+    pub static PENDING_TXN_ID: std::cell::RefCell<Option<u64>>;
+}
+
+thread_local! {
+    /// Fallback for a caller that never opened a task-local scope.
+    ///
+    /// The executor's own unit tests and the synchronous `select_columns` entry
+    /// run a whole statement on one thread and cannot open one. A request path
+    /// always opens the scope, so this slot is only what they see.
+    static PENDING_TXN_ID_UNSCOPED: std::cell::RefCell<Option<u64>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Writes the statement id into the task-local scope, or the fallback slot.
+fn set_pending(value: Option<u64>) {
+    if PENDING_TXN_ID
+        .try_with(|slot| *slot.borrow_mut() = value)
+        .is_err()
+    {
+        PENDING_TXN_ID_UNSCOPED.with(|slot| *slot.borrow_mut() = value);
+    }
+}
+
+/// Reads the statement id from the scope, or the fallback slot.
+fn get_pending() -> Option<u64> {
+    match PENDING_TXN_ID.try_with(|slot| *slot.borrow()) {
+        Ok(value) => value,
+        Err(_) => PENDING_TXN_ID_UNSCOPED.with(|slot| *slot.borrow()),
+    }
+}
+
+/// Takes the statement id, clearing the slot it came from.
+fn take_pending() -> Option<u64> {
+    match PENDING_TXN_ID.try_with(|slot| slot.borrow_mut().take()) {
+        Ok(value) => value,
+        Err(_) => PENDING_TXN_ID_UNSCOPED.with(|slot| slot.borrow_mut().take()),
+    }
 }
 
 /// Keys a transaction read, for the conflict check (`NewTxn`'s read set).
@@ -548,7 +595,7 @@ impl TxnManager {
     /// holds the read-only transaction until it is rolled back).
     pub fn begin_statement(&self) -> u64 {
         let id = self.next_txn_id.fetch_add(1, Ordering::SeqCst);
-        PENDING_TXN_ID.with(|pending| *pending.borrow_mut() = Some(id));
+        set_pending(Some(id));
         id
     }
 
@@ -557,22 +604,29 @@ impl TxnManager {
     /// An RPC that runs several statements (a `CREATE DATABASE` that then
     /// `USE`s it) takes one id per statement, as `BeginTxnShared` does.
     pub fn ensure_statement_id(&self) -> u64 {
-        PENDING_TXN_ID.with(|pending| {
-            let mut slot = pending.borrow_mut();
-            match *slot {
-                Some(id) => id,
-                None => {
-                    let id = self.next_txn_id.fetch_add(1, Ordering::SeqCst);
-                    *slot = Some(id);
-                    id
-                }
-            }
-        })
+        if let Some(id) = get_pending() {
+            return id;
+        }
+        let id = self.next_txn_id.fetch_add(1, Ordering::SeqCst);
+        set_pending(Some(id));
+        id
     }
 
     /// Ends the statement scope opened by [`Self::begin_statement`].
     pub fn end_statement(&self) {
-        PENDING_TXN_ID.with(|pending| *pending.borrow_mut() = None);
+        set_pending(None);
+    }
+
+    /// Runs `future` inside a statement scope: whatever this statement takes
+    /// through [`Self::begin_statement`]/[`Self::ensure_statement_id`] is
+    /// visible to it on any worker, and is cleared when it finishes.
+    ///
+    /// A front end that answers one request per task wraps the whole handler in
+    /// this, so the id the handler took is the id the write path reuses.
+    pub async fn with_pending_txn<F: std::future::Future>(future: F) -> F::Output {
+        PENDING_TXN_ID
+            .scope(std::cell::RefCell::new(None), future)
+            .await
     }
 
     /// The id the next statement will take (without taking it).
@@ -587,9 +641,7 @@ impl TxnManager {
         // read-only statement still spends an id (`SELECT`, `USE`, `SHOW …`).
         // The statement's id is taken by `begin_statement` when one is pending;
         // otherwise this call is its own statement.
-        let id = PENDING_TXN_ID
-            .with(|pending| pending.borrow_mut().take())
-            .unwrap_or_else(|| self.next_txn_id.fetch_add(1, Ordering::SeqCst));
+        let id = take_pending().unwrap_or_else(|| self.next_txn_id.fetch_add(1, Ordering::SeqCst));
         // `NewTxnManager::BeginTxnShared`: `begin_ts = current_ts_ + 1`. It is
         // one past the last completed commit, so it is *below* this
         // transaction's own commit timestamp (which is `current_ts_ + 2`) and

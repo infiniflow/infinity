@@ -54,6 +54,10 @@ pub const SEARCH_HIDDEN_NAMES: [&str; 4] = ["#_similarity", "#_distance", "#_sco
 /// The column names produced by `plan`.
 pub fn output_schema(plan: &LogicalPlan) -> Vec<String> {
     match plan {
+        LogicalPlan::CrossProduct { tables } => tables
+            .iter()
+            .flat_map(|(_, cols)| cols.iter().cloned())
+            .collect(),
         LogicalPlan::Values { columns, .. } => columns.clone(),
         LogicalPlan::Scan { columns, .. } | LogicalPlan::IndexScan { columns, .. } => {
             columns.clone()
@@ -87,6 +91,7 @@ pub fn output_schema(plan: &LogicalPlan) -> Vec<String> {
 /// The number of columns produced by `plan`.
 pub fn output_width(plan: &LogicalPlan) -> usize {
     match plan {
+        LogicalPlan::CrossProduct { tables } => tables.iter().map(|(_, cols)| cols.len()).sum(),
         LogicalPlan::Values { columns, .. } => columns.len(),
         LogicalPlan::Scan { columns, .. } | LogicalPlan::IndexScan { columns, .. } => columns.len(),
         LogicalPlan::Join {
@@ -123,6 +128,10 @@ pub enum LogicalPlan {
         table: String,
         columns: Vec<String>,
         candidate: std::sync::Arc<crate::index_scan::IndexScanCandidate>,
+    },
+    /// The ordered inputs of a comma-separated FROM clause.
+    CrossProduct {
+        tables: Vec<(String, Vec<String>)>,
     },
     /// Cross product of two inputs, kept only where `left_key == right_key`.
     Join {
@@ -244,6 +253,22 @@ impl<'a> ColumnScope<'a> {
         }
     }
 
+    /// Whether the statement may use the distance pseudo-columns: true under a
+    /// `MATCH VECTOR`, and only for a metric that measures a distance.
+    fn allow_distance(&self) -> bool {
+        self.ctx.is_some_and(|c| c.allow_distance)
+    }
+
+    /// Likewise for `SIMILARITY` (an inner-product style metric).
+    fn allow_similarity(&self) -> bool {
+        self.ctx.is_some_and(|c| c.allow_similarity)
+    }
+
+    /// `SCORE` needs a fusion, a `MATCH TEXT` or a `MATCH TENSOR`.
+    fn allow_score(&self) -> bool {
+        self.ctx.is_some_and(|c| c.allow_score)
+    }
+
     fn hidden_row_id(&self) -> Option<&'a str> {
         self.names
             .iter()
@@ -285,6 +310,13 @@ fn compile_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
             Box::new(compile_expr_in(a, scope)?),
             Box::new(compile_expr_in(b, scope)?),
         ),
+        // An aggregate is collected before compilation (`gather_agg`), so one
+        // reaching here means the statement is not an aggregate query.
+        ExprAst::Agg { .. } => {
+            return Err(Error::Invalid(
+                "an aggregate is not allowed in this expression".into(),
+            ));
+        }
         ExprAst::Func { name, args } => {
             // `filter_text(col, '…')` / `filter_fulltext(col, '…')` resolve the
             // column name at compile time.
@@ -350,12 +382,44 @@ fn compile_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
                     }
                 }
             }
-            // SEARCH MATCH pseudo-columns are exposed as hidden scan columns.
-            let hidden = match name.to_ascii_uppercase().as_str() {
+            // The reference's binder checks what a special function needs from
+            // the statement before it binds it (`expression_binder_impl.cpp:1288-1310`):
+            // a distance/similarity pseudo-column only exists under `MATCH
+            // VECTOR` with the matching metric, and `SCORE` only under a fusion
+            // or a `MATCH TEXT`/`MATCH TENSOR`. Without the check the port
+            // answered `NULL` for a query the reference rejects.
+            match up.as_str() {
+                "DISTANCE" | "DISTANCE_FACTORS" if !scope.allow_distance() => {
+                    return Err(Error::Invalid(
+                        "DISTANCE() / DISTANCE_FACTORS() needs to be allowed only when there is \
+                         only MATCH VECTOR with distance metrics, like L2"
+                            .into(),
+                    ));
+                }
+                "SIMILARITY" | "SIMILARITY_FACTORS" if !scope.allow_similarity() => {
+                    return Err(Error::Invalid(
+                        "SIMILARITY() / SIMILARITY_FACTORS() needs to be allowed only when there \
+                         is only MATCH VECTOR with similarity metrics, like Inner product"
+                            .into(),
+                    ));
+                }
+                "SCORE" | "SCORE_FACTORS" if !scope.allow_score() => {
+                    return Err(Error::Invalid(
+                        "SCORE() / SCORE_FACTORS() requires Fusion or MATCH TEXT or MATCH TENSOR"
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
+            // SEARCH MATCH pseudo-columns are exposed as hidden scan columns,
+            // and the two timestamps are hidden scan columns of every table.
+            let hidden = match up.as_str() {
                 "ROW_ID" => Some("#_row_id"),
                 "SIMILARITY" => Some("#_similarity"),
                 "DISTANCE" => Some("#_distance"),
                 "SCORE" => Some("#_score"),
+                "CREATE_TIMESTAMP" => Some("#_create_timestamp"),
+                "DELETE_TIMESTAMP" => Some("#_delete_timestamp"),
                 _ => None,
             };
             if let Some(h) = hidden {
@@ -387,6 +451,17 @@ fn predicate_expr_in(pred: &Predicate, scope: &ColumnScope<'_>) -> Result<Expr> 
             *op,
             Box::new(compile_expr_in(r, scope)?),
         ),
+        // `TRUE`/`FALSE` are parsed as their text form (the literal enum has no
+        // boolean), so a bare one has to become a real boolean here; otherwise
+        // `WHERE TRUE` evaluates as a non-empty string and selects nothing.
+        // NULL is UNKNOWN, which the evaluator already turns into "no match".
+        Predicate::IsTrue(ExprAst::Literal(Literal::Str(s))) if s.eq_ignore_ascii_case("true") => {
+            Expr::Literal(Value::Bool(true))
+        }
+        Predicate::IsTrue(ExprAst::Literal(Literal::Str(s))) if s.eq_ignore_ascii_case("false") => {
+            Expr::Literal(Value::Bool(false))
+        }
+        Predicate::IsTrue(ExprAst::Literal(Literal::Null)) => Expr::Literal(Value::Null),
         Predicate::IsTrue(e) => compile_expr_in(e, scope)?,
         Predicate::IsNull(e, neg) => Expr::IsNull(Box::new(compile_expr_in(e, scope)?), *neg),
         Predicate::Like(a, pat, esc, neg) => Expr::Like(
@@ -433,9 +508,114 @@ fn agg_key(func: AggFunc, args: &[String], distinct: bool) -> String {
     format!("{}|{distinct}", agg_label(func, args))
 }
 
+/// Registers the aggregates a HAVING predicate names, so a filter that is the
+/// only place an aggregate appears (`HAVING COUNT(*) > 1`) can resolve it.
+fn gather_having_aggs(
+    p: &Predicate,
+    scope: &ColumnScope<'_>,
+    pre_pos: &std::collections::HashMap<String, usize>,
+    base_cols: usize,
+    aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
+    index: &mut std::collections::HashMap<String, usize>,
+    base: usize,
+) -> Result<()> {
+    match p {
+        Predicate::Cmp(a, _, b) => {
+            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
+        }
+        Predicate::Bool(a, _, b) => {
+            gather_having_aggs(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_having_aggs(b, scope, pre_pos, base_cols, aggs, index, base)?;
+        }
+        Predicate::Not(a) => gather_having_aggs(a, scope, pre_pos, base_cols, aggs, index, base)?,
+        Predicate::IsTrue(e) | Predicate::IsNull(e, _) => {
+            gather_agg(e, scope, pre_pos, base_cols, aggs, index, base)?
+        }
+        Predicate::Like(a, b, _, _) => {
+            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
+        }
+        Predicate::In(e, list, _) => {
+            gather_agg(e, scope, pre_pos, base_cols, aggs, index, base)?;
+            for v in list {
+                gather_agg(v, scope, pre_pos, base_cols, aggs, index, base)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Records the computed arguments of every aggregate inside `e` so they can be
+/// projected before the aggregate is evaluated.
+fn collect_agg_pre_exprs(
+    e: &ExprAst,
+    pre_exprs: &mut Vec<ExprAst>,
+    pre_pos: &mut std::collections::HashMap<String, usize>,
+) {
+    match e {
+        ExprAst::Agg { args, .. } => {
+            for a in args {
+                if !matches!(a, ExprAst::Column(_)) {
+                    let text = key_text(a);
+                    pre_pos.entry(text).or_insert_with(|| {
+                        let i = pre_exprs.len();
+                        pre_exprs.push(a.clone());
+                        i
+                    });
+                }
+                collect_agg_pre_exprs(a, pre_exprs, pre_pos);
+            }
+        }
+        ExprAst::Func { args, .. } => {
+            for a in args {
+                collect_agg_pre_exprs(a, pre_exprs, pre_pos);
+            }
+        }
+        ExprAst::Binary(a, _, b)
+        | ExprAst::Cmp(a, _, b)
+        | ExprAst::And(a, b)
+        | ExprAst::Or(a, b) => {
+            collect_agg_pre_exprs(a, pre_exprs, pre_pos);
+            collect_agg_pre_exprs(b, pre_exprs, pre_pos);
+        }
+        ExprAst::Not(a) => collect_agg_pre_exprs(a, pre_exprs, pre_pos),
+        ExprAst::Column(_) | ExprAst::Literal(_) => {}
+    }
+}
+
+/// Every leaf expression of a predicate, in source order.
+fn predicate_exprs(p: &Predicate) -> Vec<&ExprAst> {
+    let mut out = Vec::new();
+    fn walk<'a>(p: &'a Predicate, out: &mut Vec<&'a ExprAst>) {
+        match p {
+            Predicate::Cmp(a, _, b) | Predicate::Like(a, b, _, _) => {
+                out.push(a);
+                out.push(b);
+            }
+            Predicate::IsTrue(e) | Predicate::IsNull(e, _) => out.push(e),
+            Predicate::In(a, values, _) => {
+                out.push(a);
+                out.extend(values.iter());
+            }
+            Predicate::Bool(a, _, b) => {
+                walk(a, out);
+                walk(b, out);
+            }
+            Predicate::Not(a) => walk(a, out),
+        }
+    }
+    walk(p, &mut out);
+    out
+}
+
 /// True if `e` contains an aggregate call.
 fn expr_has_agg(e: &ExprAst) -> bool {
     match e {
+        // The parser keeps an aggregate as its own node once it is part of a
+        // larger expression (`SUM(c) + 1`); a bare one is a `Func` whose name
+        // is an aggregate.
+        ExprAst::Agg { .. } => true,
         ExprAst::Func { name, args } => {
             AggFunc::from_name(name).is_some() || args.iter().any(expr_has_agg)
         }
@@ -451,11 +631,58 @@ fn expr_has_agg(e: &ExprAst) -> bool {
 fn gather_agg(
     e: &ExprAst,
     scope: &ColumnScope<'_>,
+    pre_pos: &std::collections::HashMap<String, usize>,
+    base_cols: usize,
     aggs: &mut Vec<(AggFunc, Vec<usize>, bool, String)>,
     index: &mut std::collections::HashMap<String, usize>,
     base: usize,
 ) -> Result<()> {
     match e {
+        // An aggregate node carries its own DISTINCT and argument expressions,
+        // so `SUM(DISTINCT c1) + 0` registers the same aggregate as a bare
+        // `SUM(DISTINCT c1)` — the flattening that used to happen here lost
+        // both and made the two disagree.
+        ExprAst::Agg {
+            func,
+            args,
+            distinct,
+            star,
+        } => {
+            if *star {
+                let label = agg_label(*func, &[]);
+                let key = agg_key(*func, &[], *distinct);
+                if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
+                    slot.insert(base + aggs.len());
+                    aggs.push((*func, Vec::new(), *distinct, label));
+                }
+                return Ok(());
+            }
+            let texts: Vec<String> = args.iter().map(key_text).collect();
+            let label = agg_label(*func, &texts);
+            let key = agg_key(*func, &texts, *distinct);
+            if let std::collections::hash_map::Entry::Vacant(slot) = index.entry(key) {
+                // A computed argument was projected as a trailing column by the
+                // caller, so it resolves through `pre_pos`; a plain one is a
+                // table column.
+                let idxs: Vec<usize> = args
+                    .iter()
+                    .map(|a| match a {
+                        ExprAst::Column(c) => scope.resolve(c).map(|(idx, _)| idx),
+                        other => pre_pos
+                            .get(&key_text(other))
+                            .map(|i| base_cols + *i)
+                            .ok_or_else(|| {
+                                Error::Invalid(format!(
+                                    "aggregate argument '{}' was not projected",
+                                    key_text(other)
+                                ))
+                            }),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                slot.insert(base + aggs.len());
+                aggs.push((*func, idxs, *distinct, label));
+            }
+        }
         ExprAst::Func { name, args } => {
             if let Some(f) = AggFunc::from_name(name) {
                 let arg_vec: Vec<String> = args
@@ -477,22 +704,22 @@ fn gather_agg(
                 }
             } else {
                 for a in args {
-                    gather_agg(a, scope, aggs, index, base)?;
+                    gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
                 }
             }
         }
         ExprAst::Binary(a, _, b) => {
-            gather_agg(a, scope, aggs, index, base)?;
-            gather_agg(b, scope, aggs, index, base)?;
+            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
         }
         ExprAst::Cmp(a, _, b) => {
-            gather_agg(a, scope, aggs, index, base)?;
-            gather_agg(b, scope, aggs, index, base)?;
+            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
         }
-        ExprAst::Not(a) => gather_agg(a, scope, aggs, index, base)?,
+        ExprAst::Not(a) => gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?,
         ExprAst::And(a, b) | ExprAst::Or(a, b) => {
-            gather_agg(a, scope, aggs, index, base)?;
-            gather_agg(b, scope, aggs, index, base)?;
+            gather_agg(a, scope, pre_pos, base_cols, aggs, index, base)?;
+            gather_agg(b, scope, pre_pos, base_cols, aggs, index, base)?;
         }
         _ => {}
     }
@@ -579,6 +806,27 @@ fn compile_agg_expr(
             Box::new(compile_agg_expr(a, agg_index, group_by)?),
             Box::new(compile_agg_expr(b, agg_index, group_by)?),
         ),
+        // An aggregate that is part of a larger expression
+        // (`SUM(DISTINCT c1) + 1`) resolves through the same registry key
+        // `gather_agg` recorded, so it keeps its DISTINCT flag.
+        ExprAst::Agg {
+            func,
+            args,
+            distinct,
+            star,
+        } => {
+            let texts: Vec<String> = if *star {
+                Vec::new()
+            } else {
+                args.iter().map(key_text).collect()
+            };
+            let label = agg_label(*func, &texts);
+            let key = agg_key(*func, &texts, *distinct);
+            let idx = *agg_index
+                .get(&key)
+                .ok_or_else(|| Error::Invalid(format!("aggregate '{label}' not collected")))?;
+            Expr::Column(idx)
+        }
         ExprAst::Func { name, args } => {
             if let Some(f) = AggFunc::from_name(name) {
                 let arg_vec: Vec<String> = args
@@ -663,6 +911,21 @@ fn key_text(e: &ExprAst) -> String {
                 _ => String::new(),
             };
             format!("Cast({} AS {ty})", key_text(&args[0]))
+        }
+        // An aggregate's key text is its registry label, so an aggregate that
+        // is part of a larger expression matches the one `gather_agg` recorded.
+        ExprAst::Agg {
+            func,
+            args,
+            distinct: _,
+            star,
+        } => {
+            if *star {
+                agg_label(*func, &[])
+            } else {
+                let texts: Vec<String> = args.iter().map(key_text).collect();
+                agg_label(*func, &texts)
+            }
         }
         ExprAst::Func { name, args } => {
             // The search pseudo-columns are named by their bare upper-case name
@@ -823,6 +1086,9 @@ pub(crate) fn build_source(
                 left_width: lcols.len(),
             })
         }
+        (_, None) => Ok(LogicalPlan::CrossProduct {
+            tables: tables.to_vec(),
+        }),
         _ => Err(Error::Invalid("unsupported FROM/JOIN combination".into())),
     }
 }
@@ -855,12 +1121,14 @@ pub fn plan_select(
     order_by: &[OrderKey],
     limit: Option<u64>,
     offset: Option<u64>,
+    distinct: bool,
 ) -> Result<LogicalPlan> {
     // C++ `BindSelect` opens a root bind context and registers one table
     // binding per FROM/JOIN entry before any expression is bound.
     let context = BindContext::from_tables(tables);
     plan_select_bound(
         &context, items, tables, join, where_pred, group_by, having, order_by, limit, offset,
+        distinct,
     )
 }
 
@@ -877,6 +1145,7 @@ pub(crate) fn plan_select_bound(
     order_by: &[OrderKey],
     limit: Option<u64>,
     offset: Option<u64>,
+    distinct: bool,
 ) -> Result<LogicalPlan> {
     // Nested queries reach the planner as `EXISTS`/`SUBQUERY` pseudo-functions
     // carrying SQL text. The planner has no storage engine, so it cannot
@@ -933,6 +1202,7 @@ pub(crate) fn plan_select_bound(
     let mut out_names = schema.clone();
     // (visible width, visible names) when ORDER BY needed a hidden column
     let mut hidden_order: Option<(usize, Vec<String>)> = None;
+    let mut qualified_order = HashMap::new();
 
     if let Some(pred) = where_pred {
         plan = LogicalPlan::Filter {
@@ -963,6 +1233,23 @@ pub(crate) fn plan_select_bound(
                         i
                     });
                 }
+            }
+            // An aggregate nested in a larger expression (`SUM(c1 + 1) + 0`)
+            // reaches the planner as `ExprAst::Agg`, so its computed arguments
+            // have to be materialised the same way.
+            if let SelectItem::Expr(e) = it {
+                collect_agg_pre_exprs(e, &mut pre_exprs, &mut pre_pos);
+            }
+        }
+        // `HAVING` can carry an aggregate the select list never mentions
+        // (`HAVING SUM(b + 1) > 1`). Its computed argument has to be
+        // materialised too, or the aggregate is compiled against an input
+        // without that column ("aggregate argument '(b + 1)' was not
+        // projected"). `gather_having_aggs` registers the aggregate itself a
+        // few lines below and reads `pre_pos` for the argument index.
+        if let Some(h) = having {
+            for e in predicate_exprs(h) {
+                collect_agg_pre_exprs(e, &mut pre_exprs, &mut pre_pos);
             }
         }
         let base_cols = schema.len();
@@ -1012,7 +1299,15 @@ pub(crate) fn plan_select_bound(
                     }
                 }
                 SelectItem::Expr(e) => {
-                    gather_agg(e, &scope, &mut aggs, &mut agg_index, base)?;
+                    gather_agg(
+                        e,
+                        &agg_scope,
+                        &pre_pos,
+                        base_cols,
+                        &mut aggs,
+                        &mut agg_index,
+                        base,
+                    )?;
                 }
                 SelectItem::Column(c) => {
                     if !group_texts.iter().any(|g| g == c) {
@@ -1031,6 +1326,20 @@ pub(crate) fn plan_select_bound(
                 }
             }
         }
+        // An aggregate that appears **only** in HAVING (`HAVING COUNT(*) > 1`)
+        // still has to be evaluated, so it joins the aggregate node before the
+        // predicate is compiled against the registry.
+        if let Some(h) = having {
+            gather_having_aggs(
+                h,
+                &agg_scope,
+                &pre_pos,
+                base_cols,
+                &mut aggs,
+                &mut agg_index,
+                base,
+            )?;
+        }
         let mut agg_names: Vec<String> = group_texts.clone();
         agg_names.extend(aggs.iter().map(|(_, _, _, l)| l.clone()));
         plan = LogicalPlan::Aggregate {
@@ -1041,6 +1350,9 @@ pub(crate) fn plan_select_bound(
         };
         out_names = agg_names.clone();
         // HAVING filters the aggregate output (group columns + aggregate results).
+        // An aggregate that appears **only** in HAVING (`HAVING COUNT(*) > 1`)
+        // still has to be evaluated, so it is registered here before the
+        // predicate is compiled against the registry.
         if let Some(h) = having {
             let pred = compile_agg_predicate(h, &agg_index, &group_texts)?;
             plan = LogicalPlan::Filter {
@@ -1130,7 +1442,15 @@ pub(crate) fn plan_select_bound(
             let Ok((idx, column_name)) = scope.resolve(&col) else {
                 continue;
             };
-            if names.iter().any(|n| n == &column_name) {
+            if col.contains('.') {
+                let position = exprs
+                    .iter()
+                    .position(|e| matches!(e, Expr::Column(i) if *i == idx));
+                qualified_order.insert(col, position.unwrap_or(exprs.len()));
+                if position.is_some() {
+                    continue;
+                }
+            } else if names.iter().any(|n| n == &column_name) {
                 continue;
             }
             exprs.push(Expr::Column(idx));
@@ -1147,12 +1467,63 @@ pub(crate) fn plan_select_bound(
         out_names = names;
     }
 
+    // `SELECT DISTINCT` is planned as the reference plans it -
+    // `AGGREGATE(DISTINCT) -> SORT/TOP -> PROJECT`
+    // (`bound_select_statement_impl.cpp:821-841`) - so the deduplication sits
+    // **below** the sort, the offset and the limit, whatever the query shape:
+    //
+    // * with an `ORDER BY`, applying DISTINCT after the whole plan let
+    //   `LIMIT 2` truncate before the duplicates were removed (`[1, 1, 2]`
+    //   answered `1` instead of `1, 2`);
+    // * the unordered form had the same defect through a different route: the
+    //   executor deduplicated after the plan, so `LIMIT`/`OFFSET` had already
+    //   discarded rows and `SELECT DISTINCT v … LIMIT 2` over `[1, 1, 2]`
+    //   answered one row;
+    // * a **grouped** query was skipped entirely (`!has_agg`), and the
+    //   executor's own pass also skips an ordered query, so
+    //   `SELECT DISTINCT a FROM g GROUP BY a, b ORDER BY a` returned `a` twice.
+    //
+    // The aggregate keeps the visible columns' identity, so the group keys are
+    // the visible ones: a grouped query's output is already one row per group,
+    // and DISTINCT over it has to merge the groups that agree on the visible
+    // columns.
+    if distinct {
+        // Only the **visible** columns decide identity; an ORDER BY column
+        // carried as a hidden trailing column must not split a group.
+        //
+        // `SELECT DISTINCT *` takes this branch too: `out_names` is the whole
+        // schema in that case, so the group keys are every visible column. The
+        // old `!is_star` guard skipped the aggregate for the star form and the
+        // duplicates survived.
+        let width = hidden_order.as_ref().map_or(out_names.len(), |(v, _)| *v);
+        let keys: Vec<Expr> = (0..width).map(Expr::Column).collect();
+        plan = LogicalPlan::Aggregate {
+            input: Box::new(plan),
+            group_keys: keys,
+            group_names: out_names[..width].to_vec(),
+            aggs: Vec::new(),
+        };
+        // The aggregate emits exactly the visible columns, so the hidden ORDER
+        // BY column is gone; a later ORDER BY references only visible names.
+        out_names.truncate(width);
+    }
+
     if !order_by.is_empty() {
         let keys: Vec<(Expr, bool)> = order_by
             .iter()
             .map(|ok| {
-                let e = match &ok.expr {
-                    Some(e) if !matches!(e, ExprAst::Column(_)) => compile_expr(e, &out_names)?,
+                let projected = qualified_order
+                    .get(&ok.column)
+                    .copied()
+                    .filter(|i| *i < out_names.len());
+                let e = match (&ok.expr, projected) {
+                    (Some(e), _) if !matches!(e, ExprAst::Column(_)) => {
+                        compile_expr(e, &out_names)?
+                    }
+                    (_, Some(i)) => Expr::Column(i),
+                    _ if is_star && !has_agg && ok.column.contains('.') => {
+                        Expr::Column(scope.resolve(&ok.column)?.0)
+                    }
                     _ => Expr::Column(resolve_column(&out_names, &ok.column)?),
                 };
                 Ok((e, ok.asc))
@@ -1223,6 +1594,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -1256,6 +1628,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -1283,6 +1656,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -1305,6 +1679,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -1327,6 +1702,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap_err();
         assert!(
@@ -1353,6 +1729,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
             )
             .unwrap();
             let exprs = match p {
@@ -1383,7 +1760,19 @@ mod tests {
                 distinct: false,
             }),
         ];
-        let p = plan_select(&items, &tables(), None, None, &[], None, &[], None, None).unwrap();
+        let p = plan_select(
+            &items,
+            &tables(),
+            None,
+            None,
+            &[],
+            None,
+            &[],
+            None,
+            None,
+            false,
+        )
+        .unwrap();
         // the select list is always projected over the aggregate output
         let inner = match p {
             LogicalPlan::Projection { input, .. } => *input,
@@ -1423,6 +1812,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap();
         match p {
@@ -1457,6 +1847,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap();
         match p {
@@ -1491,6 +1882,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap();
         match p {
@@ -1528,7 +1920,8 @@ mod tests {
             None,
             &[],
             None,
-            None
+            None,
+            false,
         )
         .is_err());
         let dup = vec![
@@ -1544,7 +1937,8 @@ mod tests {
             None,
             &[],
             None,
-            None
+            None,
+            false,
         )
         .is_err());
     }

@@ -37,6 +37,11 @@ class BaseClient:
         self.mt_done_queries = 0
         self.mt_active_workers = 0
         self.mt_results = []
+        # The first exception a worker raised, if any. A worker's failure used
+        # to stop it silently (the `finally` only lowered the counter), so a run
+        # whose queries all failed still finished and, in express mode, still
+        # skipped the result check.
+        self.mt_error = None
         # Following are for multiprocessing
         self.mp_manager = multiprocessing.Manager()
         self.mp_lock = multiprocessing.Lock()
@@ -45,6 +50,10 @@ class BaseClient:
         self.mp_done_queries = multiprocessing.Value("i", 0, lock=False)
         self.mp_active_workers = multiprocessing.Value("i", 0, lock=False)
         self.mp_results = self.mp_manager.list()
+        # Same as `mt_error`, shared: a child's traceback cannot cross the
+        # process boundary, so the child reports a string and its exit code
+        # carries the rest.
+        self.mp_error = self.mp_manager.list()
 
     @abstractmethod
     def upload(self):
@@ -106,7 +115,7 @@ class BaseClient:
                 with h5py.File(query_path, "r") as f:
                     self.queries = list(f["test"])
             else:
-                assert ext == "jsonl"
+                assert ext == ".jsonl", f"unexpected query file {query_path!r}"
                 for line in open(query_path, "r"):
                     query = json.loads(line)["vector"]
                     self.queries.append(query)
@@ -185,10 +194,35 @@ class BaseClient:
 
         for i in range(num_workers):
             threads[i].join()
-        if not is_express:
+        if self.mt_error is not None:
+            raise RuntimeError(f"search worker failed: {self.mt_error}")
+        if is_express:
+            # Express mode has no per-query results to check, so the only thing
+            # that can tell a healthy run from one whose queries all failed is
+            # whether a worker ever reported a query.
+            with self.mt_lock:
+                done = self.mt_done_queries
+            if done <= 0:
+                raise RuntimeError("express run finished without completing a query")
+        else:
             self.save_and_check_results(self.mt_results)
 
     def search_thread_mainloop(self, is_express: bool, client_id: int):
+        try:
+            self._search_thread_body(is_express, client_id)
+        except BaseException as e:
+            # Keep the first failure for the parent; the driver polls
+            # `mt_active_workers`, so the counter still has to come down.
+            with self.mt_lock:
+                if self.mt_error is None:
+                    self.mt_error = f"{type(e).__name__}: {e}"
+        finally:
+            # The driver polls `mt_active_workers > 0`; leaving it raised on an
+            # exception parks the whole benchmark until it is killed by hand.
+            with self.mt_lock:
+                self.mt_active_workers -= 1
+
+    def _search_thread_body(self, is_express: bool, client_id: int):
         num_queries = len(self.queries)
         if is_express:
             query_batch = 10
@@ -223,8 +257,6 @@ class BaseClient:
             with self.mt_lock:
                 self.mt_done_queries += end - begin
                 self.mt_results += local_results
-        with self.mt_lock:
-            self.mt_active_workers -= 1
 
     def search_mp(self, is_express=False, num_workers=1):
         query_path = os.path.join(self.path_prefix, self.data["query_path"])
@@ -317,12 +349,44 @@ class BaseClient:
                     f"Collecting statistics for 30 minutes and print QPS so far every minute. Workers will report every {query_batch} queries. Type Ctrl+C to quit."
                 )
 
+        failed = False
         for i in range(num_workers):
             workers[i].join()
-        if not is_express:
+            # A child that raised dies with a non-zero exit code and leaves its
+            # message in `mp_error`; neither used to be read, so a worker whose
+            # every query failed simply lowered the counter and the run
+            # "finished".
+            if workers[i].exitcode not in (0, None):
+                failed = True
+        if failed or self.mp_error:
+            detail = (
+                "; ".join(self.mp_error) or f"exit code {[w.exitcode for w in workers]}"
+            )
+            raise RuntimeError(f"search worker failed: {detail}")
+        if is_express:
+            with self.mp_lock:
+                done = self.mp_done_queries.value
+            if done <= 0:
+                raise RuntimeError("express run finished without completing a query")
+        else:
             self.save_and_check_results(self.mp_results)
 
     def search_process_mainloop(self, is_express: bool):
+        try:
+            self._search_process_body(is_express)
+        except BaseException as e:
+            # A traceback cannot cross the process boundary, so the message is a
+            # string; the exit code the raised exception produces carries the
+            # rest.
+            self.mp_error.append(f"{type(e).__name__}: {e}")
+            raise
+        finally:
+            # Same reason as the thread worker: the parent waits for this
+            # counter to reach zero.
+            with self.mp_lock:
+                self.mp_active_workers.value -= 1
+
+    def _search_process_body(self, is_express: bool):
         self.setup_clients(1)  # socket is unsafe to share among workers
         num_queries = len(self.queries)
         if is_express:
@@ -358,8 +422,6 @@ class BaseClient:
             with self.mp_lock:
                 self.mp_done_queries.value += end - begin
             self.mp_results += local_results
-        with self.mp_lock:
-            self.mp_active_workers.value -= 1
 
     def save_and_check_results(self, results: list[list[Any]]):
         """
@@ -384,6 +446,15 @@ class BaseClient:
         if "ground_truth_path" in self.data:
             ground_truth_path = self.data["ground_truth_path"]
             _, ext = os.path.splitext(ground_truth_path)
+            # A short result list means a worker died partway (or never ran):
+            # the per-result recall below would then average over whatever did
+            # arrive and print a plausible-looking number for a broken run.
+            expected = len(self.queries)
+            if len(results) != expected:
+                raise RuntimeError(
+                    f"only {len(results)} of {expected} queries produced a "
+                    "result; refusing to report recall"
+                )
             precisions = []
             if self.data["mode"] == "vector":
                 assert ext == ".hdf5"

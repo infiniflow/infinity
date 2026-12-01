@@ -125,65 +125,8 @@ impl Tensor {
     }
 }
 
-/// C++: `RandomGenerator` (`std::mt19937` + normal/Bernoulli/uniform).
-///
-/// The generator is deterministic per seed; the concrete stream differs from
-/// `mt19937` (the FDE tests assert determinism and properties, not the exact
-/// C++ bit stream).
-#[derive(Debug, Clone)]
-pub struct RandomGenerator {
-    state: u64,
-    /// Cached second Box-Muller sample.
-    spare: Option<f32>,
-}
-
-impl RandomGenerator {
-    /// C++: `RandomGenerator(u32 seed)`.
-    pub fn new(seed: u32) -> Self {
-        Self {
-            state: (seed as u64) | 0x9E37_79B9_7F4A_7C15,
-            spare: None,
-        }
-    }
-
-    fn next_u64(&mut self) -> u64 {
-        self.state ^= self.state << 13;
-        self.state ^= self.state >> 7;
-        self.state ^= self.state << 17;
-        self.state
-    }
-
-    fn unit(&mut self) -> f32 {
-        // (0, 1]
-        (((self.next_u64() >> 11) as f64 + 1.0) / ((1u64 << 53) as f64)) as f32
-    }
-
-    /// C++: `GenerateGaussian` (normal, mean 0, stddev 1).
-    pub fn gaussian(&mut self) -> f32 {
-        if let Some(sample) = self.spare.take() {
-            return sample;
-        }
-        let u = self.unit();
-        let v = self.unit();
-        let r = (-2.0 * u.ln()).sqrt();
-        let theta = 2.0 * std::f32::consts::PI * v;
-        self.spare = Some(r * theta.sin());
-        r * theta.cos()
-    }
-
-    /// C++: `GenerateBernoulli` (p = 0.5).
-    pub fn bernoulli(&mut self) -> bool {
-        self.next_u64() & 1 == 1
-    }
-
-    /// C++: `GenerateUniform(max_val)` in `[0, max_val)`.
-    pub fn uniform(&mut self, max_val: u32) -> u32 {
-        if max_val == 0 {
-            return 0;
-        }
-        (self.next_u64() % max_val as u64) as u32
-    }
-}
+/// The scalar encoder uses the same projection sequence as the C++ engine.
+pub use common::mt19937::Mt19937 as RandomGenerator;
 
 /// C++: `HashPartitioner`.
 #[derive(Debug, Clone)]

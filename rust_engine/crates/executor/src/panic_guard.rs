@@ -72,6 +72,12 @@ pub fn to_error(payload: Box<dyn Any + Send>) -> Error {
 /// half-updated after a panic, which is exactly why the payload is reported to
 /// the client rather than retried or resumed.
 pub fn guard<T>(f: impl FnOnce() -> T) -> std::thread::Result<T> {
+    // The one place in the engine that may catch a panic: this wrapper is what
+    // `clippy.toml` points every other caller at.
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "the engine's panic boundary; callers use this wrapper"
+    )]
     std::panic::catch_unwind(AssertUnwindSafe(f))
 }
 
@@ -88,7 +94,14 @@ impl<F: Future> Future for Guarded<F> {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let inner = &mut self.inner;
-        match std::panic::catch_unwind(AssertUnwindSafe(|| inner.as_mut().poll(cx))) {
+        // Part of the same boundary as `guard`: this is how a panicking future
+        // is turned into an `Err` for the awaiting handler.
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "the future half of the engine's panic boundary"
+        )]
+        let polled = std::panic::catch_unwind(AssertUnwindSafe(|| inner.as_mut().poll(cx)));
+        match polled {
             Ok(polled) => polled.map(Ok),
             Err(payload) => Poll::Ready(Err(payload)),
         }

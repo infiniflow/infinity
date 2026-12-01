@@ -17,9 +17,30 @@ cd "$ROOT"
 
 ROWS=${ROWS:-20000}
 PORT=${PORT:-23917}
-WORK=${WORK:-/tmp/gate_e}
+# Scratch lives inside the checkout (AGENTS.md §4): a run must not write to
+# /tmp, which shares a filesystem with the system and whose pages a memory
+# measurement cannot separate from the process's own.
+WORK=${WORK:-$ROOT/.scratch/gate_e}
 BIN="$ROOT/rust_engine/target/release/infinity"
 PY=${PY:-$ROOT/.venv/bin/python}
+
+# `WORK` is `rm -rf`ed below, so require it to resolve inside `.scratch/`
+# before touching it: an exported WORK=/ or WORK=$HOME would otherwise delete
+# it wholesale. Compare canonicalised paths, not the exported string: `.scratch/x/..`
+# and a directory symlink both match a prefix test while resolving elsewhere,
+# so the delete would land there. `realpath -m` resolves what exists and
+# normalises the rest, and the project's coreutils is GNU, where it also
+# follows a symlink whose target does not exist yet.
+SCRATCH=$(realpath -m -- "$ROOT/.scratch")
+resolved=$(realpath -m -- "$WORK")
+case "$resolved" in
+    "$SCRATCH"/*) ;;
+    *)
+        echo "WORK must resolve inside $SCRATCH, got: $WORK -> $resolved" >&2
+        exit 1
+        ;;
+esac
+WORK=$resolved
 
 mkdir -p "$WORK"
 rm -rf "$WORK/data" "$WORK/baseline.log" "$WORK/latest.log"

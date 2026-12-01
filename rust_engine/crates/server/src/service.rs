@@ -38,7 +38,7 @@ use volo_thrift::{ApplicationException, ApplicationExceptionKind, ServerError};
 
 use crate::peer::PeerManager;
 use crate::volo_gen::infinity as vg;
-use crate::{dispatch_arm, ArmResponse, ColumnDefWire, PhysicalWire};
+use crate::{dispatch_arm, ArmResponse, ColumnDefWire, LiveSession, PhysicalWire};
 
 /// A protocol-level failure: the SDK turns message type 3 into an
 /// `InfinityException` and does not retry (plan §6.4).
@@ -70,7 +70,7 @@ fn application(msg: impl Into<String>) -> ServerError {
 /// exists to bound threads.
 pub struct Service {
     engine: Option<Arc<Engine>>,
-    sessions: Arc<std::sync::RwLock<HashMap<i64, i64>>>,
+    sessions: Arc<std::sync::RwLock<HashMap<i64, LiveSession>>>,
     next_session: Arc<AtomicI64>,
     peer: Arc<PeerManager>,
 }
@@ -78,7 +78,7 @@ pub struct Service {
 impl Service {
     pub fn new(
         engine: Option<Arc<Engine>>,
-        sessions: Arc<std::sync::RwLock<HashMap<i64, i64>>>,
+        sessions: Arc<std::sync::RwLock<HashMap<i64, LiveSession>>>,
         next_session: Arc<AtomicI64>,
         peer: Arc<PeerManager>,
     ) -> Self {
@@ -115,7 +115,11 @@ impl Service {
         let sessions = Arc::clone(&self.sessions);
         let next_session = Arc::clone(&self.next_session);
         let peer = Arc::clone(&self.peer);
-        let job = async move {
+        // The statement scope wraps the **whole** handler future: the id
+        // `begin_statement` takes below has to be visible to the write path
+        // after the statement suspends and resumes on another worker. A thread
+        // local would lose it there and the write would spend a second id.
+        let job = executor::Engine::with_pending_txn(async move {
             if std::env::var_os("INF_DEBUG_SQL").is_some() {
                 eprintln!("[RPC] {name}");
             }
@@ -128,6 +132,19 @@ impl Service {
             if !matches!(name, "Connect" | "Disconnect") {
                 if let Some(eng) = engine.as_ref() {
                     eng.begin_statement();
+                }
+                // Touch the session so an idle-but-live client is not reaped
+                // by the next `Connect` (see `SESSION_TTL_MS`), and hold one
+                // in-flight slot for the duration of this RPC: a statement that
+                // runs longer than the TTL would otherwise look idle, and the
+                // next `Connect` would reap it **while it is working**, so the
+                // client's follow-up call answered `SessionNotFound`.
+                if sid != 0 {
+                    let mut open = sessions.write().unwrap();
+                    if let Some(live) = open.get_mut(&sid) {
+                        live.last_active_ms = crate::now_ms();
+                        live.in_flight += 1;
+                    }
                 }
             }
             // The statement runs in the client's session, so `USE` and
@@ -195,8 +212,18 @@ impl Service {
             if let Some(eng) = engine.as_ref() {
                 eng.end_statement();
             }
+            // Release the in-flight slot and stamp the session again: the
+            // request just proved the client is alive, and the TTL should count
+            // from the end of it, not from its start.
+            if sid != 0 {
+                let mut open = sessions.write().unwrap();
+                if let Some(live) = open.get_mut(&sid) {
+                    live.in_flight = live.in_flight.saturating_sub(1);
+                    live.last_active_ms = crate::now_ms();
+                }
+            }
             out.map_err(|e| e.to_string())
-        };
+        });
         // The statement chain is awaited on this task: no blocking thread is
         // held for the request's lifetime, so 100k in-flight connections remain
         // futures rather than threads (plan 6.12).

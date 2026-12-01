@@ -999,7 +999,13 @@ async fn infinity_facade_create_database_table_insert_select() {
     assert!(result[0][0].contains("0.5"), "{:?}", result[0]);
 
     e.execute("DROP TABLE db1.tb1;").await.unwrap();
-    assert_eq!(count(&e, "db1.tb1").await, 0);
+    // After the DROP the table is gone, and `count(*)` on a missing table is
+    // the missing-table error (3022), not 0: answering 0 made a typo
+    // indistinguishable from an empty table.
+    assert!(
+        e.execute("SELECT count(*) FROM db1.tb1;").await.is_err(),
+        "count(*) after DROP must report the missing table"
+    );
 }
 
 /// `ShowIndex` reports the **effective** secondary-index cardinality, not what

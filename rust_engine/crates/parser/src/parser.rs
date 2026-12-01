@@ -207,8 +207,11 @@ impl Parser {
         }
         self.advance();
         while !matches!(self.peek(), Token::RParen | Token::Eof) {
+            // `"c1,c2"` (a double-quoted string) is a quoted *name* for the
+            // lexer, and an option value may legitimately be either. Both
+            // spell the same text, so accept both as the key and as the value.
             let key = match self.advance() {
-                Token::Ident(k) | Token::Str(k) => k,
+                Token::Ident(k) | Token::Str(k) | Token::QuotedIdent(k) => k,
                 _ => continue,
             };
             if self.peek() == &Token::Op("=".into()) {
@@ -217,7 +220,7 @@ impl Parser {
             let value = match self.peek() {
                 Token::RParen | Token::Comma => String::new(),
                 _ => match self.advance() {
-                    Token::Ident(v) => v,
+                    Token::Ident(v) | Token::QuotedIdent(v) => v,
                     Token::Int(i) => i.to_string(),
                     Token::Float(f) => f.to_string(),
                     Token::Str(v) => v,
@@ -249,17 +252,22 @@ impl Parser {
                 }
                 Ok(s)
             }
+            // A quoted name is a name: `SELECT "a"`, `CREATE TABLE "t" (…)`.
+            // The reference's lexer returns `IDENTIFIER` for both forms
+            // (`lexer.l:260-272`).
+            Token::QuotedIdent(s) => Ok(s),
             _ => self.err("expected identifier"),
         }
     }
 
-    /// A name that may also be written as a double-quoted literal
-    /// (`CREATE SNAPSHOT "snap-1" …`): snapshot/table names in the reference
-    /// come straight from the RPC and may contain dashes.
+    /// A name that may also be written as a double-quoted literal or a plain
+    /// one (`CREATE SNAPSHOT "snap-1" …`, `SET CONFIG k "on"`): snapshot and
+    /// table names in the reference come straight from the RPC and may contain
+    /// dashes, and a config value may be quoted as a word.
     fn expect_name(&mut self) -> Result<String> {
         match self.peek() {
-            Token::Str(_) => match self.advance() {
-                Token::Str(s) => Ok(s),
+            Token::Str(_) | Token::QuotedIdent(_) => match self.advance() {
+                Token::Str(s) | Token::QuotedIdent(s) => Ok(s),
                 _ => unreachable!(),
             },
             _ => self.expect_ident(),
@@ -325,14 +333,15 @@ impl Parser {
 
     fn expect_table_name(&mut self) -> Result<String> {
         match self.advance() {
-            Token::Ident(mut s) => {
+            Token::Ident(mut s) | Token::QuotedIdent(mut s) => {
                 while self.peek() == &Token::Op(".".into()) {
                     self.advance();
-                    if let Token::Ident(next) = self.advance() {
-                        s.push('.');
-                        s.push_str(&next);
-                    } else {
-                        break;
+                    match self.advance() {
+                        Token::Ident(next) | Token::QuotedIdent(next) => {
+                            s.push('.');
+                            s.push_str(&next);
+                        }
+                        _ => break,
                     }
                 }
                 Ok(s)
@@ -590,15 +599,18 @@ impl Parser {
                         if self.eat_kw("WITH") {
                             self.expect(Token::LParen)?;
                             while !matches!(self.peek(), Token::RParen | Token::Eof) {
+                                // `"lvq"` is a quoted *name* to the lexer, and
+                                // an index option may legitimately be either a
+                                // name or a string; both spell the same text.
                                 let k = match self.advance() {
-                                    Token::Ident(k) => k,
+                                    Token::Ident(k) | Token::QuotedIdent(k) | Token::Str(k) => k,
                                     _ => continue,
                                 };
                                 if self.peek() == &Token::Op("=".into()) {
                                     self.advance();
                                 }
                                 let v = match self.advance() {
-                                    Token::Ident(v) => v,
+                                    Token::Ident(v) | Token::QuotedIdent(v) => v,
                                     Token::Int(i) => i.to_string(),
                                     Token::Float(f) => f.to_string(),
                                     Token::Str(v) => v,
@@ -625,10 +637,16 @@ impl Parser {
                         if_not_exists: ine,
                     })
                 } else {
-                    let _ = self.eat_kw("IF");
-                    let _ = self.eat_kw("NOT");
-                    let _ = self.eat_kw("EXISTS");
                     self.expect_kw("TABLE")?;
+                    // `CREATE TABLE IF NOT EXISTS <name>`: the `IF` belongs
+                    // after `TABLE`. It used to be eaten before it, so the
+                    // standard spelling failed to parse and the flag was always
+                    // false.
+                    let ine = self.eat_kw("IF");
+                    if ine {
+                        self.expect_kw("NOT")?;
+                        self.expect_kw("EXISTS")?;
+                    }
                     let name = self.expect_table_name()?;
                     if self.eat_kw("AS") {
                         let query = self.statement()?;
@@ -683,6 +701,7 @@ impl Parser {
                         name,
                         columns,
                         opts,
+                        if_not_exists: ine,
                     })
                 }
             }
@@ -726,6 +745,7 @@ impl Parser {
                 let key = self.expect_ident()?;
                 let value = match self.advance() {
                     Token::Ident(v) => v,
+                    Token::QuotedIdent(v) => v,
                     Token::Int(i) => i.to_string(),
                     Token::Float(f) => f.to_string(),
                     Token::Str(v) => v,
@@ -1041,6 +1061,16 @@ impl Parser {
                     Vec::new()
                 };
                 let having = if self.eat_kw("HAVING") {
+                    // C++ `parser.y:1575`: `HAVING` without `GROUP BY` is a
+                    // syntax error ("HAVING clause should follow after GROUP BY
+                    // clause"). Accepting it made `SELECT 1 FROM t HAVING
+                    // COUNT(*) > 100` return rows, which the reference rejects.
+                    if group_by.is_empty() {
+                        return Err(Error::Invalid(
+                            "syntax error: HAVING clause should follow after GROUP BY clause"
+                                .into(),
+                        ));
+                    }
                     Some(Box::new(self.predicate()?))
                 } else {
                     None
@@ -1049,27 +1079,16 @@ impl Parser {
                     self.expect_kw("BY")?;
                     let mut keys: Vec<OrderKey> = Vec::new();
                     loop {
-                        let column = self.expect_ident()?;
-                        // Capture a trailing arithmetic expression (`c1 + c2`).
-                        let mut expr = ExprAst::Column(column.clone());
-                        loop {
-                            let op = match self.peek() {
-                                Token::Op(s) if s == "+" => Some(BinOp::Add),
-                                Token::Op(s) if s == "-" => Some(BinOp::Sub),
-                                Token::Star => Some(BinOp::Mul),
-                                Token::Op(s) if s == "/" => Some(BinOp::Div),
-                                Token::Op(s) if s == "%" => Some(BinOp::Mod),
-                                _ => None,
-                            };
-                            match op {
-                                Some(op) => {
-                                    self.advance();
-                                    let right = self.term()?;
-                                    expr = ExprAst::Binary(Box::new(expr), op, Box::new(right));
-                                }
-                                None => break,
-                            }
-                        }
+                        // The reference's grammar is `order_by_expr : expr
+                        // order_by_type` (`parser.y:1596-1600`), so an ORDER BY
+                        // term is an arbitrary expression: `abs(a)`, `-a`,
+                        // `(a)`, `a * 2`. Parsing only a leading identifier here
+                        // used to drop both the expression and the direction.
+                        let expr = self.expr()?;
+                        let column = match &expr {
+                            ExprAst::Column(c) => c.clone(),
+                            other => expr_text(other),
+                        };
                         let asc = if self.eat_kw("DESC") {
                             false
                         } else {
@@ -1081,16 +1100,6 @@ impl Parser {
                             asc,
                             expr: Some(expr),
                         });
-                        // tolerate a trailing expression after the leading column
-                        while !matches!(self.peek(), Token::Comma | Token::Semicolon | Token::Eof)
-                            && !matches!(self.peek(), Token::Ident(k)
-                            if k.eq_ignore_ascii_case("LIMIT")
-                                || k.eq_ignore_ascii_case("OFFSET"))
-                        {
-                            self.advance();
-                            let _ = self.eat_kw("ASC");
-                            let _ = self.eat_kw("DESC");
-                        }
                         if self.peek() == &Token::Comma {
                             self.advance();
                         } else {
@@ -1666,6 +1675,45 @@ impl Parser {
             }
             Token::LBracket => Ok(ExprAst::Literal(self.array_literal()?)),
             Token::LBrace => Ok(ExprAst::Literal(self.brace_literal()?)),
+            // A quoted name is always a **name**: never a keyword and never a
+            // literal. `"null"` is the column called `null`; `"abs"(a)` is a
+            // call to the function named `abs`. Rewriting it to `Ident` here
+            // and skipping the keyword arms below is what keeps it a name.
+            Token::QuotedIdent(s) => {
+                self.advance();
+                if matches!(self.toks.get(self.pos), Some(Token::LParen)) {
+                    self.expect(Token::LParen)?;
+                    let mut args = Vec::new();
+                    if self.peek() != &Token::RParen {
+                        loop {
+                            args.push(self.expr()?);
+                            if self.peek() == &Token::Comma {
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(Token::RParen)?;
+                    return Ok(ExprAst::Func { name: s, args });
+                }
+                // A qualified quoted column (`"t"."a"`, `t."a"`) is a name
+                // like any other; the identifier branch below already walks
+                // the dots, and this one used to return the first segment and
+                // leave the `.` to fail as trailing input.
+                let mut name = s;
+                while matches!(self.peek(), Token::Op(o) if o == ".") {
+                    self.advance();
+                    match self.advance() {
+                        Token::Ident(part) | Token::QuotedIdent(part) => {
+                            name.push('.');
+                            name.push_str(&part);
+                        }
+                        _ => break,
+                    }
+                }
+                Ok(ExprAst::Column(name.to_ascii_lowercase()))
+            }
             Token::Ident(s) => {
                 if s.eq_ignore_ascii_case("CASE") {
                     self.advance();
@@ -1774,6 +1822,31 @@ impl Parser {
                         args: vec![field, src],
                     });
                 }
+                // An aggregate in an expression position (`HAVING COUNT(*) > 1`,
+                // `SELECT SUM(DISTINCT c1) + 1`): the aggregate keeps its
+                // DISTINCT flag and its `(*)` marker.
+                if matches!(self.toks.get(self.pos + 1), Some(Token::LParen))
+                    && is_agg_name(&s.to_ascii_uppercase())
+                {
+                    self.advance(); // the name
+                    let agg = self.aggregate_name(s)?;
+                    let star = agg.args.is_empty() && agg.arg_exprs.is_empty();
+                    let args: Vec<ExprAst> = agg
+                        .args
+                        .iter()
+                        .zip(agg.arg_exprs.iter())
+                        .map(|(text, expr)| match expr {
+                            Some(e) => e.clone(),
+                            None => ExprAst::Column(text.clone()),
+                        })
+                        .collect();
+                    return Ok(ExprAst::Agg {
+                        func: agg.func,
+                        args,
+                        distinct: agg.distinct,
+                        star,
+                    });
+                }
                 // Typed date/time literals can also appear inside expressions.
                 if matches!(
                     s.to_ascii_uppercase().as_str(),
@@ -1827,7 +1900,7 @@ impl Parser {
                     while matches!(self.peek(), Token::Op(o) if o == ".") {
                         self.advance();
                         match self.advance() {
-                            Token::Ident(part) => {
+                            Token::Ident(part) | Token::QuotedIdent(part) => {
                                 name.push('.');
                                 name.push_str(&part);
                             }
@@ -2095,6 +2168,7 @@ impl Parser {
                 Token::LBrace => parts.push("{".into()),
                 Token::RBrace => parts.push("}".into()),
                 Token::Ident(s) => parts.push(s),
+                Token::QuotedIdent(s) => parts.push(format!("\"{s}\"")),
                 Token::Int(i) => parts.push(i.to_string()),
                 Token::Float(f) => parts.push(fmt_float(f)),
                 Token::Str(s) => parts.push(s),
@@ -2381,6 +2455,13 @@ impl Parser {
                 Token::Int(_) | Token::Float(_) | Token::Str(_) => {
                     SelectItem::Literal(self.literal()?)
                 }
+                // A quoted name is a select-list name, so it can be aggregated
+                // (`SELECT "c"`), projected as an expression (`SELECT "c" + 1`)
+                // or, with no operator, a plain column.
+                Token::QuotedIdent(_) => match self.expr()? {
+                    ExprAst::Column(c) => SelectItem::Column(c),
+                    other => SelectItem::Expr(other),
+                },
                 // A leading unary sign (`SELECT -a`, `SELECT -1`).
                 Token::Op(op) if op == "-" || op == "+" => SelectItem::Expr(self.expr()?),
                 Token::Ident(s) if s.eq_ignore_ascii_case("NULL") => {
@@ -2663,9 +2744,23 @@ fn select_item_to_expr(item: &SelectItem) -> Option<ExprAst> {
             name: name.clone(),
             args: args.clone(),
         }),
-        SelectItem::Aggregate(a) => Some(ExprAst::Func {
-            name: a.func.as_str().to_ascii_uppercase(),
-            args: a.args.iter().cloned().map(ExprAst::Column).collect(),
+        // The aggregate keeps its own shape: a flattening to `Func` dropped
+        // `distinct` and the computed argument, so `SUM(DISTINCT c1) + 0`
+        // silently became a plain SUM and `SUM(c1 + 1) + 0` looked for a
+        // column named `(c1Add1)`.
+        SelectItem::Aggregate(a) => Some(ExprAst::Agg {
+            func: a.func,
+            args: a
+                .args
+                .iter()
+                .zip(a.arg_exprs.iter())
+                .map(|(text, expr)| match expr {
+                    Some(e) => e.clone(),
+                    None => ExprAst::Column(text.clone()),
+                })
+                .collect(),
+            distinct: a.distinct,
+            star: a.args.is_empty() && a.arg_exprs.is_empty(),
         }),
         _ => None,
     }
@@ -2805,6 +2900,14 @@ pub fn render_tokens_as_sql(toks: &[Token]) -> String {
                 out.push('\'');
             }
             Token::Ident(s) => out.push_str(s),
+            // A quoted name keeps its quotes: the text is re-parsed, and an
+            // unquoted rendering would let a name that needs quoting (a dash,
+            // a keyword) change meaning.
+            Token::QuotedIdent(s) => {
+                out.push('"');
+                out.push_str(s);
+                out.push('"');
+            }
             Token::Int(i) => out.push_str(&i.to_string()),
             Token::Float(f) => out.push_str(&fmt_float(*f)),
             Token::Op(o) => out.push_str(o),
@@ -2919,6 +3022,24 @@ fn expr_text(e: &ExprAst) -> String {
             name.to_ascii_lowercase(),
             args.iter().map(expr_text).collect::<Vec<_>>().join(",")
         ),
+        ExprAst::Agg {
+            func,
+            args,
+            distinct,
+            star,
+        } => {
+            let inner = if *star {
+                "*".to_string()
+            } else {
+                args.iter().map(expr_text).collect::<Vec<_>>().join(",")
+            };
+            format!(
+                "{}({}{})",
+                func.as_str(),
+                if *distinct { "distinct " } else { "" },
+                inner
+            )
+        }
         ExprAst::Binary(a, op, b) => format!("({}{:?}{})", expr_text(a), op, expr_text(b)),
         ExprAst::Cmp(a, op, b) => format!("({}{:?}{})", expr_text(a), op, expr_text(b)),
         ExprAst::Not(a) => format!("not({})", expr_text(a)),
@@ -3191,6 +3312,7 @@ mod tests {
             Statement::CreateTable {
                 name: "t".into(),
                 opts: vec![],
+                if_not_exists: false,
                 columns: vec![
                     ColumnDef {
                         name: "id".into(),
@@ -3385,6 +3507,50 @@ mod tests {
             "got {:?}",
             items[0]
         );
+    }
+
+    /// `ORDER BY` takes an arbitrary expression, as the reference's grammar
+    /// does (`order_by_expr : expr order_by_type`, `parser.y:1596-1600`).
+    ///
+    /// Parsing only a leading identifier used to turn `abs(a)` into a column
+    /// named `abs` and drop the direction, so this pins both the expression and
+    /// the ASC/DESC flag for the forms that used to break.
+    #[test]
+    fn order_by_accepts_an_expression_and_keeps_the_direction() {
+        let Statement::Select { order_by, .. } =
+            one("SELECT a FROM t ORDER BY abs(a) DESC, -a, (b) ASC, a * 2;")
+        else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(order_by.len(), 4);
+
+        assert_eq!(order_by[0].column, "abs(a)");
+        assert!(!order_by[0].asc);
+        assert!(matches!(
+            &order_by[0].expr,
+            Some(ExprAst::Func { name, args })
+                if name.eq_ignore_ascii_case("abs")
+                    && args == &vec![ExprAst::Column("a".into())]
+        ));
+
+        // `-a` has no direction keyword, so it stays ascending; only the
+        // expression form matters here.
+        assert!(order_by[1].asc);
+        assert!(matches!(
+            &order_by[1].expr,
+            Some(ExprAst::Binary(_, BinOp::Sub, _))
+        ));
+
+        assert!(order_by[2].asc);
+        assert_eq!(order_by[2].expr, Some(ExprAst::Column("b".into())));
+
+        assert!(order_by[3].asc);
+        assert!(matches!(
+            &order_by[3].expr,
+            Some(ExprAst::Binary(left, BinOp::Mul, right))
+                if **left == ExprAst::Column("a".into())
+                    && **right == ExprAst::Literal(Literal::Int(2))
+        ));
     }
 
     #[test]
@@ -3674,6 +3840,87 @@ mod tests {
         assert!(matches!(one("SET CONFIG a 1"), Statement::SetConfig { .. }));
     }
 
+    /// A double-quoted name is a name, and a single-quoted one is a value.
+    ///
+    /// The reference's lexer returns `IDENTIFIER` for `"a"` and a string token
+    /// for `'a'` (`lexer.l:260-274`), so `SELECT "a"` reads the column and
+    /// `SELECT 'a'` returns the constant. Sharing one token for both made the
+    /// quoted form a constant, which silently turned `WHERE "a" = 'a'` into a
+    /// comparison of two constants (every row matched).
+    #[test]
+    fn a_quoted_name_is_a_column_and_a_quoted_value_is_a_literal() {
+        let Statement::Select { items, .. } = one("SELECT \"a\" FROM t") else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(items, vec![SelectItem::Column("a".into())]);
+
+        let Statement::Select { items, .. } = one("SELECT 'a' FROM t") else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(items, vec![SelectItem::Literal(Literal::Str("a".into()))]);
+
+        // A quoted name stays a name even when it spells a keyword: `"null"`
+        // is the column, not the NULL literal.
+        let Statement::Select { items, .. } = one("SELECT \"null\" FROM t") else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(items, vec![SelectItem::Column("null".into())]);
+    }
+
+    /// `SET CONFIG result_cache "on"` is how `test/sql/config/cache_config.slt`
+    /// spells its values (`ref` spellings come from the C++ lexer, where a
+    /// double-quoted word is an IDENTIFIER). The value position therefore has
+    /// to accept a quoted name as well as a string.
+    #[test]
+    fn set_config_accepts_a_quoted_value() {
+        let Statement::SetConfig { key, value } = one("SET CONFIG result_cache \"on\"") else {
+            panic!("expected SET CONFIG");
+        };
+        assert_eq!(key, "result_cache");
+        assert_eq!(value, "on");
+    }
+
+    /// `--` and `/* … */` are comments, not operators.
+    ///
+    /// The lexer had no comment rule, so `--` became two minus signs and
+    /// `a = 1 -- x` parsed as `a = 1 - (0 - x)`: a predicate that depends on a
+    /// column the query never mentioned. A block comment failed outright.
+    #[test]
+    fn comments_are_skipped() {
+        let Statement::Select { where_pred, .. } =
+            one("SELECT a FROM t WHERE a = 1 -- trailing note\n")
+        else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(
+            where_pred,
+            Some(Predicate::Cmp(
+                ExprAst::Column("a".into()),
+                CmpOp::Eq,
+                ExprAst::Literal(Literal::Int(1))
+            )),
+            "the comment must not reach the predicate"
+        );
+
+        // A block comment is skipped wherever it appears.
+        let Statement::Select { where_pred, .. } =
+            one("SELECT a /* projection */ FROM t WHERE /* leading */ a = 2")
+        else {
+            panic!("expected a SELECT");
+        };
+        assert_eq!(
+            where_pred,
+            Some(Predicate::Cmp(
+                ExprAst::Column("a".into()),
+                CmpOp::Eq,
+                ExprAst::Literal(Literal::Int(2))
+            ))
+        );
+
+        // An unterminated block comment is an error, not a silent truncation.
+        assert!(parse("SELECT a FROM t /* never closed").is_err());
+    }
+
     // C++: src/unit_test/parser/sql_parser_ut.cpp:good_create_index_1
     #[test]
     fn sql_parser_good_create_index_1() {
@@ -3720,6 +3967,22 @@ mod tests {
             panic!("expected CREATE INDEX");
         };
         assert_eq!(opts, vec![("METRIC".to_string(), "l2".to_string())]);
+
+        // A double-quoted option value is a quoted *name* to the lexer; the
+        // index options must still read it as the same text, or `encode = "lvq"`
+        // silently arrives empty and the LVQ/type check never fires.
+        let Statement::CreateIndex { opts, .. } =
+            one("CREATE INDEX idx4 ON t1 (a) USING Hnsw WITH (M = 16, encode = \"lvq\");")
+        else {
+            panic!("expected CREATE INDEX");
+        };
+        assert_eq!(
+            opts,
+            vec![
+                ("M".to_string(), "16".to_string()),
+                ("ENCODE".to_string(), "lvq".to_string()),
+            ]
+        );
     }
 
     // C++: src/unit_test/parser/sql_parser_ut.cpp:bad_create_index_1
@@ -3980,6 +4243,24 @@ mod tests {
         // The hex-float branch has no Rust std counterpart.
     }
 
+    /// `CREATE TABLE IF NOT EXISTS <name>` parses, and the flag survives.
+    ///
+    /// The parser ate `IF`/`NOT`/`EXISTS` **before** `TABLE`, so the standard
+    /// spelling failed outright and the flag was always false.
+    #[test]
+    fn create_table_if_not_exists() {
+        let s = one("CREATE TABLE IF NOT EXISTS t (id INT);");
+        let Statement::CreateTable { if_not_exists, .. } = s else {
+            panic!("expected CreateTable");
+        };
+        assert!(if_not_exists);
+        let s = one("CREATE TABLE t (id INT);");
+        let Statement::CreateTable { if_not_exists, .. } = s else {
+            panic!("expected CreateTable");
+        };
+        assert!(!if_not_exists);
+    }
+
     #[test]
     fn parameterised_column_types() {
         assert_eq!(
@@ -3987,6 +4268,7 @@ mod tests {
             Statement::CreateTable {
                 name: "t".into(),
                 opts: vec![],
+                if_not_exists: false,
                 columns: vec![
                     ColumnDef {
                         name: "a".into(),

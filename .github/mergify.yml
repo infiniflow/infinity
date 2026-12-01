@@ -7,6 +7,9 @@ pull_request_rules:
     conditions:
       # Mergify receives an PR event(`opened`, `reopened` and etc.), does some actions(`queue` here) if following conditions are all true.
       - "#approved-reviews-by>=2"
+      # `tests` is the workflow name of .github/workflows/tests.yml; the
+      # earlier `debug_tests` / "release_tests and benchmark" conditions named
+      # checks no workflow produces, so the rule could never fire.
       - "check-success=tests"
     actions:
       queue:
@@ -15,10 +18,8 @@ queue_rules:
     queue_conditions:
       # Mergify receives `queue` or `requeue` command, queues the PR if following conditions are all true.
       - "#approved-reviews-by>=1"
-      - "check-success=debug_tests"
-      - "check-success=release_tests and benchmark"
+      - "check-success=tests"
     merge_conditions:
-      - "check-success=debug_tests"
-      - "check-success=release_tests and benchmark"
+      - "check-success=tests"
     merge_method: squash
     update_method: rebase

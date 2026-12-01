@@ -2,6 +2,7 @@
 
 > 修订 26（§6.12 第 4 步收口：`perf` 采样 50 万行 bench，97.89% CPU 在语句线程、2.11% 在 `wal-writer` 的真 I/O，无 `spawn_blocking` worker 持有 CPU 热点；A4 四步全部完成）。
 > 修订 29（扇出改为 **tokio task + `Semaphore`**：`index::parallel::{for_each_blocking, map_blocking}`，每个项一个 task、许可数 = 调用方 worker 数，项体用 `spawn_blocking` 执行；去掉 scoped 线程与自建池。并行只在 tokio 原生原语上做，`spawn_blocking` 只包拆到叶子后的阻塞单元。§6.6、§6.13 同步改写）。
+> 修订 30（扇出 API 已改名，**不是** `for_each_blocking`/`map_blocking`：现在是 `index::parallel::{for_each_async, map_async, for_each_cpu_bound, map_cpu_bound}`，全部 `async fn`；本文 §6.6、§6.13、§12/§13 里出现的旧名是当时的记录，未逐条改。**`install_runtime`/`FAN_OUT_RUNTIME` 已删除**——扇出只 spawn 在调用线程自己的 runtime 上，裸 `std::thread` 调用会 panic（`tokio::spawn` 无 reactor），因此“在没有 runtime 的线程上扇出会自动落到引擎 runtime”这一说法不再成立。§7.14 的 `rust_engine/clippy.toml` 现已机器检查这类调用。
 > 修订 27（§6.12 第 3 步重做：`Engine::execute` **就地改成 `async fn`**，DML/DDL 写路径逐层 async，四个等待点全部 `.await`，计算与阻塞 I/O 由 `spawn_blocking` 派发；会话状态改 task-local；`block_on` 换成可嵌套实现。6.12.3 的 A'/B' 改判作废，见 6.12.3 与 6.12.4）。
 > 修订 25（§6.12 第 3 步（旧方案）：`Engine::execute_async` 作为边界入口——已被修订 27 取代）。
 > 修订 24（§6.13.3 落地：posting 编码按批并行、写出顺序不变，字节测试锁住三种批大小的等价）。

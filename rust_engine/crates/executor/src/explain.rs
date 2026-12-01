@@ -89,7 +89,7 @@ pub(crate) fn expr_cols(e: &ExprAst, out: &mut Vec<String>) {
     match e {
         ExprAst::Column(c) => add_col(out, c),
         ExprAst::Literal(_) => {}
-        ExprAst::Func { args, .. } => {
+        ExprAst::Func { args, .. } | ExprAst::Agg { args, .. } => {
             for a in args {
                 expr_cols(a, out);
             }
@@ -200,6 +200,27 @@ pub(crate) fn render_expr_m(e: &ExprAst, ids: &HashMap<String, usize>, logical: 
                 .map(|a| render_expr_m(a, ids, logical))
                 .collect();
             format!("{}({})", name.to_ascii_lowercase(), inner.join(", "))
+        }
+        ExprAst::Agg {
+            func,
+            args,
+            distinct,
+            star,
+        } => {
+            let inner = if *star {
+                "*".to_string()
+            } else {
+                args.iter()
+                    .map(|a| render_expr_m(a, ids, logical))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            format!(
+                "{}({}{})",
+                func.as_str(),
+                if *distinct { "distinct " } else { "" },
+                inner
+            )
         }
         ExprAst::Binary(a, op, b) => {
             let (ra, rb) = if logical {
@@ -952,20 +973,30 @@ pub fn explain_select(p: &SelectPlan) -> Vec<String> {
                     .order_by
                     .iter()
                     .map(|k| {
-                        let col = match &k.expr {
-                            Some(e) if !matches!(e, ExprAst::Column(_)) => {
-                                render_expr_m(e, &ids, p.logical)
+                        // `ORDER BY row_id()` is the synthetic `__rowid` and
+                        // the reference prints it as `ROW_ID (#id)`. The parser
+                        // keeps the plain text of a non-column term in
+                        // `k.column`, so the func form must be recognised before
+                        // the generic expression branch takes it.
+                        let is_row_id = k.column.eq_ignore_ascii_case("row_id")
+                            || matches!(&k.expr,
+                                Some(ExprAst::Func { name, args })
+                                    if args.is_empty() && name.eq_ignore_ascii_case("row_id"));
+                        let col = if is_row_id {
+                            match ids.get("__rowid") {
+                                Some(id) => format!("ROW_ID (#{id})"),
+                                None => "ROW_ID".to_string(),
                             }
-                            _ if k.column.eq_ignore_ascii_case("row_id") => {
-                                match ids.get("__rowid") {
-                                    Some(id) => format!("ROW_ID (#{id})"),
-                                    None => "ROW_ID".to_string(),
+                        } else {
+                            match &k.expr {
+                                Some(e) if !matches!(e, ExprAst::Column(_)) => {
+                                    render_expr_m(e, &ids, p.logical)
                                 }
+                                _ => match ids.get(&k.column) {
+                                    Some(id) => format!("{} (#{id})", k.column),
+                                    None => k.column.clone(),
+                                },
                             }
-                            _ => match ids.get(&k.column) {
-                                Some(id) => format!("{} (#{id})", k.column),
-                                None => k.column.clone(),
-                            },
                         };
                         format!("{col} {}", if k.asc { "ASC" } else { "DESC" })
                     })

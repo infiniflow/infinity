@@ -472,5 +472,12 @@ async fn test_cleanup_drop_index_and_checkpoint_and_restart() {
     let e = reopen(e, dir.path()).await;
     check_files(&table_paths, &[]);
     assert!(!e.table_exists("default_db.tb1"));
-    assert_eq!(count(&e, "default_db.tb1").await, 0);
+    // `count(*)` on a table that no longer exists is the missing-table error,
+    // not 0: answering 0 made a typo indistinguishable from an empty table.
+    assert!(
+        e.execute("SELECT count(*) FROM default_db.tb1;")
+            .await
+            .is_err(),
+        "count(*) after DROP must report the missing table"
+    );
 }

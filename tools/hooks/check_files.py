@@ -44,6 +44,9 @@ MERGE_END = ">>>>>>> "
 
 _TRAILING_WS = re.compile(r"[ \t]+$")
 
+# "@@ -<start>[,<count>] +<start>[,<count>] @@"; a missing count means 1.
+_HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
 
 def _git_paths(*args: str) -> list[Path]:
     proc = subprocess.run(["git", *args, "-z"], check=True, capture_output=True)
@@ -70,6 +73,13 @@ def _added_lines(paths: list[Path]) -> dict[str, list[str]] | None:
 
     One "git diff" for the whole run: a pull request can touch hundreds of
     files, and a process per file dominates the check.
+
+    The hunks are walked by the line counts in their ``@@`` headers rather
+    than by prefix. A hunk body line is prefixed with exactly one marker, so an
+    *added* line whose text begins with ``++`` renders as ``+++ ...`` — the
+    same shape as a file header. Reading headers inside a hunk loses that file
+    and every later addition in it (a trailing-whitespace check then passes on
+    the very lines it should reject).
     """
     base = os.environ.get("CHECK_FILES_BASE", "HEAD")
     if not base:
@@ -84,14 +94,43 @@ def _added_lines(paths: list[Path]) -> dict[str, list[str]] | None:
         return None
     added: dict[str, list[str]] = {}
     current: str | None = None
+    old_left = new_left = 0
+    in_hunk = False
     for line in proc.stdout.split("\n"):
-        if line.startswith("+++ b/"):
+        if in_hunk:
+            if old_left <= 0 and new_left <= 0:
+                in_hunk = False
+            elif line.startswith("\\"):
+                # "\ No newline at end of file" belongs to the previous line
+                # and consumes no line count.
+                continue
+            elif line.startswith("+"):
+                # Inside a hunk exactly one marker prefixes each body line, so
+                # "+++ ..." here is an added line whose text starts with "++",
+                # not a file header.
+                new_left -= 1
+                if current is not None:
+                    added[current].append(line[1:])
+                continue
+            elif line.startswith("-"):
+                old_left -= 1
+                continue
+            elif line.startswith(" ") or line == "":
+                old_left -= 1
+                new_left -= 1
+                continue
+            else:
+                in_hunk = False
+        match = _HUNK.match(line)
+        if match:
+            old_left = int(match.group(2)) if match.group(2) is not None else 1
+            new_left = int(match.group(4)) if match.group(4) is not None else 1
+            in_hunk = True
+        elif line.startswith("+++ b/"):
             current = line[len("+++ b/") :]
             added.setdefault(current, [])
-        elif line.startswith(("+++ ", "--- ")):
+        elif line.startswith(("+++ ", "--- ", "diff --git ")):
             current = None
-        elif line.startswith("+") and current is not None:
-            added[current].append(line[1:])
     return added
 
 

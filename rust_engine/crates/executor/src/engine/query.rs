@@ -524,6 +524,23 @@ impl Engine {
         stmts: Vec<Statement>,
         text: &str,
     ) -> Result<Vec<QueryResult>> {
+        // Every front end reaches this method, so the statement scope belongs
+        // here rather than only at the Thrift handler and the REST insert: the
+        // REST `/query` route and the REST UPDATE/DELETE go straight to
+        // `execute_parsed`, and `ensure_statement_id` below would take the id
+        // through the thread-local fallback. A statement suspends on the WAL
+        // and the allocator and resumes on another worker, where a thread-local
+        // no longer holds the value — the write then spends a second id. The
+        // scope keeps it on the task, so a caller that already opened one (the
+        // Thrift handler, the REST insert) simply nests.
+        Self::with_pending_txn(self.execute_statements_scoped(stmts, text)).await
+    }
+
+    async fn execute_statements_scoped(
+        &self,
+        stmts: Vec<Statement>,
+        text: &str,
+    ) -> Result<Vec<QueryResult>> {
         #[cfg(feature = "testing")]
         crate::panic_guard::inject_statement_panic(&self.armed_panic);
         let mut out = Vec::new();
@@ -612,14 +629,20 @@ impl Engine {
                 self.result_cache.lock().unwrap().clear();
                 self.plan_cache.clear();
             }
-            out.push(self.execute_stmt_retrying(&qualified, text).await?);
+            // `end_statement` has to run even when the statement fails: a `?`
+            // here returned before it, leaving the id in the slot, and the next
+            // statement on the same task reused it instead of spending its own.
+            // Two failed statements then two successful ones spent two ids for
+            // four statements (RF-001's mechanism, via the fallback slot).
+            let result = self.execute_stmt_retrying(&qualified, text).await;
+            self.txn.end_statement();
+            out.push(result?);
             // No per-statement durability step: the reference's commit appends
             // its frame with `ofs_.write` (userspace, no fsync,
             // `wal_manager_impl.cpp:311`) and writes the catalog with
             // `disableWAL` (`kv_store_impl.cpp:311`). What a crash keeps is
             // therefore decided by the checkpoint, not by the commit — see
             // `Engine::flush_storage`.
-            self.txn.end_statement();
         }
         Ok(out)
     }
@@ -915,9 +938,10 @@ impl Engine {
                 Some(sort_keys) => {
                     order.sort_by(|a, b| {
                         for (k, (_, asc)) in keys.iter().enumerate() {
-                            let Some(ord) = sort_keys[k].compare(*a, *b) else {
-                                continue;
-                            };
+                            // `compare` orders NULL before non-NULL, so the
+                            // direction's `reverse` below makes DESC NULLS
+                            // LAST — the row path's rule.
+                            let ord = sort_keys[k].compare(*a, *b);
                             if ord != std::cmp::Ordering::Equal {
                                 return if *asc { ord } else { ord.reverse() };
                             }
@@ -1052,7 +1076,11 @@ impl Engine {
                 *new_name = q(new_name);
             }
             Statement::Select {
-                from, join, ctes, ..
+                from,
+                join,
+                ctes,
+                cross_tables,
+                ..
             } => {
                 let cte_names: Vec<String> =
                     ctes.iter().map(|c| c.alias.to_ascii_lowercase()).collect();
@@ -1072,6 +1100,16 @@ impl Engine {
                     // keyword and its trailing space.)
                     if !t.trim_start().to_ascii_uppercase().starts_with("SELECT ") && !is_cte(t) {
                         *t = q(t);
+                    }
+                }
+                for table in cross_tables {
+                    if !is_cte(table)
+                        && !table
+                            .trim_start()
+                            .to_ascii_uppercase()
+                            .starts_with("SELECT ")
+                    {
+                        *table = q(table);
                     }
                 }
                 if let Some(j) = join.as_mut() {
@@ -1193,6 +1231,7 @@ impl Engine {
                 name,
                 columns,
                 opts,
+                if_not_exists,
             } => {
                 // A sparse column written as `SPARSE(elem, dim)` may declare 0
                 // (an unknown bound); a negative one is invalid.
@@ -1338,11 +1377,25 @@ impl Engine {
                         },
                         false,
                     )
-                    .await?;
-                Ok(QueryResult::CreatedTable {
-                    id: t.id,
-                    name: t.name,
-                })
+                    .await;
+                // `IF NOT EXISTS` / the front ends' `Ignore` conflict option:
+                // the name already being taken is a successful no-op, decided
+                // **here**, inside the DDL lock. Both front ends used to look
+                // the name up before calling in, which raced a concurrent
+                // create: 16 parallel `Ignore` creates answered 3017 when the
+                // lookup missed a table another request was committing.
+                match t {
+                    Ok(t) => Ok(QueryResult::CreatedTable {
+                        id: t.id,
+                        name: t.name,
+                    }),
+                    Err(Error::Catalog(message))
+                        if *if_not_exists && message.ends_with("already exists") =>
+                    {
+                        Ok(QueryResult::values(vec![], Vec::new()))
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Statement::RenameTable { table, new_name } => {
                 let meta = self
@@ -1789,6 +1842,46 @@ impl Engine {
                     Some(vec![format!("{inner:?}")])
                 } else {
                     match inner.as_ref() {
+                        Statement::Select {
+                            from: Some(first),
+                            cross_tables,
+                            items,
+                            join,
+                            where_pred,
+                            group_by,
+                            having,
+                            order_by,
+                            limit,
+                            offset,
+                            distinct,
+                            ..
+                        } if !cross_tables.is_empty() => {
+                            let tables = std::iter::once(first)
+                                .chain(cross_tables)
+                                .map(|name| Ok((name.clone(), self.table_schema(name)?)))
+                                .collect::<Result<Vec<_>>>()?;
+                            let plan = planner::plan_select(
+                                items,
+                                &tables,
+                                join.as_ref(),
+                                where_pred.as_ref(),
+                                group_by,
+                                having.as_deref(),
+                                order_by,
+                                *limit,
+                                *offset,
+                                *distinct,
+                            )?;
+                            let plan = if matches!(
+                                kind,
+                                parser::ExplainKind::UnOpt | parser::ExplainKind::Raw
+                            ) {
+                                plan
+                            } else {
+                                planner::optimize::Optimizer::with_default_rules().optimize(plan)?
+                            };
+                            Some(format!("{plan:#?}").lines().map(str::to_owned).collect())
+                        }
                         Statement::Select {
                             items,
                             from: Some(t),
@@ -2686,7 +2779,11 @@ impl Engine {
                 }
                 if !to_del.is_empty() {
                     let t = self.txn.begin();
-                    self.commit_with_deletes(table, &to_del, &[], t).await?;
+                    let ts = self.commit_with_deletes(table, &to_del, &[], t).await?;
+                    // An earlier bottom half may still hold the visibility clock
+                    // below this delete. Acknowledge it only once a new reader
+                    // can see its tombstones, after releasing the bottom gate.
+                    self.txn.wait_visible(ts).await;
                 }
                 Ok(QueryResult::Deleted {
                     count: to_del.len(),
@@ -2919,6 +3016,7 @@ impl Engine {
     pub(crate) async fn run_plan(
         &self,
         plan: LogicalPlan,
+        ctes: &std::collections::HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
         mut override_rows: Option<Vec<Vec<Value>>>,
         override_block: Option<Batch>,
         source_columns: Option<Vec<String>>,
@@ -3053,6 +3151,33 @@ impl Engine {
                         prune,
                     },
                 ))
+            }
+            crate::operator::lower::SourceKind::CrossProduct { columns, tables } => {
+                let mut factors = Vec::with_capacity(tables.len());
+                for (at, (table, kept)) in tables.into_iter().enumerate() {
+                    let factor = if at == 0 && override_rows.is_some() {
+                        crate::align_rows(
+                            override_rows.take().unwrap_or_default(),
+                            &kept,
+                            source_columns.as_deref().unwrap_or(&kept),
+                        )
+                    } else if let Some((schema, rows)) = ctes.get(&table) {
+                        crate::align_rows(rows.clone(), &kept, schema)
+                    } else {
+                        let schema = self.table_schema(&table)?;
+                        let wanted = crate::operator::scan::schema_subset(&schema, &kept);
+                        let rows = self
+                            .fetch_rows_pruned_wanted(&table, &[], wanted.as_deref())
+                            .await?;
+                        crate::align_rows(rows, &kept, &schema)
+                    };
+                    let empty = factor.is_empty();
+                    factors.push(factor);
+                    if empty {
+                        break;
+                    }
+                }
+                crate::operator::scan::SourceSpec::CrossProduct { columns, factors }
             }
             crate::operator::lower::SourceKind::Join {
                 columns,

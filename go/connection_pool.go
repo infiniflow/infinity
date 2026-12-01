@@ -193,18 +193,36 @@ func (p *ConnectionPool) GetContext(ctx context.Context) (*InfinityConnection, e
 		}
 
 		valid := p.available[:0]
+		var dead []*InfinityConnection
 		for _, pooledConn := range p.available {
 			if !pooledConn.conn.IsConnected() {
-				p.removeConnection(pooledConn)
+				if c := p.releaseLocked(pooledConn); c != nil {
+					dead = append(dead, c)
+				}
 				continue
 			}
 			if time.Since(pooledConn.lastUsedAt) > p.config.MaxIdleTime {
-				p.removeConnection(pooledConn)
+				if c := p.releaseLocked(pooledConn); c != nil {
+					dead = append(dead, c)
+				}
 				continue
 			}
 			valid = append(valid, pooledConn)
 		}
 		p.available = valid
+		if len(dead) > 0 {
+			// A dead connection's `Disconnect` still does a round trip; it runs
+			// with the pool unlocked so other callers keep flowing, and each
+			// slot is returned only once its socket has closed.
+			p.mu.Unlock()
+			for _, c := range dead {
+				c.Disconnect()
+			}
+			p.mu.Lock()
+			for range dead {
+				p.releaseSlot()
+			}
+		}
 
 		if len(p.available) > 0 {
 			pooledConn := p.available[len(p.available)-1]
@@ -224,12 +242,20 @@ func (p *ConnectionPool) GetContext(ctx context.Context) (*InfinityConnection, e
 				return nil, err
 			}
 			if p.closed {
+				// Outside the lock: even a bounded `Disconnect` is a round
+				// trip, and the pool must not hold its mutex across one. The
+				// deferred unlock at the top of this function releases it after
+				// the re-lock below.
+				p.mu.Unlock()
 				pooledConn.conn.Disconnect()
+				p.mu.Lock()
 				p.cond.Signal()
 				return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection pool is closed")
 			}
 			if err := ctx.Err(); err != nil {
+				p.mu.Unlock()
 				pooledConn.conn.Disconnect()
+				p.mu.Lock()
 				p.cond.Signal()
 				return nil, err
 			}
@@ -252,27 +278,40 @@ func (p *ConnectionPool) Put(conn *InfinityConnection) error {
 	}
 
 	p.mu.Lock()
-	defer p.mu.Unlock()
 
 	if p.closed {
-		conn.Disconnect()
+		// Close already detached and owns every connection it closed; one that
+		// is still tracked here was detached by neither, so this call closes it.
+		// The detach and the check happen together so `Close` and `Put` cannot
+		// both decide to close the same connection - the generated Thrift client
+		// is explicitly not safe for concurrent use, and two `Disconnect`s on it
+		// race on `isConnected` and `sessionID`.
+		own := p.detachLocked(conn)
+		p.mu.Unlock()
+		// Outside the lock: `Disconnect` is a network round trip, and the pool
+		// must keep serving while it runs.
+		if own {
+			conn.Disconnect()
+		}
 		return NewInfinityException(int(ErrorCodeClientClose), "Connection pool is closed")
 	}
 
 	pooledConn, ok := p.connToPooled[conn]
 	if !ok {
-		// Connection not from this pool, close it
+		p.mu.Unlock()
 		conn.Disconnect()
 		return NewInfinityException(int(ErrorCodeInvalidParameterValue), "Connection not from this pool")
 	}
 
 	// Check if connection is still valid
 	if !conn.IsConnected() {
-		p.removeConnection(pooledConn)
+		p.releaseLocked(pooledConn)
+		p.mu.Unlock()
 		return NewInfinityException(int(ErrorCodeClientClose), "Connection is dead, removed from pool")
 	}
 
 	if !pooledConn.inUse {
+		p.mu.Unlock()
 		return NewInfinityException(int(ErrorCodeInvalidParameterValue), "Connection is already in pool (double release)")
 	}
 
@@ -283,26 +322,67 @@ func (p *ConnectionPool) Put(conn *InfinityConnection) error {
 	if len(p.available) < p.config.MaxIdle {
 		p.available = append(p.available, pooledConn)
 		p.cond.Signal()
+		p.mu.Unlock()
 		return nil
 	}
 
-	p.removeConnection(pooledConn)
+	// Over `MaxIdle`: this connection is going away. Take it out of the idle
+	// list but keep it counted until its `Disconnect` returns - releasing the
+	// slot first lets a concurrent `Get` reserve capacity for a replacement
+	// while this socket is still open, so `MaxOpen` is briefly exceeded (with
+	// `MaxOpen=1, MaxIdle=0` a `Put` followed by a `Get` left two sockets open).
+	detached := pooledConn.conn
+	owned := p.detachLocked(detached)
+	p.mu.Unlock()
+	if owned {
+		detached.Disconnect()
+		p.mu.Lock()
+		p.releaseSlot()
+		p.mu.Unlock()
+	}
 	return nil
 }
 
-// removeConnection closes a pooled connection and removes it from tracking
-func (p *ConnectionPool) removeConnection(pooledConn *PooledConnection) {
-	if pooledConn.conn == nil {
-		return
+// releaseSlot gives back one open slot and wakes a waiter. The caller holds
+// `p.mu`; it runs **after** the socket has actually closed.
+func (p *ConnectionPool) releaseSlot() {
+	if p.createdCount > 0 {
+		p.createdCount--
 	}
+	p.cond.Signal()
+}
 
+// detachLocked removes `conn` from the pool's tracking and reports whether this
+// caller now owns closing it. The caller holds `p.mu`.
+//
+// It is the single decision point for "who disconnects this connection": a
+// connection is closed by exactly the caller that finds it still tracked.
+func (p *ConnectionPool) detachLocked(conn *InfinityConnection) bool {
+	pooledConn, ok := p.connToPooled[conn]
+	if !ok {
+		return false
+	}
+	if pooledConn.conn != nil {
+		pooledConn.conn = nil
+	}
+	delete(p.connToPooled, conn)
+	return true
+}
+
+// releaseLocked detaches a pooled connection from the pool's tracking without
+// closing it. The caller holds `p.mu` and closes the connection after
+// releasing it, so the network round trip does not run under the lock.
+func (p *ConnectionPool) releaseLocked(pooledConn *PooledConnection) *InfinityConnection {
+	if pooledConn.conn == nil {
+		return nil
+	}
 	conn := pooledConn.conn
 	pooledConn.conn = nil
-	pooledConn.inUse = false
 	delete(p.connToPooled, conn)
-	conn.Disconnect()
-	p.createdCount--
-	p.cond.Signal()
+	// The slot is returned by the caller **after** `Disconnect` returns, so a
+	// concurrent `Get` cannot open a replacement while this one is still open.
+	// The caller disconnects after releasing the lock.
+	return conn
 }
 
 // isClosed checks if the pool is closed
@@ -321,17 +401,27 @@ func (p *ConnectionPool) Close() error {
 	}
 	p.closed = true
 
-	// Close all connections
+	// Detach every connection under the lock, then close them outside it. A
+	// `Disconnect` is a network round trip (bounded, but still a round trip);
+	// holding the mutex across the whole set would stall every caller and,
+	// with a slow peer, the whole close.
+	doomed := make([]*InfinityConnection, 0, len(p.connToPooled))
 	for conn := range p.connToPooled {
-		conn.Disconnect()
+		doomed = append(doomed, conn)
 	}
-	// Clear maps and slices
+	// Clear maps and slices. A `Put` that raced this close sees `p.closed` and
+	// asks `detachLocked` whether the connection is still tracked; once these
+	// maps are cleared the answer is no, so only one of the two closes it.
 	p.connToPooled = make(map[*InfinityConnection]*PooledConnection)
 	p.available = nil
 	p.createdCount = 0
 
 	p.cond.Broadcast()
 	p.mu.Unlock()
+
+	for _, conn := range doomed {
+		conn.Disconnect()
+	}
 	return nil
 }
 

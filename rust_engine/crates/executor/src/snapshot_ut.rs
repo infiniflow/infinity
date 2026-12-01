@@ -394,6 +394,57 @@ async fn a_restored_table_keeps_its_rows() {
     );
 }
 
+#[tokio::test]
+async fn acknowledged_writes_are_visible_on_the_restored_table() {
+    let (_dir, e) = engine().await;
+    e.execute("CREATE TABLE t (id INT);").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1);").await.unwrap();
+    e.execute("CREATE SNAPSHOT s ON TABLE t;").await.unwrap();
+    e.execute("DROP TABLE t;").await.unwrap();
+    e.execute("RESTORE TABLE SNAPSHOT s;").await.unwrap();
+
+    for (statement, journal, probe, expected_rows) in [
+        (
+            "INSERT INTO t VALUES (999999)",
+            Engine::append_ts as fn(&Engine, &str) -> Vec<u64>,
+            "SELECT id FROM t WHERE id = 999999",
+            1,
+        ),
+        (
+            "DELETE FROM t WHERE id = 999999",
+            Engine::delete_ts,
+            "SELECT id FROM t WHERE id = 999999",
+            0,
+        ),
+        // An UPDATE is a delete plus an append, so it leaves the append
+        // journal; it has to acknowledge the commit the same way the other two
+        // do, or the client is told the row changed before a reader sees it.
+        (
+            "UPDATE t SET id = 999998 WHERE id = 1",
+            Engine::append_ts as fn(&Engine, &str) -> Vec<u64>,
+            "SELECT id FROM t WHERE id = 999998",
+            1,
+        ),
+    ] {
+        // The writer can stamp its journal, but readers still see the snapshot
+        // before it until an earlier commit finishes its bottom half.
+        let earlier = e.txn.commit_deferred(e.txn.begin()).await.unwrap();
+        let mut write = std::pin::pin!(e.execute(statement));
+        tokio::select! {
+            biased;
+            result = &mut write => panic!("{statement} returned before becoming visible: {result:?}"),
+            () = async {
+                while !journal(&e, "t").iter().any(|ts| *ts > earlier) {
+                    tokio::task::yield_now().await;
+                }
+            } => {}
+        }
+        e.txn.finish_bottom(earlier);
+        write.await.unwrap();
+        assert_eq!(result(&e, probe).await.len(), expected_rows);
+    }
+}
+
 /// A snapshot taken before a write must restore **only** the rows it held, and
 /// the restored table must still hold exactly those rows after a restart.
 ///

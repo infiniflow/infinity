@@ -580,7 +580,8 @@ impl PgServer {
             };
             let _ = stream.set_nodelay(true);
             let engine = Arc::clone(&self.engine);
-            tokio::spawn(async move {
+            // Per connection, on the engine's runtime (see the HTTP front end).
+            executor::scheduler().spawn_task(async move {
                 let _ = handle_connection_async(stream, engine).await;
             });
         }
@@ -588,6 +589,7 @@ impl PgServer {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use std::io::Cursor;

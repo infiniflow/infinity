@@ -1246,7 +1246,7 @@ impl Engine {
                         segment_id,
                         block_index as u16,
                     ));
-                    storage::definition::format::write_parts_no_sync(
+                    storage::definition::format::publish_parts(
                         &dir.join(storage::definition::format::VERSION_FILE),
                         &[&version.encode()],
                     )
@@ -4363,6 +4363,63 @@ impl Engine {
             .filter(|slot| version.deleted.stamp(*slot) != 0)
             .count();
         created.saturating_sub(deleted)
+    }
+
+    /// `create_ts` and `delete_ts` of every row the blocks hold, keyed by the
+    /// row's storage sequence.
+    ///
+    /// The `version` file keeps one create record per append
+    /// (`VersionCreate::cumulative_row_count` is the block-local extent that
+    /// append reached) and one delete stamp per slot. That is exactly what the
+    /// reference's `CREATE_TIMESTAMP()`/`DELETE_TIMESTAMP()` read
+    /// (`BlockVersion::GetCreateTS`/`GetDeleteTS`, folded into
+    /// `NewCatalog::GetCreateTSVector`): a row's create stamp is the commit ts
+    /// of the append that wrote it, and `0` means "not deleted".
+    ///
+    /// A row the blocks do not hold (one still in the append buffer) is absent
+    /// from the map; the caller decides what to answer for it.
+    pub(crate) fn row_timestamps(
+        &self,
+        table: &str,
+    ) -> std::collections::HashMap<usize, (u64, u64)> {
+        let mut out = std::collections::HashMap::new();
+        for id in self.visible_block_ids(table) {
+            let Some(version) = self.read_block_version(id) else {
+                continue;
+            };
+            let created = version
+                .created
+                .last()
+                .map(|c| c.cumulative_row_count.max(0) as usize)
+                .unwrap_or(0);
+            let base = id.block_id as usize * DEFAULT_BLOCK_CAPACITY;
+            // Walk the create records once: they are sorted by
+            // `cumulative_row_count`, so a running index assigns each slot the
+            // stamp of the append that reached past it.
+            let mut record = 0usize;
+            let mut extent = version
+                .created
+                .get(0)
+                .map(|c| c.cumulative_row_count.max(0) as usize)
+                .unwrap_or(0);
+            for offset in 0..created {
+                while offset >= extent {
+                    record += 1;
+                    match version.created.get(record) {
+                        Some(next) => extent = next.cumulative_row_count.max(0) as usize,
+                        None => break,
+                    }
+                }
+                let create_ts = version
+                    .created
+                    .get(record)
+                    .map(|c| c.create_ts)
+                    .unwrap_or(0);
+                let delete_ts = version.deleted.stamp(offset);
+                out.insert(base + offset, (create_ts, delete_ts));
+            }
+        }
+        out
     }
 
     /// Rows reserved in each segment, read off the blocks: a segment's extent is

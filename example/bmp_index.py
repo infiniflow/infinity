@@ -34,12 +34,12 @@ try:
     db_instance = infinity_instance.get_database("default_db")
 
     # Drop my_table if it already exists
-    db_instance.drop_table("my_table", infinity.common.ConflictType.Ignore)
+    db_instance.drop_table("example_my_table", infinity.common.ConflictType.Ignore)
 
-    # Create a table named "my_table"
+    # Create a table named "example_my_table"
     # "CREATE TABLE my_table (c1 INT, c2 SPARSE(FLOAT, 100))"
     table_instance = db_instance.create_table(
-        "my_table",
+        "example_my_table",
         {
             "c1": {"type": "integer"},
             "c2": {"type": "sparse,100,float,int8"},

@@ -4033,4 +4033,46 @@ mod chinese_analyzer_tests {
             );
         }
     }
+
+    /// A morpheme from the second or later chunk must point into the original
+    /// text, not into the first chunk.
+    ///
+    /// `tokenize` cuts the input at `MECAB_LIMIT_PARSE_LENGTH` bytes and
+    /// analyses each slice on its own; the per-slice offsets were appended
+    /// without the chunk's base, so every morpheme past the first chunk pointed
+    /// back into chunk 0. `analyze` slices the original text with that offset,
+    /// so long Japanese text came back as the wrong words (and could panic when
+    /// the offset was not a char boundary).
+    #[test]
+    fn mecab_morpheme_offsets_are_rebased_onto_the_whole_input() {
+        let root = resource_dir();
+        if !root.is_dir() {
+            panic!(
+                "Resource directory {} not available; the analyzer cannot be loaded",
+                root.display()
+            );
+        }
+        let analyzer = crate::mecab::JapaneseAnalyzer::load(&root).expect("load ipadic");
+        // A two-byte character repeated so the first chunk ends exactly on
+        // `MECAB_LIMIT_PARSE_LENGTH`, then a distinctive word in the second.
+        let filler = "é".repeat(8192 / 2);
+        let input = format!("{filler}東京大学");
+        assert_eq!(filler.len(), 8192);
+
+        let morphemes = analyzer.engine.tokenize(&input);
+        // Every offset must identify the same bytes it claims to: slice the
+        // original text and check the word appears intact.
+        let tail: Vec<&str> = morphemes
+            .iter()
+            .map(|m| &input[m.start..m.start + m.length])
+            .collect();
+        // The distinctive word is the only morpheme that can contain 東京. With
+        // a chunk-relative offset the second slice is addressed in chunk 0 and
+        // comes back as filler characters instead, so this word never appears.
+        assert!(
+            tail.iter()
+                .any(|t| t.starts_with("東京") || t.starts_with("大学")),
+            "the second chunk's word must be sliced out of the original text"
+        );
+    }
 }

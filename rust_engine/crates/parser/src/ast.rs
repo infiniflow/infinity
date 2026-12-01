@@ -69,6 +69,21 @@ pub enum ExprAst {
         name: String,
         args: Vec<ExprAst>,
     },
+    /// An aggregate call inside a projected expression
+    /// (`SUM(DISTINCT c1) + 1`, `COUNT(*) * 100`).
+    ///
+    /// A separate variant rather than a [`ExprAst::Func`] because the aggregate
+    /// carries state a function does not: `DISTINCT`, and an argument that is a
+    /// computed expression rather than a column. Flattening it into `Func` lost
+    /// both, so `SUM(DISTINCT c1) + 0` silently computed the plain SUM.
+    Agg {
+        func: AggFunc,
+        /// The argument expressions; empty for `COUNT(*)`.
+        args: Vec<ExprAst>,
+        distinct: bool,
+        /// `COUNT(*)` vs `COUNT(x)`: the star has no argument expression.
+        star: bool,
+    },
     Binary(Box<ExprAst>, BinOp, Box<ExprAst>),
     /// A comparison usable as a projected boolean expression.
     Cmp(Box<ExprAst>, CmpOp, Box<ExprAst>),
@@ -91,6 +106,7 @@ impl ExprAst {
                     || name.eq_ignore_ascii_case("EXISTS")
                     || args.iter().any(ExprAst::contains_subquery)
             }
+            ExprAst::Agg { args, .. } => args.iter().any(ExprAst::contains_subquery),
             ExprAst::Binary(a, _, b)
             | ExprAst::Cmp(a, _, b)
             | ExprAst::And(a, b)
@@ -412,6 +428,11 @@ pub enum Statement {
         /// reads `bloom_filter_columns` from here (`logical_planner_impl.cpp:690`)
         /// and ignores the rest.
         opts: Vec<(String, String)>,
+        /// `CREATE TABLE IF NOT EXISTS …`, and the front ends' `Ignore`
+        /// conflict option. The executor decides it **inside** the DDL lock:
+        /// a front end that looked the name up first raced a concurrent create
+        /// (16 parallel `Ignore` creates could still fail with 3017).
+        if_not_exists: bool,
     },
     CreateDatabase {
         name: String,

@@ -724,6 +724,90 @@ fn qualified(db_name: &str, name: &str) -> String {
     format!("{db_name}.{name}")
 }
 
+/// Applies one replayed `ALTER INDEX … WITH (…)` to the index record.
+///
+/// The reference's `AlterIndexByParams` (`new_txn_index_impl.cpp:590`) reads
+/// the parameters, and for a compression request replaces the record's
+/// `IndexBase` with the same record whose `encode_type` is the requested one:
+/// `compress_to_lvq` → `lvq`, `compress_to_rabitq` → `rabitq`. Both are refused
+/// when the record is already compressed ("Not implemented"), and the request
+/// that names both is rejected by `HnswUtil::ParseOptimizeOptions` before it
+/// reaches the WAL - a replayed frame is trusted to be one that committed.
+///
+/// `lvq_avg` alone does not change the record; it re-trains the in-memory
+/// index, and replay rebuilds that from the record's `encode_type` anyway.
+fn apply_alter_index(
+    catalog: &Catalog,
+    table: &str,
+    index_name: &str,
+    params: &[(String, String)],
+) -> CommonResult<()> {
+    let want = |name: &str| params.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
+    let target = if want("compress_to_rabitq") {
+        "rabitq"
+    } else if want("compress_to_lvq") {
+        "lvq"
+    } else {
+        // Nothing the record carries changes (`lvq_avg`, or no option at all).
+        return Ok(());
+    };
+    let Some(im) = catalog.index_by_name(table, index_name)? else {
+        // The index was dropped by a later frame the replay applied first, or
+        // the frame describes an index another one already removed.
+        return Ok(());
+    };
+    if !im.index_type.eq_ignore_ascii_case("HNSW") {
+        // The reference's switch only acts on BMP (a rebuild) and HNSW.
+        return Ok(());
+    }
+    let current = im
+        .options
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case("ENCODE"))
+        .map(|(_, v)| v.to_ascii_lowercase())
+        .unwrap_or_else(|| "plain".to_string());
+    if current != "plain" {
+        // `AlterIndexByParams` logs "Not implemented" and leaves the record.
+        return Ok(());
+    }
+    let Some(db_id) = catalog.database_id_of_name(table.split('.').next().unwrap_or(table))? else {
+        return Ok(());
+    };
+    let Some(meta) = catalog.get_table_by_name(table)? else {
+        return Ok(());
+    };
+    let db_str = db_id.to_string();
+    let table_id = meta.id.to_string();
+    let key = storage::catalog_format::catalog_index_tag_key(
+        &db_str,
+        &table_id,
+        &im.id.to_string(),
+        "index_base",
+    );
+    let Some(bytes) = catalog.store().get(key.as_bytes())? else {
+        return Ok(());
+    };
+    let Some(mut def) = catalog::value_format::index_def_from_bytes(&bytes) else {
+        return Ok(());
+    };
+    let mut replaced = false;
+    for (k, v) in &mut def.extra {
+        if k.eq_ignore_ascii_case("encode_type") && matches!(v, Json::Str(_)) {
+            *v = Json::Str(target.to_string());
+            replaced = true;
+        }
+    }
+    if !replaced {
+        return Ok(());
+    }
+    catalog.store().atomic_batch(&[(
+        key.into_bytes(),
+        Some(catalog::value_format::index_def_bytes(&def)),
+    )])?;
+    catalog.invalidate_table_indexes(table);
+    Ok(())
+}
+
 /// Replays one WAL command into the catalog.
 ///
 /// Row commands (Append/Delete) are skipped: their rows live in the block files
@@ -1088,6 +1172,25 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
                         }
                     }
                     WalCmd::Append { .. } | WalCmd::Delete { .. } => {}
+                    // `ALTER INDEX … WITH (…)` rewrites the index record's own
+                    // options. The reference applies the parameters to the
+                    // segment indexes and, for a compression request, replaces
+                    // the record's `IndexBase` (`AlterIndexByParams`,
+                    // `new_txn_index_impl.cpp:590`). Replaying it as "nothing
+                    // to do" left an index re-optimised after the last
+                    // checkpoint with its old configuration. `AlterInfo` has no
+                    // payload at all, so it really is a no-op.
+                    WalCmd::AlterIndex {
+                        db_name,
+                        table_name,
+                        index_name,
+                        params,
+                        ..
+                    } => {
+                        let full = qualified(db_name, table_name);
+                        apply_alter_index(catalog, &full, index_name, params)?;
+                    }
+                    WalCmd::AlterInfo => {}
                     _ => {}
                 }
                 Ok(())
@@ -1406,5 +1509,85 @@ mod tests {
             index_options(&def).into_iter().collect();
         assert_eq!(opts.get("ENCODE").map(String::as_str), Some("plain"));
         assert!(!opts.contains_key("LSG_CONFIG"));
+    }
+
+    /// `ALTER INDEX … WITH (compress_to_rabitq)` rewrites the record's
+    /// `encode_type`; that is what makes a re-optimised index come back
+    /// compressed after a restart.
+    #[tokio::test]
+    async fn alter_index_replay_rewrites_the_encode_type() {
+        use crate::engine::{Engine, EngineOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open_async(dir.path(), EngineOptions::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE t1(c1 INT, c2 EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX idx1 ON t1 (c2) USING HNSW WITH (M=16, ef_construction=200, metric=l2);")
+            .await
+            .unwrap();
+        let before = engine
+            .catalog()
+            .index_by_name("default_db.t1", "idx1")
+            .unwrap()
+            .expect("index exists");
+        let encode = |opts: &[(String, String)]| -> String {
+            opts.iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case("ENCODE"))
+                .map(|(_, v)| v.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(encode(&before.options), "plain");
+
+        let cmd = storage::WalCmd::AlterIndex {
+            db_name: "default_db".into(),
+            db_id: engine.database_id_of("default_db.t1").to_string(),
+            table_name: "t1".into(),
+            table_id: before.id.to_string(),
+            index_name: "idx1".into(),
+            index_id: before.id.to_string(),
+            params: vec![("compress_to_rabitq".into(), String::new())],
+        };
+        replay_async(&engine, &cmd, 100).await.unwrap();
+
+        let after = engine
+            .catalog()
+            .index_by_name("default_db.t1", "idx1")
+            .unwrap()
+            .expect("index still exists");
+        assert_eq!(
+            encode(&after.options),
+            "rabitq",
+            "the replayed ALTER INDEX did not reach the record: {:?}",
+            after.options
+        );
+
+        // `lvq_avg` alone does not change the record, and an already
+        // compressed index is left alone (the reference logs "Not
+        // implemented" and keeps the record).
+        replay_async(
+            &engine,
+            &storage::WalCmd::AlterIndex {
+                db_name: "default_db".into(),
+                db_id: engine.database_id_of("default_db.t1").to_string(),
+                table_name: "t1".into(),
+                table_id: before.id.to_string(),
+                index_name: "idx1".into(),
+                index_id: before.id.to_string(),
+                params: vec![("lvq_avg".into(), String::new())],
+            },
+            101,
+        )
+        .await
+        .unwrap();
+        let unchanged = engine
+            .catalog()
+            .index_by_name("default_db.t1", "idx1")
+            .unwrap()
+            .expect("index still exists");
+        assert_eq!(encode(&unchanged.options), "rabitq");
     }
 }

@@ -1,10 +1,8 @@
 #! /usr/bin/env python3
 import csv
-import functools
 import os
 import subprocess
 import time
-import traceback
 from shutil import copyfile
 
 import numpy as np
@@ -14,19 +12,6 @@ from common import common_values
 current_path = os.getcwd()
 data_dir = current_path + common_values.TEST_DATA_DIR
 copy_dir = common_values.TEST_TMP_DIR
-
-
-# catch the expected exception
-def trace_expected_exceptions(func):
-    @functools.wraps(func)
-    def wrapped_func(*args, **kwargs):
-        try:
-            func(*args, **kwargs)
-        except Exception:
-            print("Expected exception in " + func.__name__)
-            traceback.print_exc()
-
-    return wrapped_func
 
 
 # read fvecs file
@@ -47,12 +32,22 @@ def start_infinity_service_in_subporcess():
 
 
 def copy_data(file_name):
+    """Copies a fixture from the data tree into `TEST_TMP_DIR`.
+
+    Skipped when the two are the same file. `/var/infinity/test_data` is a
+    deploy-time copy of `test/data` in CI and a bind of it in the isolated test
+    harness, so the source and the destination are frequently one inode;
+    `copyfile` raises `SameFileError` for that, and it turned every export and
+    import case into a failure on such a host while the engine was fine.
+    """
     data_dir = os.getcwd() + common_values.TEST_DATA_DIR
     for dirpath, dirnames, filenames in os.walk(data_dir):
         for filename in filenames:
             if filename == file_name:
                 src_path = os.path.join(dirpath, filename)
                 dest_path = os.path.join(common_values.TEST_TMP_DIR, filename)
+                if os.path.exists(dest_path) and os.path.samefile(src_path, dest_path):
+                    continue
                 copyfile(src_path, dest_path)
 
 

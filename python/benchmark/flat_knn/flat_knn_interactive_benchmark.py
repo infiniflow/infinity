@@ -115,8 +115,11 @@ class FlatKNNBenchmark:
     def infinity_benchmark_flat_knn(self, data_set):
         threads = int(input("Enter number of threads:\n"))
         rounds = int(input("Enter number of rounds:\n"))
+        # `remote_benchmark_knn.benchmark` is
+        # `(threads, rounds, data_set, ef, path)`: no `is_express` argument,
+        # unlike the Milvus variant this call was copied from.
         self.benchmark_func(
-            threads, rounds, data_set, 200, True, self.dataset_path_map[data_set]
+            threads, rounds, data_set, 200, self.dataset_path_map[data_set]
         )
 
     def faiss_benchmark_flat_knn_batch_query(self, data_set):

@@ -288,6 +288,7 @@ impl<K: Clone, V: Clone> SkipListIterator<K, V> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use std::collections::HashMap;

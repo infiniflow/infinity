@@ -43,6 +43,13 @@
 //! catches panics - a panic must never unwind across the FFI boundary.
 
 #![allow(non_camel_case_types)]
+// This is a C ABI boundary that **owns** its runtime and its thread: the host
+// calls `inf_embedded_start`, which builds one runtime and runs it on a thread
+// it created and later joins (`AGENTS.md` §7.4 case 4 - a thread that owns its
+// own runtime is not a pool worker). `catch_unwind` is the required boundary
+// for a `cdylib`. Both are the point of this crate, not an accident inside the
+// engine.
+#![allow(clippy::disallowed_methods)]
 
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};

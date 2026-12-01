@@ -194,11 +194,21 @@ impl Expr {
                 Value::Bool(is_null != *neg)
             }
             Expr::Like(a, pat, esc, neg) => {
-                let text = match a.eval(row) {
+                // Three-valued logic: a NULL on either side makes the result
+                // UNKNOWN, as it does for a comparison. Coercing it to the text
+                // `"null"` instead made `s LIKE 'null'` match the NULL row and
+                // `s NOT LIKE 'null'` call that same row a match, so the two
+                // predicates disagreed with `IS NULL` about one row.
+                let value = a.eval(row);
+                let pattern_value = pat.eval(row);
+                if matches!(value, Value::Null) || matches!(pattern_value, Value::Null) {
+                    return Value::Null;
+                }
+                let text = match value {
                     Value::Str(s) => s,
                     other => other.to_slt_string(),
                 };
-                let pattern = match pat.eval(row) {
+                let pattern = match pattern_value {
                     Value::Str(s) => s,
                     other => other.to_slt_string(),
                 };
@@ -437,11 +447,13 @@ fn eval_binary(a: &Value, op: BinOp, b: &Value) -> Value {
             return Value::Int(v);
         }
         (Value::Int(x), Value::Int(y)) if op == BinOp::Mod => {
-            return if *y == 0 {
-                Value::Null
-            } else {
-                Value::Int(x % y)
-            }
+            // `i64::MIN % -1` overflows the remainder; the reference answers
+            // NULL (`modulo_impl.cpp:30-38`).
+            return match *y {
+                0 => Value::Null,
+                -1 => x.checked_rem(-1).map(Value::Int).unwrap_or(Value::Null),
+                _ => Value::Int(x % y),
+            };
         }
         _ => match (a.as_f64(), b.as_f64()) {
             (Some(x), Some(y)) => (x, y),
@@ -940,8 +952,10 @@ fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
             .as_f64()
             .map(|v| Value::Float(v.exp()))
             .unwrap_or(Value::Null),
+        // `abs(i64::MIN)` has no representable result; the reference answers
+        // NULL (`abs_impl.cpp:30-37`) instead of panicking on the negation.
         "ABS" => match a0() {
-            Value::Int(i) => Value::Int(i.abs()),
+            Value::Int(i) => i.checked_abs().map(Value::Int).unwrap_or(Value::Null),
             Value::Float(f) => Value::Float(f.abs()),
             _ => Value::Null,
         },
@@ -1503,6 +1517,38 @@ mod tests {
         assert!(!like_match("abc", "A_C", 'a')); // LIKE is case-sensitive
     }
 
+    /// A NULL operand makes LIKE UNKNOWN rather than matching the text "null".
+    ///
+    /// Coercing NULL to its render form made `s LIKE 'null'` select the NULL
+    /// row while `s IS NULL` selected it too — two predicates that disagree
+    /// about one row — and `s NOT LIKE 'null'` called that row a match.
+    #[test]
+    fn like_propagates_null() {
+        let like = |value: Value, pattern: &str| {
+            Expr::Like(
+                Box::new(Expr::Literal(value)),
+                Box::new(Expr::Literal(Value::Str(pattern.into()))),
+                None,
+                false,
+            )
+            .eval(&[])
+        };
+        assert_eq!(like(Value::Null, "null"), Value::Null);
+        assert_eq!(like(Value::Null, "%"), Value::Null);
+        assert_eq!(like(Value::Str("a".into()), "null"), Value::Bool(false));
+        // NOT LIKE must not turn an unknown into a match either.
+        assert_eq!(
+            Expr::Like(
+                Box::new(Expr::Literal(Value::Null)),
+                Box::new(Expr::Literal(Value::Str("null".into()))),
+                None,
+                true,
+            )
+            .eval(&[]),
+            Value::Null
+        );
+    }
+
     #[test]
     fn json_extract_functions() {
         use crate::json::extract_typed;
@@ -1597,5 +1643,46 @@ mod tests {
         for (i, value) in out.iter().enumerate() {
             assert_eq!(*value, EXPR_VECTOR_SIZE - i as i64);
         }
+    }
+
+    /// `abs(i64::MIN)` and `i64::MIN % -1` answer NULL, not a panic.
+    ///
+    /// Both have no representable result in `i64`; the reference returns a
+    /// failed (NULL) value (`abs_impl.cpp:30-37`, `modulo_impl.cpp:30-38`).
+    /// The port used the checked operators, so the statement panicked and
+    /// `panic_guard` turned it into an internal error.
+    #[test]
+    fn integer_overflow_edges_answer_null() {
+        let abs = Expr::Func {
+            name: "ABS".into(),
+            args: vec![Expr::Literal(Value::Int(i64::MIN))],
+        };
+        assert_eq!(abs.eval(&[]), Value::Null);
+        // An ordinary negative still works.
+        assert_eq!(
+            Expr::Func {
+                name: "ABS".into(),
+                args: vec![Expr::Literal(Value::Int(-5))]
+            }
+            .eval(&[]),
+            Value::Int(5)
+        );
+
+        let rem = Expr::Binary(
+            Box::new(Expr::Literal(Value::Int(i64::MIN))),
+            BinOp::Mod,
+            Box::new(Expr::Literal(Value::Int(-1))),
+        );
+        assert_eq!(rem.eval(&[]), Value::Null);
+        // Divide-by-zero was already NULL and stays so.
+        assert_eq!(
+            Expr::Binary(
+                Box::new(Expr::Literal(Value::Int(7))),
+                BinOp::Mod,
+                Box::new(Expr::Literal(Value::Int(0)))
+            )
+            .eval(&[]),
+            Value::Null
+        );
     }
 }

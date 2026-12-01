@@ -67,7 +67,7 @@ curl --request GET \
          "offset": 2,
          "limit": 7,
          "row_limit": 2,
-         "output": ["num", "name", "score"]
+         "columns": ["num", "name", "score"]
      }'
 
 echo -e '\n-- Test done'

@@ -3,7 +3,6 @@ import random
 
 import infinity
 import pytest
-from common.utils import trace_expected_exceptions
 from infinity.common import ConflictType, InfinityException
 from infinity.errors import ErrorCode
 from infinity.infinity_http import infinity_http
@@ -170,7 +169,6 @@ class TestInfinity:
         )
         assert res.error_code == ErrorCode.OK
 
-    @trace_expected_exceptions
     def test_create_or_drop_same_table_in_different_thread(self, suffix):
         """
         target: create/drop same table in different thread to test conflict
@@ -182,34 +180,35 @@ class TestInfinity:
         table_name = "test_create_or_drop_same_table_in_different_thread" + suffix
         db_obj.drop_table(table_name, ConflictType.Ignore)
 
-        # create table
-        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
-            # commit task into processpool
-            futures = [
-                executor.submit(
-                    db_obj.create_table(
-                        table_name, {"c1": {"type": "int"}}, ConflictType.Ignore
-                    ),
-                    i,
-                )
-                for i in range(16)
-            ]
-            # wait all processes finished
-            concurrent.futures.wait(futures)
+        def create():
+            db_obj.create_table(
+                table_name, {"c1": {"type": "int"}}, ConflictType.Ignore
+            )
+            return ErrorCode.OK
 
-        # drop table
+        def drop():
+            db_obj.drop_table(table_name, ConflictType.Ignore)
+            return ErrorCode.OK
+
+        # create table concurrently; every call must succeed under Ignore
         with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
-            # commit task into threadpool
-            futures = [
-                executor.submit(db_obj.drop_table(table_name, ConflictType.Ignore), i)
-                for i in range(16)
-            ]
-            # wait all threads finished
-            concurrent.futures.wait(futures)
+            futures = [executor.submit(create) for _ in range(16)]
+            codes = [f.result() for f in futures]
+        assert codes == [ErrorCode.OK] * 16
+
+        # the table must exist exactly once after the concurrent creates
+        assert table_name in db_obj.list_tables().table_names
+
+        # drop concurrently, again all must succeed
+        with concurrent.futures.ThreadPoolExecutor(max_workers=16) as executor:
+            futures = [executor.submit(drop) for _ in range(16)]
+            codes = [f.result() for f in futures]
+        assert codes == [ErrorCode.OK] * 16
 
         # drop table
         res = db_obj.drop_table(table_name, ConflictType.Ignore)
         assert res.error_code == ErrorCode.OK
+        assert table_name not in db_obj.list_tables().table_names
 
     def test_create_empty_column_table(self, suffix):
         """

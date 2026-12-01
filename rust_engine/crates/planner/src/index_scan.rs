@@ -2338,6 +2338,13 @@ fn build_evaluator(
             Ok(match value {
                 Value::Bool(true) => IndexFilterEvaluator::AllTrue,
                 Value::Bool(false) => IndexFilterEvaluator::AllFalse,
+                // `TRUE`/`FALSE` reach here as their text form (the literal
+                // parser keeps them as strings), and NULL is UNKNOWN — the
+                // reference treats both as a constant predicate rather than a
+                // type error.
+                Value::Str(s) if s.eq_ignore_ascii_case("true") => IndexFilterEvaluator::AllTrue,
+                Value::Str(s) if s.eq_ignore_ascii_case("false") => IndexFilterEvaluator::AllFalse,
+                Value::Null => IndexFilterEvaluator::AllTrue,
                 _ => {
                     return Err(Error::Invalid(
                         "index filter expression must be boolean".into(),
@@ -2624,10 +2631,12 @@ pub fn add_filter_above_scan(plan: LogicalPlan, predicate: Expr) -> LogicalPlan 
             input: Box::new(add_filter_above_scan(*input, predicate)),
             n,
         },
-        other @ LogicalPlan::Join { .. } => LogicalPlan::Filter {
-            input: Box::new(other),
-            predicate,
-        },
+        other @ (LogicalPlan::Join { .. } | LogicalPlan::CrossProduct { .. }) => {
+            LogicalPlan::Filter {
+                input: Box::new(other),
+                predicate,
+            }
+        }
     }
 }
 

@@ -727,16 +727,47 @@ impl BindContext {
                 // Not bound in this context; the enclosing one may have it.
                 None => None,
             },
-            Some(table_name_ref) => match self.binding_by_name.get(table_name_ref) {
-                Some(binding) => Some(self.make_resolved(
-                    table_name_ref,
-                    binding,
-                    column_name_ref,
-                    column_identifier,
-                    depth,
-                )?),
-                None => None,
-            },
+            Some(table_name_ref) => {
+                // A binding is registered under the name the FROM clause used,
+                // which here is the fully qualified `db.table` (the executor
+                // hands `tables` over with catalog keys). A query writes the
+                // short name (`SELECT t.a FROM t`) or its alias, so the lookup
+                // falls back to matching the last dot-separated segment.
+                // A binding is registered under the name the FROM clause used,
+                // which here is the fully qualified `db.table` (the executor
+                // hands `tables` over with catalog keys). A query writes the
+                // short name (`SELECT t.a FROM t`) or its alias, so the lookup
+                // falls back to matching the last dot-separated segment. Names
+                // compare case-insensitively: the parser lower-cases a quoted
+                // identifier, while the binding keeps the catalog's spelling.
+                let short = table_name_ref.rsplit('.').next().unwrap_or(table_name_ref);
+                let bound: Option<(&String, &Binding)> = self
+                    .binding_by_name
+                    .get(table_name_ref)
+                    .and_then(|b| {
+                        self.binding_by_name
+                            .get_key_value(table_name_ref)
+                            .map(|(name, _)| (name, b))
+                    })
+                    .or_else(|| {
+                        self.binding_by_name.iter().find(|(name, _)| {
+                            name.rsplit('.')
+                                .next()
+                                .unwrap_or(name.as_str())
+                                .eq_ignore_ascii_case(short)
+                        })
+                    });
+                match bound {
+                    Some((bound_name, binding)) => Some(self.make_resolved(
+                        bound_name,
+                        binding,
+                        column_name_ref,
+                        column_identifier,
+                        depth,
+                    )?),
+                    None => None,
+                }
+            }
         };
 
         if bound_column.is_some() {

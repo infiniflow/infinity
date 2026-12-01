@@ -2565,6 +2565,7 @@ impl<'a> SparseReader<'a> {
 /// header plus the per-layer adjacency lists. It is test support only: the
 /// production chunk writer lives in `infinity-storage`.
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 pub(crate) mod chunk_file {
     use super::{put_u64, HnswEncoding, HnswIndex, Metric};
     use std::io::Write;
@@ -2744,6 +2745,7 @@ pub(crate) mod chunk_file {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
 
@@ -2942,6 +2944,7 @@ mod tests {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod reference_suite {
     //! Ports of `src/unit_test/storage/knnindex/knn_hnsw/test_hnsw_ut.cpp`
     //! (`HnswAlgTest`): 1280 vectors of dim 16, M=8, ef_construction=200,

@@ -878,6 +878,7 @@ dependencies = [
 name = "expression"
 version = "0.1.0"
 dependencies = [
+ "common",
  "parser",
 ]
 
@@ -3062,6 +3063,7 @@ version = "0.1.0"
 dependencies = [
  "common",
  "executor",
+ "expression",
  "parser",
  "pilota",
  "tempfile",

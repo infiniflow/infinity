@@ -100,7 +100,9 @@ impl HttpServer {
             let _ = stream.set_nodelay(true);
             let engine = Arc::clone(&self.engine);
             let peer = Arc::clone(&self.peer);
-            tokio::spawn(async move {
+            // Per connection, on the engine's runtime: one place owns every
+            // task and its shutdown, so a connection cannot outlive it.
+            executor::scheduler().spawn_task(async move {
                 let _ = handle_async(stream, engine, peer).await;
             });
         }
@@ -700,7 +702,58 @@ fn insert_literal(v: &Json, ty: &str) -> std::result::Result<Literal, (u16, Stri
                 })
                 .collect(),
         ),
-        Json::Obj(_) => Literal::Str(render_json(v)),
+        // A JSON column stores the document's own text, whatever its shape.
+        // This arm has to come before the sparse/FDE ones: a JSON column takes
+        // an object just as it takes an array, and the fallback below is only
+        // meant for the object-as-function-expression case.
+        Json::Obj(_) if up.starts_with("JSON") => Literal::Str(render_json(v)),
+        Json::Obj(_)
+            if v.get("function")
+                .and_then(Json::as_str)
+                .is_some_and(|s| s.eq_ignore_ascii_case("fde")) =>
+        {
+            let invalid = || {
+                err_response(
+                    3013,
+                    "FDE expects a rectangular numeric tensor and an integer target dimension",
+                )
+            };
+            let rows = v
+                .get("tensor_data")
+                .and_then(Json::as_arr)
+                .ok_or_else(invalid)?;
+            let width = rows
+                .first()
+                .and_then(Json::as_arr)
+                .ok_or_else(invalid)?
+                .len();
+            let size = rows
+                .len()
+                .checked_mul(width)
+                .filter(|n| (1..=100_000).contains(n))
+                .ok_or_else(invalid)?;
+            let Some(Json::Num(target)) = v.get("target_dimension") else {
+                return Err(invalid());
+            };
+            let target = target.parse::<i64>().map_err(|_| invalid())?;
+            let mut data = Vec::with_capacity(size);
+            for row in rows {
+                let row = row
+                    .as_arr()
+                    .filter(|row| row.len() == width)
+                    .ok_or_else(invalid)?;
+                for value in row {
+                    data.push(value.as_f64().ok_or_else(invalid)?);
+                }
+            }
+            Literal::Vector(crate::encode_fde(&data, target).map_err(|e| engine_err(&e))?)
+        }
+        Json::Obj(_) => {
+            return Err(err_response(
+                3013,
+                "unsupported object value for this column",
+            ))
+        }
     })
 }
 
@@ -726,6 +779,53 @@ fn array_item_text(v: &Json) -> String {
         ),
         Json::Obj(_) => render_json(v),
     }
+}
+
+/// The option string a fusion dictionary becomes, with the REST spelling of a
+/// fused MaxSim query translated to the executor's.
+///
+/// The SDK's `fusion_params` names the three tensor fields `field`,
+/// `query_tensor` and `element_type`; `fuse_match_tensor` reads
+/// `column_name`, `search_tensor` and `tensor_data_type` - the names the Thrift
+/// front end already writes (`read_fusion_expr`). Passing them through
+/// unchanged made `FUSION('match_tensor')` fail with
+/// "no column '' for match_tensor". Both entries that can carry a fusion (the
+/// `search` array and the top-level `fusion` key) go through here, so the two
+/// cannot drift.
+fn fusion_param_pairs(params: Option<&Json>) -> std::result::Result<Vec<String>, (u16, String)> {
+    let mut parts: Vec<String> = Vec::new();
+    match params {
+        None | Some(Json::Null) => {}
+        Some(Json::Str(s)) if !s.is_empty() => parts.push(s.clone()),
+        // An empty string is "no parameters", the same as an absent key.
+        Some(Json::Str(_)) => {}
+        Some(Json::Obj(o)) => {
+            for (k, v) in o {
+                let text = v
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| render_json(v));
+                let key = match k.as_str() {
+                    "field" => "column_name",
+                    "query_tensor" => "search_tensor",
+                    "element_type" => "tensor_data_type",
+                    _ => k.as_str(),
+                };
+                parts.push(format!("{key}={text}"));
+            }
+        }
+        // A scalar or an array is not a parameter set. The executor reads only
+        // `key=value` tokens and silently skips anything else, so passing the
+        // value through ran the query with **default** fusion settings and
+        // answered rows for a request the client never made.
+        Some(_) => {
+            return Err(err_response(
+                3013,
+                "fusion params must be an object of key/value pairs or a non-empty string",
+            ))
+        }
+    }
+    Ok(parts)
 }
 
 fn render_json(v: &Json) -> String {
@@ -1196,6 +1296,38 @@ fn docs_select(
     if let Some(list) = body.get("search").and_then(Json::as_arr) {
         let mut clause = SearchClause::default();
         for e in list {
+            // A fusion entry travels **inside** the search array: the SDK
+            // appends `{fusion_method, topn, params}` there (`infinity_http.py`)
+            // and the reference reads it from the same place
+            // (`http_search_impl.cpp:800-813`). Reading only the top-level
+            // `fusion` key ignored every SDK request and silently degraded a
+            // multi-match query to a weighted sum.
+            if let Some(m) = e.get("fusion_method").and_then(Json::as_str) {
+                // The executor reads `fusion_params` (`fuse_matches` parses
+                // `topn=…`, per-child `weights`, `column_name` out of it), so
+                // the entry has to carry its own `topn` and parameter dict into
+                // that string. Dropping them answered the query with the
+                // default topn and no weights — the fusion still ran, but on
+                // different parameters than the client asked for.
+                let mut parts: Vec<String> = Vec::new();
+                let topn: i64 = match e.get("topn") {
+                    None => 0,
+                    Some(Json::Num(n)) => match n.parse::<f64>() {
+                        Ok(v) if v.fract() == 0.0 && v >= 1.0 => v as i64,
+                        _ => -1,
+                    },
+                    Some(_) => -1,
+                };
+                if topn != 0 {
+                    parts.push(format!("topn={topn}"));
+                }
+                parts.extend(fusion_param_pairs(e.get("params"))?);
+                let params = parts.join(";");
+                clause.fusions.push((m.to_string(), params.clone()));
+                clause.fusion = Some(m.to_string());
+                clause.fusion_params = Some(params);
+                continue;
+            }
             let method = e.get("match_method").and_then(Json::as_str).unwrap_or("");
             // An integer topn ≥ 1; anything else becomes -1 so the engine
             // reports the reference's invalid-topn error.
@@ -1326,13 +1458,37 @@ fn docs_select(
                     .get("fusion_method")
                     .and_then(Json::as_str)
                     .unwrap_or("rrf");
-                clause.fusions.push((m.to_string(), String::new()));
+                // Same as the in-`search` form above: `topn` and the parameter
+                // dict belong in `fusion_params`, which is what the executor
+                // parses.
+                let mut parts: Vec<String> = Vec::new();
+                if let Some(Json::Num(n)) = e.get("topn") {
+                    if let Ok(v) = n.parse::<f64>() {
+                        if v.fract() == 0.0 && v >= 1.0 {
+                            parts.push(format!("topn={}", v as i64));
+                        }
+                    }
+                }
+                parts.extend(fusion_param_pairs(e.get("params"))?);
+                let params = parts.join(";");
+                clause.fusions.push((m.to_string(), params.clone()));
+                clause.fusion_params = Some(params);
             }
             if let Some((m, _)) = clause.fusions.last() {
                 clause.fusion = Some(m.clone());
             }
         }
         if !clause.matches.is_empty() {
+            // More than one match with no fusion is ambiguous, and the
+            // reference rejects it rather than picking a default
+            // (`search_expr.cpp:70-77`). A silent weighted sum would answer a
+            // query the client never asked.
+            if clause.matches.len() > 1 && clause.fusion.is_none() {
+                return Err(err_response(
+                    3075,
+                    "more than one match expression requires a fusion method",
+                ));
+            }
             search = Some(Box::new(clause));
         }
     }
@@ -1473,9 +1629,14 @@ fn sparse_query_items(v: &Json) -> Vec<String> {
 }
 
 /// The REST DSL's pseudo-columns and the functions they stand for.
-const PSEUDO_COLUMNS: [(&str, &str); 3] = [
-    // `_row_id` is a real (hidden) column the planner resolves; only the
-    // search pseudo-columns need a function spelling.
+const PSEUDO_COLUMNS: [(&str, &str); 4] = [
+    // The reference rewrites all four to their function spelling
+    // (`HTTPSearch::ParseOutput`, `http_search_impl.cpp:656-670`), and the
+    // response column is then the **function's** name - `ROW_ID`, not the
+    // `_row_id` the request wrote. Treating `_row_id` as a plain column made
+    // the REST result carry `_row_id` while the same query over Thrift answered
+    // `ROW_ID`; the reference has one name for both transports.
+    ("_row_id", "row_id()"),
     ("_score", "score()"),
     ("_distance", "distance()"),
     ("_similarity", "similarity()"),
@@ -1788,20 +1949,16 @@ pub async fn route(
                     "",
                 )
                 .await;
-            } else if ignore
-                && engine
-                    .catalog()
-                    .get_table_by_name(&full)
-                    .ok()
-                    .flatten()
-                    .is_some()
-            {
-                return (200, ok_json());
             }
+            // `ignore_if_exists` is carried into the statement and decided by
+            // the executor inside the DDL lock. Looking the name up here was a
+            // check outside that lock: a concurrent create could commit between
+            // the lookup and the statement and answer 3017 for an `Ignore`.
             let stmt = Statement::CreateTable {
                 name: full,
                 columns: cols,
                 opts: Vec::new(),
+                if_not_exists: ignore,
             };
             match run_ast(engine, stmt, "").await {
                 Ok(_) => (200, ok_json()),
@@ -2148,12 +2305,21 @@ pub async fn route(
                 .map(|n| format!("\"{}\"", json_escape(n)))
                 .collect::<Vec<_>>()
                 .join(",");
-            // The reference's `ListTableIndexesHandler` answers
-            // `{"indexes": [{"index_name": …}]}`; `index_names` is the flat
-            // form the older clients read.
-            let objs = names
+            // The reference's `ListTableIndexesHandler` fills `index_name`,
+            // `index_type` and `index_column_names`; the list route used to
+            // emit only the first, which left the GUI's Indexes page with two
+            // blank columns.
+            let metas = engine.catalog().indexes_of_table(&full).unwrap_or_default();
+            let objs = metas
                 .iter()
-                .map(|n| format!("{{\"index_name\":\"{}\"}}", json_escape(n)))
+                .map(|i| {
+                    format!(
+                        "{{\"index_name\":\"{}\",\"index_type\":\"{}\",\"index_column_names\":\"{}\"}}",
+                        json_escape(&i.name),
+                        json_escape(&i.index_type),
+                        json_escape(&i.column)
+                    )
+                })
                 .collect::<Vec<_>>()
                 .join(",");
             (
@@ -2358,6 +2524,20 @@ pub async fn route(
                 .unwrap_or(false);
             let num = |key: &str| -> i64 { doc.get(key).and_then(Json::as_f64).unwrap_or(0.0) as i64 };
             let offset = num("offset");
+            // The SDK sends the projection it was given as `columns`; the
+            // Thrift `Export` path forwards the same list as a `COLUMNS`
+            // option, which `copy_to` applies. Without it a REST export of a
+            // subset wrote every column of the table.
+            let columns: Vec<String> = doc
+                .get("columns")
+                .and_then(Json::as_arr)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(Json::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
             // `limit` is the total number of rows, `row_limit` the size of one
             // part: the reference writes the first `row_limit` rows to the file
             // and the rest to `<file>.part1`, `.part2`, …
@@ -2389,6 +2569,9 @@ pub async fn route(
                 ];
                 if take > 0 {
                     opts.push(("LIMIT".into(), take.to_string()));
+                }
+                if !columns.is_empty() {
+                    opts.push(("COLUMNS".into(), columns.join(",")));
                 }
                 let stmt = Statement::Copy {
                     table: format!("{db}.{table}"),
@@ -2603,31 +2786,40 @@ pub async fn route(
                 prepared.push((cols, vals));
             }
             // One statement for the whole request (`InsertHandler` runs one
-            // `QueryStatement`), so the batch spends one transaction id.
-            engine.begin_statement();
-            // Rows that share a column list go in one call: the executor takes
-            // one column list per batch, and the Thrift `Insert` RPC groups the
-            // same way.
-            let mut n = 0i64;
-            let mut i = 0usize;
-            let mut failed = None;
-            while i < prepared.len() && failed.is_none() {
-                let cols = prepared[i].0.clone();
-                let mut batch: Vec<Vec<Literal>> = Vec::new();
-                while i < prepared.len() && prepared[i].0 == cols {
-                    batch.push(std::mem::take(&mut prepared[i].1));
-                    i += 1;
+            // `QueryStatement`), so the batch spends one transaction id. The
+            // scope has to wrap the awaited inserts: they suspend on the WAL
+            // and the allocator and resume on another worker, where a thread
+            // local would no longer hold the id.
+            let engine_ref = engine.clone();
+            let full_ref = full.clone();
+            let (n, failed) = executor::Engine::with_pending_txn(async move {
+                engine_ref.begin_statement();
+                // Rows that share a column list go in one call: the executor
+                // takes one column list per batch, and the Thrift `Insert` RPC
+                // groups the same way.
+                let mut n = 0i64;
+                let mut i = 0usize;
+                let mut failed = None;
+                while i < prepared.len() && failed.is_none() {
+                    let cols = prepared[i].0.clone();
+                    let mut batch: Vec<Vec<Literal>> = Vec::new();
+                    while i < prepared.len() && prepared[i].0 == cols {
+                        batch.push(std::mem::take(&mut prepared[i].1));
+                        i += 1;
+                    }
+                    match engine_ref
+                        .insert_literals_retrying(&full_ref, Some(&cols), batch)
+                        .await
+                    {
+                        Ok(QueryResult::Inserted { count }) => n += count as i64,
+                        Ok(_) => {}
+                        Err(e) => failed = Some(engine_err(&e)),
+                    }
                 }
-                match engine
-                    .insert_literals_retrying(&full, Some(&cols), batch)
-                    .await
-                {
-                    Ok(QueryResult::Inserted { count }) => n += count as i64,
-                    Ok(_) => {}
-                    Err(e) => failed = Some(engine_err(&e)),
-                }
-            }
-            engine.end_statement();
+                engine_ref.end_statement();
+                (n, failed)
+            })
+            .await;
             if let Some(e) = failed {
                 return e;
             }
@@ -3482,14 +3674,37 @@ async fn handle_async(
     let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
-    let content_length = head
-        .lines()
-        .find_map(|l| {
-            let l = l.to_ascii_lowercase();
-            l.strip_prefix("content-length:")
-                .map(|v| v.trim().parse::<usize>().unwrap_or(0))
-        })
-        .unwrap_or(0);
+    // A body is bounded like the header is: the reader below grows `buf` by
+    // whatever the client claims, so one connection could otherwise ask the
+    // server to allocate until it dies. A `Content-Length` that does not parse
+    // is a malformed request, not a zero-length body.
+    const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+    let content_length = match head.lines().find_map(|l| {
+        let l = l.to_ascii_lowercase();
+        l.strip_prefix("content-length:")
+            .map(|v| v.trim().to_string())
+    }) {
+        None => 0,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n <= MAX_BODY_BYTES => n,
+            Ok(_) => {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return Ok(());
+            }
+            Err(_) => {
+                let _ = stream
+                    .write_all(
+                        b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await;
+                return Ok(());
+            }
+        },
+    };
     while buf.len() < header_end + content_length {
         let n = stream
             .read(&mut tmp)
@@ -3535,9 +3750,135 @@ fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use tempfile::tempdir;
+
+    /// A fusion entry arrives **inside** the search array, which is how the SDK
+    /// sends it; the top-level `fusion` key is only a fallback.
+    ///
+    /// Reading only the top-level key ignored every SDK request, so a
+    /// two-match query answered as a weighted sum with the default topn
+    /// instead of the fusion the client asked for — and answered 200.
+    #[test]
+    fn a_search_array_fusion_entry_is_honoured() {
+        let body = parse_json(
+            r#"{"search":[
+                 {"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3},
+                 {"match_method":"text","fields":"c2","matching_text":"x","topn":4},
+                 {"fusion_method":"rrf","topn":2}
+               ]}"#,
+        )
+        .unwrap();
+        let Statement::Select { search, .. } = docs_select(&body, "db", "t").unwrap() else {
+            panic!("expected a SELECT");
+        };
+        let clause = search.expect("the search clause must survive");
+        assert_eq!(clause.matches.len(), 2, "two matches, not three");
+        assert_eq!(clause.fusion.as_deref(), Some("rrf"));
+        assert_eq!(clause.fusion_params.as_deref(), Some("topn=2"));
+        assert_eq!(clause.fusions, [("rrf".to_string(), "topn=2".to_string())]);
+    }
+
+    /// `output: ["_row_id"]` is answered as `ROW_ID`, like the reference.
+    ///
+    /// The reference rewrites the four REST pseudo-columns to their function
+    /// spelling before planning (`https://.../http_search_impl.cpp:656`), and
+    /// the result column carries the **function's** name. Treating `_row_id` as
+    /// a plain column made REST answer `_row_id` where Thrift answers `ROW_ID`
+    /// for the same query.
+    #[test]
+    fn the_rest_row_id_output_is_planned_as_the_row_id_function() {
+        let body = parse_json(r#"{"output":["_row_id","c1"]}"#).unwrap();
+        let Statement::Select { items, .. } = docs_select(&body, "db", "t").unwrap() else {
+            panic!("expected a SELECT");
+        };
+        let first = format!("{:?}", items[0]);
+        assert!(
+            first.contains("row_id") && !first.contains("_row_id"),
+            "the projection must be the function, got {first}"
+        );
+        // The other three keep their mapping.
+        for (alias, func) in [
+            ("_score", "score"),
+            ("_distance", "distance"),
+            ("_similarity", "similarity"),
+        ] {
+            let body = parse_json(&format!(r#"{{"output":["{alias}"]}}"#)).unwrap();
+            let Statement::Select { items, .. } = docs_select(&body, "db", "t").unwrap() else {
+                panic!("expected a SELECT");
+            };
+            let text = format!("{:?}", items[0]);
+            assert!(text.contains(func), "{alias} -> {text}");
+        }
+    }
+
+    /// A fusion `params` value that is not a key/value set is rejected.
+    ///
+    /// The executor reads only `key=value` tokens and silently skips anything
+    /// else, so a scalar `params` (or an array) used to run the query with
+    /// default fusion settings and answer rows. The REST layer has to refuse it,
+    /// as it refuses every other malformed search field.
+    #[test]
+    fn a_non_object_fusion_params_is_rejected() {
+        for bad in ["7", "[1,2]", "true"] {
+            let body = parse_json(&format!(
+                r#"{{"search":[
+                     {{"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3}},
+                     {{"match_method":"text","fields":"c2","matching_text":"x","topn":4}},
+                     {{"fusion_method":"rrf","topn":2,"params":{bad}}}
+                   ]}}"#
+            ))
+            .unwrap();
+            assert!(
+                docs_select(&body, "db", "t").is_err(),
+                "params = {bad} must be rejected"
+            );
+        }
+        // An object and an empty object are both fine.
+        let body = parse_json(
+            r#"{"search":[
+                 {"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3},
+                 {"match_method":"text","fields":"c2","matching_text":"x","topn":4},
+                 {"fusion_method":"weighted_sum","topn":2,"params":{"weights":"0.6,0.4"}}
+               ]}"#,
+        )
+        .unwrap();
+        let Statement::Select { search, .. } = docs_select(&body, "db", "t").unwrap() else {
+            panic!("expected a SELECT");
+        };
+        let clause = search.expect("search clause");
+        assert!(
+            clause
+                .fusion_params
+                .as_deref()
+                .unwrap_or_default()
+                .contains("weights=0.6,0.4"),
+            "{:?}",
+            clause.fusion_params
+        );
+    }
+
+    /// Two matches without a fusion are ambiguous; the reference rejects the
+    /// request instead of picking a default (`search_expr.cpp:70-77`).
+    #[test]
+    fn two_matches_without_fusion_are_rejected() {
+        let body = parse_json(
+            r#"{"search":[
+                 {"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3},
+                 {"match_method":"text","fields":"c2","matching_text":"x","topn":4}
+               ]}"#,
+        )
+        .unwrap();
+        let err = docs_select(&body, "db", "t").expect_err("must be rejected");
+        // `err_response` answers HTTP 500 and puts the engine code in the body.
+        assert!(
+            err.1.contains("\"error_code\":3075"),
+            "unexpected error body: {}",
+            err.1
+        );
+    }
 
     /// A standalone node, the same registry `Server::bind` installs.
     fn leader() -> PeerManager {
@@ -4593,6 +4934,103 @@ mod tests {
         );
         assert!(b.contains("\"row_count\":\"1\""), "{b}");
         assert!(b.contains("\"size\":\""), "{b}");
+    }
+
+    /// A REST export must honour the `columns` projection the SDK sends: the
+    /// Thrift `Export` path forwards the same list as a `COLUMNS` option, but
+    /// the REST route used to ignore the field and write every column.
+    /// The GUI's Indexes page renders `index_type` and `index_column_names`
+    /// from the list route; the route used to answer only `index_name`.
+    #[tokio::test]
+    async fn rest_index_list_reports_type_and_columns() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let peer = leader();
+        engine
+            .execute(
+                "CREATE TABLE idx (c1 INT, c2 VARCHAR); \
+                 CREATE INDEX idx_c1 ON idx (c1) USING SECONDARY;",
+            )
+            .await
+            .unwrap();
+
+        let (status, body) = route(
+            &engine,
+            &peer,
+            "GET",
+            "/databases/default_db/tables/idx/indexes",
+            "",
+        )
+        .await;
+        assert_eq!(status, 200, "{body}");
+        assert!(body.contains("\"index_name\":\"idx_c1\""), "{body}");
+        assert!(body.contains("\"index_type\":\"SECONDARY\""), "{body}");
+        assert!(body.contains("\"index_column_names\":\"c1\""), "{body}");
+    }
+
+    #[tokio::test]
+    async fn rest_export_honours_the_columns_projection() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let peer = leader();
+        engine
+            .execute(
+                "CREATE TABLE proj (a INT, b INT, c INT); \
+                 INSERT INTO proj VALUES (1, 2, 3), (4, 5, 6);",
+            )
+            .await
+            .unwrap();
+
+        let path = dir.path().join("subset.csv");
+        let body = format!(
+            "{{\"file_path\":\"{}\",\"file_type\":\"csv\",\"columns\":[\"a\",\"c\"]}}",
+            path.display()
+        );
+        let (status, text) = route(
+            &engine,
+            &peer,
+            "GET",
+            "/databases/default_db/table/proj",
+            &body,
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        let written = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            written.lines().collect::<Vec<_>>(),
+            vec!["1,3", "4,6"],
+            "the projection was ignored: {written}"
+        );
+
+        // Without the field every column is exported, as before.
+        let all = dir.path().join("all.csv");
+        let body = format!(
+            "{{\"file_path\":\"{}\",\"file_type\":\"csv\"}}",
+            all.display()
+        );
+        let (status, text) = route(
+            &engine,
+            &peer,
+            "GET",
+            "/databases/default_db/table/proj",
+            &body,
+        )
+        .await;
+        assert_eq!(status, 200, "{text}");
+        let written = std::fs::read_to_string(&all).unwrap();
+        assert_eq!(
+            written.lines().collect::<Vec<_>>(),
+            vec!["1,2,3", "4,5,6"],
+            "{written}"
+        );
     }
 
     #[tokio::test]

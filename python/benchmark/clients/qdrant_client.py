@@ -98,7 +98,7 @@ class QdrantClient(BaseClient):
         if not os.path.exists(dataset_path):
             self.download_data(self.data["data_link"], dataset_path)
         vector_name = self.data["vector_name"]
-        batch_size = self.data["insert_batch_size"]
+        batch_size = int(self.data.get("insert_batch_size", 8192))
         total_time = 0
         _, ext = os.path.splitext(dataset_path)
         if ext == ".json":

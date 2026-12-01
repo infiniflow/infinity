@@ -959,10 +959,8 @@ impl BlockColumns for [RawBlockColumn] {
 /// Files are created in the C++ order: every column's `{id}.col` (followed by
 /// its `col_{id}_out` when present), and the `version` file **last**.
 ///
-/// Every file is fsynced as it is written, like the reference's
-/// `FileWorker::WriteToFile` (`src/storage/buffer/file_worker/file_worker_impl.cpp:167`):
-/// a block a checkpoint published must survive a power loss on its own, not
-/// only through the page cache.
+/// Files are published by rename. The checkpoint syncs the filesystem before
+/// advancing its durable WAL position.
 pub fn write_block(
     root: &Path,
     id: BlockId,
@@ -972,28 +970,25 @@ pub fn write_block(
     write_block_synced(root, id, columns, version, true)
 }
 
-/// [`write_block`] with control over the file sync.
-///
-/// `sync = false` is for a block an import's own commit writes: the reference
-/// keeps those in memory (its `IMPORT_V2` frame carries the extent, not the
-/// rows) and the checkpoint that follows is what fsyncs them.
+/// Writes a block, optionally publishing its version and outlines through
+/// the chunk store. Import staging writes those files directly.
 pub fn write_block_synced(
     root: &Path,
     id: BlockId,
     columns: &[BlockColumn],
     version: &BlockVersionFile,
-    sync: bool,
+    use_chunk_store: bool,
 ) -> std::io::Result<PathBuf> {
     let dir = root.join(block_dir(id.db_id, id.table_id, id.segment_id, id.block_id));
     std::fs::create_dir_all(&dir)?;
     for col in columns {
-        write_block_column_synced(root, id, col, sync)?;
+        write_block_column_synced(root, id, col, use_chunk_store)?;
     }
     let version_bytes = version.encode();
-    if sync {
+    if use_chunk_store {
         write_synced(&dir.join(VERSION_FILE), &version_bytes)?;
     } else {
-        write_parts_no_sync(&dir.join(VERSION_FILE), &[&version_bytes])?;
+        publish_parts(&dir.join(VERSION_FILE), &[&version_bytes])?;
     }
     Ok(dir)
 }
@@ -1010,12 +1005,12 @@ pub fn write_block_column(root: &Path, id: BlockId, col: &BlockColumn) -> std::i
     write_block_column_synced(root, id, col, true)
 }
 
-/// [`write_block_column`] with control over the file sync.
+/// Writes a column, optionally publishing its outline through the chunk store.
 pub fn write_block_column_synced(
     root: &Path,
     id: BlockId,
     col: &BlockColumn,
-    sync: bool,
+    use_chunk_store: bool,
 ) -> std::io::Result<PathBuf> {
     let dir = root.join(block_dir(id.db_id, id.table_id, id.segment_id, id.block_id));
     std::fs::create_dir_all(&dir)?;
@@ -1030,18 +1025,14 @@ pub fn write_block_column_synced(
         &0u64.to_le_bytes()[..],
     ];
     let target = dir.join(column_file(col.column_id));
-    if sync {
-        write_synced_parts(&target, &parts)?;
-    } else {
-        write_parts_no_sync(&target, &parts)?;
-    }
+    publish_parts(&target, &parts)?;
     if !col.outline.is_empty() {
         // The outline file is raw: no header, no trailer.
         let target = dir.join(column_outline_file(col.column_id));
-        if sync {
+        if use_chunk_store {
             write_synced(&target, &col.outline)?;
         } else {
-            write_parts_no_sync(&target, &[&col.outline])?;
+            publish_parts(&target, &[&col.outline])?;
         }
     }
     Ok(dir)
@@ -1057,25 +1048,6 @@ pub fn write_block_column_synced(
 /// this is exactly the old behaviour.
 pub fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     crate::chunk_store::chunk_store().write(path, bytes)
-}
-
-/// [`write_synced`] for a file assembled from several slices, with no
-/// intermediate `Vec`.
-pub fn write_synced_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
-    write_parts(path, parts, false)
-}
-
-/// [`write_synced_parts`] without the `fsync`.
-///
-/// A block written by an import's own commit is **not** what a restart relies
-/// on: the reference's `WalCmdImportV2` carries only the segment extent, and
-/// the reference leaves the block in its buffer object rather than on disk
-/// (measured: a completed C++ `COPY` of 8.4 M rows leaves no `*.col` file at
-/// all). The checkpoint that follows is what fsyncs. Writing these files
-/// without the sync costs 5.4 s less on an 8 M-row import and matches the
-/// reference's durability exactly - no more, no less.
-pub fn write_parts_no_sync(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
-    write_parts(path, parts, false)
 }
 
 /// `VirtualStore::Open` + `Append` + atomic rename: write the file to a
@@ -1103,7 +1075,7 @@ pub fn write_parts_no_sync(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> 
 /// SIGBUS inside `MappedBlock::column` while a client's `ADD COLUMN` rewrite
 /// truncated `blk_0/0.col`).
 pub fn write_synced_direct(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_parts(path, &[bytes], false)
+    publish_parts(path, &[bytes])
 }
 
 /// [`write_synced_direct`] for bytes that are **produced while they are
@@ -1166,7 +1138,14 @@ impl<W: std::io::Write> std::io::Write for ByteCount<W> {
     }
 }
 
-fn write_parts(path: &Path, parts: &[&[u8]], sync: bool) -> std::io::Result<()> {
+/// Publishes `parts` as one file: a sibling temp file and an atomic rename.
+///
+/// **No `fsync`**, by design: durability for these files is enforced in batch
+/// by `WalManager::sync_dir_fs` before a checkpoint or compaction advances
+/// `synced`. The parameter that used to select a per-file sync everywhere was
+/// always passed `false`, so the branch was dead and the callers' names
+/// (`write_synced_*`) promised something the code never did.
+pub fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -1181,22 +1160,7 @@ fn write_parts(path: &Path, parts: &[&[u8]], sync: bool) -> std::io::Result<()> 
         for part in parts {
             file.write_all(part)?;
         }
-        if sync {
-            // The bytes have to reach the disk before the rename publishes
-            // them: a rename is only ordered against data that is already
-            // durable.
-            file.sync_all()?;
-        }
         std::fs::rename(&tmp, path)?;
-        if sync {
-            // The rename itself is a directory update, and it is what the
-            // readers discover. Without this fsync a power cut can leave the
-            // old entry (or no entry) pointing at a file whose contents are on
-            // the disk, which is how a "complete" chunk disappears or a
-            // half-published one survives. The no-sync path skips both: its
-            // durability comes from the checkpoint that follows.
-            sync_parent(path)?;
-        }
         Ok(())
     };
     let out = write();
@@ -1676,28 +1640,30 @@ pub fn read_embedding_element(bytes: &[u8], element_type: i32) -> Option<f64> {
     })
 }
 
-/// IEEE-754 binary16 bits back to `f32`.
 fn f16_bits_to_f32(half: u16) -> f32 {
+    // Standard binary16 -> binary32 widening. Subnormals are renormalised by
+    // shifting the implicit one into bit 10, which lowers the target exponent
+    // by one per shift; treating them as `mant << 13` (the old form) left the
+    // value off by a factor of two.
     let sign = u32::from(half & 0x8000) << 16;
-    let exp = (half >> 10) & 0x1f;
+    let exp = u32::from((half >> 10) & 0x1f);
     let mant = u32::from(half & 0x03ff);
     let bits = if exp == 0 {
         if mant == 0 {
             sign
         } else {
-            // Subnormal: normalise into a f32 exponent.
-            let mut e = -1i32;
+            let mut e = 127 - 15 + 1;
             let mut m = mant;
             while m & 0x400 == 0 {
                 m <<= 1;
                 e -= 1;
             }
-            sign | (((127 - 15 + e + 1) as u32) << 23) | ((m & 0x3ff) << 13)
+            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
         }
     } else if exp == 0x1f {
         sign | 0x7f80_0000 | (mant << 13)
     } else {
-        sign | ((u32::from(exp) + 127 - 15) << 23) | (mant << 13)
+        sign | ((exp + 127 - 15) << 23) | (mant << 13)
     };
     f32::from_bits(bits)
 }
@@ -2334,6 +2300,28 @@ mod tests {
                 BlockVersionFile::decode_mapped(&bytes, backing).is_err(),
                 "a short delete section must not decode"
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod f16_tests {
+        use super::f16_bits_to_f32;
+
+        /// Subnormals widen to the right value, and the ordinary cases still hold.
+        ///
+        /// `0x0001` is the smallest positive subnormal, 2^-24 = 5.9604645e-8; the
+        /// old form returned exactly half of that, and the WAL decoder returned 0.
+        #[test]
+        fn f16_subnormals_widen_correctly() {
+            assert_eq!(f16_bits_to_f32(0x0000), 0.0);
+            assert_eq!(f16_bits_to_f32(0x8000), -0.0);
+            assert!((f16_bits_to_f32(0x0001) - 5.9604645e-8).abs() < 1e-15);
+            assert!((f16_bits_to_f32(0x03ff) - 6.097555e-5).abs() < 1e-10);
+            // Normals, infinity and NaN.
+            assert_eq!(f16_bits_to_f32(0x3c00), 1.0);
+            assert_eq!(f16_bits_to_f32(0xc000), -2.0);
+            assert!(f16_bits_to_f32(0x7c00).is_infinite());
+            assert!(f16_bits_to_f32(0x7c01).is_nan());
         }
     }
 }

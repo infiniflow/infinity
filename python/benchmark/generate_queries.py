@@ -35,7 +35,12 @@ def load_terms(terms_path):
     return data
 
 
-def generate_query_txt(dataset_path, terms_path, query_path, query_cnt=100000):
+def generate_query_txt(
+    dataset_path, terms_path, query_path, query_cnt=100000, seed=20240601
+):
+    # Fixed seed: two runs over the same dataset must produce the same query
+    # set, otherwise a benchmark result cannot be reproduced.
+    random.seed(seed)
     if not os.path.exists(terms_path):
         generate_terms_txt(dataset_path, terms_path)
     terms = load_terms(terms_path)

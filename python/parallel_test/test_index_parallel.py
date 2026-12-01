@@ -597,9 +597,14 @@ class TestIndexParallel(TestSdk):
                             "sparse_col": sparse_vec,
                         }
                     ]
-                    table_obj.insert(value)
-
+                    # Insert and register under one lock: a reader that
+                    # validates a committed row checks the id against this map,
+                    # so a row that is visible before its id is registered looks
+                    # like corruption. (The engine has already acknowledged the
+                    # insert when `insert` returns, so the row can be read from
+                    # another thread during this window.)
                     with written_data["lock"]:
+                        table_obj.insert(value)
                         written_data[row_id] = {
                             "text": text_val,
                             "category": category,
@@ -618,6 +623,25 @@ class TestIndexParallel(TestSdk):
 
             connection_pool.release_conn(infinity_obj)
             print(f"thread {thread_id}: write worker done, inserted {local_count} rows")
+
+        def check_search_result(label, res, columns):
+            """A search that returns nothing is a failure, and so is a
+            missing column.
+
+            The table always holds at least the initial rows, so an empty
+            result means the index answered wrongly - but the counter used to
+            be incremented before the result was looked at, so an empty or
+            malformed response still counted as a successful read.
+            """
+            if res is None:
+                raise AssertionError(f"{label}: query returned None")
+            missing = [c for c in columns if c not in res.columns]
+            if missing:
+                raise AssertionError(
+                    f"{label}: result is missing columns {missing}, has {list(res.columns)}"
+                )
+            if len(res) == 0:
+                raise AssertionError(f"{label}: query returned no rows")
 
         def read_worker_fulltext(
             connection_pool: ConnectionPool,
@@ -641,7 +665,7 @@ class TestIndexParallel(TestSdk):
                         .match_text("text", "test", 5)
                         .to_pl()
                     )
-                    local_count += 1
+                    check_search_result("FullText", res, ("id", "text"))
 
                     if time.time() - last_validation_time >= 3:
                         if res is not None and len(res) > 0:
@@ -655,8 +679,20 @@ class TestIndexParallel(TestSdk):
                                             "FullText validation failed"
                                         )
                         last_validation_time = time.time()
-                except Exception:
-                    pass
+                    local_count += 1
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
+                except Exception as e:
+                    # A read that raised is a failed read: the table is not
+                    # dropped until every worker has joined, so there is no
+                    # benign exception on this path.
+                    with written_data["lock"]:
+                        validation_errors.append(
+                            f"thread {thread_id}: query raised {type(e).__name__}: {e}"
+                        )
                 time.sleep(0.1)
 
             with read_count.get_lock():
@@ -687,7 +723,7 @@ class TestIndexParallel(TestSdk):
                         .match_dense("vector_col", [0.5] * 4, "float", "l2", 5)
                         .to_pl()
                     )
-                    local_count += 1
+                    check_search_result("Hnsw", res, ("id", "vector_col"))
 
                     if time.time() - last_validation_time >= 3:
                         if res is not None and len(res) > 0:
@@ -707,8 +743,20 @@ class TestIndexParallel(TestSdk):
                                                 "Hnsw validation failed"
                                             )
                         last_validation_time = time.time()
-                except Exception:
-                    pass
+                    local_count += 1
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
+                except Exception as e:
+                    # A read that raised is a failed read: the table is not
+                    # dropped until every worker has joined, so there is no
+                    # benign exception on this path.
+                    with written_data["lock"]:
+                        validation_errors.append(
+                            f"thread {thread_id}: query raised {type(e).__name__}: {e}"
+                        )
                 time.sleep(0.1)
 
             with read_count.get_lock():
@@ -735,7 +783,7 @@ class TestIndexParallel(TestSdk):
             while time.time() < end_time:
                 try:
                     res, _ = table_obj.output(["id"]).filter("id > 0").to_pl()
-                    local_count += 1
+                    check_search_result("Secondary High", res, ("id",))
 
                     if time.time() - last_validation_time >= 3:
                         if res is not None and len(res) > 0:
@@ -746,8 +794,20 @@ class TestIndexParallel(TestSdk):
                                         "Secondary High validation failed"
                                     )
                         last_validation_time = time.time()
-                except Exception:
-                    pass
+                    local_count += 1
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
+                except Exception as e:
+                    # A read that raised is a failed read: the table is not
+                    # dropped until every worker has joined, so there is no
+                    # benign exception on this path.
+                    with written_data["lock"]:
+                        validation_errors.append(
+                            f"thread {thread_id}: query raised {type(e).__name__}: {e}"
+                        )
                 time.sleep(0.1)
 
             with read_count.get_lock():
@@ -780,7 +840,7 @@ class TestIndexParallel(TestSdk):
                         .filter(f"category = '{cat}'")
                         .to_pl()
                     )
-                    local_count += 1
+                    check_search_result("Secondary Low", res, ("id", "category"))
 
                     if time.time() - last_validation_time >= 3:
                         if res is not None and len(res) > 0:
@@ -794,8 +854,20 @@ class TestIndexParallel(TestSdk):
                                             "Secondary Low validation failed"
                                         )
                         last_validation_time = time.time()
-                except Exception:
-                    pass
+                    local_count += 1
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
+                except Exception as e:
+                    # A read that raised is a failed read: the table is not
+                    # dropped until every worker has joined, so there is no
+                    # benign exception on this path.
+                    with written_data["lock"]:
+                        validation_errors.append(
+                            f"thread {thread_id}: query raised {type(e).__name__}: {e}"
+                        )
                 time.sleep(0.1)
 
             with read_count.get_lock():
@@ -827,7 +899,7 @@ class TestIndexParallel(TestSdk):
                         .match_dense("multi_vector_col", query_vec, "float", "l2", 5)
                         .to_pl()
                     )
-                    local_count += 1
+                    check_search_result("Hnsw MV", res, ("id", "multi_vector_col"))
 
                     if time.time() - last_validation_time >= 3:
                         if res is not None and len(res) > 0:
@@ -840,8 +912,20 @@ class TestIndexParallel(TestSdk):
                                             "Hnsw MV validation failed"
                                         )
                         last_validation_time = time.time()
-                except Exception:
-                    pass
+                    local_count += 1
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
+                except Exception as e:
+                    # A read that raised is a failed read: the table is not
+                    # dropped until every worker has joined, so there is no
+                    # benign exception on this path.
+                    with written_data["lock"]:
+                        validation_errors.append(
+                            f"thread {thread_id}: query raised {type(e).__name__}: {e}"
+                        )
                 time.sleep(0.1)
 
             with read_count.get_lock():
@@ -876,7 +960,7 @@ class TestIndexParallel(TestSdk):
                         .match_sparse("sparse_col", query_sparse, "ip", 5)
                         .to_pl()
                     )
-                    local_count += 1
+                    check_search_result("Sparse", res, ("id", "sparse_col"))
 
                     if time.time() - last_validation_time >= 3:
                         if res is not None and len(res) > 0:
@@ -892,8 +976,20 @@ class TestIndexParallel(TestSdk):
                                             "Sparse validation failed: empty sparse_col"
                                         )
                         last_validation_time = time.time()
-                except Exception:
-                    pass
+                    local_count += 1
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
+                except Exception as e:
+                    # A read that raised is a failed read: the table is not
+                    # dropped until every worker has joined, so there is no
+                    # benign exception on this path.
+                    with written_data["lock"]:
+                        validation_errors.append(
+                            f"thread {thread_id}: query raised {type(e).__name__}: {e}"
+                        )
                 time.sleep(0.1)
 
             with read_count.get_lock():
@@ -926,7 +1022,7 @@ class TestIndexParallel(TestSdk):
                         .match_tensor("tensor_col", query_mv, "float", 5)
                         .to_pl()
                     )
-                    local_count += 1
+                    check_search_result("EMVB", res, ("id", "tensor_col"))
 
                     if time.time() - last_validation_time >= 3:
                         if res is not None and len(res) > 0:
@@ -939,8 +1035,20 @@ class TestIndexParallel(TestSdk):
                                             "EMVB validation failed: empty tensor_col"
                                         )
                         last_validation_time = time.time()
-                except Exception:
-                    pass
+                    local_count += 1
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
+                except Exception as e:
+                    # A read that raised is a failed read: the table is not
+                    # dropped until every worker has joined, so there is no
+                    # benign exception on this path.
+                    with written_data["lock"]:
+                        validation_errors.append(
+                            f"thread {thread_id}: query raised {type(e).__name__}: {e}"
+                        )
                 time.sleep(0.1)
 
             with read_count.get_lock():
@@ -973,7 +1081,7 @@ class TestIndexParallel(TestSdk):
                         .fusion(method="rrf", topn=5)
                         .to_pl()
                     )
-                    local_count += 1
+                    check_search_result("Fusion RRF", res, ("id", "text", "vector_col"))
 
                     if time.time() - last_validation_time >= 3:
                         if res is not None and len(res) > 0:
@@ -998,8 +1106,20 @@ class TestIndexParallel(TestSdk):
                                                 "Fusion RRF vector mismatch"
                                             )
                         last_validation_time = time.time()
-                except Exception:
-                    pass
+                    local_count += 1
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
+                except Exception as e:
+                    # A read that raised is a failed read: the table is not
+                    # dropped until every worker has joined, so there is no
+                    # benign exception on this path.
+                    with written_data["lock"]:
+                        validation_errors.append(
+                            f"thread {thread_id}: query raised {type(e).__name__}: {e}"
+                        )
                 time.sleep(0.1)
 
             with read_count.get_lock():
@@ -1034,7 +1154,9 @@ class TestIndexParallel(TestSdk):
                         .fusion(method="rrf", topn=5)
                         .to_pl()
                     )
-                    local_count += 1
+                    check_search_result(
+                        "Fusion MV RRF", res, ("id", "vector_col", "multi_vector_col")
+                    )
 
                     if time.time() - last_validation_time >= 3:
                         if res is not None and len(res) > 0:
@@ -1060,8 +1182,20 @@ class TestIndexParallel(TestSdk):
                                             "Fusion MV RRF empty multivector"
                                         )
                         last_validation_time = time.time()
-                except Exception:
-                    pass
+                    local_count += 1
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
+                except Exception as e:
+                    # A read that raised is a failed read: the table is not
+                    # dropped until every worker has joined, so there is no
+                    # benign exception on this path.
+                    with written_data["lock"]:
+                        validation_errors.append(
+                            f"thread {thread_id}: query raised {type(e).__name__}: {e}"
+                        )
                 time.sleep(0.1)
 
             with read_count.get_lock():
@@ -1098,7 +1232,9 @@ class TestIndexParallel(TestSdk):
                         )
                         .to_pl()
                     )
-                    local_count += 1
+                    check_search_result(
+                        "Fusion weighted_sum", res, ("id", "text", "vector_col")
+                    )
 
                     if time.time() - last_validation_time >= 3:
                         if res is not None and len(res) > 0:
@@ -1123,8 +1259,20 @@ class TestIndexParallel(TestSdk):
                                                 "Fusion weighted_sum vector mismatch"
                                             )
                         last_validation_time = time.time()
-                except Exception:
-                    pass
+                    local_count += 1
+                except AssertionError as e:
+                    # a mismatch between what was written and what a query
+                    # returned is a real defect: keep it for the final check
+                    with written_data["lock"]:
+                        validation_errors.append(f"thread {thread_id}: {e}")
+                except Exception as e:
+                    # A read that raised is a failed read: the table is not
+                    # dropped until every worker has joined, so there is no
+                    # benign exception on this path.
+                    with written_data["lock"]:
+                        validation_errors.append(
+                            f"thread {thread_id}: query raised {type(e).__name__}: {e}"
+                        )
                 time.sleep(0.1)
 
             with read_count.get_lock():
@@ -1258,7 +1406,11 @@ class TestIndexParallel(TestSdk):
             tensor_data = [[random.random() for _ in range(4)] for _ in range(3)]
             initial_data.append(
                 {
-                    "id": i,
+                    # the initial rows must not take ids the write workers will
+                    # use (thread_id * 10000 + local_count starts at 0), or two
+                    # rows share an id and the readback check compares one row's
+                    # value with another's
+                    "id": 900000 + i,
                     "text": f"test_{i}",
                     "category": categories[i % len(categories)],
                     "vector_col": vec,
@@ -1281,7 +1433,7 @@ class TestIndexParallel(TestSdk):
 
         # Add initial data to written_data
         for i in range(10):
-            written_data[i] = {
+            written_data[900000 + i] = {
                 "text": f"test_{i}",
                 "category": categories[i % len(categories)],
                 "vector": initial_data[i]["vector_col"],
@@ -1511,6 +1663,9 @@ class TestIndexParallel(TestSdk):
         )
 
         print("Verify: all indexes exist and read operations succeeded")
+        assert not validation_errors, (
+            f"{len(validation_errors)} validation failures: {validation_errors[:5]}"
+        )
 
         # Clean up
         res = db_obj.drop_table(table_name, ConflictType.Error)

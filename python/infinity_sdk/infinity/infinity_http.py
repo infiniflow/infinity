@@ -3,7 +3,6 @@ import logging
 import re
 import time
 from collections import namedtuple
-from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -167,16 +166,37 @@ class http_network_util:
             return response
         return self.request_inner(url, method, header, data)
 
+    @staticmethod
+    def _jsonable(value):
+        """Turn numpy scalars and arrays into what `json` accepts.
+
+        A document or a query vector is often built from numpy values
+        (`np.float32`, `np.int64`, `np.ndarray`), and the standard encoder
+        rejects them: `TypeError: Object of type float32 is not JSON
+        serializable`. Plain Python containers and scalars pass through
+        untouched, so nothing that used to work changes shape.
+        """
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, dict):
+            return {k: http_network_util._jsonable(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [http_network_util._jsonable(v) for v in value]
+        return value
+
     def request_inner(self, url, method, header={}, data={}):
+        payload = self._jsonable(data)
         match method:
             case "get":
-                response = requests.get(url, headers=header, json=data)
+                response = requests.get(url, headers=header, json=payload)
             case "post":
-                response = requests.post(url, headers=header, json=data)
+                response = requests.post(url, headers=header, json=payload)
             case "put":
-                response = requests.put(url, headers=header, json=data)
+                response = requests.put(url, headers=header, json=payload)
             case "delete":
-                response = requests.delete(url, headers=header, json=data)
+                response = requests.delete(url, headers=header, json=payload)
         return response
 
     def raise_exception(self, resp, expect={}):
@@ -605,18 +625,27 @@ class database_http:
         return convert_to_show_table_result(r.json())
 
     def get_all_tables(self):
+        """Table **names** of this database, in the server's order.
+
+        The wire element is an object (`{"name": …, "table_name": …}`);
+        every caller here treats the result as names - `name.startswith(…)`,
+        `get_table(name)`, `drop_table(name)` - so return the name, not the
+        object.
+        """
         url = f"databases/{self.database_name}/tables"
         h = self.net.set_up_header(["accept"])
         r = self.net.request(url, "get", h)
-        # return all db names
-        ret = []
         r_json = r.json()
-        if r_json.get("tables", None) is None:
-            return ret
-        table_list = (r_json)["tables"]
+        table_list = r_json.get("tables") or []
+        names = []
         for item in table_list:
-            ret.append(item)
-        return ret
+            if isinstance(item, str):
+                names.append(item)
+                continue
+            name = item.get("table_name") or item.get("name")
+            if name:
+                names.append(name)
+        return names
 
     def get_table(self, table_name):
         check_valid_name(table_name)
@@ -1474,8 +1503,26 @@ class table_http_result:
         return pa.Table.from_pandas(dataframe), extra_result
 
 
-@dataclass
 class database_result:
+    _FIELDS = (
+        "db_names",
+        "database_name",
+        "error_code",
+        "columns",
+        "index_names",
+        "node_name",
+        "node_role",
+        "node_status",
+        "index_type",
+        "index_comment",
+        "deleted_rows",
+        "data",
+        "nodes",
+        "error_msg",
+        "snapshots",
+        "config_value",
+    )
+
     def __init__(
         self,
         list=[],
@@ -1511,6 +1558,21 @@ class database_result:
         self.error_msg = error_msg
         self.snapshots = snapshots
         self.config_value = config_value
+
+    def __eq__(self, other):
+        if not isinstance(other, database_result):
+            return NotImplemented
+        return all(getattr(self, name) == getattr(other, name) for name in self._FIELDS)
+
+    def __ne__(self, other):
+        result = self.__eq__(other)
+        if result is NotImplemented:
+            return result
+        return not result
+
+    def __repr__(self):
+        inner = ", ".join(f"{name}={getattr(self, name)!r}" for name in self._FIELDS)
+        return f"database_result({inner})"
 
 
 list_tables_result = namedtuple(

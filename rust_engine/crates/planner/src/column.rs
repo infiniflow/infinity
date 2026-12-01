@@ -153,6 +153,11 @@ fn max_position(plan: &LogicalPlan) -> Option<usize> {
     }
     fn walk(plan: &LogicalPlan, max: &mut Option<usize>) {
         match plan {
+            LogicalPlan::CrossProduct { .. } => {
+                if let Some(last) = output_width(plan).checked_sub(1) {
+                    *max = Some(max.map_or(last, |m| m.max(last)));
+                }
+            }
             LogicalPlan::Values { columns, .. } => {
                 if !columns.is_empty() {
                     *max = Some(max.map_or(columns.len() - 1, |m| m.max(columns.len() - 1)));
@@ -223,6 +228,27 @@ fn prune_node(
     prune_projections: bool,
 ) -> Result<(LogicalPlan, ColumnMap)> {
     match plan {
+        LogicalPlan::CrossProduct { tables } => {
+            let width = tables.iter().map(|(_, cols)| cols.len()).sum();
+            let mut offset = 0;
+            let tables = tables
+                .into_iter()
+                .map(|(name, columns)| {
+                    let base = offset;
+                    offset += columns.len();
+                    let kept = columns
+                        .into_iter()
+                        .enumerate()
+                        .filter_map(|(i, c)| required.contains(&(base + i)).then_some(c))
+                        .collect();
+                    (name, kept)
+                })
+                .collect();
+            Ok((
+                LogicalPlan::CrossProduct { tables },
+                map_for(&indices(required), width),
+            ))
+        }
         LogicalPlan::Values { columns, rows } => {
             let keep = indices(required);
             let kept_columns = keep.iter().map(|i| columns[*i].clone()).collect();
@@ -562,7 +588,7 @@ fn remap_plan(plan: LogicalPlan, map: &[Option<usize>]) -> Result<LogicalPlan> {
     Ok(match plan {
         LogicalPlan::Values { columns, rows } => LogicalPlan::Values { columns, rows },
         LogicalPlan::Scan { table, columns } => LogicalPlan::Scan { table, columns },
-        plan @ LogicalPlan::IndexScan { .. } => plan,
+        plan @ (LogicalPlan::IndexScan { .. } | LogicalPlan::CrossProduct { .. }) => plan,
         LogicalPlan::Projection {
             input,
             exprs,
@@ -787,6 +813,20 @@ fn collect_loads(plan: &LogicalPlan, required: &BTreeSet<usize>, out: &mut Vec<S
             collect_loads(left, &left_req, out);
             collect_loads(right, &right_req, out);
         }
+        LogicalPlan::CrossProduct { tables } => {
+            let mut base = 0;
+            for (table, columns) in tables {
+                let column_indices: Vec<_> = (0..columns.len())
+                    .filter(|i| required.contains(&(base + i)))
+                    .collect();
+                out.push(ScanLoad {
+                    table: table.clone(),
+                    columns: column_indices.iter().map(|i| columns[*i].clone()).collect(),
+                    column_indices,
+                });
+                base += columns.len();
+            }
+        }
         LogicalPlan::Values { .. } => {}
     }
 }
@@ -849,6 +889,7 @@ mod tests {
             &[],
             None,
             None,
+            false,
         )
         .unwrap();
         let pruned = ColumnPruner::prune(plan).unwrap();

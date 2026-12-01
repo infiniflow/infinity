@@ -92,12 +92,12 @@ try:
     )
 
     # Drop my_table if it already exists
-    db_instance.drop_table("my_table", infinity.common.ConflictType.Ignore)
+    db_instance.drop_table("example_my_table", infinity.common.ConflictType.Ignore)
 
-    # Create a table named "my_table"
+    # Create a table named "example_my_table"
     # "CREATE TABLE my_table (c1 INT, c2 MULTIVECTOR(FLOAT, 4))"
     table_instance = db_instance.create_table(
-        "my_table",
+        "example_my_table",
         {
             "c1": {"type": "integer"},
             "c2": {"type": "multivector,4,float"},
@@ -139,7 +139,11 @@ try:
         infinity.common.ConflictType.Error,
     )
     if args.crabitq:
-        table_instance.optimize("index1", {"compress_to_rabitq": "true"})
+        # `RemoteTable.optimize()` takes no arguments and sends no per-index
+        # option, so it did not compress anything. `compress_to_rabitq` is an
+        # `ALTER INDEX` option (`HnswUtil::ParseOptimizeOptions`), and
+        # `alter_index` is the SDK call that carries it.
+        table_instance.alter_index("index1", {"compress_to_rabitq": ""})
 
     # Search with hnsw index
     hnsw_res, extra_result = (
@@ -150,8 +154,19 @@ try:
     print("HNSW result:")
     print(hnsw_res)
 
-    # Compare HNSW result with brute force result
-    pl_assert_frame_equal(brute_force_res, hnsw_res)
+    # Compare HNSW result with brute force result. HNSW is approximate, so an
+    # exact frame comparison is wrong: a correct index may return the same
+    # neighbours in a different order, or miss a near-tie. Compare recall over
+    # the row ids instead, at the 60% bar the repository's own index tests use.
+    brute_ids = set(brute_force_res["c1"].to_list())
+    hnsw_ids = set(hnsw_res["c1"].to_list())
+    assert hnsw_ids, "HNSW returned no rows"
+    recall = len(brute_ids & hnsw_ids) / len(brute_ids)
+    print(f"recall: {recall:.2%}")
+    assert recall >= 0.6, (
+        f"HNSW recall {recall:.2%} is below the 60% bar "
+        f"(brute force: {sorted(brute_ids)}, hnsw: {sorted(hnsw_ids)})"
+    )
 
     infinity_instance.disconnect()
 

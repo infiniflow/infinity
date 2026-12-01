@@ -47,11 +47,13 @@ while true; do
         for pid in "${@:2}"; do
             if ps -p $pid > /dev/null; then
                 echo "Pid: $pid didn't terminate"
-                if [ -z $pid ]; then
+                if [ -z "$pid" ]; then
                     continue
                 fi
-                ppid=$(ps -o ppid= -p $pid)
-                kill -9 $ppid
+                # Kill the process we were asked to kill. This used to signal
+                # its *parent* (the shell or runner that started it), leaving
+                # the actual server alive and taking out the harness.
+                kill -9 "$pid"
             fi
         done
         exit 2  # Return a different value

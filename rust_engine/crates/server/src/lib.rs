@@ -396,10 +396,88 @@ fn remove_socket_owned_by(path: &std::path::Path, ino: Option<u64>) {
     }
 }
 
+/// One open session: the client's protocol version and when it last spoke.
+///
+/// The timestamp exists so a session whose client vanished without
+/// `Disconnect` can be reaped. `volo` runs each connection as a task and gives
+/// the handler no end-of-connection hook, so there is no other place to release
+/// the entry.
+#[derive(Clone, Copy, Debug)]
+pub struct LiveSession {
+    pub client_version: i64,
+    pub last_active_ms: u64,
+    /// RPCs currently running under this session.
+    ///
+    /// A reaper that looked only at `last_active_ms` could take a session away
+    /// from a client that was in the middle of one long statement: the
+    /// timestamp is written when an RPC **starts**, so an RPC running past
+    /// `SESSION_TTL_MS` looks exactly like a client that vanished, and the next
+    /// `Connect` reaped it while it was working - the follow-up call then got
+    /// `SessionNotFound`. A session with a request in flight is never idle by
+    /// definition.
+    pub in_flight: usize,
+}
+
+/// How long a session may stay silent before a new connection reaps it.
+///
+/// Generous: the reference's SDKs poll `SHOW` variables on a schedule, and a
+/// reaped session answers `SessionNotFound`, so the window has to be far longer
+/// than any client's idle gap.
+pub const SESSION_TTL_MS: u64 = 30 * 60 * 1000;
+
+/// Drops every session that has been silent past [`SESSION_TTL_MS`].
+///
+/// `volo` runs one task per connection and the handler gets no end-of-connection
+/// callback, so a client that vanishes without `Disconnect` would otherwise keep
+/// its entry — and the engine-side session — for the process's lifetime.
+///
+/// Returns the ids that were dropped: the server map and the engine's session
+/// map are two halves of one lifetime, so a caller has to release both. Leaving
+/// the engine's half behind kept `open_session`'s id reserved and the session's
+/// `db` binding alive for every client that ever connected.
+fn reap_idle_sessions(open: &mut HashMap<i64, LiveSession>, now: u64) -> Vec<i64> {
+    let before = open.len();
+    let mut dead = Vec::with_capacity(before);
+    open.retain(|id, live| {
+        let silent = now.saturating_sub(live.last_active_ms) >= SESSION_TTL_MS;
+        // Only a session with nothing running can have vanished: a request in
+        // flight is proof the client is still there.
+        let keep = !silent || live.in_flight > 0;
+        if !keep {
+            dead.push(*id);
+        }
+        keep
+    });
+    dead
+}
+
+/// Closes a session on **both** halves: the server's table and the engine's.
+///
+/// Every site that ends a session goes through here, so the two maps cannot
+/// disagree about which ids exist.
+fn release_session(
+    sessions: &std::sync::RwLock<HashMap<i64, LiveSession>>,
+    engine: Option<&Arc<Engine>>,
+    sid: i64,
+) {
+    sessions.write().unwrap().remove(&sid);
+    if let Some(eng) = engine {
+        eng.close_session(sid);
+    }
+}
+
+/// Milliseconds since the local epoch, saturating at 0.
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 /// A minimal TCP server that handles one `Connect` per connection.
 pub struct Server {
     listen: Listen,
-    sessions: Arc<RwLock<HashMap<i64, i64>>>,
+    sessions: Arc<RwLock<HashMap<i64, LiveSession>>>,
     next_session: Arc<AtomicI64>,
     engine: Option<Arc<Engine>>,
     /// The cluster state: this node's `NodeInfo`, the peer registry, the peer
@@ -699,7 +777,7 @@ async fn dispatch_arm(
     name: &str,
     mut reader: &[u8],
     engine: Option<Arc<Engine>>,
-    sessions: &RwLock<HashMap<i64, i64>>,
+    sessions: &RwLock<HashMap<i64, LiveSession>>,
     next_session: &AtomicI64,
     peer: &PeerManager,
     // Kept for symmetry with the session-scoped call site: the scope itself is
@@ -723,7 +801,33 @@ async fn dispatch_arm(
             };
             let resp = handshake(cv, sid);
             if resp.error_code == OK {
-                sessions.write().unwrap().insert(sid, cv);
+                let now = now_ms();
+                let reaped = {
+                    let mut open = sessions.write().unwrap();
+                    // A client that dropped without `Disconnect` leaves its
+                    // session behind; `volo` gives the handler no hook for the
+                    // connection's end. Reap the ones that have been silent past
+                    // the TTL here, so the table is bounded by *live* clients
+                    // rather than by every client that ever connected.
+                    let reaped = reap_idle_sessions(&mut open, now);
+                    open.insert(
+                        sid,
+                        LiveSession {
+                            client_version: cv,
+                            last_active_ms: now,
+                            in_flight: 0,
+                        },
+                    );
+                    reaped
+                };
+                // The engine's session map is the other half of the lifetime.
+                // Dropping only the server's entry left the engine holding the
+                // id and the session's database for every vanished client.
+                if let Some(eng) = engine.as_ref() {
+                    for dead in reaped {
+                        eng.close_session(dead);
+                    }
+                }
             }
             Ok(ArmResponse::Common(resp))
         }
@@ -732,12 +836,9 @@ async fn dispatch_arm(
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
                 read_common_args(&mut ip)?
             };
-            sessions.write().unwrap().remove(&sid);
-            if let Some(eng) = engine.as_ref() {
-                // A session that is already gone still answers OK: the
-                // reference's Disconnect is idempotent.
-                eng.close_session(sid);
-            }
+            // A session that is already gone still answers OK: the
+            // reference's Disconnect is idempotent.
+            release_session(sessions, engine.as_ref(), sid);
             let resp = CommonResponse {
                 error_code: OK,
                 error_msg: "OK".into(),
@@ -1249,7 +1350,8 @@ async fn dispatch_arm(
                                 columns[start + i] = n.clone();
                             }
                         }
-                        let types = declared_types(eng, &req.table_name, &columns);
+                        let types =
+                            declared_types(eng, &qualify(&req.db_name, &req.table_name), &columns);
                         select_response_from_batch(&columns, &types, &batch)
                     }),
                 _ => None,
@@ -1306,7 +1408,11 @@ async fn dispatch_arm(
                             }
                             let exec_elapsed = exec_started.elapsed();
                             let encode_started = std::time::Instant::now();
-                            let types = declared_types(eng, &req.table_name, &columns);
+                            let types = declared_types(
+                                eng,
+                                &qualify(&req.db_name, &req.table_name),
+                                &columns,
+                            );
                             // Scalar and text columns are packed from their own
                             // buffers; an embedding / tensor / sparse column has
                             // its own wire encoding, so that block takes the
@@ -1879,7 +1985,12 @@ async fn dispatch_arm(
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
                 read_table_args(&mut ip)?
             };
-            let _ = (sid, &db);
+            // The request names its database; the handler used to ignore it and
+            // resolve the bare table against the session's current database, so
+            // a request for another database answered that database's same-named
+            // table and still reported success.
+            let _ = sid;
+            let table = qualify(&db, &table);
             // Same reason as `ListDatabase`: the segment layer is a catalog
             // read.
             let rows = match engine {
@@ -1899,7 +2010,8 @@ async fn dispatch_arm(
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
                 read_block_args(&mut ip)?
             };
-            let _ = (sid, &db);
+            let _ = sid;
+            let table = qualify(&db, &table);
             // Same reason as `ListDatabase`.
             let rows = match engine {
                 Some(e) => {
@@ -2064,7 +2176,12 @@ async fn dispatch_arm(
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
                 read_string_request(&mut ip)?
             };
-            let table = fields.get(&2).cloned().unwrap_or_default();
+            // `ListIndexRequest { 1: db_name, 2: table_name, ... }`: the
+            // database has to name the table, or a bare name resolved against
+            // the session's database and listed another database's indexes for
+            // the same table name.
+            let db = fields.get(&1).cloned().unwrap_or_default();
+            let table = qualify(&db, &fields.get(&2).cloned().unwrap_or_default());
             // Same reason as `ListDatabase`: both branches walk the catalog
             // store, and an empty table walks all of it.
             let listed = match engine {
@@ -2452,20 +2569,19 @@ pub async fn run_create_table(engine: Option<&Engine>, req: &CreateTableReq) -> 
     } else {
         format!("{}.{}", req.db_name, req.table_name)
     };
-    // `ConflictType::kIgnore`: creating an existing table is a no-op.
-    if req.conflict == 0 && engine.table_exists(&table) {
-        return CommonResponse {
-            error_code: OK,
-            error_msg: "OK".into(),
-            session_id: req.session_id,
-        };
-    }
+    // `ConflictType::kIgnore`: creating an existing table is a no-op. The
+    // decision belongs to the executor, **inside** the DDL lock: looking the
+    // name up here raced a concurrent create, and 16 parallel `Ignore` creates
+    // answered 3017 whenever the lookup missed a table another request was
+    // committing (`test_create_or_drop_same_table_in_different_thread`).
+    let if_not_exists = req.conflict == 0;
     match engine
         .execute_parsed(
             vec![Statement::CreateTable {
                 name: table,
                 columns: cols,
                 opts: Vec::new(),
+                if_not_exists,
             }],
             "",
         )
@@ -3330,14 +3446,26 @@ fn cell_bool(value: Option<&Value>) -> Option<bool> {
 
 fn infer_column_type(rows: &[Vec<Value>], ci: usize) -> i32 {
     let (mut int, mut flt, mut boolean, mut any) = (true, true, true, false);
+    // Whether every integer value fits in 32 bits. The engine's `Value::Int` is
+    // an `i64`, but an untyped integer column is announced as the narrowest
+    // type that holds its values: the SDKs read the wire code back as the
+    // column's dtype, and a projection of INT columns (`c1 + c2`) has always
+    // answered `Int32`. Announcing every integer as 64-bit made
+    // `test_select`/`test_unnest` compare `Int64` against their `Int32`
+    // frames. A value beyond `i32` still forces 64-bit, which is what the
+    // truncation fix needed.
+    let mut fits_i32 = true;
     for r in rows {
         let Some(v) = r.get(ci).filter(|v| !matches!(v, Value::Null)) else {
             continue;
         };
         any = true;
         match v {
-            Value::Int(_) => {
+            Value::Int(i) => {
                 boolean = false;
+                if i32::try_from(*i).is_err() {
+                    fits_i32 = false;
+                }
             }
             Value::Float(_) => {
                 int = false;
@@ -3351,8 +3479,13 @@ fn infer_column_type(rows: &[Vec<Value>], ci: usize) -> i32 {
             // can still produce text.
             Value::Str(s) => {
                 let t = s.trim();
-                if t.parse::<i64>().is_err() {
-                    int = false;
+                match t.parse::<i64>() {
+                    Ok(i) => {
+                        if i32::try_from(i).is_err() {
+                            fits_i32 = false;
+                        }
+                    }
+                    Err(_) => int = false,
                 }
                 if t.parse::<f64>().is_err() {
                     flt = false;
@@ -3369,7 +3502,15 @@ fn infer_column_type(rows: &[Vec<Value>], ci: usize) -> i32 {
     } else if boolean {
         0 // ColumnBool
     } else if int {
-        3 // ColumnInt32
+        // Narrowest that fits: `c1 + c2` over INT columns stays `Int32`, while
+        // a BIGINT above 2^31 is `Int64` - announcing it as 32-bit made the
+        // wire writer truncate it, so `id + 0` on 4294967296 came back as 0 on
+        // the row-encoder path (a mixed projection such as `id + 0, vec`).
+        if fits_i32 {
+            3 // ColumnInt32
+        } else {
+            4 // ColumnInt64
+        }
     } else if flt {
         6 // ColumnFloat64
     } else {
@@ -5284,7 +5425,16 @@ fn read_knn_match(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Optio
             Some(7) if f.field_type == TType::Struct => filter = read_where(ip)?,
             Some(8) if f.field_type == TType::Struct => {
                 let (name, args) = read_function_expr(ip)?;
-                query_expr = Some(pexpr_ast(&PExpr::Call(name, args)));
+                query_expr = Some(if name.eq_ignore_ascii_case("fde") {
+                    ExprAst::Literal(parser::Literal::Array(
+                        fde_arguments(&args)?
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect(),
+                    ))
+                } else {
+                    pexpr_ast(&PExpr::Call(name, args))
+                });
             }
             _ => ip.skip(f.field_type).map_err(tw)?,
         }
@@ -5870,6 +6020,17 @@ fn substitute_expr_aliases(e: &ExprAst, aliases: &[(String, ExprAst)]) -> ExprAs
             name: name.clone(),
             args: args.iter().map(sub).collect(),
         },
+        ExprAst::Agg {
+            func,
+            args,
+            distinct,
+            star,
+        } => ExprAst::Agg {
+            func: *func,
+            args: args.iter().map(sub).collect(),
+            distinct: *distinct,
+            star: *star,
+        },
         ExprAst::Binary(a, op, b) => ExprAst::Binary(Box::new(sub(a)), *op, Box::new(sub(b))),
         ExprAst::Cmp(a, op, b) => ExprAst::Cmp(Box::new(sub(a)), *op, Box::new(sub(b))),
         ExprAst::Not(a) => ExprAst::Not(Box::new(sub(a))),
@@ -6402,8 +6563,8 @@ pub fn format_byte_size(byte_size: u64) -> String {
 /// The reference sums the sizes of the files a `SegmentInfo`/`BlockInfo`
 /// carries (`physical_show_blocks_impl.cpp:60`, `Utility::FormatByteSize`).
 ///
-/// **The I/O only** - walking the mirror tree and stat-ing each file - is
-/// [`Self::segment_block_bytes_io`], which the caller dispatches. Everything
+/// **The I/O only** - walking the mirror tree and stat-ing each file - is the
+/// blocking job the caller dispatches. Everything
 /// below is pure arithmetic over `(path, size)` pairs, so it stays on the
 /// async side instead of burning a blocking-pool slot for a hash insert.
 pub async fn segment_block_bytes(
@@ -6682,11 +6843,26 @@ fn classify_batch_column(declared: &str, batch: &Batch, i: usize) -> ColKind {
     let kind = classify_column(declared, &[], i);
     if declared.trim().is_empty() {
         if let ColKind::Scalar(_) = kind {
-            // An untyped column is announced the way `infer_column_type` did on
-            // the rows: an integer buffer as `Integer`, whatever its width (the
-            // wire code is what the SDKs read back).
+            // An untyped column is announced the way `infer_column_type` does
+            // on the rows: the narrowest width that holds its values. The
+            // engine's buffers are always `Int64` for an integer column
+            // (`ColumnData::from_values`), but an expression over INT columns
+            // (`c1 + c2`) has always answered `Int32`, and the SDKs read the
+            // wire code back as the column's dtype - announcing every such
+            // column as 64-bit made the projections compare `Int64` against
+            // their `Int32` frames. A value beyond `i32` still forces 64-bit:
+            // that is what the truncation fix needed.
             return ColKind::Scalar(match batch.data.get(i) {
-                Some(ColumnData::Int32 { .. }) | Some(ColumnData::Int64 { .. }) => 3,
+                Some(ColumnData::Int32 { .. }) => 3,
+                Some(ColumnData::Int64 { values, valid }) => {
+                    let all_fit = (0..values.len())
+                        .all(|r| !valid.get(r) || i32::try_from(values[r]).is_ok());
+                    if all_fit {
+                        3
+                    } else {
+                        4
+                    }
+                }
                 Some(ColumnData::Float64 { .. }) => 6,
                 Some(ColumnData::Bool { .. }) => 0,
                 Some(ColumnData::Utf8 { .. }) | Some(ColumnData::Empty { .. }) | None => 9,
@@ -7383,31 +7559,61 @@ fn read_f64_list_list_list(
     Ok(out)
 }
 
-fn read_parsed_expr(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<ValueLit> {
-    ip.read_struct_begin().map_err(tw)?; // ParsedExpr
-    let mut val = ValueLit::Null;
-    loop {
-        let fd = ip.read_field_begin().map_err(tw)?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
-        if fd.id == Some(1) {
-            // ParsedExprType union: field 1 = constant_expr
-            ip.read_struct_begin().map_err(tw)?;
-            let uf = ip.read_field_begin().map_err(tw)?;
-            if uf.field_type == TType::Struct {
-                val = read_constant_expr(ip)?;
-            }
-            let _ = ip.read_field_end();
-            let _ = ip.read_field_begin(); // stop of union
-            ip.read_struct_end().map_err(tw)?;
-        } else {
-            ip.skip(fd.field_type).map_err(tw)?;
-        }
-        ip.read_field_end().map_err(tw)?;
+/// The SDK flattens its tensor before encoding the two FDE arguments on the wire.
+fn encode_fde(data: &[f64], target: i64) -> Result<Vec<f64>> {
+    use expression::fde::{
+        generate_fixed_dimensional_encoding, FixedDimensionalEncodingConfig, ProjectionType,
+    };
+    if !(1..=100_000).contains(&data.len()) || !(1..=65_536).contains(&target) {
+        return Err(Error::Invalid(
+            "invalid FDE input length or target dimension".into(),
+        ));
     }
-    ip.read_struct_end().map_err(tw)?;
-    Ok(val)
+    let data: Vec<f32> = data.iter().map(|&x| x as f32).collect();
+    if data.iter().any(|x| !x.is_finite()) {
+        return Err(Error::Invalid("FDE requires finite float values".into()));
+    }
+    let config = FixedDimensionalEncodingConfig {
+        dimension: data.len() as i32,
+        seed: 42,
+        projection_type: ProjectionType::AmsSketch,
+        projection_dimension: target as i32,
+        ..Default::default()
+    };
+    let encoded = generate_fixed_dimensional_encoding(&data, &config)
+        .ok_or_else(|| Error::Invalid("FDE encoding failed".into()))?;
+    Ok(encoded.into_iter().map(f64::from).collect())
+}
+
+fn fde_arguments(args: &[PExpr]) -> Result<Vec<f64>> {
+    match args {
+        [PExpr::Value(ValueLit::FloatArray(data)), PExpr::Value(ValueLit::Int(target))] => {
+            encode_fde(data, *target)
+        }
+        [PExpr::Value(ValueLit::FloatTensor(rows)), PExpr::Value(ValueLit::Int(target))] => {
+            let width = rows.first().map_or(0, Vec::len);
+            if width == 0
+                || rows.len().saturating_mul(width) > 100_000
+                || rows.iter().any(|r| r.len() != width)
+            {
+                return Err(Error::Invalid("invalid FDE tensor shape".into()));
+            }
+            encode_fde(&rows.concat(), *target)
+        }
+        _ => Err(Error::Invalid(
+            "FDE expects a tensor and target dimension".into(),
+        )),
+    }
+}
+
+fn read_parsed_expr(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<ValueLit> {
+    match read_pexpr(ip)? {
+        PExpr::Value(value) => Ok(value),
+        PExpr::Call(name, args) if name.eq_ignore_ascii_case("fde") => {
+            fde_arguments(&args).map(ValueLit::FloatArray)
+        }
+        _ => Err(Error::NotSupport("unsupported insert expression".into())),
+    }
 }
 
 fn read_insert_field(
@@ -8673,10 +8879,9 @@ fn read_set_config_args(
     }
     ip.read_struct_end().map_err(tw)?;
     end_args(ip)?;
-    // A value with spaces must be quoted for the SQL parser.
-    if value.is_empty() || value.contains(' ') {
-        value = format!("'{}'", value.replace('\'', "''"));
-    }
+    // The value travels in the AST (`Statement::SetConfig`), not through the
+    // SQL parser, so it is returned verbatim. Quoting it here left the quotes in
+    // the stored value: `SET CONFIG x ''` stored `''` and `SHOW` printed it.
     Ok((sid, name, value, kind))
 }
 
@@ -8927,8 +9132,69 @@ fn read_import_args(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Imp
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    /// An untyped integer column is announced as the narrowest width that
+    /// holds its values: `Int32` for a projection of INT columns (which is what
+    /// the SDK tests compare against), `Int64` for a value beyond `i32` (which
+    /// the wire writer would otherwise truncate).
+    #[test]
+    fn infer_column_type_uses_the_narrowest_fitting_integer() {
+        let rows =
+            |v: &[i64]| -> Vec<Vec<Value>> { v.iter().map(|i| vec![Value::Int(*i)]).collect() };
+        assert_eq!(infer_column_type(&rows(&[1, 2, 3]), 0), 3, "Int32");
+        assert_eq!(
+            infer_column_type(&rows(&[1, i64::from(i32::MAX)]), 0),
+            3,
+            "Int32 at the boundary"
+        );
+        assert_eq!(
+            infer_column_type(&rows(&[1, i64::from(i32::MAX) + 1]), 0),
+            4,
+            "Int64 just past it"
+        );
+        assert_eq!(
+            infer_column_type(&rows(&[4_294_967_296]), 0),
+            4,
+            "Int64 for a BIGINT"
+        );
+        // A NULL contributes no width constraint.
+        let mut with_null = rows(&[1, 4_294_967_296]);
+        with_null.push(vec![Value::Null]);
+        assert_eq!(infer_column_type(&with_null, 0), 4);
+        assert_eq!(infer_column_type(&rows(&[1]), 1), 9, "all NULL -> varchar");
+    }
+
+    /// Runs a test body on a thread with the **production** stack size.
+    ///
+    /// A test that drives the real `serve()` loop nests a statement's
+    /// `execute` future inside the volo dispatch match; that frame is the
+    /// ~8 MiB one the CLI's runtime sizes its workers for
+    /// (`executor::scheduler`, `thread_stack_size(8 MiB)`). The default 2 MiB
+    /// test thread overflows it, and `cargo test --workspace` -- the command
+    /// the plan's final verification runs -- would abort without an environment
+    /// variable. The runtime the body builds inside this thread inherits the
+    /// stack, so the whole body gets it.
+    fn with_server_stack<F, Fut>(body: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + 'static,
+    {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime")
+                    .block_on(body());
+            })
+            .expect("spawn the test thread")
+            .join()
+            .expect("test thread panicked");
+    }
 
     /// `thrift/infinity.thrift`'s `IndexType` ordinals are on the wire: a kind
     /// appended to the IDL must get its own arm here, and an unknown value must
@@ -9406,8 +9672,12 @@ mod tests {
         assert_eq!(peer.events().last().unwrap(), "terminate@leader");
     }
 
-    #[tokio::test]
-    async fn tcp_create_table_round_trip_with_engine() {
+    #[test]
+    fn tcp_create_table_round_trip_with_engine() {
+        with_server_stack(tcp_create_table_round_trip_with_engine_async);
+    }
+
+    async fn tcp_create_table_round_trip_with_engine_async() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(
             Engine::open_async(dir.path(), Default::default())
@@ -10032,8 +10302,12 @@ mod tests {
     /// (`physical_show_segments_impl.cpp`, `physical_show_blocks_impl.cpp`):
     /// one row per live segment with its row count, and one row per block of
     /// that segment with the block's row count — not `rows / 8192`.
-    #[tokio::test]
-    async fn thrift_show_segments_and_blocks_report_real_metadata() {
+    #[test]
+    fn thrift_show_segments_and_blocks_report_real_metadata() {
+        with_server_stack(thrift_show_segments_and_blocks_report_real_metadata_async);
+    }
+
+    async fn thrift_show_segments_and_blocks_report_real_metadata_async() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(
             Engine::open_async(dir.path(), Default::default())
@@ -10127,5 +10401,87 @@ mod tests {
         // A whole float keeps its fractional part too, so it is a float literal.
         assert_eq!(ValueLit::Float(1.0).to_sql(), "1.0");
         assert_eq!(ValueLit::Float(1.5).to_sql(), "1.5");
+    }
+
+    /// A session whose client vanished is reaped; a live one is not.
+    ///
+    /// `volo` gives the handler no end-of-connection hook, so without this the
+    /// table grows with every client that ever connected — and each entry also
+    /// pins the engine-side session.
+    #[test]
+    fn idle_sessions_are_reaped() {
+        let mut open: HashMap<i64, LiveSession> = HashMap::new();
+        open.insert(
+            1,
+            LiveSession {
+                client_version: 1,
+                last_active_ms: 1_000,
+                in_flight: 0,
+            },
+        );
+        open.insert(
+            2,
+            LiveSession {
+                client_version: 1,
+                last_active_ms: 1_000 + SESSION_TTL_MS + 1,
+                in_flight: 0,
+            },
+        );
+        // A third session expired too, but has a request in flight: a statement
+        // running past the TTL is proof the client is there, so it stays.
+        open.insert(
+            3,
+            LiveSession {
+                client_version: 1,
+                last_active_ms: 1_000,
+                in_flight: 1,
+            },
+        );
+        // At a moment after session 1 expired but while session 2 is fresh.
+        let reaped = reap_idle_sessions(&mut open, 1_000 + SESSION_TTL_MS);
+        assert!(!open.contains_key(&1), "the silent session must be dropped");
+        assert!(open.contains_key(&2), "the live session must stay");
+        assert!(
+            open.contains_key(&3),
+            "a session running a request must not be reaped"
+        );
+        // The ids are returned so the caller can release the engine's half:
+        // without them the engine kept the session (and its database binding)
+        // for every client that vanished.
+        assert_eq!(reaped, vec![1]);
+    }
+
+    /// `Disconnect` releases both halves of a session, and is idempotent.
+    #[tokio::test]
+    async fn disconnect_closes_both_session_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            executor::Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let sid = engine.open_session("default_db");
+        let mut map: HashMap<i64, LiveSession> = HashMap::new();
+        map.insert(
+            sid,
+            LiveSession {
+                client_version: 1,
+                last_active_ms: 0,
+                in_flight: 0,
+            },
+        );
+        let sessions = std::sync::RwLock::new(map);
+        assert!(engine.session_db(sid).is_some());
+        release_session(&sessions, Some(&engine), sid);
+        assert!(
+            sessions.read().unwrap().is_empty(),
+            "server half still holds it"
+        );
+        assert!(
+            engine.session_db(sid).is_none(),
+            "engine half still holds it"
+        );
+        // A second Disconnect for the same id must not fail or panic.
+        release_session(&sessions, Some(&engine), sid);
     }
 }

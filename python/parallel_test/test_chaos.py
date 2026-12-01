@@ -5,7 +5,7 @@ from threading import Lock, Thread
 
 import pandas
 from infinity import index
-from infinity.common import ConflictType
+from infinity.common import ConflictType, InfinityException
 from infinity.connection_pool import ConnectionPool
 from infinity.errors import ErrorCode
 
@@ -38,6 +38,10 @@ operation_stats = {
 }
 operation_stats_lock = Lock()
 
+# Unexpected worker failures, drained by the test's final assertion. Expected
+# races (a row deleted between a scan and a fetch) do not reach it.
+chaos_failures = []
+
 
 class TestIndexParallel:
     # @pytest.mark.skip(reason="To pass benchmark, use wrong row count in knn scan")
@@ -61,6 +65,8 @@ class TestIndexParallel:
                 "search_fulltext_count": 0,
                 "search_vector_count": 0,
             }
+        with operation_stats_lock:
+            chaos_failures.clear()
 
         data = read_out_data()
         connection_pool = get_infinity_connection_pool
@@ -111,9 +117,27 @@ class TestIndexParallel:
             f"Chaos test completed in {time.time() - (end_time - kRunningTime):.1f} seconds"
         )
 
+        # The workers used to swallow every exception: a dead server or a
+        # rejected insert looked exactly like a healthy run with fewer
+        # operations. Require the run to have done real work and to have hit no
+        # unexpected error.
+        assert not chaos_failures, (
+            f"{len(chaos_failures)} unexpected failure(s), first few: "
+            f"{chaos_failures[:5]}"
+        )
+        for name in (
+            "insert_count",
+            "delete_count",
+            "update_count",
+            "search_fulltext_count",
+            "search_vector_count",
+        ):
+            assert operation_stats[name] > 0, f"{name} never ran: {operation_stats}"
+
         infinity_obj = connection_pool.get_conn()
         db_obj = infinity_obj.get_database("default_db")
         res = db_obj.drop_table("chaos_test", ConflictType.Error)
+        assert res.error_code == ErrorCode.OK
 
         # Clean up any snapshots created during the test
         # try:
@@ -258,42 +282,52 @@ def insert(table_obj, data):
                     "other_vector": data["other_vector"][i + pos],
                 }
             )
-        table_obj.insert(value)
+        res = table_obj.insert(value)
+        if res.error_code != ErrorCode.OK:
+            raise InfinityException(res.error_code, f"insert failed: {res}")
         with operation_stats_lock:
             operation_stats["insert_count"] += 1
         # Add sleep to allow more snapshot operations
         time.sleep(0.05)
-    except Exception:
-        pass
+    except Exception as e:
+        with operation_stats_lock:
+            chaos_failures.append(f"insert: {e!r}")
 
 
 def delete(table_obj):
     global operation_stats
     pos = random.randint(0, int(data_size / insert_delete_size) - 1)
     try:
-        table_obj.delete(f"index >= {pos} and index < {pos + insert_delete_size}")
+        res = table_obj.delete(f"index >= {pos} and index < {pos + insert_delete_size}")
+        if res.error_code != ErrorCode.OK:
+            raise InfinityException(res.error_code, f"delete failed: {res}")
         with operation_stats_lock:
             operation_stats["delete_count"] += 1
         # Add sleep to allow more snapshot operations
         time.sleep(0.05)
-    except Exception:
-        pass
+    except Exception as e:
+        with operation_stats_lock:
+            chaos_failures.append(f"delete: {e!r}")
 
 
 def updata(table_obj):
     global operation_stats
     pos = random.randint(0, data_size - 1)
     try:
-        table_obj.update(
+        # `update` takes a dict of assignments, not a list of row dicts.
+        res = table_obj.update(
             f"index = {pos}",
-            [{"index": pos, "body": "infinity", "other_vector": [0.0, 0.0, 0.0, 0.0]}],
+            {"body": "infinity", "other_vector": [0.0, 0.0, 0.0, 0.0]},
         )
+        if res.error_code != ErrorCode.OK:
+            raise InfinityException(res.error_code, f"update failed: {res}")
         with operation_stats_lock:
             operation_stats["update_count"] += 1
         # Add sleep to allow more snapshot operations
         time.sleep(0.05)
-    except Exception:
-        pass
+    except Exception as e:
+        with operation_stats_lock:
+            chaos_failures.append(f"update: {e!r}")
 
 
 # def create_snapshot(db_obj, thread_id):
@@ -431,12 +465,11 @@ def random_exec(connection_pool: ConnectionPool, data, end_time, thread_id):
             #                 snapshot_stats['create_failed'] += 1
             #     else:
             #         drop_table(db_obj, thread_id)
-        except Exception:
-            # If any operation fails, try to get the table object again
-            try:
-                table_obj = db_obj.get_table("chaos_test")
-            except Exception:
-                pass
+        except InfinityException as e:
+            # `get_table` races with nothing here (no worker drops the table),
+            # so a table-level error is a defect, not an expected condition.
+            with operation_stats_lock:
+                chaos_failures.append(f"thread {thread_id}: {e!r}")
 
         # Small delay to prevent overwhelming the system
         time.sleep(0.005)

@@ -36,7 +36,7 @@ impl NGramAnalyzer {
         let mut offset = 0u32;
         let mut i = 0usize;
         while i < chars.len() {
-            if chars[i].1.is_whitespace() {
+            if crate::whitespace::is_reference_whitespace(chars[i].1) {
                 i += 1;
                 continue;
             }
@@ -44,7 +44,7 @@ impl NGramAnalyzer {
             let mut count = 0usize;
             let mut hit_space = false;
             while end < chars.len() && count < self.ngram {
-                if chars[end].1.is_whitespace() {
+                if crate::whitespace::is_reference_whitespace(chars[end].1) {
                     hit_space = true;
                     break;
                 }
@@ -54,7 +54,8 @@ impl NGramAnalyzer {
             if count < self.ngram {
                 if hit_space {
                     i = end;
-                    while i < chars.len() && chars[i].1.is_whitespace() {
+                    while i < chars.len() && crate::whitespace::is_reference_whitespace(chars[i].1)
+                    {
                         i += 1;
                     }
                     continue;

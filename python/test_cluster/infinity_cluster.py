@@ -132,6 +132,11 @@ class InfinityRunner(BaseInfinityRunner):
         if self.process is None:
             return
         self.process.kill()
+        # `kill` only sends the signal: without reaping, the port the child
+        # held may still be bound when a node with the same config is started
+        # right after (member-change tests rebuild a node immediately), and
+        # the new process fails to bind.
+        self.process.wait()
 
     def add_client(self, http_addr: str):
         net = http_network_util(http_addr)
@@ -200,6 +205,8 @@ class InfinityCluster:
             os.remove(log_file)
 
     def add_node(self, node_name: str, config_path: str, init=True):
+        if node_name in self.runners:
+            raise ValueError(f"Node {node_name} already exists in the cluster.")
         runner = InfinityRunner(
             node_name, self.executable_path, config_path, init, self.logger
         )
@@ -215,9 +222,13 @@ class InfinityCluster:
                 )
                 time.sleep(0.5)
             else:
-                raise Exception
-        if node_name in self.runners:
-            raise ValueError(f"Node {node_name} already exists in the cluster.")
+                # The process is already up but never opened its port. It is
+                # not in `runners` yet, so `clear()` will not reap it: kill it
+                # here or the orphan holds the port for the next run.
+                runner.uninit()
+                raise TimeoutError(
+                    f"Node {node_name} did not open port {port} within {timeout} seconds."
+                )
         self.runners[node_name] = runner
 
     def set_standalone(self, node_name: str):

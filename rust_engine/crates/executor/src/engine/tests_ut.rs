@@ -1,6 +1,7 @@
 use super::*;
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
     use storage::wal::index_def::IndexType;
@@ -2969,6 +2970,60 @@ mod tests {
         assert_eq!(index.doc_len_opt(1), Some(2), "row 1: beta + alpha");
     }
 
+    #[tokio::test]
+    async fn a_delayed_wal_sync_cannot_leave_a_hole_in_a_text_chunk() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.set_memindex_capacity(2);
+        e.execute("CREATE TABLE t (body VARCHAR)").await.unwrap();
+        e.execute("CREATE INDEX ft ON t (body) USING FULLTEXT")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO t VALUES ('zero')").await.unwrap();
+
+        {
+            // Suspend the lower row id during its WAL sync. The other writer
+            // can finish its WAL append before the first writer resumes.
+            let before = e.txn.total_committed_txn_count();
+            let committed = async |count| {
+                while e.txn.total_committed_txn_count() < count {
+                    tokio::task::yield_now().await;
+                }
+            };
+            // Hold publication itself until both appends have WAL entries,
+            // even on a filesystem where the first fsync completes at once.
+            let gate = e.bottom_gate("t");
+            let held = gate.lock().await;
+            e.txn.set_wal_flush(txn::WalFlush::FlushAtOnce);
+            let mut lower = std::pin::pin!(e.execute("INSERT INTO t VALUES ('one')"));
+            tokio::select! {
+                biased;
+                _ = &mut lower => panic!("insert finished with the bottom gate held"),
+                () = committed(before + 1) => {}
+            }
+            e.txn.set_wal_flush(txn::WalFlush::OnlyWrite);
+            let mut higher = std::pin::pin!(e.execute("INSERT INTO t VALUES ('two')"));
+            tokio::select! {
+                biased;
+                _ = &mut higher => panic!("insert finished with the bottom gate held"),
+                () = committed(before + 2) => {}
+            }
+            drop(held);
+            tokio::try_join!(lower, higher).unwrap();
+        }
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let rows = e
+            .execute("SELECT body FROM t SEARCH MATCH TEXT ('body', 'one', 'topn=1')")
+            .await
+            .unwrap();
+        assert_eq!(rows[0].rows_text(), vec![vec!["one".to_string()]]);
+    }
+
     /// The unsealed segment is written **with the column's lock released**
     /// (`seal_text_index_gated`), so the tail has to stay searchable while its
     /// segment is on disk: it moves to `TextIndex::inflight`, which every read
@@ -4473,6 +4528,7 @@ mod tests {
         let (_columns, rows) = e
             .run_plan(
                 plan,
+                &Default::default(),
                 None,
                 None,
                 Some(vec!["a".to_string(), "b".to_string()]),
@@ -4519,7 +4575,17 @@ mod tests {
         };
         let (columns, rows) = e
             .run_plan(
-                plan, None, None, None, None, false, false, None, false, None,
+                plan,
+                &Default::default(),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+                false,
+                None,
             )
             .await
             .unwrap();
@@ -13543,6 +13609,82 @@ mod tests {
         assert_eq!(rows(&e, q).await, vec![vec!["2".to_string()]]);
     }
 
+    /// A narrow `nprobe` still answers `k` rows when the tree holds them.
+    ///
+    /// `nprobe`/`beam` bounds how many leaves a query probes. That bound used to
+    /// apply only to filtered queries, which widened and then fell back to the
+    /// whole tree on a short answer; once it applied to every query, an
+    /// unfiltered query whose `k` exceeded what `width` leaves admit answered
+    /// short - silently, because the caller's exact rescoring only reorders what
+    /// it is given.
+    #[tokio::test]
+    async fn spann_answers_k_rows_even_with_a_narrow_nprobe() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE sn (id INT, v EMBEDDING(FLOAT,8));")
+            .await
+            .unwrap();
+        // `min_rows = 1` builds the tree at this size; the defaults defer it
+        // until the table is large, and then the query takes the exact scan.
+        e.execute(
+            "CREATE INDEX sn_i ON sn (v) USING SPANN WITH \
+             (min_rows = 1, max_partition_size = 32, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        let mut sql = String::from("INSERT INTO sn VALUES ");
+        for i in 0..600 {
+            // Spread out so the partitions hold distinct rows.
+            let v: Vec<String> = (0..8)
+                .map(|d| format!("{}", ((i * 37 + d * 11) % 101) as f32 / 10.0))
+                .collect();
+            sql.push_str(&format!("({i}, [{}])", v.join(",")));
+            if i < 599 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.dump_all_memory_indexes().await;
+
+        let rows = async |sql: &str| -> usize {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows().len()
+        };
+        // `nprobe = 1` scans a single leaf, so `k` far above one leaf's share
+        // is what a short answer needs; assert against the table size so the
+        // control below cannot pass by accident.
+        let total = rows("SELECT id FROM sn;").await;
+        assert_eq!(total, 600);
+        assert_eq!(
+            rows(&format!(
+                "SELECT id FROM sn SEARCH MATCH VECTOR \
+                 (v, [0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8], 'float', 'l2', {total}) \
+                 WITH (nprobe = 1);"
+            ))
+            .await,
+            total,
+            "a narrow nprobe must not answer short while rows remain"
+        );
+        // The default width already answers 10; this is the control.
+        assert_eq!(
+            rows(
+                "SELECT id FROM sn SEARCH MATCH VECTOR \
+                  (v, [0.1,0.2,0.3,0.4,0.5,0.6,0.7,0.8], 'float', 'l2', 10);"
+            )
+            .await,
+            10
+        );
+    }
+
     /// A sealed multi-vector chunk ranks with its persisted residual codes
     /// (EMVB stage 2) before the exact MaxSim re-score.
     #[tokio::test]
@@ -14865,11 +15007,15 @@ mod tests {
         e.execute("CREATE INDEX sp_v ON sp (v) USING BMP;")
             .await
             .unwrap();
+        // `SCORE()` needs a fusion or a text/tensor match
+        // (`expression_binder_impl.cpp:1305-1309`); a sparse `MATCH` with an
+        // `ip` metric exposes `SIMILARITY()`, which is the same value the BMP
+        // search produced.
         let score = async |opts: &str| -> f64 {
             rows(
                 &e,
                 &format!(
-                    "SELECT SCORE() FROM sp SEARCH MATCH SPARSE \
+                    "SELECT SIMILARITY() FROM sp SEARCH MATCH SPARSE \
                      (v, [10:1.0,20:1.0], 'ip', '{opts}');"
                 ),
             )
@@ -22210,5 +22356,756 @@ mod tests {
         );
         drop(held);
         e.dump_hnsw_index("hd", "hd_i").await.unwrap();
+    }
+
+    /// An aggregate inside a larger expression keeps its DISTINCT flag and its
+    /// argument expression.
+    ///
+    /// The parser used to flatten `SelectItem::Aggregate` into a plain
+    /// `Func`, which dropped `distinct` (so `SUM(DISTINCT c1) + 0` computed the
+    /// ordinary SUM) and replaced a computed argument with its text (so
+    /// `SUM(c1 + 1) + 0` looked for a column named `(c1Add1)`). `HAVING
+    /// COUNT(*) > 1` did not parse at all.
+    #[tokio::test]
+    async fn an_aggregate_in_an_expression_keeps_distinct_and_its_argument() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE agg_t (c1 INT, c2 INT);")
+            .await
+            .unwrap();
+        // c1 = 1,1,2,2,2 so SUM without DISTINCT is 8 and with is 3.
+        e.execute("INSERT INTO agg_t VALUES (1, 1), (1, 2), (2, 2), (2, 2), (2, 2);")
+            .await
+            .unwrap();
+
+        let scalar = async |sql: &str| -> i64 {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            match rows.rows()[0][0] {
+                expression::Value::Int(v) => v,
+                ref other => panic!("{sql}: expected an integer, got {other:?}"),
+            }
+        };
+
+        assert_eq!(scalar("SELECT SUM(DISTINCT c1) FROM agg_t;").await, 3);
+        // The same aggregate with an arithmetic tail must not degrade to the
+        // non-DISTINCT SUM.
+        assert_eq!(scalar("SELECT SUM(DISTINCT c1) + 0 FROM agg_t;").await, 3);
+        assert_eq!(scalar("SELECT COUNT(DISTINCT c1) + 0 FROM agg_t;").await, 2);
+        // A computed argument survives the tail.
+        assert_eq!(scalar("SELECT SUM(c1 + 1) + 0 FROM agg_t;").await, 13);
+        // The star form is usable in HAVING.
+        let out = e
+            .execute("SELECT c1 FROM agg_t GROUP BY c1 HAVING COUNT(*) > 2 ORDER BY c1;")
+            .await
+            .expect("HAVING COUNT(*) must parse and run");
+        let QueryResult::Rows { rows, .. } = &out[0] else {
+            panic!("no rows");
+        };
+        let groups: Vec<i64> = rows
+            .rows()
+            .iter()
+            .map(|r| match r[0] {
+                expression::Value::Int(v) => v,
+                ref other => panic!("expected an integer, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(groups, vec![2], "only c1=2 has three rows");
+    }
+
+    /// A boolean literal is a predicate on its own.
+    ///
+    /// `comparison_from` wraps a term with no comparison operator in
+    /// `IsTrue(expr)`, and the validator then demanded a boolean **column**,
+    /// so `WHERE TRUE` and the NULL on the left of `NULL OR a = 1` were both
+    /// rejected. NULL is UNKNOWN, which the evaluator already treats as "does
+    /// not match".
+    #[tokio::test]
+    async fn a_boolean_literal_is_a_valid_where_term() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE bool_t (a INT);").await.unwrap();
+        e.execute("INSERT INTO bool_t VALUES (1), (2);")
+            .await
+            .unwrap();
+
+        let count = async |sql: &str| -> usize {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows().len()
+        };
+        assert_eq!(count("SELECT a FROM bool_t WHERE TRUE;").await, 2);
+        assert_eq!(count("SELECT a FROM bool_t WHERE FALSE;").await, 0);
+        // NULL is UNKNOWN: the OR falls back to the other term.
+        assert_eq!(count("SELECT a FROM bool_t WHERE NULL OR a = 1;").await, 1);
+    }
+
+    #[tokio::test]
+    async fn comma_joins_bind_and_scan_every_table() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cj_a (x INT);").await.unwrap();
+        e.execute("CREATE TABLE cj_b (y INT);").await.unwrap();
+        e.execute("INSERT INTO cj_a VALUES (1), (2), (3);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO cj_b VALUES (10), (20);")
+            .await
+            .unwrap();
+
+        assert_eq!(rows(&e, "SELECT count(*) FROM cj_a, cj_b;").await, [["6"]]);
+        assert_eq!(
+            rows(
+                &e,
+                "SELECT cj_b.y, cj_a.x FROM cj_a, cj_b WHERE cj_a.x = 2 ORDER BY cj_b.y;"
+            )
+            .await,
+            [["10", "2"], ["20", "2"]]
+        );
+        e.execute("CREATE TABLE cj_c (z INT);").await.unwrap();
+        assert_eq!(
+            rows(&e, "SELECT count(*) FROM cj_a, cj_b, cj_c;").await,
+            [["0"]]
+        );
+        e.execute("INSERT INTO cj_c VALUES (7), (8);")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT count(*) FROM cj_a, cj_b, cj_c;").await,
+            [["12"]]
+        );
+        assert!(e
+            .execute("SELECT * FROM cj_a, no_such_table;")
+            .await
+            .is_err());
+        assert_eq!(
+            rows(
+                &e,
+                "WITH d AS (SELECT y FROM cj_b) SELECT d.y FROM cj_a, d ORDER BY d.y LIMIT 2;"
+            )
+            .await,
+            [["10"], ["10"]]
+        );
+    }
+
+    /// `SELECT count(*)` must count a derived table or a CTE, and must report a
+    /// table that does not exist.
+    ///
+    /// The shortcut answered from `row_count(from)` for **any** `FROM`, and
+    /// `row_count` had no catalog entry to read for `FROM (SELECT …) d` or a
+    /// CTE name, so it returned 0 — `SELECT count(*)` said 0 while `SELECT *`
+    /// over the same relation returned rows. `FROM no_such_table` returned 0 as
+    /// well instead of reporting the missing table.
+    #[tokio::test]
+    async fn count_star_counts_a_derived_table_and_a_cte() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cnt_t (a INT);").await.unwrap();
+        e.execute("INSERT INTO cnt_t VALUES (1), (2), (3);")
+            .await
+            .unwrap();
+
+        let scalar = async |sql: &str| -> i64 {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            match rows.rows()[0][0] {
+                expression::Value::Int(v) => v,
+                ref other => panic!("{sql}: expected an integer, got {other:?}"),
+            }
+        };
+        assert_eq!(scalar("SELECT count(*) FROM cnt_t;").await, 3);
+        assert_eq!(
+            scalar("SELECT count(*) FROM (SELECT a FROM cnt_t WHERE a > 1) d;").await,
+            2
+        );
+        assert_eq!(
+            scalar("WITH x AS (SELECT a FROM cnt_t WHERE a > 1) SELECT count(*) FROM x;").await,
+            2
+        );
+        // A table the catalog does not hold is an error, not an empty table:
+        // answering 0 made `SELECT count(*) FROM typo` indistinguishable from
+        // a real table with no rows. The bug this test was written for was the
+        // opposite — answering 0 for a relation that **does** exist (a derived
+        // table or a CTE), which the assertions above cover.
+        assert!(
+            e.execute("SELECT count(*) FROM cnt_missing;")
+                .await
+                .is_err(),
+            "count(*) on a missing table must report the missing table"
+        );
+    }
+
+    /// ORDER BY must put NULLs where the row path puts them, on both paths.
+    ///
+    /// The Thrift `Select` RPC takes a columnar projection that sorts straight
+    /// off the column buffers. Its comparator returned "unknown" for a NULL and
+    /// the caller treated that as a tie, so NULL rows stayed where they were
+    /// instead of moving to the front (ASC) or the back (DESC) — the same
+    /// query answered a different row order depending on the entry point.
+    #[tokio::test]
+    async fn nulls_sort_the_same_on_the_columnar_and_row_paths() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE nulls_t (a INT);").await.unwrap();
+        e.execute("INSERT INTO nulls_t VALUES (2), (NULL), (3), (NULL), (1);")
+            .await
+            .unwrap();
+
+        let values = async |sql: &str| -> Vec<Option<i64>> {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows()
+                .iter()
+                .map(|r| match r[0] {
+                    expression::Value::Int(v) => Some(v),
+                    expression::Value::Null => None,
+                    ref other => panic!("{sql}: unexpected {other:?}"),
+                })
+                .collect()
+        };
+
+        // ASC: NULLs first; DESC: NULLs last.
+        assert_eq!(
+            values("SELECT a FROM nulls_t ORDER BY a;").await,
+            vec![None, None, Some(1), Some(2), Some(3)]
+        );
+        assert_eq!(
+            values("SELECT a FROM nulls_t ORDER BY a DESC;").await,
+            vec![Some(3), Some(2), Some(1), None, None]
+        );
+        // The columnar projection answers the same query the same way.
+        let batch = e
+            .select_columns("SELECT a FROM nulls_t ORDER BY a;")
+            .expect("columnar path runs")
+            .expect("a plain projection takes the columnar path");
+        let asc: Vec<Option<i64>> = batch
+            .rows()
+            .iter()
+            .map(|r| match r[0] {
+                expression::Value::Int(v) => Some(v),
+                expression::Value::Null => None,
+                ref other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        assert_eq!(asc, vec![None, None, Some(1), Some(2), Some(3)]);
+    }
+
+    /// DISTINCT keeps values that only look alike.
+    ///
+    /// The dedup key was the rendered text of the row, so `Int(1)`, `Float(1.0)`
+    /// and `Str("1")` — which all render `1` — collapsed into one row even
+    /// though they are different values. The GROUP BY key already tags each
+    /// cell with its type; DISTINCT now uses the same key.
+    #[tokio::test]
+    async fn distinct_keeps_values_that_render_the_same() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE dt_i (a INT);").await.unwrap();
+        e.execute("CREATE TABLE dt_s (a VARCHAR);").await.unwrap();
+        e.execute("INSERT INTO dt_i VALUES (1), (1), (2);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dt_s VALUES ('1'), ('2');")
+            .await
+            .unwrap();
+
+        let rows = async |sql: &str| -> usize {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows().len()
+        };
+        // Same type, duplicate value: one row.
+        assert_eq!(rows("SELECT DISTINCT a FROM dt_i;").await, 2);
+        assert_eq!(rows("SELECT DISTINCT a FROM dt_s;").await, 2);
+        // The key is the rendered text **plus a type tag**: a NULL and the
+        // string `null` render alike (`to_slt_string` prints `null` for both)
+        // but are different values, so DISTINCT keeps both.
+        e.execute("CREATE TABLE dt_n (a INT, b VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dt_n VALUES (1, NULL), (2, NULL);")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows("SELECT DISTINCT a FROM dt_n WHERE b IS NULL;").await,
+            2
+        );
+        // And a plain varchar duplicate still collapses.
+        assert_eq!(
+            rows("SELECT DISTINCT b FROM dt_n;").await,
+            1,
+            "one distinct value: the NULL"
+        );
+    }
+
+    /// `SELECT DISTINCT … ORDER BY … LIMIT` removes duplicates **before** the
+    /// limit.
+    ///
+    /// DISTINCT was applied after the whole plan, so `LIMIT 2` truncated the
+    /// rows first and the dedup then dropped one of them: the query returned a
+    /// single row where the reference returns two. The reference plans
+    /// `AGGREGATE(DISTINCT) -> SORT/TOP -> PROJECT`
+    /// (`bound_select_statement_impl.cpp:821-841`).
+    #[tokio::test]
+    async fn distinct_removes_duplicates_before_the_limit() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE dlim (a INT);").await.unwrap();
+        // One value repeated, then two distinct ones.
+        e.execute("INSERT INTO dlim VALUES (1), (1), (2), (3);")
+            .await
+            .unwrap();
+
+        let values = async |sql: &str| -> Vec<i64> {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows()
+                .iter()
+                .map(|r| match r[0] {
+                    expression::Value::Int(v) => v,
+                    ref other => panic!("unexpected {other:?}"),
+                })
+                .collect()
+        };
+
+        assert_eq!(
+            values("SELECT DISTINCT a FROM dlim ORDER BY a LIMIT 2;").await,
+            vec![1, 2],
+            "two rows after dedup, then two kept by the limit"
+        );
+        // The unordered form had the same defect by another route: the
+        // executor deduplicated *after* the plan, so `LIMIT 2` truncated first
+        // and the dedup then collapsed the two surviving `1`s into one row. The
+        // planner now places the aggregate below the limit for every shape.
+        assert_eq!(
+            values("SELECT DISTINCT a FROM dlim LIMIT 2;").await,
+            vec![1, 2],
+            "the unordered form deduplicates below the limit too"
+        );
+        assert_eq!(
+            values("SELECT DISTINCT a FROM dlim LIMIT 2 OFFSET 1;").await,
+            vec![2, 3],
+            "OFFSET also runs after the deduplication"
+        );
+    }
+
+    /// `CREATE_TIMESTAMP()` / `DELETE_TIMESTAMP()` read each block's version.
+    ///
+    /// They were listed in the special-function registry but never resolved, so
+    /// the planner compiled them as an ordinary scalar call and every row
+    /// answered `NULL`. The reference reads the block's `version`
+    /// (`BlockVersion::GetCreateTS`/`GetDeleteTS`): the create stamp is the
+    /// commit ts of the append that wrote the row and `0` means "not deleted".
+    #[tokio::test]
+    async fn timestamp_columns_read_the_block_version() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ts1 (c1 INT);").await.unwrap();
+        e.execute("INSERT INTO ts1 VALUES (1), (2);").await.unwrap();
+        // A checkpoint writes the blocks out, which is what gives them a
+        // `version` file to read.
+        let _ = e.flush().await;
+        e.execute("INSERT INTO ts1 VALUES (3);").await.unwrap();
+        let _ = e.flush().await;
+
+        let out = e
+            .execute("SELECT c1, CREATE_TIMESTAMP(), DELETE_TIMESTAMP() FROM ts1;")
+            .await
+            .unwrap();
+        let QueryResult::Rows { rows, .. } = &out[0] else {
+            panic!("expected rows");
+        };
+        let data = rows.rows();
+        assert_eq!(data.len(), 3, "every row answers");
+        let create: Vec<i64> = data
+            .iter()
+            .map(|r| match r[1] {
+                expression::Value::Int(v) => v,
+                ref other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        let delete: Vec<i64> = data
+            .iter()
+            .map(|r| match r[2] {
+                expression::Value::Int(v) => v,
+                ref other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        // Not NULL (the defect), and the first append's rows share one stamp.
+        assert!(create.iter().all(|ts| *ts > 0), "create stamps: {create:?}");
+        assert_eq!(create[0], create[1], "one append, one create stamp");
+        assert!(
+            delete.iter().all(|ts| *ts == 0),
+            "nothing deleted: {delete:?}"
+        );
+    }
+
+    /// A `SEARCH` pseudo-column is rejected unless the clause justifies it.
+    ///
+    /// The reference checks this at bind time (`expression_binder_impl.cpp:1288-1310`);
+    /// the port answered `NULL` instead, for a query the reference refuses.
+    #[tokio::test]
+    async fn search_pseudo_columns_need_their_clause() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ps (c1 INT, v EMBEDDING(FLOAT,2), t TENSOR(FLOAT,2), b VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ps VALUES (1, [0.1,0.2], [[0.1,0.2]], 'hello');")
+            .await
+            .unwrap();
+        let err = async |sql: &str| -> String {
+            match e.execute(sql).await {
+                Ok(_) => panic!("{sql} should be rejected"),
+                Err(err) => err.to_string(),
+            }
+        };
+        // No MATCH at all.
+        assert!(err("SELECT c1, DISTANCE() FROM ps;")
+            .await
+            .contains("DISTANCE()"));
+        assert!(err("SELECT c1, SIMILARITY() FROM ps;")
+            .await
+            .contains("SIMILARITY()"));
+        assert!(err("SELECT c1, SCORE() FROM ps;").await.contains("SCORE()"));
+        assert!(err("SELECT c1, SCORE_FACTORS() FROM ps;")
+            .await
+            .contains("SCORE_FACTORS()"));
+        // A distance metric does not authorise `SIMILARITY`, and vice versa.
+        assert!(err("SELECT c1, SIMILARITY() FROM ps SEARCH MATCH VECTOR \
+                 (v, [0.1,0.2], 'float', 'l2', 1);")
+        .await
+        .contains("SIMILARITY()"));
+        assert!(err("SELECT c1, DISTANCE() FROM ps SEARCH MATCH VECTOR \
+                 (v, [0.1,0.2], 'float', 'ip', 1);")
+        .await
+        .contains("DISTANCE()"));
+        // and the clause that does authorise one lets it through.
+        let out = e
+            .execute(
+                "SELECT c1, DISTANCE() FROM ps SEARCH MATCH VECTOR \
+                      (v, [0.1,0.2], 'float', 'l2', 1);",
+            )
+            .await
+            .unwrap();
+        let QueryResult::Rows { rows, .. } = &out[0] else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.rows().len(), 1);
+    }
+
+    /// `CREATE TABLE … IF NOT EXISTS` is decided inside the DDL path, so
+    /// concurrent creators all succeed.
+    ///
+    /// Both front ends used to look the name up before calling in. That check
+    /// sits outside the DDL lock: a concurrent create could commit between the
+    /// lookup and the statement, and the loser answered 3017 instead of a
+    /// no-op. The statement now carries the flag and the executor settles it
+    /// where the table is actually created.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_create_if_not_exists_all_succeed() {
+        let dir = tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        // Several rounds so a lost race has a real chance to show up: the
+        // defect reproduced within a handful of rounds at 16 ways.
+        for round in 0..12 {
+            let sql = format!("CREATE TABLE IF NOT EXISTS ifne_{round} (c1 INT);");
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let e = std::sync::Arc::clone(&e);
+                let sql = sql.clone();
+                handles.push(tokio::spawn(async move { e.execute(&sql).await }));
+            }
+            for h in handles {
+                h.await
+                    .expect("task panicked")
+                    .unwrap_or_else(|err| panic!("round {round}: {err}"));
+            }
+            // The name exists exactly once, and a *strict* create rejects it.
+            assert!(
+                e.execute(&format!("CREATE TABLE ifne_{round} (c1 INT);"))
+                    .await
+                    .is_err(),
+                "round {round}: a strict create must still reject a duplicate"
+            );
+        }
+    }
+
+    /// `SELECT DISTINCT` over a **grouped** query still merges the groups that
+    /// agree on the visible columns.
+    ///
+    /// The planner skipped DISTINCT whenever the query aggregated, and the
+    /// executor's own pass skips an ordered query, so
+    /// `SELECT DISTINCT a FROM g GROUP BY a, b ORDER BY a` answered `a` once per
+    /// group - `1, 1, 2`.
+    #[tokio::test]
+    async fn a_grouped_select_distinct_merges_the_visible_columns() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE gd (a INT, b INT);").await.unwrap();
+        e.execute("INSERT INTO gd VALUES (1, 10), (1, 20), (2, 30);")
+            .await
+            .unwrap();
+        let values = async |sql: &str| -> Vec<i64> {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows()
+                .iter()
+                .map(|r| match r[0] {
+                    expression::Value::Int(v) => v,
+                    ref other => panic!("unexpected {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            values("SELECT DISTINCT a FROM gd GROUP BY a, b ORDER BY a LIMIT 2;").await,
+            vec![1, 2]
+        );
+        assert_eq!(
+            values("SELECT DISTINCT a FROM gd GROUP BY a, b ORDER BY a;").await,
+            vec![1, 2],
+            "no limit: the second group over a = 1 is still merged away"
+        );
+        // GROUP BY itself is unchanged: without DISTINCT the two `a = 1`
+        // groups are both reported.
+        assert_eq!(
+            values("SELECT a FROM gd GROUP BY a, b ORDER BY a;").await,
+            vec![1, 1, 2]
+        );
+    }
+
+    /// A statement spends exactly one transaction id, however many workers it
+    /// runs across.
+    ///
+    /// The id an RPC took with `begin_statement` lived in a `thread_local`. A
+    /// statement awaits (the WAL, the allocator) and is resumed on whichever
+    /// worker is free, so the write path looked for the id on a thread that
+    /// never saw it, took a second one, and the WAL frame carried a value the
+    /// reference never produces. The scope now rides on the task.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn one_statement_spends_one_transaction_id_across_workers() {
+        let dir = tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE tid (a INT);").await.unwrap();
+
+        let id = || -> u64 {
+            let out = e
+                .show_variable("next_transaction_id", crate::variables::SetScope::Global)
+                .unwrap();
+            let QueryResult::Rows { rows, .. } = out else {
+                panic!("next_transaction_id must return a row");
+            };
+            rows.rows()[0][0].to_slt_string().parse().unwrap()
+        };
+
+        const STATEMENTS: u64 = 40;
+        let before = id();
+        let mut handles = Vec::new();
+        for _ in 0..STATEMENTS {
+            let engine = std::sync::Arc::clone(&e);
+            handles.push(tokio::spawn(async move {
+                // The scope is what an RPC opens around its handler.
+                Engine::with_pending_txn(async move {
+                    engine.begin_statement();
+                    // Force the task to be rescheduled between taking the id and
+                    // using it: that is the hop the id has to survive. A plain
+                    // `thread_local` slot is what makes it fail.
+                    for _ in 0..8 {
+                        tokio::task::yield_now().await;
+                    }
+                    engine
+                        .insert_literals("tid", None, vec![vec![Literal::Int(1)]])
+                        .await
+                        .unwrap();
+                    engine.end_statement();
+                })
+                .await;
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let after = id();
+        assert_eq!(
+            after - before,
+            STATEMENTS,
+            "each statement must spend exactly one id (before={before}, after={after})"
+        );
+    }
+
+    /// A statement that fails still ends its statement scope.
+    ///
+    /// `execute_statements` used `?` on the statement result, which returned
+    /// before `end_statement`. `execute_stmt_retrying` takes the pending id
+    /// before it begins its transaction, so today the leftover is overwritten
+    /// by the next statement rather than reused; the assertion pins the
+    /// one-id-per-statement rule anyway, so a future change to *when* the id is
+    /// consumed cannot silently reintroduce the leak.
+    #[tokio::test]
+    async fn a_failed_statement_does_not_leak_its_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE leak (c1 INT);").await.unwrap();
+
+        let id = |e: &std::sync::Arc<Engine>| -> u64 {
+            let out = e
+                .show_variable("next_transaction_id", crate::variables::SetScope::Global)
+                .unwrap();
+            let QueryResult::Rows { rows, .. } = out else {
+                panic!("next_transaction_id must return a row");
+            };
+            rows.rows()[0][0].to_slt_string().parse().unwrap()
+        };
+
+        let before = id(&e);
+        // Two statements that cannot succeed, then two that do.
+        assert!(e.execute("INSERT INTO nope VALUES (1)").await.is_err());
+        assert!(e.execute("SELECT * FROM nope").await.is_err());
+        e.execute("INSERT INTO leak VALUES (1)").await.unwrap();
+        e.execute("INSERT INTO leak VALUES (2)").await.unwrap();
+        let after = id(&e);
+        assert_eq!(
+            after - before,
+            4,
+            "every statement spends one id, failed or not \
+             (before={before}, after={after})"
+        );
+    }
+
+    /// The same rule for a caller that opens **no** scope of its own: the REST
+    /// `/query` route and REST UPDATE/DELETE go straight to `execute_parsed`,
+    /// so the id must survive the task hop there too. Before the scope moved
+    /// into `execute_statements`, `ensure_statement_id` fell back to the
+    /// thread-local slot; under concurrency the statement resumes on a worker
+    /// that never saw it and the write spends a second id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_generic_entry_statement_spends_one_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE gid (c1 INT);").await.unwrap();
+
+        let id = |e: &std::sync::Arc<Engine>| -> u64 {
+            let out = e
+                .show_variable("next_transaction_id", crate::variables::SetScope::Global)
+                .unwrap();
+            let QueryResult::Rows { rows, .. } = out else {
+                panic!("next_transaction_id must return a row");
+            };
+            rows.rows()[0][0].to_slt_string().parse().unwrap()
+        };
+
+        // Statements that take an id and statements that read it must not
+        // share a slot. With the thread-local fallback two tasks that happened
+        // to run on one worker in sequence saw each other's leftover value —
+        // the second reused the first's id — so the total is checked across
+        // interleaved writers *and* readers.
+        const STATEMENTS: u64 = 40;
+        let before = id(&e);
+        let mut handles = Vec::new();
+        for _ in 0..STATEMENTS {
+            let engine = std::sync::Arc::clone(&e);
+            handles.push(tokio::spawn(async move {
+                // Deliberately no `with_pending_txn` here: this is the path a
+                // REST write takes. Concurrent tasks on four workers make the
+                // suspend/resume hop happen, which is what a thread-local slot
+                // cannot survive.
+                engine
+                    .execute_parsed(
+                        vec![parser::Statement::Insert {
+                            table: "gid".into(),
+                            columns: None,
+                            rows: vec![vec![parser::Literal::Int(1)]],
+                        }],
+                        "INSERT INTO gid VALUES (1)",
+                    )
+                    .await
+                    .unwrap();
+                // A read statement between two writes: it must not inherit
+                // the writer's id either.
+                engine.execute("SELECT count(*) FROM gid").await.unwrap();
+            }));
+        }
+        for h in handles {
+            h.await.unwrap();
+        }
+        let after = id(&e);
+        // Two statements per iteration: the INSERT and the SELECT.
+        assert_eq!(
+            after - before,
+            2 * STATEMENTS,
+            "each generic-entry statement must spend exactly one id \
+             (before={before}, after={after})"
+        );
     }
 }

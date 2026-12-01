@@ -1,5 +1,6 @@
 import time
 
+import pytest
 from infinity.common import ConflictType, InfinityException
 from infinity_cluster import InfinityCluster
 
@@ -93,8 +94,6 @@ class TestDatabase:
             cluster.client("node1")
             infinity2 = cluster.client("node2")
 
-            try:
+            with pytest.raises(InfinityException) as ei:
                 infinity2.create_database("test_cluster_follower_db")
-            except InfinityException as e:
-                print(e)
-                assert e.error_code == 8007
+            assert ei.value.error_code == 8007

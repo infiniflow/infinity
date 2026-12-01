@@ -51,8 +51,14 @@ impl WhitespaceAnalyzer {
             offset += 1;
         };
         if self.delimiters.is_empty() {
-            for token in input.split_whitespace() {
-                push(token.as_bytes());
+            // The reference splits on `istringstream >>`, i.e. the C locale's
+            // whitespace (`\t\n\v\f\r space`). `str::split_whitespace`
+            // additionally splits on U+00A0, U+3000 and the rest of Unicode's
+            // White_Space, which the reference keeps inside the token.
+            for token in input.split(is_reference_whitespace) {
+                if !token.is_empty() {
+                    push(token.as_bytes());
+                }
             }
             return out;
         }
@@ -77,5 +83,39 @@ impl WhitespaceAnalyzer {
             }
         }
         out
+    }
+}
+
+/// The C locale's whitespace, which is what `std::isspace` reports in the
+/// reference (`whitespace_analyzer_impl.cpp:33-40`): tab, newline, vertical
+/// tab, form feed, carriage return and space.
+pub(crate) fn is_reference_whitespace(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\u{0b}' | '\u{0c}' | '\r' | ' ')
+}
+
+#[cfg(test)]
+mod reference_whitespace_tests {
+    use super::WhitespaceAnalyzer;
+
+    /// The whitespace set is the C locale's, not Unicode's.
+    ///
+    /// The reference splits on `istringstream >>` (`std::isspace` in the C
+    /// locale: tab, newline, vertical tab, form feed, carriage return, space),
+    /// so a no-break space or an ideographic space stays inside the token.
+    /// `str::split_whitespace` breaks on those too and produced a different
+    /// token set from the reference for the same text.
+    #[test]
+    fn unicode_spaces_do_not_split_a_token() {
+        let analyzer = WhitespaceAnalyzer::new("");
+        let terms = |text: &str| -> Vec<String> {
+            analyzer.analyze(text).into_iter().map(|t| t.text).collect()
+        };
+        // A plain space still splits.
+        assert_eq!(terms("a b"), vec!["a", "b"]);
+        // NBSP and the ideographic space do not.
+        assert_eq!(terms("a\u{00a0}b"), vec!["a\u{00a0}b"]);
+        assert_eq!(terms("a\u{3000}b"), vec!["a\u{3000}b"]);
+        // Tab and newline are the reference's whitespace.
+        assert_eq!(terms("a\tb\nc"), vec!["a", "b", "c"]);
     }
 }

@@ -36,6 +36,13 @@
 //! boundary.
 
 #![allow(non_camel_case_types)]
+// This is a C ABI boundary, not engine code: the exported functions are
+// synchronous and run on the host's calling thread (the Go analyzer pool), so
+// there is no runtime to park and no scheduler to reach. `LAST_ERROR` is
+// thread-local by contract - `Analyzer_GetLastError` is defined as "the error
+// of the call this thread just made" - and `catch_unwind` is the required
+// boundary for a `cdylib` (`AGENTS.md` §7.5: a foreign API we do not own).
+#![allow(clippy::disallowed_methods)]
 
 use std::ffi::{c_char, c_int, c_uint, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};

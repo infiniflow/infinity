@@ -25,6 +25,7 @@ use common::{Error, Result};
 use expression::{Expr, Value};
 use parser::{BoolOp, ExprAst, JoinClause, Literal, OrderKey, Predicate, SelectItem};
 
+use crate::bind_context::SearchExpr;
 use crate::subquery::{
     BoundSubquery, CorrelatedExpressionsDetector, DepthColumn, SubqueryExpr, SubqueryPlan,
     SubqueryType,
@@ -93,14 +94,45 @@ impl QueryBinder {
         order_by: &[OrderKey],
         limit: Option<u64>,
         offset: Option<u64>,
+        distinct: bool,
+    ) -> Result<BoundSelectStatement> {
+        self.bind_select_with_search(
+            items, tables, join, where_pred, group_by, having, order_by, limit, offset, distinct,
+            None,
+        )
+    }
+
+    /// [`Self::bind_select`] for a statement that carries a `SEARCH` clause.
+    ///
+    /// The clause decides which pseudo-columns the plan may expose: `SCORE`
+    /// needs a fusion or a text/tensor match, `DISTANCE`/`SIMILARITY` need a
+    /// vector match with a matching metric (`BindContext::bound_search`, the
+    /// port of C++ `BoundSearch`). Without this the flags stayed false and the
+    /// planner rejected `SCORE()` even under a `MATCH TEXT` that justifies it.
+    #[allow(clippy::too_many_arguments)]
+    pub fn bind_select_with_search(
+        &self,
+        items: &[SelectItem],
+        tables: &[(String, Vec<String>)],
+        join: Option<&JoinClause>,
+        where_pred: Option<&Predicate>,
+        group_by: &[ExprAst],
+        having: Option<&Predicate>,
+        order_by: &[OrderKey],
+        limit: Option<u64>,
+        offset: Option<u64>,
+        distinct: bool,
+        search: Option<&SearchExpr>,
     ) -> Result<BoundSelectStatement> {
         // Step 1 of `BindSelect`: the root bind context, with one table binding
         // per FROM/JOIN entry. Every column of the statement is then resolved
         // through it, so a qualified `table.column` binds and an unqualified
         // name two tables produce is rejected as ambiguous.
-        let context = BindContext::from_tables(tables);
+        let mut context = BindContext::from_tables(tables);
+        context.bound_search(search)?;
         let plan = crate::plan_select_bound(
             &context, items, tables, join, where_pred, group_by, having, order_by, limit, offset,
+            distinct,
         )?;
         Ok(BoundSelectStatement::new(plan))
     }
@@ -407,6 +439,15 @@ fn bind_subquery_expr(
                 .map(|a| bind_subquery_expr(a, local, local_table, outer, correlated))
                 .collect::<Result<Vec<_>>>()?,
         },
+        // An aggregate keeps its own node; a subquery expression only needs the
+        // aggregate's arguments bound (a correlated `SUM(t.c) + 1`).
+        ExprAst::Agg { args, .. } => SubqueryExpr::Func {
+            name: "AGG".to_string(),
+            args: args
+                .iter()
+                .map(|a| bind_subquery_expr(a, local, local_table, outer, correlated))
+                .collect::<Result<Vec<_>>>()?,
+        },
     })
 }
 
@@ -534,6 +575,7 @@ mod tests {
                 &[],
                 Some(10),
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(bound.output_names, vec!["id".to_string()]);
@@ -610,6 +652,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(bound.output_names, vec!["name".to_string()]);
@@ -638,6 +681,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
             )
             .unwrap();
         assert_eq!(
@@ -659,6 +703,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
             )
             .unwrap_err();
         assert!(
@@ -678,6 +723,7 @@ mod tests {
                 &[],
                 None,
                 None,
+                false,
             )
             .is_ok());
     }
@@ -703,6 +749,10 @@ mod tests {
             | LogicalPlan::Offset { input, .. }
             | LogicalPlan::Projection { input, .. }
             | LogicalPlan::Aggregate { input, .. } => scan_columns(input, table),
+            LogicalPlan::CrossProduct { tables } => tables
+                .iter()
+                .find(|(name, _)| name == table)
+                .map(|(_, cols)| cols.clone()),
             LogicalPlan::Values { .. } => None,
         }
     }

@@ -19,7 +19,7 @@ import { Spinner } from '@/components/ui/spinner';
 import { DropOption } from '@/lib/constant/common';
 import { MoreHorizontal } from 'lucide-react';
 import { useRef } from 'react';
-import { dropDatabase } from '../actions';
+import { dropDatabase, dropTable } from '../actions';
 import { DeleteDropdown } from '../database-card';
 import {
   TreeDataProps,
@@ -62,28 +62,49 @@ const ArrowIcon = ({
 const DatabaseDropdownMenu = ({
   isHovering,
   element,
+  level,
   fetchDatabases
 }: {
   isHovering: boolean;
   element: INode;
+  level: number;
 } & TreeDataProps) => {
+  // A database node drops the database it names; a table node drops that
+  // table. Leaf nodes (Columns/Indexes/Segments) and the invisible root have
+  // nothing to drop — the menu used to be rendered for all of them and always
+  // called `dropDatabase(element.name)`, so dropping a table dropped a
+  // database that happened to share its name (and dropping `Segments` tried
+  // to drop a database called "Segments").
   const handleDelete = async () => {
-    const ret = await dropDatabase({
-      database_name: element.name,
-      drop_option: DropOption.IgnoreIfNotExists
-    });
-    if (ret.error_code === 0) {
+    const ret =
+      level === 1
+        ? await dropDatabase({
+            database_name: element.name,
+            drop_option: DropOption.IgnoreIfNotExists
+          })
+        : await dropTable({
+            database_name: String(element.parent),
+            table_name: element.name,
+            drop_option: DropOption.IgnoreIfNotExists
+          });
+    if (ret?.error_code === 0) {
       fetchDatabases?.();
+      toast({ title: 'Drop Success', description: '' });
+    } else {
       toast({
-        title: 'Drop Success',
-        description: ''
+        title: 'Drop Failed',
+        description: ret?.error_msg ?? 'The server rejected the request.',
+        variant: 'destructive'
       });
     }
   };
 
+  if (level !== 1 && level !== 2) {
+    return null;
+  }
+
   return (
     <DeleteDropdown deleteItem={handleDelete}>
-      {/* <MoreIcon className="h-5 w-5 inline-block cursor-pointer"></MoreIcon> */}
       {isHovering && (
         <MoreHorizontal className="h-5 w-5 inline-block cursor-pointer" />
       )}
@@ -151,6 +172,7 @@ const TreeNode = ({
       <DatabaseDropdownMenu
         isHovering={isHovering}
         element={element}
+        level={level}
         fetchDatabases={fetchDatabases}
       ></DatabaseDropdownMenu>
     </div>

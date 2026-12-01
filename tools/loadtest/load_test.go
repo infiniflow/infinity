@@ -219,6 +219,18 @@ func getenvDefault(k, d string) string {
 	return d
 }
 
+// maxReadErrorRate is the share of P7 reads that may fail before the phase
+// fails, whatever the latency numbers say. `LT_MAX_READ_ERROR_RATE` (percent)
+// overrides it.
+var maxReadErrorRate = func() float64 {
+	if v := os.Getenv("LT_MAX_READ_ERROR_RATE"); v != "" {
+		if n, err := strconv.ParseFloat(v, 64); err == nil && n >= 0 {
+			return n / 100
+		}
+	}
+	return 0.01
+}()
+
 func getenvInt(k string, d int) int {
 	if v := os.Getenv(k); v != "" {
 		n, err := strconv.Atoi(v)
@@ -1137,6 +1149,19 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 	}
 	if writers > 0 && len(writerErrs) > 0 {
 		r.T.Errorf("P7: %d writer error(s); first: %v", len(writerErrs), writerErrs[0])
+	}
+	// A half-dead server still answers a fraction of the reads, and the phase
+	// then runs its full window and reports a latency that says nothing about
+	// the server. Bound the error rate over everything the phase attempted.
+	attempts := readSuccess.Load() + readErrs.Load()
+	if attempts > 0 {
+		rate := float64(readErrs.Load()) / float64(attempts)
+		if rate > maxReadErrorRate {
+			r.T.Errorf(
+				"P7: %.1f%% of %d reads failed (limit %.1f%%); first: %v",
+				rate*100, attempts, maxReadErrorRate*100, firstReadErr,
+			)
+		}
 	}
 	detail := fmt.Sprintf("%d readers / %d writers for %s (%d fixed clients): %d reads, p50 %s p99 %s, %d read errors, %d rows written",
 		readers, writers, dur, len(r.clients), len(all), p50.Round(time.Microsecond), p99.Round(time.Microsecond),

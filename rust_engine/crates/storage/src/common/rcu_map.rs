@@ -307,6 +307,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMultiMap<K, V> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod reference_suite {
     //! Ports of `src/unit_test/storage/common/test_rcu_multimap_ut.cpp`
     //! (functional cases; the benchmark cases stay performance tests).
@@ -687,6 +688,7 @@ impl<K: Ord + Clone, V: Clone + PartialEq> RcuMap<K, V> {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod map_reference_suite {
     //! Ports of the `RcuMapTest` functional cases in
     //! `test_rcu_multimap_ut.cpp`.
@@ -888,6 +890,7 @@ mod map_reference_suite {
 }
 
 #[cfg(test)]
+#[allow(clippy::disallowed_methods)]
 mod concurrency_reference_suite {
     //! C++: `RcuMultiMapTest.TestConcurrentInsertAndRead` and
     //! `TestConcurrentInsertDeleteRead` (multi), plus the `RcuMapTest`

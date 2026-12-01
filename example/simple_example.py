@@ -34,11 +34,11 @@ try:
     db_instance = infinity_instance.get_database("default_db")
 
     # Drop my_table if it already exists
-    db_instance.drop_table("my_table", infinity.common.ConflictType.Ignore)
+    db_instance.drop_table("example_my_table", infinity.common.ConflictType.Ignore)
 
-    # Create a table named "my_table"
+    # Create a table named "example_my_table"
     table_instance = db_instance.create_table(
-        "my_table",
+        "example_my_table",
         {
             "num": {"type": "integer", "constraints": ["PRIMARY KEY"]},
             "body": {"type": "varchar"},
@@ -82,7 +82,7 @@ try:
     res = table_instance.output(["num", "body", "vec"]).explain(ExplainType.Pipeline)
     print(res)
 
-    db_instance.drop_table("my_table", infinity.common.ConflictType.Error)
+    db_instance.drop_table("example_my_table", infinity.common.ConflictType.Error)
 
     infinity_instance.disconnect()
 

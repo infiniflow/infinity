@@ -4,7 +4,6 @@ import infinity
 import numpy as np
 import pandas as pd
 import pytest
-from common.utils import trace_expected_exceptions
 from infinity.common import ConflictType, InfinityException
 from infinity.errors import ErrorCode
 from infinity.infinity_http import infinity_http
@@ -151,9 +150,10 @@ class TestInfinity:
         assert e.type == InfinityException
         assert e.value.args[0] == ErrorCode.TABLE_NOT_EXIST
 
-    @trace_expected_exceptions
-    @pytest.mark.parametrize("column_types", common_values.types_array)
-    @pytest.mark.parametrize("column_types_example", common_values.types_example_array)
+    @pytest.mark.parametrize(
+        "column_types, column_types_example",
+        list(zip(common_values.types_array, common_values.types_example_array)),
+    )
     def test_delete_table_all_row_met_the_condition(
         self, column_types, column_types_example, suffix
     ):
@@ -161,24 +161,27 @@ class TestInfinity:
         db_obj.drop_table(
             "test_delete_table_all_row_met_the_condition" + suffix, ConflictType.Ignore
         )
+        # c0 carries the predicate: not every supported type renders into a
+        # parsable WHERE literal (e.g. the varchar example contains '^')
         db_obj.create_table(
             "test_delete_table_all_row_met_the_condition" + suffix,
-            {"c1": {"type": column_types}},
+            {"c0": {"type": "int"}, "c1": {"type": column_types}},
             ConflictType.Error,
         )
         table_obj = db_obj.get_table(
             "test_delete_table_all_row_met_the_condition" + suffix
         )
-        try:
-            table_obj.insert([{"c1": column_types_example}])
-            print("insert c1 = " + str(column_types_example))
-        except Exception as e:
-            print(e)
-        try:
-            table_obj.delete("c1 = " + str(column_types_example))
-            print("delete c1 = " + str(column_types_example))
-        except Exception as e:
-            print(e)
+        table_obj.insert([{"c0": 1, "c1": column_types_example}])
+
+        before, extra_result = table_obj.output(["*"]).to_df()
+        assert len(before) == 1
+
+        res = table_obj.delete("c0 = 1")
+        assert res.error_code == ErrorCode.OK
+        assert res.deleted_rows == 1
+
+        after, extra_result = table_obj.output(["*"]).to_df()
+        assert len(after) == 0
 
         db_obj.drop_table(
             "test_delete_table_all_row_met_the_condition" + suffix, ConflictType.Error
@@ -374,43 +377,31 @@ class TestInfinity:
         assert e.type == InfinityException
         assert e.value.args[0] == ErrorCode.TABLE_NOT_EXIST
 
-    @trace_expected_exceptions
+    @staticmethod
+    def _where_clause(column_type, value):
+        """Render a predicate that matches exactly the value written by the test.
+
+        A vector value has no SQL literal form, so it is matched by the
+        identity predicate. ``str(True)`` is not a SQL literal either.
+
+        Floating-point literals must reproduce the stored value exactly: the
+        column is widened to f64 before comparison, so ``str()`` of an f32
+        (``0.33333334``) parses to a different f64 than the stored
+        ``0.3333333432674408`` and the predicate would match nothing.
+        """
+        if column_type.startswith("vector"):
+            return "c1 = c1"
+        if isinstance(value, (float, np.floating)):
+            return "c1 = " + repr(float(value))
+        if column_type == "varchar":
+            return "c1 = '" + str(value).replace("'", "''") + "'"
+        if column_type == "bool":
+            return "c1 = true"
+        return "c1 = " + str(value)
+
     @pytest.mark.parametrize(
-        "column_types",
-        [
-            "int",
-            "int8",
-            "int16",
-            "int32",
-            "int64",
-            "integer",
-            "float",
-            "float32",
-            "double",
-            "float64",
-            "varchar",
-            "bool",
-            "vector, 3, float",
-        ],
-    )
-    @pytest.mark.parametrize(
-        "column_types_example",
-        [
-            1,
-            127,
-            32767,
-            2147483647,
-            pow(2, 63) - 1,
-            10,
-            1.1,
-            np.float32(1 / 3),
-            np.double(1 / 3),
-            np.float64(1 / 3),
-            "^789$ test insert varchar",
-            True,
-            np.array([1.1, 2.2, 3.3]),
-            [1, 2, 3],
-        ],
+        "column_types, column_types_example",
+        list(zip(common_values.types_array, common_values.types_example_array)),
     )
     def test_various_expression_in_where_clause(
         self, column_types, column_types_example, http, suffix
@@ -429,17 +420,17 @@ class TestInfinity:
         table_obj = db_obj.get_table("test_various_expression_in_where_clause" + suffix)
 
         values = [{"c1": column_types_example} for _ in range(5)]
-        try:
-            table_obj.insert(values)
+        table_obj.insert(values)
 
-            insert_res, extra_result = table_obj.output(["*"]).to_df()
-            print(insert_res)
+        insert_res, extra_result = table_obj.output(["*"]).to_df()
+        assert len(insert_res) == 5
 
-            table_obj.delete("c1 = " + str(column_types_example))
-            delete_res, extra_result = table_obj.output(["*"]).to_df()
-            print(delete_res)
-        except Exception as e:
-            print(e)
+        res = table_obj.delete(self._where_clause(column_types, column_types_example))
+        assert res.error_code == ErrorCode.OK
+        assert res.deleted_rows == 5
+
+        delete_res, extra_result = table_obj.output(["*"]).to_df()
+        assert len(delete_res) == 0
 
         res = db_obj.drop_table(
             "test_various_expression_in_where_clause" + suffix, ConflictType.Error

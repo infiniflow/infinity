@@ -21,6 +21,9 @@
 //! pairs out of the query text, and a plain keyword has none, so it gave up
 //! before the option was ever consulted.
 
+// An integration test spawns the statements it races on the test's own runtime.
+#![allow(clippy::disallowed_methods)]
+
 use executor::{Engine, QueryResult};
 
 async fn rows(engine: &Engine, sql: &str) -> Vec<Vec<String>> {

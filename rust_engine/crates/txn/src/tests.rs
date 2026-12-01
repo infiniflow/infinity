@@ -14,6 +14,10 @@
 
 //! Tests for the commit pipeline, the typed WAL and the transaction manager.
 
+// A test owns its threads: `tokio::spawn` here creates the concurrent commit
+// the case asserts on, on the test's own runtime.
+#![allow(clippy::disallowed_methods)]
+
 use super::*;
 use storage::RocksMetaStore;
 use tempfile::tempdir;
@@ -1084,4 +1088,38 @@ async fn flush_per_second_timer_syncs_the_commit_the_window_skipped() {
 
     // A second call with the window already synced is a no-op, not an error.
     m.flush_wal_if_due().await.unwrap();
+}
+
+/// The statement id lives in the **task**, so it is the same id before and
+/// after the statement suspends, and it is gone once the scope ends.
+///
+/// `begin_statement` used to write a `thread_local`. A statement awaits (the
+/// WAL, the allocator) and resumes on whichever worker is free, so the write
+/// path looked for the id on a thread that never saw it and took a second one —
+/// the WAL frame then carried a value the reference never produces.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_statement_id_rides_on_the_task() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = manager(dir.path()).await;
+
+    // Inside the scope: the id is taken once and read back after a suspension.
+    let (first, again) = TxnManager::with_pending_txn(async {
+        let first = m.begin_statement();
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        (first, m.ensure_statement_id())
+    })
+    .await;
+    assert_eq!(
+        first, again,
+        "the write path must reuse the id the statement already took"
+    );
+
+    // After the scope, nothing is pending: the next statement takes its own id
+    // rather than inheriting the previous one.
+    assert!(
+        m.ensure_statement_id() > again,
+        "a new statement must take a fresh id, not reuse the finished one"
+    );
 }

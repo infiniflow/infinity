@@ -491,7 +491,11 @@ impl SpannIndex {
                 // growth of `set`: the set prunes at its capacity, so a
                 // replacement leaves its length unchanged although the leaf did
                 // admit rows.
-                if allowed.is_some() && scanned >= budget {
+                // `beam` is a work bound for every query, not only a filtered
+                // one: `allowed` is `None` when there is no mask, and gating
+                // the check on it turned an unfiltered SPANN search into a
+                // full leaf scan (`nprobe`/`beam` had no effect).
+                if scanned >= budget {
                     break;
                 }
                 let query = part.make_query(&self.rotation, q);
@@ -859,5 +863,33 @@ mod tests {
         let rows = clustered(20, 4, 2);
         let index = SpannIndex::build(rows, opts(16, Encode::Rabitq)).unwrap();
         assert!(index.search(&[1.0, 2.0], 5, None).is_empty());
+    }
+
+    /// `beam` bounds the leaf scans of an **unfiltered** query.
+    ///
+    /// The budget check was gated on `allowed.is_some()`, and `allowed` is
+    /// `None` when the query carries no mask, so a plain search probed every
+    /// leaf: `beam` was a no-op and the latency ceiling it exists for was gone.
+    /// A beam of one has to reach fewer leaves than the whole tree.
+    #[test]
+    fn beam_bounds_an_unfiltered_search() {
+        let rows = random_points(2_000, 32, 64);
+        let index = SpannIndex::build(rows.clone(), opts(32, Encode::None)).unwrap();
+        let q = &rows[7].1;
+
+        let wide = index.search(q, 10, None);
+        let narrow = index.search(q, 10, Some(1));
+        // Both answer, but a single-leaf probe cannot reach the whole tree; the
+        // results must differ unless the nearest rows all live in one leaf.
+        assert_eq!(wide.len(), 10);
+        assert_eq!(narrow.len(), 10);
+        let differing = wide
+            .iter()
+            .filter(|(id, _)| !narrow.iter().any(|(n, _)| n == id))
+            .count();
+        assert!(
+            differing > 0,
+            "beam=1 must not scan every leaf; it returned the full-tree answer"
+        );
     }
 }

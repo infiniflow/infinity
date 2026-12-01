@@ -121,6 +121,15 @@ def copy_all(data_dir, copy_dir):
 
 
 # main
+def parse_bool_flag(value: str) -> bool:
+    """`1`/`true`/`yes`/`on` are true; anything else is false.
+
+    Used for `-jc`: the flag is also written `-jc=1`, which `store_true`
+    rejects and `type=bool` misreads (`bool("0")` is true).
+    """
+    return value.strip().lower() in {"1", "true", "yes", "on"}
+
+
 if __name__ == "__main__":
     print("Note: this script must be run under root directory of the project.")
 
@@ -155,8 +164,21 @@ if __name__ == "__main__":
     parser.add_argument("--loop", type=int, required=False, default=1)
     parser.add_argument("-d", "--data", type=str, default=data_dir, dest="data")
     parser.add_argument("-c", "--copy", type=str, default=copy_dir, dest="copy")
+    # The flag means "generate and copy the fixtures, run nothing". It has to
+    # accept both spellings the repo uses: the bare `-jc` and the historical
+    # `-jc=1` / `-jc=0`, which eight CI steps still pass. `nargs="?"` with a
+    # small value parser gives that; `action="store_true"` alone rejects
+    # `-jc=1` with argparse exit code 2, which killed every job that warms the
+    # fixtures before its suite. `type=bool` was wrong for the opposite
+    # reason: every non-empty string, `0` included, was true.
     parser.add_argument(
-        "-jc", "--just_copy", type=bool, default=False, dest="just_copy_all_data"
+        "-jc",
+        "--just_copy",
+        nargs="?",
+        const="1",
+        default="0",
+        type=parse_bool_flag,
+        dest="just_copy_all_data",
     )
 
     args = parser.parse_args()
@@ -203,7 +225,7 @@ if __name__ == "__main__":
     os.makedirs("/var/infinity/test_data/tmp")
 
     print("Start copying data...")
-    if args.just_copy_all_data is True:
+    if args.just_copy_all_data:
         copy_all(args.data, args.copy)
     else:
         copy_all(args.data, args.copy)

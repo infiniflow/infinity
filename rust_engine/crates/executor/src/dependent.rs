@@ -402,6 +402,23 @@ impl Builder<'_> {
             ExprAst::Not(a) => ExprAst::Not(Box::new(self.expr(a)?)),
             ExprAst::And(a, b) => ExprAst::And(Box::new(self.expr(a)?), Box::new(self.expr(b)?)),
             ExprAst::Or(a, b) => ExprAst::Or(Box::new(self.expr(a)?), Box::new(self.expr(b)?)),
+            // An aggregate keeps its own node, so its DISTINCT flag and
+            // computed arguments survive the rewrite; only the arguments can
+            // carry a correlated column.
+            ExprAst::Agg {
+                func,
+                args,
+                distinct,
+                star,
+            } => ExprAst::Agg {
+                func: *func,
+                args: args
+                    .iter()
+                    .map(|a| self.expr(a))
+                    .collect::<Result<Vec<_>>>()?,
+                distinct: *distinct,
+                star: *star,
+            },
             ExprAst::Column(_) | ExprAst::Literal(_) => expr.clone(),
         })
     }

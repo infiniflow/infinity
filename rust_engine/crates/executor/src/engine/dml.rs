@@ -910,7 +910,16 @@ impl Engine {
         let typed = if rows.len() >= 16 {
             let rows_bg = Arc::clone(&rows);
             let types_bg = types.clone();
-            tokio::task::spawn_blocking(move || typed_append_block(&rows_bg, &types_bg))
+            // `typed_append_block` is a pure-CPU leaf: it reads only the rows
+            // and the declared types, so it needs neither the session nor
+            // `read_ts` that `scheduler().spawn_blocking` would carry over.
+            #[expect(
+                clippy::disallowed_methods,
+                reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
+            )]
+            let handle =
+                tokio::task::spawn_blocking(move || typed_append_block(&rows_bg, &types_bg));
+            handle
                 .await
                 .unwrap_or_else(|_| typed_append_block(&rows, &types))
         } else {
@@ -929,6 +938,10 @@ impl Engine {
         let alloc_table = table.to_string();
         let alloc_table_id = meta.id.to_string();
         let alloc_rows = rows.len();
+        // Even an exhausted cooperative budget must let the first poll reach
+        // the mutex. This future only acquires one lock.
+        let mut batch_turn = std::pin::pin!(tokio::task::unconstrained(gate.lock()));
+        let mut acquired = None;
         let ts = self
             .txn
             .commit_at_deferred_with(t, ts, async |txn| {
@@ -937,6 +950,16 @@ impl Engine {
                 // must not park (see `reserve_rows_at`).
                 let range = self.reserve_rows_at(&alloc_table, alloc_rows, new_segment, ts)?;
                 *allocated.lock().unwrap() = range;
+                // Join the table mutex's FIFO in row-allocation order. A later
+                // WAL sync can finish first; letting that writer seal a text
+                // chunk across these rows leaves a hole after restart. Poll
+                // once to acquire or enqueue, retaining the same pinned waiter.
+                // Waiting here would hold up the global WAL commit turn.
+                acquired = tokio::select! {
+                    biased;
+                    guard = &mut batch_turn => Some(guard),
+                    () = std::future::ready(()) => None,
+                };
                 if let Some(block) = typed {
                     txn.set_typed_commands(vec![self.append_command(
                         &alloc_table,
@@ -954,7 +977,7 @@ impl Engine {
         let base = range.base;
         // Deferred publish: the commit becomes visible when the bottom half
         // below is done (the guard publishes, on the error path too).
-        let _visible = BottomGuard::new(&self.txn, ts);
+        let visible = BottomGuard::new(&self.txn, ts);
         // The bottom half: the block's `version` ts, the import extent, the
         // index entries and the block mirror. On a pooled engine this runs on
         // the table's `BottomExecutor` worker and the statement waits, as
@@ -977,15 +1000,11 @@ impl Engine {
         let bottom_row_count = rows.len();
         let bottom_rows = rows;
         let bottom_cells = cells;
-        // The gate now covers the **critical section only**: the index entries
-        // and the block append of this commit. Everything above it - validation,
-        // encoding, the WAL write and the row-range allocation - runs
-        // concurrently, and the rows of two commits may reach the bottom in
-        // either order (the block buffer keeps row order, `buffer_rows` explains
-        // how). Optimize/compact still exclude this section, which is what the
-        // gate guarantees for them.
         let gate_wait = std::time::Instant::now();
-        let _batch = gate.lock().await;
+        let batch = match acquired {
+            Some(guard) => guard,
+            None => batch_turn.await,
+        };
         let gate_waited = gate_wait.elapsed();
         self.run_commit_bottom(&shard_key, move |engine: &Engine| {
             Box::pin(async move {
@@ -1150,6 +1169,11 @@ impl Engine {
         // checkpoint, and the reference bounds it with a timer - which a bulk
         // import outruns. Seal it here when it passes its budget.
         self.seal_pending_over_budget(table).await;
+        // A following point delete must be able to read this insert. Let
+        // earlier commits finish without holding the table's publication gate.
+        drop(batch);
+        drop(visible);
+        self.txn.wait_visible(ts).await;
         Ok(QueryResult::Inserted { count: row_count })
     }
 
@@ -1351,7 +1375,7 @@ impl Engine {
             })
             .await?;
         let range = *allocated.lock().unwrap();
-        let _visible = BottomGuard::new(&self.txn, ts);
+        let visible = BottomGuard::new(&self.txn, ts);
         // One copy of the rewritten rows: the block buffer takes them as
         // `Value`s, and the caller keeps its slice for the index hooks.
         let extra: Vec<(usize, Vec<Value>)> = rows
@@ -1366,6 +1390,13 @@ impl Engine {
         let record = *record.lock().unwrap();
         self.delete_bottom(table, deletes, record, extra, ts)
             .await?;
+        // The same acknowledgement `append_in_block` gives an insert and
+        // `DeleteInBlock` gives a delete: an earlier bottom half may still hold
+        // the visibility clock below this commit, and the caller is about to
+        // report success. Without this wait the reply could reach the client
+        // before a reader can see the rewritten rows.
+        drop(visible);
+        self.txn.wait_visible(ts).await;
         Ok(range)
     }
 
@@ -2278,7 +2309,16 @@ impl Engine {
             let mut handles = Vec::with_capacity(jobs.len());
             for (key, ci, tokenizer) in jobs {
                 let cells = Arc::clone(cells);
-                handles.push(tokio::task::spawn_blocking(move || {
+                // One job per column, all awaited together: a fan-out, so it
+                // cannot go through `scheduler().spawn_blocking` (which is
+                // awaited one job at a time and would serialise it). The body
+                // is `cells` + `prepare_doc`, neither of which reads the
+                // session or `read_ts`.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "fan-out of pure-CPU tokeniser bodies: no session or read_ts, and the helper would serialise them"
+                )]
+                let handle = tokio::task::spawn_blocking(move || {
                     let rows = cells
                         .iter()
                         .map(|row| {
@@ -2288,7 +2328,8 @@ impl Engine {
                         })
                         .collect();
                     (key, rows)
-                }));
+                });
+                handles.push(handle);
             }
             let mut out = Vec::with_capacity(handles.len());
             for handle in handles {
@@ -2615,14 +2656,21 @@ impl Engine {
                 }
                 if !to_analyse.is_empty() {
                     let tokenizer = tokenizer.clone();
-                    let analyzed = tokio::task::spawn_blocking(move || {
+                    // `prepare_doc` is a pure-CPU leaf over the collected
+                    // (slot, seq, text) triples; no session or `read_ts`.
+                    #[expect(
+                        clippy::disallowed_methods,
+                        reason = "pure-CPU tokeniser batch: reads only the collected texts, so it needs no session or read_ts"
+                    )]
+                    let handle = tokio::task::spawn_blocking(move || {
                         to_analyse
                             .into_iter()
                             .map(|(slot, seq, text)| (slot, prepare_doc(seq, &text, &tokenizer)))
                             .collect::<Vec<_>>()
-                    })
-                    .await
-                    .expect("text analysis must not fail the publish");
+                    });
+                    let analyzed = handle
+                        .await
+                        .expect("text analysis must not fail the publish");
                     for (slot, doc) in analyzed {
                         if let Some(cell) = slots.get_mut(slot) {
                             *cell = Some(doc);
@@ -2631,7 +2679,12 @@ impl Engine {
                 }
                 let prepared: Vec<PreparedDoc> = slots.into_iter().flatten().collect();
                 if prepared.is_empty() {
-                    return;
+                    // No text in this segment run: skip **this** run, not the
+                    // rest of the batch. Returning here dropped every later
+                    // chunk and skipped its `note_unsealed`, so a `COPY` whose
+                    // first run held no text published nothing for the rest of
+                    // its rows.
+                    continue;
                 }
                 // Phase 2, one lock acquisition for the run.
                 let capacity = self.memindex_capacity();

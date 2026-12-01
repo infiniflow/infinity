@@ -53,4 +53,7 @@ if __name__ == "__main__":
     if use_sudo:
         cmd.append("--use_sudo")
     process = subprocess.Popen(cmd)
-    process.wait()
+    # `wait()` alone discards pytest's verdict: the script used to exit 0 no
+    # matter how many cluster cases failed, so the CI step that runs it was
+    # always green. Propagate the child's status.
+    sys.exit(process.wait())

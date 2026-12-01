@@ -42,6 +42,14 @@
 //! first torn / corrupt record. Appends are serialized by `&mut self` (single
 //! writer), matching the engine's serial `WriteWAL` stage.
 
+// The WAL is a **storage-layer** writer: it runs below `executor` (which owns
+// the scheduler and its session/read_ts carriers), so it cannot reach
+// `scheduler().spawn_blocking`, and it needs none of what that helper carries
+// - a WAL job touches one `File` and no statement state. Every call here is a
+// single bounded syscall (open / write / `sync_all` / rename) dispatched to
+// the pool so the async worker stays free, which is exactly `AGENTS.md` §7.3.
+#![allow(clippy::disallowed_methods)]
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -78,8 +86,57 @@ pub struct WalManager {
 
 impl WalManager {
     /// Opens (creating if needed) the WAL at `path` for appending.
+    /// Cuts a WAL file back to the end of its last whole record.
+    ///
+    /// Only the **tail** is ever shortened: the walk stops at the first record
+    /// that does not decode, and `decode_entries` has already decided whether
+    /// that is a torn tail or mid-log damage. Damage is reported instead of
+    /// silently repaired, and an intact file is left untouched (no write at
+    /// all when the whole file decodes).
+    async fn truncate_torn_tail(path: &Path) -> Result<()> {
+        let bytes = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::io(path, e)),
+        };
+        let mut rest = &bytes[..];
+        let mut good = 0usize;
+        while !rest.is_empty() {
+            match WalEntry::read_adv(rest) {
+                Some((_, size)) => {
+                    rest = &rest[size..];
+                    good += size;
+                }
+                None => break,
+            }
+        }
+        if good == bytes.len() {
+            return Ok(());
+        }
+        // Suffix data must be written before the length is cut: a crash between
+        // the two leaves a longer file whose extra bytes are still a prefix of
+        // the same record, which the next open repairs the same way.
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .await
+            .map_err(|e| Error::io(path, e))?;
+        file.set_len(good as u64)
+            .await
+            .map_err(|e| Error::io(path, e))?;
+        file.sync_all().await.map_err(|e| Error::io(path, e))?;
+        Ok(())
+    }
+
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
+        // A crash leaves the last record incomplete, and this handle appends at
+        // the end of the file. Keeping those bytes would put the next commit
+        // *after* a record whose declared end no longer matches anything, and
+        // the following recovery would read the pair as mid-log damage - a
+        // failed open where the previous decoder silently dropped the new
+        // commit. Repair the tail once, here, before any append.
+        Self::truncate_torn_tail(&path).await?;
         let open_path = path.clone();
         let (file, file_size) =
             tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
@@ -369,12 +426,15 @@ impl WalManager {
         Ok(kept)
     }
 
-    /// Reads every valid entry from a WAL file path, stopping at the first
-    /// record the reference's `ReadAdv` would reject.
+    /// Reads every decodable entry from a WAL file path.
+    ///
+    /// A torn tail (the crash's last partial frame) ends the walk normally; a
+    /// record that fails to decode while a valid frame still follows is an
+    /// error, not a short read - see [`decode_entries`].
     pub async fn read_all(path: impl AsRef<Path>) -> Result<Vec<WalEntry>> {
         let path = path.as_ref();
         match tokio::fs::read(path).await {
-            Ok(buf) => Ok(decode_entries(&buf)),
+            Ok(buf) => decode_entries(&buf),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(Error::io(path, e)),
         }
@@ -450,14 +510,94 @@ fn sync_filesystem(file: &std::fs::File) -> std::io::Result<()> {
 ///
 /// Each iteration hands [`WalEntry::read_adv`] the rest of the buffer, which is
 /// exactly the `max_bytes` the reference passes to `WalEntry::ReadAdv` from
-/// `WalEntryIterator::Next`. A rejected record ends the walk.
-pub(crate) fn decode_entries(mut buf: &[u8]) -> Vec<WalEntry> {
+/// `WalEntryIterator::Next`.
+///
+/// A record that does not decode ends the walk, because the reference stops
+/// there too. The two cases are not the same, though, and this function tells
+/// them apart **from the record header alone**:
+///
+/// - **The tail** — the header is incomplete, or the `size` it declares reaches
+///   past the end of the file, or the record fills exactly the rest of the file
+///   and still does not decode. Nothing was written over and nothing follows it,
+///   so the prefix decoded so far is everything the log holds. A crash leaves
+///   this shape, and so does a record that was written whole but corrupt at the
+///   very end: the recoverable prefix is the same either way. This returns
+///   `Ok`.
+/// - **Damage in the middle** — the record's `size` fits and **bytes continue
+///   past it**, yet the record does not decode. The reference would drop every
+///   commit behind the damage; returning them as "the whole log" is how a
+///   reader silently loses rows. This returns an error naming the offset and how
+///   much of the file lies beyond it.
+///
+/// The decision deliberately never looks **inside** a record. An `AppendV2`
+/// carries opaque column data, so any byte pattern at all - including the image
+/// of a whole `WalEntry` - can appear in a payload; scanning one for "the next
+/// frame" would report a torn tail as corruption whenever a table happened to
+/// store those bytes. The header is the only part of a record whose meaning is
+/// fixed, and it is enough: the `size` tells where the record would end, and the
+/// file length tells whether anything follows.
+pub(crate) fn decode_entries(buf: &[u8]) -> Result<Vec<WalEntry>> {
     let mut out = Vec::new();
-    while let Some((entry, size)) = WalEntry::read_adv(buf) {
-        out.push(entry);
-        buf = &buf[size..];
+    let mut consumed = 0usize;
+    let mut rest = buf;
+    while !rest.is_empty() {
+        match WalEntry::read_adv(rest) {
+            Some((entry, size)) => {
+                out.push(entry);
+                rest = &rest[size..];
+                consumed += size;
+            }
+            None => {
+                if let Some(beyond) = damage_beyond(rest) {
+                    return Err(Error::Wal(format!(
+                        "WAL is corrupt at offset {consumed}: a {}-byte record there does \
+                         not decode, and {beyond} byte(s) of log lie beyond it",
+                        declared_size(rest).unwrap_or(0)
+                    )));
+                }
+                break;
+            }
+        }
     }
-    out
+    Ok(out)
+}
+
+/// The `size` a record header declares, when a whole one is present.
+fn declared_size(buf: &[u8]) -> Option<i64> {
+    if buf.len() < crate::wal_entry::WAL_ENTRY_HEADER_LEN {
+        return None;
+    }
+    Some(i32::from_le_bytes(buf[0..4].try_into().ok()?) as i64)
+}
+
+/// For a record that does not decode, how many bytes of log lie **beyond** it.
+///
+/// `None` means there are none: the header is cut short, the declared `size`
+/// reaches past the end of the file, or the record ends exactly at the end of
+/// the file. All three are the tail - there is no commit behind the break to
+/// lose.
+///
+/// The writer appends a whole frame at a time, so a crash leaves either a
+/// complete record or a prefix of one; a record whose `size` fits and which is
+/// followed by more log is a record that was written and is wrong.
+fn damage_beyond(buf: &[u8]) -> Option<usize> {
+    let size = declared_size(buf)?;
+    let header = crate::wal_entry::WAL_ENTRY_HEADER_LEN as i64;
+    // A size that cannot describe a record is **not** automatically a tail: a
+    // negative size, or one smaller than the header that carries it, is a
+    // complete header holding an impossible value. If bytes follow it, that is
+    // damage - a header of `-1` in front of an intact record used to end the
+    // walk `Ok` and drop the record without a word.
+    //
+    // Size `0` is the one impossible value that stays a tail: it is what a
+    // zero-filled page left by a crash looks like, and nothing in it is a
+    // record to lose.
+    if size < header {
+        let header_len = header as usize;
+        return (size != 0 && buf.len() > header_len).then(|| buf.len() - header_len);
+    }
+    let end = usize::try_from(size).ok()?;
+    (end < buf.len()).then(|| buf.len() - end)
 }
 
 #[cfg(test)]
@@ -579,6 +719,147 @@ mod tests {
         bytes[33] ^= 0xFF; // inside the `db1` string
         std::fs::write(&path, &bytes).unwrap();
         assert!(WalManager::read_all(&path).await.unwrap().is_empty());
+    }
+
+    /// Damage in the **middle** of a log is an error, not a shorter log.
+    ///
+    /// A torn tail is normal: nothing follows it, so the decoded prefix is the
+    /// whole log. A record that fails to decode while **more log follows it** is
+    /// a different thing - the commits behind it are lost if the reader calls
+    /// the prefix "everything" - so `read_all` must report it.
+    #[tokio::test]
+    async fn a_corrupt_record_in_the_middle_is_reported() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let second = entry(43, 8);
+        let mut bytes = GOLDEN_ENTRY.to_vec();
+        second.write_adv(&mut bytes);
+        let beyond = bytes.len() - GOLDEN_ENTRY.len();
+        // Damage the first record's payload, leaving the second intact.
+        bytes[33] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalManager::read_all(&path).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("offset 0"),
+            "error should name the offset: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("{beyond} byte(s) of log lie beyond it")),
+            "error should say how much log the damage hides: {msg}"
+        );
+    }
+
+    /// An impossible size in a header is damage when a record follows it.
+    ///
+    /// A negative size, or one smaller than the header itself, describes no
+    /// record at all; treating it as a tail ended the walk `Ok` and dropped the
+    /// intact records behind it. Size `0` stays a tail: that is a zero-filled
+    /// page, not a record to lose.
+    #[tokio::test]
+    async fn an_impossible_size_with_bytes_behind_it_is_damage() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut bytes = Vec::new();
+        for bad in [-1i32, 1, 23] {
+            bytes.clear();
+            bytes.extend_from_slice(&bad.to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 20]); // rest of a 24-byte header
+            bytes.extend_from_slice(&GOLDEN_ENTRY); // an intact record behind it
+            std::fs::write(&path, &bytes).unwrap();
+            let err = match WalManager::read_all(&path).await {
+                Ok(entries) => panic!("size {bad} should be damage, got {} entries", entries.len()),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("corrupt at offset 0"), "{err}");
+        }
+        // `0` is the zero-filled tail a crash can leave: recoverable.
+        bytes.clear();
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 20]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(WalManager::read_all(&path).await.unwrap().is_empty());
+    }
+
+    /// Opening a WAL that ends in a torn record cuts it back, so the next
+    /// append cannot turn the tear into mid-log damage.
+    ///
+    /// Appends go to the end of the file. Leaving the torn bytes there put the
+    /// next commit behind a record whose declared end matches nothing, and the
+    /// following recovery reported corruption instead of opening.
+    #[tokio::test]
+    async fn opening_repairs_a_torn_tail_before_appending() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut bytes = GOLDEN_ENTRY.to_vec();
+        // A record whose declared size reaches past the end of the file.
+        bytes.extend_from_slice(&200i32.to_le_bytes());
+        bytes.extend_from_slice(&[0x11u8; 40]);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut wal = WalManager::open(&path).await.unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap().len(),
+            GOLDEN_ENTRY.len(),
+            "the torn tail must be cut before the first append"
+        );
+        // The next commit lands right after the last whole record, and the file
+        // decodes cleanly - no mid-log damage.
+        wal.append(&entry(43, 8)).await.unwrap();
+        drop(wal);
+        let records = WalManager::read_all(&path).await.unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].commit_ts, 8);
+    }
+
+    /// A record's own bytes inside a row payload do not change the verdict.
+    ///
+    /// An `AppendV2` carries opaque column data, so a table can legitimately
+    /// store the exact image of a whole `WalEntry` (as a `UInt8` embedding, for
+    /// one) - checksum included, since the CRC is over the frame. A reader that
+    /// scanned the payload for "the next frame" would find that image and call
+    /// this torn tail mid-log damage, refusing a directory the reference
+    /// recovers. The verdict comes from the header: the declared size reaches
+    /// past the end of the file, so nothing lies beyond the break.
+    #[tokio::test]
+    async fn an_embedded_frame_does_not_change_the_verdict() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        // An outer record whose payload holds the golden entry's bytes and then
+        // a partial fill; the crash cut it before the declared size.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&200i32.to_le_bytes()); // declared size, more than follows
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // checksum
+        bytes.extend_from_slice(&7i64.to_le_bytes()); // txn id
+        bytes.extend_from_slice(&9u64.to_le_bytes()); // commit ts
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // one command
+        bytes.push(24); // APPEND_V2
+        bytes.extend_from_slice(&GOLDEN_ENTRY); // the "row data"
+        bytes.extend_from_slice(&[0xA5u8; 40]); // the rest of that row data
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(
+            WalManager::read_all(&path).await.unwrap().is_empty(),
+            "a complete frame inside a payload must not be mistaken for a boundary"
+        );
+    }
+
+    /// The same bytes with the damage in the **last** record still decode to
+    /// the intact prefix: that is a torn tail, not corruption.
+    #[tokio::test]
+    async fn a_corrupt_last_record_keeps_the_prefix() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut bytes = GOLDEN_ENTRY.to_vec();
+        entry(43, 8).write_adv(&mut bytes);
+        let tail = bytes.len();
+        // Inside the second record's `txn_id`: the CRC covers it, and no frame
+        // follows, so this is a torn tail.
+        bytes[tail - 20] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            WalManager::read_all(&path).await.unwrap(),
+            vec![golden_entry()]
+        );
     }
 
     /// Check 2 (`wal_entry_impl.cpp:2233`): the trailing `i32` must repeat the

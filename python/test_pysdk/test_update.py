@@ -3,7 +3,6 @@ import time
 import infinity
 import pandas as pd
 import pytest
-from common.utils import trace_expected_exceptions
 from infinity.common import ConflictType, InfinityException, SparseVector
 from infinity.errors import ErrorCode
 from infinity.infinity_http import infinity_http
@@ -124,7 +123,6 @@ class TestInfinity:
         res = db_obj.drop_table("test_update" + suffix, ConflictType.Error)
         assert res.error_code == ErrorCode.OK
 
-    @trace_expected_exceptions
     def test_update_empty_table(self, suffix):
 
         # connect
@@ -147,9 +145,28 @@ class TestInfinity:
         res = db_obj.drop_table("test_update_empty_table" + suffix, ConflictType.Error)
         assert res.error_code == ErrorCode.OK
 
-    @trace_expected_exceptions
+    @staticmethod
+    def _updated_value(index):
+        """A value that differs from ``types_example_array[index]``."""
+        import numpy as np
+
+        return [
+            2,
+            126,
+            32766,
+            2147483646,
+            pow(2, 63) - 2,
+            11,
+            2.2,
+            np.float32(2 / 3),
+            np.double(2 / 3),
+            np.float64(2 / 3),
+            "updated varchar",
+            False,
+            np.array([-1.0, -2.0, -3.0]),
+        ][index]
+
     def test_update_no_row_is_met_the_condition(self, suffix):
-
         # connect
         db_obj = self.infinity_obj.get_database("default_db")
         for i in range(len(common_values.types_array)):
@@ -167,34 +184,31 @@ class TestInfinity:
                 },
                 ConflictType.Error,
             )
+            tb_obj.insert(
+                [
+                    {
+                        "c1": common_values.types_example_array[i],
+                        "c2": common_values.types_example_array[i],
+                    }
+                ]
+            )
 
-            try:
-                tb_obj.insert(
-                    [
-                        {
-                            "c1": common_values.types_example_array[i],
-                            "c2": common_values.types_example_array[i],
-                        }
-                    ]
-                )
-                res, extra_result = tb_obj.output(["*"]).to_df()
-                print(res)
-                print(
-                    "insert c1 = "
-                    + str(common_values.types_example_array[i])
-                    + ", c2 = "
-                    + str(common_values.types_example_array[i])
-                )
-            except Exception as e:
-                print(e)
+            before, _ = tb_obj.output(["*"]).to_df()
+            row_ids_before, _ = tb_obj.output(["_row_id"]).to_df()
+            assert len(before) == 1
 
-            try:
-                tb_obj.update("1=0", {"c2": common_values.types_example_array[i]})
-                res, extra_result = tb_obj.output(["*"]).to_df()
-                print(f"update type: {common_values.types_array[i]} \n {res}")
+            # no row matches the filter, so the statement succeeds but must not
+            # touch the row at all: same value and same row id
+            res = tb_obj.update("1=0", {"c2": self._updated_value(i)})
+            assert res.error_code == ErrorCode.OK
 
-            except Exception as e:
-                print(e)
+            after, _ = tb_obj.output(["*"]).to_df()
+            row_ids_after, _ = tb_obj.output(["_row_id"]).to_df()
+            assert len(after) == 1
+            assert after.equals(before)
+            assert (
+                row_ids_after["ROW_ID"].to_list() == row_ids_before["ROW_ID"].to_list()
+            )
 
         for i in range(len(common_values.types_array)):
             db_obj.drop_table(
@@ -202,9 +216,7 @@ class TestInfinity:
                 ConflictType.Error,
             )
 
-    @trace_expected_exceptions
     def test_update_all_row_is_met_the_condition(self, suffix):
-
         # connect
         db_obj = self.infinity_obj.get_database("default_db")
         for i in range(len(common_values.types_array)):
@@ -222,37 +234,34 @@ class TestInfinity:
                 },
                 ConflictType.Error,
             )
+            tb_obj.insert(
+                [
+                    {
+                        "c1": common_values.types_example_array[i],
+                        "c2": common_values.types_example_array[i],
+                    }
+                ]
+            )
 
-            try:
-                tb_obj.insert(
-                    [
-                        {
-                            "c1": common_values.types_example_array[i],
-                            "c2": common_values.types_example_array[i],
-                        }
-                    ]
-                )
-                res, extra_result = tb_obj.output(["*"]).to_df()
-                print(res)
-                print(
-                    "insert c1 = "
-                    + str(common_values.types_example_array[i])
-                    + ", c2 = "
-                    + str(common_values.types_example_array[i])
-                )
-            except Exception as e:
-                print(e)
+            before, _ = tb_obj.output(["*"]).to_df()
+            row_ids_before, _ = tb_obj.output(["_row_id"]).to_df()
+            assert len(before) == 1
 
-            try:
-                tb_obj.update(
-                    "c1 = " + str(common_values.types_example_array[i]),
-                    {"c2": common_values.types_example_array[i]},
-                )
-                res, extra_result = tb_obj.output(["*"]).to_df()
-                print(f"update type: {common_values.types_array[i]} \n {res}")
+            # `c1 = c1` matches the single row for every type without embedding a
+            # column literal into SQL text (vector values have no SQL literal)
+            new_value = self._updated_value(i)
+            res = tb_obj.update("c1 = c1", {"c2": new_value})
+            assert res.error_code == ErrorCode.OK
 
-            except Exception as e:
-                print(e)
+            after, _ = tb_obj.output(["*"]).to_df()
+            row_ids_after, _ = tb_obj.output(["_row_id"]).to_df()
+            assert len(after) == 1
+            # c1 untouched, c2 rewritten
+            assert after["c1"].to_list() == before["c1"].to_list()
+            assert after["c2"].to_list() != before["c2"].to_list()
+            assert (
+                row_ids_after["ROW_ID"].to_list() != row_ids_before["ROW_ID"].to_list()
+            )
 
         for i in range(len(common_values.types_array)):
             db_obj.drop_table(
@@ -260,7 +269,6 @@ class TestInfinity:
                 ConflictType.Error,
             )
 
-    @trace_expected_exceptions
     def test_update_table_with_one_block(self, suffix):
         # connect
         db_obj = self.infinity_obj.get_database("default_db")
@@ -276,13 +284,15 @@ class TestInfinity:
         # insert
         values = [{"c1": 1, "c2": 2} for _ in range(8192)]
         table_obj.insert(values)
-        insert_res, extra_result = table_obj.output(["*"]).to_df()
-        print(insert_res)
+        insert_res, extra_result = table_obj.output(["*"]).to_pl()
+        assert insert_res.height == 8192
 
         # update
-        table_obj.update("c1 = 1", {"c2": 20})
-        update_res, extra_result = table_obj.output(["*"]).to_df()
-        print(update_res)
+        res = table_obj.update("c1 = 1", {"c2": 20})
+        assert res.error_code == ErrorCode.OK
+        update_res, extra_result = table_obj.output(["c2"]).to_pl()
+        assert update_res.height == 8192
+        assert update_res["c2"].to_list() == [20] * 8192
 
         res = db_obj.drop_table(
             "test_update_table_with_one_block" + suffix, ConflictType.Error

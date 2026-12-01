@@ -38,6 +38,24 @@ pub fn expr(e: &ExprAst) -> String {
             name,
             args.iter().map(expr).collect::<Vec<_>>().join(", ")
         ),
+        ExprAst::Agg {
+            func,
+            args,
+            distinct,
+            star,
+        } => {
+            let inner = if *star {
+                "*".to_string()
+            } else {
+                args.iter().map(expr).collect::<Vec<_>>().join(", ")
+            };
+            format!(
+                "{}({}{})",
+                func.as_str().to_ascii_uppercase(),
+                if *distinct { "DISTINCT " } else { "" },
+                inner
+            )
+        }
         ExprAst::Binary(a, op, b) => {
             format!("({} {} {})", expr(a), bin_op(*op), expr(b))
         }

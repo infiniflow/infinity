@@ -97,7 +97,7 @@ func main() {
 			log.Fatalf("insert: %v", err)
 		}
 	}
-	fmt.Printf("Total cost : %.6f s\n", time.Since(start).Seconds())
+	fmt.Printf("PHASE insert %.6f\n", time.Since(start).Seconds())
 
 	start = time.Now()
 	res, err := tbl.Output([]string{"id", "name"}).ToResult()
@@ -105,7 +105,7 @@ func main() {
 	if err != nil {
 		log.Fatalf("select all: %v", err)
 	}
-	fmt.Printf("Total cost : %.6f s\n", elapsed)
+	fmt.Printf("PHASE select_all %.6f\n", elapsed)
 	qr, ok := res.(*infinity.QueryResult)
 	if !ok {
 		log.Fatalf("unexpected result type: %T", res)
@@ -119,5 +119,5 @@ func main() {
 	if _, err := tbl.Output([]string{"id"}).Filter(fmt.Sprintf("id = %d", rows-1)).ToResult(); err != nil {
 		log.Fatalf("point filter: %v", err)
 	}
-	fmt.Printf("Total cost : %.6f s\n", time.Since(start).Seconds())
+	fmt.Printf("PHASE point_lookup %.6f\n", time.Since(start).Seconds())
 }

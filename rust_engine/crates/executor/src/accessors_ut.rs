@@ -19,6 +19,10 @@
 //! Each test creates the state it asserts on and asks the accessor whether it
 //! can see it, so a fabricated constant (the audit's complaint) fails.
 
+// A test is the thread that owns it: `std::thread::sleep` here paces a
+// background producer the test reads, and there is no runtime worker to park.
+#![allow(clippy::disallowed_methods)]
+
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 

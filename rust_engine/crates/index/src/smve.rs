@@ -34,93 +34,7 @@ pub struct SmveResult {
     pub values: Vec<f32>,
 }
 
-/// `std::mt19937` (the reference seeds it with 42).
-///
-/// The generator itself is standard; what matters is that the reference's
-/// sequence is reproduced bit for bit, because the projection matrix is part
-/// of the on-disk chunk.
-struct Mt19937 {
-    state: [u32; 624],
-    at: usize,
-}
-
-impl Mt19937 {
-    fn new(seed: u32) -> Self {
-        let mut state = [0u32; 624];
-        state[0] = seed;
-        for i in 1..624 {
-            state[i] = 1_812_433_253u32
-                .wrapping_mul(state[i - 1] ^ (state[i - 1] >> 30))
-                .wrapping_add(i as u32);
-        }
-        Self { state, at: 624 }
-    }
-
-    fn twist(&mut self) {
-        for i in 0..624 {
-            let y = (self.state[i] & 0x8000_0000) | (self.state[(i + 1) % 624] & 0x7fff_ffff);
-            let mut next = self.state[(i + 397) % 624] ^ (y >> 1);
-            if y & 1 != 0 {
-                next ^= 0x9908_b0df;
-            }
-            self.state[i] = next;
-        }
-        self.at = 0;
-    }
-
-    fn next_u32(&mut self) -> u32 {
-        if self.at >= 624 {
-            self.twist();
-        }
-        let mut y = self.state[self.at];
-        self.at += 1;
-        y ^= y >> 11;
-        y ^= (y << 7) & 0x9d2c_5680;
-        y ^= (y << 15) & 0xefc6_0000;
-        y ^= y >> 18;
-        y
-    }
-}
-
-/// `std::generate_canonical<float, 24>` over [`Mt19937`]: with a 32-bit
-/// generator and 24 mantissa bits libstdc++ takes one draw and scales it by
-/// `2^-32` in `float` arithmetic.
-fn canonical(rng: &mut Mt19937) -> f32 {
-    (rng.next_u32() as f32) / 4_294_967_296.0f32
-}
-
-/// `std::normal_distribution<float>(0, 1)`: the polar (Marsaglia) method, with
-/// the second value cached, as libstdc++ implements it.
-struct Normal {
-    rng: Mt19937,
-    saved: Option<f32>,
-}
-
-impl Normal {
-    fn new(seed: u32) -> Self {
-        Self {
-            rng: Mt19937::new(seed),
-            saved: None,
-        }
-    }
-
-    fn next(&mut self) -> f32 {
-        if let Some(v) = self.saved.take() {
-            return v;
-        }
-        loop {
-            let x = 2.0f32 * canonical(&mut self.rng) - 1.0f32;
-            let y = 2.0f32 * canonical(&mut self.rng) - 1.0f32;
-            let r2 = x * x + y * y;
-            if r2 > 1.0 || r2 == 0.0 {
-                continue;
-            }
-            let mult = (-2.0 * r2.ln() / r2).sqrt();
-            self.saved = Some(x * mult);
-            return y * mult;
-        }
-    }
-}
+use common::mt19937::Mt19937;
 
 /// C++: `GenerateProjectionMatrix`.
 ///
@@ -129,12 +43,12 @@ impl Normal {
 /// sequence and the same `float` arithmetic, because the matrix is written
 /// into the index chunk.
 pub fn generate_projection_matrix(dim: usize, width: usize) -> Vec<f32> {
-    let mut normal = Normal::new(42);
+    let mut normal = Mt19937::new(42);
     let mut mat = vec![0f32; width * dim];
     for j in 0..width {
         let mut sum_sq = 0.0f32;
         for i in 0..dim {
-            let val = normal.next();
+            let val = normal.gaussian();
             mat[j * dim + i] = val;
             sum_sq += val * val;
         }
