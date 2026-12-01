@@ -604,18 +604,27 @@ class database_http:
         return convert_to_show_table_result(r.json())
 
     def get_all_tables(self):
+        """Table **names** of this database, in the server's order.
+
+        The wire element is an object (`{"name": …, "table_name": …}`);
+        every caller here treats the result as names - `name.startswith(…)`,
+        `get_table(name)`, `drop_table(name)` - so return the name, not the
+        object.
+        """
         url = f"databases/{self.database_name}/tables"
         h = self.net.set_up_header(["accept"])
         r = self.net.request(url, "get", h)
-        # return all db names
-        ret = []
         r_json = r.json()
-        if r_json.get("tables", None) is None:
-            return ret
-        table_list = (r_json)["tables"]
+        table_list = r_json.get("tables") or []
+        names = []
         for item in table_list:
-            ret.append(item)
-        return ret
+            if isinstance(item, str):
+                names.append(item)
+                continue
+            name = item.get("table_name") or item.get("name")
+            if name:
+                names.append(name)
+        return names
 
     def get_table(self, table_name):
         check_valid_name(table_name)

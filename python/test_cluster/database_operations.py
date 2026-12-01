@@ -1,7 +1,7 @@
 import time
 
-import infinity_http
 import pandas as pd
+from infinity import infinity_http
 from infinity.common import ConflictType, InfinityException
 from infinity.errors import ErrorCode
 from numpy import dtype
@@ -170,13 +170,23 @@ class instance_state:
 # this will clear a instance to its initial state:
 # only a default_db is remained
 def clear_instance(state: instance_state, client: infinity_http.infinity_http):
-    for db_name, tables in state.db2tables.items():
-        if db_name == "default_db":
-            db_obj = client.get_database(db_name)
-            for table_name in tables:
-                db_obj.drop_table(table_name)
-        else:
-            client.drop_database(db_name)
+    # Walk what the **server** reports, not `state.db2tables`: the callers pass
+    # a fresh `instance_state()` (an empty `{"default_db": set()}`), so a loop
+    # over the state visited one empty table set and dropped nothing - every
+    # table and database an earlier run left behind survived, and the next
+    # baseline counted its rows. `state` stays in the signature because the
+    # callers build their expectation from it; the cleanup itself cannot use it.
+    known = dict(state.db2tables)
+    for db_name in client.list_databases().db_names:
+        known.setdefault(db_name, set())
+    for db_name, known_tables in known.items():
+        if db_name != "default_db":
+            client.drop_database(db_name, ConflictType.Ignore)
+            continue
+        db_obj = client.get_database(db_name)
+        tables = set(known_tables) | set(db_obj.get_all_tables())
+        for table_name in tables:
+            db_obj.drop_table(table_name, ConflictType.Ignore)
 
 
 def check_instance_table_equal(
