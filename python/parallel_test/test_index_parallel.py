@@ -597,9 +597,14 @@ class TestIndexParallel(TestSdk):
                             "sparse_col": sparse_vec,
                         }
                     ]
-                    table_obj.insert(value)
-
+                    # Insert and register under one lock: a reader that
+                    # validates a committed row checks the id against this map,
+                    # so a row that is visible before its id is registered looks
+                    # like corruption. (The engine has already acknowledged the
+                    # insert when `insert` returns, so the row can be read from
+                    # another thread during this window.)
                     with written_data["lock"]:
+                        table_obj.insert(value)
                         written_data[row_id] = {
                             "text": text_val,
                             "category": category,
