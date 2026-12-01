@@ -3749,7 +3749,7 @@ impl Engine {
             } else {
                 tables.first().map(|(_, columns)| columns.clone())
             };
-            let (columns, mut rows) = self
+            let (columns, rows) = self
                 .run_plan(
                     plan,
                     &cte_scope,
@@ -3764,29 +3764,6 @@ impl Engine {
                     search.as_deref().map(|s| (s.clone(), search_pred.clone())),
                 )
                 .await?;
-            // `DISTINCT` is planned as an `Aggregate` when there is an
-            // `ORDER BY` (so it runs **below** the sort and the limit); only the
-            // unordered form is deduplicated here, after the plan. Running both
-            // dropped a second row from `DISTINCT … ORDER BY … LIMIT 2`.
-            if *distinct && order_by.is_empty() {
-                // `DISTINCT` wants whole rows, compared the way a GROUP BY key
-                // is: with a type tag per cell. Comparing the rendered text
-                // alone merged values that are different but print alike —
-                // `Int(1)`, `Float(1.0)` and `Str("1")` all render `1`.
-                // The key is the per-column vector itself, not its fields
-                // joined by U+001F: a value may contain that character, so two
-                // different rows could produce one string. `group_key` also
-                // renders a float through `to_slt_string` (six decimals), which
-                // collapsed `1.0000001` and `1.0000002` into one group — the
-                // vector keeps them apart.
-                let mut seen = std::collections::HashSet::new();
-                let keep: Vec<bool> = rows
-                    .rows()
-                    .iter()
-                    .map(|r| seen.insert(crate::operator::aggregate::group_key(r)))
-                    .collect();
-                rows.retain(&keep);
-            }
             Ok((columns, rows))
         })
     }

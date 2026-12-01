@@ -1419,13 +1419,27 @@ pub(crate) fn plan_select_bound(
         out_names = names;
     }
 
-    // `SELECT DISTINCT` with an ORDER BY: the reference plans
-    // `AGGREGATE(DISTINCT) -> SORT/TOP -> PROJECT` (`bound_select_statement_impl.cpp:821-841`),
-    // so DISTINCT sits **below** the sort and the limit. Applying it after the
-    // whole plan (the executor used to do that) let `LIMIT 2` truncate before
-    // the duplicates were removed, so the query returned one row instead of
-    // two.
-    if distinct && !has_agg && !order_by.is_empty() {
+    // `SELECT DISTINCT` is planned as the reference plans it -
+    // `AGGREGATE(DISTINCT) -> SORT/TOP -> PROJECT`
+    // (`bound_select_statement_impl.cpp:821-841`) - so the deduplication sits
+    // **below** the sort, the offset and the limit, whatever the query shape:
+    //
+    // * with an `ORDER BY`, applying DISTINCT after the whole plan let
+    //   `LIMIT 2` truncate before the duplicates were removed (`[1, 1, 2]`
+    //   answered `1` instead of `1, 2`);
+    // * the unordered form had the same defect through a different route: the
+    //   executor deduplicated after the plan, so `LIMIT`/`OFFSET` had already
+    //   discarded rows and `SELECT DISTINCT v … LIMIT 2` over `[1, 1, 2]`
+    //   answered one row;
+    // * a **grouped** query was skipped entirely (`!has_agg`), and the
+    //   executor's own pass also skips an ordered query, so
+    //   `SELECT DISTINCT a FROM g GROUP BY a, b ORDER BY a` returned `a` twice.
+    //
+    // The aggregate keeps the visible columns' identity, so the group keys are
+    // the visible ones: a grouped query's output is already one row per group,
+    // and DISTINCT over it has to merge the groups that agree on the visible
+    // columns.
+    if distinct {
         // Only the **visible** columns decide identity; an ORDER BY column
         // carried as a hidden trailing column must not split a group.
         //

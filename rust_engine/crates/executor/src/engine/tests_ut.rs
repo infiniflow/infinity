@@ -22637,12 +22637,69 @@ mod tests {
             vec![1, 2],
             "two rows after dedup, then two kept by the limit"
         );
-        // The unordered form is deduplicated after the plan, so `LIMIT 2`
-        // truncates first and one row survives — unchanged behaviour, kept as a
-        // control that this fix did not touch it.
+        // The unordered form had the same defect by another route: the
+        // executor deduplicated *after* the plan, so `LIMIT 2` truncated first
+        // and the dedup then collapsed the two surviving `1`s into one row. The
+        // planner now places the aggregate below the limit for every shape.
         assert_eq!(
             values("SELECT DISTINCT a FROM dlim LIMIT 2;").await,
-            vec![1]
+            vec![1, 2],
+            "the unordered form deduplicates below the limit too"
+        );
+        assert_eq!(
+            values("SELECT DISTINCT a FROM dlim LIMIT 2 OFFSET 1;").await,
+            vec![2, 3],
+            "OFFSET also runs after the deduplication"
+        );
+    }
+
+    /// `SELECT DISTINCT` over a **grouped** query still merges the groups that
+    /// agree on the visible columns.
+    ///
+    /// The planner skipped DISTINCT whenever the query aggregated, and the
+    /// executor's own pass skips an ordered query, so
+    /// `SELECT DISTINCT a FROM g GROUP BY a, b ORDER BY a` answered `a` once per
+    /// group - `1, 1, 2`.
+    #[tokio::test]
+    async fn a_grouped_select_distinct_merges_the_visible_columns() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE gd (a INT, b INT);").await.unwrap();
+        e.execute("INSERT INTO gd VALUES (1, 10), (1, 20), (2, 30);")
+            .await
+            .unwrap();
+        let values = async |sql: &str| -> Vec<i64> {
+            let out = e
+                .execute(sql)
+                .await
+                .unwrap_or_else(|err| panic!("{sql}: {err}"));
+            let QueryResult::Rows { rows, .. } = &out[0] else {
+                panic!("{sql}: no rows");
+            };
+            rows.rows()
+                .iter()
+                .map(|r| match r[0] {
+                    expression::Value::Int(v) => v,
+                    ref other => panic!("unexpected {other:?}"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            values("SELECT DISTINCT a FROM gd GROUP BY a, b ORDER BY a LIMIT 2;").await,
+            vec![1, 2]
+        );
+        assert_eq!(
+            values("SELECT DISTINCT a FROM gd GROUP BY a, b ORDER BY a;").await,
+            vec![1, 2],
+            "no limit: the second group over a = 1 is still merged away"
+        );
+        // GROUP BY itself is unchanged: without DISTINCT the two `a = 1`
+        // groups are both reported.
+        assert_eq!(
+            values("SELECT a FROM gd GROUP BY a, b ORDER BY a;").await,
+            vec![1, 1, 2]
         );
     }
 
