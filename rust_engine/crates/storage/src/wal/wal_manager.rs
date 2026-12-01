@@ -465,16 +465,28 @@ fn sync_filesystem(file: &std::fs::File) -> std::io::Result<()> {
 ///
 /// A record that does not decode ends the walk, because the reference stops
 /// there too. The two cases are not the same, though, and this function tells
-/// them apart:
+/// them apart **from the record header alone**:
 ///
-/// - **A torn tail** — the last, partially written record of a file that a
-///   crash cut short. Nothing follows it, so the prefix decoded so far is the
-///   whole log. This is normal and returns `Ok`.
-/// - **Damage in the middle** — a record that does not decode while a valid
-///   record still begins further on. The reference would drop every commit
-///   behind the damage; returning them as "the whole log" is how a reader
-///   silently loses rows. This returns an error naming both offsets, so the
-///   caller can report it instead of serving a truncated history.
+/// - **The tail** — the header is incomplete, or the `size` it declares reaches
+///   past the end of the file, or the record fills exactly the rest of the file
+///   and still does not decode. Nothing was written over and nothing follows it,
+///   so the prefix decoded so far is everything the log holds. A crash leaves
+///   this shape, and so does a record that was written whole but corrupt at the
+///   very end: the recoverable prefix is the same either way. This returns
+///   `Ok`.
+/// - **Damage in the middle** — the record's `size` fits and **bytes continue
+///   past it**, yet the record does not decode. The reference would drop every
+///   commit behind the damage; returning them as "the whole log" is how a
+///   reader silently loses rows. This returns an error naming the offset and how
+///   much of the file lies beyond it.
+///
+/// The decision deliberately never looks **inside** a record. An `AppendV2`
+/// carries opaque column data, so any byte pattern at all - including the image
+/// of a whole `WalEntry` - can appear in a payload; scanning one for "the next
+/// frame" would report a torn tail as corruption whenever a table happened to
+/// store those bytes. The header is the only part of a record whose meaning is
+/// fixed, and it is enough: the `size` tells where the record would end, and the
+/// file length tells whether anything follows.
 pub(crate) fn decode_entries(buf: &[u8]) -> Result<Vec<WalEntry>> {
     let mut out = Vec::new();
     let mut consumed = 0usize;
@@ -487,11 +499,11 @@ pub(crate) fn decode_entries(buf: &[u8]) -> Result<Vec<WalEntry>> {
                 consumed += size;
             }
             None => {
-                if let Some(skip) = next_frame_offset(rest) {
+                if let Some(beyond) = damage_beyond(rest) {
                     return Err(Error::Wal(format!(
-                        "WAL is corrupt at offset {consumed}: the record there does not \
-                         decode, but a valid record begins {} bytes later",
-                        skip
+                        "WAL is corrupt at offset {consumed}: a {}-byte record there does \
+                         not decode, and {beyond} byte(s) of log lie beyond it",
+                        declared_size(rest).unwrap_or(0)
                     )));
                 }
                 break;
@@ -501,33 +513,31 @@ pub(crate) fn decode_entries(buf: &[u8]) -> Result<Vec<WalEntry>> {
     Ok(out)
 }
 
-/// Offset of the next plausible frame header at or after 1, if any.
-///
-/// Used only after a record failed to decode, to distinguish a torn tail
-/// (nothing behind it) from damage in the middle (a valid frame behind it). A
-/// candidate must pass the reference's own three checks - size in range, the
-/// trailing size copy equal, and the CRC over the frame - so random bytes are
-/// not mistaken for a frame; `read_adv` then confirms the candidate decodes.
-fn next_frame_offset(buf: &[u8]) -> Option<usize> {
-    const HEADER: usize = crate::wal_entry::WAL_ENTRY_HEADER_LEN;
-    for off in 1..buf.len() {
-        let tail = &buf[off..];
-        if tail.len() < HEADER {
-            return None;
-        }
-        let size = i32::from_le_bytes(tail[0..4].try_into().ok()?);
-        if size <= HEADER as i32 || size as usize > tail.len() {
-            continue;
-        }
-        let size = size as usize;
-        if i32::from_le_bytes(tail[size - 4..size].try_into().ok()?) as usize != size {
-            continue;
-        }
-        if WalEntry::read_adv(tail).is_some() {
-            return Some(off);
-        }
+/// The `size` a record header declares, when a whole one is present.
+fn declared_size(buf: &[u8]) -> Option<i64> {
+    if buf.len() < crate::wal_entry::WAL_ENTRY_HEADER_LEN {
+        return None;
     }
-    None
+    Some(i32::from_le_bytes(buf[0..4].try_into().ok()?) as i64)
+}
+
+/// For a record that does not decode, how many bytes of log lie **beyond** it.
+///
+/// `None` means there are none: the header is cut short, the declared `size`
+/// reaches past the end of the file, or the record ends exactly at the end of
+/// the file. All three are the tail - there is no commit behind the break to
+/// lose.
+///
+/// The writer appends a whole frame at a time, so a crash leaves either a
+/// complete record or a prefix of one; a record whose `size` fits and which is
+/// followed by more log is a record that was written and is wrong.
+fn damage_beyond(buf: &[u8]) -> Option<usize> {
+    let size = declared_size(buf)?;
+    if size < crate::wal_entry::WAL_ENTRY_HEADER_LEN as i64 {
+        return None; // not a record boundary we can reason about
+    }
+    let end = usize::try_from(size).ok()?;
+    (end < buf.len()).then(|| buf.len() - end)
 }
 
 #[cfg(test)]
@@ -654,9 +664,9 @@ mod tests {
     /// Damage in the **middle** of a log is an error, not a shorter log.
     ///
     /// A torn tail is normal: nothing follows it, so the decoded prefix is the
-    /// whole log. A record that fails to decode while a valid record begins
-    /// further on is a different thing - the commits behind it are lost if the
-    /// reader calls the prefix "everything" - so `read_all` must report it.
+    /// whole log. A record that fails to decode while **more log follows it** is
+    /// a different thing - the commits behind it are lost if the reader calls
+    /// the prefix "everything" - so `read_all` must report it.
     #[tokio::test]
     async fn a_corrupt_record_in_the_middle_is_reported() {
         let dir = tempdir().unwrap();
@@ -664,6 +674,7 @@ mod tests {
         let second = entry(43, 8);
         let mut bytes = GOLDEN_ENTRY.to_vec();
         second.write_adv(&mut bytes);
+        let beyond = bytes.len() - GOLDEN_ENTRY.len();
         // Damage the first record's payload, leaving the second intact.
         bytes[33] ^= 0xFF;
         std::fs::write(&path, &bytes).unwrap();
@@ -674,8 +685,39 @@ mod tests {
             "error should name the offset: {msg}"
         );
         assert!(
-            msg.contains(&format!("{} bytes later", GOLDEN_ENTRY.len())),
-            "error should point at the surviving record: {msg}"
+            msg.contains(&format!("{beyond} byte(s) of log lie beyond it")),
+            "error should say how much log the damage hides: {msg}"
+        );
+    }
+
+    /// A record's own bytes inside a row payload do not change the verdict.
+    ///
+    /// An `AppendV2` carries opaque column data, so a table can legitimately
+    /// store the exact image of a whole `WalEntry` (as a `UInt8` embedding, for
+    /// one) - checksum included, since the CRC is over the frame. A reader that
+    /// scanned the payload for "the next frame" would find that image and call
+    /// this torn tail mid-log damage, refusing a directory the reference
+    /// recovers. The verdict comes from the header: the declared size reaches
+    /// past the end of the file, so nothing lies beyond the break.
+    #[tokio::test]
+    async fn an_embedded_frame_does_not_change_the_verdict() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        // An outer record whose payload holds the golden entry's bytes and then
+        // a partial fill; the crash cut it before the declared size.
+        let mut bytes: Vec<u8> = Vec::new();
+        bytes.extend_from_slice(&200i32.to_le_bytes()); // declared size, more than follows
+        bytes.extend_from_slice(&0u32.to_le_bytes()); // checksum
+        bytes.extend_from_slice(&7i64.to_le_bytes()); // txn id
+        bytes.extend_from_slice(&9u64.to_le_bytes()); // commit ts
+        bytes.extend_from_slice(&1i32.to_le_bytes()); // one command
+        bytes.push(24); // APPEND_V2
+        bytes.extend_from_slice(&GOLDEN_ENTRY); // the "row data"
+        bytes.extend_from_slice(&[0xA5u8; 40]); // the rest of that row data
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(
+            WalManager::read_all(&path).await.unwrap().is_empty(),
+            "a complete frame inside a payload must not be mistaken for a boundary"
         );
     }
 
