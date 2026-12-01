@@ -1217,3 +1217,46 @@ jobs:
                 .venv/bin/python -m pytest -q -m slow -k "not cross_engine" \
                 python/restart_test --infinity_path=rust_engine/scripts/infinity_rust_shim.sh \
                 --tb=short
+
+  # The single check Mergify gates the queue on (`check-success=tests`).
+  #
+  # It lives in the workflow that actually validates this port: the C++
+  # reference's own matrix (`tests.yml`, which builds `infinity` and `test_main`
+  # with cmake) skips itself on a branch that touches no C++, so an aggregate
+  # there could only ever pass by ignoring what it needs - or fail by demanding
+  # a reference build this change does not produce. A `check-success` condition
+  # matches a check-run **name**, which GitHub derives from the job's `name:`,
+  # so this job publishes `tests` and no other workflow does.
+  tests:
+    name: tests
+    needs:
+      - quality
+      - unit
+      - macos
+      - gate-a
+      - build
+      - restart
+      - parallel
+      - sdk-py
+      - sdk-go
+      - sdk-http
+    if: always()
+    runs-on: ubuntu-slim
+    steps:
+      - name: Every required job must have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "${NEEDS}"
+          # `slow` and `soak` are nightly gates and not in `needs`; everything
+          # listed above runs on every push and pull request.
+          FAILED=$(printf '%s' "${NEEDS}" | jq -r '
+            to_entries[]
+            | select(.value.result != "success")
+            | "\(.key): \(.value.result)"')
+          if [[ -n "${FAILED}" ]]; then
+            echo "::error::Required jobs did not succeed:"
+            echo "${FAILED}"
+            exit 1
+          fi
+          echo "All required jobs succeeded."

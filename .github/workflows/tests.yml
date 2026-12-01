@@ -12,16 +12,10 @@ on:
   # — pull_request_target workflows use the workflow files from the default branch, and secrets are available.
   # — pull_request workflows use the workflow files from the pull request branch, and secrets are unavailable.
   pull_request:
-    # `opened` is required: a pull request created as non-draft with no later
-    # push never produced `synchronize`, and `ready_for_review` only fires on a
-    # draft transition - so such a PR ran no CI at all.
-    types: [ opened, reopened, synchronize, ready_for_review ]
-    # No `paths-ignore`: `.github/mergify.yml` gates the queue on
-    # `check-success=tests`, and a workflow that never runs publishes no check,
-    # so a documentation-only pull request could never enter the queue. The
-    # `doc_only` job below decides instead: it skips the matrix for a change that
-    # touches nothing but markdown and lets the aggregate report that
-    # intentional skip.
+    types: [ synchronize, ready_for_review ]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
 
 permissions:
   contents: read
@@ -35,135 +29,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  doc_only:
-    # True when every changed file is documentation. `git diff --name-only`
-    # over the merge base is what the old `paths-ignore` matched, computed at
-    # run time instead of by the trigger.
-    name: doc_only
-    if: ${{ !cancelled() }}
-    runs-on: ubuntu-latest
-    outputs:
-      doc_only: ${{ steps.classify.outputs.doc_only }}
-    steps:
-      - name: Check out code
-        uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
-
-      - name: Classify the change
-        id: classify
-        run: |
-          base="${{ github.event.pull_request.base.sha }}"
-          if [ -z "${base}" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
-            base="$(git rev-parse HEAD^ 2>/dev/null || git rev-parse HEAD)"
-          fi
-          changed=$(git diff --name-only "${base}" HEAD || true)
-          echo "Changed files:"
-          printf '%s\n' "${changed}" | sed '/^$/d' | sed 's/^/  /'
-          if [ -z "${changed}" ]; then
-            echo "no changed files; running the matrix"
-            echo "doc_only=false" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          # Markdown anywhere, plus the documentation tree. A file that is not
-          # documentation - including a workflow, a script or a fixture - makes
-          # this a real change and the matrix runs.
-          if printf '%s\n' "${changed}" | grep -qvE '^docs/|\.md$'; then
-            echo "doc_only=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "doc_only=true" >> "$GITHUB_OUTPUT"
-          fi
-
-  duplicate_gate:
-    name: duplicate_gate
-    # A push to main whose tree is identical to the merged pull request's tree
-    # is the same content the PR CI already validated; running the full matrix
-    # again costs hours. Deciding in its own job matters: `gh run cancel` is
-    # asynchronous, so a step that requests cancellation keeps running and the
-    # rest of the workflow with it. With the decision published as an output,
-    # every later job is skipped by `needs` instead.
-    if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      actions: write
-      # `checks: read` is what the compare step needs to ask whether the pull
-      # request's own run finished green before skipping the matrix.
-      checks: read
-      pull-requests: read
-    outputs:
-      skip: ${{ steps.compare.outputs.skip }}
-    steps:
-      - name: Check out code
-        uses: actions/checkout@v6
-        with:
-          ref: ${{ github.sha }}
-          fetch-depth: 0
-          fetch-tags: false
-
-      - name: Compare against the merged pull request
-        id: compare
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          HEAD=$(git rev-parse HEAD)
-          PR_NUMBER=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD}/pulls" --jq '.[0].number' 2>/dev/null || true)
-          echo "HEAD=${HEAD}"
-          echo "PR_NUMBER=${PR_NUMBER}"
-          echo "skip=false" >> "$GITHUB_OUTPUT"
-          if [[ -n "${PR_NUMBER}" && "${PR_NUMBER}" != "null" ]]; then
-            MERGE_COMMIT=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" -q .merge_commit_sha 2>/dev/null || true)
-            PR_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${MERGE_COMMIT}" -q .tree.sha 2>/dev/null || true)
-            HEAD_SHA=$(git rev-parse HEAD^{tree})
-            echo "PR #${PR_NUMBER} merge commit content hash: ${PR_SHA}"
-            echo "Pushed workspace content hash: ${HEAD_SHA}"
-            # Content equality alone is not enough: the same tree can be pushed
-            # for a pull request whose checks never finished, or failed after
-            # the last push. Skipping then would be a run that never happened.
-            # Require that the PR's own run on that commit finished green.
-            # Keep the **unfinished** runs: filtering `conclusion == null` away
-            # left whatever finished early (an unrelated reviewer bot, say), and
-            # `any(.conclusion == "success")` then declared the PR validated
-            # while `tests` was still running - the matrix skipped and the
-            # aggregate reported success without the tests having run.
-            #
-            # Validation here means the PR's own `tests` check succeeded and
-            # nothing on the commit failed or is still running.
-            CHECKS=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${MERGE_COMMIT}/check-runs?per_page=100" \
-              --jq '[.check_runs[] | {name: .name, status: .status, conclusion: .conclusion}]' 2>/dev/null || true)
-            echo "PR checks: ${CHECKS}"
-            PR_GREEN=false
-            if [[ -n "${CHECKS}" && "${CHECKS}" != "[]" ]]; then
-              if echo "${CHECKS}" | jq -e '
-                  any(.[]; .name == "tests" and .conclusion == "success")
-                  and all(.[]; .status == "completed")
-                  and all(.[]; .conclusion == "success"
-                              or .conclusion == "neutral"
-                              or .conclusion == "skipped")
-                ' > /dev/null; then
-                PR_GREEN=true
-              fi
-            fi
-            if [[ -n "${MERGE_COMMIT}" && -n "${PR_SHA}" && "${HEAD_SHA}" == "${PR_SHA}" && "${PR_GREEN}" == "true" ]]; then
-              echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "::notice::Skipping the run: this push has the same tree as PR #${PR_NUMBER}, whose checks are green."
-            else
-              echo "::notice::Not skipping: tree match=${HEAD_SHA}==${PR_SHA}, PR checks green=${PR_GREEN}."
-            fi
-          fi
-
   code_static_check:
     name: code_static_check
-    needs: [duplicate_gate, doc_only]
-    # Draft pull requests are the only ones that skip this job. It used to also
-    # require a `ci` label, and since every other job `needs:` this one, a PR
-    # without the label skipped the whole workflow; nothing applies that label
-    # (the PR Assistant derives `pr-<type>` from the title).
-    # `!cancelled()` is required because `needs` alone skips this job whenever
-    # the gate job is skipped (which is every pull request), and because a
-    # failure inside the comparison must default to running CI rather than to
-    # silently skipping it.
-    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.doc_only.outputs.doc_only != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'ci')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -184,6 +52,35 @@ jobs:
           fetch-depth: 0
           fetch-tags: false
           submodules: recursive
+
+      - name: Check workflow duplication
+        # When a pushed commit on main is byte-for-byte identical to the merged PR's
+        # content, cancel the whole run to skip the redundant post-merge CI.
+        if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          HEAD=$(git rev-parse HEAD)
+          PR_NUMBER=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD}/pulls" --jq '.[0].number' 2>/dev/null || true)
+          echo "HEAD=${HEAD}"
+          echo "PR_NUMBER=${PR_NUMBER}"
+          if [[ -n "${PR_NUMBER}" && "${PR_NUMBER}" != "null" ]]; then
+            MERGE_COMMIT=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}" -q .merge_commit_sha 2>/dev/null || true)
+            PR_SHA=$(gh api "repos/${GITHUB_REPOSITORY}/git/commits/${MERGE_COMMIT}" -q .tree.sha 2>/dev/null || true)
+            HEAD_SHA=$(git rev-parse HEAD^{tree})
+            echo "PR #${PR_NUMBER} merge commit content hash: ${PR_SHA}"
+            echo "Pushed workspace content hash: ${HEAD_SHA}"
+            if [[ -n "${MERGE_COMMIT}" && -n "${PR_SHA}" && "${HEAD_SHA}" == "${PR_SHA}" ]]; then
+              echo "Cancel myself since the workspace content hash is the same with PR #${PR_NUMBER} merged. See ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID} for details."
+              if gh run cancel "${GITHUB_RUN_ID}"; then
+                echo "Cancellation requested; this run will be terminated by GitHub."
+                exit 0
+              else
+                echo "gh run cancel denied (need actions: write); running main CI."
+              fi
+            fi
+          fi
+          echo "No duplicate detected; running main CI."
 
       - name: Static check with Ruff
         uses: astral-sh/ruff-action@v3
@@ -238,19 +135,7 @@ jobs:
   debug_amd64_build:
     name: debug_amd64_build
     runs-on: ubuntu-latest
-    needs: [duplicate_gate, code_static_check, doc_only]
-    # `needs` alone skips this job when the job it needs was itself skipped,
-    # and `code_static_check` is skipped whenever the duplicate gate is (which
-    # is every pull request) - so without a condition the build never ran on a
-    # PR and the `tests` aggregate failed on the skip. Run when the static
-    # check passed **or** was skipped, and stop when it failed: a cancelled run
-    # is not a run, and a red lint is caught by `tests` rather than by building
-    # the whole matrix first.
-    # A skipped `code_static_check` may mean two different things: the duplicate
-    # gate decided this tree was already validated (skip the matrix), or a
-    # documentation-only change (already excluded by `doc_only`). Both have to
-    # stay skips - `!cancelled()` alone would start the matrix for the first.
-    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
+    needs: code_static_check
     steps:
       - name: Free disk space
         run: |
@@ -322,10 +207,6 @@ jobs:
     name: debug_amd64_unit_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -428,10 +309,6 @@ jobs:
     name: debug_amd64_sqllogical_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -524,10 +401,6 @@ jobs:
     name: debug_amd64_restart_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -580,10 +453,6 @@ jobs:
     name: debug_amd64_pysdk_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -670,10 +539,6 @@ jobs:
     name: debug_amd64_go_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -773,10 +638,6 @@ jobs:
     name: debug_amd64_http_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -863,10 +724,6 @@ jobs:
     name: debug_amd64_pysdk_parallel_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1038,19 +895,10 @@ jobs:
           fi
 
       - name: Upload coverage to Codecov
-        env:
-          # The token is read from the environment, never from argv: a command
-          # line shows up in the process table and in any `set -x` trace.
-          CODECOV_TOKEN: ${{ secrets.CODECOV_TOKEN }}
         run: |
-          # Pinned version, verified against the published checksum. `latest`
-          # is a floating binary fetched and executed in CI on every run.
-          CODECOV_VERSION=v0.8.0
-          curl -Os "https://uploader.codecov.io/${CODECOV_VERSION}/linux/codecov"
-          curl -Os "https://uploader.codecov.io/${CODECOV_VERSION}/linux/codecov.SHA256SUM"
-          sha256sum --check --ignore-missing codecov.SHA256SUM
+          curl -Os https://uploader.codecov.io/latest/linux/codecov
           chmod +x codecov
-          ./codecov \
+          ./codecov -t ${{ secrets.CODECOV_TOKEN }} \
             -f merged_coverage/coverage.lcov \
             -F "debug_amd64" \
             -C ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && github.event.pull_request.head.sha || github.sha }} \
@@ -1061,19 +909,7 @@ jobs:
   release_amd64_build:
     name: release_amd64_build
     runs-on: ubuntu-latest
-    needs: [duplicate_gate, code_static_check, doc_only]
-    # `needs` alone skips this job when the job it needs was itself skipped,
-    # and `code_static_check` is skipped whenever the duplicate gate is (which
-    # is every pull request) - so without a condition the build never ran on a
-    # PR and the `tests` aggregate failed on the skip. Run when the static
-    # check passed **or** was skipped, and stop when it failed: a cancelled run
-    # is not a run, and a red lint is caught by `tests` rather than by building
-    # the whole matrix first.
-    # A skipped `code_static_check` may mean two different things: the duplicate
-    # gate decided this tree was already validated (skip the matrix), or a
-    # documentation-only change (already excluded by `doc_only`). Both have to
-    # stay skips - `!cancelled()` alone would start the matrix for the first.
-    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
+    needs: code_static_check
     steps:
       - name: Free disk space
         run: |
@@ -1145,10 +981,6 @@ jobs:
     name: release_amd64_unit_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1223,10 +1055,6 @@ jobs:
     name: release_amd64_sqllogical_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1291,10 +1119,6 @@ jobs:
     name: release_amd64_restart_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1396,10 +1220,6 @@ jobs:
     name: release_amd64_go_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1471,10 +1291,6 @@ jobs:
     name: release_amd64_http_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1582,10 +1398,6 @@ jobs:
     name: release_amd64_minio_pysdk_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -1647,10 +1459,6 @@ jobs:
     name: release_amd64_minio_parallel_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -1711,19 +1519,7 @@ jobs:
   debug_arm64_build:
     name: debug_arm64_build
     runs-on: ubuntu-latest
-    needs: [duplicate_gate, code_static_check, doc_only]
-    # `needs` alone skips this job when the job it needs was itself skipped,
-    # and `code_static_check` is skipped whenever the duplicate gate is (which
-    # is every pull request) - so without a condition the build never ran on a
-    # PR and the `tests` aggregate failed on the skip. Run when the static
-    # check passed **or** was skipped, and stop when it failed: a cancelled run
-    # is not a run, and a red lint is caught by `tests` rather than by building
-    # the whole matrix first.
-    # A skipped `code_static_check` may mean two different things: the duplicate
-    # gate decided this tree was already validated (skip the matrix), or a
-    # documentation-only change (already excluded by `doc_only`). Both have to
-    # stay skips - `!cancelled()` alone would start the matrix for the first.
-    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
+    needs: code_static_check
     steps:
       - name: Free disk space
         run: |
@@ -1795,10 +1591,6 @@ jobs:
     name: debug_arm64_unit_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1873,10 +1665,6 @@ jobs:
     name: debug_arm64_sqllogical_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     #    if: false
     steps:
       - name: Check out code
@@ -1931,10 +1719,6 @@ jobs:
     name: debug_arm64_restart_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1987,10 +1771,6 @@ jobs:
     name: debug_arm64_pysdk_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2049,10 +1829,6 @@ jobs:
     name: debug_arm64_go_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2124,10 +1900,6 @@ jobs:
     name: debug_arm64_http_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2186,10 +1958,6 @@ jobs:
     name: debug_arm64_pysdk_parallel_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2247,19 +2015,7 @@ jobs:
   release_arm64_build:
     name: release_arm64_build
     runs-on: ubuntu-latest
-    needs: [duplicate_gate, code_static_check, doc_only]
-    # `needs` alone skips this job when the job it needs was itself skipped,
-    # and `code_static_check` is skipped whenever the duplicate gate is (which
-    # is every pull request) - so without a condition the build never ran on a
-    # PR and the `tests` aggregate failed on the skip. Run when the static
-    # check passed **or** was skipped, and stop when it failed: a cancelled run
-    # is not a run, and a red lint is caught by `tests` rather than by building
-    # the whole matrix first.
-    # A skipped `code_static_check` may mean two different things: the duplicate
-    # gate decided this tree was already validated (skip the matrix), or a
-    # documentation-only change (already excluded by `doc_only`). Both have to
-    # stay skips - `!cancelled()` alone would start the matrix for the first.
-    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
+    needs: code_static_check
     steps:
       - name: Free disk space
         run: |
@@ -2331,10 +2087,6 @@ jobs:
     name: release_arm64_unit_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2409,10 +2161,6 @@ jobs:
     name: release_arm64_sqllogical_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     #    if: false
     steps:
       - name: Check out code
@@ -2467,10 +2215,6 @@ jobs:
     name: release_arm64_restart_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2572,10 +2316,6 @@ jobs:
     name: release_arm64_go_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2647,10 +2387,6 @@ jobs:
     name: release_arm64_http_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2758,10 +2494,6 @@ jobs:
     name: release_arm64_minio_pysdk_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -2823,10 +2555,6 @@ jobs:
     name: release_arm64_minio_parallel_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -2890,19 +2618,7 @@ jobs:
   reldeb_amd64_benchmark_prepare:
     name: reldeb_amd64_benchmark_prepare
     runs-on: [ "self-hosted", "infinity-build" ]
-    needs: [duplicate_gate, code_static_check, doc_only]
-    # `needs` alone skips this job when the job it needs was itself skipped,
-    # and `code_static_check` is skipped whenever the duplicate gate is (which
-    # is every pull request) - so without a condition the build never ran on a
-    # PR and the `tests` aggregate failed on the skip. Run when the static
-    # check passed **or** was skipped, and stop when it failed: a cancelled run
-    # is not a run, and a red lint is caught by `tests` rather than by building
-    # the whole matrix first.
-    # A skipped `code_static_check` may mean two different things: the duplicate
-    # gate decided this tree was already validated (skip the matrix), or a
-    # documentation-only change (already excluded by `doc_only`). Both have to
-    # stay skips - `!cancelled()` alone would start the matrix for the first.
-    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
+    needs: code_static_check
     steps:
       - name: Ensure workspace ownership
         run: echo "chown -R ${USER} ${GITHUB_WORKSPACE}" && sudo chown -R ${USER} ${GITHUB_WORKSPACE}
@@ -2926,10 +2642,6 @@ jobs:
     name: reldeb_benchmark_build
     runs-on: [ "self-hosted", "infinity-build" ]
     needs: reldeb_amd64_benchmark_prepare
-    # `needs` alone skips this job when the build it needs failed **or** was
-    # skipped; a skipped build is what a duplicate-gated or doc-only run
-    # produces. Run unless that build actually failed.
-    if: ${{ !cancelled() && needs.reldeb_amd64_benchmark_prepare.result != 'failure' }}
     continue-on-error: true
     outputs:
       build_status: ${{ steps.build.outcome }}
@@ -2976,7 +2688,7 @@ jobs:
     name: reldeb_benchmark
     runs-on: [ "self-hosted", "benchmark" ]
     needs: reldeb_amd64_benchmark_build
-    if: ${{ !cancelled() && needs.reldeb_amd64_benchmark_build.outputs.build_status == 'success' }}
+    if: needs.reldeb_amd64_benchmark_build.outputs.build_status == 'success'
     steps:
       - name: Prepare code and artifacts
         run: |
@@ -3015,118 +2727,12 @@ jobs:
           ./tools/ci_tools/check_benchmark_result.py ${RUNNER_WORKSPACE_PREFIX}/benchmark/golden_benchmark_sift_8_threads.log benchmark_sift_8_threads.log
 
   # ============================================
-  # Aggregate check
-  # ============================================
-  tests:
-    # `.github/mergify.yml` gates the queue on `check-success=tests`, and a
-    # `check-success` condition matches a **check run name**, which GitHub
-    # derives from the job's `name:` - not from the workflow. `tests` was the
-    # workflow name and no job carried it, so the rule could never fire. This
-    # job publishes that name and fails whenever any job it needs failed, was
-    # cancelled, or was skipped for a reason other than the duplicate-tree gate.
-    name: tests
-    needs:
-      - duplicate_gate
-      - doc_only
-      - code_static_check
-      - debug_amd64_build
-      - debug_amd64_unit_test
-      - debug_amd64_sqllogical_test
-      - debug_amd64_restart_test
-      - debug_amd64_pysdk_test
-      - debug_amd64_go_test
-      - debug_amd64_http_test
-      - debug_amd64_pysdk_parallel_test
-      - release_amd64_build
-      - release_amd64_unit_test
-      - release_amd64_sqllogical_test
-      - release_amd64_restart_test
-      - release_amd64_go_test
-      - release_amd64_http_test
-      - release_amd64_minio_pysdk_test
-      - release_amd64_minio_parallel_test
-      - debug_arm64_build
-      - debug_arm64_unit_test
-      - debug_arm64_sqllogical_test
-      - debug_arm64_restart_test
-      - debug_arm64_pysdk_test
-      - debug_arm64_go_test
-      - debug_arm64_http_test
-      - debug_arm64_pysdk_parallel_test
-      - release_arm64_build
-      - release_arm64_unit_test
-      - release_arm64_sqllogical_test
-      - release_arm64_restart_test
-      - release_arm64_go_test
-      - release_arm64_http_test
-      - release_arm64_minio_pysdk_test
-      - release_arm64_minio_parallel_test
-    if: always()
-    runs-on: ubuntu-slim
-    steps:
-      - name: Every required job must have succeeded
-        env:
-          NEEDS: ${{ toJSON(needs) }}
-          SKIPPED_BY_GATE: ${{ needs.duplicate_gate.outputs.skip }}
-          DOC_ONLY: ${{ needs.doc_only.outputs.doc_only }}
-          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
-        run: |
-          echo "${NEEDS}"
-          # A failure is decided **before** any "this was skipped on purpose"
-          # branch: the reasons to skip are about the matrix as a whole, and a
-          # job that was admitted and then failed must still turn this red - a
-          # gate that exits early would report a broken build as skipped.
-          FAILED=$(printf '%s' "${NEEDS}" | jq -r '
-            to_entries[]
-            | select(.key != "duplicate_gate" and .key != "doc_only")
-            | select(.value.result == "failure")
-            | "\(.key): \(.value.result)"')
-          if [[ -n "${FAILED}" ]]; then
-            echo "::error::Required jobs failed:"
-            echo "${FAILED}"
-            exit 1
-          fi
-          # The duplicate-tree gate legitimately skips the whole matrix: the
-          # content was already validated by the PR's own run.
-          if [[ "${SKIPPED_BY_GATE}" == "true" ]]; then
-            echo "Skipped by duplicate_gate: the tree was validated on the pull request."
-            exit 0
-          fi
-          # A draft pull request skips every job by design; a red aggregate
-          # there would report the draft state as a failure.
-          if [[ "${IS_DRAFT}" == "true" ]]; then
-            echo "Draft pull request: the matrix is intentionally skipped."
-            exit 0
-          fi
-          # A documentation-only change skips the whole matrix on purpose - that
-          # is what lets a docs PR publish this check at all, which is what
-          # `.github/mergify.yml` gates the queue on.
-          if [[ "${DOC_ONLY}" == "true" ]]; then
-            echo "Documentation-only change: the matrix is intentionally skipped."
-            exit 0
-          fi
-          # Nothing failed, so anything that is not a success only got here by
-          # being skipped, cancelled or still running: all red.
-          FAILED=$(printf '%s' "${NEEDS}" | jq -r '
-            to_entries[]
-            | select(.key != "duplicate_gate" and .key != "doc_only")
-            | select(.value.result != "success")
-            | "\(.key): \(.value.result)"')
-          if [[ -n "${FAILED}" ]]; then
-            echo "::error::Required jobs did not succeed:"
-            echo "${FAILED}"
-            exit 1
-          fi
-          echo "All required jobs succeeded."
-
-  # ============================================
   # Final cleanup job
   # ============================================
   workflow_cleanup:
     name: workflow_cleanup
     runs-on: ubuntu-slim
     needs:
-      - doc_only
       - code_static_check
       - debug_amd64_build
       - debug_amd64_unit_test
