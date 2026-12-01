@@ -3710,7 +3710,7 @@ mod tests {
             r#"{"search":[
                  {"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3},
                  {"match_method":"text","fields":"c2","matching_text":"x","topn":4},
-                 {"fusion_method":"rrf","topn":10}
+                 {"fusion_method":"rrf","topn":2}
                ]}"#,
         )
         .unwrap();
@@ -3720,7 +3720,8 @@ mod tests {
         let clause = search.expect("the search clause must survive");
         assert_eq!(clause.matches.len(), 2, "two matches, not three");
         assert_eq!(clause.fusion.as_deref(), Some("rrf"));
-        assert_eq!(clause.fusions.len(), 1);
+        assert_eq!(clause.fusion_params.as_deref(), Some("topn=2"));
+        assert_eq!(clause.fusions, [("rrf".to_string(), "topn=2".to_string())]);
     }
 
     /// Two matches without a fusion are ambiguous; the reference rejects the
