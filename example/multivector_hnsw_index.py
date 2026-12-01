@@ -35,7 +35,7 @@ try:
 
     #  Use infinity module to connect a remote server
     infinity_instance = infinity.connect(
-        infinity.common.NetworkAddress("127.0.0.1", 23831)
+        infinity.common.NetworkAddress("127.0.0.1", 23817)
     )
 
     # 'default_db' is the default database

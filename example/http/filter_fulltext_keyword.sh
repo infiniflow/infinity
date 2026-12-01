@@ -20,7 +20,11 @@ curl --request POST \
      --url http://localhost:23820/databases/example_db \
      --header 'accept: application/json' \
      --header 'content-type: application/json' \
-     --data '{"create_option": "ignore_if_exists"}'
+     --data '{"create_option": "error"}' > /dev/null || {
+  echo "example_db already exists; this example would drop it at the end, so" >&2
+  echo "run it against a server that does not already have that database." >&2
+  exit 1
+}
 echo ""
 
 # Drop table 'my_table' if it exists
