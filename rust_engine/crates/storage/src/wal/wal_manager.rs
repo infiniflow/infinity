@@ -86,8 +86,57 @@ pub struct WalManager {
 
 impl WalManager {
     /// Opens (creating if needed) the WAL at `path` for appending.
+    /// Cuts a WAL file back to the end of its last whole record.
+    ///
+    /// Only the **tail** is ever shortened: the walk stops at the first record
+    /// that does not decode, and `decode_entries` has already decided whether
+    /// that is a torn tail or mid-log damage. Damage is reported instead of
+    /// silently repaired, and an intact file is left untouched (no write at
+    /// all when the whole file decodes).
+    async fn truncate_torn_tail(path: &Path) -> Result<()> {
+        let bytes = match tokio::fs::read(path).await {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(Error::io(path, e)),
+        };
+        let mut rest = &bytes[..];
+        let mut good = 0usize;
+        while !rest.is_empty() {
+            match WalEntry::read_adv(rest) {
+                Some((_, size)) => {
+                    rest = &rest[size..];
+                    good += size;
+                }
+                None => break,
+            }
+        }
+        if good == bytes.len() {
+            return Ok(());
+        }
+        // Suffix data must be written before the length is cut: a crash between
+        // the two leaves a longer file whose extra bytes are still a prefix of
+        // the same record, which the next open repairs the same way.
+        let file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .await
+            .map_err(|e| Error::io(path, e))?;
+        file.set_len(good as u64)
+            .await
+            .map_err(|e| Error::io(path, e))?;
+        file.sync_all().await.map_err(|e| Error::io(path, e))?;
+        Ok(())
+    }
+
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
+        // A crash leaves the last record incomplete, and this handle appends at
+        // the end of the file. Keeping those bytes would put the next commit
+        // *after* a record whose declared end no longer matches anything, and
+        // the following recovery would read the pair as mid-log damage - a
+        // failed open where the previous decoder silently dropped the new
+        // commit. Repair the tail once, here, before any append.
+        Self::truncate_torn_tail(&path).await?;
         let open_path = path.clone();
         let (file, file_size) =
             tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
@@ -533,8 +582,19 @@ fn declared_size(buf: &[u8]) -> Option<i64> {
 /// followed by more log is a record that was written and is wrong.
 fn damage_beyond(buf: &[u8]) -> Option<usize> {
     let size = declared_size(buf)?;
-    if size < crate::wal_entry::WAL_ENTRY_HEADER_LEN as i64 {
-        return None; // not a record boundary we can reason about
+    let header = crate::wal_entry::WAL_ENTRY_HEADER_LEN as i64;
+    // A size that cannot describe a record is **not** automatically a tail: a
+    // negative size, or one smaller than the header that carries it, is a
+    // complete header holding an impossible value. If bytes follow it, that is
+    // damage - a header of `-1` in front of an intact record used to end the
+    // walk `Ok` and drop the record without a word.
+    //
+    // Size `0` is the one impossible value that stays a tail: it is what a
+    // zero-filled page left by a crash looks like, and nothing in it is a
+    // record to lose.
+    if size < header {
+        let header_len = header as usize;
+        return (size != 0 && buf.len() > header_len).then(|| buf.len() - header_len);
     }
     let end = usize::try_from(size).ok()?;
     (end < buf.len()).then(|| buf.len() - end)
@@ -688,6 +748,68 @@ mod tests {
             msg.contains(&format!("{beyond} byte(s) of log lie beyond it")),
             "error should say how much log the damage hides: {msg}"
         );
+    }
+
+    /// An impossible size in a header is damage when a record follows it.
+    ///
+    /// A negative size, or one smaller than the header itself, describes no
+    /// record at all; treating it as a tail ended the walk `Ok` and dropped the
+    /// intact records behind it. Size `0` stays a tail: that is a zero-filled
+    /// page, not a record to lose.
+    #[tokio::test]
+    async fn an_impossible_size_with_bytes_behind_it_is_damage() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut bytes = Vec::new();
+        for bad in [-1i32, 1, 23] {
+            bytes.clear();
+            bytes.extend_from_slice(&bad.to_le_bytes());
+            bytes.extend_from_slice(&[0u8; 20]); // rest of a 24-byte header
+            bytes.extend_from_slice(&GOLDEN_ENTRY); // an intact record behind it
+            std::fs::write(&path, &bytes).unwrap();
+            let err = match WalManager::read_all(&path).await {
+                Ok(entries) => panic!("size {bad} should be damage, got {} entries", entries.len()),
+                Err(err) => err,
+            };
+            assert!(err.to_string().contains("corrupt at offset 0"), "{err}");
+        }
+        // `0` is the zero-filled tail a crash can leave: recoverable.
+        bytes.clear();
+        bytes.extend_from_slice(&0i32.to_le_bytes());
+        bytes.extend_from_slice(&[0u8; 20]);
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(WalManager::read_all(&path).await.unwrap().is_empty());
+    }
+
+    /// Opening a WAL that ends in a torn record cuts it back, so the next
+    /// append cannot turn the tear into mid-log damage.
+    ///
+    /// Appends go to the end of the file. Leaving the torn bytes there put the
+    /// next commit behind a record whose declared end matches nothing, and the
+    /// following recovery reported corruption instead of opening.
+    #[tokio::test]
+    async fn opening_repairs_a_torn_tail_before_appending() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut bytes = GOLDEN_ENTRY.to_vec();
+        // A record whose declared size reaches past the end of the file.
+        bytes.extend_from_slice(&200i32.to_le_bytes());
+        bytes.extend_from_slice(&[0x11u8; 40]);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let mut wal = WalManager::open(&path).await.unwrap();
+        assert_eq!(
+            std::fs::read(&path).unwrap().len(),
+            GOLDEN_ENTRY.len(),
+            "the torn tail must be cut before the first append"
+        );
+        // The next commit lands right after the last whole record, and the file
+        // decodes cleanly - no mid-log damage.
+        wal.append(&entry(43, 8)).await.unwrap();
+        drop(wal);
+        let records = WalManager::read_all(&path).await.unwrap();
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[1].commit_ts, 8);
     }
 
     /// A record's own bytes inside a row payload do not change the verdict.
