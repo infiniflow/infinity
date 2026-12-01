@@ -15007,11 +15007,15 @@ mod tests {
         e.execute("CREATE INDEX sp_v ON sp (v) USING BMP;")
             .await
             .unwrap();
+        // `SCORE()` needs a fusion or a text/tensor match
+        // (`expression_binder_impl.cpp:1305-1309`); a sparse `MATCH` with an
+        // `ip` metric exposes `SIMILARITY()`, which is the same value the BMP
+        // search produced.
         let score = async |opts: &str| -> f64 {
             rows(
                 &e,
                 &format!(
-                    "SELECT SCORE() FROM sp SEARCH MATCH SPARSE \
+                    "SELECT SIMILARITY() FROM sp SEARCH MATCH SPARSE \
                      (v, [10:1.0,20:1.0], 'ip', '{opts}');"
                 ),
             )
@@ -22727,6 +22731,115 @@ mod tests {
             vec![2, 3],
             "OFFSET also runs after the deduplication"
         );
+    }
+
+    /// `CREATE_TIMESTAMP()` / `DELETE_TIMESTAMP()` read each block's version.
+    ///
+    /// They were listed in the special-function registry but never resolved, so
+    /// the planner compiled them as an ordinary scalar call and every row
+    /// answered `NULL`. The reference reads the block's `version`
+    /// (`BlockVersion::GetCreateTS`/`GetDeleteTS`): the create stamp is the
+    /// commit ts of the append that wrote the row and `0` means "not deleted".
+    #[tokio::test]
+    async fn timestamp_columns_read_the_block_version() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ts1 (c1 INT);").await.unwrap();
+        e.execute("INSERT INTO ts1 VALUES (1), (2);").await.unwrap();
+        // A checkpoint writes the blocks out, which is what gives them a
+        // `version` file to read.
+        let _ = e.flush().await;
+        e.execute("INSERT INTO ts1 VALUES (3);").await.unwrap();
+        let _ = e.flush().await;
+
+        let out = e
+            .execute("SELECT c1, CREATE_TIMESTAMP(), DELETE_TIMESTAMP() FROM ts1;")
+            .await
+            .unwrap();
+        let QueryResult::Rows { rows, .. } = &out[0] else {
+            panic!("expected rows");
+        };
+        let data = rows.rows();
+        assert_eq!(data.len(), 3, "every row answers");
+        let create: Vec<i64> = data
+            .iter()
+            .map(|r| match r[1] {
+                expression::Value::Int(v) => v,
+                ref other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        let delete: Vec<i64> = data
+            .iter()
+            .map(|r| match r[2] {
+                expression::Value::Int(v) => v,
+                ref other => panic!("unexpected {other:?}"),
+            })
+            .collect();
+        // Not NULL (the defect), and the first append's rows share one stamp.
+        assert!(create.iter().all(|ts| *ts > 0), "create stamps: {create:?}");
+        assert_eq!(create[0], create[1], "one append, one create stamp");
+        assert!(
+            delete.iter().all(|ts| *ts == 0),
+            "nothing deleted: {delete:?}"
+        );
+    }
+
+    /// A `SEARCH` pseudo-column is rejected unless the clause justifies it.
+    ///
+    /// The reference checks this at bind time (`expression_binder_impl.cpp:1288-1310`);
+    /// the port answered `NULL` instead, for a query the reference refuses.
+    #[tokio::test]
+    async fn search_pseudo_columns_need_their_clause() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ps (c1 INT, v EMBEDDING(FLOAT,2), t TENSOR(FLOAT,2), b VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ps VALUES (1, [0.1,0.2], [[0.1,0.2]], 'hello');")
+            .await
+            .unwrap();
+        let err = async |sql: &str| -> String {
+            match e.execute(sql).await {
+                Ok(_) => panic!("{sql} should be rejected"),
+                Err(err) => err.to_string(),
+            }
+        };
+        // No MATCH at all.
+        assert!(err("SELECT c1, DISTANCE() FROM ps;")
+            .await
+            .contains("DISTANCE()"));
+        assert!(err("SELECT c1, SIMILARITY() FROM ps;")
+            .await
+            .contains("SIMILARITY()"));
+        assert!(err("SELECT c1, SCORE() FROM ps;").await.contains("SCORE()"));
+        assert!(err("SELECT c1, SCORE_FACTORS() FROM ps;")
+            .await
+            .contains("SCORE_FACTORS()"));
+        // A distance metric does not authorise `SIMILARITY`, and vice versa.
+        assert!(err("SELECT c1, SIMILARITY() FROM ps SEARCH MATCH VECTOR \
+                 (v, [0.1,0.2], 'float', 'l2', 1);")
+        .await
+        .contains("SIMILARITY()"));
+        assert!(err("SELECT c1, DISTANCE() FROM ps SEARCH MATCH VECTOR \
+                 (v, [0.1,0.2], 'float', 'ip', 1);")
+        .await
+        .contains("DISTANCE()"));
+        // and the clause that does authorise one lets it through.
+        let out = e
+            .execute(
+                "SELECT c1, DISTANCE() FROM ps SEARCH MATCH VECTOR \
+                      (v, [0.1,0.2], 'float', 'l2', 1);",
+            )
+            .await
+            .unwrap();
+        let QueryResult::Rows { rows, .. } = &out[0] else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.rows().len(), 1);
     }
 
     /// `CREATE TABLE … IF NOT EXISTS` is decided inside the DDL path, so

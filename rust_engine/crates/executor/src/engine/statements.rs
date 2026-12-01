@@ -3452,6 +3452,51 @@ impl Engine {
                 }
             }
             let _ = rowid_col;
+            // `CREATE_TIMESTAMP()` / `DELETE_TIMESTAMP()` are hidden scan
+            // columns of every table, exactly like `ROW_ID()` above: the values
+            // come from each block's `version` file
+            // (`BlockVersion::GetCreateTS`/`GetDeleteTS` in the reference), so
+            // the scan appends them and the projection reads them by position.
+            if search.is_none() {
+                if let Some(t) = from.as_ref() {
+                    let (want_create, want_delete) = uses_timestamps(items);
+                    if unnest_rows.is_none() && (want_create || want_delete) {
+                        let mut stamps = self.row_timestamps(t);
+                        if let Some(entry) = tables.first_mut() {
+                            if want_create {
+                                entry.1.push("#_create_timestamp".into());
+                            }
+                            if want_delete {
+                                entry.1.push("#_delete_timestamp".into());
+                            }
+                        }
+                        let rows: Vec<Vec<Value>> = self
+                            .fetch_rows_with_ids(t)
+                            .await?
+                            .into_iter()
+                            .map(|(seq, mut r)| {
+                                // A row the blocks do not hold (still in the
+                                // append buffer) has no version record. The
+                                // reference answers `MAX_TIMESTAMP` past a
+                                // version's extent (`BlockVersion::GetCreateTS`
+                                // fills `u64::MAX`, which prints as `-1` through
+                                // the `kBigInt` column), so it does the same
+                                // here rather than inventing a ts.
+                                let (create_ts, delete_ts) =
+                                    stamps.remove(&seq).unwrap_or((u64::MAX, 0));
+                                if want_create {
+                                    r.push(Value::Int(create_ts as i64));
+                                }
+                                if want_delete {
+                                    r.push(Value::Int(delete_ts as i64));
+                                }
+                                r
+                            })
+                            .collect();
+                        override_rows = Some(rows);
+                    }
+                }
+            }
             // An ORDER BY key that names a select alias is rewritten to the
             // corresponding output label.
             let order_keys: Vec<parser::OrderKey> = order_by
@@ -3482,8 +3527,45 @@ impl Engine {
             }
             // C++ `QueryBinder::BindSelect` is the entry point that turns a parsed
             // `SELECT` into a bound plan; it owns the clause ordering.
+            // The SEARCH clause decides which pseudo-columns this statement may
+            // read (`SCORE` needs a fusion or a text/tensor match,
+            // `DISTANCE`/`SIMILARITY` need a vector match with a matching
+            // metric). Building the reduced `SearchExpr` here is what the
+            // reference's `BoundSearch` inspects.
+            let search_expr = search.as_ref().map(|clause| {
+                use planner::bind_context::{
+                    KnnDistanceType, MatchExpr, SearchExpr, SparseMetricType,
+                };
+                let mut match_exprs = Vec::with_capacity(clause.matches.len());
+                for m in &clause.matches {
+                    match m.kind.to_ascii_uppercase().as_str() {
+                        "DENSE" | "VECTOR" => {
+                            let metric = match m.args.get(2) {
+                                Some(ExprAst::Literal(parser::Literal::Str(s))) => {
+                                    s.to_ascii_lowercase()
+                                }
+                                _ => String::new(),
+                            };
+                            let kind = match metric.as_str() {
+                                "ip" | "inner_product" => KnnDistanceType::InnerProduct,
+                                "cosine" => KnnDistanceType::Cosine,
+                                "hamming" => KnnDistanceType::Hamming,
+                                _ => KnnDistanceType::L2,
+                            };
+                            match_exprs.push(MatchExpr::Knn(kind));
+                        }
+                        "SPARSE" => {
+                            match_exprs.push(MatchExpr::MatchSparse(SparseMetricType::InnerProduct))
+                        }
+                        "TENSOR" => match_exprs.push(MatchExpr::MatchTensor),
+                        "TEXT" => match_exprs.push(MatchExpr::Match),
+                        _ => {}
+                    }
+                }
+                SearchExpr::new(match_exprs, clause.fusion.is_some())
+            });
             let mut plan = planner::binder::QueryBinder::new()
-                .bind_select(
+                .bind_select_with_search(
                     items,
                     &tables,
                     join.as_ref(),
@@ -3494,6 +3576,7 @@ impl Engine {
                     limit_value,
                     offset_value,
                     *distinct,
+                    search_expr.as_ref(),
                 )?
                 .plan;
             // `SELECT sum(c1) AS s` names the output column `s`.

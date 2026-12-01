@@ -1299,6 +1299,55 @@ pub(crate) fn uses_row_id(items: &[SelectItem]) -> bool {
     })
 }
 
+/// Which of the two timestamp pseudo-columns the select list references.
+///
+/// They are hidden scan columns on every table, like `ROW_ID`, so the scan has
+/// to append them before the projection is built.
+pub(crate) fn uses_timestamps(items: &[SelectItem]) -> (bool, bool) {
+    fn in_expr(e: &ExprAst) -> (bool, bool) {
+        match e {
+            ExprAst::Func { name, args } => {
+                let create = name.eq_ignore_ascii_case("CREATE_TIMESTAMP");
+                let delete = name.eq_ignore_ascii_case("DELETE_TIMESTAMP");
+                let (c, d) = args
+                    .iter()
+                    .map(in_expr)
+                    .fold((false, false), |(c, d), (c2, d2)| (c || c2, d || d2));
+                (create || c, delete || d)
+            }
+            ExprAst::Column(c) => (
+                c.eq_ignore_ascii_case("_create_timestamp"),
+                c.eq_ignore_ascii_case("_delete_timestamp"),
+            ),
+            ExprAst::Binary(a, _, b)
+            | ExprAst::Cmp(a, _, b)
+            | ExprAst::And(a, b)
+            | ExprAst::Or(a, b) => {
+                let (c1, d1) = in_expr(a);
+                let (c2, d2) = in_expr(b);
+                (c1 || c2, d1 || d2)
+            }
+            ExprAst::Not(a) => in_expr(a),
+            _ => (false, false),
+        }
+    }
+    items
+        .iter()
+        .map(|it| match it {
+            SelectItem::Func { name, .. } => (
+                name.eq_ignore_ascii_case("CREATE_TIMESTAMP"),
+                name.eq_ignore_ascii_case("DELETE_TIMESTAMP"),
+            ),
+            SelectItem::Column(name) => (
+                name.eq_ignore_ascii_case("_create_timestamp"),
+                name.eq_ignore_ascii_case("_delete_timestamp"),
+            ),
+            SelectItem::Expr(e) => in_expr(e),
+            _ => (false, false),
+        })
+        .fold((false, false), |(c, d), (c2, d2)| (c || c2, d || d2))
+}
+
 /// The name the reference prints for a column: the last identifier of a
 /// qualified reference (`t.a` → `a`), without quoting.
 pub(crate) fn bare_column_name(name: &str) -> String {

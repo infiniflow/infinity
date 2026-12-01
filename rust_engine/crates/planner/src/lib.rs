@@ -253,6 +253,22 @@ impl<'a> ColumnScope<'a> {
         }
     }
 
+    /// Whether the statement may use the distance pseudo-columns: true under a
+    /// `MATCH VECTOR`, and only for a metric that measures a distance.
+    fn allow_distance(&self) -> bool {
+        self.ctx.is_some_and(|c| c.allow_distance)
+    }
+
+    /// Likewise for `SIMILARITY` (an inner-product style metric).
+    fn allow_similarity(&self) -> bool {
+        self.ctx.is_some_and(|c| c.allow_similarity)
+    }
+
+    /// `SCORE` needs a fusion, a `MATCH TEXT` or a `MATCH TENSOR`.
+    fn allow_score(&self) -> bool {
+        self.ctx.is_some_and(|c| c.allow_score)
+    }
+
     fn hidden_row_id(&self) -> Option<&'a str> {
         self.names
             .iter()
@@ -366,12 +382,44 @@ fn compile_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
                     }
                 }
             }
-            // SEARCH MATCH pseudo-columns are exposed as hidden scan columns.
-            let hidden = match name.to_ascii_uppercase().as_str() {
+            // The reference's binder checks what a special function needs from
+            // the statement before it binds it (`expression_binder_impl.cpp:1288-1310`):
+            // a distance/similarity pseudo-column only exists under `MATCH
+            // VECTOR` with the matching metric, and `SCORE` only under a fusion
+            // or a `MATCH TEXT`/`MATCH TENSOR`. Without the check the port
+            // answered `NULL` for a query the reference rejects.
+            match up.as_str() {
+                "DISTANCE" | "DISTANCE_FACTORS" if !scope.allow_distance() => {
+                    return Err(Error::Invalid(
+                        "DISTANCE() / DISTANCE_FACTORS() needs to be allowed only when there is \
+                         only MATCH VECTOR with distance metrics, like L2"
+                            .into(),
+                    ));
+                }
+                "SIMILARITY" | "SIMILARITY_FACTORS" if !scope.allow_similarity() => {
+                    return Err(Error::Invalid(
+                        "SIMILARITY() / SIMILARITY_FACTORS() needs to be allowed only when there \
+                         is only MATCH VECTOR with similarity metrics, like Inner product"
+                            .into(),
+                    ));
+                }
+                "SCORE" | "SCORE_FACTORS" if !scope.allow_score() => {
+                    return Err(Error::Invalid(
+                        "SCORE() / SCORE_FACTORS() requires Fusion or MATCH TEXT or MATCH TENSOR"
+                            .into(),
+                    ));
+                }
+                _ => {}
+            }
+            // SEARCH MATCH pseudo-columns are exposed as hidden scan columns,
+            // and the two timestamps are hidden scan columns of every table.
+            let hidden = match up.as_str() {
                 "ROW_ID" => Some("#_row_id"),
                 "SIMILARITY" => Some("#_similarity"),
                 "DISTANCE" => Some("#_distance"),
                 "SCORE" => Some("#_score"),
+                "CREATE_TIMESTAMP" => Some("#_create_timestamp"),
+                "DELETE_TIMESTAMP" => Some("#_delete_timestamp"),
                 _ => None,
             };
             if let Some(h) = hidden {
