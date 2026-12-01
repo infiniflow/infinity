@@ -270,11 +270,17 @@ class TestSnapshot:
             # Wait for operations to complete
             time.sleep(2)
 
-            # Record how many rows the snapshot covered: part2 must restore
-            # exactly this many, so the count has to be observed before the
-            # process restarts.
+            # Record the row count the snapshot observed: part2 checks the
+            # restored count against the interval below, so both bounds have to
+            # be captured before the process restarts.
             assert rows_at_snapshot, "snapshot creation did not run"
             self._rows_at_concurrent_snapshot = rows_at_snapshot[0]
+            # The count and the snapshot are two RPCs, so the snapshot can
+            # legitimately cover more rows than the count saw. `t1` has already
+            # joined, so the row count right now is the upper bound the restore
+            # must fall inside.
+            final_df, _ = table_obj.output(["count(*)"]).to_df()
+            self._rows_after_inserts = int(final_df.iloc[0, 0])
 
         part1()
 
@@ -293,8 +299,13 @@ class TestSnapshot:
                 f"snapshot made during concurrent inserts is missing: {snapshot_names}"
             )
 
-            # Restoring must reproduce exactly the rows the snapshot saw, and
-            # the concurrent inserts must not have been silently absorbed.
+            # Restoring must reproduce the rows the snapshot saw, and the
+            # concurrent inserts must not have been silently absorbed. The
+            # count and the snapshot are two RPCs, so the snapshot may cover
+            # anything from the count it observed to every row committed before
+            # the inserts stopped - an exact equality would fail whenever a
+            # commit landed between them.
+            assert self._rows_at_concurrent_snapshot <= self._rows_after_inserts
             db_obj.drop_table("test_snapshot_concurrent", ConflictType.Ignore)
             res = db_obj.restore_table_snapshot("concurrent_snap")
             assert res.error_code == infinity.ErrorCode.OK, (
@@ -303,9 +314,13 @@ class TestSnapshot:
             restored_table = db_obj.get_table("test_snapshot_concurrent")
             count_df, _ = restored_table.output(["count(*)"]).to_df()
             restored_rows = int(count_df.iloc[0, 0])
-            assert restored_rows == self._rows_at_concurrent_snapshot, (
-                f"restored {restored_rows} rows, snapshot saw "
-                f"{self._rows_at_concurrent_snapshot}"
+            assert self._rows_at_concurrent_snapshot <= restored_rows, (
+                f"restored {restored_rows} rows, fewer than the "
+                f"{self._rows_at_concurrent_snapshot} the snapshot observed"
+            )
+            assert restored_rows <= self._rows_after_inserts, (
+                f"restored {restored_rows} rows, more than the "
+                f"{self._rows_after_inserts} that were committed"
             )
             # The pre-snapshot rows must be readable through the full-text
             # index the table carried into the snapshot. (The match is on a
@@ -719,9 +734,11 @@ class TestSnapshot:
             rows, _ = table_obj.output(["c1", "c2"]).to_df()
             assert sorted(rows["c1"].to_list()) == [1, 2, 3]
 
-            # Either the snapshot is absent (creation was interrupted) or, if
-            # it is listed, it must restore successfully — a listed snapshot
-            # that cannot be restored is a defect either way.
+            # The snapshot is either absent (creation was interrupted) or, if
+            # it is listed, it must restore successfully — a listed snapshot that
+            # cannot be restored is a defect either way. Cleanup follows the
+            # same split: `drop_snapshot` raises for a name the server does not
+            # hold, so it runs only in the branch that saw the snapshot.
             snapshots_res = infinity_obj.list_snapshots()
             assert snapshots_res.error_code == infinity.ErrorCode.OK
             snapshot_names = [s.name for s in snapshots_res.snapshots]
@@ -737,9 +754,8 @@ class TestSnapshot:
                     .to_df()
                 )
                 assert int(restored.iloc[0, 0]) == 3
+                infinity_obj.drop_snapshot("interrupted_snap")
 
-            # Clean up
-            infinity_obj.drop_snapshot("interrupted_snap")
             db_obj.drop_table("test_snapshot_interrupted", ConflictType.Ignore)
 
         part2()
