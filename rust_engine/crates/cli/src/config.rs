@@ -258,7 +258,7 @@ impl Default for Config {
             object_storage_https: false,
             optimize_interval: DEFAULT_OPTIMIZE_INTERVAL_SECS,
             cleanup_interval: DEFAULT_CLEANUP_INTERVAL_SECS,
-            compact_interval: 120,
+            compact_interval: 10,
             mem_index_capacity: 65536,
             snapshot_dir: "/var/infinity/snapshot".into(),
             lru_num: 7,
@@ -1068,6 +1068,7 @@ mod tests {
         assert_eq!(config.checkpoint_interval(), 10);
         assert_eq!(config.optimize_interval, 30);
         assert_eq!(config.cleanup_interval(), 60);
+        assert_eq!(config.compact_interval(), 10);
         assert_eq!(config.result_cache(), "off");
         assert_eq!(config.cache_result_num(), 10000);
     }
