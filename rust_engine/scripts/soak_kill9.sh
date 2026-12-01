@@ -16,8 +16,17 @@
 #      *chain* of chunks (§5.4): a checkpoint appends the pages it rewrote to the
 #      chunk they came from, and a restart assembles the chain from the catalog.
 #      A kill -9 in the middle of the vector insert loop must leave: every
-#      acknowledged row, no gap in the id range, no row twice, and a self-query
-#      for a row from the base chunk *and* one from a later delta answered.
+#      acknowledged row, no row twice, and a self-query for a row from the base
+#      chunk *and* one from a later delta answered.
+#
+#      **Judged by acknowledged ranges, not by a row count or id contiguity.**
+#      Each round's writer starts at a fixed window above the previous one, so
+#      the batch that was in flight when the kill landed is never acknowledged
+#      and never rewritten - a hole in the ids is the expected shape, not a
+#      fault. Comparing `COUNT(*)` against the last acknowledged position
+#      instead reads that hole as "rows lost" and "a gap" in every later round
+#      (measured: 22 batches, 2200 ids, all of them unacknowledged, reported as
+#      loss for three rounds). `acked` is the only thing a check may require.
 #   4. **Starting on that much data stays within a budget**, measured the way a
 #      supervisor sees it: process spawn -> the `serving on` line. A restart is
 #      only cheap if the recovery path is (this is the nightly form of the
@@ -108,11 +117,8 @@ trap cleanup EXIT
 
 # The first cell of the first row, or `ERR:<reason>` - the HTTP envelope for a
 # failed statement carries `error`, not a row set.
-q() {
-  local payload
-  payload=$(python3 -c 'import json,sys; print(json.dumps({"sql": sys.argv[1]}))' "$1")
-  curl -sS -m 3600 -X POST "http://127.0.0.1:${http}/query" --data-binary "$payload" |
-    python3 -c '
+reply_value() {
+  python3 -c '
 import json, sys
 raw = sys.stdin.read()
 try:
@@ -126,6 +132,26 @@ else:
     rows = doc.get("rows") or []
     print("" if not rows or not rows[0] else str(rows[0][0]))
 '
+}
+
+# q_file <body> — one request, the JSON body read from a file.
+#
+# The body travels **through the filesystem, never argv**: a statement covering
+# a whole crash round is megabytes, and handing it to python as an argument dies
+# with `/usr/local/bin/python3: Argument list too long` before the server sees a
+# byte of it (measured: the round-0.5 INSERT of `--vector-extra=20000`, which
+# made every later vector check report rows "lost").
+q_file() {
+  curl -sS -m 3600 -X POST "http://127.0.0.1:${http}/query" --data-binary @"$1" | reply_value
+}
+
+# q <sql> — a statement small enough to be built here. `vec_batch` below is the
+# path for one that is not.
+q() {
+  local body="$dir/.payload-$$.json"
+  python3 -c 'import json,sys; open(sys.argv[2], "w").write(json.dumps({"sql": sys.argv[1]}))' \
+    "$1" "$body" || { echo "ERR:cannot build the request body"; return; }
+  q_file "$body"
 }
 
 run() {
@@ -207,38 +233,96 @@ print("[" + ",".join(f"{rng.uniform(-1.0, 1.0):.6f}" for _ in range(8)) + "]")
 PY
 }
 
-# vec_insert <first> <count> — one `INSERT`, i.e. one transaction of the loop
-# the kill interrupts. Committed batches are what the checks after a restart
-# have to find.
-vec_insert() {
-  python3 - "$dir/vec-values.txt" "$1" "$2" <<'PY'
-import sys
+# vec_body <first> <count> <out> — the `{"sql": "INSERT ..."}` body of one
+# transaction, written to a file so its size is not bounded by argv (see
+# `q_file`).
+vec_body() {
+  python3 - "$dir/vec-values.txt" "$1" "$2" "$3" <<'PY'
+import json, sys
 
-path, first, count = sys.argv[1], int(sys.argv[2]), int(sys.argv[3])
+path, first, count, out = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]
 with open(path) as src:
     lines = src.read().splitlines()
-print("INSERT INTO vec VALUES " + ",".join(lines[first:first + count]) + ";")
+with open(out, "w") as dst:
+    json.dump({"sql": "INSERT INTO vec VALUES " + ",".join(lines[first:first + count]) + ";"}, dst)
 PY
 }
 
-# vec_check <tag> <low> — the vector index after a restart: contiguous ids,
-# every sampled row exactly once, and a SPANN self-query answered for a row from
-# the base chunk and one from the newest delta.
+# vec_batch <first> <count> — one `INSERT`, i.e. one transaction of the loop the
+# kill interrupts. Its answer is what makes the ids in `[first, first+count)`
+# *acknowledged*; nothing else may be required of the restart.
+vec_batch() {
+  local body="$dir/.vec-$1-$2.json"
+  vec_body "$1" "$2" "$body" || { echo "ERR:cannot build the batch body"; return; }
+  q_file "$body"
+}
+
+# The id ranges some batch was **answered** for, `"lo:hi"` with `hi` exclusive,
+# space separated (bash 3.2 has no empty-array expansion under `set -u`).
+#
+# This is the whole accounting rule: a `kill -9` cuts a window short, the batch
+# in flight is never acknowledged, and the next window starts above it - so a
+# hole in the ids is legitimate. What is never legitimate is an acknowledged id
+# missing, or an acknowledged id present twice. Counting rows against the last
+# acknowledged *position* conflates the two, and one unacknowledged batch then
+# makes every later round report "rows lost" and "a gap" forever.
+acked=""
+acked_add() {
+  if [ "$2" -gt "$1" ] 2>/dev/null; then
+    acked="$acked $1:$2"
+  fi
+}
+
+# vec_writer <first> <count> <progress> — one 100-row transaction at a time,
+# recording the position **after** each answered batch, so the checks after a
+# kill know exactly how far the writer got. The caller reads `<progress>` after
+# the process is gone and records `[first, <progress>)` with `acked_add`.
+vec_writer() {
+  local first="$1" limit=$(( $1 + $2 )) at="$1" n
+  echo "$at" >"$3"
+  while [ "$at" -lt "$limit" ]; do
+    n=$(( limit - at < 100 ? limit - at : 100 ))
+    case "$(vec_batch "$at" "$n" 2>/dev/null)" in
+      ERR:*) return ;;
+    esac
+    at=$(( at + n ))
+    echo "$at" >"$3"
+  done
+}
+
+# vec_check <tag> — the vector table after a restart, judged by what was
+# acknowledged: every acked range holds exactly its rows, sampled ids of it are
+# there exactly once, and a SPANN self-query answers with the row itself (so the
+# base chunk and the newest delta are both covered).
 vec_check() {
-  local tag="$1" low="$2" total maxid n key got
+  local tag="$1" pair lo hi at stride total maxid n got
+  for pair in $acked; do
+    lo=${pair%%:*}
+    hi=${pair##*:}
+    # The range count catches a range that came back short (or long). The point
+    # lookups below catch what it cannot: a duplicate balancing a gap. Eight
+    # points per range, not one per batch - a 200k-id range is 2000 batches, and
+    # a query each made this check dominate the run (measured: ~2 minutes of
+    # `SELECT COUNT(*) WHERE id = ?` per call).
+    n=$(count "SELECT COUNT(*) FROM vec WHERE id >= $lo AND id < $hi;")
+    [ "$n" = "$((hi - lo))" ] 2>/dev/null ||
+      bad "$tag: acknowledged ids $lo..$((hi - 1)): $n of $((hi - lo)) are present"
+    stride=$(( (hi - lo) / 8 ))
+    [ "$stride" -ge 1 ] || stride=1
+    at=$lo
+    while [ "$at" -lt "$hi" ]; do
+      n=$(count "SELECT COUNT(*) FROM vec WHERE id = $at;")
+      [ "$n" = "1" ] || bad "$tag: acknowledged row $at appears $n times"
+      at=$(( at + stride ))
+    done
+    n=$(count "SELECT COUNT(*) FROM vec WHERE id = $((hi - 1));")
+    [ "$n" = "1" ] || bad "$tag: acknowledged row $((hi - 1)) appears $n times"
+    got=$(q "SELECT id FROM vec SEARCH MATCH VECTOR (v, $(vec_literal "$lo"), 'float', 'l2', 1);")
+    [ "$got" = "$lo" ] || bad "$tag: the SPANN index answered '$got' for row $lo"
+  done
   total=$(count "SELECT COUNT(*) FROM vec;")
   maxid=$(count "SELECT MAX(id) FROM vec;")
-  [ "$total" -ge "$low" ] 2>/dev/null || bad "$tag: vector rows lost ($total < $low)"
-  [ "$total" = "$((maxid + 1))" ] 2>/dev/null ||
-    bad "$tag: the vector ids have a gap (count $total, max id $maxid)"
-  for key in 0 $((low / 2)) $((low - 1)); do
-    [ "$key" -ge 0 ] 2>/dev/null || continue
-    n=$(count "SELECT COUNT(*) FROM vec WHERE id = $key;")
-    [ "$n" = "1" ] || bad "$tag: vector row $key appears $n times"
-    got=$(q "SELECT id FROM vec SEARCH MATCH VECTOR (v, $(vec_literal "$key"), 'float', 'l2', 1);")
-    [ "$got" = "$key" ] || bad "$tag: the SPANN index answered '$got' for row $key"
-  done
-  echo "   $tag: $total vector rows, max id $maxid, self-queries answered"
+  echo "   $tag: $total vector rows, max id $maxid, acked ranges:${acked:- none}"
 }
 
 # gen <path> <count> <first value> — one integer per line, the shape
@@ -258,7 +342,12 @@ PY
 # Round 0: the dataset every later round recovers.
 # ---------------------------------------------------------------------------
 mkdir -p "$dir"
-rm -rf "$dir/db" "$dir"/*.csv "$dir"/*.log "$dir"/*.out
+# A rerun in the same directory has to start from nothing: a surviving `db/`
+# makes the first COPY load its rows a second time (measured: 18,087,938 rows
+# for a `--rows=8388609` run), and a stale progress file would be read as this
+# run's acknowledged position.
+rm -rf "$dir/db" "$dir"/*.csv "$dir"/*.log "$dir"/*.out "$dir"/vec-progress-* \
+  "$dir"/.vec-*.json "$dir"/.payload-*.json
 
 say "soak: rows=$rows extra=$extra rounds=$rounds startup budget=${limit}s"
 say "binary: $bin"
@@ -358,17 +447,21 @@ if [ "$vectors" -gt 0 ]; then
     bad "cannot write the vector values"
   if start "vectors-0"; then
     run "CREATE TABLE vec (id INTEGER, v EMBEDDING(FLOAT,8));"
-    batch=200
+    # Nothing is killed here, so the load runs in larger transactions (200 rows)
+    # and every one of them is checked: a statement that fails would otherwise
+    # be read as "the rows went missing after the restart".
     first=0
     while [ "$first" -lt "$vectors" ]; do
-      n=$(( vectors - first < batch ? vectors - first : batch ))
-      run "$(vec_insert "$first" "$n")"
+      n=$(( vectors - first < 200 ? vectors - first : 200 ))
+      out=$(vec_batch "$first" "$n")
+      case "$out" in ERR:*) bad "vec load $first..$((first + n - 1)) failed: ${out#ERR:}" ;; esac
       first=$((first + n))
     done
+    acked_add 0 "$vectors"
     run "CREATE INDEX idx_vec ON vec (v) USING SPANN WITH \
          (min_rows = 1, metric='l2', max_partition_size=32, num_centroids=64);"
     run "FLUSH DATA;"
-    vec_check "round 0" "$vectors"
+    vec_check "round 0"
     stop
   fi
 fi
@@ -378,15 +471,23 @@ fi
 #
 # `INFINITY_CRASH_SPANN_DELTA` aborts the process between "the delta chunk is
 # written" and "the catalog names it" - the one window of the page-tree writer a
-# random `kill -9` almost never lands in. Afterwards: every acknowledged row,
-# contiguous ids, no row twice (the orphan chunk is swept because no record lists
-# it), and the next checkpoint publishing those rows again.
+# random `kill -9` almost never lands in. Afterwards: every acknowledged row, no
+# acknowledged id missing and none twice (the orphan chunk is swept because no
+# record lists it), and the next checkpoint publishing those rows again.
 # ---------------------------------------------------------------------------
 if [ "$vectors" -gt 0 ] && [ "$vector_extra" -gt 0 ]; then
   say "round 0.5: crash between writing a delta chunk and recording it"
   export INFINITY_CRASH_SPANN_DELTA=1
+  progress="$dir/vec-progress-0"
   if start "crash-delta"; then
-    run "$(vec_insert "$vectors" "$vector_extra")"
+    # The same 100-row writer the kill rounds use, so the rows this round may
+    # require are the ones the server actually answered - the crash can take it
+    # in the middle of the window, and an insert of the whole window in one
+    # statement both overflows argv and claims rows nobody confirmed.
+    vec_writer "$vectors" "$vector_extra" "$progress" &
+    vwriter=$!
+    wait "$vwriter" 2>/dev/null
+    acked_add "$vectors" "$(cat "$progress")"
     out=$(q "FLUSH DATA;")
     case "$out" in
       ERR:* | "") echo "   the server died in the delta write window" ;;
@@ -395,12 +496,11 @@ if [ "$vectors" -gt 0 ] && [ "$vector_extra" -gt 0 ]; then
     stop
   fi
   unset INFINITY_CRASH_SPANN_DELTA
-  vectors_seen[0]=$((vectors + vector_extra))
   if start "crash-delta-restart"; then
-    vec_check "crash-delta" "${vectors_seen[0]}"
+    vec_check "crash-delta"
     # The rows the orphan chunk described are published by the next pass.
     run "FLUSH DATA;"
-    vec_check "crash-delta re-published" "${vectors_seen[0]}"
+    vec_check "crash-delta re-published"
     stop
   fi
 fi
@@ -424,11 +524,7 @@ while [ "$i" -le "$rounds" ]; do
     [ "$n" = "1" ] || bad "round $i: the index no longer answers $key ($n rows)"
   done
   if [ "$vectors" -gt 0 ]; then
-    vec_check "round $i" "${vectors_seen[$((i - 1))]:-$vectors}"
-  fi
-
-  if [ "$vectors" -gt 0 ]; then
-    vec_check "round $i" "$vectors"
+    vec_check "round $i"
   fi
 
   # The COPY the kill interrupts. Its values start above the first load, so it
@@ -439,27 +535,17 @@ while [ "$i" -le "$rounds" ]; do
   ( curl -sS -m 3600 -X POST "http://127.0.0.1:${http}/query" --data-binary "$payload" \
       >"$dir/copy-$i.out" 2>&1 ) &
   copier=$!
-  # The vector loop the same kill interrupts: one `INSERT` per transaction, each
-  # acknowledged batch recorded, so the checks after the restart know what was
-  # committed.
-  vin="$vectors"
-  # One batch past the injected-crash round, which consumed `vectors`..+extra.
+  # The vector loop the same kill interrupts: one 100-row `INSERT` per
+  # transaction, each answered batch recorded, so the checks after the restart
+  # know what was committed. The window is forward-only - each round starts at
+  # `vectors + i * vector_extra`, never at the position the last round reached -
+  # because the batch that was in flight is not acknowledged and re-inserting it
+  # could duplicate a row the server did commit. What it leaves behind is a
+  # legitimate hole, which is why the checks below judge `acked` ranges instead
+  # of a row count.
   vfirst=$(( vectors + i * vector_extra ))
   progress="$dir/vec-progress-$i"
-  echo "$vfirst" >"$progress"
-  (
-    at=$vfirst
-    last=$(( vfirst + vector_extra ))
-    while [ "$at" -lt "$last" ]; do
-      n=$(( last - at < 100 ? last - at : 100 ))
-      case "$(q "$(vec_insert "$at" "$n")" 2>/dev/null)" in
-        # The server is gone: nothing after this was acknowledged.
-        ERR:*) break ;;
-      esac
-      at=$(( at + n ))
-      echo "$at" >"$progress"
-    done
-  ) &
+  vec_writer "$vfirst" "$vector_extra" "$progress" &
   vwriter=$!
   delay=$(python3 -c "import random; random.seed($seed + $i); print(round(random.uniform(0.5, 4.0), 2))")
   sleep "$delay"
@@ -468,10 +554,22 @@ while [ "$i" -le "$rounds" ]; do
   wait "$copier" 2>/dev/null
   wait "$vwriter" 2>/dev/null
   committed=$(cat "$progress" 2>/dev/null || echo "$vfirst")
-  echo "   $committed vector rows were acknowledged"
-  vectors_seen[$i]=$committed
+  echo "   vector ids $vfirst..$((committed - 1)) were acknowledged ($((committed - vfirst)) rows)"
+  acked_add "$vfirst" "$committed"
   i=$((i + 1))
 done
+
+# The last round's kill is never followed by a restart inside the loop, so the
+# rows it left acknowledged are the one set nothing above has checked. This is
+# the phase that judges them - without it the final kill could lose its tail and
+# the run would still print PASS.
+if [ -n "$acked" ]; then
+  say "final: restart, verify what the last kill acknowledged"
+  if start "final"; then
+    vec_check "final"
+    stop
+  fi
+fi
 
 say "result: $([ "$fail" -eq 0 ] && echo PASS || echo FAIL) (logs in $dir)"
 exit "$fail"
