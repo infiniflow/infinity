@@ -189,6 +189,14 @@ jobs:
     name: debug_amd64_build
     runs-on: ubuntu-latest
     needs: code_static_check
+    # `needs` alone skips this job when the job it needs was itself skipped,
+    # and `code_static_check` is skipped whenever the duplicate gate is (which
+    # is every pull request) - so without a condition the build never ran on a
+    # PR and the `tests` aggregate failed on the skip. Run when the static
+    # check passed **or** was skipped, and stop when it failed: a cancelled run
+    # is not a run, and a red lint is caught by `tests` rather than by building
+    # the whole matrix first.
+    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -972,6 +980,14 @@ jobs:
     name: release_amd64_build
     runs-on: ubuntu-latest
     needs: code_static_check
+    # `needs` alone skips this job when the job it needs was itself skipped,
+    # and `code_static_check` is skipped whenever the duplicate gate is (which
+    # is every pull request) - so without a condition the build never ran on a
+    # PR and the `tests` aggregate failed on the skip. Run when the static
+    # check passed **or** was skipped, and stop when it failed: a cancelled run
+    # is not a run, and a red lint is caught by `tests` rather than by building
+    # the whole matrix first.
+    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -1582,6 +1598,14 @@ jobs:
     name: debug_arm64_build
     runs-on: ubuntu-latest
     needs: code_static_check
+    # `needs` alone skips this job when the job it needs was itself skipped,
+    # and `code_static_check` is skipped whenever the duplicate gate is (which
+    # is every pull request) - so without a condition the build never ran on a
+    # PR and the `tests` aggregate failed on the skip. Run when the static
+    # check passed **or** was skipped, and stop when it failed: a cancelled run
+    # is not a run, and a red lint is caught by `tests` rather than by building
+    # the whole matrix first.
+    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -2078,6 +2102,14 @@ jobs:
     name: release_arm64_build
     runs-on: ubuntu-latest
     needs: code_static_check
+    # `needs` alone skips this job when the job it needs was itself skipped,
+    # and `code_static_check` is skipped whenever the duplicate gate is (which
+    # is every pull request) - so without a condition the build never ran on a
+    # PR and the `tests` aggregate failed on the skip. Run when the static
+    # check passed **or** was skipped, and stop when it failed: a cancelled run
+    # is not a run, and a red lint is caught by `tests` rather than by building
+    # the whole matrix first.
+    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -2681,6 +2713,14 @@ jobs:
     name: reldeb_amd64_benchmark_prepare
     runs-on: [ "self-hosted", "infinity-build" ]
     needs: code_static_check
+    # `needs` alone skips this job when the job it needs was itself skipped,
+    # and `code_static_check` is skipped whenever the duplicate gate is (which
+    # is every pull request) - so without a condition the build never ran on a
+    # PR and the `tests` aggregate failed on the skip. Run when the static
+    # check passed **or** was skipped, and stop when it failed: a cancelled run
+    # is not a run, and a red lint is caught by `tests` rather than by building
+    # the whole matrix first.
+    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' }}
     steps:
       - name: Ensure workspace ownership
         run: echo "chown -R ${USER} ${GITHUB_WORKSPACE}" && sudo chown -R ${USER} ${GITHUB_WORKSPACE}
