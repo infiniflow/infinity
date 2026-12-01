@@ -9076,6 +9076,35 @@ fn read_import_args(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Imp
 mod tests {
     use super::*;
 
+    /// Runs a test body on a thread with the **production** stack size.
+    ///
+    /// A test that drives the real `serve()` loop nests a statement's
+    /// `execute` future inside the volo dispatch match; that frame is the
+    /// ~8 MiB one the CLI's runtime sizes its workers for
+    /// (`executor::scheduler`, `thread_stack_size(8 MiB)`). The default 2 MiB
+    /// test thread overflows it, and `cargo test --workspace` -- the command
+    /// the plan's final verification runs -- would abort without an environment
+    /// variable. The runtime the body builds inside this thread inherits the
+    /// stack, so the whole body gets it.
+    fn with_server_stack<F, Fut>(body: F)
+    where
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = ()> + 'static,
+    {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .expect("test runtime")
+                    .block_on(body());
+            })
+            .expect("spawn the test thread")
+            .join()
+            .expect("test thread panicked");
+    }
+
     /// `thrift/infinity.thrift`'s `IndexType` ordinals are on the wire: a kind
     /// appended to the IDL must get its own arm here, and an unknown value must
     /// stay empty rather than silently becoming another index's kind - the
@@ -9552,8 +9581,12 @@ mod tests {
         assert_eq!(peer.events().last().unwrap(), "terminate@leader");
     }
 
-    #[tokio::test]
-    async fn tcp_create_table_round_trip_with_engine() {
+    #[test]
+    fn tcp_create_table_round_trip_with_engine() {
+        with_server_stack(tcp_create_table_round_trip_with_engine_async);
+    }
+
+    async fn tcp_create_table_round_trip_with_engine_async() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(
             Engine::open_async(dir.path(), Default::default())
@@ -10178,8 +10211,12 @@ mod tests {
     /// (`physical_show_segments_impl.cpp`, `physical_show_blocks_impl.cpp`):
     /// one row per live segment with its row count, and one row per block of
     /// that segment with the block's row count — not `rows / 8192`.
-    #[tokio::test]
-    async fn thrift_show_segments_and_blocks_report_real_metadata() {
+    #[test]
+    fn thrift_show_segments_and_blocks_report_real_metadata() {
+        with_server_stack(thrift_show_segments_and_blocks_report_real_metadata_async);
+    }
+
+    async fn thrift_show_segments_and_blocks_report_real_metadata_async() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Arc::new(
             Engine::open_async(dir.path(), Default::default())
