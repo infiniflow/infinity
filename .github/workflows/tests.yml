@@ -16,9 +16,12 @@ on:
     # push never produced `synchronize`, and `ready_for_review` only fires on a
     # draft transition - so such a PR ran no CI at all.
     types: [ opened, reopened, synchronize, ready_for_review ]
-    paths-ignore:
-      - 'docs/**'
-      - '*.md'
+    # No `paths-ignore`: `.github/mergify.yml` gates the queue on
+    # `check-success=tests`, and a workflow that never runs publishes no check,
+    # so a documentation-only pull request could never enter the queue. The
+    # `doc_only` job below decides instead: it skips the matrix for a change that
+    # touches nothing but markdown and lets the aggregate report that
+    # intentional skip.
 
 permissions:
   contents: read
@@ -32,6 +35,45 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  doc_only:
+    # True when every changed file is documentation. `git diff --name-only`
+    # over the merge base is what the old `paths-ignore` matched, computed at
+    # run time instead of by the trigger.
+    name: doc_only
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    outputs:
+      doc_only: ${{ steps.classify.outputs.doc_only }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+
+      - name: Classify the change
+        id: classify
+        run: |
+          base="${{ github.event.pull_request.base.sha }}"
+          if [ -z "${base}" ] || ! git cat-file -e "${base}^{commit}" 2>/dev/null; then
+            base="$(git rev-parse HEAD^ 2>/dev/null || git rev-parse HEAD)"
+          fi
+          changed=$(git diff --name-only "${base}" HEAD || true)
+          echo "Changed files:"
+          printf '%s\n' "${changed}" | sed '/^$/d' | sed 's/^/  /'
+          if [ -z "${changed}" ]; then
+            echo "no changed files; running the matrix"
+            echo "doc_only=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Markdown anywhere, plus the documentation tree. A file that is not
+          # documentation - including a workflow, a script or a fixture - makes
+          # this a real change and the matrix runs.
+          if printf '%s\n' "${changed}" | grep -qvE '^docs/|\.md$'; then
+            echo "doc_only=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "doc_only=true" >> "$GITHUB_OUTPUT"
+          fi
+
   duplicate_gate:
     name: duplicate_gate
     # A push to main whose tree is identical to the merged pull request's tree
@@ -79,14 +121,22 @@ jobs:
             # for a pull request whose checks never finished, or failed after
             # the last push. Skipping then would be a run that never happened.
             # Require that the PR's own run on that commit finished green.
+            # Keep the **unfinished** runs: filtering `conclusion == null` away
+            # left whatever finished early (an unrelated reviewer bot, say), and
+            # `any(.conclusion == "success")` then declared the PR validated
+            # while `tests` was still running - the matrix skipped and the
+            # aggregate reported success without the tests having run.
+            #
+            # Validation here means the PR's own `tests` check succeeded and
+            # nothing on the commit failed or is still running.
             CHECKS=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${MERGE_COMMIT}/check-runs?per_page=100" \
-              --jq '[.check_runs[] | select(.conclusion != null) | {name: .name, conclusion: .conclusion}]' 2>/dev/null || true)
+              --jq '[.check_runs[] | {name: .name, status: .status, conclusion: .conclusion}]' 2>/dev/null || true)
             echo "PR checks: ${CHECKS}"
             PR_GREEN=false
             if [[ -n "${CHECKS}" && "${CHECKS}" != "[]" ]]; then
               if echo "${CHECKS}" | jq -e '
-                  length > 0
-                  and any(.[]; .conclusion == "success")
+                  any(.[]; .name == "tests" and .conclusion == "success")
+                  and all(.[]; .status == "completed")
                   and all(.[]; .conclusion == "success"
                               or .conclusion == "neutral"
                               or .conclusion == "skipped")
@@ -104,7 +154,7 @@ jobs:
 
   code_static_check:
     name: code_static_check
-    needs: duplicate_gate
+    needs: [duplicate_gate, doc_only]
     # Draft pull requests are the only ones that skip this job. It used to also
     # require a `ci` label, and since every other job `needs:` this one, a PR
     # without the label skipped the whole workflow; nothing applies that label
@@ -113,7 +163,7 @@ jobs:
     # the gate job is skipped (which is every pull request), and because a
     # failure inside the comparison must default to running CI rather than to
     # silently skipping it.
-    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
+    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.doc_only.outputs.doc_only != 'true' && (github.event_name != 'pull_request' || github.event.pull_request.draft == false) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -188,7 +238,7 @@ jobs:
   debug_amd64_build:
     name: debug_amd64_build
     runs-on: ubuntu-latest
-    needs: code_static_check
+    needs: [code_static_check, doc_only]
     # `needs` alone skips this job when the job it needs was itself skipped,
     # and `code_static_check` is skipped whenever the duplicate gate is (which
     # is every pull request) - so without a condition the build never ran on a
@@ -196,7 +246,7 @@ jobs:
     # check passed **or** was skipped, and stop when it failed: a cancelled run
     # is not a run, and a red lint is caught by `tests` rather than by building
     # the whole matrix first.
-    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' }}
+    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
     steps:
       - name: Free disk space
         run: |
@@ -979,7 +1029,7 @@ jobs:
   release_amd64_build:
     name: release_amd64_build
     runs-on: ubuntu-latest
-    needs: code_static_check
+    needs: [code_static_check, doc_only]
     # `needs` alone skips this job when the job it needs was itself skipped,
     # and `code_static_check` is skipped whenever the duplicate gate is (which
     # is every pull request) - so without a condition the build never ran on a
@@ -987,7 +1037,7 @@ jobs:
     # check passed **or** was skipped, and stop when it failed: a cancelled run
     # is not a run, and a red lint is caught by `tests` rather than by building
     # the whole matrix first.
-    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' }}
+    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
     steps:
       - name: Free disk space
         run: |
@@ -1597,7 +1647,7 @@ jobs:
   debug_arm64_build:
     name: debug_arm64_build
     runs-on: ubuntu-latest
-    needs: code_static_check
+    needs: [code_static_check, doc_only]
     # `needs` alone skips this job when the job it needs was itself skipped,
     # and `code_static_check` is skipped whenever the duplicate gate is (which
     # is every pull request) - so without a condition the build never ran on a
@@ -1605,7 +1655,7 @@ jobs:
     # check passed **or** was skipped, and stop when it failed: a cancelled run
     # is not a run, and a red lint is caught by `tests` rather than by building
     # the whole matrix first.
-    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' }}
+    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
     steps:
       - name: Free disk space
         run: |
@@ -2101,7 +2151,7 @@ jobs:
   release_arm64_build:
     name: release_arm64_build
     runs-on: ubuntu-latest
-    needs: code_static_check
+    needs: [code_static_check, doc_only]
     # `needs` alone skips this job when the job it needs was itself skipped,
     # and `code_static_check` is skipped whenever the duplicate gate is (which
     # is every pull request) - so without a condition the build never ran on a
@@ -2109,7 +2159,7 @@ jobs:
     # check passed **or** was skipped, and stop when it failed: a cancelled run
     # is not a run, and a red lint is caught by `tests` rather than by building
     # the whole matrix first.
-    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' }}
+    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
     steps:
       - name: Free disk space
         run: |
@@ -2712,7 +2762,7 @@ jobs:
   reldeb_amd64_benchmark_prepare:
     name: reldeb_amd64_benchmark_prepare
     runs-on: [ "self-hosted", "infinity-build" ]
-    needs: code_static_check
+    needs: [code_static_check, doc_only]
     # `needs` alone skips this job when the job it needs was itself skipped,
     # and `code_static_check` is skipped whenever the duplicate gate is (which
     # is every pull request) - so without a condition the build never ran on a
@@ -2720,7 +2770,7 @@ jobs:
     # check passed **or** was skipped, and stop when it failed: a cancelled run
     # is not a run, and a red lint is caught by `tests` rather than by building
     # the whole matrix first.
-    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' }}
+    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
     steps:
       - name: Ensure workspace ownership
         run: echo "chown -R ${USER} ${GITHUB_WORKSPACE}" && sudo chown -R ${USER} ${GITHUB_WORKSPACE}
@@ -2841,6 +2891,7 @@ jobs:
     name: tests
     needs:
       - duplicate_gate
+      - doc_only
       - code_static_check
       - debug_amd64_build
       - debug_amd64_unit_test
@@ -2881,6 +2932,7 @@ jobs:
         env:
           NEEDS: ${{ toJSON(needs) }}
           SKIPPED_BY_GATE: ${{ needs.duplicate_gate.outputs.skip }}
+          DOC_ONLY: ${{ needs.doc_only.outputs.doc_only }}
           IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
         run: |
           echo "${NEEDS}"
@@ -2897,9 +2949,16 @@ jobs:
             echo "Draft pull request: the matrix is intentionally skipped."
             exit 0
           fi
+          # A documentation-only change skips the whole matrix on purpose - that
+          # is what lets a docs PR publish this check at all, which is what
+          # `.github/mergify.yml` gates the queue on.
+          if [[ "${DOC_ONLY}" == "true" ]]; then
+            echo "Documentation-only change: the matrix is intentionally skipped."
+            exit 0
+          fi
           FAILED=$(printf '%s' "${NEEDS}" | jq -r '
             to_entries[]
-            | select(.key != "duplicate_gate")
+            | select(.key != "duplicate_gate" and .key != "doc_only")
             | select(.value.result != "success")
             | "\(.key): \(.value.result)"')
           if [[ -n "${FAILED}" ]]; then
@@ -2916,6 +2975,7 @@ jobs:
     name: workflow_cleanup
     runs-on: ubuntu-slim
     needs:
+      - doc_only
       - code_static_check
       - debug_amd64_build
       - debug_amd64_unit_test
