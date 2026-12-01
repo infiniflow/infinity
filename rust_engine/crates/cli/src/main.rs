@@ -298,8 +298,8 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
     // The embedded host's shutdown, which a server did not have
     // (`docs/checkpoint.md` §5 item 6). Without it a stopped server's last
     // writes stay in memory: the next open replays them from the WAL and
-    // rebuilds them into every index, and a table the reclaim round never had to
-    // touch carries the whole session's gap.
+    // rebuilds them into every index, and a table the periodic checkpoint never
+    // happened to seal carries the whole session's gap.
     if engine.has_work_since_checkpoint().await {
         engine.set_flush_dumps_mem_index(true);
         if let Err(e) = engine.flush().await {

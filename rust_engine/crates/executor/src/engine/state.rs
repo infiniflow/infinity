@@ -5974,10 +5974,10 @@ pub(crate) struct TableEntry {
     /// When this table was last read or written, on the engine's committed
     /// clock (`TxnManager::current_ts`).
     ///
-    /// The age arm of the reclaim fusion (`docs/MAP_MANAGER_PLAN.md` §6
-    /// decision 4): a table nobody has touched in a long time is the first one a
-    /// reclaim round should take, and the size arm alone would keep picking a
-    /// large table that is in active use.
+    /// Reported by `SHOW TABLES` and used to rank a table by how long it has
+    /// been idle. The reclaim round itself orders by unsealed bytes, not by
+    /// this: what it is asked to do is free memory, and the biggest table does
+    /// that fastest.
     ///
     /// A **committed** ts, not the accessing transaction's own: that one is not
     /// published until its commit lands, so a write would stamp a time no other

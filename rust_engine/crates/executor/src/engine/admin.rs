@@ -1407,8 +1407,8 @@ impl Engine {
         // reconstructed from the chunk gap on the next open
         // (`recover_mem_index`).
         //
-        // The memory indexes still need a bound on a long import; that is the
-        // quota (the reclaim round, `reclaim_unsealed_memory`) and the per-batch
+        // The memory indexes still need a bound on a long import; that is
+        // `reclaim_unsealed_memory` (under memory pressure) and the per-batch
         // capacity dumps, not this function.
         // `INFINITY_PROFILE_OPEN=1` also times the checkpoint's phases: a
         // checkpoint that crosses a client's RPC timeout is invisible otherwise,

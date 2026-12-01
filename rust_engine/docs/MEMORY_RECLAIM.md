@@ -45,13 +45,17 @@ memory_tick()                                 // trigger_loop 的 memory 链，�
 
 ## 3. 重启 gap：checkpoint 之后
 
-`storage_chain`（`trigger_loop` 的 storage 链）在每次定时 checkpoint 之后调 `dump_unsealed_all()`。
+**checkpoint 与 dump 是两个独立事务**（块 vs chunk），所以是两个调用，不是 `checkpoint(dump: bool)` 一个开关：
 
-**checkpoint 与 dump 是两个独立事务**，所以它们是两个调用，不是 `checkpoint(dump: bool)` 一个开关：
-- `checkpoint()` 只做 `flush_storage`：把行写进块文件、发布 chunk、flush store。
-- `dump_unsealed_all()` 对每张有 unsealed 的表调 `dump_table`，把索引 tail 封成 chunk。
+- `checkpoint()` 只做 `flush_storage`：把行写进块文件、发布 chunk、flush store。它跑在 `storage_chain` 上，与该链的 WAL 定时器一起。
+- `dump_unsealed_all()` 对每张有 unsealed 的表调 `dump_table`，把索引 tail 封成 chunk。它跑在**自己的 `dump_chain`** 上。
 
-**顺序不能倒**：`flush_storage` 持 `flush_lock` 的**写**锁，而 `dump_index_transaction` 要**读**锁，同一个任务里写锁未释放时取读锁会死锁。所以 dump 必须在 checkpoint 返回之后。反过来，这个顺序也让 dump 看到 checkpoint 刚写下的块。
+**为什么 dump 要独立成链。** 两个理由，都与它会阻塞谁有关：
+
+1. `dump_index_transaction` 取 `flush_lock` 的**读**锁，而 `storage_chain` 在 checkpoint 期间持有**写**锁；同一条链上顺序执行才安全，但那样 dump 就跑在 storage 链里。
+2. 一次 dump 会封存每张表的索引 tail，大目录上要几分钟。若它跑在 storage 链上，链上的 `flush_per_second` 定时器在这几分钟内不执行——期间提交的每一次写入都不会被 fsync，正好是崩溃会吃掉的那个窗口。
+
+**顺序不能倒**：dump 必须在 checkpoint 返回之后。`dump_chain` 靠一个「已完成 checkpoint 计数」等待，而不是自己按 interval 计时，所以它跟随 checkpoint 而不是与它赛跑，checkpoint 失败（只读节点）也不会触发 dump。
 
 `FLUSH DATA` **不**走这条路径：只调 `checkpoint()`，仍由 `[storage] flush_dumps_mem_index`（默认 off）决定是否 `dump_all_memory_indexes`。这是参考版 `PhysicalFlush` 的语义，跨引擎字节门禁依赖它。
 
@@ -141,6 +145,9 @@ recovery_budget     = "0s"      # open 时填 gap 的时间预算；0 = 不限
 | `dump_unsealed_all_takes_every_table_regardless_of_pressure` | 无压力时也 dump 全部表；行仍可读 |
 | `a_checkpoint_dumps_and_a_flush_does_not` | `flush()` 不封索引 tail；`checkpoint()` + `dump_unsealed_all()` 封 |
 | `dumps_run_in_parallel` | 并发峰值 > 1（探针；串行实现只能到 1） |
+| `the_dump_chain_follows_a_completed_checkpoint` | 计数递增才 dump；单独一个 checkpoint 不封 tail |
+| `the_pressure_round_selects_a_sole_table_over_the_watermark` | 唯一的超水位表会被选中（先判停再减） |
+| `a_pressure_pass_trims_even_with_nothing_to_dump` | 只读引擎在压力下也 trim |
 | `pressure_reclaim_includes_a_table_an_import_is_staging_into` | 导入中的表仍是候选，只 dump 已提交部分 |
 | `a_failing_table_is_excluded_and_a_write_brings_it_back` | 退避窗口内不是候选；过期后是；写入清零计数 |
 | `a_round_that_releases_nothing_defers_the_next` | 退避闸短路一整轮 |
