@@ -21107,13 +21107,15 @@ mod tests {
         // One candidate, and `low` (70% of a 1 MiB ceiling) is far above what it
         // holds - so this is the "total already fits" case and the round picks
         // nothing. That is correct: there is nothing to gain.
+        let ledger: u64 = e
+            .unsealed_table_stats()
+            .iter()
+            .map(|stat| stat.unsealed)
+            .sum();
         assert!(
-            !e.unsealed_table_stats()
-                .iter()
-                .map(|stat| stat.unsealed)
-                .sum::<u64>()
-                > e.memory_low(),
-            "the fixture's ledger is under the watermark"
+            ledger <= e.memory_low(),
+            "the fixture's ledger ({ledger}) is under the watermark ({})",
+            e.memory_low()
         );
         // With the watermark **below** the single table, the table must be
         // picked. A 1-byte ceiling puts `low` at 0, so any ledger exceeds it.
@@ -21707,6 +21709,57 @@ mod tests {
             "and the next round drains it again"
         );
         assert_eq!(rows(&e, "SELECT id FROM rr2 ORDER BY id;").await.len(), 2);
+    }
+
+    /// A table in its retry backoff still counts toward the ledger the round is
+    /// trying to bring down.
+    ///
+    /// Skipping it is not freeing it: its rows are still in memory. Leaving them
+    /// out of `remaining` lets a failing table satisfy the watermark on behalf of
+    /// the whole engine, and the round stops while healthy tables still hold
+    /// their tails.
+    #[tokio::test]
+    async fn a_backed_off_table_still_counts_toward_the_watermark() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for name in ["big_backoff", "small_ok"] {
+            e.execute(&format!("CREATE TABLE {name} (id INT);"))
+                .await
+                .unwrap();
+            e.execute(&format!("INSERT INTO {name} VALUES (1);"))
+                .await
+                .unwrap();
+        }
+        // Put the larger table in backoff, so it is skipped as a candidate.
+        let big = e.table_key("default_db.big_backoff");
+        {
+            let mut tables = e.tables.lock().unwrap();
+            let entry = tables.get_mut(&big).unwrap();
+            entry.dump_failures = 6;
+            entry.last_attempt_ts = crate::engine::reclaim::monotonic_now_ms();
+        }
+        // A ceiling whose `low` is below the combined ledger but above the
+        // healthy table alone: if the backed-off table's bytes were dropped from
+        // `remaining`, the round would stop with `small_ok` never selected.
+        let total: u64 = e
+            .unsealed_table_stats()
+            .iter()
+            .map(|stat| stat.unsealed)
+            .sum();
+        e.set_memory_limit(total); // low = 70% of it, strictly under total
+        assert!(e.memory_low() < total, "the watermark is below the ledger");
+
+        let chosen = e.choose_under_low_for_test();
+        assert!(
+            chosen.contains(&e.table_key("default_db.small_ok")),
+            "the healthy table is still selected: {chosen:?}"
+        );
+        assert!(
+            !chosen.contains(&big),
+            "the backed-off table itself is not attempted: {chosen:?}"
+        );
     }
 
     /// The dump runs on its own chain and follows a **completed** checkpoint.

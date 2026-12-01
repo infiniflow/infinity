@@ -185,8 +185,17 @@ impl Engine {
     /// `remaining` is decremented before the check, so it always describes the
     /// tables not yet visited.
     fn choose_under_low(&self) -> Vec<String> {
-        let mut stats: Vec<TableStat> = self
-            .unsealed_table_stats()
+        let all = self.unsealed_table_stats();
+        if all.is_empty() {
+            return Vec::new();
+        }
+        // `remaining` counts **every** table's bytes, including the ones in their
+        // retry backoff. A table being skipped is not a table that was freed: its
+        // rows are still in memory, so leaving them out would let a failing table
+        // satisfy the watermark on behalf of the whole engine and stop the round
+        // while healthy tables still held their tails.
+        let mut remaining: u64 = all.iter().map(|stat| stat.unsealed).sum();
+        let mut stats: Vec<TableStat> = all
             .into_iter()
             .filter(|stat| self.reclaim_candidate_eligible(stat))
             .collect();
@@ -197,12 +206,11 @@ impl Engine {
         self.log_reclaim_plan(&stats);
 
         let low = self.memory_low();
-        // Check before subtracting: the test is "what would be left *if this
-        // table were not dumped*". Taking the table first and stopping
-        // afterwards leaves the largest table in memory while reporting the
-        // rest as the remaining total - with one table, or with a total just
-        // over `low`, nothing was picked at all.
-        let mut remaining: u64 = stats.iter().map(|s| s.unsealed).sum();
+        // Check before subtracting: the test is "is what is left, over the whole
+        // ledger, still above the watermark". Taking the table first and stopping
+        // afterwards leaves the largest table in memory while reporting the rest
+        // as the remaining total - with one table, or with a total just over
+        // `low`, nothing was picked at all.
         let mut chosen = Vec::new();
         for stat in stats {
             if remaining <= low {

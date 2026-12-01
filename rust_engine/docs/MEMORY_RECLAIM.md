@@ -30,7 +30,7 @@ memory_tick()                                 // trigger_loop 的 memory 链，�
       if !under_memory_pressure() && !requested:  return 0
       1. release_idle_mappings(usize::MAX)    // 丢 symbol + unmap 全部空闲文件
       2. reclaim_unsealed_memory()            // 按 size 排，dump 到 low 以下
-      3. trim_allocator_async()               // 仅当本轮 dump 过东西
+      3. trim_allocator_async()               // 每次压力档都跑（与是否 dump 无关）
 ```
 
 **压力判据是 `under_memory_pressure()`**：`usage > memory_middle()`（`HIGH_PERCENT` = 80%，或 cgroup `memory.high`）。一个不受任何上限约束的进程（ceiling = 0）永远不算有压力。
