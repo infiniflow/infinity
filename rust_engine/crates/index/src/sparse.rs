@@ -1039,19 +1039,20 @@ mod bmp_reference_suite {
             use_tail: true,
         };
         let mut index = BmpAlg::new(16);
-        // One full block at 10 fills top-1; a second block keeps the loop over
-        // more than one bound so an early stop is possible at all.
+        // The first block fills top-1 at 10. The second block's upper bound
+        // is 5, so it triggers the early stop before the tail is scored.
         for _ in 0..16 {
             index.add_doc(&[(0, 10.0)]);
         }
         for _ in 0..16 {
-            index.add_doc(&[(0, 10.0)]);
+            index.add_doc(&[(0, 5.0)]);
         }
         // The tail's first document scores far higher than any block document.
         index.add_doc(&[(0, 1000.0)]);
         index.add_doc(&[(0, 1.0)]);
         index.add_doc(&[(0, 1.0)]);
-        index.build();
+        // A live memory index has no precomputed k-th score. Both blocks reach
+        // the loop, including the weaker one that stops it.
 
         let hits = index.search_knn(&[(0, 1.0)], 1, options);
         assert_eq!(
