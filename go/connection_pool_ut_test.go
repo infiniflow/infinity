@@ -16,6 +16,7 @@ package infinity
 
 import (
 	"net"
+	"sync"
 
 	"testing"
 	"time"
@@ -139,4 +140,72 @@ func TestPoolCloseDoesNotHoldTheLockAcrossDisconnect(t *testing.T) {
 		t.Fatal("Close did not return")
 	}
 	t.Logf("Close returned after %v, Stats sampled in %v during it", time.Since(start), held)
+}
+
+// A connection is closed by exactly one owner, however `Put` and `Close`
+// interleave: the generated Thrift client is not safe for concurrent use, and
+// two `Disconnect`s on it race on `isConnected` and `sessionID`.
+func TestPutAndCloseHaveOneTeardownOwner(t *testing.T) {
+	conn := silentPeer(t)
+	pool, err := NewConnectionPool(
+		ConnectionPoolConfig{MaxOpen: 1, MaxIdle: 1},
+		func(URI) (*InfinityConnection, error) { return nil, nil },
+	)
+	if err != nil {
+		t.Fatalf("new pool: %v", err)
+	}
+	pool.registerConnection(&PooledConnection{conn: conn, inUse: true})
+
+	// Both paths run; `-race` turns a double `Disconnect` on the client into a
+	// report, and the second caller returns without touching it.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = pool.Put(conn)
+	}()
+	_ = pool.Close()
+	wg.Wait()
+}
+
+// The slot for a connection over `MaxIdle` is returned only after its socket
+// closes, so `MaxOpen` is never exceeded while a `Disconnect` is in flight.
+func TestOverCapacityCloseKeepsItsSlotUntilTheSocketCloses(t *testing.T) {
+	restore := disconnectIOTimeout
+	disconnectIOTimeout = 1500 * time.Millisecond
+	defer func() { disconnectIOTimeout = restore }()
+
+	// The peer is silent, so `Disconnect` blocks for `disconnectIOTimeout`; the
+	// pool is observed *while* that call is in flight.
+	conn := silentPeer(t)
+	// `MaxIdle=0` sends every returned connection down the close path;
+	// `MaxOpen=1` must then stay fully consumed until that close returns.
+	pool, err := NewConnectionPool(
+		ConnectionPoolConfig{MaxOpen: 1, MaxIdle: 0},
+		func(URI) (*InfinityConnection, error) { return nil, nil },
+	)
+	if err != nil {
+		t.Fatalf("new pool: %v", err)
+	}
+	pool.registerConnection(&PooledConnection{conn: conn, inUse: true})
+
+	done := make(chan struct{})
+	go func() {
+		_ = pool.Put(conn)
+		close(done)
+	}()
+	// The peer never answers, so `Disconnect` sits for the whole timeout. Poll
+	// while it runs: the slot must still be counted, because the socket is
+	// still open.
+	deadline := time.Now().Add(disconnectIOTimeout / 2)
+	for time.Now().Before(deadline) {
+		if got := pool.Stats().TotalConnections; got != 1 {
+			t.Fatalf("slot released while the socket was still closing: %d", got)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	<-done
+	if got := pool.Stats().TotalConnections; got != 0 {
+		t.Fatalf("slot was not returned after the close: %d", got)
+	}
 }
