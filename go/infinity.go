@@ -174,21 +174,47 @@ func newConnection(uri URI, bufferedTransport thrift.TTransport, conf *thrift.TC
 	return conn, nil
 }
 
+// disconnectIOTimeout bounds the `Disconnect` round trip.
+//
+// The synchronous thrift client applies no deadline of its own: it takes a
+// context, but the socket reads get their deadline from
+// `TConfiguration.SocketTimeout`, which every caller of `Connect` leaves at
+// zero ("no timeout"). So a peer that accepts the socket and then goes silent
+// makes this call hang for ever, and the caller is the connection pool - under
+// its lock, before this fix. The deadline is therefore enforced by closing the
+// transport, which makes the pending read return instead of blocking.
+// A `var` rather than a `const` so the test can lower it: the point is that
+// the wait is bounded at all, not the specific number of seconds.
+var disconnectIOTimeout = 5 * time.Second
+
 // Disconnect closes the connection
 func (c *InfinityConnection) Disconnect() (interface{}, error) {
 	if !c.isConnected {
 		return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection already closed")
 	}
 
-	// Send disconnect request to server. The call is bounded: the pool may hold
-	// its lock across it, and a half-dead peer that never answers would block
-	// every other caller of the pool.
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
 	disconnectReq := thriftapi.NewCommonRequest()
 	disconnectReq.SessionID = c.sessionID
 
-	resp, err := c.client.Disconnect(ctx, disconnectReq)
+	// Arm the deadline: close the transport when the budget runs out, so the
+	// `Disconnect` read below cannot block for ever on a half-dead peer.
+	done := make(chan struct{})
+	go func() {
+		timer := time.NewTimer(disconnectIOTimeout)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+			if c.transport != nil {
+				// Closing the socket is what unblocks the read; the error the
+				// RPC then reports is expected and logged like any other.
+				c.transport.Close()
+			}
+		case <-done:
+		}
+	}()
+
+	resp, err := c.client.Disconnect(context.Background(), disconnectReq)
+	close(done)
 	if err != nil {
 		// Log error but still close transport
 		fmt.Printf("Warning: error during disconnect: %v\n", err)

@@ -238,12 +238,20 @@ func (p *ConnectionPool) GetContext(ctx context.Context) (*InfinityConnection, e
 				return nil, err
 			}
 			if p.closed {
+				// Outside the lock: even a bounded `Disconnect` is a round
+				// trip, and the pool must not hold its mutex across one. The
+				// deferred unlock at the top of this function releases it after
+				// the re-lock below.
+				p.mu.Unlock()
 				pooledConn.conn.Disconnect()
+				p.mu.Lock()
 				p.cond.Signal()
 				return nil, NewInfinityException(int(ErrorCodeClientClose), "Connection pool is closed")
 			}
 			if err := ctx.Err(); err != nil {
+				p.mu.Unlock()
 				pooledConn.conn.Disconnect()
+				p.mu.Lock()
 				p.cond.Signal()
 				return nil, err
 			}
@@ -345,9 +353,13 @@ func (p *ConnectionPool) Close() error {
 	}
 	p.closed = true
 
-	// Close all connections
+	// Detach every connection under the lock, then close them outside it. A
+	// `Disconnect` is a network round trip (bounded, but still a round trip);
+	// holding the mutex across the whole set would stall every caller and,
+	// with a slow peer, the whole close.
+	doomed := make([]*InfinityConnection, 0, len(p.connToPooled))
 	for conn := range p.connToPooled {
-		conn.Disconnect()
+		doomed = append(doomed, conn)
 	}
 	// Clear maps and slices
 	p.connToPooled = make(map[*InfinityConnection]*PooledConnection)
@@ -356,6 +368,10 @@ func (p *ConnectionPool) Close() error {
 
 	p.cond.Broadcast()
 	p.mu.Unlock()
+
+	for _, conn := range doomed {
+		conn.Disconnect()
+	}
 	return nil
 }
 
