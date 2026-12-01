@@ -226,6 +226,11 @@ impl Error {
             {
                 3076
             }
+            // 3079 INVALID_ANALYZER_NAME: `RAGAnalyzer::Load` fails with
+            // `Status::InvalidAnalyzerFile`, which the reference builds with
+            // `kInvalidAnalyzerName`, not `kInvalidAnalyzerFile` (3080)
+            // (`status_impl.cpp:447-448`).
+            Error::Invalid(m) if m.starts_with("Invalid analyzer file path: ") => 3079,
             Error::Invalid(_) => 3014,
             // 3013 SYNTAX_ERROR.
             Error::Syntax(_) => 3013,
@@ -294,6 +299,17 @@ mod tests {
         let error = Error::InvalidNodeRole("Attempt to write on non-writable node".to_string());
         assert_eq!(error.status_code(), 8007);
         assert_eq!(error.to_string(), "Attempt to write on non-writable node");
+    }
+
+    /// A RAG resource the analyzer cannot load is the reference's
+    /// `Status::InvalidAnalyzerFile`, whose code is `kInvalidAnalyzerName`
+    /// (3079, `status_impl.cpp:447-448`).
+    #[test]
+    fn an_analyzer_file_error_maps_to_3079() {
+        let error = Error::Invalid(
+            "Invalid analyzer file path: missing analyzer file: /r/rag/huqie.txt".to_string(),
+        );
+        assert_eq!(error.status_code(), 3079);
     }
 
     /// `IndexSecondary::ValidateColumnDataType` rejects a column type that

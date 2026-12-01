@@ -1417,6 +1417,11 @@ impl Engine {
             return Ok(());
         };
         let Some(table) = table else { return Ok(()) };
+        // The reference loads the analyzer for each data block, so an empty
+        // result never needs the RAG resources.
+        if rows.row_count == 0 {
+            return Ok(());
+        }
         for (i, name) in names.iter().enumerate() {
             if !columns.iter().any(|c| c == name) {
                 continue;
@@ -1427,24 +1432,22 @@ impl Engine {
             // [`highlight_analyzer`]. An `ik` or a `rag-fine` field is marked
             // at the coarse RAG tokens, not at the terms of its postings.
             //
-            // The `standard` family and the delimiter families (`keyword`,
-            // `whitespace[-chars]`) keep the byte scanner instead: it is the
-            // measured form of the reference's output (its highlighter splits
-            // `com/anarchism` where the index side unites `/`) and it is what a
-            // column without an explicit analyzer already uses, so the default
-            // and `analyzer='standard'` stay identical.
+            // `index_tokenizer` has no analyzer for the `standard` family and
+            // the delimiter families (`keyword`, `whitespace[-chars]`), so they
+            // keep the byte scanner: it is the measured form of the
+            // reference's output (its highlighter splits `com/anarchism` where
+            // the index side unites `/`) and it is what a column without an
+            // explicit analyzer already uses, so the default and
+            // `analyzer='standard'` stay identical.
+            //
+            // A load failure is the reference's `Status::InvalidAnalyzerFile`
+            // (`rag_analyzer_impl.cpp:823-892`).
             let analyzer = tokenizer
                 .analyzer
-                .as_deref()
-                .filter(|name| {
-                    !name
-                        .split('-')
-                        .next()
-                        .is_some_and(|family| family.eq_ignore_ascii_case("standard"))
-                })
+                .as_ref()
                 .map(|_| highlight_analyzer())
                 .transpose()
-                .map_err(Error::Invalid)?;
+                .map_err(|e| Error::Invalid(format!("Invalid analyzer file path: {e}")))?;
             // `highlight_with_analyzer` analyses the query itself; only the
             // byte scanner reads these terms.
             let qterms = match analyzer {
