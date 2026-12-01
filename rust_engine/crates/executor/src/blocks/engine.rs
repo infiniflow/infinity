@@ -473,6 +473,31 @@ impl Engine {
         self.write_blocks_mode(table, &[], false, bound_ts)
     }
 
+    /// [`Self::write_blocks_bounded_locked`] as a **pure async** call: it awaits
+    /// the table's bottom gate, then runs the write itself on the blocking pool.
+    ///
+    /// This is the shape a caller needs when the chain above it must not block -
+    /// the reclaim fan-out dumps many tables concurrently, and a synchronous
+    /// encode-and-write on a fan-out task would occupy a runtime worker for the
+    /// whole of each block write.
+    ///
+    /// The gate is taken **here** (not by the caller) and held across the pool
+    /// job, which is what keeps `bound_ts` complete: no later append can reach
+    /// the buffer while the write runs.
+    pub(crate) async fn write_blocks_bounded_locked_async(
+        self: &std::sync::Arc<Self>,
+        table: &str,
+        bound_ts: u64,
+    ) -> Result<usize> {
+        let gate = self.bottom_gate(table);
+        let _turn = gate.lock().await;
+        let engine = std::sync::Arc::clone(self);
+        let table = table.to_string();
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || engine.write_blocks_mode(&table, &[], false, bound_ts))
+            .await
+    }
+
     /// Writes only the blocks this commit's rows and deletes land in.
     ///
     /// That is the reference's `AppendInBlock` / `DeleteInBlock`: a `COPY` of a

@@ -180,7 +180,6 @@ pub async fn run(dir: &Path, rows: usize, batch: usize, lang: &str, shapes: &str
         std::time::Duration::ZERO,
         std::time::Duration::ZERO,
         std::time::Duration::ZERO,
-        std::time::Duration::ZERO,
     )
     .await;
     let text = text_for(lang);

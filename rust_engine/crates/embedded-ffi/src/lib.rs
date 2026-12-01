@@ -130,20 +130,15 @@ fn boot(
             .map_err(|e| format!("open {data_dir}: {e}"))?,
     );
 
-    // `[buffer] memindex_memory_quota`, which the CLI sets and this host did
-    // not: `0` disables the dump trigger, so a tail was never sealed and
-    // every query rebuilt the index from the rows instead of mapping a
-    // chunk. A multi-vector row is ~48 KB, so a 62 k-unit table kept 3 GiB
-    // of vectors resident and one query peaked at 8.2 GiB and still had to
-    // brute-force its way through, because the structure that would have
-    // pruned it is what the dump builds.
-    //
-    // 1 GiB is a laptop's answer, not the reference's 4 GiB default: it
-    // bounds the tail at ~20 k units and pays the same build work the query
-    // would have paid, once per dump, during the import instead of on the
-    // first search. The chunks it writes are what later opens and queries
-    // map.
-    engine.set_unsealed_memory_quota(1 << 30);
+    // Unsealed memory (append buffers plus index tails) is reclaimed on two
+    // occasions, neither of which needs configuring: under memory pressure, and
+    // after a periodic checkpoint. This host runs **no trigger loop**, so it has
+    // neither during its lifetime - instead the shutdown below dumps before it
+    // stops (see `engine.set_flush_dumps_mem_index(true)` there). That is what
+    // keeps a multi-vector table from rebuilding its index from the rows on the
+    // next open: without a chunk there is nothing to map, and the previous
+    // version of this host kept ~3 GiB of vectors resident for a 62 k-unit table
+    // and peaked at 8.2 GiB in one query.
     // `install_engine_handle` records the running runtime, so the bind has
     // to happen inside its context.
     let bound = {

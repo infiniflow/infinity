@@ -523,19 +523,15 @@ impl Engine {
                 block_map_hits: std::sync::atomic::AtomicU64::new(0),
                 block_map_misses: std::sync::atomic::AtomicU64::new(0),
                 config: Mutex::new(HashMap::new()),
-                unsealed_memory_quota: std::sync::atomic::AtomicU64::new(0),
                 unsealed_reclaim_lock: tokio::sync::Mutex::new(()),
+                #[cfg(test)]
+                dump_probe: Mutex::new(None),
                 memindex_total: std::sync::atomic::AtomicUsize::new(0),
                 memindex_capacity: std::sync::atomic::AtomicUsize::new(64 * 1024),
                 flush_dumps_mem_index: std::sync::atomic::AtomicBool::new(false),
                 unsealed_backoff_until: std::sync::atomic::AtomicU64::new(0),
                 unsealed_reclaim_requested: std::sync::atomic::AtomicBool::new(false),
-                unsealed_reclaim_interval: std::sync::atomic::AtomicU64::new(30_000),
-                unsealed_drained_at: std::sync::atomic::AtomicU64::new(0),
-                unsealed_max_tables_per_round: std::sync::atomic::AtomicUsize::new(100),
-                unsealed_max_tail_age_ms: std::sync::atomic::AtomicU64::new(60_000),
                 recovery_budget_ms: std::sync::atomic::AtomicU64::new(0),
-                unsealed_first_seen_ms: Mutex::new(std::collections::HashMap::new()),
                 recall: std::sync::Mutex::new(std::collections::HashMap::new()),
                 object_store: Mutex::new(None),
                 hnsw_budget: std::sync::atomic::AtomicUsize::new(8 * 1024 * 1024 * 1024),
@@ -842,27 +838,19 @@ impl Engine {
             .unwrap_or(1)
     }
 
-    /// The write path's quota check: note that a batch pushed the ledger over
-    /// `[buffer] unsealed_memory_quota`, and let the trigger loop drain.
+    /// Folds a batch's memory growth into the ledger the memory governor reads.
     ///
-    /// **This does not drain.** Draining here would take other tables' bottom
-    /// gates from inside its own table's bottom half (the cross-table cycle the
-    /// block drain documents) and would put a block write plus an index dump on
-    /// the statement's latency. It raises
-    /// [`Context::unsealed_reclaim_requested`] instead; the trigger loop's next
-    /// tick runs the same [`Engine::reclaim_unsealed_memory`] the periodic sweep runs.
-    /// One drain, one place that performs it.
+    /// **This does not drain and does not request a drain.** Draining here would
+    /// take other tables' bottom gates from inside its own table's bottom half
+    /// (the cross-table cycle the block drain documents) and would put a block
+    /// write plus an index dump on the statement's latency. Whether to reclaim
+    /// is `reclaim_memory`'s decision, taken from the process's own watermarks
+    /// once per tick; a write only has to make sure the ledger it reads is
+    /// current.
     ///
     /// `table` names the table whose charge changed (the per-row call); `None`
-    /// asks for a full recompute first (an explicit check).
+    /// asks for a full recompute (an explicit check).
     pub(crate) fn enforce_unsealed_memory_quota(&self, table: Option<&str>) {
-        let quota = self
-            .context
-            .unsealed_memory_quota
-            .load(std::sync::atomic::Ordering::Relaxed) as usize;
-        if quota == 0 {
-            return;
-        }
         // A write in flight owns its indexes until it commits: the
         // reference's `NewTxn::Import` never reaches the tracer (`PopulateIndex`
         // is the only thing that dumps, once per index per segment, at the
@@ -880,11 +868,6 @@ impl Engine {
             None => {
                 self.recompute_memindex_total();
             }
-        }
-        if (self.budget_bytes() as u64) > self.reclaim_target() {
-            self.context
-                .unsealed_reclaim_requested
-                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -12946,13 +12929,43 @@ impl Engine {
 
     /// The checkpoint alone: `flush_storage` and nothing else.
     ///
-    /// The periodic trigger uses this, not [`Self::flush`]: the reference's
-    /// `PeriodicTriggerThread` only checkpoints, so
-    /// `[storage] flush_dumps_mem_index` must not turn every interval into a
-    /// dump of every index (each non-empty tail spends a commit ts).
+    /// A checkpoint and a memory-index dump are **independent transactions** -
+    /// blocks versus chunks - so this stays single-purpose and the caller
+    /// composes them. That is what the periodic trigger does
+    /// ([`Self::dump_unsealed_all`] right after), and what `FLUSH DATA` must
+    /// *not* do by default: the reference's `PhysicalFlush` only checkpoints, so
+    /// `[storage] flush_dumps_mem_index` remains the sole switch for it
+    /// ([`Self::flush`]), and the cross-engine byte gates - which compare
+    /// directories after `flush_data()` - keep matching.
     pub async fn checkpoint(&self) -> Result<()> {
         self.ensure_writable()?;
         self.flush_storage().await
+    }
+
+    /// Dumps every table's unsealed data: the append buffers plus every
+    /// in-memory index tail, concurrently.
+    ///
+    /// This is the bound on the **gap a restart rebuilds** into each memory
+    /// index (`recover_mem_index`). The periodic trigger runs it after each
+    /// checkpoint, so the gap is what one checkpoint interval wrote rather than
+    /// what the process's whole lifetime wrote.
+    ///
+    /// It must be called **outside** a checkpoint: `flush_storage` holds
+    /// `flush_lock` for writing and `dump_index_transaction` takes the same lock
+    /// for reading, which the guard is not re-entrant for. A separate call also
+    /// makes the two transactions independent, which they are.
+    pub async fn dump_unsealed_all(&self) -> usize {
+        let keys = self.tables_with_unsealed();
+        if keys.is_empty() {
+            return 0;
+        }
+        let dumped = self.dump_all_in_parallel(keys).await;
+        if dumped > 0 {
+            // One trim for the whole round: `mi_collect` walks every arena, so
+            // it belongs here rather than inside each dump.
+            crate::engine::reclaim::trim_allocator_async().await;
+        }
+        dumped
     }
 
     /// True when the log holds commits the newest checkpoint frame does not
@@ -13146,10 +13159,6 @@ impl Engine {
         cleanup_interval: std::time::Duration,
         compact_interval: std::time::Duration,
         optimize_interval: std::time::Duration,
-        // The staleness sweep's period (`[buffer] unsealed_reclaim_interval`).
-        // Zero disables that path; it is the fifth interval rather than a field
-        // read inside the loop so a test that passes four zeros stays inert.
-        reclaim_interval: std::time::Duration,
     ) {
         {
             let mut config = self.context.config.lock().unwrap();
@@ -13187,7 +13196,6 @@ impl Engine {
                 cleanup_interval,
                 compact_interval,
                 optimize_interval,
-                reclaim_interval,
             )
             .await
         });

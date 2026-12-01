@@ -164,9 +164,6 @@ async fn run() {
     println!("{rows} rows under {}", dir.display());
 
     let e = Engine::open_async(&dir, Default::default()).await.unwrap();
-    // A bounded tail: the memory index must spill instead of growing with the
-    // corpus, which is the shape a 10M import has.
-    e.set_unsealed_memory_quota(512 << 20);
     e.execute("CREATE TABLE t (id INT, title VARCHAR, body VARCHAR);")
         .await
         .unwrap();

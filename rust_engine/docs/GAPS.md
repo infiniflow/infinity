@@ -46,34 +46,36 @@
 门禁：`test_cross_engine_bytes_20_table`（各索引 chunk 数）、`_30_segments`（配额驱动的 dump 与 tiling）、
 `_45_ddl`（9 阶段，含 create/drop index）、`_50_mutations`（重启/崩溃后的索引覆盖）。
 
-### 1.2 未落盘内存的周期回收（有意的设计偏离）
+### 1.2 未落盘内存的回收（有意的设计偏离）
 
-**重写版有一条参考没有的回收路径**：写路径越过 `unsealed_memory_quota` 时只置一个标志，真正排水与周期扫描都发生在
-trigger loop 的 tick 上，以**表**为单位把 append buffer 与索引 tail 落盘，直到引擎总量回到配额的一半
-（`docs/MEMORY_RECLAIM.md`）。参考只有写路径上的配额触发且**立即**排水，所以：一张写完就没人动的表在参考里会一直
-占着内存（重写版会回收它），而一次突发写入在参考里按批次各排一次、在重写版里合并成一次 tick 的扫描（chunk 划分因此
-可能不同）。
+**重写版在两个参考没有的时机回收未落盘内存**，都以**表**为单位把 append buffer 与索引 tail 落盘
+（`docs/MEMORY_RECLAIM.md`）：
+
+- **内存压力**：`memory_tick` 发现进程水位高于 middle watermark 时，按 unsealed 字节降序 dump，直到未访问表的
+  总量降到 low watermark 以下。参考只在写路径上按索引触发配额、且**立即**排水，所以一张写完就没人动的表在参考里会
+  一直占着内存。
+- **定时 checkpoint 之后**：dump 所有有 tail 的表。参考的 checkpoint 只写块，索引 tail 留到下次写满或配额触发。
 
 | | 参考 | 重写版 |
 |---|---|---|
-| 触发 | 写路径的 `MemIndexTracer` 配额，**立即**排水 | 同左判断，但只置标志；排水在 trigger loop 的 tick 上（定时或标志），目标为配额的一半 |
+| 触发 | 写路径的 `MemIndexTracer` 配额，**立即**排水 | 进程水位（压力档）+ 定时 checkpoint 之后（gap 档） |
 | 单位 | 单个 `MemIndex`（`SegmentIndexMeta`） | **整表**：一次选中就排空该表所有索引 tail 与 append buffer |
-| 选表排序 | 无跨表排序（每次 breach 只处理写入表） | 尺寸与年龄两路名次做 RRF（`K = 3`，年龄优先），平局按年龄、字节、表名 |
-| 单轮上限 | 无（一次 breach 一个索引） | `unsealed_max_tables_per_round`（默认 100，`0` = 不限） |
+| 选表排序 | 无跨表排序（每次 breach 只处理写入表） | 压力档按 unsealed 字节降序 |
+| 停点 | 配额 | 压力档到 low watermark；gap 档不设停点 |
+| 并行 | 无 | 并行、无并发上限 |
 
 **影响**：内存回收的时机与参考不同，且比参考更早（闲置表也会被回收）。因此**服务端模式下的 dump 记录数与 chunk 划分
-可能与参考不同**——跨引擎字节门禁里凡是比较「chunk 数 / chunk 边界」的用例，若把配额设得很小并让服务端跑过 30 秒，
-就会看到差异。行数据本身不受影响（内存里的行本就在块文件和 WAL 里）。
+可能与参考不同**——跨引擎字节门禁里凡是比较「chunk 数 / chunk 边界」的用例会看到差异。行数据本身不受影响（内存里
+的行本就在块文件和 WAL 里）。
 
 **门禁影响**：`python/restart_test/test_memidx.py::TestMemIdx::test_optimize_from_different_database` 断言
 「同一索引的两次 insert 各留一个 chunk，重启后 optimize 再合并成第三个」。它依赖参考「一次 breach 立即排一次、按批
-划分 chunk」的行为；重写版合并成一次 tick 的扫描、且该用例配置未设 `unsealed_reclaim_interval`（默认 30 s），
-30 秒内引不出第二个 chunk。行数据与合并后的结果不受影响，因此该 node 在 `rust_engine.yml` 的 `RUST_DESELECT`
-里取消选择（该 workflow 只跑 Rust 版，C++ 参考版 workflow 不受影响）；缺口关闭（例如回收改为按批排水）后再删掉这一行。
+划分 chunk」的行为；重写版把回收挂在 checkpoint 与水位上，该用例的时序引不出第二个 chunk。行数据与合并后的结果不受
+影响，因此该 node 在 `rust_engine.yml` 的 `RUST_DESELECT` 里取消选择（该 workflow 只跑 Rust 版，C++ 参考版
+workflow 不受影响）。
 
-配置：`[buffer] unsealed_reclaim_interval`（`0` 只停周期扫描，写路径置的标志仍会触发一次排水）、
-`unsealed_max_tables_per_round`（`0` = 不限，按**尝试**计数而非成功数）；`unsealed_memory_quota = 0`
-才是整个机制的开关，因为目标由它派生。配置值非法（`"512MiB"`、`"250ms"`、`-1`）在启动时报错并指明字段，不再静默变成 0。
+配置：本机制**没有配额键**。压力档的水位来自 `[buffer] buffer_manager_size` 的百分比，gap 档的节奏来自
+`[wal] checkpoint_interval`。配置值非法（`"512MiB"`、`"250ms"`、`-1`）在启动时报错并指明字段。
 
 ## 2 未实现 / 未接线
 

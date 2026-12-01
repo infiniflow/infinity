@@ -71,16 +71,16 @@ pub(crate) async fn trigger_loop(
     cleanup_interval: std::time::Duration,
     compact_interval: std::time::Duration,
     optimize_interval: std::time::Duration,
-    reclaim_interval: std::time::Duration,
 ) {
     // **Three chains, not one.** Everything used to run in a single tick, so a
     // checkpoint that took two minutes also stopped the memory governor and the
     // WAL flush for two minutes - and a long reclaim stopped the checkpoint.
     // The steps fall into three groups by which lock they contend on:
     //
-    //   storage: checkpoint → WAL flush. Owns `flush_lock` for writing.
-    //   memory:  the ceiling tick and the unsealed drain. Takes `flush_lock`
-    //            for reading while dumping, plus `unsealed_reclaim_lock`.
+    //   storage: checkpoint → WAL flush. Owns `flush_lock` for writing, and
+    //            dumps every table's unsealed data after the lock is released.
+    //   memory:  the ceiling tick. Takes `flush_lock` for reading while dumping,
+    //            plus `unsealed_reclaim_lock`.
     //   index:   compaction, which takes each table's gate.
     //
     // Two members of one group still serialise - that is real, they share a
@@ -88,7 +88,7 @@ pub(crate) async fn trigger_loop(
     // chain keeps its own cadence, so a chain that overruns its interval simply
     // runs late; it does not delay the others.
     crate::scheduler::scheduler().spawn_task(storage_chain(engine.clone(), checkpoint_interval));
-    crate::scheduler::scheduler().spawn_task(memory_chain(engine.clone(), reclaim_interval));
+    crate::scheduler::scheduler().spawn_task(memory_chain(engine.clone()));
     crate::scheduler::scheduler().spawn_task(index_chain(
         engine,
         cleanup_interval,
@@ -152,10 +152,14 @@ async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std
         if !interval.is_zero() && last.elapsed() >= interval {
             last = std::time::Instant::now();
             engine.checkpoint_wal_async().await;
-            // A periodic checkpoint is not the operator's `FLUSH DATA`: it
-            // never dumps the memory indexes, even with
-            // `flush_dumps_mem_index` on.
             let _ = engine.checkpoint().await;
+            // A checkpoint and a memory-index dump are independent transactions
+            // (blocks vs chunks), so they compose here rather than inside
+            // `checkpoint`. Dumping every table on this cadence is what bounds
+            // the gap a restart rebuilds into each memory index
+            // (`recover_mem_index`). `FLUSH DATA` deliberately does not do this:
+            // the reference's `PhysicalFlush` only checkpoints.
+            engine.dump_unsealed_all().await;
         }
         // `flush_per_second`'s timer half: the commit path syncs the first
         // commit of each one-second window and returns without syncing the
@@ -173,29 +177,21 @@ async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std
 ///
 /// The pass is unconditional because a read-only server grows its page cache
 /// without a single transaction, and that process is the one an OOM killer
-/// finds. Its first steps - the result and plan caches, the allocator's arenas,
-/// the idle mappings - involve no I/O and no hot-path lock, so a tick is cheap
-/// when nothing is over.
+/// finds. Its cheap steps - the result and plan caches - involve no I/O and no
+/// hot-path lock, so a tick is cheap when nothing is over.
 ///
-/// The unsealed drain is the *last* step of the same pass rather than a second
-/// caller: it is the one that can take a long time (it writes blocks and seals
-/// index tails, and takes `flush_lock` for reading), and it runs only when
-/// `Engine::unsealed_drain_due` says the ledger has to pay - the interval is
-/// due, the process is over its middle watermark, or the ledger is over its
-/// quota. It stays on this chain, not the checkpoint's, so a long drain delays
-/// neither the WAL flush nor the ceiling check.
-async fn memory_chain(engine: std::sync::Weak<Engine>, _reclaim_interval: std::time::Duration) {
+/// The unsealed drain runs only under memory pressure (`reclaim_memory`), and
+/// the bound on the restart gap is the periodic checkpoint's job, not this
+/// chain's. A drain takes `flush_lock` for reading and writes blocks, so it
+/// stays here rather than on the storage chain: a long drain delays neither the
+/// WAL flush nor the ceiling check.
+async fn memory_chain(engine: std::sync::Weak<Engine>) {
     loop {
         let Some(engine) = engine.upgrade() else {
             return;
         };
-        // One call, not two. `memory_tick` runs the whole governor, and the
-        // unsealed drain is the last step of that pass: the caches, the
-        // allocator and the address space are released first, always, and the
-        // ledger pays only when `unsealed_drain_due` says so (interval due,
-        // process over the middle watermark, or ledger over its quota). Running
-        // a second `reclaim_unsealed` beside it was a second scan of the same
-        // table set on the same tick.
+        // One call: `memory_tick` runs the whole governor, and the unsealed
+        // drain is the last step of that pass.
         engine.memory_tick().await;
         drop(engine);
         tokio::time::sleep(TICK).await;

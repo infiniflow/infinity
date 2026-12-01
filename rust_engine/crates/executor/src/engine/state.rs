@@ -6775,12 +6775,22 @@ pub(crate) struct Context {
     pub(crate) block_map_misses: std::sync::atomic::AtomicU64,
     /// session/global configuration set via `SET CONFIG …`
     pub(crate) config: Mutex<HashMap<String, String>>,
-    /// `[buffer] unsealed_memory_quota`, in bytes. `0` disables the periodic
-    /// quota trigger.
-    pub(crate) unsealed_memory_quota: std::sync::atomic::AtomicU64,
     /// Serialises `reclaim_unsealed_memory` rounds (both periodic and RSS-pressure
     /// triggered) so concurrent writers do not dump the same tables twice.
     pub(crate) unsealed_reclaim_lock: tokio::sync::Mutex<()>,
+    /// Test-only probe: `(concurrent dumps in flight, peak so far)`.
+    ///
+    /// The reclaim fan-out is unbounded, and "is it actually parallel" cannot be
+    /// asserted from outside - a serial loop and a fan-out produce the same
+    /// chunks. The probe is set by a test and incremented inside `dump_table`,
+    /// so a peak above 1 is the proof.
+    #[cfg(test)]
+    pub(crate) dump_probe: std::sync::Mutex<
+        Option<(
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        )>,
+    >,
     /// Process RSS ceiling (`0` = unset). The cleanup pass reads it and, when
     /// the process is over it, gives the mapped pages back instead of waiting
     /// for an index to go idle - the difference between a slow query and an OOM
@@ -6834,41 +6844,14 @@ pub(crate) struct Context {
     /// Commit ts before which no reclaim round may start, because the last one
     /// released nothing.
     pub(crate) unsealed_backoff_until: std::sync::atomic::AtomicU64,
-    /// Set by the write path when a batch pushed the byte ledger over
-    /// `unsealed_memory_quota`.
+    /// Set when a reclaim pass should run ahead of the next periodic tick.
     ///
-    /// The write path **does not drain**. Draining there would have to take
-    /// other tables' bottom gates from inside its own table's bottom half - the
-    /// cross-table cycle the block drain documents - and it would put a block
-    /// write plus an index dump on the statement's latency. It only raises this
-    /// flag; the trigger loop's next tick runs the same `reclaim_unsealed_memory` the
-    /// periodic sweep runs, so there is one drain and one place that performs
-    /// it.
+    /// The write path **does not set this** - a batch that grows the ledger
+    /// only makes the next tick's pressure verdict worse, and that verdict is
+    /// what decides. The flag exists for an explicit external request (an
+    /// operator, a test); `reclaim_memory` takes it as "under pressure"
+    /// regardless of the measured figure.
     pub(crate) unsealed_reclaim_requested: std::sync::atomic::AtomicBool,
-    /// `[buffer] unsealed_reclaim_interval` in milliseconds: how often the
-    /// staleness sweep runs. `0` disables that path.
-    pub(crate) unsealed_reclaim_interval: std::sync::atomic::AtomicU64,
-    /// When an interval-driven drain last ran, in monotonic milliseconds.
-    ///
-    /// Zero means "never", so the first pass after start-up is due at once -
-    /// which is what an idle engine that already holds rows needs. Kept in the
-    /// shared context rather than in the chain loop so every pass shares one
-    /// clock: a drain the pressure path or the write path asked for counts as
-    /// the interval's run too, and the next tick does not drain again for no
-    /// reason.
-    pub(crate) unsealed_drained_at: std::sync::atomic::AtomicU64,
-    /// `[buffer] unsealed_max_tables_per_round`: how many tables one round may
-    /// dump. `0` means unlimited.
-    pub(crate) unsealed_max_tables_per_round: std::sync::atomic::AtomicUsize,
-    /// `[buffer] unsealed_max_tail_age` in milliseconds: how long a table's
-    /// unsealed rows may sit before a round dumps them **whatever the ledger
-    /// says**. `0` disables the age trigger.
-    ///
-    /// This is the only bound that caps *recovery*: `rows_gap <= write_rate ×
-    /// age`. The quota alone lets a lightly written table keep its tail until
-    /// the process exits, so a crash replays the whole session into six
-    /// indexes (`docs/checkpoint.md` §3.1, R2).
-    pub(crate) unsealed_max_tail_age_ms: std::sync::atomic::AtomicU64,
     /// `[buffer] recovery_budget` in milliseconds: how long `recover_mem_index`
     /// may spend filling gaps before it leaves the rest to the next dump. `0`
     /// means no bound.
@@ -6880,15 +6863,6 @@ pub(crate) struct Context {
     /// is therefore marked unsealed, so the next dump rebuilds it rather than
     /// forgetting it.
     pub(crate) recovery_budget_ms: std::sync::atomic::AtomicU64,
-    /// When each table was **first seen holding unsealed rows**, in monotonic
-    /// milliseconds, so the age bound above has a clock.
-    ///
-    /// Commit ts cannot serve: it is a counter that advances by two per write
-    /// transaction, not a wall clock, so "60 s" has no meaning on it. A table
-    /// leaves this map when its unsealed figure returns to zero, which is what
-    /// makes the next batch of rows start a fresh window instead of inheriting
-    /// the age of a table that has been busy all day.
-    pub(crate) unsealed_first_seen_ms: Mutex<std::collections::HashMap<String, u64>>,
     /// Per-index recall monitors (§11.3 item 4), keyed by table **and** catalog
     /// index id: an id is unique within a table, not across the engine, so keying
     /// on it alone let two tables with an index of the same id share one target,

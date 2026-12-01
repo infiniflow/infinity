@@ -179,23 +179,6 @@ pub struct Config {
     /// that default unreachable, and on a 30 GiB host it capped ingest at an
     /// eighth of the RAM nobody asked it to cap.
     buffer_manager_size: Option<i64>,
-    /// `[buffer] unsealed_memory_quota`. `None` derives it from
-    /// `buffer_manager_size` (half), so the two cannot be configured out of
-    /// step by a file that only sets one.
-    mem_index_memory_quota: Option<i64>,
-    /// `[buffer] unsealed_reclaim_interval` in seconds: the sweep's period.
-    unsealed_reclaim_interval: u64,
-    /// `[buffer] unsealed_max_tables_per_round`: `0` means no limit.
-    unsealed_max_tables_per_round: u64,
-    /// `[buffer] unsealed_max_tail_age` in seconds: how long a table's
-    /// unsealed rows may sit before a reclaim round dumps them, whatever the
-    /// byte quota says. `0` disables the age trigger.
-    ///
-    /// This is the key that caps the **gap a restart has to rebuild**
-    /// (`docs/checkpoint.md` R2). It is separate from the quota because a
-    /// lightly written table never crosses the quota and would otherwise
-    /// accumulate a tail for the whole session.
-    unsealed_max_tail_age: u64,
     /// `[buffer] recovery_budget` in seconds: how long the open path may spend
     /// filling index gaps before leaving the rest to the query path's exact
     /// scan. `0` means no bound, which is the desktop default.
@@ -264,10 +247,6 @@ impl Default for Config {
             lru_num: 7,
             temp_dir: "/var/infinity/tmp".into(),
             buffer_manager_size: None,
-            mem_index_memory_quota: None,
-            unsealed_reclaim_interval: 30,
-            unsealed_max_tables_per_round: 100,
-            unsealed_max_tail_age: 60,
             recovery_budget: 0,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL_SECS,
             wal_compact_threshold: 1024 * 1024 * 1024,
@@ -476,30 +455,6 @@ impl Config {
             }
             ("buffer", "lru_num") => self.lru_num = integer()? as usize,
             ("buffer", "temp_dir") => self.temp_dir = string(),
-            ("buffer", "unsealed_memory_quota") => {
-                self.mem_index_memory_quota = Some(parse_byte_size(&string())?)
-            }
-            // The old spelling. Kept so an existing config keeps working; the
-            // name is misleading now - the quota bounds everything not yet on
-            // disk (the append buffer plus every index tail), not one index.
-            ("buffer", "memindex_memory_quota") => {
-                self.mem_index_memory_quota = Some(parse_byte_size(&string())?)
-            }
-            // The reclaim loop's two settings (`docs/MEMORY_RECLAIM.md` §5).
-            // This parser has no consumer of its own - the serving binary reads
-            // the same file through `toml_value` - but the shipped
-            // `conf/infinity_conf.toml` carries both keys and `Config::init`
-            // rejects a key it does not know, so leaving them out made the
-            // shipped config unloadable.
-            ("buffer", "unsealed_reclaim_interval") => {
-                self.unsealed_reclaim_interval = parse_time_info(&string())?
-            }
-            ("buffer", "unsealed_max_tables_per_round") => {
-                self.unsealed_max_tables_per_round = integer()? as u64
-            }
-            ("buffer", "unsealed_max_tail_age") => {
-                self.unsealed_max_tail_age = parse_time_info(&string())?
-            }
             ("buffer", "recovery_budget") => self.recovery_budget = parse_time_info(&string())?,
             ("buffer", "result_cache") => self.result_cache = string(),
             ("buffer", "cache_result_capacity") => self.cache_result_capacity = integer()? as u64,
@@ -695,28 +650,6 @@ impl Config {
     pub fn temp_dir(&self) -> &str {
         &self.temp_dir
     }
-    /// `[buffer] unsealed_memory_quota`.
-    ///
-    /// Half of whatever `buffer_manager_size` resolved to - including the
-    /// machine-derived default - so a file that names only the buffer still
-    /// gets a quota in proportion to it, instead of a hardcoded 1 GiB that
-    /// could be a fiftieth of the buffer on a large host.
-    pub fn mem_index_memory_quota(&self) -> i64 {
-        self.mem_index_memory_quota
-            .unwrap_or(self.buffer_manager_size() / 2)
-    }
-    /// `[buffer] unsealed_reclaim_interval` in seconds; `0` stops the sweep.
-    pub fn unsealed_reclaim_interval(&self) -> u64 {
-        self.unsealed_reclaim_interval
-    }
-    /// `[buffer] unsealed_max_tables_per_round`; `0` means no limit.
-    pub fn unsealed_max_tables_per_round(&self) -> u64 {
-        self.unsealed_max_tables_per_round
-    }
-    /// `[buffer] unsealed_max_tail_age` in seconds; `0` disables the age bound.
-    pub fn unsealed_max_tail_age(&self) -> u64 {
-        self.unsealed_max_tail_age
-    }
     /// `[buffer] recovery_budget` in seconds; `0` means no bound.
     pub fn recovery_budget(&self) -> u64 {
         self.recovery_budget
@@ -823,22 +756,6 @@ impl Config {
             (
                 "buffer_manager_size",
                 bytes_human(self.buffer_manager_size()),
-            ),
-            (
-                "unsealed_memory_quota",
-                bytes_human(self.mem_index_memory_quota()),
-            ),
-            (
-                "unsealed_reclaim_interval",
-                format!("{}s", self.unsealed_reclaim_interval),
-            ),
-            (
-                "unsealed_max_tables_per_round",
-                self.unsealed_max_tables_per_round.to_string(),
-            ),
-            (
-                "unsealed_max_tail_age",
-                format!("{}s", self.unsealed_max_tail_age),
             ),
             ("recovery_budget", format!("{}s", self.recovery_budget)),
             ("mem_index_capacity", self.mem_index_capacity.to_string()),
@@ -1075,10 +992,6 @@ mod tests {
         assert_eq!(config.storage_type(), StorageType::Local);
         assert_eq!(config.lru_num(), 7);
         assert_eq!(config.temp_dir(), "/var/infinity/tmp");
-        assert_eq!(
-            config.mem_index_memory_quota(),
-            config.buffer_manager_size() / 2
-        );
         assert_eq!(config.checkpoint_interval(), 10);
         assert_eq!(config.optimize_interval, 30);
         assert_eq!(config.cleanup_interval(), 60);
@@ -1098,7 +1011,6 @@ mod tests {
             .apply_toml("[buffer]\nbuffer_manager_size = \"3GB\"\n")
             .unwrap();
         assert_eq!(config.buffer_manager_size(), 3 * 1024 * 1024 * 1024);
-        assert_eq!(config.mem_index_memory_quota(), 3 * 512 * 1024 * 1024);
         assert_eq!(config.lru_num(), 7);
     }
 
@@ -1171,7 +1083,6 @@ mod tests {
         assert_eq!(config.object_storage_secret_key(), "minioadmin");
         assert!(!config.object_storage_https());
         assert_eq!(config.lru_num(), 8);
-        assert_eq!(config.mem_index_memory_quota(), 2 * 1024 * 1024 * 1024);
         assert_eq!(config.result_cache(), "off");
     }
 
@@ -1288,7 +1199,6 @@ mod tests {
         assert_eq!(config.mem_index_capacity(), 1048576);
         assert_eq!(config.snapshot_dir(), "/var/infinity/snapshot");
         assert_eq!(config.lru_num(), 7);
-        assert_eq!(config.mem_index_memory_quota(), 1024 * 1024 * 1024);
         assert_eq!(config.checkpoint_interval(), 86400);
         assert_eq!(config.wal_compact_threshold(), 1024 * 1024 * 1024);
         assert_eq!(config.resource_path(), "/usr/share/infinity/resource");
@@ -1385,45 +1295,26 @@ wal_flush = "only_write"
         assert_eq!(c.log_level(), LogLevel::Debug);
     }
 
-    /// An absent `buffer_manager_size` resolves to 90% of physical memory, and
-    /// an absent `unsealed_memory_quota` to half of whatever that is.
+    /// An absent `buffer_manager_size` resolves to 90% of physical memory.
     ///
-    /// Both used to be reachable only through a config file, and every shipped
-    /// file pinned `4GB` - so a 30 GiB host ran with an eighth of its memory and
-    /// the derived quota never applied. The two are now computed from one
-    /// figure, which is what this pins.
+    /// It used to be reachable only through a config file, and every shipped
+    /// file pinned `4GB` - so a 30 GiB host ran with an eighth of its memory.
+    /// The machine-derived ceiling is what this pins.
     #[test]
-    fn memory_budgets_are_derived_when_the_file_names_none() {
+    fn the_buffer_budget_is_derived_when_the_file_names_none() {
         let config = Config::default();
         assert_eq!(
             config.buffer_manager_size(),
             default_buffer_manager_size(executor::memory::cgroup_memory_limit_bytes()) as i64,
             "no entry means the machine-derived ceiling"
         );
-        assert_eq!(
-            config.mem_index_memory_quota(),
-            config.buffer_manager_size() / 2,
-            "the quota follows the buffer"
-        );
 
-        // A file that pins only the buffer still gets a proportional quota.
+        // A file that pins the buffer keeps it.
         let mut config = Config::default();
         config
             .apply_text("[buffer]\nbuffer_manager_size = \"8GB\"\n")
             .unwrap();
         assert_eq!(config.buffer_manager_size(), 8 * 1024 * 1024 * 1024);
-        assert_eq!(
-            config.mem_index_memory_quota(),
-            4 * 1024 * 1024 * 1024,
-            "half of the configured buffer, not a hardcoded value"
-        );
-
-        // A file that pins only the quota keeps it, whatever the buffer resolves to.
-        let mut config = Config::default();
-        config
-            .apply_text("[buffer]\nunsealed_memory_quota = \"2GB\"\n")
-            .unwrap();
-        assert_eq!(config.mem_index_memory_quota(), 2 * 1024 * 1024 * 1024);
     }
 
     /// The startup dump names every setting the engine acts on, derived values
@@ -1436,7 +1327,7 @@ wal_flush = "only_write"
 
         for key in [
             "buffer_manager_size",
-            "unsealed_memory_quota",
+            "recovery_budget",
             "wal_flush",
             "catalog_dir",
             "storage_type",
@@ -1487,7 +1378,7 @@ wal_flush = "only_write"
                 .contains("iB"),
             "the ceiling carries its unit"
         );
-        assert!(object.contains_key("unsealed_memory_quota"));
+        assert!(object.contains_key("recovery_budget"));
         assert_eq!(object["wal_flush"], "flush_per_second");
 
         // A value containing a quote and a backslash still yields valid JSON.
@@ -1527,14 +1418,13 @@ wal_flush = "only_write"
         assert!(checked > 0, "conf/ holds configs to check");
     }
 
-    /// The checked-in config carries the reclaim settings, so `Config::init`
-    /// has to accept them: a key it does not know is `InvalidConfig`.
+    /// The checked-in config carries the recovery budget, so `Config::init`
+    /// has to accept it: a key it does not know is `InvalidConfig`.
     #[test]
-    fn the_shipped_config_loads_its_reclaim_settings() {
+    fn the_shipped_config_loads_its_recovery_budget() {
         let mut config = Config::default();
         config.init(Some(&fixture("infinity_conf.toml"))).unwrap();
-        assert_eq!(config.unsealed_reclaim_interval(), 30);
-        assert_eq!(config.unsealed_max_tables_per_round(), 100);
+        assert_eq!(config.recovery_budget(), 0);
     }
 
     /// `[wal] wal_flush` takes each of the engine's three modes; anything else

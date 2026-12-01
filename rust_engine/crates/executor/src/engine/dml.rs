@@ -3381,19 +3381,6 @@ impl Engine {
             .store(dirty_bytes.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Sets `[buffer] unsealed_memory_quota` (bytes).
-    ///
-    /// This is the budget for **everything not yet on disk**: the append buffer
-    /// plus every in-memory index tail. Crossing it drives two things that run
-    /// the same drain - the write path's quota check and the periodic loop - so
-    /// the two can never disagree about what "over" means. `0` turns the whole
-    /// mechanism off.
-    pub fn set_unsealed_memory_quota(&self, bytes: u64) {
-        self.context
-            .unsealed_memory_quota
-            .store(bytes, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// Sets `[storage] mem_index_capacity` (rows). The reference dumps an
     /// in-memory index as soon as it holds this many rows; `0` disables the
     /// row trigger.
@@ -3401,43 +3388,6 @@ impl Engine {
         self.context
             .memindex_capacity
             .store(rows, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Sets `[buffer] unsealed_reclaim_interval` (seconds): how often the
-    /// staleness sweep runs. `0` disables that path.
-    pub fn set_unsealed_reclaim_interval(&self, secs: u64) {
-        self.context.unsealed_reclaim_interval.store(
-            secs.saturating_mul(1000),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-
-    /// Sets `[buffer] unsealed_max_tables_per_round`. `0` means unlimited.
-    pub fn set_unsealed_max_tables_per_round(&self, tables: usize) {
-        self.context
-            .unsealed_max_tables_per_round
-            .store(tables, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Sets `[buffer] unsealed_max_tail_age` (seconds): how long a table's
-    /// unsealed rows may sit before a round dumps them regardless of the
-    /// ledger. `0` disables the age trigger.
-    ///
-    /// This is the bound that caps the **gap a restart has to rebuild**, not
-    /// the memory a process holds - the quota already does the latter, and a
-    /// lightly written table never crosses it (`docs/checkpoint.md` R2).
-    pub fn set_unsealed_max_tail_age(&self, secs: u64) {
-        self.context.unsealed_max_tail_age_ms.store(
-            secs.saturating_mul(1000),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-
-    /// `[buffer] unsealed_max_tail_age` in milliseconds; `0` means no age bound.
-    pub fn unsealed_max_tail_age_ms(&self) -> u64 {
-        self.context
-            .unsealed_max_tail_age_ms
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Sets `[buffer] recovery_budget` (milliseconds): how long the open path
@@ -3453,15 +3403,6 @@ impl Engine {
     pub fn recovery_budget_ms(&self) -> u64 {
         self.context
             .recovery_budget_ms
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// `[buffer] unsealed_reclaim_interval` in milliseconds, read back by the
-    /// CLI so an absent key falls through to the engine default instead of
-    /// becoming `0` (which would disable the sweep).
-    pub fn unsealed_reclaim_interval_ms(&self) -> u64 {
-        self.context
-            .unsealed_reclaim_interval
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
@@ -3529,27 +3470,21 @@ impl Engine {
     }
 
     /// Accounts `count` rows about to be inserted into `table` against each
-    /// HNSW memory index, and raises the reclaim flag when that crosses the
-    /// budget.
+    /// HNSW memory index.
     ///
     /// The reference dumps an index when its tracer reports the memory limit
     /// (`MemIndexTracer::IncreaseMemoryUsage`), and this port used to do the
     /// same inline. It no longer does: a dump here is a chunk write plus an
     /// index catalog scan **on the statement's latency**, and it can take
-    /// another table's bottom gate while this one holds its own. The decided
-    /// shape is one drain, on the trigger loop's tick (`reclaim_unsealed_memory`), so
-    /// the write path only keeps the charge current and raises
-    /// [`Context::unsealed_reclaim_requested`].
+    /// another table's bottom gate while this one holds its own. Whether to
+    /// reclaim is `reclaim_memory`'s decision, taken from the process's
+    /// watermarks on the tick; the write path only keeps the charge current.
     ///
     /// The separate **row-capacity** bound (`dump_hnsw_over_capacity`) is
     /// untouched: it is a different question - how many rows one in-memory
     /// graph may hold - and it is what keeps a long import's footprint flat.
     pub(crate) fn note_index_insert(&self, table: &str, count: usize) {
-        let quota = self
-            .context
-            .unsealed_memory_quota
-            .load(std::sync::atomic::Ordering::Relaxed) as usize;
-        if quota == 0 || count == 0 {
+        if count == 0 {
             return;
         }
         let Ok(schema) = self.table_schema(table) else {
@@ -3582,13 +3517,9 @@ impl Engine {
                 *entry.index_pending_bytes.entry(im.id).or_insert(0) += bytes;
             }
         }
-        // One atomic read after the charge update, not per index: the scan's
-        // own check is authoritative, this only has to wake it up.
-        if (self.budget_bytes() as u64) > self.reclaim_target() {
-            self.context
-                .unsealed_reclaim_requested
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        // The charge is all this records. Whether it warrants a reclaim pass is
+        // `reclaim_memory`'s decision, taken from the process's watermarks on
+        // the next tick - a write does not request a drain.
     }
 }
 

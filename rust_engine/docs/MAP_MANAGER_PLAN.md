@@ -13,7 +13,9 @@
 ### 1.1 目标
 
 1. 进程内**所有**文件的只读 mmap 由一个单件 `MapManager` 统一持有，按 `table_id / file_path / inode` 分层索引。
-2. 内存回收以**表**为单位决策：`size`（未落盘字节 + 已映射字节）与 `age`（最后一次读/写的提交时刻）两臂做 RRF 融合。
+2. 内存回收以**表**为单位决策。**现状（本计划之后又改过一次）**：映射与未落盘数据已经分开——映射由
+   `memory.rs::release_idle_mappings` 按 `want` 回收，未落盘数据由 `reclaim_unsealed_memory` 按 unsealed 字节降序
+   回收。**RRF 融合排序已删除**，见 `docs/MEMORY_RECLAIM.md`。下文 §2.3 / §4.1 / 阶段 4 保留的是当时的施工记录。
 3. 废除 `block_maps` 的 LRU/CLOCK 预算机制——它按块管理，与按表回收是两套并行的策略，会互相抵消。
 
 ### 1.2 前提（已核对，是本次方案成立的基础）
@@ -65,7 +67,10 @@ after 2nd mmap+touch    VmRSS=525  RssFile=521  Pss=267  PssFile=263
 2. **只覆盖块**。索引 chunk（HNSW/SPANN/PLAID/SMVE/EMVB）、全文 segment、secondary index 的映射各自独立，回收时没有共同视图。
 3. **与回收阶梯重复**。`shrink_block_maps`（`memory.rs:756-761`）是回收阶梯第 4 步，而表级 drain 是第 6 步；两套策略对同一批页竞争，谁也不完整。
 
-### 2.3 现有的表级 RRF
+### 2.3 现有的表级 RRF（已删除）
+
+> `engine/maintain.rs` 已随 RRF 一起删除。回收排序现在是单键：压力档按 unsealed 字节降序，
+> checkpoint 档按 age 降序（见 `docs/MEMORY_RECLAIM.md` §1）。下面是当时的记录。
 
 `engine/maintain.rs` 已有 `ReclaimCandidate { key, bytes, age_ms }` 与 `rrf_order`（K=3，规格明确、有 4 个测试）[实测]。本次改造**复用它**，只换两臂的取值：
 
@@ -313,6 +318,10 @@ block_map(table, root, id)            ← BlockId → 符号对象的解析 + �
 ---
 
 ### 阶段 4：回收阶梯与 RRF 改造
+
+> **已被后续改动取代**：RRF、`footprint`（含映射）与"只有映射的表也是候选"都已删除。映射归
+> `memory.rs::release_idle_mappings`，未落盘数据归 `reclaim_unsealed_memory`（按 unsealed 字节降序）。
+> 现状见 `docs/MEMORY_RECLAIM.md`；下表保留为当时的施工记录。
 
 | 项 | 内容 |
 |---|---|
@@ -777,34 +786,33 @@ index    压缩 / 优化 / 清理                (表级 gate)
 
 保留 `release_mapped_pages` 本身：`admin.rs::drop_index_caches`（对齐 C++ `BufferManager::Flush`）和 `blocks/engine.rs` 的 cleanup 超标兜底仍在用，那两处是"checkpoint/cleanup 时清一次页"，与回收阶梯的语义不同。
 
-### 13.7 回收入口统一：一个 `reclaim_unsealed_memory`，三个排水条件
+### 13.7 回收入口：`reclaim_memory`（压力）与 `dump_unsealed_all`（checkpoint）
 
-原来有两个几乎相同的排水入口：`reclaim_unsealed`（配额驱动，遵守退避与 round cap）与 `reclaim_unsealed_under_pressure`（RSS 驱动，忽略两者）。两者共用 `reclaim_unsealed_until` 内核，但门槛不同，于是"谁在什么条件下排水"要读两处才清楚。
+未落盘内存的回收有两个**目的不同**的入口，各自决定访问哪些表：
 
-现在只有 `reclaim_unsealed_memory()`，**模式由进程自己的水位选**，不由调用方选：
+| 入口 | 触发 | 选表 | 停点 |
+|---|---|---|---|
+| `memory.rs::reclaim_memory` | `memory_tick` 发现 `usage > memory_middle()`，或显式 `requested` | 按 unsealed 字节降序 | 未访问总量 ≤ `memory_low()` |
+| `Engine::dump_unsealed_all` | 定时 checkpoint 之后 | 全部有 unsealed 的表 | 不设 |
 
-| 情形 | 行为 |
-|---|---|
-| `memory_usage() > memory_middle()`（且配置了上限、账本非空） | 排到 `memory_low()`；忽略退避、忽略 round cap |
-| 否则 | 排到 `unsealed_memory_quota / 2`；遵守退避与 cap |
+**两者共用 `dump_table`**（一张表：块写入 + 封存每个索引 tail），差别只在选表与停点。
 
-**触发与目标用两个水位**：`memory_middle()`（`HIGH_PERCENT` / cgroup `memory.high`）是紧急档的起点，`memory_low()`（`LOW_PERCENT`，即 70%）是它的终点。最初两者都用 `low`，于是紧急档反而成了常态——受管进程上任何过了配额目标的账本也都在 `low` 之上，那条"忽略退避与 cap"的路径几乎每个 tick 都在跑，而它本该是例外。
+**为什么是两个入口。** 内存压力问的是"进程现在占多少内存"，重启 gap 问的是"下次 open 要重放多少行到每个内存索引"（`recover_mem_index`）。一张没人再写的表永远顶不到水位，而它的 tail 会随进程存活一路累积——所以 gap 的上界只能挂在 checkpoint 的节奏上。
 
-调用方只决定"要不要调"，而这个决定集中在 `unsealed_drain_due()`：
+`reclaim_memory` 的三步，顺序各有理由：
 
-```
-到期（unsealed_reclaim_interval，或写路径置的 unsealed_reclaim_requested）
-  || 进程超过 middle 水位（HIGH_PERCENT / cgroup memory.high）
-  || unsealed 账超过 unsealed_memory_quota
-```
+1. **`release_idle_mappings(usize::MAX)`** — 先丢 block symbol（symbol 握着 `Arc<MappedFile>`，有 symbol 的映射句柄数永不为 0，只 unmap 释放不了任何东西），再 unmap 全部空闲文件。
+2. **`reclaim_unsealed_memory()`** — 排到 low。排到 high 就停会在下一个 tick 立刻重跑，把工作集反复踢掉。
+3. **`trim_allocator_async()`** — 只在 dump 过东西时调一次。dump 会分配，先 trim 等于交回去又立刻要回来；`mi_collect` 是同步的全 arena 扫描，所以走 blocking pool。
 
-三者答三个不同问题（时间 / 进程内存 / 账本内存），任一成立即排水。到期那一支用一个单调时钟戳 `Context::unsealed_drained_at` 记录上次排水时刻——放在共享 Context 而不是链循环里，是为了让压力路径和写路径触发的排水也算作"这一轮跑过了"，下一 tick 不会无缘无故再排一次。
+**checkpoint 与 dump 是两个独立事务**（块 vs chunk），所以是两个调用而不是一个开关。顺序不能倒：`flush_storage` 持 `flush_lock` 的写锁，`dump_index_transaction` 要读锁，写锁未释放时取读锁会死锁。`FLUSH DATA` 只调 `checkpoint()`，是否 dump 仍由 `[storage] flush_dumps_mem_index` 决定。
 
-`reclaim_cheap_levers` 随之删除，因为它已经只剩两件事且都不该是"廉价档"：
+**并行**：`dump_in_parallel` 用 `fanout::map_async`，并发度 = 表数，没有上限。每表有自己的 bottom gate，`flush_lock` 是读锁可共享，所有等待都是 `.await`。需要一个前提：`engine_handle()` 可用（`start_background_tasks` 会装上）；没有时装不上时退化为串行。
 
-- **清 result / plan cache** → `release_copies()`，在 `memory_tick` 里**每个 tick 无条件**执行。理由：只读进程没有 unsealed 行可排，纯拷贝是它唯一既非页缓存又非账本的内存；等到临界水位再清等于永远不清。
-- **分配器 trim + 空闲映射 unmap** → `reclaim_memory` 的第一步，条件是 `want > 0 || forced`。无压力时跳过：`mi_collect` 会遍历所有 arena，每 tick 空跑一次不值得。
+`reclaim_cheap_levers` 已删除，它原本只剩两件事：
 
-`memory_tick` 的重构要点：它过去在 `usage < high` 时**直接 return**，于是到期与超配额这两个条件永远不会被检查——一个进程看起来很舒服、账本却早已超配额的表可以一直待着。现在 `usage < high` 只跳过"压力档"，账本仍会被问一次；而压力档内部已经包含排水，所以两条分支互斥，一 tick 最多排一次。
+- **清 result / plan cache** → `release_copies()`，在 `memory_tick` 里**每个 tick 无条件**执行。只读进程没有 unsealed 行可排，纯拷贝是它唯一既非页缓存又非账本的内存。
+- **分配器 trim + 空闲映射 unmap** → `reclaim_memory` 的第一步与第三步（见上）。
 
-测试：`the_ledger_drains_when_any_one_of_its_conditions_holds`（三个条件各自独立生效）与 `a_tick_under_the_ceiling_still_drains_an_over_quota_ledger`（低于水位仍排超配额账本）。
+测试：`dump_unsealed_all_takes_every_table_regardless_of_pressure`、`a_checkpoint_dumps_and_a_flush_does_not`、`dumps_run_in_parallel`，以及 `docs/MEMORY_RECLAIM.md` §11 的其余条目。
+

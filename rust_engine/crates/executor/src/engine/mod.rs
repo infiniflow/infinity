@@ -69,7 +69,6 @@ mod tests_ut;
 pub(crate) mod export;
 pub(crate) mod import;
 pub(crate) mod index_build;
-pub(crate) mod maintain;
 pub(crate) mod query;
 pub(crate) mod recall;
 pub(crate) mod reclaim;

@@ -155,7 +155,6 @@ async fn start_background_tasks_sets_processor() {
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
-            std::time::Duration::ZERO,
         )
         .await;
     // `submit_cleanup` is the marker here, not `submit_optimize_indexes`: an
@@ -190,7 +189,6 @@ async fn the_memory_chain_ticks_independently_of_the_others() {
     engine
         .start_background_tasks(
             std::time::Duration::ZERO, // no checkpoint: nothing on the storage chain
-            std::time::Duration::ZERO,
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
             std::time::Duration::ZERO,
@@ -230,7 +228,6 @@ async fn set_config_pauses_and_resumes_periodic_checkpoint() {
     engine
         .start_background_tasks(
             Duration::from_secs(1),
-            Duration::ZERO,
             Duration::ZERO,
             Duration::ZERO,
             Duration::ZERO,
@@ -405,7 +402,6 @@ async fn close_waits_for_the_queued_tasks() {
             .await
             .unwrap(),
     );
-    engine.set_unsealed_memory_quota(1024);
     secondary_fixture(&engine).await;
     let processor = Arc::new(BGTaskProcessor::new(1));
     processor.start().await;
@@ -453,7 +449,6 @@ async fn dump_index_task_row_cnt_exceed_memory_quota() {
             .await
             .unwrap(),
     );
-    engine.set_unsealed_memory_quota(1024);
     secondary_fixture(&engine).await;
     let processor = Arc::new(BGTaskProcessor::new(1));
     engine.attach_bg_task_processor(Arc::clone(&processor));
