@@ -66,6 +66,60 @@ def main():
 
     expect("a bare name without @ fails", GOOD.replace("@octocat", "octocat"), False)
 
+    # The declaration has to name a real account that owns the change: a name
+    # that resolves to nothing, to a bot, or to somebody other than the author
+    # is not an owner.
+    def human(name, account, author, author_type="User"):
+        original = checker.api
+
+        def fake(method, path, payload=None):
+            if method == "GET" and path.startswith("/users/"):
+                if account is None:
+                    raise RuntimeError("HTTP Error 404: Not Found")
+                return account
+            return original(method, path, payload)
+
+        checker.api = fake
+        try:
+            return checker.check_responsible_human(
+                name, {"user": {"login": author, "type": author_type}}
+            )
+        finally:
+            checker.api = original
+
+    cases = [
+        ("the author passes", human("octocat", {"type": "User"}, "octocat"), None),
+        (
+            "an unknown account fails",
+            human("ghost", None, "octocat"),
+            "does not resolve",
+        ),
+        (
+            "a bot is not a human",
+            human("dependabot", {"type": "Bot"}, "dependabot", "Bot"),
+            "not a user account",
+        ),
+        (
+            "another account fails",
+            human("someone", {"type": "User"}, "octocat"),
+            "not the pull request's author",
+        ),
+        (
+            "a bot-authored PR may name a human",
+            human("octocat", {"type": "User"}, "infinity-bot", "Bot"),
+            None,
+        ),
+    ]
+    for name, problem, expected in cases:
+        ok = (problem is None and expected is None) or (
+            problem is not None and expected in problem
+        )
+        if ok:
+            print("ok   %s" % name)
+        else:
+            failures.append(name)
+            print("FAIL %s -> %r (expected %r)" % (name, problem, expected))
+
     expect(
         "an unchecked box fails", GOOD.replace("checked disabled", "disabled"), False
     )

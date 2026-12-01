@@ -177,6 +177,36 @@ def validate_rendered(html):
     return problems, (human.group(1) if human else None)
 
 
+def check_responsible_human(username, pull_request):
+    """Return a problem string when `username` cannot own this pull request."""
+    try:
+        account = api("GET", "/users/" + username)
+    except Exception as error:  # 404, network failure - both mean "not usable"
+        return "`Responsible human: @%s` does not resolve to a GitHub account (%s)" % (
+            username,
+            error,
+        )
+    if not isinstance(account, dict) or account.get("type") != "User":
+        kind = (
+            "an account"
+            if not isinstance(account, dict)
+            else "a %s" % account.get("type")
+        )
+        return "`Responsible human: @%s` is not a user account (%s)" % (username, kind)
+    author = pull_request.get("user") or {}
+    author_login = (author.get("login") or "").lower()
+    author_type = author.get("type") or "User"
+    # A bot or an organization opens the PR on someone's behalf, so the
+    # declaration names the human behind it; a PR opened by a person must name
+    # that person.
+    if author_type == "User" and author_login and author_login != username.lower():
+        return "`Responsible human: @%s` is not the pull request's author (@%s)" % (
+            username,
+            author.get("login"),
+        )
+    return None
+
+
 def api(method, path, payload=None):
     headers = {
         "Accept": "application/vnd.github+json",
@@ -239,6 +269,15 @@ def main():
     )
 
     problems, username = validate_rendered(rendered)
+    # A declaration that is syntactically valid can still name an account that
+    # does not exist, or a bot, or somebody who has nothing to do with the pull
+    # request. The section's point is that a specific human owns the change, so
+    # the name has to resolve to a `User` and - unless the PR itself was opened
+    # by a bot or an organization account - match the author.
+    if username:
+        problem = check_responsible_human(username, pull_request)
+        if problem:
+            problems.append(problem)
     write_output("ai", "invalid" if problems else "valid")
     if problems:
         write_output("problems", "\n".join("- " + p for p in problems))
