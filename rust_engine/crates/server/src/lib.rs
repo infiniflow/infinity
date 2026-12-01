@@ -2555,20 +2555,19 @@ pub async fn run_create_table(engine: Option<&Engine>, req: &CreateTableReq) -> 
     } else {
         format!("{}.{}", req.db_name, req.table_name)
     };
-    // `ConflictType::kIgnore`: creating an existing table is a no-op.
-    if req.conflict == 0 && engine.table_exists(&table) {
-        return CommonResponse {
-            error_code: OK,
-            error_msg: "OK".into(),
-            session_id: req.session_id,
-        };
-    }
+    // `ConflictType::kIgnore`: creating an existing table is a no-op. The
+    // decision belongs to the executor, **inside** the DDL lock: looking the
+    // name up here raced a concurrent create, and 16 parallel `Ignore` creates
+    // answered 3017 whenever the lookup missed a table another request was
+    // committing (`test_create_or_drop_same_table_in_different_thread`).
+    let if_not_exists = req.conflict == 0;
     match engine
         .execute_parsed(
             vec![Statement::CreateTable {
                 name: table,
                 columns: cols,
                 opts: Vec::new(),
+                if_not_exists,
             }],
             "",
         )

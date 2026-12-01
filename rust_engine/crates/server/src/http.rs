@@ -1935,20 +1935,16 @@ pub async fn route(
                     "",
                 )
                 .await;
-            } else if ignore
-                && engine
-                    .catalog()
-                    .get_table_by_name(&full)
-                    .ok()
-                    .flatten()
-                    .is_some()
-            {
-                return (200, ok_json());
             }
+            // `ignore_if_exists` is carried into the statement and decided by
+            // the executor inside the DDL lock. Looking the name up here was a
+            // check outside that lock: a concurrent create could commit between
+            // the lookup and the statement and answer 3017 for an `Ignore`.
             let stmt = Statement::CreateTable {
                 name: full,
                 columns: cols,
                 opts: Vec::new(),
+                if_not_exists: ignore,
             };
             match run_ast(engine, stmt, "").await {
                 Ok(_) => (200, ok_json()),

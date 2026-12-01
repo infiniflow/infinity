@@ -428,6 +428,11 @@ pub enum Statement {
         /// reads `bloom_filter_columns` from here (`logical_planner_impl.cpp:690`)
         /// and ignores the rest.
         opts: Vec<(String, String)>,
+        /// `CREATE TABLE IF NOT EXISTS …`, and the front ends' `Ignore`
+        /// conflict option. The executor decides it **inside** the DDL lock:
+        /// a front end that looked the name up first raced a concurrent create
+        /// (16 parallel `Ignore` creates could still fail with 3017).
+        if_not_exists: bool,
     },
     CreateDatabase {
         name: String,

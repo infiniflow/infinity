@@ -22653,6 +22653,47 @@ mod tests {
         );
     }
 
+    /// `CREATE TABLE … IF NOT EXISTS` is decided inside the DDL path, so
+    /// concurrent creators all succeed.
+    ///
+    /// Both front ends used to look the name up before calling in. That check
+    /// sits outside the DDL lock: a concurrent create could commit between the
+    /// lookup and the statement, and the loser answered 3017 instead of a
+    /// no-op. The statement now carries the flag and the executor settles it
+    /// where the table is actually created.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn concurrent_create_if_not_exists_all_succeed() {
+        let dir = tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        // Several rounds so a lost race has a real chance to show up: the
+        // defect reproduced within a handful of rounds at 16 ways.
+        for round in 0..12 {
+            let sql = format!("CREATE TABLE IF NOT EXISTS ifne_{round} (c1 INT);");
+            let mut handles = Vec::new();
+            for _ in 0..16 {
+                let e = std::sync::Arc::clone(&e);
+                let sql = sql.clone();
+                handles.push(tokio::spawn(async move { e.execute(&sql).await }));
+            }
+            for h in handles {
+                h.await
+                    .expect("task panicked")
+                    .unwrap_or_else(|err| panic!("round {round}: {err}"));
+            }
+            // The name exists exactly once, and a *strict* create rejects it.
+            assert!(
+                e.execute(&format!("CREATE TABLE ifne_{round} (c1 INT);"))
+                    .await
+                    .is_err(),
+                "round {round}: a strict create must still reject a duplicate"
+            );
+        }
+    }
+
     /// `SELECT DISTINCT` over a **grouped** query still merges the groups that
     /// agree on the visible columns.
     ///

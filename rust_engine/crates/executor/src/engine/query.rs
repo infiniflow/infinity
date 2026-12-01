@@ -1231,6 +1231,7 @@ impl Engine {
                 name,
                 columns,
                 opts,
+                if_not_exists,
             } => {
                 // A sparse column written as `SPARSE(elem, dim)` may declare 0
                 // (an unknown bound); a negative one is invalid.
@@ -1376,11 +1377,25 @@ impl Engine {
                         },
                         false,
                     )
-                    .await?;
-                Ok(QueryResult::CreatedTable {
-                    id: t.id,
-                    name: t.name,
-                })
+                    .await;
+                // `IF NOT EXISTS` / the front ends' `Ignore` conflict option:
+                // the name already being taken is a successful no-op, decided
+                // **here**, inside the DDL lock. Both front ends used to look
+                // the name up before calling in, which raced a concurrent
+                // create: 16 parallel `Ignore` creates answered 3017 when the
+                // lookup missed a table another request was committing.
+                match t {
+                    Ok(t) => Ok(QueryResult::CreatedTable {
+                        id: t.id,
+                        name: t.name,
+                    }),
+                    Err(Error::Catalog(message))
+                        if *if_not_exists && message.ends_with("already exists") =>
+                    {
+                        Ok(QueryResult::values(vec![], Vec::new()))
+                    }
+                    Err(e) => Err(e),
+                }
             }
             Statement::RenameTable { table, new_name } => {
                 let meta = self

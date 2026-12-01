@@ -637,10 +637,16 @@ impl Parser {
                         if_not_exists: ine,
                     })
                 } else {
-                    let _ = self.eat_kw("IF");
-                    let _ = self.eat_kw("NOT");
-                    let _ = self.eat_kw("EXISTS");
                     self.expect_kw("TABLE")?;
+                    // `CREATE TABLE IF NOT EXISTS <name>`: the `IF` belongs
+                    // after `TABLE`. It used to be eaten before it, so the
+                    // standard spelling failed to parse and the flag was always
+                    // false.
+                    let ine = self.eat_kw("IF");
+                    if ine {
+                        self.expect_kw("NOT")?;
+                        self.expect_kw("EXISTS")?;
+                    }
                     let name = self.expect_table_name()?;
                     if self.eat_kw("AS") {
                         let query = self.statement()?;
@@ -695,6 +701,7 @@ impl Parser {
                         name,
                         columns,
                         opts,
+                        if_not_exists: ine,
                     })
                 }
             }
@@ -3305,6 +3312,7 @@ mod tests {
             Statement::CreateTable {
                 name: "t".into(),
                 opts: vec![],
+                if_not_exists: false,
                 columns: vec![
                     ColumnDef {
                         name: "id".into(),
@@ -4235,6 +4243,24 @@ mod tests {
         // The hex-float branch has no Rust std counterpart.
     }
 
+    /// `CREATE TABLE IF NOT EXISTS <name>` parses, and the flag survives.
+    ///
+    /// The parser ate `IF`/`NOT`/`EXISTS` **before** `TABLE`, so the standard
+    /// spelling failed outright and the flag was always false.
+    #[test]
+    fn create_table_if_not_exists() {
+        let s = one("CREATE TABLE IF NOT EXISTS t (id INT);");
+        let Statement::CreateTable { if_not_exists, .. } = s else {
+            panic!("expected CreateTable");
+        };
+        assert!(if_not_exists);
+        let s = one("CREATE TABLE t (id INT);");
+        let Statement::CreateTable { if_not_exists, .. } = s else {
+            panic!("expected CreateTable");
+        };
+        assert!(!if_not_exists);
+    }
+
     #[test]
     fn parameterised_column_types() {
         assert_eq!(
@@ -4242,6 +4268,7 @@ mod tests {
             Statement::CreateTable {
                 name: "t".into(),
                 opts: vec![],
+                if_not_exists: false,
                 columns: vec![
                     ColumnDef {
                         name: "a".into(),
