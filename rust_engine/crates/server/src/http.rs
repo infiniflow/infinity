@@ -781,6 +781,42 @@ fn array_item_text(v: &Json) -> String {
     }
 }
 
+/// The option string a fusion dictionary becomes, with the REST spelling of a
+/// fused MaxSim query translated to the executor's.
+///
+/// The SDK's `fusion_params` names the three tensor fields `field`,
+/// `query_tensor` and `element_type`; `fuse_match_tensor` reads
+/// `column_name`, `search_tensor` and `tensor_data_type` - the names the Thrift
+/// front end already writes (`read_fusion_expr`). Passing them through
+/// unchanged made `FUSION('match_tensor')` fail with
+/// "no column '' for match_tensor". Both entries that can carry a fusion (the
+/// `search` array and the top-level `fusion` key) go through here, so the two
+/// cannot drift.
+fn fusion_param_pairs(params: Option<&Json>) -> Vec<String> {
+    let mut parts: Vec<String> = Vec::new();
+    match params {
+        None | Some(Json::Null) => {}
+        Some(Json::Str(s)) if !s.is_empty() => parts.push(s.clone()),
+        Some(Json::Obj(o)) => {
+            for (k, v) in o {
+                let text = v
+                    .as_str()
+                    .map(|s| s.to_string())
+                    .unwrap_or_else(|| render_json(v));
+                let key = match k.as_str() {
+                    "field" => "column_name",
+                    "query_tensor" => "search_tensor",
+                    "element_type" => "tensor_data_type",
+                    _ => k.as_str(),
+                };
+                parts.push(format!("{key}={text}"));
+            }
+        }
+        Some(_) => parts.push("__invalid_param__".to_string()),
+    }
+    parts
+}
+
 fn render_json(v: &Json) -> String {
     match v {
         Json::Null => "null".into(),
@@ -1274,22 +1310,9 @@ fn docs_select(
                 if topn != 0 {
                     parts.push(format!("topn={topn}"));
                 }
-                match e.get("params") {
-                    None | Some(Json::Null) => {}
-                    Some(Json::Str(s)) if !s.is_empty() => parts.push(s.clone()),
-                    Some(Json::Obj(o)) => {
-                        for (k, v) in o {
-                            let text = v
-                                .as_str()
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| render_json(v));
-                            parts.push(format!("{k}={text}"));
-                        }
-                    }
-                    // A scalar is not a parameter set; the engine reports it
-                    // through the unknown-option path.
-                    Some(_) => parts.push("__invalid_param__".to_string()),
-                }
+                // A scalar is not a parameter set; the engine reports it
+                // through the unknown-option path.
+                parts.extend(fusion_param_pairs(e.get("params")));
                 let params = parts.join(";");
                 clause.fusions.push((m.to_string(), params.clone()));
                 clause.fusion = Some(m.to_string());
@@ -1437,20 +1460,7 @@ fn docs_select(
                         }
                     }
                 }
-                match e.get("params") {
-                    None | Some(Json::Null) => {}
-                    Some(Json::Str(s)) if !s.is_empty() => parts.push(s.clone()),
-                    Some(Json::Obj(o)) => {
-                        for (k, v) in o {
-                            let text = v
-                                .as_str()
-                                .map(|s| s.to_string())
-                                .unwrap_or_else(|| render_json(v));
-                            parts.push(format!("{k}={text}"));
-                        }
-                    }
-                    Some(_) => parts.push("__invalid_param__".to_string()),
-                }
+                parts.extend(fusion_param_pairs(e.get("params")));
                 let params = parts.join(";");
                 clause.fusions.push((m.to_string(), params.clone()));
                 clause.fusion_params = Some(params);
