@@ -1417,11 +1417,6 @@ impl Engine {
             return Ok(());
         };
         let Some(table) = table else { return Ok(()) };
-        // The reference loads the analyzer for each data block, so an empty
-        // result never needs the RAG resources.
-        if rows.row_count == 0 {
-            return Ok(());
-        }
         for (i, name) in names.iter().enumerate() {
             if !columns.iter().any(|c| c == name) {
                 continue;
@@ -1447,7 +1442,7 @@ impl Engine {
                 .as_ref()
                 .map(|_| highlight_analyzer())
                 .transpose()
-                .map_err(|e| Error::Invalid(format!("Invalid analyzer file path: {e}")))?;
+                .map_err(Error::InvalidAnalyzerFile)?;
             // `highlight_with_analyzer` analyses the query itself; only the
             // byte scanner reads these terms.
             let qterms = match analyzer {

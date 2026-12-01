@@ -78,6 +78,14 @@ pub enum Error {
     #[error("{0}")]
     InvalidNodeRole(String),
 
+    /// C++ `Status::InvalidAnalyzerFile`, which `RAGAnalyzer::Load` returns
+    /// when a resource file cannot be loaded. The reference builds it with
+    /// `kInvalidAnalyzerName` (3079), not `kInvalidAnalyzerFile` (3080), and
+    /// the text "Invalid analyzer file path: {detail}"
+    /// (`status_impl.cpp:447-448`).
+    #[error("Invalid analyzer file path: {0}")]
+    InvalidAnalyzerFile(String),
+
     /// C++ `Status::SnapshotAlreadyExists` (3100). The status keeps the bare
     /// message ("Snapshot: {name} already exists"), so `Display` does too.
     #[error("{0}")]
@@ -226,12 +234,10 @@ impl Error {
             {
                 3076
             }
-            // 3079 INVALID_ANALYZER_NAME: `RAGAnalyzer::Load` fails with
-            // `Status::InvalidAnalyzerFile`, which the reference builds with
-            // `kInvalidAnalyzerName`, not `kInvalidAnalyzerFile` (3080)
-            // (`status_impl.cpp:447-448`).
-            Error::Invalid(m) if m.starts_with("Invalid analyzer file path: ") => 3079,
             Error::Invalid(_) => 3014,
+            // 3079 INVALID_ANALYZER_NAME, the code the reference's
+            // `Status::InvalidAnalyzerFile` carries.
+            Error::InvalidAnalyzerFile(_) => 3079,
             // 3013 SYNTAX_ERROR.
             Error::Syntax(_) => 3013,
             // 3016 DUPLICATE_DATABASE_NAME.
@@ -306,10 +312,13 @@ mod tests {
     /// (3079, `status_impl.cpp:447-448`).
     #[test]
     fn an_analyzer_file_error_maps_to_3079() {
-        let error = Error::Invalid(
-            "Invalid analyzer file path: missing analyzer file: /r/rag/huqie.txt".to_string(),
-        );
+        let error =
+            Error::InvalidAnalyzerFile("missing analyzer file: /r/rag/huqie.txt".to_string());
         assert_eq!(error.status_code(), 3079);
+        assert_eq!(
+            error.to_string(),
+            "Invalid analyzer file path: missing analyzer file: /r/rag/huqie.txt"
+        );
     }
 
     /// `IndexSecondary::ValidateColumnDataType` rejects a column type that
