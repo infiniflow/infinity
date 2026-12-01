@@ -377,12 +377,15 @@ impl WalManager {
         Ok(kept)
     }
 
-    /// Reads every valid entry from a WAL file path, stopping at the first
-    /// record the reference's `ReadAdv` would reject.
+    /// Reads every decodable entry from a WAL file path.
+    ///
+    /// A torn tail (the crash's last partial frame) ends the walk normally; a
+    /// record that fails to decode while a valid frame still follows is an
+    /// error, not a short read - see [`decode_entries`].
     pub async fn read_all(path: impl AsRef<Path>) -> Result<Vec<WalEntry>> {
         let path = path.as_ref();
         match tokio::fs::read(path).await {
-            Ok(buf) => Ok(decode_entries(&buf)),
+            Ok(buf) => decode_entries(&buf),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
             Err(e) => Err(Error::io(path, e)),
         }
@@ -458,14 +461,73 @@ fn sync_filesystem(file: &std::fs::File) -> std::io::Result<()> {
 ///
 /// Each iteration hands [`WalEntry::read_adv`] the rest of the buffer, which is
 /// exactly the `max_bytes` the reference passes to `WalEntry::ReadAdv` from
-/// `WalEntryIterator::Next`. A rejected record ends the walk.
-pub(crate) fn decode_entries(mut buf: &[u8]) -> Vec<WalEntry> {
+/// `WalEntryIterator::Next`.
+///
+/// A record that does not decode ends the walk, because the reference stops
+/// there too. The two cases are not the same, though, and this function tells
+/// them apart:
+///
+/// - **A torn tail** — the last, partially written record of a file that a
+///   crash cut short. Nothing follows it, so the prefix decoded so far is the
+///   whole log. This is normal and returns `Ok`.
+/// - **Damage in the middle** — a record that does not decode while a valid
+///   record still begins further on. The reference would drop every commit
+///   behind the damage; returning them as "the whole log" is how a reader
+///   silently loses rows. This returns an error naming both offsets, so the
+///   caller can report it instead of serving a truncated history.
+pub(crate) fn decode_entries(buf: &[u8]) -> Result<Vec<WalEntry>> {
     let mut out = Vec::new();
-    while let Some((entry, size)) = WalEntry::read_adv(buf) {
-        out.push(entry);
-        buf = &buf[size..];
+    let mut consumed = 0usize;
+    let mut rest = buf;
+    while !rest.is_empty() {
+        match WalEntry::read_adv(rest) {
+            Some((entry, size)) => {
+                out.push(entry);
+                rest = &rest[size..];
+                consumed += size;
+            }
+            None => {
+                if let Some(skip) = next_frame_offset(rest) {
+                    return Err(Error::Wal(format!(
+                        "WAL is corrupt at offset {consumed}: the record there does not \
+                         decode, but a valid record begins {} bytes later",
+                        skip
+                    )));
+                }
+                break;
+            }
+        }
     }
-    out
+    Ok(out)
+}
+
+/// Offset of the next plausible frame header at or after 1, if any.
+///
+/// Used only after a record failed to decode, to distinguish a torn tail
+/// (nothing behind it) from damage in the middle (a valid frame behind it). A
+/// candidate must pass the reference's own three checks - size in range, the
+/// trailing size copy equal, and the CRC over the frame - so random bytes are
+/// not mistaken for a frame; `read_adv` then confirms the candidate decodes.
+fn next_frame_offset(buf: &[u8]) -> Option<usize> {
+    const HEADER: usize = crate::wal_entry::WAL_ENTRY_HEADER_LEN;
+    for off in 1..buf.len() {
+        let tail = &buf[off..];
+        if tail.len() < HEADER {
+            return None;
+        }
+        let size = i32::from_le_bytes(tail[0..4].try_into().ok()?);
+        if size <= HEADER as i32 || size as usize > tail.len() {
+            continue;
+        }
+        let size = size as usize;
+        if i32::from_le_bytes(tail[size - 4..size].try_into().ok()?) as usize != size {
+            continue;
+        }
+        if WalEntry::read_adv(tail).is_some() {
+            return Some(off);
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -587,6 +649,53 @@ mod tests {
         bytes[33] ^= 0xFF; // inside the `db1` string
         std::fs::write(&path, &bytes).unwrap();
         assert!(WalManager::read_all(&path).await.unwrap().is_empty());
+    }
+
+    /// Damage in the **middle** of a log is an error, not a shorter log.
+    ///
+    /// A torn tail is normal: nothing follows it, so the decoded prefix is the
+    /// whole log. A record that fails to decode while a valid record begins
+    /// further on is a different thing - the commits behind it are lost if the
+    /// reader calls the prefix "everything" - so `read_all` must report it.
+    #[tokio::test]
+    async fn a_corrupt_record_in_the_middle_is_reported() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let second = entry(43, 8);
+        let mut bytes = GOLDEN_ENTRY.to_vec();
+        second.write_adv(&mut bytes);
+        // Damage the first record's payload, leaving the second intact.
+        bytes[33] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        let err = WalManager::read_all(&path).await.unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("offset 0"),
+            "error should name the offset: {msg}"
+        );
+        assert!(
+            msg.contains(&format!("{} bytes later", GOLDEN_ENTRY.len())),
+            "error should point at the surviving record: {msg}"
+        );
+    }
+
+    /// The same bytes with the damage in the **last** record still decode to
+    /// the intact prefix: that is a torn tail, not corruption.
+    #[tokio::test]
+    async fn a_corrupt_last_record_keeps_the_prefix() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut bytes = GOLDEN_ENTRY.to_vec();
+        entry(43, 8).write_adv(&mut bytes);
+        let tail = bytes.len();
+        // Inside the second record's `txn_id`: the CRC covers it, and no frame
+        // follows, so this is a torn tail.
+        bytes[tail - 20] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            WalManager::read_all(&path).await.unwrap(),
+            vec![golden_entry()]
+        );
     }
 
     /// Check 2 (`wal_entry_impl.cpp:2233`): the trailing `i32` must repeat the
