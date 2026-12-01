@@ -792,11 +792,13 @@ fn array_item_text(v: &Json) -> String {
 /// "no column '' for match_tensor". Both entries that can carry a fusion (the
 /// `search` array and the top-level `fusion` key) go through here, so the two
 /// cannot drift.
-fn fusion_param_pairs(params: Option<&Json>) -> Vec<String> {
+fn fusion_param_pairs(params: Option<&Json>) -> std::result::Result<Vec<String>, (u16, String)> {
     let mut parts: Vec<String> = Vec::new();
     match params {
         None | Some(Json::Null) => {}
         Some(Json::Str(s)) if !s.is_empty() => parts.push(s.clone()),
+        // An empty string is "no parameters", the same as an absent key.
+        Some(Json::Str(_)) => {}
         Some(Json::Obj(o)) => {
             for (k, v) in o {
                 let text = v
@@ -812,9 +814,18 @@ fn fusion_param_pairs(params: Option<&Json>) -> Vec<String> {
                 parts.push(format!("{key}={text}"));
             }
         }
-        Some(_) => parts.push("__invalid_param__".to_string()),
+        // A scalar or an array is not a parameter set. The executor reads only
+        // `key=value` tokens and silently skips anything else, so passing the
+        // value through ran the query with **default** fusion settings and
+        // answered rows for a request the client never made.
+        Some(_) => {
+            return Err(err_response(
+                3013,
+                "fusion params must be an object of key/value pairs or a non-empty string",
+            ))
+        }
     }
-    parts
+    Ok(parts)
 }
 
 fn render_json(v: &Json) -> String {
@@ -1310,9 +1321,7 @@ fn docs_select(
                 if topn != 0 {
                     parts.push(format!("topn={topn}"));
                 }
-                // A scalar is not a parameter set; the engine reports it
-                // through the unknown-option path.
-                parts.extend(fusion_param_pairs(e.get("params")));
+                parts.extend(fusion_param_pairs(e.get("params"))?);
                 let params = parts.join(";");
                 clause.fusions.push((m.to_string(), params.clone()));
                 clause.fusion = Some(m.to_string());
@@ -1460,7 +1469,7 @@ fn docs_select(
                         }
                     }
                 }
-                parts.extend(fusion_param_pairs(e.get("params")));
+                parts.extend(fusion_param_pairs(e.get("params"))?);
                 let params = parts.join(";");
                 clause.fusions.push((m.to_string(), params.clone()));
                 clause.fusion_params = Some(params);
@@ -3765,6 +3774,52 @@ mod tests {
         assert_eq!(clause.fusion.as_deref(), Some("rrf"));
         assert_eq!(clause.fusion_params.as_deref(), Some("topn=2"));
         assert_eq!(clause.fusions, [("rrf".to_string(), "topn=2".to_string())]);
+    }
+
+    /// A fusion `params` value that is not a key/value set is rejected.
+    ///
+    /// The executor reads only `key=value` tokens and silently skips anything
+    /// else, so a scalar `params` (or an array) used to run the query with
+    /// default fusion settings and answer rows. The REST layer has to refuse it,
+    /// as it refuses every other malformed search field.
+    #[test]
+    fn a_non_object_fusion_params_is_rejected() {
+        for bad in ["7", "[1,2]", "true"] {
+            let body = parse_json(&format!(
+                r#"{{"search":[
+                     {{"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3}},
+                     {{"match_method":"text","fields":"c2","matching_text":"x","topn":4}},
+                     {{"fusion_method":"rrf","topn":2,"params":{bad}}}
+                   ]}}"#
+            ))
+            .unwrap();
+            assert!(
+                docs_select(&body, "db", "t").is_err(),
+                "params = {bad} must be rejected"
+            );
+        }
+        // An object and an empty object are both fine.
+        let body = parse_json(
+            r#"{"search":[
+                 {"match_method":"dense","fields":"c1","query_vector":[0.1,0.2],"topn":3},
+                 {"match_method":"text","fields":"c2","matching_text":"x","topn":4},
+                 {"fusion_method":"weighted_sum","topn":2,"params":{"weights":"0.6,0.4"}}
+               ]}"#,
+        )
+        .unwrap();
+        let Statement::Select { search, .. } = docs_select(&body, "db", "t").unwrap() else {
+            panic!("expected a SELECT");
+        };
+        let clause = search.expect("search clause");
+        assert!(
+            clause
+                .fusion_params
+                .as_deref()
+                .unwrap_or_default()
+                .contains("weights=0.6,0.4"),
+            "{:?}",
+            clause.fusion_params
+        );
     }
 
     /// Two matches without a fusion are ambiguous; the reference rejects the

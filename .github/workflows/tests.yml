@@ -238,7 +238,7 @@ jobs:
   debug_amd64_build:
     name: debug_amd64_build
     runs-on: ubuntu-latest
-    needs: [code_static_check, doc_only]
+    needs: [duplicate_gate, code_static_check, doc_only]
     # `needs` alone skips this job when the job it needs was itself skipped,
     # and `code_static_check` is skipped whenever the duplicate gate is (which
     # is every pull request) - so without a condition the build never ran on a
@@ -246,7 +246,11 @@ jobs:
     # check passed **or** was skipped, and stop when it failed: a cancelled run
     # is not a run, and a red lint is caught by `tests` rather than by building
     # the whole matrix first.
-    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
+    # A skipped `code_static_check` may mean two different things: the duplicate
+    # gate decided this tree was already validated (skip the matrix), or a
+    # documentation-only change (already excluded by `doc_only`). Both have to
+    # stay skips - `!cancelled()` alone would start the matrix for the first.
+    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
     steps:
       - name: Free disk space
         run: |
@@ -1029,7 +1033,7 @@ jobs:
   release_amd64_build:
     name: release_amd64_build
     runs-on: ubuntu-latest
-    needs: [code_static_check, doc_only]
+    needs: [duplicate_gate, code_static_check, doc_only]
     # `needs` alone skips this job when the job it needs was itself skipped,
     # and `code_static_check` is skipped whenever the duplicate gate is (which
     # is every pull request) - so without a condition the build never ran on a
@@ -1037,7 +1041,11 @@ jobs:
     # check passed **or** was skipped, and stop when it failed: a cancelled run
     # is not a run, and a red lint is caught by `tests` rather than by building
     # the whole matrix first.
-    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
+    # A skipped `code_static_check` may mean two different things: the duplicate
+    # gate decided this tree was already validated (skip the matrix), or a
+    # documentation-only change (already excluded by `doc_only`). Both have to
+    # stay skips - `!cancelled()` alone would start the matrix for the first.
+    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
     steps:
       - name: Free disk space
         run: |
@@ -1647,7 +1655,7 @@ jobs:
   debug_arm64_build:
     name: debug_arm64_build
     runs-on: ubuntu-latest
-    needs: [code_static_check, doc_only]
+    needs: [duplicate_gate, code_static_check, doc_only]
     # `needs` alone skips this job when the job it needs was itself skipped,
     # and `code_static_check` is skipped whenever the duplicate gate is (which
     # is every pull request) - so without a condition the build never ran on a
@@ -1655,7 +1663,11 @@ jobs:
     # check passed **or** was skipped, and stop when it failed: a cancelled run
     # is not a run, and a red lint is caught by `tests` rather than by building
     # the whole matrix first.
-    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
+    # A skipped `code_static_check` may mean two different things: the duplicate
+    # gate decided this tree was already validated (skip the matrix), or a
+    # documentation-only change (already excluded by `doc_only`). Both have to
+    # stay skips - `!cancelled()` alone would start the matrix for the first.
+    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
     steps:
       - name: Free disk space
         run: |
@@ -2151,7 +2163,7 @@ jobs:
   release_arm64_build:
     name: release_arm64_build
     runs-on: ubuntu-latest
-    needs: [code_static_check, doc_only]
+    needs: [duplicate_gate, code_static_check, doc_only]
     # `needs` alone skips this job when the job it needs was itself skipped,
     # and `code_static_check` is skipped whenever the duplicate gate is (which
     # is every pull request) - so without a condition the build never ran on a
@@ -2159,7 +2171,11 @@ jobs:
     # check passed **or** was skipped, and stop when it failed: a cancelled run
     # is not a run, and a red lint is caught by `tests` rather than by building
     # the whole matrix first.
-    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
+    # A skipped `code_static_check` may mean two different things: the duplicate
+    # gate decided this tree was already validated (skip the matrix), or a
+    # documentation-only change (already excluded by `doc_only`). Both have to
+    # stay skips - `!cancelled()` alone would start the matrix for the first.
+    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
     steps:
       - name: Free disk space
         run: |
@@ -2762,7 +2778,7 @@ jobs:
   reldeb_amd64_benchmark_prepare:
     name: reldeb_amd64_benchmark_prepare
     runs-on: [ "self-hosted", "infinity-build" ]
-    needs: [code_static_check, doc_only]
+    needs: [duplicate_gate, code_static_check, doc_only]
     # `needs` alone skips this job when the job it needs was itself skipped,
     # and `code_static_check` is skipped whenever the duplicate gate is (which
     # is every pull request) - so without a condition the build never ran on a
@@ -2770,7 +2786,11 @@ jobs:
     # check passed **or** was skipped, and stop when it failed: a cancelled run
     # is not a run, and a red lint is caught by `tests` rather than by building
     # the whole matrix first.
-    if: ${{ !cancelled() && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
+    # A skipped `code_static_check` may mean two different things: the duplicate
+    # gate decided this tree was already validated (skip the matrix), or a
+    # documentation-only change (already excluded by `doc_only`). Both have to
+    # stay skips - `!cancelled()` alone would start the matrix for the first.
+    if: ${{ !cancelled() && needs.duplicate_gate.outputs.skip != 'true' && needs.code_static_check.result != 'failure' && needs.doc_only.outputs.doc_only != 'true' }}
     steps:
       - name: Ensure workspace ownership
         run: echo "chown -R ${USER} ${GITHUB_WORKSPACE}" && sudo chown -R ${USER} ${GITHUB_WORKSPACE}
@@ -2936,9 +2956,22 @@ jobs:
           IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
         run: |
           echo "${NEEDS}"
+          # A failure is decided **before** any "this was skipped on purpose"
+          # branch: the reasons to skip are about the matrix as a whole, and a
+          # job that was admitted and then failed must still turn this red - a
+          # gate that exits early would report a broken build as skipped.
+          FAILED=$(printf '%s' "${NEEDS}" | jq -r '
+            to_entries[]
+            | select(.key != "duplicate_gate" and .key != "doc_only")
+            | select(.value.result == "failure")
+            | "\(.key): \(.value.result)"')
+          if [[ -n "${FAILED}" ]]; then
+            echo "::error::Required jobs failed:"
+            echo "${FAILED}"
+            exit 1
+          fi
           # The duplicate-tree gate legitimately skips the whole matrix: the
-          # content was already validated by the PR's own run. Every other
-          # skip, cancellation or failure is a red check.
+          # content was already validated by the PR's own run.
           if [[ "${SKIPPED_BY_GATE}" == "true" ]]; then
             echo "Skipped by duplicate_gate: the tree was validated on the pull request."
             exit 0
@@ -2956,6 +2989,8 @@ jobs:
             echo "Documentation-only change: the matrix is intentionally skipped."
             exit 0
           fi
+          # Nothing failed, so anything that is not a success only got here by
+          # being skipped, cancelled or still running: all red.
           FAILED=$(printf '%s' "${NEEDS}" | jq -r '
             to_entries[]
             | select(.key != "duplicate_gate" and .key != "doc_only")
