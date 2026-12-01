@@ -420,8 +420,37 @@ pub const SESSION_TTL_MS: u64 = 30 * 60 * 1000;
 /// `volo` runs one task per connection and the handler gets no end-of-connection
 /// callback, so a client that vanishes without `Disconnect` would otherwise keep
 /// its entry — and the engine-side session — for the process's lifetime.
-fn reap_idle_sessions(open: &mut HashMap<i64, LiveSession>, now: u64) {
-    open.retain(|_, live| now.saturating_sub(live.last_active_ms) < SESSION_TTL_MS);
+///
+/// Returns the ids that were dropped: the server map and the engine's session
+/// map are two halves of one lifetime, so a caller has to release both. Leaving
+/// the engine's half behind kept `open_session`'s id reserved and the session's
+/// `db` binding alive for every client that ever connected.
+fn reap_idle_sessions(open: &mut HashMap<i64, LiveSession>, now: u64) -> Vec<i64> {
+    let before = open.len();
+    let mut dead = Vec::with_capacity(before);
+    open.retain(|id, live| {
+        let keep = now.saturating_sub(live.last_active_ms) < SESSION_TTL_MS;
+        if !keep {
+            dead.push(*id);
+        }
+        keep
+    });
+    dead
+}
+
+/// Closes a session on **both** halves: the server's table and the engine's.
+///
+/// Every site that ends a session goes through here, so the two maps cannot
+/// disagree about which ids exist.
+fn release_session(
+    sessions: &std::sync::RwLock<HashMap<i64, LiveSession>>,
+    engine: Option<&Arc<Engine>>,
+    sid: i64,
+) {
+    sessions.write().unwrap().remove(&sid);
+    if let Some(eng) = engine {
+        eng.close_session(sid);
+    }
 }
 
 /// Milliseconds since the local epoch, saturating at 0.
@@ -760,20 +789,31 @@ async fn dispatch_arm(
             let resp = handshake(cv, sid);
             if resp.error_code == OK {
                 let now = now_ms();
-                let mut open = sessions.write().unwrap();
-                reap_idle_sessions(&mut open, now);
-                // A client that dropped without `Disconnect` leaves its session
-                // behind; `volo` gives the handler no hook for the connection's
-                // end. Reap the ones that have been silent past the TTL here, so
-                // the table is bounded by *live* clients rather than by every
-                // client that ever connected.
-                open.insert(
-                    sid,
-                    LiveSession {
-                        client_version: cv,
-                        last_active_ms: now,
-                    },
-                );
+                let reaped = {
+                    let mut open = sessions.write().unwrap();
+                    // A client that dropped without `Disconnect` leaves its
+                    // session behind; `volo` gives the handler no hook for the
+                    // connection's end. Reap the ones that have been silent past
+                    // the TTL here, so the table is bounded by *live* clients
+                    // rather than by every client that ever connected.
+                    let reaped = reap_idle_sessions(&mut open, now);
+                    open.insert(
+                        sid,
+                        LiveSession {
+                            client_version: cv,
+                            last_active_ms: now,
+                        },
+                    );
+                    reaped
+                };
+                // The engine's session map is the other half of the lifetime.
+                // Dropping only the server's entry left the engine holding the
+                // id and the session's database for every vanished client.
+                if let Some(eng) = engine.as_ref() {
+                    for dead in reaped {
+                        eng.close_session(dead);
+                    }
+                }
             }
             Ok(ArmResponse::Common(resp))
         }
@@ -782,12 +822,9 @@ async fn dispatch_arm(
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
                 read_common_args(&mut ip)?
             };
-            sessions.write().unwrap().remove(&sid);
-            if let Some(eng) = engine.as_ref() {
-                // A session that is already gone still answers OK: the
-                // reference's Disconnect is idempotent.
-                eng.close_session(sid);
-            }
+            // A session that is already gone still answers OK: the
+            // reference's Disconnect is idempotent.
+            release_session(sessions, engine.as_ref(), sid);
             let resp = CommonResponse {
                 error_code: OK,
                 error_msg: "OK".into(),
@@ -10261,8 +10298,45 @@ mod tests {
             },
         );
         // At a moment after session 1 expired but while session 2 is fresh.
-        reap_idle_sessions(&mut open, 1_000 + SESSION_TTL_MS);
+        let reaped = reap_idle_sessions(&mut open, 1_000 + SESSION_TTL_MS);
         assert!(!open.contains_key(&1), "the silent session must be dropped");
         assert!(open.contains_key(&2), "the live session must stay");
+        // The ids are returned so the caller can release the engine's half:
+        // without them the engine kept the session (and its database binding)
+        // for every client that vanished.
+        assert_eq!(reaped, vec![1]);
+    }
+
+    /// `Disconnect` releases both halves of a session, and is idempotent.
+    #[tokio::test]
+    async fn disconnect_closes_both_session_maps() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            executor::Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let sid = engine.open_session("default_db");
+        let mut map: HashMap<i64, LiveSession> = HashMap::new();
+        map.insert(
+            sid,
+            LiveSession {
+                client_version: 1,
+                last_active_ms: 0,
+            },
+        );
+        let sessions = std::sync::RwLock::new(map);
+        assert!(engine.session_db(sid).is_some());
+        release_session(&sessions, Some(&engine), sid);
+        assert!(
+            sessions.read().unwrap().is_empty(),
+            "server half still holds it"
+        );
+        assert!(
+            engine.session_db(sid).is_none(),
+            "engine half still holds it"
+        );
+        // A second Disconnect for the same id must not fail or panic.
+        release_session(&sessions, Some(&engine), sid);
     }
 }
