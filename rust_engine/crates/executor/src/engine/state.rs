@@ -6852,6 +6852,13 @@ pub(crate) struct Context {
     /// operator, a test); `reclaim_memory` takes it as "under pressure"
     /// regardless of the measured figure.
     pub(crate) unsealed_reclaim_requested: std::sync::atomic::AtomicBool,
+    /// How many periodic checkpoints have completed, bumped by `storage_chain`.
+    ///
+    /// The dump runs on its **own** chain so a long one cannot hold up the WAL
+    /// timer, but it must still follow a checkpoint rather than race it. This
+    /// counter is what it waits on: the dump marks the value it has seen and
+    /// only dumps once a newer one appears.
+    pub(crate) checkpoints_completed: std::sync::atomic::AtomicU64,
     /// `[buffer] recovery_budget` in milliseconds: how long `recover_mem_index`
     /// may spend filling gaps before it leaves the rest to the next dump. `0`
     /// means no bound.

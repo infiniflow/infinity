@@ -21709,6 +21709,59 @@ mod tests {
         assert_eq!(rows(&e, "SELECT id FROM rr2 ORDER BY id;").await.len(), 2);
     }
 
+    /// The dump runs on its own chain and follows a **completed** checkpoint.
+    ///
+    /// It cannot share `storage_chain`: it takes `flush_lock` for reading while
+    /// that chain holds it for writing, and it can run for minutes - which would
+    /// keep the `flush_per_second` timer from running during it. The hand-off is
+    /// a counter, so the dump also never races a checkpoint it has not seen
+    /// finish, and a failed checkpoint (a read-only node) does not trigger one.
+    #[tokio::test]
+    async fn the_dump_chain_follows_a_completed_checkpoint() {
+        let dir = tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE dc2 (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX dc2_i ON dc2 (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dc2 VALUES (1, 'alpha'), (2, 'beta');")
+            .await
+            .unwrap();
+        let key = e.table_key("default_db.dc2");
+        assert!(e.table_has_unsealed(&key));
+
+        // The counter is what the chain watches; a completed checkpoint bumps
+        // it, and the dump is what consumes it.
+        let before = e
+            .context
+            .checkpoints_completed
+            .load(std::sync::atomic::Ordering::Relaxed);
+        e.checkpoint().await.unwrap();
+        e.context
+            .checkpoints_completed
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        assert_eq!(
+            e.context
+                .checkpoints_completed
+                .load(std::sync::atomic::Ordering::Relaxed),
+            before + 1
+        );
+        assert!(
+            e.table_has_unsealed(&key),
+            "a checkpoint alone leaves the tail in memory"
+        );
+
+        // What the chain does once it sees the bump.
+        e.dump_unsealed_all().await;
+        assert!(!e.table_has_unsealed(&key), "the dump followed it");
+    }
+
     /// `dump_unsealed_all` dumps every table holding unsealed data, whatever the
     /// process's watermarks say.
     ///

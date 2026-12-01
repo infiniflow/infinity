@@ -72,13 +72,16 @@ pub(crate) async fn trigger_loop(
     compact_interval: std::time::Duration,
     optimize_interval: std::time::Duration,
 ) {
-    // **Three chains, not one.** Everything used to run in a single tick, so a
+    // **Four chains, not one.** Everything used to run in a single tick, so a
     // checkpoint that took two minutes also stopped the memory governor and the
     // WAL flush for two minutes - and a long reclaim stopped the checkpoint.
-    // The steps fall into three groups by which lock they contend on:
+    // The steps fall into four groups by which lock they contend on:
     //
-    //   storage: checkpoint → WAL flush. Owns `flush_lock` for writing, and
-    //            dumps every table's unsealed data after the lock is released.
+    //   storage: checkpoint → WAL flush. Owns `flush_lock` for writing.
+    //   dump:    the seal of every table's unsealed data, after a checkpoint.
+    //            Takes `flush_lock` for reading, and can take minutes - so it
+    //            must share a chain with neither the checkpoint nor the WAL
+    //            timer. It waits for a completed checkpoint on its own.
     //   memory:  the ceiling tick. Takes `flush_lock` for reading while dumping,
     //            plus `unsealed_reclaim_lock`.
     //   index:   compaction, which takes each table's gate.
@@ -88,6 +91,7 @@ pub(crate) async fn trigger_loop(
     // chain keeps its own cadence, so a chain that overruns its interval simply
     // runs late; it does not delay the others.
     crate::scheduler::scheduler().spawn_task(storage_chain(engine.clone(), checkpoint_interval));
+    crate::scheduler::scheduler().spawn_task(dump_chain(engine.clone()));
     crate::scheduler::scheduler().spawn_task(memory_chain(engine.clone()));
     crate::scheduler::scheduler().spawn_task(index_chain(
         engine,
@@ -138,10 +142,13 @@ fn chain_interval(engine: &Engine, key: &str, default: std::time::Duration) -> s
         .map_or(default, std::time::Duration::from_secs)
 }
 
-/// Checkpoints and the WAL flush.
+/// The checkpoint and the WAL flush.
 ///
 /// Both are storage-level and both are cheap when due and idle; the checkpoint
-/// is the one long step here, and nothing else waits on this chain.
+/// is the one long step here, and nothing else waits on this chain. The dump
+/// that follows is **not** here: it takes `flush_lock` for reading (which this
+/// chain holds for writing during a checkpoint) and can run for minutes, which
+/// would keep the WAL timer below waiting.
 async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std::time::Duration) {
     let mut last = std::time::Instant::now();
     loop {
@@ -152,25 +159,13 @@ async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std
         if !interval.is_zero() && last.elapsed() >= interval {
             last = std::time::Instant::now();
             engine.checkpoint_wal_async().await;
-            let _ = engine.checkpoint().await;
-            // The WAL timer comes **before** the dump, not after it. A dump
-            // seals every table's index tails, which can take minutes; the
-            // `flush_per_second` half exists so that the last commit of a quiet
-            // window still reaches the disk, and leaving it behind a long dump
-            // would keep every commit made during the dump unsynced - exactly
-            // the window a crash eats.
-            if let Err(err) = engine.txn.flush_wal_if_due().await {
-                eprintln!("wal flush_per_second: {err}");
+            if engine.checkpoint().await.is_ok() {
+                // Tells `dump_chain` that a checkpoint is ready to be followed.
+                engine
+                    .context
+                    .checkpoints_completed
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
-            // A checkpoint and a memory-index dump are independent transactions
-            // (blocks vs chunks), so they compose here rather than inside
-            // `checkpoint`. Dumping every table on this cadence is what bounds
-            // the gap a restart rebuilds into each memory index
-            // (`recover_mem_index`). `FLUSH DATA` deliberately does not do this:
-            // the reference's `PhysicalFlush` only checkpoints.
-            engine.dump_unsealed_all().await;
-            // Commits made *during* the dump are covered by the next tick's
-            // check, which is at most one `TICK` away.
         }
         // `flush_per_second`'s timer half: the commit path syncs the first
         // commit of each one-second window and returns without syncing the
@@ -178,6 +173,42 @@ async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std
         // never reach the disk.
         if let Err(err) = engine.txn.flush_wal_if_due().await {
             eprintln!("wal flush_per_second: {err}");
+        }
+        drop(engine);
+        tokio::time::sleep(TICK).await;
+    }
+}
+
+/// Seals every table's unsealed data, once per completed checkpoint.
+///
+/// Its own chain for two reasons, both about what it would hold up: it takes
+/// `flush_lock` for **reading**, which it cannot do while `storage_chain` holds
+/// it for writing, and it can run for minutes, which would keep that chain's
+/// `flush_per_second` timer from running - leaving every commit made during the
+/// dump unsynced, exactly the window a crash eats.
+///
+/// It waits on `checkpoints_completed` rather than on an interval of its own, so
+/// it follows a checkpoint instead of racing it, and a checkpoint that fails
+/// (a read-only node) does not trigger a dump.
+///
+/// A checkpoint and a dump are independent transactions (blocks vs chunks), so
+/// the split costs nothing in correctness. `FLUSH DATA` deliberately does not
+/// dump at all: the reference's `PhysicalFlush` only checkpoints, which is why
+/// `[storage] flush_dumps_mem_index` remains the sole switch for it and the
+/// cross-engine byte tables keep matching.
+async fn dump_chain(engine: std::sync::Weak<Engine>) {
+    let mut seen = 0u64;
+    loop {
+        let Some(engine) = engine.upgrade() else {
+            return;
+        };
+        let done = engine
+            .context
+            .checkpoints_completed
+            .load(std::sync::atomic::Ordering::Relaxed);
+        if done != seen {
+            seen = done;
+            engine.dump_unsealed_all().await;
         }
         drop(engine);
         tokio::time::sleep(TICK).await;

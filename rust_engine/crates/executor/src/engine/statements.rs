@@ -531,6 +531,7 @@ impl Engine {
                 flush_dumps_mem_index: std::sync::atomic::AtomicBool::new(false),
                 unsealed_backoff_until: std::sync::atomic::AtomicU64::new(0),
                 unsealed_reclaim_requested: std::sync::atomic::AtomicBool::new(false),
+                checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
                 recovery_budget_ms: std::sync::atomic::AtomicU64::new(0),
                 recall: std::sync::Mutex::new(std::collections::HashMap::new()),
                 object_store: Mutex::new(None),
