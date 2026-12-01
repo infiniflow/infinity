@@ -628,21 +628,12 @@ impl<'a> BlockCursor<'a> {
     /// a build over a table smaller than one block consists of entirely.
     ///
     /// `each` returns whether to keep walking.
-    pub(crate) fn vectors_by_block(
-        &mut self,
-        col: usize,
-        dim: usize,
-        element_type: i32,
-        each: &mut VectorBlockSink<'_>,
-    ) -> Result<()> {
-        self.vectors_by_block_of(col, dim, element_type, None, each)
-    }
-
-    /// [`Self::vectors_by_block`] restricted to one `ROW_ID` segment.
     ///
-    /// A `CREATE INDEX` builds one graph per segment, so each segment's task
-    /// must see only its own rows: reading the whole column in every task
-    /// would multiply the work by the segment count.
+    /// `only_segment` is what `CREATE INDEX` uses: it builds one graph per
+    /// `ROW_ID` segment, so each segment's task must see only its own rows -
+    /// reading the whole column in every task would multiply the work by the
+    /// segment count. For the restart's "only the rows this index is missing",
+    /// see [`Self::vectors_by_block_of_wanted`].
     pub(crate) fn vectors_by_block_of(
         &mut self,
         col: usize,
@@ -651,13 +642,54 @@ impl<'a> BlockCursor<'a> {
         only_segment: Option<u32>,
         each: &mut VectorBlockSink<'_>,
     ) -> Result<()> {
-        let ids: Vec<u64> = self
-            .engine
-            .live_row_ids(&self.table)
-            .into_iter()
-            .map(|s| s as u64)
-            .filter(|seq| only_segment.is_none_or(|only| (seq >> 32) as u32 == only))
-            .collect();
+        self.vectors_by_block_of_wanted(col, dim, element_type, only_segment, None, each)
+    }
+
+    /// [`Self::vectors_by_block_of`] restricted further to `only_rows`.
+    ///
+    /// A restart fills a vector index's gap by reading one vector per row the
+    /// index does not cover, and those rows can be a few thousand out of tens of
+    /// millions. Walking `live_row_ids` looks at every block of the column to
+    /// find them, so the cost was the table's and not the gap's: on the 8.4 M row
+    /// soak a restart decoded the whole embedding column (768 dims, ~26 GB of
+    /// payload) to fill a gap of a few thousand rows, and it is the only startup
+    /// cost that grew with the table rather than with the gap.
+    ///
+    /// With `only_rows` the walk is bounded by the ids asked for and the blocks
+    /// they live in. The caller owns the guarantee that they are live ids: the
+    /// gap is computed as live ids minus the range the chunks cover, and the
+    /// `dead` filter below drops any that are not.
+    pub(crate) fn vectors_by_block_of_wanted(
+        &mut self,
+        col: usize,
+        dim: usize,
+        element_type: i32,
+        only_segment: Option<u32>,
+        only_rows: Option<&[u64]>,
+        each: &mut VectorBlockSink<'_>,
+    ) -> Result<()> {
+        let ids: Vec<u64> = match only_rows {
+            Some(rows) => {
+                // Sorted and deduped: the loop below groups consecutive ids that
+                // share a block, so an unsorted list would open and decode the
+                // same block more than once.
+                let mut want: Vec<u64> = rows
+                    .iter()
+                    .copied()
+                    .filter(|seq| only_segment.is_none_or(|only| (seq >> 32) as u32 == only))
+                    .collect();
+                want.sort_unstable();
+                want.dedup();
+                want
+            }
+            None => self
+                .engine
+                .live_row_ids(&self.table)
+                .into_iter()
+                .map(|s| s as u64)
+                .filter(|seq| only_segment.is_none_or(|only| (seq >> 32) as u32 == only))
+                .collect(),
+        };
         let mut buffered: Vec<u64> = Vec::new();
         let mut at = 0usize;
         while at < ids.len() {

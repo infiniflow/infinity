@@ -2651,6 +2651,11 @@ pub fn write_index_segments(
         store.put(seg_key.as_bytes(), paired_ts.to_string().as_bytes())?;
         written += 1;
         let mut recorded: Vec<u32> = Vec::new();
+        // The digest of the records this publish keeps, for
+        // [`index_coverage_key`]. It has to be the ones **written**, not the
+        // ones offered: a chunk whose ts cannot be named gets no record, so it
+        // covers nothing a reader could see.
+        let mut recorded_chunks: Vec<(u64, ChunkInfo)> = Vec::new();
         for chunk in &index.chunks {
             // The chunk **id** key (`idx_chunk|…|{chunk_id}`, value = the
             // commit ts) is what the reference enumerates to learn a
@@ -2696,6 +2701,16 @@ pub fn write_index_segments(
                 continue;
             };
             recorded.push(chunk.chunk_id);
+            recorded_chunks.push((
+                chunk.chunk_id as u64,
+                ChunkInfo {
+                    base_name: chunk.base_name.clone(),
+                    base_row_id: chunk.base_row_id,
+                    row_count: chunk.row_count,
+                    term_count: chunk.term_count,
+                    index_size: chunk.index_size,
+                },
+            ));
             store.put(id_key.as_bytes(), &value)?;
             written += 1;
             let key = key::catalog_index_chunk_tag_key(
@@ -2730,6 +2745,18 @@ pub fn write_index_segments(
         let next_chunk = previous_next.max(from_records);
         if next_chunk > 0 {
             store.put(next_key.as_bytes(), next_chunk.to_string().as_bytes())?;
+            written += 1;
+        }
+        // The digest a restart reads instead of every `chunk_info` record. The
+        // sweep above already removed the old one, so this is a plain put - and
+        // `recorded_chunks` is empty exactly when the segment lists no chunk,
+        // which is the state the record must not claim to cover.
+        if !recorded_chunks.is_empty() {
+            store.put(
+                index_coverage_key(&set.db_id, &set.table_id, &idx_str, index.segment_id)
+                    .as_bytes(),
+                encode_index_coverage(&recorded_chunks).as_bytes(),
+            )?;
             written += 1;
         }
     }
@@ -2825,6 +2852,38 @@ pub fn append_index_chunk(
         )?;
         written += 1;
     }
+    // [`index_coverage_key`] follows the append: the digest names the chunks and
+    // their offsets, so a seal that did not extend it would leave a restart
+    // believing the segment covers less than it does - a gap it would then fill
+    // with rows that are already indexed. Read-modify-write under the same
+    // transaction that writes the record, so the two cannot disagree for longer
+    // than a failed commit; a digest that is absent or unreadable is simply left
+    // absent, and the reader falls back to the records.
+    let coverage_key = index_coverage_key(&set.db_id, &set.table_id, &idx_str, index.segment_id);
+    let mut covered: Vec<(u64, ChunkInfo)> = store
+        .get(coverage_key.as_bytes())?
+        .as_deref()
+        .and_then(|text| std::str::from_utf8(text).ok())
+        .and_then(decode_index_coverage)
+        .map(|(_, _, chunks)| chunks)
+        .unwrap_or_default();
+    covered.retain(|(id, _)| *id != chunk.chunk_id as u64);
+    covered.push((
+        chunk.chunk_id as u64,
+        ChunkInfo {
+            base_name: chunk.base_name.clone(),
+            base_row_id: chunk.base_row_id,
+            row_count: chunk.row_count,
+            term_count: chunk.term_count,
+            index_size: chunk.index_size,
+        },
+    ));
+    covered.sort_unstable_by_key(|(id, _)| *id);
+    store.put(
+        coverage_key.as_bytes(),
+        encode_index_coverage(&covered).as_bytes(),
+    )?;
+    written += 1;
     Ok(written)
 }
 
@@ -2928,6 +2987,133 @@ pub fn replace_segment_chunks(
 /// monotonic without re-reading the segment.
 fn chunk_floor(chunks: &[IndexChunk]) -> u32 {
     chunks.iter().map(|c| c.chunk_id + 1).max().unwrap_or(0)
+}
+
+/// `idx_seg|{db}|{tbl}|{idx}|{seg}|coverage`: a segment's chunks **and** the
+/// offset range each one covers, in one record.
+///
+/// The chunk records are authoritative - this is their digest, written by every
+/// path that rewrites them and deleted by every path that removes one, so a
+/// reader that does not find it (a directory the reference wrote, a cleanup that
+/// just dropped a chunk) falls back to [`read_index_chunks`].
+///
+/// Why it exists: a restart's `NewTxn::RecoverMemIndex` needs one thing from a
+/// segment - the offset ranges its chunks cover - and reading it from the chunk
+/// records costs a `chunk_info` get **per chunk** plus a JSON parse of each, on
+/// every open. A segment with a thousand chunks pays a thousand gets for a
+/// question one record answers. The count and the highest id are in the record
+/// so the reader can prove it is not stale: chunk ids are never reused
+/// (`next_chunk_id` only moves forward), so a disagreement on either is a
+/// removal or an append this digest missed.
+///
+/// The record is a tag key, like `next_chunk_id`, so it sits in the same prefix
+/// `write_index_segments` sweeps and is rebuilt by the same write that rebuilds
+/// the chunk list. The format is compact text, not JSON: it is read once per
+/// segment per open and never by the reference.
+pub fn index_coverage_key(db_id: &str, table_id: &str, index_id: &str, segment_id: u32) -> String {
+    key::catalog_index_segment_tag_key(db_id, table_id, index_id, segment_id, "coverage")
+}
+
+/// Encodes [`index_coverage_key`]'s value: `v1|{chunks}|{max_chunk}|` followed
+/// by `{id},{base_row_id},{row_count},{index_size},{term_count},{name};` per
+/// chunk, with `name` hex-encoded.
+///
+/// `base_name` is hex because it is the one field that is not a number - a
+/// full-text chunk names its files after it - and the format is delimited by
+/// `,` and `;`. A length prefix is not enough: the parser would have to read
+/// field by field instead of splitting, and one separator inside a name would
+/// still be indistinguishable from the next chunk's start.
+fn encode_index_coverage(chunks: &[(u64, ChunkInfo)]) -> String {
+    let max_chunk = chunks.iter().map(|(id, _)| *id).max().unwrap_or(0);
+    let mut out = format!("v1|{}|{max_chunk}|", chunks.len());
+    for (id, info) in chunks {
+        out.push_str(&format!(
+            "{id},{},{},{},{},{};",
+            info.base_row_id,
+            info.row_count,
+            info.index_size,
+            info.term_count,
+            hex(&info.base_name)
+        ));
+    }
+    out
+}
+
+/// A decoded [`index_coverage_key`] record: how many chunks it lists, the
+/// highest id among them, and the chunks themselves.
+///
+/// The first two are what the reader compares against the chunk id keys, so
+/// they travel with the chunks rather than being recomputed from them - a digest
+/// that was truncated or written for another segment would otherwise look
+/// self-consistent.
+pub type CoverageDigest = (usize, u64, Vec<(u64, ChunkInfo)>);
+
+/// [`encode_index_coverage`]'s inverse, with the staleness check the digest
+/// exists for: `chunks` and `max_chunk` must match the chunk ids the records
+/// themselves list.
+fn decode_index_coverage(text: &str) -> Option<CoverageDigest> {
+    let mut parts = text.splitn(4, '|');
+    if parts.next()? != "v1" {
+        return None;
+    }
+    let count: usize = parts.next()?.parse().ok()?;
+    let max_chunk: u64 = parts.next()?.parse().ok()?;
+    let body = parts.next()?;
+    let mut chunks = Vec::with_capacity(count);
+    for entry in body.split(';').filter(|entry| !entry.is_empty()) {
+        let mut fields = entry.splitn(6, ',');
+        let id: u64 = fields.next()?.parse().ok()?;
+        let base_row_id: u64 = fields.next()?.parse().ok()?;
+        let row_count: u64 = fields.next()?.parse().ok()?;
+        let index_size: u64 = fields.next()?.parse().ok()?;
+        let term_count: u64 = fields.next()?.parse().ok()?;
+        let base_name = unhex(fields.next()?)?;
+        chunks.push((
+            id,
+            ChunkInfo {
+                base_name,
+                base_row_id,
+                row_count,
+                term_count,
+                index_size,
+            },
+        ));
+    }
+    if chunks.len() != count {
+        return None;
+    }
+    Some((count, max_chunk, chunks))
+}
+
+/// Lower-case hex, so a name cannot collide with the digest's delimiters.
+fn hex(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() * 2);
+    for byte in text.as_bytes() {
+        out.push_str(&format!("{byte:02x}"));
+    }
+    out
+}
+
+/// [`hex`]'s inverse; rejects an odd length or a non-hex digit rather than
+/// guessing what the record meant.
+fn unhex(text: &str) -> Option<String> {
+    if text.len() % 2 != 0 {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    for pair in bytes.chunks(2) {
+        let digit = |b: u8| -> Option<u8> {
+            match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            }
+        };
+        out.push(digit(pair[0])? << 4 | digit(pair[1])?);
+    }
+    String::from_utf8(out).ok()
 }
 
 /// One `idx_chunk|…|chunk_info` record, i.e. `ChunkIndexMetaInfo`
@@ -3044,6 +3230,74 @@ pub fn read_index_chunks(
     Ok(out)
 }
 
+/// [`read_index_chunks`] through the [`index_coverage_key`] digest, or `None`
+/// when the digest is absent or stale.
+///
+/// Same shape, same guarantees: the caller cannot tell which route answered.
+/// What it saves is the per-chunk `chunk_info` get and its JSON parse - a
+/// thousand chunks cost a thousand gets in [`read_index_chunks`] and one get per
+/// segment here. It still scans each segment's chunk ids, because that scan is
+/// the proof the digest is current: chunk ids are never reused, so a removal
+/// lowers the count and an append raises the highest id, and either mismatch
+/// sends the caller back to the records.
+///
+/// **`None` is not an error.** A directory the reference wrote has no digest at
+/// all, and a `Cleanup` drops one whenever it removes a chunk - the fallback
+/// exists so that "cheap" never becomes "wrong".
+pub fn read_index_coverage(
+    store: &dyn MetaStore,
+    db_id: &str,
+    table_id: &str,
+    index_id: &str,
+) -> Result<Option<Vec<SegmentIndex>>> {
+    let prefix = format!("idx_seg|{db_id}|{table_id}|{index_id}|");
+    let mut segment_ids: Vec<u32> = Vec::new();
+    for (key, _) in store.scan_prefix(prefix.as_bytes())? {
+        let text = String::from_utf8_lossy(&key).to_string();
+        if let Some(suffix) = text.strip_prefix(&prefix) {
+            if let Ok(id) = suffix.parse::<u32>() {
+                segment_ids.push(id);
+            }
+        }
+    }
+    if segment_ids.is_empty() {
+        // No segment index, so nothing is published and the records agree: an
+        // empty list is the honest answer, not a missing digest.
+        return Ok(Some(Vec::new()));
+    }
+    segment_ids.sort_unstable();
+    let mut out = Vec::with_capacity(segment_ids.len());
+    for segment_id in segment_ids {
+        let chunk_prefix = key::catalog_index_chunk_prefix(db_id, table_id, index_id, segment_id);
+        let mut chunk_ids: Vec<u64> = Vec::new();
+        for (key, _) in store.scan_prefix(chunk_prefix.as_bytes())? {
+            let text = String::from_utf8_lossy(&key).to_string();
+            if let Some(suffix) = text.strip_prefix(&chunk_prefix) {
+                if let Ok(id) = suffix.parse::<u64>() {
+                    chunk_ids.push(id);
+                }
+            }
+        }
+        let Some(text) =
+            store.get(index_coverage_key(db_id, table_id, index_id, segment_id).as_bytes())?
+        else {
+            return Ok(None);
+        };
+        let Ok(text) = std::str::from_utf8(&text) else {
+            return Ok(None);
+        };
+        let Some((count, max_chunk, chunks)) = decode_index_coverage(text) else {
+            return Ok(None);
+        };
+        let highest = chunk_ids.iter().copied().max().unwrap_or(0);
+        if chunk_ids.is_empty() || count != chunk_ids.len() || max_chunk != highest {
+            return Ok(None);
+        }
+        out.push((segment_id, chunks));
+    }
+    Ok(Some(out))
+}
+
 /// `drop|idx_chunk|{db}|{tbl}|{idx}|{seg}|{chunk}` (`KeyEncode::DropChunkIndexKey`,
 /// `kv_code_impl.cpp:287`): the marker a commit writes for each chunk an
 /// optimize superseded. `Cleanup` deletes the chunk file and only then the
@@ -3085,6 +3339,13 @@ pub fn deprecate_index_chunks(
 ) -> Result<usize> {
     let value = ts.to_string();
     let mut written = 0usize;
+    // The digest no longer matches the records: drop it rather than rewrite it.
+    // Rewriting would mean reading every surviving `chunk_info` here, and the
+    // next publish recomputes it from the chunks it writes anyway. Absent is the
+    // state a reader already handles - it falls back to the records.
+    if !chunk_ids.is_empty() {
+        store.delete(index_coverage_key(db_id, table_id, index_id, segment_id).as_bytes())?;
+    }
     for chunk_id in chunk_ids {
         store.put(
             drop_index_chunk_key(db_id, table_id, index_id, segment_id, u64::from(*chunk_id))
@@ -3153,6 +3414,11 @@ pub fn reclaim_index_chunks(
     chunk_ids: &[u64],
 ) -> Result<usize> {
     let mut reclaimed = 0usize;
+    // Same as `deprecate_index_chunks`: the records this drops are the ones the
+    // digest counted, so it can only be dropped too.
+    if !chunk_ids.is_empty() {
+        store.delete(index_coverage_key(db_id, table_id, index_id, segment_id).as_bytes())?;
+    }
     for chunk_id in chunk_ids {
         store.delete(
             drop_index_chunk_key(db_id, table_id, index_id, segment_id, *chunk_id).as_bytes(),
@@ -3758,6 +4024,107 @@ mod tests {
         assert_eq!(meta.table, "default_db.t");
         assert_eq!(meta.column, "sqrt(c1)");
         assert_eq!(meta.index_type, "SECONDARY");
+    }
+
+    /// The coverage digest answers what the chunk records answer, and refuses to
+    /// answer when it might be stale.
+    ///
+    /// A restart's `RecoverMemIndex` asks one question of a segment - which
+    /// offset ranges its chunks cover - and used to pay a `chunk_info` get plus a
+    /// JSON parse per chunk for it. The digest is one record per segment, written
+    /// by the same paths that write the records, and **provably** current: chunk
+    /// ids are never reused, so a removal lowers the count and an append raises
+    /// the highest id. Either mismatch has to send the reader back to the
+    /// records: a digest that outlived a chunk file would make an index look
+    /// complete while the rows it names are unreadable
+    /// (`docs/checkpoint.md` §7.4).
+    #[test]
+    fn the_coverage_digest_matches_the_chunk_records() {
+        let out = tempfile::tempdir().unwrap();
+        let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(out.path()).unwrap());
+        let set = SegmentSet {
+            db_id: "1".into(),
+            table_id: "0".into(),
+            segments: Vec::new(),
+        };
+        let chunk = |id: u32, base_row_id: u64, row_count: u64, base_name: &str| IndexChunk {
+            chunk_id: id,
+            base_name: base_name.to_string(),
+            base_row_id,
+            row_count,
+            term_count: 0,
+            index_size: 4096,
+            commit_ts: 7,
+        };
+        // Two chunks of one segment, plus one with a `base_name` that carries the
+        // digest's own separators (a full-text chunk names its files after it).
+        let index = IndexSegment {
+            index_id: 1,
+            segment_id: 0,
+            chunks: vec![chunk(0, 0, 100, ""), chunk(1, 100, 50, "ft,name;0")],
+        };
+        write_index_segments(store.as_ref(), &set, std::slice::from_ref(&index)).unwrap();
+
+        let records = read_index_chunks(store.as_ref(), "1", "0", "1").unwrap();
+        let digest = read_index_coverage(store.as_ref(), "1", "0", "1")
+            .unwrap()
+            .expect("a publish writes the digest");
+        assert_eq!(digest, records, "the digest answers what the records do");
+
+        // A seal extends it in place: the chunk it wrote joins the same segment.
+        append_index_chunk(store.as_ref(), &set, &index, &chunk(2, 150, 10, "")).unwrap();
+        let digest = read_index_coverage(store.as_ref(), "1", "0", "1")
+            .unwrap()
+            .expect("the seal kept the digest");
+        assert_eq!(
+            digest,
+            read_index_chunks(store.as_ref(), "1", "0", "1").unwrap()
+        );
+        assert_eq!(digest[0].1.len(), 3, "the seal joined the digest");
+
+        // A digest that disagrees with the chunk ids is not coverage: this one
+        // claims a single chunk while two are listed, the shape a `Cleanup` that
+        // dropped a record leaves behind.
+        let stale = encode_index_coverage(&[(0, ChunkInfo::default())]);
+        store
+            .put(
+                index_coverage_key("1", "0", "1", 0).as_bytes(),
+                stale.as_bytes(),
+            )
+            .unwrap();
+        assert!(
+            read_index_coverage(store.as_ref(), "1", "0", "1")
+                .unwrap()
+                .is_none(),
+            "a digest that disagrees with the chunk ids must not be trusted"
+        );
+
+        // And a digest whose count matches but whose highest id is behind is
+        // refused too - that is the shape an append the digest missed leaves.
+        let behind = "v1|3|1|0,0,100,4096,0,0:;1,100,50,4096,0,0:;2,150,10,4096,0,0:;";
+        store
+            .put(
+                index_coverage_key("1", "0", "1", 0).as_bytes(),
+                behind.as_bytes(),
+            )
+            .unwrap();
+        assert!(read_index_coverage(store.as_ref(), "1", "0", "1")
+            .unwrap()
+            .is_none());
+
+        // A cleanup drops the digest rather than rewriting it, so the reader
+        // falls back instead of reading a stale one.
+        write_index_segments(store.as_ref(), &set, std::slice::from_ref(&index)).unwrap();
+        assert!(read_index_coverage(store.as_ref(), "1", "0", "1")
+            .unwrap()
+            .is_some());
+        deprecate_index_chunks(store.as_ref(), "1", "0", "1", 0, &[2], 9).unwrap();
+        assert!(
+            read_index_coverage(store.as_ref(), "1", "0", "1")
+                .unwrap()
+                .is_none(),
+            "removing a chunk invalidates the digest"
+        );
     }
 
     #[test]

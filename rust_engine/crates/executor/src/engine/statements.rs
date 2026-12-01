@@ -634,13 +634,19 @@ impl Engine {
         };
         let applied = engine.txn.applied_ts().await?;
         mark("applied_ts");
+        // What the recovery actually did, reported once below. A restart used to
+        // log nothing about it: `INFINITY_PROFILE_OPEN` timed the phases, but the
+        // numbers - how many commands, how many rows, how many segments - were
+        // nowhere, so "the row count is wrong after a kill -9" could only be
+        // investigated by reproducing it.
+        let mut replayed_commands = 0usize;
         if wal_enabled {
             // The async replay: a replayed restore awaits the DDL turn and an
             // index publish awaits its chunk write, so the loop is a future.
             // The handler borrows `engine` immutably while `replay_commands`
             // borrows `engine.txn` - two disjoint immutable borrows, which is
             // why this needs no clone of the engine.
-            engine
+            replayed_commands = engine
                 .txn
                 .replay_commands(applied, async |cmd: &storage::WalCmd, ts| {
                     crate::wal_bridge::replay_async(&engine, cmd, ts).await
@@ -663,6 +669,8 @@ impl Engine {
         // after. A record above `applied` (the newest checkpoint frame) still
         // has KV work to do; a record above its table's floor still has to reach
         // a block.
+        let mut restored_rows = 0usize;
+        let mut restored_deletes = 0usize;
         if wal_enabled {
             let mut replayed_appends = Vec::new();
             let mut replayed_deletes = Vec::new();
@@ -675,9 +683,16 @@ impl Engine {
                     &mut replayed_deletes,
                 )
                 .await?;
+            restored_rows = replayed_appends.iter().map(|a| a.rows.len()).sum();
+            restored_deletes = replayed_deletes.iter().map(|d| d.row_ids.len()).sum();
             engine.apply_replayed_rows(replayed_appends, replayed_deletes)?;
         }
         mark("recover_into");
+        // The floor map carries one entry per table plus the `""` global, which
+        // is a fallback and not a table.
+        let floor_tables = floors.len() - usize::from(floors.contains_key(""));
+        let mut mapped_tables = 0usize;
+        let mut mapped_segments = 0usize;
         engine.rebuild_indexes()?;
         mark("rebuild_indexes");
         // `MetaTableObject::RestoreTableCache`: the allocator has no memory of
@@ -712,8 +727,26 @@ impl Engine {
                 entry.row_counter = Some(((next >> 32) as u32, (next & 0xffff_ffff) as u32, false));
             }
             entry.write_batches = entry.segments.len();
+            mapped_tables += 1;
+            mapped_segments += entry.segments.len();
         }
         mark("segment_map");
+        // The one line a restart should have: what it took from the WAL, what it
+        // put back, and how much of the catalog it had to map to do it.
+        //
+        // Gated on the replay having done **something**: an open on an empty
+        // directory, or on one a clean shutdown left checkpointed, has nothing to
+        // report and stays silent - the same rule the per-index lines in
+        // `recover_mem_index` follow.
+        if replayed_commands > 0 || restored_rows > 0 || restored_deletes > 0 {
+            eprintln!(
+                "info: recovery: replayed {replayed_commands} WAL command(s) above ts {applied}, \
+                 restored {restored_rows} row(s) and {restored_deletes} delete(s) over \
+                 {floor_tables} table floor(s); {mapped_tables} table(s) / {mapped_segments} \
+                 segment(s) mapped, {:?} so far",
+                open_start.elapsed()
+            );
+        }
         // `Storage::Init` finishes with two write transactions: the startup
         // checkpoint and (on a directory that has no system timestamp yet) the
         // creation of `default_db`. Both spend a timestamp, and a directory the
