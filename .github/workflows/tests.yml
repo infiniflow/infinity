@@ -12,7 +12,10 @@ on:
   # — pull_request_target workflows use the workflow files from the default branch, and secrets are available.
   # — pull_request workflows use the workflow files from the pull request branch, and secrets are unavailable.
   pull_request:
-    types: [ synchronize, ready_for_review ]
+    # `opened` is required: a pull request created as non-draft with no later
+    # push never produced `synchronize`, and `ready_for_review` only fires on a
+    # draft transition - so such a PR ran no CI at all.
+    types: [ opened, reopened, synchronize, ready_for_review ]
     paths-ignore:
       - 'docs/**'
       - '*.md'
@@ -42,6 +45,9 @@ jobs:
     permissions:
       contents: read
       actions: write
+      # `checks: read` is what the compare step needs to ask whether the pull
+      # request's own run finished green before skipping the matrix.
+      checks: read
       pull-requests: read
     outputs:
       skip: ${{ steps.compare.outputs.skip }}
@@ -69,9 +75,30 @@ jobs:
             HEAD_SHA=$(git rev-parse HEAD^{tree})
             echo "PR #${PR_NUMBER} merge commit content hash: ${PR_SHA}"
             echo "Pushed workspace content hash: ${HEAD_SHA}"
-            if [[ -n "${MERGE_COMMIT}" && -n "${PR_SHA}" && "${HEAD_SHA}" == "${PR_SHA}" ]]; then
+            # Content equality alone is not enough: the same tree can be pushed
+            # for a pull request whose checks never finished, or failed after
+            # the last push. Skipping then would be a run that never happened.
+            # Require that the PR's own run on that commit finished green.
+            CHECKS=$(gh api "repos/${GITHUB_REPOSITORY}/commits/${MERGE_COMMIT}/check-runs?per_page=100" \
+              --jq '[.check_runs[] | select(.conclusion != null) | {name: .name, conclusion: .conclusion}]' 2>/dev/null || true)
+            echo "PR checks: ${CHECKS}"
+            PR_GREEN=false
+            if [[ -n "${CHECKS}" && "${CHECKS}" != "[]" ]]; then
+              if echo "${CHECKS}" | jq -e '
+                  length > 0
+                  and any(.[]; .conclusion == "success")
+                  and all(.[]; .conclusion == "success"
+                              or .conclusion == "neutral"
+                              or .conclusion == "skipped")
+                ' > /dev/null; then
+                PR_GREEN=true
+              fi
+            fi
+            if [[ -n "${MERGE_COMMIT}" && -n "${PR_SHA}" && "${HEAD_SHA}" == "${PR_SHA}" && "${PR_GREEN}" == "true" ]]; then
               echo "skip=true" >> "$GITHUB_OUTPUT"
-              echo "::notice::Skipping the run: this push has the same tree as PR #${PR_NUMBER}."
+              echo "::notice::Skipping the run: this push has the same tree as PR #${PR_NUMBER}, whose checks are green."
+            else
+              echo "::notice::Not skipping: tree match=${HEAD_SHA}==${PR_SHA}, PR checks green=${PR_GREEN}."
             fi
           fi
 
@@ -2760,6 +2787,87 @@ jobs:
           echo "8 50" | ./cmake-build-reldeb/benchmark/local_infinity/knn_query_benchmark sift 200 false ${PWD}/test/data ${PWD}/db_tmp db_tmp/infinity_conf.toml | tee benchmark_sift_8_threads.log
           ./tools/ci_tools/check_benchmark_result.py ${RUNNER_WORKSPACE_PREFIX}/benchmark/golden_benchmark_sift_1_thread.log benchmark_sift_1_thread.log
           ./tools/ci_tools/check_benchmark_result.py ${RUNNER_WORKSPACE_PREFIX}/benchmark/golden_benchmark_sift_8_threads.log benchmark_sift_8_threads.log
+
+  # ============================================
+  # Aggregate check
+  # ============================================
+  tests:
+    # `.github/mergify.yml` gates the queue on `check-success=tests`, and a
+    # `check-success` condition matches a **check run name**, which GitHub
+    # derives from the job's `name:` - not from the workflow. `tests` was the
+    # workflow name and no job carried it, so the rule could never fire. This
+    # job publishes that name and fails whenever any job it needs failed, was
+    # cancelled, or was skipped for a reason other than the duplicate-tree gate.
+    name: tests
+    needs:
+      - duplicate_gate
+      - code_static_check
+      - debug_amd64_build
+      - debug_amd64_unit_test
+      - debug_amd64_sqllogical_test
+      - debug_amd64_restart_test
+      - debug_amd64_pysdk_test
+      - debug_amd64_go_test
+      - debug_amd64_http_test
+      - debug_amd64_pysdk_parallel_test
+      - release_amd64_build
+      - release_amd64_unit_test
+      - release_amd64_sqllogical_test
+      - release_amd64_restart_test
+      - release_amd64_go_test
+      - release_amd64_http_test
+      - release_amd64_minio_pysdk_test
+      - release_amd64_minio_parallel_test
+      - debug_arm64_build
+      - debug_arm64_unit_test
+      - debug_arm64_sqllogical_test
+      - debug_arm64_restart_test
+      - debug_arm64_pysdk_test
+      - debug_arm64_go_test
+      - debug_arm64_http_test
+      - debug_arm64_pysdk_parallel_test
+      - release_arm64_build
+      - release_arm64_unit_test
+      - release_arm64_sqllogical_test
+      - release_arm64_restart_test
+      - release_arm64_go_test
+      - release_arm64_http_test
+      - release_arm64_minio_pysdk_test
+      - release_arm64_minio_parallel_test
+    if: always()
+    runs-on: ubuntu-slim
+    steps:
+      - name: Every required job must have succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+          SKIPPED_BY_GATE: ${{ needs.duplicate_gate.outputs.skip }}
+          IS_DRAFT: ${{ github.event_name == 'pull_request' && github.event.pull_request.draft }}
+        run: |
+          echo "${NEEDS}"
+          # The duplicate-tree gate legitimately skips the whole matrix: the
+          # content was already validated by the PR's own run. Every other
+          # skip, cancellation or failure is a red check.
+          if [[ "${SKIPPED_BY_GATE}" == "true" ]]; then
+            echo "Skipped by duplicate_gate: the tree was validated on the pull request."
+            exit 0
+          fi
+          # A draft pull request skips every job by design; a red aggregate
+          # there would report the draft state as a failure.
+          if [[ "${IS_DRAFT}" == "true" ]]; then
+            echo "Draft pull request: the matrix is intentionally skipped."
+            exit 0
+          fi
+          FAILED=$(printf '%s' "${NEEDS}" | jq -r '
+            to_entries[]
+            | select(.key != "duplicate_gate")
+            | select(.value.result != "success")
+            | "\(.key): \(.value.result)"')
+          if [[ -n "${FAILED}" ]]; then
+            echo "::error::Required jobs did not succeed:"
+            echo "${FAILED}"
+            exit 1
+          fi
+          echo "All required jobs succeeded."
 
   # ============================================
   # Final cleanup job
