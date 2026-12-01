@@ -8868,8 +8868,13 @@ impl Engine {
                         // the same per-family suffix rules (including the
                         // `strtol` prefix of `ngram-<n>`).
                         let a = v.trim().trim_matches(|c| c == '\'' || c == '"');
-                        if !analyzer::is_constructible_analyzer_name(a) {
-                            return Err(Error::Invalid(analyzer::unsupported_analyzer_message(a)));
+                        if let Err(error) = analyzer::parse_analyzer_name(a) {
+                            return Err(match error {
+                                analyzer::AnalyzerNameError::NotFound(why) => Error::Invalid(why),
+                                analyzer::AnalyzerNameError::Invalid(why) => {
+                                    Error::InvalidAnalyzerName(why)
+                                }
+                            });
                         }
                     }
                 }

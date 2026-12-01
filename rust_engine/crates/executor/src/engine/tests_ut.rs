@@ -14600,6 +14600,47 @@ mod tests {
         assert_eq!(out, vec![vec!["quick brown fox".to_string()]]);
     }
 
+    /// `CREATE INDEX` refuses a bad analyzer name with the code of
+    /// `AnalyzerPool::GetAnalyzer`: 3077 for an unknown family, 3079 and the
+    /// reference's message for a malformed suffix.
+    #[tokio::test]
+    async fn create_index_refuses_an_analyzer_name_with_the_reference_code() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE an (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        for (name, code, text) in [
+            ("nosuch", 3077, None),
+            ("RAG", 3077, None),
+            ("ngram", 3079, Some("NGRAM-number, but it is ngram.")),
+            (
+                "ngram-0",
+                3079,
+                Some("NGRAM-number, number > 0, but it is ngram-0."),
+            ),
+            (
+                "sparsegram-5-2",
+                3079,
+                Some("SPARSEGRAM[-min[-max]][-fold], but it is sparsegram-5-2."),
+            ),
+        ] {
+            let error = e
+                .execute(&format!(
+                    "CREATE INDEX an_idx ON an (body) USING FULLTEXT WITH (analyzer='{name}')"
+                ))
+                .await
+                .err()
+                .unwrap_or_else(|| panic!("{name} must be refused"));
+            assert_eq!(error.status_code(), code, "{name}");
+            if let Some(text) = text {
+                assert_eq!(error.to_string(), text, "{name}");
+            }
+        }
+    }
+
     /// A RAG load failure reaches the client as `RAGAnalyzer::Load` words it:
     /// 3079 with the bare path of a missing resource, or with the reference's
     /// text for a resource that did not load. A poisoned pool is not an

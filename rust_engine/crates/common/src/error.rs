@@ -78,6 +78,12 @@ pub enum Error {
     #[error("{0}")]
     InvalidNodeRole(String),
 
+    /// C++ `Status::InvalidAnalyzerName` (3079): an analyzer family with a
+    /// malformed suffix, such as `ngram-0`. It keeps the bare message
+    /// (`status_impl.cpp:445`), so `Display` does too.
+    #[error("{0}")]
+    InvalidAnalyzerName(String),
+
     /// C++ `Status::InvalidAnalyzerFile`, which `RAGAnalyzer::Load` returns
     /// when a resource file cannot be loaded. The reference builds it with
     /// `kInvalidAnalyzerName` (3079), not `kInvalidAnalyzerFile` (3080), and
@@ -235,9 +241,9 @@ impl Error {
                 3076
             }
             Error::Invalid(_) => 3014,
-            // 3079 INVALID_ANALYZER_NAME, the code the reference's
-            // `Status::InvalidAnalyzerFile` carries.
-            Error::InvalidAnalyzerFile(_) => 3079,
+            // 3079 INVALID_ANALYZER_NAME, which the reference's
+            // `Status::InvalidAnalyzerFile` carries too.
+            Error::InvalidAnalyzerName(_) | Error::InvalidAnalyzerFile(_) => 3079,
             // 3013 SYNTAX_ERROR.
             Error::Syntax(_) => 3013,
             // 3016 DUPLICATE_DATABASE_NAME.
