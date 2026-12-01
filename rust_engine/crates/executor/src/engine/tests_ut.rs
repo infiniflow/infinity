@@ -4528,6 +4528,7 @@ mod tests {
         let (_columns, rows) = e
             .run_plan(
                 plan,
+                &Default::default(),
                 None,
                 None,
                 Some(vec!["a".to_string(), "b".to_string()]),
@@ -4574,7 +4575,17 @@ mod tests {
         };
         let (columns, rows) = e
             .run_plan(
-                plan, None, None, None, None, false, false, None, false, None,
+                plan,
+                &Default::default(),
+                None,
+                None,
+                None,
+                None,
+                false,
+                false,
+                None,
+                false,
+                None,
             )
             .await
             .unwrap();
@@ -22363,15 +22374,8 @@ mod tests {
         assert_eq!(count("SELECT a FROM bool_t WHERE NULL OR a = 1;").await, 1);
     }
 
-    /// `FROM a, b` must not silently answer from `a` alone.
-    ///
-    /// The parser recorded the extra tables in `cross_tables` and the executor
-    /// destructured them away with `..`, so `SELECT count(*) FROM a, b` returned
-    /// `a`'s row count and `FROM a, no_such_table` did not even report the
-    /// missing table. The reference builds a cross product; until this engine
-    /// does, the statement is rejected rather than answered differently.
     #[tokio::test]
-    async fn a_comma_join_is_rejected_instead_of_dropping_a_table() {
+    async fn comma_joins_bind_and_scan_every_table() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
@@ -22385,19 +22389,39 @@ mod tests {
             .await
             .unwrap();
 
-        for sql in [
-            "SELECT count(*) FROM cj_a, cj_b;",
-            "SELECT * FROM cj_a, cj_b;",
-        ] {
-            let err = e
-                .execute(sql)
-                .await
-                .expect_err("a comma join must not be answered from one table");
-            assert!(
-                err.to_string().contains("cross join"),
-                "{sql}: unexpected error {err}"
-            );
-        }
+        assert_eq!(rows(&e, "SELECT count(*) FROM cj_a, cj_b;").await, [["6"]]);
+        assert_eq!(
+            rows(
+                &e,
+                "SELECT cj_b.y, cj_a.x FROM cj_a, cj_b WHERE cj_a.x = 2 ORDER BY cj_b.y;"
+            )
+            .await,
+            [["10", "2"], ["20", "2"]]
+        );
+        e.execute("CREATE TABLE cj_c (z INT);").await.unwrap();
+        assert_eq!(
+            rows(&e, "SELECT count(*) FROM cj_a, cj_b, cj_c;").await,
+            [["0"]]
+        );
+        e.execute("INSERT INTO cj_c VALUES (7), (8);")
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT count(*) FROM cj_a, cj_b, cj_c;").await,
+            [["12"]]
+        );
+        assert!(e
+            .execute("SELECT * FROM cj_a, no_such_table;")
+            .await
+            .is_err());
+        assert_eq!(
+            rows(
+                &e,
+                "WITH d AS (SELECT y FROM cj_b) SELECT d.y FROM cj_a, d ORDER BY d.y LIMIT 2;"
+            )
+            .await,
+            [["10"], ["10"]]
+        );
     }
 
     /// `SELECT count(*)` must count a derived table or a CTE, and must report a

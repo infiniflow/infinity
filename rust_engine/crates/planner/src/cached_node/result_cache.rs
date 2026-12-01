@@ -118,6 +118,7 @@ impl ResultCache for SharedCache {
 
 fn node_key(plan: &LogicalPlan) -> String {
     match plan {
+        LogicalPlan::CrossProduct { tables } => format!("cross({tables:?})"),
         LogicalPlan::Values { columns, rows } => {
             // The rows are part of the node identity: two constant relations
             // with the same schema still produce different results.
@@ -229,9 +230,10 @@ impl ResultCacheGetter {
 
 fn rewrite_children(plan: LogicalPlan, cache: &dyn ResultCache, begin_ts: u64) -> LogicalPlan {
     match plan {
-        LogicalPlan::Scan { .. } | LogicalPlan::IndexScan { .. } | LogicalPlan::Values { .. } => {
-            plan
-        }
+        LogicalPlan::Scan { .. }
+        | LogicalPlan::IndexScan { .. }
+        | LogicalPlan::Values { .. }
+        | LogicalPlan::CrossProduct { .. } => plan,
         LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
             input: Box::new(ResultCacheGetter::rewrite(*input, cache, begin_ts)),
             predicate,

@@ -2631,10 +2631,12 @@ pub fn add_filter_above_scan(plan: LogicalPlan, predicate: Expr) -> LogicalPlan 
             input: Box::new(add_filter_above_scan(*input, predicate)),
             n,
         },
-        other @ LogicalPlan::Join { .. } => LogicalPlan::Filter {
-            input: Box::new(other),
-            predicate,
-        },
+        other @ (LogicalPlan::Join { .. } | LogicalPlan::CrossProduct { .. }) => {
+            LogicalPlan::Filter {
+                input: Box::new(other),
+                predicate,
+            }
+        }
     }
 }
 

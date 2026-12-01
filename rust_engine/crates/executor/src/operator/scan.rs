@@ -214,9 +214,41 @@ pub enum SourceSpec {
         columns: Vec<String>,
         rows: Vec<Vec<Value>>,
     },
+    CrossProduct {
+        columns: Vec<String>,
+        factors: Vec<Vec<Vec<Value>>>,
+    },
     Table(Box<TableScan>),
     Join(Box<JoinScan>),
 }
+
+/// Advance the last input fastest. Only the input relations and one output row
+/// are resident, even when a LIMIT stops a many-table product early.
+fn product_rows(factors: Vec<Vec<Vec<Value>>>) -> impl Iterator<Item = Vec<Value>> {
+    let mut positions = vec![0; factors.len()];
+    let mut done = factors.is_empty() || factors.iter().any(Vec::is_empty);
+    std::iter::from_fn(move || {
+        if done {
+            return None;
+        }
+        let row = factors
+            .iter()
+            .zip(&positions)
+            .flat_map(|(rows, &i): (_, &usize)| rows[i].iter().cloned())
+            .collect();
+        for (position, rows) in positions.iter_mut().zip(&factors).rev() {
+            *position += 1;
+            if *position < rows.len() {
+                return Some(row);
+            }
+            *position = 0;
+        }
+        done = true;
+        Some(row)
+    })
+}
+
+type SourceRows = Box<dyn Iterator<Item = Vec<Value>> + Send>;
 
 /// The source operator of one fragment.
 pub struct PhysicalSource<'a> {
@@ -224,7 +256,7 @@ pub struct PhysicalSource<'a> {
     spec: SourceSpec,
     columns: Vec<String>,
     /// Rows still to hand out; filled by the first pull.
-    rows: Option<std::vec::IntoIter<Vec<Value>>>,
+    rows: Option<std::iter::Peekable<SourceRows>>,
     batch: usize,
     /// The predicate cannot match anything, so the source yields no row.
     unmatchable: bool,
@@ -233,7 +265,9 @@ pub struct PhysicalSource<'a> {
 impl<'a> PhysicalSource<'a> {
     pub fn new(engine: &'a Engine, spec: SourceSpec, batch: usize) -> Self {
         let columns = match &spec {
-            SourceSpec::Values { columns, .. } => columns.clone(),
+            SourceSpec::Values { columns, .. } | SourceSpec::CrossProduct { columns, .. } => {
+                columns.clone()
+            }
             SourceSpec::Table(scan) => scan.columns.clone(),
             SourceSpec::Join(join) => join.columns.clone(),
         };
@@ -258,9 +292,15 @@ impl<'a> PhysicalSource<'a> {
         &self.columns
     }
 
-    async fn materialise(&mut self) -> Result<Vec<Vec<Value>>> {
+    async fn materialise(&mut self) -> Result<SourceRows> {
+        if self.unmatchable {
+            return Ok(Box::new(std::iter::empty()));
+        }
         let rows = match &mut self.spec {
             SourceSpec::Values { rows, .. } => std::mem::take(rows),
+            SourceSpec::CrossProduct { factors, .. } => {
+                return Ok(Box::new(product_rows(std::mem::take(factors))))
+            }
             SourceSpec::Table(scan) => scan.rows(self.engine).await?,
             SourceSpec::Join(join) => {
                 let lrows = match join.left_rows.take() {
@@ -294,14 +334,11 @@ impl<'a> PhysicalSource<'a> {
                 )
             }
         };
-        if self.unmatchable {
-            return Ok(Vec::new());
-        }
-        Ok(rows)
+        Ok(Box::new(rows.into_iter()))
     }
 }
 
-fn schema_subset(schema: &[String], columns: &[String]) -> Option<Vec<usize>> {
+pub(crate) fn schema_subset(schema: &[String], columns: &[String]) -> Option<Vec<usize>> {
     let mut wanted: Vec<usize> = columns
         .iter()
         .map(|c| schema.iter().position(|s| s == c))
@@ -323,9 +360,9 @@ impl ChunkSource for PhysicalSource<'_> {
         Box::pin(async move {
             state.data_blocks = Vec::new();
             if self.rows.is_none() {
-                let rows = self.materialise().await?;
-                state.empty_source = rows.is_empty();
-                self.rows = Some(rows.into_iter());
+                let mut rows = self.materialise().await?.peekable();
+                state.empty_source = rows.peek().is_none();
+                self.rows = Some(rows);
             }
             let width = self.columns.len();
             let mut chunk = DataChunk::with_capacity(width, self.batch);
@@ -344,8 +381,8 @@ impl ChunkSource for PhysicalSource<'_> {
             }
             let exhausted = self
                 .rows
-                .as_ref()
-                .map(|rows| rows.as_slice().is_empty())
+                .as_mut()
+                .map(|rows| rows.peek().is_none())
                 .unwrap_or(true);
             if any {
                 chunk.finalize();

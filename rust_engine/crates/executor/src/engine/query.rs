@@ -1076,7 +1076,11 @@ impl Engine {
                 *new_name = q(new_name);
             }
             Statement::Select {
-                from, join, ctes, ..
+                from,
+                join,
+                ctes,
+                cross_tables,
+                ..
             } => {
                 let cte_names: Vec<String> =
                     ctes.iter().map(|c| c.alias.to_ascii_lowercase()).collect();
@@ -1096,6 +1100,16 @@ impl Engine {
                     // keyword and its trailing space.)
                     if !t.trim_start().to_ascii_uppercase().starts_with("SELECT ") && !is_cte(t) {
                         *t = q(t);
+                    }
+                }
+                for table in cross_tables {
+                    if !is_cte(table)
+                        && !table
+                            .trim_start()
+                            .to_ascii_uppercase()
+                            .starts_with("SELECT ")
+                    {
+                        *table = q(table);
                     }
                 }
                 if let Some(j) = join.as_mut() {
@@ -1813,6 +1827,46 @@ impl Engine {
                     Some(vec![format!("{inner:?}")])
                 } else {
                     match inner.as_ref() {
+                        Statement::Select {
+                            from: Some(first),
+                            cross_tables,
+                            items,
+                            join,
+                            where_pred,
+                            group_by,
+                            having,
+                            order_by,
+                            limit,
+                            offset,
+                            distinct,
+                            ..
+                        } if !cross_tables.is_empty() => {
+                            let tables = std::iter::once(first)
+                                .chain(cross_tables)
+                                .map(|name| Ok((name.clone(), self.table_schema(name)?)))
+                                .collect::<Result<Vec<_>>>()?;
+                            let plan = planner::plan_select(
+                                items,
+                                &tables,
+                                join.as_ref(),
+                                where_pred.as_ref(),
+                                group_by,
+                                having.as_deref(),
+                                order_by,
+                                *limit,
+                                *offset,
+                                *distinct,
+                            )?;
+                            let plan = if matches!(
+                                kind,
+                                parser::ExplainKind::UnOpt | parser::ExplainKind::Raw
+                            ) {
+                                plan
+                            } else {
+                                planner::optimize::Optimizer::with_default_rules().optimize(plan)?
+                            };
+                            Some(format!("{plan:#?}").lines().map(str::to_owned).collect())
+                        }
                         Statement::Select {
                             items,
                             from: Some(t),
@@ -2947,6 +3001,7 @@ impl Engine {
     pub(crate) async fn run_plan(
         &self,
         plan: LogicalPlan,
+        ctes: &std::collections::HashMap<String, (Vec<String>, Vec<Vec<Value>>)>,
         mut override_rows: Option<Vec<Vec<Value>>>,
         override_block: Option<Batch>,
         source_columns: Option<Vec<String>>,
@@ -3081,6 +3136,33 @@ impl Engine {
                         prune,
                     },
                 ))
+            }
+            crate::operator::lower::SourceKind::CrossProduct { columns, tables } => {
+                let mut factors = Vec::with_capacity(tables.len());
+                for (at, (table, kept)) in tables.into_iter().enumerate() {
+                    let factor = if at == 0 && override_rows.is_some() {
+                        crate::align_rows(
+                            override_rows.take().unwrap_or_default(),
+                            &kept,
+                            source_columns.as_deref().unwrap_or(&kept),
+                        )
+                    } else if let Some((schema, rows)) = ctes.get(&table) {
+                        crate::align_rows(rows.clone(), &kept, schema)
+                    } else {
+                        let schema = self.table_schema(&table)?;
+                        let wanted = crate::operator::scan::schema_subset(&schema, &kept);
+                        let rows = self
+                            .fetch_rows_pruned_wanted(&table, &[], wanted.as_deref())
+                            .await?;
+                        crate::align_rows(rows, &kept, &schema)
+                    };
+                    let empty = factor.is_empty();
+                    factors.push(factor);
+                    if empty {
+                        break;
+                    }
+                }
+                crate::operator::scan::SourceSpec::CrossProduct { columns, factors }
             }
             crate::operator::lower::SourceKind::Join {
                 columns,

@@ -719,6 +719,10 @@ mod tests {
             | LogicalPlan::Offset { input, .. }
             | LogicalPlan::Projection { input, .. }
             | LogicalPlan::Aggregate { input, .. } => scan_columns(input, table),
+            LogicalPlan::CrossProduct { tables } => tables
+                .iter()
+                .find(|(name, _)| name == table)
+                .map(|(_, cols)| cols.clone()),
             LogicalPlan::Values { .. } => None,
         }
     }

@@ -3101,18 +3101,7 @@ impl Engine {
             else {
                 return Err(Error::Invalid("run_select requires a SELECT".into()));
             };
-            // `FROM a, b` used to be dropped here: only `from` was planned, so
-            // the query silently answered from the first table (and
-            // `FROM a, no_such_table` did not even report the missing table).
-            // The reference builds a cross product; until this engine does,
-            // reject the statement instead of answering a different question.
-            if !cross_tables.is_empty() {
-                return Err(Error::Invalid(format!(
-                    "cross join in FROM ({}, {}) is not supported",
-                    from.clone().unwrap_or_default(),
-                    cross_tables.join(", ")
-                )));
-            }
+            let single_table = join.is_none() && cross_tables.is_empty();
             // A non-literal LIMIT/OFFSET is evaluated here, before the fast paths
             // below inspect the resolved values.
             let limit_value: Option<u64> = match (limit, limit_expr) {
@@ -3137,7 +3126,7 @@ impl Engine {
                     && !cte_scope.contains_key(&t.to_ascii_lowercase())
             });
             if countable
-                && join.is_none()
+                && single_table
                 && where_pred.is_none()
                 && group_by.is_empty()
                 && having.is_none()
@@ -3310,7 +3299,7 @@ impl Engine {
             // `FROM (SELECT …)`: run the subquery first and scan its result.
             // Its columns become a synthetic table so names resolve. A `FROM <cte>`
             // uses the rows materialised above the same way.
-            let from_derived: Option<String> = if derived.is_some() {
+            let from_derived: Option<String> = if derived.is_some() && cross_tables.is_empty() {
                 Some("__derived".to_string())
             } else {
                 from.clone()
@@ -3368,6 +3357,25 @@ impl Engine {
                 }
                 unnest_rows = Some(rows);
             }
+            for table in cross_tables {
+                let (name, columns) = if table
+                    .trim_start()
+                    .to_ascii_uppercase()
+                    .starts_with("SELECT ")
+                {
+                    let relation = self.derived_table(table).await?;
+                    let columns = relation.0.clone();
+                    cte_scope.insert(table.clone(), relation);
+                    (table.clone(), columns)
+                } else if let Some((name, (columns, _))) =
+                    cte_scope.get_key_value(&table.to_ascii_lowercase())
+                {
+                    (name.clone(), columns.clone())
+                } else {
+                    (table.clone(), self.table_schema(table)?)
+                };
+                tables.push((name, columns));
+            }
             if let Some(JoinClause { table, .. }) = join {
                 tables.push((table.clone(), self.table_schema(table)?));
             }
@@ -3406,7 +3414,7 @@ impl Engine {
             // width the hidden-value pass expects.
             if override_rows.is_none()
                 && dependent.is_none()
-                && join.is_none()
+                && single_table
                 && search.is_none()
                 && where_pred.is_none()
                 && group_by.is_empty()
@@ -3493,7 +3501,7 @@ impl Engine {
             // A full-text `threshold=` filter is answered by the index: the
             // score needs corpus statistics a row-local predicate cannot see,
             // so resolve the qualifying rows once and feed them down.
-            if !is_search && override_rows.is_none() && join.is_none() {
+            if !is_search && override_rows.is_none() && single_table {
                 if let (Some(t), Some(p)) = (from.as_ref(), where_pred.as_ref()) {
                     if let Some((col, query, packed)) = fulltext_index_call(p) {
                         let (opts, hint) = packed.split_once('\u{1}').unwrap_or((&packed, ""));
@@ -3590,7 +3598,7 @@ impl Engine {
             }
             // index scan: an equality predicate on an indexed single-table
             // column fetches only the matching rows.
-            if !is_search && override_rows.is_none() && join.is_none() {
+            if !is_search && override_rows.is_none() && single_table {
                 if let (Some(t), Some(pred)) = (from.as_ref(), where_pred.as_ref()) {
                     if let Some((col, CmpOp::Eq, val)) = pred.as_column_literal() {
                         if let Some(ids) = self.index_lookup(t, col, val) {
@@ -3625,7 +3633,7 @@ impl Engine {
             // instead of the empty one `FastRoughFilterRule::default()` carries.
             let mut scan_catalog: Option<planner::index_scan::IndexCatalog> = None;
             let scan_source = plan_scan_of(&plan);
-            if join.is_none() && override_rows.is_none() {
+            if single_table && override_rows.is_none() {
                 if let (Some(t), Some((_, scan_columns))) = (from.as_ref(), scan_source.as_ref()) {
                     let mut catalog = self.index_catalog(t, scan_columns);
                     // The analyzed form of every `filter_fulltext` query, so the
@@ -3679,7 +3687,7 @@ impl Engine {
             // whole table. This has to run after `IndexScanBuilder` (the candidate
             // only exists from here on) and before `run_plan`; `=` never gets here
             // (see `index_scan_range_rows`).
-            if !is_search && override_rows.is_none() && join.is_none() {
+            if !is_search && override_rows.is_none() && single_table {
                 if let (Some(t), Some((_, scan_columns)), Some(candidate)) =
                     (from.as_ref(), scan_source.as_ref(), candidate.as_ref())
                 {
@@ -3744,6 +3752,7 @@ impl Engine {
             let (columns, mut rows) = self
                 .run_plan(
                     plan,
+                    &cte_scope,
                     override_rows,
                     override_block,
                     source_columns,

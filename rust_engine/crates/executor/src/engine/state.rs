@@ -8943,7 +8943,9 @@ pub(crate) fn plan_scan_of(plan: &LogicalPlan) -> Option<(String, Vec<String>)> 
         | LogicalPlan::Sort { input, .. }
         | LogicalPlan::Limit { input, .. }
         | LogicalPlan::Offset { input, .. } => plan_scan_of(input),
-        LogicalPlan::Join { .. } | LogicalPlan::Values { .. } => None,
+        LogicalPlan::Join { .. }
+        | LogicalPlan::Values { .. }
+        | LogicalPlan::CrossProduct { .. } => None,
     }
 }
 

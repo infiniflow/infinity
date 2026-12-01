@@ -54,6 +54,10 @@ pub const SEARCH_HIDDEN_NAMES: [&str; 4] = ["#_similarity", "#_distance", "#_sco
 /// The column names produced by `plan`.
 pub fn output_schema(plan: &LogicalPlan) -> Vec<String> {
     match plan {
+        LogicalPlan::CrossProduct { tables } => tables
+            .iter()
+            .flat_map(|(_, cols)| cols.iter().cloned())
+            .collect(),
         LogicalPlan::Values { columns, .. } => columns.clone(),
         LogicalPlan::Scan { columns, .. } | LogicalPlan::IndexScan { columns, .. } => {
             columns.clone()
@@ -87,6 +91,7 @@ pub fn output_schema(plan: &LogicalPlan) -> Vec<String> {
 /// The number of columns produced by `plan`.
 pub fn output_width(plan: &LogicalPlan) -> usize {
     match plan {
+        LogicalPlan::CrossProduct { tables } => tables.iter().map(|(_, cols)| cols.len()).sum(),
         LogicalPlan::Values { columns, .. } => columns.len(),
         LogicalPlan::Scan { columns, .. } | LogicalPlan::IndexScan { columns, .. } => columns.len(),
         LogicalPlan::Join {
@@ -123,6 +128,10 @@ pub enum LogicalPlan {
         table: String,
         columns: Vec<String>,
         candidate: std::sync::Arc<crate::index_scan::IndexScanCandidate>,
+    },
+    /// The ordered inputs of a comma-separated FROM clause.
+    CrossProduct {
+        tables: Vec<(String, Vec<String>)>,
     },
     /// Cross product of two inputs, kept only where `left_key == right_key`.
     Join {
@@ -1029,6 +1038,9 @@ pub(crate) fn build_source(
                 left_width: lcols.len(),
             })
         }
+        (_, None) => Ok(LogicalPlan::CrossProduct {
+            tables: tables.to_vec(),
+        }),
         _ => Err(Error::Invalid("unsupported FROM/JOIN combination".into())),
     }
 }
@@ -1142,6 +1154,7 @@ pub(crate) fn plan_select_bound(
     let mut out_names = schema.clone();
     // (visible width, visible names) when ORDER BY needed a hidden column
     let mut hidden_order: Option<(usize, Vec<String>)> = None;
+    let mut qualified_order = HashMap::new();
 
     if let Some(pred) = where_pred {
         plan = LogicalPlan::Filter {
@@ -1381,7 +1394,15 @@ pub(crate) fn plan_select_bound(
             let Ok((idx, column_name)) = scope.resolve(&col) else {
                 continue;
             };
-            if names.iter().any(|n| n == &column_name) {
+            if col.contains('.') {
+                let position = exprs
+                    .iter()
+                    .position(|e| matches!(e, Expr::Column(i) if *i == idx));
+                qualified_order.insert(col, position.unwrap_or(exprs.len()));
+                if position.is_some() {
+                    continue;
+                }
+            } else if names.iter().any(|n| n == &column_name) {
                 continue;
             }
             exprs.push(Expr::Column(idx));
@@ -1429,8 +1450,18 @@ pub(crate) fn plan_select_bound(
         let keys: Vec<(Expr, bool)> = order_by
             .iter()
             .map(|ok| {
-                let e = match &ok.expr {
-                    Some(e) if !matches!(e, ExprAst::Column(_)) => compile_expr(e, &out_names)?,
+                let projected = qualified_order
+                    .get(&ok.column)
+                    .copied()
+                    .filter(|i| *i < out_names.len());
+                let e = match (&ok.expr, projected) {
+                    (Some(e), _) if !matches!(e, ExprAst::Column(_)) => {
+                        compile_expr(e, &out_names)?
+                    }
+                    (_, Some(i)) => Expr::Column(i),
+                    _ if is_star && !has_agg && ok.column.contains('.') => {
+                        Expr::Column(scope.resolve(&ok.column)?.0)
+                    }
                     _ => Expr::Column(resolve_column(&out_names, &ok.column)?),
                 };
                 Ok((e, ok.asc))
