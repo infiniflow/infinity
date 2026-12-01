@@ -10445,18 +10445,32 @@ pub(crate) fn delim_token_spans(text: &str, delims: &[char]) -> Vec<(usize, usiz
 /// ordinal and 0, the other families report ordinals, and fine-grained RAG
 /// reports the length of the normalized token, not of its text.
 ///
-/// Fails with the pool's error when the RAG resources cannot be loaded; the
-/// reference fails the statement there too (`physical_project_impl.cpp:121-123`).
-pub(crate) fn highlight_analyzer() -> std::result::Result<analyzer::Analyzer, String> {
-    let analyzer::Analyzer::Rag(mut rag) =
-        analyzer::AnalyzerPool::instance().get_analyzer("rag-coarse")?
-    else {
-        unreachable!("`rag-coarse` names the RAG family");
-    };
+/// Fails the statement when the RAG resources cannot be loaded, as the reference
+/// does (`physical_project_impl.cpp:121-123`); see [`rag_load_error`].
+pub(crate) fn highlight_analyzer() -> Result<analyzer::Analyzer> {
+    let mut rag = analyzer::AnalyzerPool::instance()
+        .get_rag_coarse()
+        .map_err(rag_load_error)?;
     // The pool hands out a copy of its prototype, so this never reaches the
     // analyzer an index or a query uses.
     rag.set_enable_position(true);
     Ok(analyzer::Analyzer::Rag(rag))
+}
+
+/// `RAGAnalyzer::Load`'s status as the reference words it: 3079 with the bare
+/// path of a missing resource, or with the fixed text for the resource that did
+/// not load (`rag_analyzer_impl.cpp:823-892`). A poisoned pool has no
+/// counterpart there and is not an analyzer file error.
+pub(crate) fn rag_load_error(error: analyzer::RagError) -> Error {
+    match error {
+        analyzer::RagError::MissingFile(path) => {
+            Error::InvalidAnalyzerFile(path.display().to_string())
+        }
+        analyzer::RagError::Load { reference, .. } => {
+            Error::InvalidAnalyzerFile(reference.to_string())
+        }
+        analyzer::RagError::Poisoned => Error::Unexpected(error.to_string()),
+    }
 }
 
 /// `Highlighter::GetHighlight`: analyses the query and the document with

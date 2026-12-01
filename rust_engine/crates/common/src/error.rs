@@ -312,12 +312,11 @@ mod tests {
     /// (3079, `status_impl.cpp:447-448`).
     #[test]
     fn an_analyzer_file_error_maps_to_3079() {
-        let error =
-            Error::InvalidAnalyzerFile("missing analyzer file: /r/rag/huqie.txt".to_string());
+        let error = Error::InvalidAnalyzerFile("/r/rag/huqie.txt".to_string());
         assert_eq!(error.status_code(), 3079);
         assert_eq!(
             error.to_string(),
-            "Invalid analyzer file path: missing analyzer file: /r/rag/huqie.txt"
+            "Invalid analyzer file path: /r/rag/huqie.txt"
         );
     }
 

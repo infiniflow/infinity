@@ -1434,15 +1434,10 @@ impl Engine {
             // the index side unites `/`) and it is what a column without an
             // explicit analyzer already uses, so the default and
             // `analyzer='standard'` stay identical.
-            //
-            // A load failure is the reference's `Status::InvalidAnalyzerFile`
-            // (`rag_analyzer_impl.cpp:823-892`).
-            let analyzer = tokenizer
-                .analyzer
-                .as_ref()
-                .map(|_| highlight_analyzer())
-                .transpose()
-                .map_err(Error::InvalidAnalyzerFile)?;
+            let analyzer = match tokenizer.analyzer {
+                Some(_) => Some(highlight_analyzer()?),
+                None => None,
+            };
             // `highlight_with_analyzer` analyses the query itself; only the
             // byte scanner reads these terms.
             let qterms = match analyzer {

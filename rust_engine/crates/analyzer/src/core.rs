@@ -553,7 +553,10 @@ impl AnalyzerPool {
     /// C++: `AnalyzerPool::GetAnalyzer`.
     pub fn get_analyzer(&self, name: &str) -> Result<Analyzer, String> {
         match parse_analyzer_name(name)? {
-            AnalyzerName::Rag => self.get_rag(name),
+            AnalyzerName::Rag => self
+                .get_rag(name)
+                .map(Analyzer::Rag)
+                .map_err(|error| error.to_string()),
             AnalyzerName::Standard { language } => {
                 // C++: divide `@#$`, unite `/`, then InitStemmer(<language>).
                 let mut analyzer = StandardAnalyzer::new();
@@ -664,11 +667,8 @@ impl AnalyzerPool {
     /// C++: the `case Str2Int(RAG)` branch — `rag` optionally followed by
     /// `-`-separated segments that are either `fine` or a language name, in
     /// any order. Unrecognized segments are ignored and keep the defaults.
-    pub(crate) fn get_rag(&self, name: &str) -> Result<Analyzer, String> {
-        let mut prototype = self
-            .rag_prototype
-            .lock()
-            .map_err(|_| "analyzer pool was poisoned".to_string())?;
+    pub(crate) fn get_rag(&self, name: &str) -> Result<RAGAnalyzer, RagError> {
+        let mut prototype = self.rag_prototype.lock().map_err(|_| RagError::Poisoned)?;
         if prototype.is_none() {
             *prototype = Some(Arc::new(RAGAnalyzer::load(&self.resource)?));
         }
@@ -694,7 +694,14 @@ impl AnalyzerPool {
             }
         }
         analyzer.set_fine_grained(fine_grained);
-        Ok(Analyzer::Rag(analyzer))
+        Ok(analyzer)
+    }
+
+    /// The analyzer `rag-coarse` names: the one the reference highlights with.
+    /// The error is typed so that a caller can word a load failure as
+    /// `RAGAnalyzer::Load` does.
+    pub fn get_rag_coarse(&self) -> Result<RAGAnalyzer, RagError> {
+        self.get_rag("rag-coarse")
     }
 }
 
@@ -2027,6 +2034,47 @@ mod analyzer_pool_tests {
             Ok(_) => panic!("GetAnalyzer(\"{name}\") did not return a RAGAnalyzer"),
             Err(status) => panic!("GetAnalyzer(\"{name}\") failed: {status}"),
         }
+    }
+
+    /// A missing resource is reported by its path, before anything is loaded;
+    /// one that does not load carries the text C++ `RAGAnalyzer::Load` has for
+    /// it (`rag_analyzer_impl.cpp:823-892`).
+    #[test]
+    fn a_rag_load_failure_names_the_resource_that_failed() {
+        let root = std::env::temp_dir().join(format!("rag-load-failure-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let failure = || match RAGAnalyzer::load(&root) {
+            Ok(_) => "loaded".to_string(),
+            Err(RagError::MissingFile(path)) => format!(
+                "missing {}",
+                path.strip_prefix(&root).expect("under the root").display()
+            ),
+            Err(RagError::Load { reference, .. }) => reference.to_string(),
+            Err(RagError::Poisoned) => "poisoned".to_string(),
+        };
+        let dict = root.join("rag/huqie.txt");
+        let pos_def = root.join("rag/pos-id.def");
+
+        std::fs::create_dir_all(root.join("rag")).unwrap();
+        assert_eq!(failure(), "missing rag/huqie.txt");
+        std::fs::write(&dict, "two fields\n").unwrap();
+        assert_eq!(failure(), "missing rag/pos-id.def");
+        // Present, but not a file that can be read: the lookups still come
+        // first.
+        std::fs::create_dir(&pos_def).unwrap();
+        assert_eq!(failure(), "missing wordnet");
+        std::fs::create_dir(root.join("wordnet")).unwrap();
+        assert_eq!(failure(), "missing opencc");
+        std::fs::create_dir(root.join("opencc")).unwrap();
+        assert_eq!(failure(), "Failed to load RAGAnalyzer POS definition");
+        std::fs::remove_dir(&pos_def).unwrap();
+        std::fs::write(&pos_def, "u\n").unwrap();
+        assert_eq!(failure(), "Failed to load RAGAnalyzer analyzer");
+        // The dictionary is good now; `opencc/` is still empty.
+        std::fs::write(&dict, "的 1000 u\n").unwrap();
+        assert_eq!(failure(), "Failed to load OpenCC");
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// C++: `AnalyzerPoolTest::AnalyzeToTokens` — `Analyze()` is the only place

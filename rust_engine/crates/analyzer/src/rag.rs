@@ -120,40 +120,93 @@ pub struct RAGAnalyzer {
     pub(crate) pos_table: Arc<Vec<String>>,
 }
 
+/// Why the pool could not hand out a RAG analyzer.
+///
+/// C++ `RAGAnalyzer::Load` answers both load failures with
+/// `Status::InvalidAnalyzerFile` (`rag_analyzer_impl.cpp:823-892`): the bare
+/// path of a missing resource, or a fixed text naming the resource that did
+/// not load. `Display` keeps the Rust loader's own reason instead.
+///
+/// The reference reaches those fixed texts in fewer cases. It drops the result
+/// of opening an existing trie (`darts_trie_impl.cpp:83`) and of opening the
+/// OpenCC files (`openccxx.cpp:8-11`), and goes on without them; the port
+/// refuses to load instead.
+#[derive(Debug)]
+pub enum RagError {
+    /// A required resource is missing.
+    MissingFile(std::path::PathBuf),
+    /// A resource is present but did not load. `reference` is the text C++ has
+    /// for that resource, `why` the reason the Rust loader found.
+    Load {
+        reference: &'static str,
+        why: String,
+    },
+    /// An earlier load panicked while it held the pool's lock.
+    /// [`RAGAnalyzer::load`] itself never returns it.
+    Poisoned,
+}
+
+impl std::fmt::Display for RagError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingFile(path) => write!(f, "missing analyzer file: {}", path.display()),
+            Self::Load { why, .. } => f.write_str(why),
+            Self::Poisoned => f.write_str("analyzer pool was poisoned"),
+        }
+    }
+}
+
+impl std::error::Error for RagError {}
+
 impl RAGAnalyzer {
     /// C++: `RAGAnalyzer::Load` — require the analyzer files and open the trie.
-    pub fn load(resource_dir: impl AsRef<Path>) -> Result<Self, String> {
+    ///
+    /// Every resource is looked up before anything is loaded: a failure is not
+    /// cached and an index build asks again for every text, so a missing
+    /// resource must not cost a trie build each time.
+    pub fn load(resource_dir: impl AsRef<Path>) -> Result<Self, RagError> {
         let root = resource_dir.as_ref();
-        for required in ["rag/huqie.txt", "rag/pos-id.def", "wordnet", "opencc"] {
-            let path = root.join(required);
-            if !path.exists() {
-                return Err(format!("missing analyzer file: {}", path.display()));
+        let required = |name: &str| {
+            let path = root.join(name);
+            if path.exists() {
+                Ok(path)
+            } else {
+                Err(RagError::MissingFile(path))
             }
-        }
+        };
+        let failed = |reference: &'static str| move |why: String| RagError::Load { reference, why };
+
+        required("rag/huqie.txt")?;
+        let pos_def = required("rag/pos-id.def")?;
+        let wordnet = required("wordnet")?;
+        required("opencc")?;
+        let pos_table = load_pos_table(&pos_def)
+            .map_err(failed("Failed to load RAGAnalyzer POS definition"))?;
         // C++: RAGAnalyzer::Load builds the trie from the dictionary the first
         // time and writes it next to it (rag_analyzer_impl.cpp:752-782). A
         // failed save is ignored there and ignored here: the analyzer works
         // from the in-memory array either way.
         let trie_path = root.join("rag/huqie.trie");
         let trie = if trie_path.is_file() {
-            DartsTrie::load(&trie_path)?
+            DartsTrie::load(&trie_path)
         } else {
-            let units = build_trie(root)?;
-            let _ = std::fs::write(&trie_path, &units);
-            DartsTrie::from_units(units)?
-        };
+            build_trie(root).and_then(|units| {
+                let _ = std::fs::write(&trie_path, &units);
+                DartsTrie::from_units(units)
+            })
+        }
+        .map_err(failed("Failed to load RAGAnalyzer analyzer"))?;
+        let opencc = OpenCcConverter::load(root).map_err(failed("Failed to load OpenCC"))?;
         Ok(Self {
             trie: Arc::new(trie),
-            opencc: Arc::new(OpenCcConverter::load(root)?),
+            opencc: Arc::new(opencc),
             fine_grained: false,
             enable_position: false,
             fold_diacritics: false,
             stem_algorithm: Some(rust_stemmers::Algorithm::English),
-            lemmatizer: WordNetLemmatizer::load(&root.join("wordnet"))
-                .ok()
-                .map(Arc::new),
+            lemmatizer: WordNetLemmatizer::load(&wordnet).ok().map(Arc::new),
             use_lemmatizer: true,
-            pos_table: Arc::new(load_pos_table(&root.join("rag/pos-id.def"))?),
+            pos_table: Arc::new(pos_table),
         })
     }
 

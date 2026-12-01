@@ -14600,6 +14600,33 @@ mod tests {
         assert_eq!(out, vec![vec!["quick brown fox".to_string()]]);
     }
 
+    /// A RAG load failure reaches the client as `RAGAnalyzer::Load` words it:
+    /// 3079 with the bare path of a missing resource, or with the reference's
+    /// text for a resource that did not load. A poisoned pool is not an
+    /// analyzer file error.
+    #[test]
+    fn a_rag_load_failure_is_worded_as_the_reference_does() {
+        let missing = rag_load_error(analyzer::RagError::MissingFile("/r/rag/huqie.txt".into()));
+        assert_eq!(missing.status_code(), 3079);
+        assert_eq!(
+            missing.to_string(),
+            "Invalid analyzer file path: /r/rag/huqie.txt"
+        );
+        let broken = rag_load_error(analyzer::RagError::Load {
+            reference: "Failed to load OpenCC",
+            why: "missing analyzer file: /r/opencc/zht2zhs.ini".to_string(),
+        });
+        assert_eq!(broken.status_code(), 3079);
+        assert_eq!(
+            broken.to_string(),
+            "Invalid analyzer file path: Failed to load OpenCC"
+        );
+        assert_ne!(
+            rag_load_error(analyzer::RagError::Poisoned).status_code(),
+            3079
+        );
+    }
+
     /// A `rag` field is highlighted at the byte offsets of its terms. The
     /// project operator enables positions on the RAG analyzer before it
     /// highlights (`physical_project_impl.cpp:129`); without them the analyzer
