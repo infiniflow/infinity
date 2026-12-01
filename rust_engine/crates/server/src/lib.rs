@@ -5412,7 +5412,16 @@ fn read_knn_match(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Optio
             Some(7) if f.field_type == TType::Struct => filter = read_where(ip)?,
             Some(8) if f.field_type == TType::Struct => {
                 let (name, args) = read_function_expr(ip)?;
-                query_expr = Some(pexpr_ast(&PExpr::Call(name, args)));
+                query_expr = Some(if name.eq_ignore_ascii_case("fde") {
+                    ExprAst::Literal(parser::Literal::Array(
+                        fde_arguments(&args)?
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect(),
+                    ))
+                } else {
+                    pexpr_ast(&PExpr::Call(name, args))
+                });
             }
             _ => ip.skip(f.field_type).map_err(tw)?,
         }
@@ -7537,53 +7546,61 @@ fn read_f64_list_list_list(
     Ok(out)
 }
 
-fn read_parsed_expr(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<ValueLit> {
-    ip.read_struct_begin().map_err(tw)?; // ParsedExpr
-    let mut val = ValueLit::Null;
-    loop {
-        let fd = ip.read_field_begin().map_err(tw)?;
-        if fd.field_type == TType::Stop {
-            break;
-        }
-        if fd.id == Some(1) {
-            // `ParsedExprType` union: dispatch on the **arm id**, not on the
-            // field type. Every arm is a struct, so testing the type sent a
-            // `function_expr` (arm 3) into `read_constant_expr`, which read the
-            // function name's length as an i32 and then decoded garbage — the
-            // request failed at the protocol layer.
-            ip.read_struct_begin().map_err(tw)?;
-            let uf = ip.read_field_begin().map_err(tw)?;
-            let supported = match (uf.id, uf.field_type) {
-                (Some(1), TType::Struct) => {
-                    val = read_constant_expr(ip)?;
-                    true
-                }
-                // `FunctionExpr`: this port has no FDE value type, so the
-                // insert is refused with a clear error instead of decoding the
-                // payload as a constant and failing somewhere unrelated.
-                (Some(3), TType::Struct) => {
-                    return Err(Error::NotSupport(
-                        "function expression values (FDE) are not supported".into(),
-                    ));
-                }
-                _ => false,
-            };
-            if supported {
-                let _ = ip.read_field_end();
-                let _ = ip.read_field_begin(); // stop of union
-                ip.read_struct_end().map_err(tw)?;
-            } else {
-                let _ = ip.read_field_end();
-                let _ = ip.read_field_begin();
-                ip.read_struct_end().map_err(tw)?;
-            }
-        } else {
-            ip.skip(fd.field_type).map_err(tw)?;
-        }
-        ip.read_field_end().map_err(tw)?;
+/// The SDK flattens its tensor before encoding the two FDE arguments on the wire.
+fn encode_fde(data: &[f64], target: i64) -> Result<Vec<f64>> {
+    use expression::fde::{
+        generate_fixed_dimensional_encoding, FixedDimensionalEncodingConfig, ProjectionType,
+    };
+    if !(1..=100_000).contains(&data.len()) || !(1..=65_536).contains(&target) {
+        return Err(Error::Invalid(
+            "invalid FDE input length or target dimension".into(),
+        ));
     }
-    ip.read_struct_end().map_err(tw)?;
-    Ok(val)
+    let data: Vec<f32> = data.iter().map(|&x| x as f32).collect();
+    if data.iter().any(|x| !x.is_finite()) {
+        return Err(Error::Invalid("FDE requires finite float values".into()));
+    }
+    let config = FixedDimensionalEncodingConfig {
+        dimension: data.len() as i32,
+        seed: 42,
+        projection_type: ProjectionType::AmsSketch,
+        projection_dimension: target as i32,
+        ..Default::default()
+    };
+    let encoded = generate_fixed_dimensional_encoding(&data, &config)
+        .ok_or_else(|| Error::Invalid("FDE encoding failed".into()))?;
+    Ok(encoded.into_iter().map(f64::from).collect())
+}
+
+fn fde_arguments(args: &[PExpr]) -> Result<Vec<f64>> {
+    match args {
+        [PExpr::Value(ValueLit::FloatArray(data)), PExpr::Value(ValueLit::Int(target))] => {
+            encode_fde(data, *target)
+        }
+        [PExpr::Value(ValueLit::FloatTensor(rows)), PExpr::Value(ValueLit::Int(target))] => {
+            let width = rows.first().map_or(0, Vec::len);
+            if width == 0
+                || rows.len().saturating_mul(width) > 100_000
+                || rows.iter().any(|r| r.len() != width)
+            {
+                return Err(Error::Invalid("invalid FDE tensor shape".into()));
+            }
+            encode_fde(&rows.concat(), *target)
+        }
+        _ => Err(Error::Invalid(
+            "FDE expects a tensor and target dimension".into(),
+        )),
+    }
+}
+
+fn read_parsed_expr(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<ValueLit> {
+    match read_pexpr(ip)? {
+        PExpr::Value(value) => Ok(value),
+        PExpr::Call(name, args) if name.eq_ignore_ascii_case("fde") => {
+            fde_arguments(&args).map(ValueLit::FloatArray)
+        }
+        _ => Err(Error::NotSupport("unsupported insert expression".into())),
+    }
 }
 
 fn read_insert_field(
