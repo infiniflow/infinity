@@ -322,6 +322,10 @@ jobs:
     name: debug_amd64_unit_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -424,6 +428,10 @@ jobs:
     name: debug_amd64_sqllogical_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -516,6 +524,10 @@ jobs:
     name: debug_amd64_restart_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -568,6 +580,10 @@ jobs:
     name: debug_amd64_pysdk_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -654,6 +670,10 @@ jobs:
     name: debug_amd64_go_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -753,6 +773,10 @@ jobs:
     name: debug_amd64_http_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -839,6 +863,10 @@ jobs:
     name: debug_amd64_pysdk_parallel_test
     runs-on: ubuntu-latest
     needs: debug_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1117,6 +1145,10 @@ jobs:
     name: release_amd64_unit_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1191,6 +1223,10 @@ jobs:
     name: release_amd64_sqllogical_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1255,6 +1291,10 @@ jobs:
     name: release_amd64_restart_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1356,6 +1396,10 @@ jobs:
     name: release_amd64_go_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1427,6 +1471,10 @@ jobs:
     name: release_amd64_http_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1534,6 +1582,10 @@ jobs:
     name: release_amd64_minio_pysdk_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -1595,6 +1647,10 @@ jobs:
     name: release_amd64_minio_parallel_test
     runs-on: ubuntu-latest
     needs: release_amd64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_amd64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -1739,6 +1795,10 @@ jobs:
     name: debug_arm64_unit_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1813,6 +1873,10 @@ jobs:
     name: debug_arm64_sqllogical_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     #    if: false
     steps:
       - name: Check out code
@@ -1867,6 +1931,10 @@ jobs:
     name: debug_arm64_restart_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1919,6 +1987,10 @@ jobs:
     name: debug_arm64_pysdk_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -1977,6 +2049,10 @@ jobs:
     name: debug_arm64_go_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2048,6 +2124,10 @@ jobs:
     name: debug_arm64_http_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2106,6 +2186,10 @@ jobs:
     name: debug_arm64_pysdk_parallel_test
     runs-on: ubuntu-24.04-arm
     needs: debug_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.debug_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2247,6 +2331,10 @@ jobs:
     name: release_arm64_unit_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2321,6 +2409,10 @@ jobs:
     name: release_arm64_sqllogical_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     #    if: false
     steps:
       - name: Check out code
@@ -2375,6 +2467,10 @@ jobs:
     name: release_arm64_restart_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2476,6 +2572,10 @@ jobs:
     name: release_arm64_go_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2547,6 +2647,10 @@ jobs:
     name: release_arm64_http_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         uses: jlumbroso/free-disk-space@main
@@ -2654,6 +2758,10 @@ jobs:
     name: release_arm64_minio_pysdk_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -2715,6 +2823,10 @@ jobs:
     name: release_arm64_minio_parallel_test
     runs-on: ubuntu-24.04-arm
     needs: release_arm64_build
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.release_arm64_build.result != 'failure' }}
     steps:
       - name: Free disk space
         run: |
@@ -2814,6 +2926,10 @@ jobs:
     name: reldeb_benchmark_build
     runs-on: [ "self-hosted", "infinity-build" ]
     needs: reldeb_amd64_benchmark_prepare
+    # `needs` alone skips this job when the build it needs failed **or** was
+    # skipped; a skipped build is what a duplicate-gated or doc-only run
+    # produces. Run unless that build actually failed.
+    if: ${{ !cancelled() && needs.reldeb_amd64_benchmark_prepare.result != 'failure' }}
     continue-on-error: true
     outputs:
       build_status: ${{ steps.build.outcome }}
@@ -2860,7 +2976,7 @@ jobs:
     name: reldeb_benchmark
     runs-on: [ "self-hosted", "benchmark" ]
     needs: reldeb_amd64_benchmark_build
-    if: needs.reldeb_amd64_benchmark_build.outputs.build_status == 'success'
+    if: ${{ !cancelled() && needs.reldeb_amd64_benchmark_build.outputs.build_status == 'success' }}
     steps:
       - name: Prepare code and artifacts
         run: |
