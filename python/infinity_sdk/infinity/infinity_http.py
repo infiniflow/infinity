@@ -166,16 +166,37 @@ class http_network_util:
             return response
         return self.request_inner(url, method, header, data)
 
+    @staticmethod
+    def _jsonable(value):
+        """Turn numpy scalars and arrays into what `json` accepts.
+
+        A document or a query vector is often built from numpy values
+        (`np.float32`, `np.int64`, `np.ndarray`), and the standard encoder
+        rejects them: `TypeError: Object of type float32 is not JSON
+        serializable`. Plain Python containers and scalars pass through
+        untouched, so nothing that used to work changes shape.
+        """
+        if isinstance(value, np.generic):
+            return value.item()
+        if isinstance(value, np.ndarray):
+            return value.tolist()
+        if isinstance(value, dict):
+            return {k: http_network_util._jsonable(v) for k, v in value.items()}
+        if isinstance(value, (list, tuple)):
+            return [http_network_util._jsonable(v) for v in value]
+        return value
+
     def request_inner(self, url, method, header={}, data={}):
+        payload = self._jsonable(data)
         match method:
             case "get":
-                response = requests.get(url, headers=header, json=data)
+                response = requests.get(url, headers=header, json=payload)
             case "post":
-                response = requests.post(url, headers=header, json=data)
+                response = requests.post(url, headers=header, json=payload)
             case "put":
-                response = requests.put(url, headers=header, json=data)
+                response = requests.put(url, headers=header, json=payload)
             case "delete":
-                response = requests.delete(url, headers=header, json=data)
+                response = requests.delete(url, headers=header, json=payload)
         return response
 
     def raise_exception(self, resp, expect={}):

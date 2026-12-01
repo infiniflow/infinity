@@ -1629,9 +1629,14 @@ fn sparse_query_items(v: &Json) -> Vec<String> {
 }
 
 /// The REST DSL's pseudo-columns and the functions they stand for.
-const PSEUDO_COLUMNS: [(&str, &str); 3] = [
-    // `_row_id` is a real (hidden) column the planner resolves; only the
-    // search pseudo-columns need a function spelling.
+const PSEUDO_COLUMNS: [(&str, &str); 4] = [
+    // The reference rewrites all four to their function spelling
+    // (`HTTPSearch::ParseOutput`, `http_search_impl.cpp:656-670`), and the
+    // response column is then the **function's** name - `ROW_ID`, not the
+    // `_row_id` the request wrote. Treating `_row_id` as a plain column made
+    // the REST result carry `_row_id` while the same query over Thrift answered
+    // `ROW_ID`; the reference has one name for both transports.
+    ("_row_id", "row_id()"),
     ("_score", "score()"),
     ("_distance", "distance()"),
     ("_similarity", "similarity()"),
@@ -3774,6 +3779,39 @@ mod tests {
         assert_eq!(clause.fusion.as_deref(), Some("rrf"));
         assert_eq!(clause.fusion_params.as_deref(), Some("topn=2"));
         assert_eq!(clause.fusions, [("rrf".to_string(), "topn=2".to_string())]);
+    }
+
+    /// `output: ["_row_id"]` is answered as `ROW_ID`, like the reference.
+    ///
+    /// The reference rewrites the four REST pseudo-columns to their function
+    /// spelling before planning (`https://.../http_search_impl.cpp:656`), and
+    /// the result column carries the **function's** name. Treating `_row_id` as
+    /// a plain column made REST answer `_row_id` where Thrift answers `ROW_ID`
+    /// for the same query.
+    #[test]
+    fn the_rest_row_id_output_is_planned_as_the_row_id_function() {
+        let body = parse_json(r#"{"output":["_row_id","c1"]}"#).unwrap();
+        let Statement::Select { items, .. } = docs_select(&body, "db", "t").unwrap() else {
+            panic!("expected a SELECT");
+        };
+        let first = format!("{:?}", items[0]);
+        assert!(
+            first.contains("row_id") && !first.contains("_row_id"),
+            "the projection must be the function, got {first}"
+        );
+        // The other three keep their mapping.
+        for (alias, func) in [
+            ("_score", "score"),
+            ("_distance", "distance"),
+            ("_similarity", "similarity"),
+        ] {
+            let body = parse_json(&format!(r#"{{"output":["{alias}"]}}"#)).unwrap();
+            let Statement::Select { items, .. } = docs_select(&body, "db", "t").unwrap() else {
+                panic!("expected a SELECT");
+            };
+            let text = format!("{:?}", items[0]);
+            assert!(text.contains(func), "{alias} -> {text}");
+        }
     }
 
     /// A fusion `params` value that is not a key/value set is rejected.
