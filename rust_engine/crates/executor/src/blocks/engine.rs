@@ -1246,7 +1246,7 @@ impl Engine {
                         segment_id,
                         block_index as u16,
                     ));
-                    storage::definition::format::write_parts_no_sync(
+                    storage::definition::format::publish_parts(
                         &dir.join(storage::definition::format::VERSION_FILE),
                         &[&version.encode()],
                     )

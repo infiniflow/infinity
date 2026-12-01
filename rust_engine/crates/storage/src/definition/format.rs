@@ -959,10 +959,8 @@ impl BlockColumns for [RawBlockColumn] {
 /// Files are created in the C++ order: every column's `{id}.col` (followed by
 /// its `col_{id}_out` when present), and the `version` file **last**.
 ///
-/// Every file is fsynced as it is written, like the reference's
-/// `FileWorker::WriteToFile` (`src/storage/buffer/file_worker/file_worker_impl.cpp:167`):
-/// a block a checkpoint published must survive a power loss on its own, not
-/// only through the page cache.
+/// Files are published by rename. The checkpoint syncs the filesystem before
+/// advancing its durable WAL position.
 pub fn write_block(
     root: &Path,
     id: BlockId,
@@ -972,28 +970,25 @@ pub fn write_block(
     write_block_synced(root, id, columns, version, true)
 }
 
-/// [`write_block`] with control over the file sync.
-///
-/// `sync = false` is for a block an import's own commit writes: the reference
-/// keeps those in memory (its `IMPORT_V2` frame carries the extent, not the
-/// rows) and the checkpoint that follows is what fsyncs them.
+/// Writes a block, optionally publishing its version and outlines through
+/// the chunk store. Import staging writes those files directly.
 pub fn write_block_synced(
     root: &Path,
     id: BlockId,
     columns: &[BlockColumn],
     version: &BlockVersionFile,
-    sync: bool,
+    use_chunk_store: bool,
 ) -> std::io::Result<PathBuf> {
     let dir = root.join(block_dir(id.db_id, id.table_id, id.segment_id, id.block_id));
     std::fs::create_dir_all(&dir)?;
     for col in columns {
-        write_block_column_synced(root, id, col, sync)?;
+        write_block_column_synced(root, id, col, use_chunk_store)?;
     }
     let version_bytes = version.encode();
-    if sync {
+    if use_chunk_store {
         write_synced(&dir.join(VERSION_FILE), &version_bytes)?;
     } else {
-        write_parts_no_sync(&dir.join(VERSION_FILE), &[&version_bytes])?;
+        publish_parts(&dir.join(VERSION_FILE), &[&version_bytes])?;
     }
     Ok(dir)
 }
@@ -1010,12 +1005,12 @@ pub fn write_block_column(root: &Path, id: BlockId, col: &BlockColumn) -> std::i
     write_block_column_synced(root, id, col, true)
 }
 
-/// [`write_block_column`] with control over the file sync.
+/// Writes a column, optionally publishing its outline through the chunk store.
 pub fn write_block_column_synced(
     root: &Path,
     id: BlockId,
     col: &BlockColumn,
-    sync: bool,
+    use_chunk_store: bool,
 ) -> std::io::Result<PathBuf> {
     let dir = root.join(block_dir(id.db_id, id.table_id, id.segment_id, id.block_id));
     std::fs::create_dir_all(&dir)?;
@@ -1030,18 +1025,14 @@ pub fn write_block_column_synced(
         &0u64.to_le_bytes()[..],
     ];
     let target = dir.join(column_file(col.column_id));
-    if sync {
-        write_synced_parts(&target, &parts)?;
-    } else {
-        write_parts_no_sync(&target, &parts)?;
-    }
+    publish_parts(&target, &parts)?;
     if !col.outline.is_empty() {
         // The outline file is raw: no header, no trailer.
         let target = dir.join(column_outline_file(col.column_id));
-        if sync {
+        if use_chunk_store {
             write_synced(&target, &col.outline)?;
         } else {
-            write_parts_no_sync(&target, &[&col.outline])?;
+            publish_parts(&target, &[&col.outline])?;
         }
     }
     Ok(dir)
@@ -1057,25 +1048,6 @@ pub fn write_block_column_synced(
 /// this is exactly the old behaviour.
 pub fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     crate::chunk_store::chunk_store().write(path, bytes)
-}
-
-/// [`write_synced`] for a file assembled from several slices, with no
-/// intermediate `Vec`.
-pub fn write_synced_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
-    write_parts(path, parts)
-}
-
-/// [`write_synced_parts`] without the `fsync`.
-///
-/// A block written by an import's own commit is **not** what a restart relies
-/// on: the reference's `WalCmdImportV2` carries only the segment extent, and
-/// the reference leaves the block in its buffer object rather than on disk
-/// (measured: a completed C++ `COPY` of 8.4 M rows leaves no `*.col` file at
-/// all). The checkpoint that follows is what fsyncs. Writing these files
-/// without the sync costs 5.4 s less on an 8 M-row import and matches the
-/// reference's durability exactly - no more, no less.
-pub fn write_parts_no_sync(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
-    write_parts(path, parts)
 }
 
 /// `VirtualStore::Open` + `Append` + atomic rename: write the file to a
@@ -1103,7 +1075,7 @@ pub fn write_parts_no_sync(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> 
 /// SIGBUS inside `MappedBlock::column` while a client's `ADD COLUMN` rewrite
 /// truncated `blk_0/0.col`).
 pub fn write_synced_direct(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    write_parts(path, &[bytes])
+    publish_parts(path, &[bytes])
 }
 
 /// [`write_synced_direct`] for bytes that are **produced while they are
@@ -1173,7 +1145,7 @@ impl<W: std::io::Write> std::io::Write for ByteCount<W> {
 /// `synced`. The parameter that used to select a per-file sync everywhere was
 /// always passed `false`, so the branch was dead and the callers' names
 /// (`write_synced_*`) promised something the code never did.
-fn write_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
+pub fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
