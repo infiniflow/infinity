@@ -3433,14 +3433,26 @@ fn cell_bool(value: Option<&Value>) -> Option<bool> {
 
 fn infer_column_type(rows: &[Vec<Value>], ci: usize) -> i32 {
     let (mut int, mut flt, mut boolean, mut any) = (true, true, true, false);
+    // Whether every integer value fits in 32 bits. The engine's `Value::Int` is
+    // an `i64`, but an untyped integer column is announced as the narrowest
+    // type that holds its values: the SDKs read the wire code back as the
+    // column's dtype, and a projection of INT columns (`c1 + c2`) has always
+    // answered `Int32`. Announcing every integer as 64-bit made
+    // `test_select`/`test_unnest` compare `Int64` against their `Int32`
+    // frames. A value beyond `i32` still forces 64-bit, which is what the
+    // truncation fix needed.
+    let mut fits_i32 = true;
     for r in rows {
         let Some(v) = r.get(ci).filter(|v| !matches!(v, Value::Null)) else {
             continue;
         };
         any = true;
         match v {
-            Value::Int(_) => {
+            Value::Int(i) => {
                 boolean = false;
+                if i32::try_from(*i).is_err() {
+                    fits_i32 = false;
+                }
             }
             Value::Float(_) => {
                 int = false;
@@ -3454,8 +3466,13 @@ fn infer_column_type(rows: &[Vec<Value>], ci: usize) -> i32 {
             // can still produce text.
             Value::Str(s) => {
                 let t = s.trim();
-                if t.parse::<i64>().is_err() {
-                    int = false;
+                match t.parse::<i64>() {
+                    Ok(i) => {
+                        if i32::try_from(i).is_err() {
+                            fits_i32 = false;
+                        }
+                    }
+                    Err(_) => int = false,
                 }
                 if t.parse::<f64>().is_err() {
                     flt = false;
@@ -3472,13 +3489,15 @@ fn infer_column_type(rows: &[Vec<Value>], ci: usize) -> i32 {
     } else if boolean {
         0 // ColumnBool
     } else if int {
-        // ColumnInt64, not ColumnInt32: an untyped integer result is a 64-bit
-        // value (the engine's `Value::Int` is `i64`). Announcing it as 32-bit
-        // made the wire writer truncate it, so `id + 0` on a row whose `id` is
-        // 4294967296 came back as 0 whenever the projection took this path
-        // (a mixed projection such as `id + 0, vec` does, because the block is
-        // not all-scalar and the row encoder is used).
-        4
+        // Narrowest that fits: `c1 + c2` over INT columns stays `Int32`, while
+        // a BIGINT above 2^31 is `Int64` - announcing it as 32-bit made the
+        // wire writer truncate it, so `id + 0` on 4294967296 came back as 0 on
+        // the row-encoder path (a mixed projection such as `id + 0, vec`).
+        if fits_i32 {
+            3 // ColumnInt32
+        } else {
+            4 // ColumnInt64
+        }
     } else if flt {
         6 // ColumnFloat64
     } else {
@@ -6802,15 +6821,26 @@ fn classify_batch_column(declared: &str, batch: &Batch, i: usize) -> ColKind {
     let kind = classify_column(declared, &[], i);
     if declared.trim().is_empty() {
         if let ColKind::Scalar(_) = kind {
-            // An untyped column is announced the way `infer_column_type` did on
-            // the rows: an integer buffer as `Integer`, whatever its width (the
-            // wire code is what the SDKs read back).
-            // An `Int64` buffer keeps the 64-bit code: announcing it as
-            // `Integer` made the writer narrow each value to `i32`, so a BIGINT
-            // above 2^31 came back truncated and with the wrong declared type.
+            // An untyped column is announced the way `infer_column_type` does
+            // on the rows: the narrowest width that holds its values. The
+            // engine's buffers are always `Int64` for an integer column
+            // (`ColumnData::from_values`), but an expression over INT columns
+            // (`c1 + c2`) has always answered `Int32`, and the SDKs read the
+            // wire code back as the column's dtype - announcing every such
+            // column as 64-bit made the projections compare `Int64` against
+            // their `Int32` frames. A value beyond `i32` still forces 64-bit:
+            // that is what the truncation fix needed.
             return ColKind::Scalar(match batch.data.get(i) {
                 Some(ColumnData::Int32 { .. }) => 3,
-                Some(ColumnData::Int64 { .. }) => 4,
+                Some(ColumnData::Int64 { values, valid }) => {
+                    let all_fit = (0..values.len())
+                        .all(|r| !valid.get(r) || i32::try_from(values[r]).is_ok());
+                    if all_fit {
+                        3
+                    } else {
+                        4
+                    }
+                }
                 Some(ColumnData::Float64 { .. }) => 6,
                 Some(ColumnData::Bool { .. }) => 0,
                 Some(ColumnData::Utf8 { .. }) | Some(ColumnData::Empty { .. }) | None => 9,
@@ -9075,6 +9105,37 @@ fn read_import_args(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Imp
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+
+    /// An untyped integer column is announced as the narrowest width that
+    /// holds its values: `Int32` for a projection of INT columns (which is what
+    /// the SDK tests compare against), `Int64` for a value beyond `i32` (which
+    /// the wire writer would otherwise truncate).
+    #[test]
+    fn infer_column_type_uses_the_narrowest_fitting_integer() {
+        let rows =
+            |v: &[i64]| -> Vec<Vec<Value>> { v.iter().map(|i| vec![Value::Int(*i)]).collect() };
+        assert_eq!(infer_column_type(&rows(&[1, 2, 3]), 0), 3, "Int32");
+        assert_eq!(
+            infer_column_type(&rows(&[1, i64::from(i32::MAX)]), 0),
+            3,
+            "Int32 at the boundary"
+        );
+        assert_eq!(
+            infer_column_type(&rows(&[1, i64::from(i32::MAX) + 1]), 0),
+            4,
+            "Int64 just past it"
+        );
+        assert_eq!(
+            infer_column_type(&rows(&[4_294_967_296]), 0),
+            4,
+            "Int64 for a BIGINT"
+        );
+        // A NULL contributes no width constraint.
+        let mut with_null = rows(&[1, 4_294_967_296]);
+        with_null.push(vec![Value::Null]);
+        assert_eq!(infer_column_type(&with_null, 0), 4);
+        assert_eq!(infer_column_type(&rows(&[1]), 1), 9, "all NULL -> varchar");
+    }
 
     /// Runs a test body on a thread with the **production** stack size.
     ///
