@@ -1586,10 +1586,13 @@ list_tables_result = namedtuple(
 
 
 def convert_to_list_tables_result(data_dict):
+    # A database with no tables comes back without the key at all, and callers
+    # iterate the result (`name not in ... .table_names`), so `None` would be a
+    # `TypeError` instead of "empty".
     return list_tables_result(
         error_code=data_dict.get("error_code"),
         error_msg=data_dict.get("error_msg"),
-        table_names=data_dict.get("table_names"),
+        table_names=data_dict.get("table_names") or [],
     )
 
 
