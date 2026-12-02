@@ -261,11 +261,23 @@ impl Scale {
                 .filter(|v: &usize| *v > 0)
                 .unwrap_or(default)
         }
+        // The lane is bounded by wall time, not by rows, and its cost is
+        // dominated by how many tasks compete for one core: 6 writers and 6
+        // readers saturate a 4-vCPU runner and the same 1500-row lane takes
+        // ~80 s on 16 cores but more than the 480 s budget there (the arm64
+        // job timed out at 480.0 s with every task still making progress).
+        // Scale the task counts with the machine so the lane tests contention
+        // without outgrowing the runner; an explicit knob still wins, so the
+        // documented `INDEX_SOAK_*` run above is unchanged.
+        let cpus = std::thread::available_parallelism()
+            .map(std::num::NonZeroUsize::get)
+            .unwrap_or(1);
+        let scaled = |want: usize| want.min(cpus.clamp(1, 8));
         Self {
             rows: knob("INDEX_SOAK_ROWS", rows),
             batch: knob("INDEX_SOAK_BATCH", batch),
-            writers: knob("INDEX_SOAK_WRITERS", writers),
-            readers: knob("INDEX_SOAK_READERS", readers),
+            writers: knob("INDEX_SOAK_WRITERS", scaled(writers)),
+            readers: knob("INDEX_SOAK_READERS", scaled(readers)),
             rounds: knob("INDEX_SOAK_ROUNDS", rounds),
             // A checkpoint of this directory costs ~0.7 s locally and several
             // times that on a two-core runner, and every writer's capacity dump
