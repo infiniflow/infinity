@@ -2131,8 +2131,11 @@ impl Engine {
     async fn flush_table(&self, meta: &catalog::TableMeta, bound_ts: u64) -> Result<bool> {
         let key = self.table_key(&meta.name);
         let gate = self.bottom_gate(&key);
-        let _turn =
-            crate::engine::statements::lock_or_report(&gate, "checkpoint: table bottom gate").await;
+        let _turn = crate::engine::statements::lock_or_report(
+            &gate,
+            &format!("checkpoint: bottom gate of {key}"),
+        )
+        .await;
         // The gate is held for the rest of the call, so the rest *is* the
         // table's bottom and is marked as such: anything it reaches that asks
         // `HeldBottom::holds` must not take the gate again.
@@ -2580,8 +2583,12 @@ impl Engine {
                         table_id: table_id.to_string(),
                         segments: Vec::new(),
                     };
-                    let mut next_id =
-                        self.next_index_chunk_id(&set, &index_id.to_string(), *segment);
+                    let mut next_id = self.storage.catalog.take_next_chunk_id(
+                        &set.db_id,
+                        &set.table_id,
+                        index_id as u64,
+                        *segment,
+                    )?;
                     // The bytes the seal just encoded, one image per dump: the
                     // reference's chunk **is** that image
                     // (`BMPHandler::SaveToPtr`), so nothing is rebuilt from the
@@ -2676,8 +2683,12 @@ impl Engine {
                         table_id: table_id.to_string(),
                         segments: Vec::new(),
                     };
-                    let mut next_id =
-                        self.next_index_chunk_id(&set, &index_id.to_string(), *segment);
+                    let mut next_id = self.storage.catalog.take_next_chunk_id(
+                        &set.db_id,
+                        &set.table_id,
+                        index_id as u64,
+                        *segment,
+                    )?;
                     publish_fulltext_chunks(&seg_dir, &existing_chunks, &mut next_id)
                 } else if im.index_type.eq_ignore_ascii_case("PLAID") {
                     // `PopulatePlaidIndexInner` / `DumpSegmentMemIndex`'s
@@ -2745,7 +2756,12 @@ impl Engine {
                         table_id: table_id.to_string(),
                         segments: Vec::new(),
                     };
-                    let chunk_id = self.next_index_chunk_id(&set, &index_id.to_string(), *segment);
+                    let chunk_id = self.storage.catalog.take_next_chunk_id(
+                        &set.db_id,
+                        &set.table_id,
+                        index_id as u64,
+                        *segment,
+                    )?;
                     if std::fs::create_dir_all(&seg_dir).is_err()
                         || storage::definition::format::write_synced(
                             &seg_dir.join(format!("chunk_{chunk_id}.idx")),
@@ -2892,7 +2908,12 @@ impl Engine {
                         table_id: table_id.to_string(),
                         segments: Vec::new(),
                     };
-                    let chunk_id = self.next_index_chunk_id(&set, &index_id.to_string(), *segment);
+                    let chunk_id = self.storage.catalog.take_next_chunk_id(
+                        &set.db_id,
+                        &set.table_id,
+                        index_id as u64,
+                        *segment,
+                    )?;
                     if std::fs::create_dir_all(&seg_dir).is_err() {
                         continue;
                     }
@@ -7172,13 +7193,12 @@ impl Engine {
             // it below handed the same id out twice when the process died in
             // between: the orphan `chunk_N.idx` was still on disk, so the next
             // dump wrote its chunk over it instead of appending a new one.
-            let chunk_id = self
-                .storage
-                .catalog
-                .take_next_chunk_id(&set.db_id, &set.table_id, index_id as u64, *segment)
-                .unwrap_or_else(|_| {
-                    self.next_index_chunk_id(&set, &index_id.to_string(), *segment)
-                });
+            let chunk_id = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id as u64,
+                *segment,
+            )?;
             let name = format!("chunk_{chunk_id}.idx");
             storage::definition::format::write_synced(&dir.join(name), &chunk).map_err(|e| {
                 Error::Io {
@@ -8869,11 +8889,12 @@ impl Engine {
             // That is what let `dump_index_transaction` drop its global
             // `flush_lock` for this step
             // (`docs/MAP_MANAGER_PLAN.md` §13.3).
-            let chunk_id = self
-                .storage
-                .catalog
-                .take_next_chunk_id(&set.db_id, &set.table_id, index_id as u64, segment)
-                .unwrap_or_else(|_| self.next_index_chunk_id(&set, &index_id.to_string(), segment));
+            let chunk_id = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id as u64,
+                segment,
+            )?;
             let name = format!("chunk_{chunk_id}.idx");
             storage::definition::format::write_synced(&dir.join(&name), &chunk).map_err(|e| {
                 Error::Io {
@@ -10574,11 +10595,10 @@ impl Engine {
         // they never land on a source's file or a retired id.
         let set = self.index_segment_set(table);
         let index_id = self.index_position(table, index_name)? as u64;
-        let next = self
-            .storage
-            .catalog
-            .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)
-            .unwrap_or_else(|_| self.next_index_chunk_id(&set, &index_id.to_string(), 0));
+        let next =
+            self.storage
+                .catalog
+                .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
         let deprecate_ids: Vec<u32> = chunks.iter().map(|c| c.id as u32).collect();
         let indexes: Vec<&PlaidIndex> = chunks.iter().map(|c| &c.index).collect();
         let merged = Self::merge_plaid_chunk_indexes(&indexes)?;
@@ -10762,18 +10782,17 @@ impl Engine {
             // comes back and two dumps never share a file.
             let set = self.index_segment_set(&table);
             let index_id = self.index_position(&table, index_name)? as u64;
-            // **Atomic** (`take_next_chunk_id` bumps the counter under a lock
-            // in one batch): `next_index_chunk_id` only reads it, so two dumps
-            // that both call it are handed the same id, and the second one
-            // overwrites the first's `chunk_{id}.idx` **and** its
-            // `rows_{id}.bin`. The rows of the first dump then have no file and
-            // no record left; a reload cannot name them, and a self-query for
-            // one of them is answered short - the lane's `ix_26` miss.
-            let chunk_id = self
-                .storage
-                .catalog
-                .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)
-                .unwrap_or_else(|_| self.next_index_chunk_id(&set, &index_id.to_string(), 0));
+            // **Atomic**: `take_next_chunk_id` bumps the counter under a lock
+            // in the same batch it reads it. A read-then-write derivation handed
+            // two dumps the same id, and the second overwrote the first's
+            // `chunk_{id}.idx` **and** its `rows_{id}.bin`. The first dump's
+            // rows then had no file and no record left; a reload could not name
+            // them, and a self-query for one was answered short - the lane's
+            // `ix_26` miss.
+            let chunk_id =
+                self.storage
+                    .catalog
+                    .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
             let path = mirror.dir.join(format!("chunk_{chunk_id}.idx"));
             let written = Self::write_plaid_chunk_file(&path, &index)?;
             Self::write_plaid_chunk_rows(&mirror.dir, u64::from(chunk_id), &rows)?;
@@ -10935,11 +10954,10 @@ impl Engine {
         // extending here made a checkpoint rewrite the newest chunk (an O(tail)
         // copy per dump) and hid the growth from the loader, which then had to
         // merge the whole chain on every open.
-        let next = self
-            .storage
-            .catalog
-            .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)
-            .unwrap_or_else(|_| self.next_index_chunk_id(&set, &index_id.to_string(), 0));
+        let next =
+            self.storage
+                .catalog
+                .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
         let path = mirror.dir.join(format!("chunk_{next}.idx"));
         let written = Self::write_plaid_chunk_file(&path, &index)?;
         Self::write_plaid_chunk_rows(&mirror.dir, u64::from(next), &rows)?;

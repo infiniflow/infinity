@@ -22096,19 +22096,24 @@ mod tests {
         // A checkpoint has started and holds the write half.
         let held = e.storage.flush_lock.write().await;
 
-        // Outside a bottom half the dump waits for it - which is what makes the
-        // second half of this test meaningful rather than vacuous.
-        let waited = tokio::time::timeout(
-            std::time::Duration::from_millis(200),
+        // **Every** dump skips while the checkpoint holds the write half, not
+        // only one reached from a bottom half. `HeldBottom` cannot be trusted to
+        // say which it is - it lives in a task local, and a dump reached through
+        // `spawn_blocking` (or from any task the caller does not own) sees
+        // neither the task local nor the thread local - so the lock is `try_read`
+        // unconditionally. A skipped dump is harmless: the tail stays in memory
+        // and the next dump after the checkpoint writes the same rows.
+        let outside = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
             e.dump_index_transaction(&table, "i_bd"),
         )
         .await;
         assert!(
-            waited.is_err(),
-            "the dump never reached flush_lock (nothing to seal?), so this test proves nothing"
+            outside.is_ok(),
+            "a dump waited for the checkpoint's flush_lock"
         );
 
-        // Inside the bottom half it must skip instead of waiting.
+        // And the same inside a bottom half, which is the path the lane drives.
         let jumped = tokio::time::timeout(
             std::time::Duration::from_secs(10),
             crate::engine::statements::HeldBottom::scope(
@@ -22121,6 +22126,18 @@ mod tests {
         assert!(
             jumped.is_ok(),
             "a capacity dump inside a commit's bottom half waited for the checkpoint's flush_lock"
+        );
+
+        // Nothing was sealed while the checkpoint held the lock, and the row is
+        // still reachable from the buffer - the skip must not lose it.
+        let rows = rows(
+            &e,
+            "SELECT id FROM bd SEARCH MATCH VECTOR (sv, [0.1,0.2,0.3,0.4], 'float', 'l2', 5);",
+        )
+        .await;
+        assert!(
+            rows.iter().any(|r| r[0] == "0"),
+            "the skipped dump lost its row: {rows:?}"
         );
     }
 

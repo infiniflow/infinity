@@ -3006,11 +3006,11 @@ mod tests {
     /// Concurrent dumps of one PLAID index must never share a chunk id.
     ///
     /// The id comes from `SegmentIndexMeta::GetAndSetNextChunkID`, a counter
-    /// that has to be **advanced in the same step it is read**. A read-only
-    /// derivation (`next_index_chunk_id`) handed two dumps the same id, so the
-    /// second overwrote the first's `chunk_{id}.idx` and `rows_{id}.bin`: the
-    /// first dump's rows kept a file but lost their record, or lost both, and a
-    /// reload could not name them.
+    /// that has to be **advanced in the same step it is read**. A read-then-write
+    /// derivation handed two dumps the same id, so the second overwrote the
+    /// first's `chunk_{id}.idx` and `rows_{id}.bin`: the first dump's rows kept a
+    /// file but lost their record, or lost both, and a reload could not name
+    /// them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_plaid_dumps_never_share_a_chunk_id() {
         let dir = tempfile::tempdir().unwrap();

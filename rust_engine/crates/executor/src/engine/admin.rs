@@ -309,9 +309,23 @@ impl Engine {
             let chunk_id = match by_base.get(base_name) {
                 Some(id) => *id,
                 None => {
-                    let next = next_by_segment.entry(*segment).or_insert_with(|| {
-                        self.next_index_chunk_id(&set, &index_id.to_string(), *segment)
-                    });
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        next_by_segment.entry(*segment)
+                    {
+                        // Taken once per segment, atomically: `next_by_segment`
+                        // then hands out consecutive ids without touching the
+                        // catalog again.
+                        let Ok(first) = self.storage.catalog.take_next_chunk_id(
+                            &set.db_id,
+                            &set.table_id,
+                            index_id,
+                            *segment,
+                        ) else {
+                            continue;
+                        };
+                        slot.insert(first);
+                    }
+                    let next = next_by_segment.get_mut(segment).expect("just inserted");
                     let id = *next;
                     *next += 1;
                     id

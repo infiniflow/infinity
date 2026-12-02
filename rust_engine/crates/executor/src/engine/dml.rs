@@ -183,7 +183,16 @@ impl Engine {
             // `Key::cmp` is the chunk's own order: u64 for integers and hashed
             // text, the float order for a FLOAT/DOUBLE column.
             entries.sort_by(|a, b| a.0.order(&b.0));
-            let next = self.next_index_chunk_id(&set, &index_id.to_string(), segment as u32);
+            // Atomic: a read-only derivation handed two writers one id, and the
+            // second then overwrote the first's chunk file.
+            let Ok(next) = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id,
+                segment as u32,
+            ) else {
+                continue;
+            };
             let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
             if std::fs::create_dir_all(&seg_dir).is_err() {
                 continue;

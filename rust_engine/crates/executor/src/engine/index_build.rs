@@ -1965,13 +1965,27 @@ impl Engine {
         // returned below has published nothing, so it must not spend one - the
         // reference's empty dump ("skipped dumping MemIndex ... since it
         // doesn't exist", `NewTxn::DumpMemIndex`) spends none either.
-        let early = if crate::engine::statements::HeldBottom::holds(&self.table_key(&table)) {
-            match self.storage.flush_lock.try_read() {
-                Ok(guard) => Some(guard),
-                Err(_) => return Ok(()),
-            }
-        } else {
-            None
+        // **Never block on `flush_lock` here.** `Engine::flush_table` takes that
+        // lock for *writing* before it asks for a table's bottom gate, so a dump
+        // that blocks on its read half closes the cycle commit -> flush_lock,
+        // checkpoint -> bottom gate: both park with no error and no timeout.
+        //
+        // This used to block unless `HeldBottom::holds` said the caller was
+        // already inside the bottom half. That check reads a `task_local` (and,
+        // for a synchronous span, a `thread_local`), and a capacity dump reached
+        // through `spawn_blocking` - or through any task the caller does not
+        // own - sees neither, so it took the blocking path and closed the cycle.
+        // The lane reproduces it on a two-core runner as two writers on one
+        // table plus the flusher, all idle for the whole 480 s budget.
+        //
+        // A skip is harmless and the reference has the same shape: the tail
+        // stays in memory (its rows are in the blocks and the WAL, and readers
+        // merge the tail), the next insert after the checkpoint retries, and a
+        // later dump writes the same rows. That is strictly better than a
+        // possible deadlock.
+        let early = match self.storage.flush_lock.try_read() {
+            Ok(guard) => Some(guard),
+            Err(_) => return Ok(()),
         };
         let turn = self.txn.reserve_commit_ts();
         let ts = turn.ts();
@@ -2784,13 +2798,14 @@ impl Engine {
             // here and appending below let two recorders of one index read the
             // same value and publish two chunks under one id
             // (`append_index_chunk` overwrites, it does not reject).
-            let chunk_id = self
-                .storage
-                .catalog
-                .take_next_chunk_id(&set.db_id, &set.table_id, index_id, chunk.segment)
-                .unwrap_or_else(|_| {
-                    self.next_index_chunk_id(&set, &index_id.to_string(), chunk.segment)
-                });
+            let Ok(chunk_id) = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id,
+                chunk.segment,
+            ) else {
+                continue;
+            };
             let record = catalog::layout::IndexChunk {
                 chunk_id,
                 base_name: chunk.base_name.clone(),
@@ -2923,64 +2938,13 @@ impl Engine {
             ))
     }
 
-    /// The chunk id a new chunk of `index_id` on `segment` gets: the id the
-    /// catalog says comes next (`SegmentIndexMeta::GetAndSetNextChunkID`).
-    ///
-    /// **Derived from the catalog, never from the directory.** Counting files
-    /// picks a name an earlier generation already used whenever a file outlives
-    /// its record, and misses the gap when one was removed.
-    pub(crate) fn next_index_chunk_id(
-        &self,
-        set: &catalog::layout::SegmentSet,
-        index_id_str: &str,
-        segment: u32,
-    ) -> u32 {
-        // `SegmentIndexMeta::GetAndSetNextChunkID` is a counter, not a count of
-        // what is left: an id is never handed out twice, not even after
-        // `Cleanup` removed the chunk that held it.
-        let tag = self
-            .storage
-            .catalog
-            .store()
-            .get(
-                storage::catalog_format::catalog_index_segment_tag_key(
-                    &set.db_id,
-                    &set.table_id,
-                    index_id_str,
-                    segment,
-                    "next_chunk_id",
-                )
-                .as_bytes(),
-            )
-            .ok()
-            .flatten()
-            .and_then(|v| String::from_utf8_lossy(&v).parse::<u32>().ok())
-            .unwrap_or(0);
-        let from_records = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &set.db_id,
-            &set.table_id,
-            index_id_str,
-        )
-        .ok()
-        .and_then(|records| {
-            records
-                .into_iter()
-                .find(|(id, _)| *id == segment)
-                .and_then(|(_, chunks)| chunks.iter().map(|(id, _)| *id).max())
-                .map(|id| id as u32 + 1)
-        })
-        .unwrap_or(0);
-        tag.max(from_records)
-    }
-
     /// Records one chunk a writer just put on disk (`AddNewChunkIndex1`).
     ///
     /// The record is the reader's whole input: `live_chunk_files` and
     /// `load_sealed` walk the catalog's chunk list and never list a directory.
     /// A driver that writes a chunk itself (PLAID/IVF/index dumps) therefore has
     /// to publish its record in the same step, under the id
-    /// [`Self::next_index_chunk_id`] handed out.
+    /// [`catalog::Catalog::take_next_chunk_id`] handed out.
     pub(crate) fn record_chunk(&self, set: &catalog::layout::SegmentSet, chunk: RecordedChunk) {
         let RecordedChunk {
             index_id,
@@ -3231,8 +3195,15 @@ impl Engine {
                     entries.sort_by(|a, b| a.0.order(&b.0));
                     // The chunk id comes from the catalog's counter
                     // (`GetAndSetNextChunkID`), never from a count of files.
-                    let next =
-                        self.next_index_chunk_id(&set, &index_id.to_string(), segment as u32);
+                    let Ok(next) = self.storage.catalog.take_next_chunk_id(
+                        &set.db_id,
+                        &set.table_id,
+                        index_id,
+                        segment as u32,
+                    ) else {
+                        all_written = false;
+                        continue;
+                    };
                     let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
                     if std::fs::create_dir_all(&seg_dir).is_err() {
                         all_written = false;
@@ -3690,7 +3661,15 @@ impl Engine {
             if entries.is_empty() {
                 continue;
             }
-            let next = self.next_index_chunk_id(&set, &index_id.to_string(), segment as u32);
+            let Ok(next) = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id,
+                segment as u32,
+            ) else {
+                all_written = false;
+                continue;
+            };
             let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
             if std::fs::create_dir_all(&seg_dir).is_err() {
                 all_written = false;
@@ -4016,7 +3995,14 @@ impl Engine {
             // The merged chunk gets the id the **catalog** says comes next
             // (`GetAndSetNextChunkID`), so it never lands on a source's file.
             let set = self.index_segment_set(table);
-            let next = self.next_index_chunk_id(&set, &index_id.to_string(), segment);
+            let Ok(next) = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id,
+                segment,
+            ) else {
+                continue;
+            };
             let seg_dir = self.index_segment_dir(table, index_id, segment);
             if std::fs::create_dir_all(&seg_dir).is_err() {
                 continue;
@@ -4160,7 +4146,14 @@ impl Engine {
             // The merged chunk gets the id the **catalog** says comes next
             // (`GetAndSetNextChunkID`), so it never lands on a source's file.
             let set = self.index_segment_set(table);
-            let next = self.next_index_chunk_id(&set, &index_id.to_string(), segment);
+            let Ok(next) = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id,
+                segment,
+            ) else {
+                continue;
+            };
             let seg_dir = self.index_segment_dir(table, index_id, segment);
             if std::fs::create_dir_all(&seg_dir).is_err() {
                 continue;

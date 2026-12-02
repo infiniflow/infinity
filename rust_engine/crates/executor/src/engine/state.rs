@@ -7604,7 +7604,13 @@ impl storage::wal::bottom_executor::BottomTask for BottomWork {
                     // very worker that has to poll whatever holds the gate.
                     let mut turns = Vec::with_capacity(self.gates.len());
                     for gate in &self.gates {
-                        turns.push(gate.lock().await);
+                        turns.push(
+                            crate::engine::statements::lock_or_report(
+                                gate,
+                                &format!("drain: bottom gate of {}", self.table_id),
+                            )
+                            .await,
+                        );
                     }
                     work().await
                 }
@@ -7903,9 +7909,19 @@ impl<'a> EngineTxn<'a> {
             return task.wait().await;
         }
         let mut turns = Vec::with_capacity(gates.len());
-        for gate in &gates {
-            turns.push(gate.lock().await);
+        for (at, gate) in gates.iter().enumerate() {
+            let name = gate_keys.get(at).map(String::as_str).unwrap_or("?");
+            turns.push(
+                crate::engine::statements::lock_or_report(
+                    gate,
+                    &format!("commit inline: bottom gate of {name}"),
+                )
+                .await,
+            );
         }
+        // The dump this reaches takes `flush_lock` with `try_read` only, so it
+        // cannot close the commit -> flush_lock / checkpoint -> bottom-gate
+        // cycle (`dump_index_transaction` explains why that is unconditional).
         run_bottom(self.engine, &appends, &deletes, &dumps, txn).await
     }
 

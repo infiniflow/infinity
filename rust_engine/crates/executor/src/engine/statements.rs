@@ -178,12 +178,15 @@ type SelectFuture<'a> =
 
 /// Locks `gate`, and reports what it was waiting on if that takes too long.
 ///
-/// A stall where every thread is parked shows nothing in a thread dump: no
-/// thread is *inside* the wait, because the tasks that hold the locks the
-/// others want are themselves pending. This turns the wait itself into the
-/// evidence - after `INF_DEADLOCK_SECS` it prints the gate, the waiter and a
-/// backtrace, then keeps waiting. Gated by the variable so a normal run pays
-/// nothing beyond one `tokio::time` timer it already had.
+/// The report has to be produced **without touching the wait**: wrapping
+/// `lock()` in `tokio::time::timeout` cancels the waiter on expiry, and a
+/// cancelled waiter goes to the back of the queue when it asks again. Under a
+/// stream of commits on the same table that made the checkpoint lose the gate
+/// for ever - each 60 s timeout re-queued it behind the next commit, which is
+/// starvation this helper would have *caused*, not observed.
+///
+/// So the wait is a plain `lock().await`, and a separate task prints after the
+/// deadline. It is started before the wait and aborted when the guard arrives.
 pub(crate) async fn lock_or_report<'a, T>(
     gate: &'a tokio::sync::Mutex<T>,
     what: &str,
@@ -195,19 +198,25 @@ pub(crate) async fn lock_or_report<'a, T>(
     else {
         return gate.lock().await;
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(secs), gate.lock()).await {
-        Ok(guard) => guard,
-        Err(_) => {
+    let report = crate::scheduler::scheduler().spawn_task({
+        let what = what.to_string();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            // `{:#?}` forces the capture: `Display` prints "<disabled>" unless
+            // `RUST_LIB_BACKTRACE` is set, and this is exactly the run where it
+            // is worth having.
             eprintln!(
-                "[DEADLOCK] {what}: still waiting for a lock after {secs}s\n{}",
+                "[DEADLOCK] {what}: still waiting after {secs}s\n{:#?}",
                 std::backtrace::Backtrace::force_capture()
             );
-            gate.lock().await
         }
-    }
+    });
+    let guard = gate.lock().await;
+    report.abort();
+    guard
 }
 
-/// [`lock_or_report`] for an `RwLock`'s write or read half.
+/// [`lock_or_report`] for an `RwLock`'s **write** half.
 pub(crate) async fn lock_or_report_write<'a, T>(
     lock: &'a tokio::sync::RwLock<T>,
     what: &str,
@@ -222,16 +231,19 @@ where
     else {
         return lock.write().await;
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(secs), lock.write()).await {
-        Ok(guard) => guard,
-        Err(_) => {
+    let report = crate::scheduler::scheduler().spawn_task({
+        let what = what.to_string();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
             eprintln!(
-                "[DEADLOCK] {what}: still waiting for the lock after {secs}s\n{}",
+                "[DEADLOCK] {what}: still waiting for the write lock after {secs}s\n{:#?}",
                 std::backtrace::Backtrace::force_capture()
             );
-            lock.write().await
         }
-    }
+    });
+    let guard = lock.write().await;
+    report.abort();
+    guard
 }
 
 /// [`lock_or_report`] for an `RwLock`'s **read** half.
@@ -249,16 +261,19 @@ where
     else {
         return lock.read().await;
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(secs), lock.read()).await {
-        Ok(guard) => guard,
-        Err(_) => {
+    let report = crate::scheduler::scheduler().spawn_task({
+        let what = what.to_string();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
             eprintln!(
-                "[DEADLOCK] {what}: still waiting for the read lock after {secs}s\n{}",
+                "[DEADLOCK] {what}: still waiting for the read lock after {secs}s\n{:#?}",
                 std::backtrace::Backtrace::force_capture()
             );
-            lock.read().await
         }
-    }
+    });
+    let guard = lock.read().await;
+    report.abort();
+    guard
 }
 
 /// Marks one table's bottom as running for as long as it lives.
@@ -1488,7 +1503,8 @@ impl Engine {
         }
         if self.engine_handle().is_none() || !self.bottom_pool_attached() {
             let gate = self.bottom_gate(table);
-            let _turn = lock_or_report(&gate, "commit bottom: table gate").await;
+            let _turn =
+                lock_or_report(&gate, &format!("commit bottom: bottom gate of {key}")).await;
             return HeldBottom::scope(&key, work(self)).await;
         }
         let engine = self.engine_handle().expect("checked above");
