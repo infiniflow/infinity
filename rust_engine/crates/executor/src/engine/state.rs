@@ -10651,13 +10651,17 @@ pub(crate) fn apply_highlight_matches(text: &str, mut matches: Vec<(usize, usize
     out
 }
 
-/// `SentenceSplitter` (`rag_analyzer_impl.cpp:627`): splits after
-/// ` *[\.\?!]['")\]\]]* *`, keeping the terminator and its trailing quotes and
-/// spaces in the sentence that precedes them.
+/// `SentenceSplitter` (`rag_analyzer_impl.cpp`): splits after
+/// ` *[\.\?!]['"\)\]]* *`, keeping the terminator and its trailing quotes and
+/// spaces in the sentence that precedes them. The sentences cover the whole
+/// text, so a sentence's offset is the sum of the lengths before it.
 pub(crate) fn split_sentences(text: &str) -> Vec<String> {
     let b = text.as_bytes();
-    let mut out = Vec::new();
+    let mut out: Vec<String> = Vec::new();
     let mut start = 0usize;
+    // Where the next sentence begins: at `start`, or at 0 while the text has
+    // had nothing but terminators.
+    let mut sentence_start = 0usize;
     while start < b.len() {
         let mut found: Option<(usize, usize)> = None;
         let mut k = start;
@@ -10682,15 +10686,19 @@ pub(crate) fn split_sentences(text: &str) -> Vec<String> {
         match found {
             Some((ms, me)) => {
                 if ms > start {
-                    out.push(text[start..me].to_string());
+                    out.push(text[sentence_start..me].to_string());
+                    sentence_start = me;
+                } else if let Some(previous) = out.last_mut() {
+                    previous.push_str(&text[start..me]);
+                    sentence_start = me;
                 }
                 start = me;
             }
-            None => {
-                out.push(text[start..].to_string());
-                break;
-            }
+            None => break,
         }
+    }
+    if sentence_start < b.len() {
+        out.push(text[sentence_start..].to_string());
     }
     out
 }

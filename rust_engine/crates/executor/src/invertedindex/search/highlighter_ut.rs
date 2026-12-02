@@ -148,3 +148,33 @@ fn nfd_document_with_other_analyzer_unchanged() {
     let output = highlight_with_analyzer("ti\u{1ebf}ng", raw_text, &analyzer);
     assert_eq!(output, raw_text);
 }
+
+/// The sentences cover the whole text: a run of terminators stays with the
+/// sentence before it, or with the first one when the text begins with it, and
+/// neither moves the highlights after it nor disappears.
+#[test]
+fn hit_after_a_run_of_terminators() {
+    let cases = [
+        (
+            "Đây... con cáo chạy rất nhanh.",
+            "chạy",
+            " ... con cáo <em>chạy</em> rất nhanh.",
+        ),
+        ("Wait... the fox runs", "fox", " ... the <em>fox</em> runs"),
+        (
+            "What?! Really... a fox. Yes?! No fox here!",
+            "fox",
+            " ... a <em>fox</em>.  ... No <em>fox</em> here!",
+        ),
+        (". the fox ran.", "fox", ". the <em>fox</em> ran."),
+        (
+            "a fox... fox runs",
+            "fox",
+            "a <em>fox</em>... <em>fox</em> runs",
+        ),
+    ];
+    for (raw_text, query, expected) in cases {
+        let output = highlight_with_analyzer(query, raw_text, &analyzer());
+        assert_eq!(output, expected, "{raw_text}");
+    }
+}

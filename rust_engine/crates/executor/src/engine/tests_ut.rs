@@ -14683,6 +14683,59 @@ mod tests {
         );
     }
 
+    /// A run of terminators used to be dropped from the sentences without
+    /// moving the offset of the next one, so every later hit was marked on the
+    /// wrong bytes, or panicked inside a multi-byte character (#3606).
+    #[tokio::test]
+    async fn highlight_marks_the_hit_after_a_run_of_terminators() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE hs (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX hs_idx ON hs (body) USING FULLTEXT WITH (analyzer='standard')")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO hs VALUES (1, 'Đây... con cáo chạy rất nhanh.');")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        let out = rows(
+            &e,
+            "SELECT body HIGHLIGHT body FROM hs SEARCH MATCH TEXT (body, 'chạy', 10);",
+        )
+        .await;
+        assert_eq!(
+            out,
+            vec![vec![" ... con cáo <em>chạy</em> rất nhanh.".to_string()]]
+        );
+    }
+
+    /// The byte scanner of a delimiter field matches tokens that can carry
+    /// terminators, such as `.net` or `wow!!`. At the start of the text they are
+    /// marked on their own bytes; before, the offset was shifted
+    /// (`<em>net </em>runs`). C++ highlights every field with `rag-coarse`
+    /// (`bound_select_statement_impl.cpp`), whose tokens carry no terminators,
+    /// so this pins the Rust scanner only.
+    #[test]
+    fn a_delimiter_field_marks_a_token_with_terminators_at_the_start() {
+        let delims: Option<Vec<char>> = Some(Vec::new());
+        assert_eq!(
+            highlight_text(".net runs", &[".net".to_string()], &delims),
+            "<em>.net</em> runs"
+        );
+        assert_eq!(
+            highlight_text("wow!! great", &["wow!!".to_string()], &delims),
+            "<em>wow!!</em>  ... "
+        );
+        assert_eq!(
+            highlight_text("...", &["...".to_string()], &delims),
+            "<em>...</em>"
+        );
+    }
+
     /// A delimiter family highlights whole tokens, like
     /// `Highlighter::GetASCIIWordHighlight` with that analyzer: a substring that
     /// is not a token of its own is not a match. `Some([])` is the keyword

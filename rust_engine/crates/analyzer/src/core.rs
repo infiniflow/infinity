@@ -2938,6 +2938,22 @@ mod rag_analyzer_tests {
     use std::path::{Path, PathBuf};
     use std::process::Command;
 
+    /// C++: `SentenceSplitter`. The tokenization pipeline never passes it a
+    /// terminator, so nothing else reaches these cases.
+    #[test]
+    fn sentence_split_covers_the_whole_text() {
+        for (text, expected) in [
+            ("", vec![]),
+            ("...", vec!["..."]),
+            (". a", vec![". a"]),
+            ("a", vec!["a"]),
+            ("a... b", vec!["a... ", "b"]),
+            ("?! a.\" b! .", vec!["?! a.\" ", "b! ."]),
+        ] {
+            assert_eq!(sentence_split(text), expected, "{text:?}");
+        }
+    }
+
     /// The reference fixture: a missing resource directory is a hard failure.
     fn resource_dir() -> std::path::PathBuf {
         super::resource_path()

@@ -1496,11 +1496,14 @@ pub(crate) fn for_each_nltk_word(text: &str, mut f: impl FnMut(&str)) {
 /// C++: `SentenceSplitter` — split after a `.`/`?`/`!` plus closing quotes and
 /// spaces. The tokenization pipeline has already replaced every such character
 /// with a space, so this normally yields the whole segment; the port keeps the
-/// reference's behavior for direct callers.
+/// reference's behavior for direct callers. The sentences cover the whole text.
 pub(crate) fn sentence_split(text: &str) -> Vec<String> {
     let bytes = text.as_bytes();
-    let mut result = Vec::new();
+    let mut result: Vec<String> = Vec::new();
     let mut start = 0usize;
+    // Where the next sentence begins: at `start`, or at 0 while the text has
+    // had nothing but terminators.
+    let mut sentence_start = 0usize;
     while start < bytes.len() {
         let mut found = None;
         for position in start..bytes.len() {
@@ -1523,15 +1526,19 @@ pub(crate) fn sentence_split(text: &str) -> Vec<String> {
         match found {
             Some((match_start, match_end)) => {
                 if match_start > start {
-                    result.push(text[start..match_end].to_string());
+                    result.push(text[sentence_start..match_end].to_string());
+                    sentence_start = match_end;
+                } else if let Some(previous) = result.last_mut() {
+                    previous.push_str(&text[start..match_end]);
+                    sentence_start = match_end;
                 }
                 start = match_end;
             }
-            None => {
-                result.push(text[start..].to_string());
-                break;
-            }
+            None => break,
         }
+    }
+    if sentence_start < bytes.len() {
+        result.push(text[sentence_start..].to_string());
     }
     result
 }
