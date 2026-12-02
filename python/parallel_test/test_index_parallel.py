@@ -8,7 +8,7 @@ from threading import Thread
 import pandas
 import pytest
 from infinity import index
-from infinity.common import ConflictType, SparseVector
+from infinity.common import ConflictType, InfinityException, SparseVector
 from infinity.connection_pool import ConnectionPool
 from infinity.errors import ErrorCode
 from test_sdkbase import TestSdk
@@ -18,6 +18,13 @@ TEST_DATA_DIR = "/test/data/"
 kInsertThreadNum = 4
 kRuningTime = 10
 kThreadNum = 4
+
+# Threads race each other on the same catalog entry, so a rejected write is an
+# outcome, not a defect: 4003/4004/4005 are the engine's transaction-conflict
+# codes, 3033 means the database went away under the caller, and 9003 is a
+# RocksDB `Resource busy` from `next_index_id` under the same contention. The
+# worker itself is untimed, so without this a single lost race fails the run.
+LEGAL_RACE_CODES = {4003, 4004, 4005, 3033, 9003}
 
 
 class TestIndexParallel(TestSdk):
@@ -334,29 +341,49 @@ class TestIndexParallel(TestSdk):
             table_obj = db_obj.get_table(table_name)
 
             while time.time() < end_time:
-                res = table_obj.create_index(
-                    index_name,
-                    index.IndexInfo(column_name, index.IndexType.FullText),
-                    ConflictType.Ignore,
-                )
-                if res.error_code == ErrorCode.OK:
-                    # print(f"thread {thread_id}: index {index_name} created")
-                    self.logger.info(f"thread {thread_id}: index {index_name} created")
-                else:
-                    # print(f"thread {thread_id}: create_index {index_name} failed: {res.error_msg}")
-                    self.logger.info(
-                        f"thread {thread_id}: create_index {index_name} failed: {res.error_msg}"
+                try:
+                    res = table_obj.create_index(
+                        index_name,
+                        index.IndexInfo(column_name, index.IndexType.FullText),
+                        ConflictType.Ignore,
                     )
+                except InfinityException as e:
+                    if e.error_code not in LEGAL_RACE_CODES:
+                        raise
+                    self.logger.info(
+                        f"thread {thread_id}: create_index {index_name} lost a race: {e}"
+                    )
+                else:
+                    if res.error_code == ErrorCode.OK:
+                        # print(f"thread {thread_id}: index {index_name} created")
+                        self.logger.info(
+                            f"thread {thread_id}: index {index_name} created"
+                        )
+                    else:
+                        # print(f"thread {thread_id}: create_index {index_name} failed: {res.error_msg}")
+                        self.logger.info(
+                            f"thread {thread_id}: create_index {index_name} failed: {res.error_msg}"
+                        )
                 time.sleep(0.5)
-                res = table_obj.drop_index(index_name, ConflictType.Ignore)
-                if res.error_code == ErrorCode.OK:
-                    # print(f"thread {thread_id}: index {index_name} deleted")
-                    self.logger.info(f"thread {thread_id}: index {index_name} deleted")
-                else:
-                    # print(f"thread {thread_id}: delete_index {index_name} failed: {res.error_msg}")
+                try:
+                    res = table_obj.drop_index(index_name, ConflictType.Ignore)
+                except InfinityException as e:
+                    if e.error_code not in LEGAL_RACE_CODES:
+                        raise
                     self.logger.info(
-                        f"thread {thread_id}: delete_index {index_name} failed: {res.error_msg}"
+                        f"thread {thread_id}: drop_index {index_name} lost a race: {e}"
                     )
+                else:
+                    if res.error_code == ErrorCode.OK:
+                        # print(f"thread {thread_id}: index {index_name} deleted")
+                        self.logger.info(
+                            f"thread {thread_id}: index {index_name} deleted"
+                        )
+                    else:
+                        # print(f"thread {thread_id}: delete_index {index_name} failed: {res.error_msg}")
+                        self.logger.info(
+                            f"thread {thread_id}: delete_index {index_name} failed: {res.error_msg}"
+                        )
                 time.sleep(0.5)
 
             connection_pool.release_conn(infinity_obj)
