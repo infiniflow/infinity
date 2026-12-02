@@ -95,6 +95,7 @@ export struct ChunkIndexSnapshotInfo {
     std::string base_name_{};
     RowID base_row_id_{};
     size_t row_cnt_{};
+    size_t term_cnt_{}; // total token count, the BM25 input; full-text only
     size_t index_size_{};
     nlohmann::json Serialize();
     static std::shared_ptr<ChunkIndexSnapshotInfo> Deserialize(const nlohmann::json &chunk_index_json);

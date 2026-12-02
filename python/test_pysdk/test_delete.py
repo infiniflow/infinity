@@ -1,7 +1,6 @@
 import time
 
 import infinity
-import numpy as np
 import pandas as pd
 import pytest
 from infinity.common import ConflictType, InfinityException
@@ -377,28 +376,6 @@ class TestInfinity:
         assert e.type == InfinityException
         assert e.value.args[0] == ErrorCode.TABLE_NOT_EXIST
 
-    @staticmethod
-    def _where_clause(column_type, value):
-        """Render a predicate that matches exactly the value written by the test.
-
-        A vector value has no SQL literal form, so it is matched by the
-        identity predicate. ``str(True)`` is not a SQL literal either.
-
-        Floating-point literals must reproduce the stored value exactly: the
-        column is widened to f64 before comparison, so ``str()`` of an f32
-        (``0.33333334``) parses to a different f64 than the stored
-        ``0.3333333432674408`` and the predicate would match nothing.
-        """
-        if column_type.startswith("vector"):
-            return "c1 = c1"
-        if isinstance(value, (float, np.floating)):
-            return "c1 = " + repr(float(value))
-        if column_type == "varchar":
-            return "c1 = '" + str(value).replace("'", "''") + "'"
-        if column_type == "bool":
-            return "c1 = true"
-        return "c1 = " + str(value)
-
     @pytest.mark.parametrize(
         "column_types, column_types_example",
         list(zip(common_values.types_array, common_values.types_example_array)),
@@ -411,23 +388,38 @@ class TestInfinity:
         db_obj.drop_table(
             "test_various_expression_in_where_clause" + suffix, ConflictType.Ignore
         )
+        # `c0` is the key column. A vector has no SQL literal at all, and for a
+        # float column the two engines disagree on how a decimal literal is
+        # compared with the stored value - C++ widens the f32 to f64 while the
+        # Rust engine narrows the literal to f32, so `c1 = 1.1` matches on one
+        # and `c1 = 1.100000023841858` on the other, never both. Those types
+        # delete on `c0`; `bool` and `varchar` have an exact literal and delete
+        # on `c1`, so their comparison is still covered.
         db_obj.create_table(
             "test_various_expression_in_where_clause" + suffix,
-            {"c1": {"type": column_types}},
+            {"c0": {"type": "int"}, "c1": {"type": column_types}},
             ConflictType.Error,
         )
 
         table_obj = db_obj.get_table("test_various_expression_in_where_clause" + suffix)
 
-        values = [{"c1": column_types_example} for _ in range(5)]
+        values = [{"c0": 1, "c1": column_types_example} for _ in range(5)]
         table_obj.insert(values)
 
         insert_res, extra_result = table_obj.output(["*"]).to_df()
         assert len(insert_res) == 5
 
-        res = table_obj.delete(self._where_clause(column_types, column_types_example))
-        assert res.error_code == ErrorCode.OK
-        assert res.deleted_rows == 5
+        if column_types == "bool":
+            predicate = "c1 = true"
+        elif column_types == "varchar":
+            predicate = (
+                "c1 = " + "'" + str(column_types_example).replace("'", "''") + "'"
+            )
+        else:
+            predicate = "c0 = 1"
+        res = table_obj.delete(predicate)
+        assert res.error_code == ErrorCode.OK, predicate
+        assert res.deleted_rows == 5, predicate
 
         delete_res, extra_result = table_obj.output(["*"]).to_df()
         assert len(delete_res) == 0

@@ -5961,6 +5961,7 @@ Status NewTxn::ProcessSnapshotRestorationData(const std::string &db_name,
                 wal_chunk_index_info.base_name_ = chunk_index->base_name_;
                 wal_chunk_index_info.base_rowid_ = chunk_index->base_row_id_;
                 wal_chunk_index_info.row_count_ = chunk_index->row_cnt_;
+                wal_chunk_index_info.term_count_ = chunk_index->term_cnt_;
                 wal_chunk_index_info.index_size_ = chunk_index->index_size_;
                 wal_segment_index_info.chunk_infos_.push_back(wal_chunk_index_info);
             }

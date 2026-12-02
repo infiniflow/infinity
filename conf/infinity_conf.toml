@@ -47,13 +47,17 @@ mem_index_capacity       = 65536
 snapshot_dir            = "/var/infinity/snapshots"
 
 [buffer]
-# Left unset on purpose: 90% of this machine's physical memory, or the cgroup
-# limit when the process runs under one. Pin a value only to cap below that.
+# Left unset on purpose. The Rust engine derives 90% of this machine's memory,
+# or of the cgroup limit when the process runs under one; the C++ engine falls
+# back to its built-in 8GB. Pin a value only to give both the same ceiling.
 # buffer_manager_size    = "4GB"
 lru_num                  = 7
 temp_dir                 = "/var/infinity/tmp"
 result_cache             = "off"
-# Half of buffer_manager_size (including the derived default) when omitted.
+# When omitted, the default differs by engine: the Rust engine derives half of
+# `buffer_manager_size` (including the machine-derived default), while the C++
+# engine uses a fixed 4GB constant and does not follow the buffer at all. Pin a
+# value whenever the two have to agree.
 # unsealed_memory_quota  = "1GB"
 # Periodic reclaim of memory that is not on disk yet (buffer + index tails):
 # tables nobody writes any more would otherwise hold it until the process ends.

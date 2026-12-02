@@ -1184,9 +1184,15 @@ public:
                                 ToLower(func_name);
 
                                 if (func_name == "fde") {
-                                    // Parse FDE function parameters
-                                    auto tensor_data_result = value_obj["tensor_data"].get_array();
+                                    // Parse FDE function parameters. The scalar
+                                    // comes first on purpose: simdjson's ondemand
+                                    // reader invalidates a container once a later
+                                    // field is read, so fetching `target_dimension`
+                                    // before a row is iterated made `row.get_array()`
+                                    // report INCORRECT_TYPE and every 2D tensor was
+                                    // rejected as "must be a 2D array".
                                     auto target_dim_result = value_obj["target_dimension"].get_uint64();
+                                    auto tensor_data_result = value_obj["tensor_data"].get_array();
 
                                     if (tensor_data_result.error() != simdjson::SUCCESS || target_dim_result.error() != simdjson::SUCCESS) {
                                         json_response["error_code"] = ErrorCode::kInvalidJsonFormat;
@@ -1198,8 +1204,8 @@ public:
                                         return ResponseFactory::createResponse(http_status, json_response.dump());
                                     }
 
-                                    auto tensor_array = tensor_data_result.value();
                                     auto target_dimension = target_dim_result.value();
+                                    auto tensor_array = tensor_data_result.value();
 
                                     // Create FDE function expression
                                     auto func_expr = std::make_unique<FunctionExpr>();

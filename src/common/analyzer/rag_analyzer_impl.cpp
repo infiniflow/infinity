@@ -279,6 +279,18 @@ bool IsChinese(const std::string &str) {
     return false;
 }
 
+// Chinese characters in a token, in one pass over byte offsets. UTF8Substr(token, i, 1)
+// rescans from the start for every i, which made a long token quadratic.
+static std::size_t CountChinese(const std::string &token) {
+    std::size_t count = 0;
+    for (std::size_t i = 0; i < token.size();) {
+        const std::size_t char_len = UTF8_BYTE_LENGTH_TABLE[static_cast<uint8_t>(token[i])];
+        count += IsChinese(token.substr(i, char_len));
+        i += char_len;
+    }
+    return count;
+}
+
 bool IsAlphabet(const std::string &str) {
     for (std::size_t i = 0; i < str.length(); ++i) {
         unsigned char c = str[i];
@@ -1595,31 +1607,24 @@ void RAGAnalyzer::SplitByLang(const std::string &line, std::vector<std::pair<std
             continue;
         }
 
+        // One forward pass over byte offsets (s: run start, e: next character). A
+        // character is as long as its lead byte says, cut by substr at the end of the
+        // chunk, which is how UTF8Length and UTF8Substr read malformed UTF-8; calling
+        // them per character made a long chunk quadratic.
         std::size_t s = 0;
-        std::size_t e = s + 1;
-        bool zh = IsChinese(UTF8Substr(a, s, 1));
-
-        while (e < UTF8Length(a)) {
-            bool _zh = IsChinese(UTF8Substr(a, e, 1));
-            if (_zh == zh) {
-                e++;
-                continue;
+        std::size_t e = 0;
+        bool zh = false;
+        while (e < a.size()) {
+            const std::size_t char_len = UTF8_BYTE_LENGTH_TABLE[static_cast<uint8_t>(a[e])];
+            const bool _zh = IsChinese(a.substr(e, char_len));
+            if (e > 0 && _zh != zh) {
+                txt_lang_pairs.emplace_back(a.substr(s, e - s), zh);
+                s = e;
             }
-
-            std::string segment = UTF8Substr(a, s, e - s);
-            txt_lang_pairs.emplace_back(segment, zh);
-
-            s = e;
-            e = s + 1;
             zh = _zh;
+            e += char_len;
         }
-
-        if (s >= UTF8Length(a)) {
-            continue;
-        }
-
-        std::string segment = UTF8Substr(a, s, e - s);
-        txt_lang_pairs.emplace_back(segment, zh);
+        txt_lang_pairs.emplace_back(a.substr(s), zh);
     }
 }
 
@@ -2504,14 +2509,8 @@ void RAGAnalyzer::FineGrainedTokenizeWithPosition(const std::string &text,
     Split(tokens_str, blank_pattern_, tks);
 
     std::size_t zh_num = 0;
-    for (auto &token : tks) {
-        int len = UTF8Length(token);
-        for (int i = 0; i < len; ++i) {
-            std::string t = UTF8Substr(token, i, 1);
-            if (IsChinese(t)) {
-                zh_num++;
-            }
-        }
+    for (const auto &token : tks) {
+        zh_num += CountChinese(token);
     }
 
     // NFC changed a token only if it changes the input bytes of its span; every
@@ -2592,10 +2591,13 @@ void RAGAnalyzer::FineGrainedTokenizeWithPosition(const std::string &text,
             std::vector<std::pair<std::vector<std::string>, double>> sorted_tokens;
             SortTokens(token_list, sorted_tokens);
             const auto &stk = sorted_tokens[1].first;
-            // In every branch, each part of a token NFC changed gets the span of the whole
-            // token, which never ends before it starts. NFC can change lengths and move
-            // combining marks, so offsets inside such a token do not map to input bytes.
-            const bool changed = token_composed(start_pos, end_pos);
+            // The parts add up the token's own byte lengths, which are input offsets only
+            // if NFC left the token as it is and it is as long as its span. StrQ2B,
+            // folding, stemming and merges can change the length (lowercasing keeps it);
+            // then every part gets the span of the whole token, which never ends before it
+            // starts.
+            const bool own_offsets = !token_composed(start_pos, end_pos) && start_pos <= end_pos && token.size() == end_pos - start_pos;
+            const std::pair whole_span{start_pos, std::max(end_pos, start_pos)};
 
             if (stk.size() == token_len) {
                 fine_tokens.push_back(token);
@@ -2613,9 +2615,9 @@ void RAGAnalyzer::FineGrainedTokenizeWithPosition(const std::string &text,
                 if (need_append_stk) {
                     unsigned sub_pos = start_pos;
                     for (auto &t : stk) {
-                        unsigned sub_end = sub_pos + UTF8Length(t);
+                        unsigned sub_end = sub_pos + static_cast<unsigned>(t.size());
                         fine_tokens.push_back(t);
-                        fine_positions.push_back(changed ? std::pair{start_pos, std::max(end_pos, start_pos)} : std::pair{sub_pos, sub_end});
+                        fine_positions.push_back(own_offsets ? std::pair{sub_pos, sub_end} : whole_span);
                         sub_pos = sub_end;
                     }
                 }
@@ -2624,7 +2626,7 @@ void RAGAnalyzer::FineGrainedTokenizeWithPosition(const std::string &text,
                 for (auto &t : stk) {
                     unsigned sub_end = sub_pos + static_cast<unsigned>(t.size());
                     fine_tokens.push_back(t);
-                    fine_positions.push_back(changed ? std::pair{start_pos, std::max(end_pos, start_pos)} : std::pair{sub_pos, sub_end});
+                    fine_positions.push_back(own_offsets ? std::pair{sub_pos, sub_end} : whole_span);
                     sub_pos = sub_end;
                 }
             }
@@ -2641,14 +2643,8 @@ void RAGAnalyzer::FineGrainedTokenize(const std::string &tokens, std::vector<std
     Split(tokens, blank_pattern_, tks);
     std::vector<std::string> res;
     std::size_t zh_num = 0;
-    for (auto &token : tks) {
-        int len = UTF8Length(token);
-        for (int i = 0; i < len; ++i) {
-            std::string t = UTF8Substr(token, i, 1);
-            if (IsChinese(t)) {
-                zh_num++;
-            }
-        }
+    for (const auto &token : tks) {
+        zh_num += CountChinese(token);
     }
     if (zh_num < tks.size() * 0.2) {
         for (auto &token : tks) {
