@@ -441,7 +441,8 @@ impl Engine {
     /// table's bottom gate instead of blocking on it.
     pub async fn write_blocks_bounded_async(&self, table: &str, bound_ts: u64) -> Result<usize> {
         let gate = self.bottom_gate(table);
-        let _turn = gate.lock().await;
+        let _turn =
+            crate::engine::statements::lock_or_report(&gate, "block write: bottom gate").await;
         self.write_blocks_mode(table, &[], false, bound_ts)
     }
 
@@ -2130,7 +2131,8 @@ impl Engine {
     async fn flush_table(&self, meta: &catalog::TableMeta, bound_ts: u64) -> Result<bool> {
         let key = self.table_key(&meta.name);
         let gate = self.bottom_gate(&key);
-        let _turn = gate.lock().await;
+        let _turn =
+            crate::engine::statements::lock_or_report(&gate, "checkpoint: table bottom gate").await;
         // The gate is held for the rest of the call, so the rest *is* the
         // table's bottom and is marked as such: anything it reaches that asks
         // `HeldBottom::holds` must not take the gate again.
@@ -10572,7 +10574,11 @@ impl Engine {
         // they never land on a source's file or a retired id.
         let set = self.index_segment_set(table);
         let index_id = self.index_position(table, index_name)? as u64;
-        let next = self.next_index_chunk_id(&set, &index_id.to_string(), 0);
+        let next = self
+            .storage
+            .catalog
+            .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)
+            .unwrap_or_else(|_| self.next_index_chunk_id(&set, &index_id.to_string(), 0));
         let deprecate_ids: Vec<u32> = chunks.iter().map(|c| c.id as u32).collect();
         let indexes: Vec<&PlaidIndex> = chunks.iter().map(|c| &c.index).collect();
         let merged = Self::merge_plaid_chunk_indexes(&indexes)?;
@@ -10756,7 +10762,18 @@ impl Engine {
             // comes back and two dumps never share a file.
             let set = self.index_segment_set(&table);
             let index_id = self.index_position(&table, index_name)? as u64;
-            let chunk_id = self.next_index_chunk_id(&set, &index_id.to_string(), 0);
+            // **Atomic** (`take_next_chunk_id` bumps the counter under a lock
+            // in one batch): `next_index_chunk_id` only reads it, so two dumps
+            // that both call it are handed the same id, and the second one
+            // overwrites the first's `chunk_{id}.idx` **and** its
+            // `rows_{id}.bin`. The rows of the first dump then have no file and
+            // no record left; a reload cannot name them, and a self-query for
+            // one of them is answered short - the lane's `ix_26` miss.
+            let chunk_id = self
+                .storage
+                .catalog
+                .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)
+                .unwrap_or_else(|_| self.next_index_chunk_id(&set, &index_id.to_string(), 0));
             let path = mirror.dir.join(format!("chunk_{chunk_id}.idx"));
             let written = Self::write_plaid_chunk_file(&path, &index)?;
             Self::write_plaid_chunk_rows(&mirror.dir, u64::from(chunk_id), &rows)?;
@@ -10918,7 +10935,11 @@ impl Engine {
         // extending here made a checkpoint rewrite the newest chunk (an O(tail)
         // copy per dump) and hid the growth from the loader, which then had to
         // merge the whole chain on every open.
-        let next = self.next_index_chunk_id(&set, &index_id.to_string(), 0);
+        let next = self
+            .storage
+            .catalog
+            .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)
+            .unwrap_or_else(|_| self.next_index_chunk_id(&set, &index_id.to_string(), 0));
         let path = mirror.dir.join(format!("chunk_{next}.idx"));
         let written = Self::write_plaid_chunk_file(&path, &index)?;
         Self::write_plaid_chunk_rows(&mirror.dir, u64::from(next), &rows)?;

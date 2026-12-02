@@ -176,6 +176,91 @@ thread_local! {
 type SelectFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Vec<String>, Batch)>> + Send + 'a>>;
 
+/// Locks `gate`, and reports what it was waiting on if that takes too long.
+///
+/// A stall where every thread is parked shows nothing in a thread dump: no
+/// thread is *inside* the wait, because the tasks that hold the locks the
+/// others want are themselves pending. This turns the wait itself into the
+/// evidence - after `INF_DEADLOCK_SECS` it prints the gate, the waiter and a
+/// backtrace, then keeps waiting. Gated by the variable so a normal run pays
+/// nothing beyond one `tokio::time` timer it already had.
+pub(crate) async fn lock_or_report<'a, T>(
+    gate: &'a tokio::sync::Mutex<T>,
+    what: &str,
+) -> tokio::sync::MutexGuard<'a, T> {
+    let Some(secs) = std::env::var("INF_DEADLOCK_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+    else {
+        return gate.lock().await;
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(secs), gate.lock()).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            eprintln!(
+                "[DEADLOCK] {what}: still waiting for a lock after {secs}s\n{}",
+                std::backtrace::Backtrace::force_capture()
+            );
+            gate.lock().await
+        }
+    }
+}
+
+/// [`lock_or_report`] for an `RwLock`'s write or read half.
+pub(crate) async fn lock_or_report_write<'a, T>(
+    lock: &'a tokio::sync::RwLock<T>,
+    what: &str,
+) -> tokio::sync::RwLockWriteGuard<'a, T>
+where
+    T: ?Sized,
+{
+    let Some(secs) = std::env::var("INF_DEADLOCK_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+    else {
+        return lock.write().await;
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(secs), lock.write()).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            eprintln!(
+                "[DEADLOCK] {what}: still waiting for the lock after {secs}s\n{}",
+                std::backtrace::Backtrace::force_capture()
+            );
+            lock.write().await
+        }
+    }
+}
+
+/// [`lock_or_report`] for an `RwLock`'s **read** half.
+pub(crate) async fn lock_or_report_read<'a, T>(
+    lock: &'a tokio::sync::RwLock<T>,
+    what: &str,
+) -> tokio::sync::RwLockReadGuard<'a, T>
+where
+    T: ?Sized,
+{
+    let Some(secs) = std::env::var("INF_DEADLOCK_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+    else {
+        return lock.read().await;
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(secs), lock.read()).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            eprintln!(
+                "[DEADLOCK] {what}: still waiting for the read lock after {secs}s\n{}",
+                std::backtrace::Backtrace::force_capture()
+            );
+            lock.read().await
+        }
+    }
+}
+
 /// Marks one table's bottom as running for as long as it lives.
 ///
 /// Two forms, because the bottom has two callers:
@@ -1403,7 +1488,7 @@ impl Engine {
         }
         if self.engine_handle().is_none() || !self.bottom_pool_attached() {
             let gate = self.bottom_gate(table);
-            let _turn = gate.lock().await;
+            let _turn = lock_or_report(&gate, "commit bottom: table gate").await;
             return HeldBottom::scope(&key, work(self)).await;
         }
         let engine = self.engine_handle().expect("checked above");

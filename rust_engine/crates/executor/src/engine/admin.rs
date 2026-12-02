@@ -1389,7 +1389,11 @@ impl Engine {
 
     pub(crate) async fn flush_storage(&self) -> Result<()> {
         // One checkpoint at a time: the block mirror is rewritten in place.
-        let _serial = self.storage.flush_lock.write().await;
+        let _serial = crate::engine::statements::lock_or_report_write(
+            &self.storage.flush_lock,
+            "checkpoint: flush_lock write",
+        )
+        .await;
         // `NewTxn::Checkpoint`: the blocks are written at this transaction's
         // `begin_ts`, so only rows of transactions that already finished reach
         // the files. The frame's payload is what the store flush covers, which

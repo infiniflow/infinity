@@ -1999,7 +1999,13 @@ impl Engine {
             // which the checkpoint's shared lock already allows.
             let _serial = match early {
                 Some(guard) => guard,
-                None => self.storage.flush_lock.read().await,
+                None => {
+                    crate::engine::statements::lock_or_report_read(
+                        &self.storage.flush_lock,
+                        "index dump: flush_lock read",
+                    )
+                    .await
+                }
             };
             // The decisive read, with imports excluded: `stage_import` holds
             // this lock to raise the marker, so a marker that is absent here
@@ -2493,6 +2499,22 @@ impl Engine {
 
     /// Drops one multi-vector index's cached instance so the next query
     /// rebuilds or reloads it from the chunks the dump just wrote.
+    /// [`Self::invalidate_multivector_index`] by index name, for a test that
+    /// drives the same window a dump leaves.
+    #[cfg(debug_assertions)]
+    pub fn invalidate_multivector_index_for_test(&self, table: &str, index: &str) {
+        let id = self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))
+            .ok()
+            .and_then(|indexes| indexes.into_iter().find(|im| im.name == index))
+            .map(|im| im.id);
+        if let Some(id) = id {
+            self.invalidate_multivector_index(table, id);
+        }
+    }
+
     fn invalidate_multivector_index(&self, table: &str, index_id: u64) {
         let key = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
