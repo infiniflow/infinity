@@ -8816,41 +8816,37 @@ impl Engine {
             if rows == 0 {
                 continue;
             }
-            // `DumpMemIndex` dumps the segment's **memory index**, which holds
-            // only the rows appended since that segment's last dump
-            // (`IVFIndexInMem::GetChunkIndexMetaInfo` reports
-            // `begin_row_id_`/`input_row_count_`, and `AppendMemIndex` starts a
-            // new one at the first row no chunk covers). Writing the whole
-            // segment again made a 130-row table's second dump a 100-row chunk
-            // where the reference's was the 30 rewritten/appended rows, so the
-            // chunks no longer tiled the segment.
-            // `PopulateIndex(…, kCreateIndex)` is what the reference's
-            // `CREATE INDEX` runs, so its chunk exists before any dump. The port
-            // defers that work to the first dump, so a segment with **no**
-            // chunk yet is still populated as a whole - and its record then
-            // replaces (there is nothing to extend).
-            let recorded: u64 = catalog::layout::read_index_chunks(
-                self.storage.catalog.store().as_ref(),
-                &db_id.to_string(),
-                &meta.id.to_string(),
-                &index_id.to_string(),
-            )
-            .unwrap_or_default()
-            .into_iter()
-            .find(|(id, _)| *id == segment)
-            .map(|(_, chunks)| chunks.iter().map(|(_, info)| info.row_count).sum())
-            .unwrap_or(0);
-            let populate_whole = !tail || recorded == 0;
-            let from = if populate_whole {
-                0
-            } else {
+            // A dump writes the segment's **memory index** and nothing else,
+            // exactly as HNSW and full-text do: `IVFIndexInMem` is created at
+            // `AppendMemIndex`'s `base_row_id` and holds the rows appended since
+            // that segment's last dump, so the chunk is the serialisation of
+            // what is buffered (`IVFIndexInMem::GetChunkIndexMetaInfo` ->
+            // `ChunkIndexMetaInfo{begin_row_id_, input_row_count_}`).
+            //
+            // The segment's **whole** set is written once, by `CREATE INDEX`'s
+            // `PopulateIndex(…, kCreateIndex)` (`write_ivf_index`, `tail =
+            // false`), which materialises the first chunk before any dump runs.
+            // That is the arrangement HNSW and full-text already use: their
+            // create-index statement fills the memory index, and every later
+            // dump serialises the tail. Writing the whole segment here instead
+            // made a 130-row table's second dump a 100-row chunk where the
+            // reference's was the 30 appended rows, so the chunks stopped
+            // tiling the segment.
+            //
+            let from = if tail {
+                // A **dump** writes only what the segment's memory index holds.
+                // With nothing buffered it contributes nothing: `DumpMemIndex`
+                // returns "empty mem index" before a chunk is allocated, and
+                // leaves no record either.
                 let (first, rows) = self.ivf_memory_tail(&table, index_id as u64, segment);
                 if rows == 0 {
-                    // `DumpMemIndex` returns "empty mem index" before a chunk
-                    // is allocated, and so leaves no record either.
                     continue;
                 }
                 first
+            } else {
+                // `CREATE INDEX` / compaction / import: `PopulateIvfIndexInner`
+                // is handed a `SegmentMeta` and builds the segment's whole set.
+                0
             };
             let (count, chunk) = self
                 .ivf_chunk_from(&table, &column, &options, Some(segment), from)
@@ -8901,7 +8897,7 @@ impl Engine {
                 index_size: 0,
                 commit_ts: crate::engine::chunk_commit_ts(self),
             };
-            if !populate_whole {
+            if tail {
                 // A dump's chunk **extends** the segment's coverage, so it is
                 // appended like any other (`AddNewChunkIndex1`); replacing the
                 // list would drop the earlier chunk's rows.

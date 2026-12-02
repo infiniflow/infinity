@@ -2480,8 +2480,13 @@ impl Engine {
                         let _ = self.sparse_index_by_id(table, column, index_id, width);
                     }
                 }
-                // An IVF index keeps a memory segment for rows written before
-                // the next mirror dump.
+                // An IVF index materialises its **first** chunk here, exactly as
+                // HNSW and full-text fill their memory index here: the rows the
+                // table already holds become one whole-segment chunk, and every
+                // later dump only serialises the rows written since
+                // (`write_ivf_tail`). Without this a dump had to re-read the
+                // whole segment to find its rows, because nothing else had
+                // written the first chunk.
                 if index_type.eq_ignore_ascii_case("IVF") {
                     if let Some(index_id) = created_index_id {
                         let tkey = self.table_key(table);
@@ -2493,6 +2498,9 @@ impl Engine {
                             .ivf_mem
                             .entry(index_id)
                             .or_default();
+                    }
+                    if has_rows {
+                        let _ = self.write_ivf_index(table, name).await;
                     }
                 }
                 // `PrepareCommitCreateIndex` -> `PopulateIndex` over every

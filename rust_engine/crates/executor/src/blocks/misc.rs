@@ -3003,6 +3003,84 @@ mod tests {
         assert_eq!(rows, vec![vec!["1".to_string()], vec!["2".to_string()]]);
     }
 
+    /// `CREATE INDEX` writes the first IVF chunk; a later dump writes only the
+    /// rows appended since.
+    ///
+    /// This is the arrangement HNSW and full-text use: the create-index
+    /// statement materialises the segment's whole set, and every dump after it
+    /// serialises the memory tail. The port used to defer that first build to
+    /// the first dump and re-read the whole segment there (`recorded == 0`),
+    /// which made a dump's chunk describe rows it did not own.
+    #[tokio::test]
+    async fn create_index_writes_the_first_ivf_chunk_and_dumps_extend_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE ivc (id INT, v EMBEDDING(FLOAT,2));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO ivc VALUES (1,[0,0]), (2,[0,1]), (3,[10,10]), (4,[10,11]);")
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX ivc_idx ON ivc (v) USING IVF WITH (metric = l2);")
+            .await
+            .unwrap();
+        let index_id = engine
+            .index_ids_on_column_of_kind("ivc", "v", &["IVF"])
+            .into_iter()
+            .next()
+            .unwrap();
+        let chunks = |e: &Engine| e.catalog_index_files("ivc", index_id).len();
+        assert_eq!(
+            chunks(&engine),
+            1,
+            "CREATE INDEX builds and publishes the first chunk"
+        );
+
+        // The rows written after the create are the dump's whole job.
+        engine
+            .execute("INSERT INTO ivc VALUES (5,[20,20]), (6,[20,21]);")
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+        engine
+            .dump_index_transaction("ivc", "ivc_idx")
+            .await
+            .unwrap();
+        assert_eq!(chunks(&engine), 2, "the dump appended one chunk");
+
+        let meta = engine
+            .storage
+            .catalog
+            .get_table_by_name("default_db.ivc")
+            .unwrap()
+            .unwrap();
+        let levels = catalog::layout::read_index_chunks(
+            engine.storage.catalog.store().as_ref(),
+            &engine.database_id_of("default_db.ivc").to_string(),
+            &meta.id.to_string(),
+            &index_id.to_string(),
+        )
+        .unwrap();
+        let mut records: Vec<(u64, u64)> = levels
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
+            .map(|(_, info)| (info.base_row_id, info.row_count))
+            .collect();
+        records.sort_unstable();
+        let counts: Vec<u64> = records.iter().map(|(_, rows)| *rows).collect();
+        assert_eq!(
+            counts,
+            vec![4, 2],
+            "the first chunk covers the four rows CREATE INDEX found, \
+             the second only the two appended after it"
+        );
+    }
+
     #[tokio::test]
     async fn ivf_index_mirror_roundtrips_the_vectors() {
         let dir = tempfile::tempdir().unwrap();
