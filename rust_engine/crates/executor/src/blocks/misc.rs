@@ -3003,6 +3003,67 @@ mod tests {
         assert_eq!(rows, vec![vec!["1".to_string()], vec!["2".to_string()]]);
     }
 
+    /// A dump whose build pauses and resumes across batches still names every
+    /// row exactly once.
+    ///
+    /// `build_plaid_chunk` serialises the walk (`for_each_tensor_doc`) in
+    /// batches, and `Pause` resumes from a cursor whose `seen` and `within` are
+    /// two independent counters over the same documents. A row counted twice is
+    /// stored twice; a row skipped leaves a gap no chunk's `rows_{id}.bin`
+    /// names, and a search can then never reach it - which is what a short
+    /// `PLAID recall@100` answer looks like.
+    #[tokio::test]
+    async fn a_paused_plaid_build_names_every_row_once() {
+        let dir = tempfile::tempdir().unwrap();
+        // 4 tokens x 4 dims x 4 bytes = 64 bytes per document, so 128 bytes is
+        // exactly two documents per batch: every third row crosses a pause.
+        crate::blocks::PLAID_BUILD_BATCH_BYTES_OVERRIDE
+            .store(128, std::sync::atomic::Ordering::Relaxed);
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine.set_plaid_chunk_target_rows(1000);
+        engine
+            .execute("CREATE TABLE pz (id INT, t TENSOR(FLOAT,4));")
+            .await
+            .unwrap();
+        let rows: Vec<String> = (0..40)
+            .map(|i| {
+                let tokens: Vec<String> = (0..4)
+                    .map(|j| format!("[{},0.5,0.25,0.125]", (i % 7) as f32 + j as f32 * 0.5))
+                    .collect();
+                format!("({i}, [{}])", tokens.join(","))
+            })
+            .collect();
+        engine
+            .execute(&format!("INSERT INTO pz VALUES {};", rows.join(",")))
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX pzi ON pz (t) USING PLAID WITH (n_centroids = 4);")
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+        engine.dump_index_transaction("pz", "pzi").await.unwrap();
+        crate::blocks::PLAID_BUILD_BATCH_BYTES_OVERRIDE
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+
+        let listed = engine.plaid_chunk_rows("pz", "pzi").unwrap();
+        let mut named: Vec<u64> = listed.values().flatten().copied().collect();
+        named.sort_unstable();
+        let want: Vec<u64> = (0..40).collect();
+        assert_eq!(
+            named, want,
+            "the chunks must name rows 0..40 once each, in order, with no gap"
+        );
+        // And the lists describe the chunks' documents, which is the check a
+        // loader makes before trusting a chunk at all.
+        for chunk in engine.read_plaid_chunks("pz", "pzi").unwrap() {
+            let named = listed.get(&chunk.id).cloned().unwrap_or_default();
+            assert_eq!(named.len(), chunk.index.doc_num() as usize);
+        }
+    }
+
     /// `CREATE INDEX` writes the first IVF chunk; a later dump writes only the
     /// rows appended since.
     ///
