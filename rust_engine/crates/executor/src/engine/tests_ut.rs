@@ -22220,7 +22220,7 @@ mod tests {
             .id;
         let gate = e
             .storage
-            .index_dump_locks
+            .derived_dump_locks
             .lock()
             .unwrap()
             .entry((table_id, index_id))
@@ -22280,7 +22280,7 @@ mod tests {
             .id;
         let gate = e
             .storage
-            .index_dump_locks
+            .derived_dump_locks
             .lock()
             .unwrap()
             .entry((table_id, index_id))

@@ -6990,7 +6990,7 @@ impl Engine {
         // short (`ix_31: HNSW self-query 1168`).
         let dump_gate = self
             .storage
-            .index_dump_locks
+            .derived_dump_locks
             .lock()
             .unwrap()
             .entry((meta.id, index_meta.id))
@@ -10694,7 +10694,7 @@ impl Engine {
         if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) {
             let dump_gate = self
                 .storage
-                .index_dump_locks
+                .derived_dump_locks
                 .lock()
                 .unwrap()
                 .entry((meta.id, index_id))

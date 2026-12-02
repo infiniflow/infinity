@@ -5334,11 +5334,11 @@ impl SparseIndex {
     }
 }
 
-/// The gate one dump of one index holds, keyed `(table id, index id)`.
-pub(crate) type IndexDumpGate = Arc<tokio::sync::Mutex<()>>;
+/// The gate one dump of one derived index holds, keyed `(table id, index id)`.
+pub(crate) type DerivedDumpGate = Arc<tokio::sync::Mutex<()>>;
 
-/// Every index's dump gate (`Storage::index_dump_locks`).
-pub(crate) type IndexDumpGates = Mutex<HashMap<(u64, u64), IndexDumpGate>>;
+/// Every derived index's dump gate (`Storage::derived_dump_locks`).
+pub(crate) type DerivedDumpGates = Mutex<HashMap<(u64, u64), DerivedDumpGate>>;
 
 /// The storage layer: the catalog and the KV store.
 ///
@@ -5354,20 +5354,28 @@ pub struct Storage {
     /// a bulk FLUSH has many independent indexes to seal, and serialising them
     /// behind one mutex made the wall time grow with the table count.
     pub(crate) flush_lock: tokio::sync::RwLock<()>,
-    /// One lock per `(table id, index id)`, held for the whole of an index dump
-    /// whose output is derived from "what is already published".
+    /// One lock per `(table id, index id)`, held for the whole of a dump whose
+    /// output is **derived from what is already published**.
+    ///
+    /// **Not every index kind needs this.** A full-text, secondary or BMP dump
+    /// serialises the memory tail it takes out of the index (`claim_seal`), so
+    /// two dumps of one such index cannot both own the same rows. HNSW and
+    /// PLAID are the two that read the published state first - HNSW reads the
+    /// memory graph's segment, PLAID reads the chunk list and the watermark
+    /// derived from it - and only then write, so two concurrent dumps of one of
+    /// them duplicate rows. A new kind belongs here only if its dump has that
+    /// shape.
     ///
     /// `flush_lock`'s read half is what lets a bulk FLUSH seal many indexes at
     /// once, and it deliberately does **not** exclude two dumps of the *same*
-    /// index. For HNSW both dumps read one memory graph and write a chunk each,
-    /// leaving the same row labelled in two chunks; `knn_scan::all_covered`
-    /// decides coverage from the label **count**, so duplicates inflate it, the
-    /// index looks complete, and the query answers short. For PLAID both dumps
-    /// read the same chunk list, derive the same document watermark from it and
-    /// write the rows past it, so the rows are stored twice (measured: 260 rows
-    /// became 320 documents). One gate covers both: an index id names one
-    /// index, so it is only ever one of the two kinds.
-    pub(crate) index_dump_locks: IndexDumpGates,
+    /// index. For HNSW both dumps write a chunk each, leaving the same row
+    /// labelled in two chunks; `knn_scan::all_covered` decides coverage from the
+    /// label **count**, so duplicates inflate it, the index looks complete, and
+    /// the query answers short. For PLAID both dumps derive the same document
+    /// watermark and write the rows past it, so the rows are stored twice
+    /// (measured: 260 rows became 320 documents). One table covers both: an
+    /// index id names one index, so it is only ever one of the two kinds.
+    pub(crate) derived_dump_locks: DerivedDumpGates,
     /// The lifecycle mode (`Storage::current_storage_mode_`).
     pub(crate) mode: Mutex<StorageMode>,
 }
