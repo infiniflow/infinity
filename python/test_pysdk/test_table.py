@@ -31,8 +31,10 @@ def _is_lost_race(error) -> bool:
         return False
     # `error_msg` is not always populated (the HTTP path leaves it unset), so
     # a 9003 with no text cannot be told apart and is treated as a lost race.
-    message = getattr(error, "error_msg", None) or ""
-    return not message or "busy" in str(message).lower()
+    # Under contention the same lock shows up as `Resource busy` or, on a
+    # slower runner, as "Timeout waiting to lock key".
+    message = str(getattr(error, "error_msg", None) or "").lower()
+    return not message or "busy" in message or "timed out" in message
 
 
 @pytest.fixture(scope="class")

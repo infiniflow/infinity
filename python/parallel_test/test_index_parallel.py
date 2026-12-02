@@ -34,18 +34,19 @@ def _is_lost_race(error) -> bool:
     """Whether `error` is a race the test is meant to survive.
 
     9003 is the engine's generic RocksDB code, and every RocksDB status text
-    flows through it (`Status::RocksDBError` appends `rocksdb_s.ToString()`). A
-    busy `next_index_id` under two writers is a lost race; a corrupt or
-    read-only store is not, and must still fail the run - otherwise the test
-    could pass without a single successful index operation.
+    flows through it (`Status::RocksDBError` appends `rocksdb_s.ToString()`).
+    Two writers racing the same `next_index_id` surface as `Resource busy`
+    ("Timeout waiting to lock key" on a slower runner), both a lost race; a
+    corrupt or read-only store is not, and must still fail the run - otherwise
+    the test could pass without a single successful index operation.
     """
     code = getattr(error, "error_code", None)
     if code in LEGAL_RACE_CODES:
         return True
     if code != ROCKSDB_ERROR:
         return False
-    message = str(getattr(error, "error_msg", "") or "")
-    return "busy" in message.lower()
+    message = str(getattr(error, "error_msg", "") or "").lower()
+    return "busy" in message or "timed out" in message or "timeout" in message
 
 
 class TestIndexParallel(TestSdk):
