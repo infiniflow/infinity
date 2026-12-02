@@ -388,14 +388,13 @@ class TestInfinity:
         db_obj.drop_table(
             "test_various_expression_in_where_clause" + suffix, ConflictType.Ignore
         )
-        # `c0` carries the predicate, as in
-        # `test_delete_table_all_row_met_the_condition`, because no expression
-        # over `c1` is portable: a vector has no SQL literal at all, and for a
+        # `c0` is the key column. A vector has no SQL literal at all, and for a
         # float column the two engines disagree on how a decimal literal is
         # compared with the stored value - C++ widens the f32 to f64 while the
         # Rust engine narrows the literal to f32, so `c1 = 1.1` matches on one
-        # and `c1 = 1.100000023841858` on the other, never both. `c1` still
-        # exercises that every supported type can be inserted and read back.
+        # and `c1 = 1.100000023841858` on the other, never both. Those types
+        # delete on `c0`; `bool` and `varchar` have an exact literal and delete
+        # on `c1`, so their comparison is still covered.
         db_obj.create_table(
             "test_various_expression_in_where_clause" + suffix,
             {"c0": {"type": "int"}, "c1": {"type": column_types}},
@@ -410,9 +409,17 @@ class TestInfinity:
         insert_res, extra_result = table_obj.output(["*"]).to_df()
         assert len(insert_res) == 5
 
-        res = table_obj.delete("c0 = 1")
-        assert res.error_code == ErrorCode.OK
-        assert res.deleted_rows == 5
+        if column_types == "bool":
+            predicate = "c1 = true"
+        elif column_types == "varchar":
+            predicate = (
+                "c1 = " + "'" + str(column_types_example).replace("'", "''") + "'"
+            )
+        else:
+            predicate = "c0 = 1"
+        res = table_obj.delete(predicate)
+        assert res.error_code == ErrorCode.OK, predicate
+        assert res.deleted_rows == 5, predicate
 
         delete_res, extra_result = table_obj.output(["*"]).to_df()
         assert len(delete_res) == 0

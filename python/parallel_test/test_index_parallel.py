@@ -21,10 +21,31 @@ kThreadNum = 4
 
 # Threads race each other on the same catalog entry, so a rejected write is an
 # outcome, not a defect: 4003/4004/4005 are the engine's transaction-conflict
-# codes, 3033 means the database went away under the caller, and 9003 is a
-# RocksDB `Resource busy` from `next_index_id` under the same contention. The
-# worker itself is untimed, so without this a single lost race fails the run.
-LEGAL_RACE_CODES = {4003, 4004, 4005, 3033, 9003}
+# codes and 3033 means the database went away under the caller. The worker
+# itself is untimed, so without this a single lost race fails the run.
+LEGAL_RACE_CODES = {4003, 4004, 4005, 3033}
+
+# The SDK's `ErrorCode` has no name for this one, so it is spelled out here:
+# 9003 is the engine's generic RocksDB code.
+ROCKSDB_ERROR = 9003
+
+
+def _is_lost_race(error) -> bool:
+    """Whether `error` is a race the test is meant to survive.
+
+    9003 is the engine's generic RocksDB code, and every RocksDB status text
+    flows through it (`Status::RocksDBError` appends `rocksdb_s.ToString()`). A
+    busy `next_index_id` under two writers is a lost race; a corrupt or
+    read-only store is not, and must still fail the run - otherwise the test
+    could pass without a single successful index operation.
+    """
+    code = getattr(error, "error_code", None)
+    if code in LEGAL_RACE_CODES:
+        return True
+    if code != ROCKSDB_ERROR:
+        return False
+    message = str(getattr(error, "error_msg", "") or "")
+    return "busy" in message.lower()
 
 
 class TestIndexParallel(TestSdk):
@@ -348,7 +369,7 @@ class TestIndexParallel(TestSdk):
                         ConflictType.Ignore,
                     )
                 except InfinityException as e:
-                    if e.error_code not in LEGAL_RACE_CODES:
+                    if not _is_lost_race(e):
                         raise
                     self.logger.info(
                         f"thread {thread_id}: create_index {index_name} lost a race: {e}"
@@ -368,7 +389,7 @@ class TestIndexParallel(TestSdk):
                 try:
                     res = table_obj.drop_index(index_name, ConflictType.Ignore)
                 except InfinityException as e:
-                    if e.error_code not in LEGAL_RACE_CODES:
+                    if not _is_lost_race(e):
                         raise
                     self.logger.info(
                         f"thread {thread_id}: drop_index {index_name} lost a race: {e}"

@@ -54,8 +54,10 @@ snapshot_dir            = "/var/infinity/snapshots"
 lru_num                  = 7
 temp_dir                 = "/var/infinity/tmp"
 result_cache             = "off"
-# Half of buffer_manager_size when omitted (the Rust engine includes the
-# derived default; the C++ engine uses its own 4GB constant).
+# When omitted, the default differs by engine: the Rust engine derives half of
+# `buffer_manager_size` (including the machine-derived default), while the C++
+# engine uses a fixed 4GB constant and does not follow the buffer at all. Pin a
+# value whenever the two have to agree.
 # unsealed_memory_quota  = "1GB"
 # Periodic reclaim of memory that is not on disk yet (buffer + index tails):
 # tables nobody writes any more would otherwise hold it until the process ends.
