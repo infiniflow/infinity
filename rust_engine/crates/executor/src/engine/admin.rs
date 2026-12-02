@@ -560,7 +560,7 @@ impl Engine {
                 eprintln!("[SPANN] rebuild {} after compaction: {e}", im.name);
                 continue;
             }
-            self.spann_lazy_load(table, im.id);
+            self.spann_lazy_load(table, im.id).await;
         }
     }
 

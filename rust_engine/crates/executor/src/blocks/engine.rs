@@ -3370,7 +3370,7 @@ impl Engine {
                 }
             }
             for id in ready {
-                if self.spann_lazy_load(table, id).is_some() {
+                if self.spann_lazy_load(table, id).await.is_some() {
                     continue;
                 }
                 // Nothing to map (every record of this pass failed to land): a

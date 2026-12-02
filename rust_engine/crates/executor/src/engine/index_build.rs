@@ -1384,7 +1384,7 @@ impl Engine {
     /// also the only place that must not answer from a stale tree, so a restart
     /// resolves on the first query instead of at open (`docs/SPANN_DESIGN.md`
     /// §6).
-    pub(crate) fn spann_lazy_load(
+    pub(crate) async fn spann_lazy_load(
         &self,
         table: &str,
         index_id: u64,
@@ -1396,7 +1396,20 @@ impl Engine {
             .ok()?
             .into_iter()
             .find(|im| im.id == index_id && im.index_type.eq_ignore_ascii_case("SPANN"))?;
-        let tree = self.load_spann_index(&meta.table, &meta.name, &meta.options)?;
+        // Mapping each chunk and verifying its sections is bounded but real I/O
+        // plus one CRC per section: on a runtime worker it parks the statement
+        // behind a file read (AGENTS.md §7.2). Run it on the blocking pool.
+        let tree = match self.engine_handle() {
+            Some(engine) => {
+                let table = meta.table.clone();
+                let name = meta.name.clone();
+                let options = meta.options.clone();
+                crate::scheduler::scheduler()
+                    .spawn_blocking(move || engine.load_spann_index(&table, &name, &options))
+                    .await?
+            }
+            None => self.load_spann_index(&meta.table, &meta.name, &meta.options)?,
+        };
         self.tables
             .lock()
             .unwrap()

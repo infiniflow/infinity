@@ -314,8 +314,11 @@ impl Engine {
         };
         if spann.is_none() {
             // After a restart the tree only exists in its chunk, and this is the
-            // first place that knows somebody wants it.
-            spann = self.spann_lazy_load(q.table, index_id);
+            // first place that knows somebody wants it. The load maps every
+            // chunk and verifies its sections, so it is real I/O plus a CRC per
+            // file: it goes to the blocking pool rather than running on this
+            // runtime worker (AGENTS.md §7.2).
+            spann = self.spann_lazy_load(q.table, index_id).await;
         }
         if let Some(index) = spann {
             if index.dim() != q.query.len() {
