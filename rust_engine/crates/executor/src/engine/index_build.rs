@@ -1965,24 +1965,13 @@ impl Engine {
         // returned below has published nothing, so it must not spend one - the
         // reference's empty dump ("skipped dumping MemIndex ... since it
         // doesn't exist", `NewTxn::DumpMemIndex`) spends none either.
-        // **Never block on `flush_lock` here.** `Engine::flush_table` takes that
-        // lock for *writing* before it asks for a table's bottom gate, so a dump
-        // that blocks on its read half closes the cycle commit -> flush_lock,
-        // checkpoint -> bottom gate: both park with no error and no timeout.
-        //
-        // This used to block unless `HeldBottom::holds` said the caller was
-        // already inside the bottom half. That check reads a `task_local` (and,
-        // for a synchronous span, a `thread_local`), and a capacity dump reached
-        // through `spawn_blocking` - or through any task the caller does not
-        // own - sees neither, so it took the blocking path and closed the cycle.
-        // The lane reproduces it on a two-core runner as two writers on one
-        // table plus the flusher, all idle for the whole 480 s budget.
-        //
-        // A skip is harmless and the reference has the same shape: the tail
-        // stays in memory (its rows are in the blocks and the WAL, and readers
-        // merge the tail), the next insert after the checkpoint retries, and a
-        // later dump writes the same rows. That is strictly better than a
-        // possible deadlock.
+        // `flush_lock` now covers only a checkpoint's chunk publication, not its
+        // block mirror, so this excludes a few milliseconds rather than a whole
+        // rewrite. It is still `try_read` and not `read`: the caller is inside a
+        // commit's bottom half, and blocking there while a checkpoint waits for
+        // that same table's bottom gate is the cycle this lock exists to avoid.
+        // A skip costs one dump interval; the tail stays in memory and the next
+        // dump writes the same rows.
         let early = match self.storage.flush_lock.try_read() {
             Ok(guard) => Some(guard),
             Err(_) => return Ok(()),
@@ -2672,14 +2661,43 @@ impl Engine {
         F: std::future::Future<Output = R> + Send,
         R: Send,
     {
+        let (gate, dir) = {
+            let index = shared.read().await;
+            (index.gate.clone(), index.dir.clone())
+        };
+        // The gate is `tokio::sync::Mutex`: the publish awaits for its whole
+        // span, so the guard has to be one that may cross an await. Taken
+        // through `lock_or_report` so a stall names this site as the holder -
+        // a bare `lock()` left the watchdog reporting `holder=None`, which
+        // says nothing about who kept a build waiting.
+        let _serial = crate::engine::statements::lock_or_report(
+            &gate,
+            &format!("text dir gate {dir} (seal/publish)"),
+        )
+        .await;
+        publish.await
+    }
+
+    /// [`Self::with_text_dir_gate`] that **skips** instead of waiting when the
+    /// gate is already held, for a caller whose work is optional.
+    ///
+    /// The append path's capacity seal is exactly that caller: its chunk is a
+    /// convenience (the next dump writes the same rows from the same tail), so
+    /// queueing it behind a full-column rebuild or an optimize merge turns an
+    /// ordinary `INSERT` into a statement-long wait for something it does not
+    /// need. The guard is returned so the caller holds the gate for its own
+    /// publish; `None` means "somebody else is writing this directory, skip".
+    ///
+    /// Same nesting rule as [`Self::with_text_dir_gate`]:
+    /// `gate -> {index, tables, catalog}`, never the reverse.
+    pub(crate) async fn try_text_dir_gate(
+        shared: &SharedTextIndex,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let gate = {
             let index = shared.read().await;
             index.gate.clone()
         };
-        // The gate is `tokio::sync::Mutex`: the publish awaits for its whole
-        // span, so the guard has to be one that may cross an await.
-        let _serial = gate.lock().await;
-        publish.await
+        gate.try_lock_owned().ok()
     }
 
     /// Writes the catalog record for every chunk `column` sealed and has not

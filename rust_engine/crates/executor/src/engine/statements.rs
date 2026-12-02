@@ -187,33 +187,197 @@ type SelectFuture<'a> =
 ///
 /// So the wait is a plain `lock().await`, and a separate task prints after the
 /// deadline. It is started before the wait and aborted when the guard arrives.
+/// Every gate wait currently in flight, keyed by the gate's address.
+///
+/// Only filled when `INF_DEADLOCK_SECS` is set. A stall where every thread is
+/// parked has no thread *inside* a wait, so the report has to come from the
+/// waiting tasks themselves; this map is what lets a late report name the
+/// others waiting on the same gate.
+static GATE_WAITERS: std::sync::Mutex<Option<std::collections::HashMap<usize, Vec<String>>>> =
+    std::sync::Mutex::new(None);
+
+fn gate_waiter_enter(addr: usize, what: &str) {
+    let mut map = GATE_WAITERS.lock().unwrap();
+    if map.is_none() {
+        *map = Some(Default::default());
+    }
+    map.as_mut()
+        .unwrap()
+        .entry(addr)
+        .or_default()
+        .push(what.to_string());
+}
+
+fn gate_waiter_leave(addr: usize, what: &str) {
+    let mut map = GATE_WAITERS.lock().unwrap();
+    if let Some(map) = map.as_mut() {
+        if let Some(list) = map.get_mut(&addr) {
+            if let Some(at) = list.iter().position(|w| w == what) {
+                list.remove(at);
+            }
+            if list.is_empty() {
+                map.remove(&addr);
+            }
+        }
+    }
+}
+
+/// The gate each task currently **holds**, keyed by the gate's address.
+///
+/// A deadlock report names the waiters; this names the holder, which is the
+/// half no thread dump can show (the holder is not parked on a lock, it simply
+/// never returns). The instant is when it was taken, so the report can say
+/// whether the holder has been in there for 5 s (slow work) or 400 s (stuck).
+/// Only filled when `INF_DEADLOCK_SECS` is set.
+/// One held gate: the token that owns the entry, what took it, and when.
+type GateHold = (u64, String, std::time::Instant);
+
+static GATE_HOLDERS: std::sync::Mutex<Option<std::collections::HashMap<usize, GateHold>>> =
+    std::sync::Mutex::new(None);
+
+/// Hands out holder tokens, so a release can only clear **its own** entry.
+///
+/// `gate_holder_clear(addr)` used to remove whatever was registered, which let
+/// a late drop erase the entry of the task that had taken the gate since -
+/// and a report then said `holder=None` for a gate that really was held, the
+/// one answer that sends an investigation the wrong way.
+static GATE_HOLDER_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn gate_holder_set(addr: usize, what: &str) -> u64 {
+    let token = GATE_HOLDER_TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut map = GATE_HOLDERS.lock().unwrap();
+    if map.is_none() {
+        *map = Some(Default::default());
+    }
+    map.as_mut()
+        .unwrap()
+        .insert(addr, (token, what.to_string(), std::time::Instant::now()));
+    token
+}
+
+pub(crate) fn gate_holder_clear(addr: usize, token: u64) {
+    let mut map = GATE_HOLDERS.lock().unwrap();
+    if let Some(map) = map.as_mut() {
+        if map.get(&addr).is_some_and(|(held, _, _)| *held == token) {
+            map.remove(&addr);
+        }
+    }
+}
+
+fn gate_holder(addr: usize) -> Option<String> {
+    GATE_HOLDERS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&addr).cloned())
+        .map(|(_, what, since)| format!("{what} (held {:?})", since.elapsed()))
+}
+
+/// Every registered holder, `addr -> what`. Printed beside a report whose
+/// `holder=None`, so the address the waiter asked about can be compared against
+/// the ones actually registered - a gate taken through a path that does not
+/// register, or an address that differs by one deref, both look like "nobody
+/// holds it" otherwise.
+fn gate_holders_snapshot(addr: usize) -> String {
+    let map = GATE_HOLDERS.lock().unwrap();
+    let Some(map) = map.as_ref() else {
+        return "uninitialised".to_string();
+    };
+    if map.is_empty() {
+        return "empty".to_string();
+    }
+    map.iter()
+        .map(|(a, (_, what, since))| format!("{a:#x}={what} ({:?})", since.elapsed()))
+        .collect::<Vec<_>>()
+        .join(", ")
+        + &format!(" [asked {addr:#x}]")
+}
+
+fn gate_waiters(addr: usize) -> Vec<String> {
+    GATE_WAITERS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&addr).cloned())
+        .unwrap_or_default()
+}
+
 pub(crate) async fn lock_or_report<'a, T>(
     gate: &'a tokio::sync::Mutex<T>,
     what: &str,
-) -> tokio::sync::MutexGuard<'a, T> {
+) -> GateGuard<'a, T> {
     let Some(secs) = std::env::var("INF_DEADLOCK_SECS")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|s| *s > 0)
     else {
-        return gate.lock().await;
+        return GateGuard {
+            guard: gate.lock().await,
+            addr: 0,
+            token: 0,
+        };
     };
+    let addr = gate as *const _ as usize;
+    gate_waiter_enter(addr, what);
+    // `abort()` cannot stop a task that has already woken from its sleep and is
+    // in the middle of `eprintln!`, so the report would sometimes print "still
+    // waiting after 45s" for a gate acquired at 44.9 s - a false positive is
+    // worse than no report. This flag is the authoritative answer, set by the
+    // waiter itself the instant the guard arrives.
+    let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let report = crate::scheduler::scheduler().spawn_task({
         let what = what.to_string();
+        let acquired = std::sync::Arc::clone(&acquired);
         async move {
             tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            if acquired.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
             // `{:#?}` forces the capture: `Display` prints "<disabled>" unless
             // `RUST_LIB_BACKTRACE` is set, and this is exactly the run where it
             // is worth having.
             eprintln!(
-                "[DEADLOCK] {what}: still waiting after {secs}s\n{:#?}",
+                "[DEADLOCK] {what}: still waiting after {secs}s; holder={:?} holders=[{}] \
+                 waiters={:?}\n{:#?}",
+                gate_holder(addr),
+                gate_holders_snapshot(addr),
+                gate_waiters(addr),
                 std::backtrace::Backtrace::force_capture()
             );
         }
     });
     let guard = gate.lock().await;
+    acquired.store(true, std::sync::atomic::Ordering::Release);
     report.abort();
-    guard
+    gate_waiter_leave(addr, what);
+    let token = gate_holder_set(addr, what);
+    GateGuard { guard, addr, token }
+}
+
+/// A guard that also clears the holder registry when the lock is released.
+pub(crate) struct GateGuard<'a, T> {
+    guard: tokio::sync::MutexGuard<'a, T>,
+    addr: usize,
+    token: u64,
+}
+
+impl<T> std::ops::Deref for GateGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for GateGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for GateGuard<'_, T> {
+    fn drop(&mut self) {
+        gate_holder_clear(self.addr, self.token);
+    }
 }
 
 /// [`lock_or_report`] for an `RwLock`'s **write** half.
@@ -608,6 +772,7 @@ impl Engine {
             storage: Storage {
                 catalog,
                 flush_lock: tokio::sync::RwLock::new(()),
+                checkpoint_lock: tokio::sync::Mutex::new(()),
                 derived_dump_locks: Default::default(),
                 // The subsystems are built above, so the storage is writable
                 // the moment it exists: the reference's standalone/leader
@@ -654,6 +819,7 @@ impl Engine {
                 spann_page_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_PAGE_BUDGET),
                 spann_dirty_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_DIRTY_BUDGET),
                 pending_budget: std::sync::atomic::AtomicUsize::new(512 * 1024 * 1024),
+                index_builder_gates: Mutex::new(Default::default()),
                 query_count: std::sync::atomic::AtomicU64::new(0),
                 connected_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -5802,7 +5968,7 @@ impl Engine {
         // exists, so no index lock is held while waiting, and released before the
         // publish takes `tables`.
         let gate = crate::engine::text_index::dir_gate(&dir);
-        let serial = gate.lock().await;
+        let _serial = lock_or_report(&gate, &format!("text build: dir gate {dir}")).await;
         // A build that lost the race for the gate would otherwise rebuild the
         // same column from scratch right after the winner published - six
         // readers that all missed the cache meant six sequential rebuilds.
@@ -5879,7 +6045,7 @@ impl Engine {
         // The chunks on disk are consistent and complete now; only the publish
         // touches shared state, and it must not run with the gate held (it takes
         // `tables`, which the gate may not nest inside).
-        drop(serial);
+        drop(_serial);
         let shared = Arc::new(tokio::sync::RwLock::new(index));
         #[cfg(test)]
         run_text_build_hook().await;

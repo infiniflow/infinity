@@ -5354,6 +5354,18 @@ pub struct Storage {
     /// a bulk FLUSH has many independent indexes to seal, and serialising them
     /// behind one mutex made the wall time grow with the table count.
     pub(crate) flush_lock: tokio::sync::RwLock<()>,
+    /// Serialises whole checkpoints against each other.
+    ///
+    /// `flush_lock` used to do this too, which meant a checkpoint held it for
+    /// the *whole* mirror rewrite. Every index dump takes `flush_lock` for
+    /// reading to stay off a checkpoint's chunk publication, so a dump reached
+    /// from a commit's bottom half either blocked on that write (closing the
+    /// commit -> flush_lock / checkpoint -> bottom-gate cycle) or skipped, and
+    /// skipping for the length of a rewrite let the unsealed tails pile up and
+    /// made the next checkpoint slower still. This lock keeps two checkpoints
+    /// apart; `flush_lock` now covers only the publication step, which is what
+    /// the dumps actually have to exclude.
+    pub(crate) checkpoint_lock: tokio::sync::Mutex<()>,
     /// One lock per `(table id, index id)`, held for the whole of a dump whose
     /// output is **derived from what is already published**.
     ///
@@ -6934,6 +6946,21 @@ pub(crate) struct Context {
     /// bound, and it belongs to the write path - the only thing that knows it is
     /// outrunning the timer.
     pub(crate) pending_budget: std::sync::atomic::AtomicUsize,
+    /// One notification per full-text index a write is building out of the
+    /// bottom half, keyed `(table, index id)`.
+    ///
+    /// A second writer that needs the same index waits on this instead of
+    /// building it too. Removing the entry is the "build finished" signal, so a
+    /// waiter that arrives after it simply finds the cached index.
+    /// One index-builder gate per table, held by the pass a write runs after its
+    /// bottom half.
+    ///
+    /// **One builder per table**: the append whose bottom half finishes first
+    /// takes the gate and runs every index hook for its batch; a concurrent
+    /// append of the same table waits here, so the two apply in commit order and
+    /// only one of them is inside the index code at a time.
+    pub(crate) index_builder_gates:
+        Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// `query_count` global/session variable: statements executed so far.
     pub(crate) query_count: std::sync::atomic::AtomicU64,
     /// `connected_timestamp` session variable: when the engine was opened.
@@ -8222,11 +8249,15 @@ pub(crate) async fn optimize_text_index_unlocked(
     // Async, so the index lock is taken the same way every other caller takes
     // it. The chunk rewrite and its fsyncs are CPU and I/O, which is what the
     // caller's `spawn_blocking` is for - not the lock.
-    let gate = {
+    let (gate, gate_dir) = {
         let index = shared.read().await;
-        index.gate.clone()
+        (index.gate.clone(), index.dir.clone())
     };
-    let _serial = gate.lock().await;
+    let _serial = crate::engine::statements::lock_or_report(
+        &gate,
+        &format!("text dir gate {gate_dir} (optimize merge)"),
+    )
+    .await;
     let (plan, dir) = {
         let index = shared.read().await;
         let Some(plan) = index.plan_merge(deleted)? else {

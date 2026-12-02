@@ -2961,6 +2961,19 @@ impl Engine {
                         // (`BlockCursor::rows` / `row`), which is the reference's
                         // `CheckSegmentRowsVisible`.
                         if self.table_has_memory_index(table) || self.has_index_declaration(table) {
+                            // The same **one-builder-per-table** gate an insert
+                            // takes (`Engine::apply_index_batch`): an UPDATE is a
+                            // delete plus an append, so its index work must not
+                            // run beside another write's on the same table - the
+                            // two would interleave their hunks and could both
+                            // build the same index.
+                            let gate = {
+                                let mut gates = self.context.index_builder_gates.lock().unwrap();
+                                std::sync::Arc::clone(
+                                    gates.entry(self.table_key(table)).or_default(),
+                                )
+                            };
+                            let _turn = gate.lock().await;
                             let mut row_texts: Vec<(usize, Vec<String>)> =
                                 Vec::with_capacity(new_rows.len());
                             for (k, nr) in new_rows.iter().enumerate() {

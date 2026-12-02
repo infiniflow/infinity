@@ -1402,10 +1402,16 @@ impl Engine {
     }
 
     pub(crate) async fn flush_storage(&self) -> Result<()> {
-        // One checkpoint at a time: the block mirror is rewritten in place.
-        let _serial = crate::engine::statements::lock_or_report_write(
-            &self.storage.flush_lock,
-            "checkpoint: flush_lock write",
+        // One checkpoint at a time: the block mirror is rewritten in place. This
+        // used to be `flush_lock` for writing, which a dump also has to exclude -
+        // holding it across the whole mirror rewrite made every bottom-half dump
+        // either block (the commit -> flush_lock / checkpoint -> bottom-gate
+        // cycle) or skip for the rewrite's whole length. `checkpoint_lock` only
+        // separates two checkpoints; `flush_lock` below covers the publication,
+        // which is the part a dump shares files with.
+        let _checkpoint = crate::engine::statements::lock_or_report(
+            &self.storage.checkpoint_lock,
+            "checkpoint: checkpoint_lock",
         )
         .await;
         // `NewTxn::Checkpoint`: the blocks are written at this transaction's
@@ -1464,6 +1470,16 @@ impl Engine {
                 eprintln!("object dir: persisting failed: {e}");
             }
         }
+        // From here on the checkpoint **publishes index chunks**, which is the
+        // one step a dump shares files with (both write `chunk_{id}.idx`). The
+        // write half is taken only for this step, not for the mirror rewrite
+        // above, so a dump reached from a commit's bottom half never waits on a
+        // checkpoint's block writes.
+        let _publish = crate::engine::statements::lock_or_report_write(
+            &self.storage.flush_lock,
+            "checkpoint: flush_lock write (publish)",
+        )
+        .await;
         // spann is a **rebuild-mode** index (`docs/SPANN_DESIGN.md` §9.4): its
         // chunk is a snapshot of the whole column, so the checkpoint — after the
         // blocks are final — is the natural place to refresh it. There is no

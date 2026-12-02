@@ -1007,6 +1007,22 @@ impl Engine {
         let range_seq = move |k: usize| range.seq_at(k);
         let row_count = rows.len();
         let bottom_row_count = rows.len();
+        // The index pass runs **after** the bottom half, with no gate held, so
+        // it needs its own copy of what the hooks read: the raw rows (secondary,
+        // multi-vector, sparse, vector) and the rendered cells (full text).
+        // Cloned once here rather than re-read from the mirror afterwards: the
+        // cells are already rendered, and a block read would decode them again.
+        let index_cells = cells.clone();
+        let index_rows = rows.clone();
+        // The row ids as the index hooks number them; `range` itself moves into
+        // the closure below, so the mapping is copied out first.
+        let allocated_seq = {
+            let range = *allocated.lock().unwrap();
+            move |k: usize| range.seq_at(k)
+        };
+        // `prepared` belongs to the index pass now (it is only read there), so
+        // the closure no longer captures it.
+        let mut index_prepared = prepared_text.take();
         let bottom_rows = rows;
         let bottom_cells = cells;
         let gate_wait = std::time::Instant::now();
@@ -1034,81 +1050,6 @@ impl Engine {
                         (base as u64 & 0xffff_ffff) + bottom_row_count as u64,
                     );
                 }
-                // With no index of any kind in memory there is nothing to maintain;
-                // skipping the per-row hook avoids a catalog lookup + string render
-                // for every inserted row (the reference's insert path has the same
-                // guard).
-                if engine.table_has_memory_index(&bottom_table)
-                    || engine.has_index_declaration(&bottom_table)
-                {
-                    let index_table = bottom_table.clone();
-                    // The cells rendered once above are the index's input too: the
-                    // full-text hook tokenises them, the multi-value/sparse/vector
-                    // hooks parse their own column and the secondary hook decodes
-                    // only the columns it indexes.
-                    // The index work runs on **this table's** bottom worker: every
-                    // index has its own lock and two tables share none, so a
-                    // directory with a hundred thousand tables keeps its index
-                    // updates in parallel instead of queueing behind one appender
-                    // thread (the reference's `MemIndexAppender` is a single
-                    // thread, which is the one structural deviation here).
-                    let schema = engine.table_schema(&index_table).unwrap_or_default();
-                    // One batch: the full-text terms of the whole append are
-                    // tokenised without the column lock and inserted under it once.
-                    let batch: Vec<(usize, &[String])> = (0..bottom_row_count)
-                        .map(|k| (range_seq(k), bottom_cells[k].as_slice()))
-                        .collect();
-                    // A `NULL` must reach a secondary index as `Value::Null`
-                    // (`value_to_tail_keys` skips it). The batch form converts the
-                    // indexed column of each row only: converting the whole row
-                    // copied every vector as text (23% of an insert for an index on
-                    // `num`).
-                    engine.update_secondary_indexes_batch_rows(
-                        &index_table,
-                        &bottom_rows,
-                        &schema,
-                        range_seq,
-                    );
-                    // The row ids are known now: point the pre-tokenised batch at
-                    // the allocated range. A column that gained an index after the
-                    // batch was tokenised is not covered and is tokenised here.
-                    if let Some(prepared) = prepared_text.as_mut() {
-                        prepared.set_seqs((0..bottom_row_count).map(range_seq).collect());
-                    }
-                    engine
-                        .update_text_indexes_batch_async(
-                            &index_table,
-                            &batch,
-                            &schema,
-                            prepared_text.as_mut(),
-                        )
-                        .await;
-                    engine.note_hnsw_insert_batch(&index_table, &batch).await;
-                    let has_ivf = {
-                        let tkey = engine.table_key(&index_table);
-                        engine
-                            .tables
-                            .lock()
-                            .unwrap()
-                            .get(&tkey)
-                            .is_some_and(|e| !e.ivf_mem.is_empty())
-                    };
-                    if has_ivf {
-                        for (seq, texts) in &batch {
-                            engine.note_ivf_insert(&index_table, *seq as u64, texts);
-                        }
-                    }
-                    // C++ `AppendMemIndex`: a segment that reached
-                    // `mem_index_capacity` rows is dumped right after the batch.
-                    engine.dump_hnsw_over_capacity(&index_table).await;
-                    engine
-                        .dump_sparse_and_multivector_over_capacity(&index_table)
-                        .await;
-                    engine.dump_secondary_over_capacity_blocking(&index_table);
-                }
-                // Fold this batch's index growth into the engine-wide total (plan
-                // 4.2): one table's delta, not a scan of every table.
-                engine.refresh_memindex_charge(&bottom_table);
                 engine.bump_writes(&bottom_table);
                 engine.note_live_rows(&bottom_table, bottom_row_count as isize);
                 // No row key for the multi-value/tensor tables either: their WAL
@@ -1136,6 +1077,27 @@ impl Engine {
             })
         })
         .await?;
+        // The bottom half released the table's gate with that call. The index
+        // work runs here, under the table's **builder gate**, so exactly one
+        // append per table is inside the index code at a time and the batches
+        // apply in commit order; still inside the statement, so this insert's
+        // rows are in the indexes before the client sees the result.
+        {
+            let gate = {
+                let mut gates = self.context.index_builder_gates.lock().unwrap();
+                std::sync::Arc::clone(gates.entry(self.table_key(table)).or_default())
+            };
+            let _turn = gate.lock().await;
+            self.apply_index_batch(
+                table,
+                &index_rows,
+                &index_cells,
+                row_count,
+                &|k: usize| allocated_seq(k),
+                &mut index_prepared,
+            )
+            .await;
+        }
         // Give the allocator's per-batch scratch back to the OS. Trimming on
         // every batch walks the whole heap; once every few batches is enough
         // to keep RSS flat and avoids adding milliseconds to each commit.
@@ -2369,6 +2331,100 @@ impl Engine {
         })
     }
 
+    /// Maintains every index of `table` for one appended batch, with **no bottom
+    /// gate held**.
+    ///
+    /// A commit's bottom half only publishes the rows; this pass keeps the
+    /// indexes. It has to run outside the bottom: several of its steps reach for
+    /// `flush_lock` or a checkpoint's seal, and a checkpoint holds those while
+    /// it waits for a table's bottom gate - running them inside the bottom is
+    /// the cycle that left every writer of one table idle for a whole stall
+    /// budget (`holder=commit bottom`, `waiter=checkpoint`).
+    ///
+    /// **One builder per table.** Callers go through `schedule_index_batch`,
+    /// which gives each table its own queue and a single drainer: two appends of
+    /// one table apply in commit order, and a batch whose rows an overtaking
+    /// build already covers is skipped rather than written twice.
+    async fn apply_index_batch(
+        &self,
+        table: &str,
+        rows: &[Vec<Literal>],
+        cells: &[Vec<String>],
+        batch_len: usize,
+        range_seq: &impl Fn(usize) -> usize,
+        prepared: &mut Option<PreparedText>,
+    ) {
+        // With no index of any kind in memory there is nothing to maintain;
+        // skipping the per-row hook avoids a catalog lookup + string render
+        // for every inserted row (the reference's insert path has the same
+        // guard).
+        if self.table_has_memory_index(table) || self.has_index_declaration(table) {
+            let index_table = table;
+            // The cells rendered once above are the index's input too: the
+            // full-text hook tokenises them, the multi-value/sparse/vector
+            // hooks parse their own column and the secondary hook decodes
+            // only the columns it indexes.
+            // The index work runs on **this table's** bottom worker: every
+            // index has its own lock and two tables share none, so a
+            // directory with a hundred thousand tables keeps its index
+            // updates in parallel instead of queueing behind one appender
+            // thread (the reference's `MemIndexAppender` is a single
+            // thread, which is the one structural deviation here).
+            let schema = self.table_schema(index_table).unwrap_or_default();
+            // One batch: the full-text terms of the whole append are
+            // tokenised without the column lock and inserted under it once.
+            let batch: Vec<(usize, &[String])> = (0..batch_len)
+                .map(|k| (range_seq(k), cells[k].as_slice()))
+                .collect();
+            // A `NULL` must reach a secondary index as `Value::Null`
+            // (`value_to_tail_keys` skips it). The batch form converts the
+            // indexed column of each row only: converting the whole row
+            // copied every vector as text (23% of an insert for an index on
+            // `num`).
+            self.update_secondary_indexes_batch_rows(index_table, rows, &schema, range_seq);
+            // The row ids are known now: point the pre-tokenised batch at
+            // the allocated range. A column that gained an index after the
+            // batch was tokenised is not covered and is tokenised here.
+            if let Some(prepared) = prepared.as_mut() {
+                prepared.set_seqs((0..batch_len).map(range_seq).collect());
+            }
+            self.update_text_indexes_batch_async(index_table, &batch, &schema, prepared.as_mut())
+                .await;
+            self.note_hnsw_insert_batch(index_table, &batch).await;
+            let has_ivf = {
+                let tkey = self.table_key(index_table);
+                self.tables
+                    .lock()
+                    .unwrap()
+                    .get(&tkey)
+                    .is_some_and(|e| !e.ivf_mem.is_empty())
+            };
+            if has_ivf {
+                for (seq, texts) in &batch {
+                    self.note_ivf_insert(index_table, *seq as u64, texts);
+                }
+            }
+            // C++ `AppendMemIndex`: a segment that reached
+            // `mem_index_capacity` rows is dumped right after the batch.
+            self.dump_hnsw_over_capacity(index_table).await;
+            self.dump_sparse_and_multivector_over_capacity(index_table)
+                .await;
+            self.dump_secondary_over_capacity_blocking(index_table);
+        }
+        // This batch's index growth, folded into the engine-wide total (plan
+        // 4.2): one table's delta, not a scan of every table. It belongs here,
+        // after the hooks above, because those are what change the tails it
+        // sums.
+        self.refresh_memindex_charge(table);
+    }
+
+    /// Builds the full-text indexes a write found uncached, now that its bottom
+    /// half has released the table's gate.
+    ///
+    /// Called by the write statement itself, before it returns, so a client
+    /// never sees a committed row that its index does not hold. Idempotent: a
+    /// concurrent statement that queued the same index waits on the same build
+    /// lock and takes the cached result.
     /// Keeps existing inverted indexes in step with a batch of inserted or
     /// rewritten rows.
     ///
@@ -2454,6 +2510,11 @@ impl Engine {
                     .filter(|id| !indexes.iter().any(|(has, _, _)| has == id))
                     .collect();
                 for id in pending {
+                    // The build runs here, with **no bottom gate held**: the
+                    // caller is `apply_index_batch`, which a write runs after its
+                    // bottom half released the gate. That is what keeps this from
+                    // waiting on a checkpoint's seal while the checkpoint waits
+                    // for that gate.
                     let Ok((shared, _)) = self
                         .text_index_with_tokenizer_of_id(table, id, &column, tokenizer.clone())
                         .await
@@ -2462,6 +2523,22 @@ impl Engine {
                     };
                     indexes.push((id, column.clone(), shared));
                 }
+            }
+        }
+        // A build that went first (the table's builder gate serialises them)
+        // already read every committed row, so an index that now holds this
+        // batch's **last** row must not take the batch again - every posting
+        // would count twice. The last row decides it: ids are never reused and
+        // a build reads in id order, so covering it covers the whole batch.
+        if let Some(last) = rows.last().map(|(seq, _)| *seq as u64) {
+            indexes.retain(|(_, _, shared)| match shared.try_read() {
+                Ok(index) => !index.covers_rows(&[last]),
+                // Locked by a seal or a query: keep it, the write is cheap and
+                // skipping a real batch would lose its postings.
+                Err(_) => true,
+            });
+            if indexes.is_empty() {
+                return;
             }
         }
         // One task per index, joined here. The indices touch disjoint state -
@@ -2744,7 +2821,18 @@ impl Engine {
                     // chunk list between the two would not see the chunk,
                     // re-index its rows and write the same
                     // `ft_{base_row_id}` name (`Engine::with_text_dir_gate`).
-                    Self::with_text_dir_gate(&shared, async {
+                    //
+                    // **Non-blocking.** The gate is also held by a full-column
+                    // rebuild (a `MATCH` on an uncached index holds it for the
+                    // whole re-index) and by an optimize merge, which is O(the
+                    // chunk set). Waiting here put an ordinary INSERT behind
+                    // one of those for a whole statement - measured: three
+                    // writers idle 466 s while the readers and the checkpoint
+                    // kept working, every thread computing, so it looked like a
+                    // deadlock and was not. A skipped seal is harmless: the
+                    // tail stays in memory, readers merge it, and the next
+                    // write or checkpoint seals the same rows.
+                    if let Some(_serial) = Self::try_text_dir_gate(&shared).await {
                         crate::engine::state::seal_text_index_gated(&shared).await;
                         // Only this index's own chunks. The recorder is reached
                         // under this index's gate, but a column-wide record
@@ -2754,8 +2842,7 @@ impl Engine {
                         // rebuilt from a catalog missing a finished chunk.
                         self.record_sealed_text_chunks_of_at(table, index_id, None)
                             .await;
-                    })
-                    .await;
+                    }
                 }
                 drop(ticket);
             }

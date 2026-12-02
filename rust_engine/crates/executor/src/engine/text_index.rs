@@ -1943,6 +1943,39 @@ impl TextIndex {
         segments
     }
 
+    /// Whether this index already holds **the last** of `rows`.
+    ///
+    /// A write applies its index work under the table's builder gate, so by the
+    /// time it runs, the build that went first may already have read these rows
+    /// from the block mirror - it reads every committed row, not a window - and
+    /// writing them again would double every posting (`covered_rows` would count
+    /// a row twice, and a search would rank it twice). So the write asks whether
+    /// the build got this batch, and one row settles it:
+    ///
+    /// **The last row is enough.** `rows` is ascending, so the last id is the
+    /// highest the batch owns; a build reads rows in id order and stops at the
+    /// table's last row, so an index that holds the last row also holds every
+    /// smaller id - the batch's included. Row ids are never reused, so "holds
+    /// the id" cannot mean a previous, deleted occupant of it.
+    ///
+    /// A span is how a chunk states that: its `.len` covers
+    /// `base_row_id..=base_row_id + row_cnt - 1`, and a row with no text is
+    /// still a document of the chunk (length 0, `InsertGap`). The reference's
+    /// `MemIndexer::GetRowCount()`-vs-`begin_row_id_` window is the same test.
+    pub(crate) fn covers_rows(&self, rows: &[u64]) -> bool {
+        let Some(&last) = rows.last() else {
+            return true;
+        };
+        // `row_range` is inclusive on both ends: the chunk's `.len` addresses
+        // `base_row_id..=base_row_id + row_cnt - 1`.
+        self.reader
+            .segments
+            .iter()
+            .filter_map(|segment| segment.reader.row_range())
+            .chain(self.tails().filter_map(|tail| tail.row_range))
+            .any(|(first, last_row)| first <= last && last <= last_row)
+    }
+
     /// Writes the current (unsealed) segment's index to disk and clears the
     /// in-memory postings. The spill runs are merged into the segment first.
     /// Returns `false` (leaving the tail readable) if the files cannot be
