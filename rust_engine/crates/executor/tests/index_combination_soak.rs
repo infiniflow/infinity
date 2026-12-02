@@ -1191,12 +1191,24 @@ fn lane_gate() -> &'static tokio::sync::Mutex<()> {
 /// been running for over 60 seconds" and then waits forever. This turns that
 /// into a failure that names the budget, overridable with
 /// `INDEX_SOAK_BUDGET_SECS`.
+///
+/// The budget is a *wall-clock* bound on work sized in rows and tables, so a
+/// machine with fewer cores needs proportionally more of it for the same
+/// lane: the 31-table lane takes ~90 s on 16 cores but ~300 s on four, and
+/// the fixed 480 s left too little room on the 4-vCPU arm64 runner once
+/// another test shared it. Scale by the core count below 8 (the point past
+/// which more cores stop shrinking the lane) so a slower runner is not
+/// misreported as a hang; a real stall still trips `stall_budget`.
 fn lane_budget() -> Duration {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let scaled = 480 * 8 / cpus.clamp(1, 8);
     let secs = std::env::var("INDEX_SOAK_BUDGET_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
-        .unwrap_or(480);
+        .unwrap_or(scaled as u64);
     Duration::from_secs(secs)
 }
 
@@ -1207,12 +1219,20 @@ fn lane_budget() -> Duration {
 /// and only the second one used to arrive as a full-budget timeout with no
 /// hint of where it happened (a two-core CI run spent its 900 s before the
 /// first round printed, and the message blamed a checkpoint storm).
+///
+/// One step is a whole probe or a checkpoint of every table, so it scales with
+/// the machine the same way the lane budget does - on four cores a PLAID
+/// 100-recall probe across 31 tables is several times a 16-core step.
 fn stall_budget() -> Duration {
+    let cpus = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1);
+    let scaled = 90 * 8 / cpus.clamp(1, 8);
     let secs = std::env::var("INDEX_SOAK_STALL_SECS")
         .ok()
         .and_then(|v| v.trim().parse::<u64>().ok())
         .filter(|v| *v > 0)
-        .unwrap_or(90);
+        .unwrap_or(scaled as u64);
     Duration::from_secs(secs)
 }
 
@@ -1319,7 +1339,7 @@ async fn lane(masks: Vec<u8>, scale: Scale) {
 }
 
 /// Each family alone, then all five on one table.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(flavor = "multi_thread")]
 async fn every_index_family_survives_concurrent_writes_queries_and_restarts() {
     lane(
         vec![FT, SEC, HNSW, SPANN, PLAID, ALL],
@@ -1338,7 +1358,7 @@ async fn every_index_family_survives_concurrent_writes_queries_and_restarts() {
 /// rewritten per checkpoint and the capacity dumps rebuild the PLAID/SPANN
 /// chunks), while 200 rows per table with four writers finishes in ~10 s and
 /// covers the same matrix. `INDEX_SOAK_ROWS` raises it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(flavor = "multi_thread")]
 async fn every_combination_of_the_five_index_families_survives_the_same() {
     // 160 rows a round, not 200: a two-core runner spent its whole budget
     // before the first round reported, and the row count is not what this lane
@@ -1375,7 +1395,7 @@ async fn every_combination_of_the_five_index_families_survives_the_same() {
 //
 // Both are kept as a plain test, not an ignored one: they answer correctly now,
 // and this is what fails if either fallback comes back.
-#[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+#[tokio::test(flavor = "multi_thread")]
 async fn filter_text_pushdown_is_wrong_under_concurrent_writes() {
     async fn fixture(dir: &std::path::Path) -> Arc<Engine> {
         let engine = Arc::new(
