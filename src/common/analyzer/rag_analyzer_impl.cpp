@@ -714,6 +714,9 @@ private:
     }
 };
 
+// The sentences cover the whole text, so a sentence's offset is the sum of the lengths before it. A terminator match
+// that starts where the previous match ended ("...", "?!") goes to the previous sentence, and one at the start of the
+// text goes to the first sentence.
 void SentenceSplitter(const std::string &text, std::vector<std::string> &result) {
     int error_code;
     PCRE2_SIZE error_offset;
@@ -731,11 +734,13 @@ void SentenceSplitter(const std::string &text, std::vector<std::string> &result)
     pcre2_match_data *match_data = pcre2_match_data_create_from_pattern(re, nullptr);
 
     PCRE2_SIZE start_offset = 0;
+    // Where the next sentence begins: at start_offset, or at 0 while the text has had nothing but terminators.
+    PCRE2_SIZE sentence_start = 0;
+    const size_t first_sentence = result.size();
     while (start_offset < text.size()) {
         int rc = pcre2_match(re, (PCRE2_SPTR)text.c_str(), text.size(), start_offset, 0, match_data, nullptr);
 
         if (rc < 0) {
-            result.push_back(text.substr(start_offset));
             break;
         }
 
@@ -744,10 +749,17 @@ void SentenceSplitter(const std::string &text, std::vector<std::string> &result)
         PCRE2_SIZE match_end = ovector[1];
 
         if (match_start > start_offset) {
-            result.push_back(text.substr(start_offset, match_end - start_offset));
+            result.push_back(text.substr(sentence_start, match_end - sentence_start));
+            sentence_start = match_end;
+        } else if (result.size() > first_sentence) {
+            result.back().append(text, start_offset, match_end - start_offset);
+            sentence_start = match_end;
         }
 
         start_offset = match_end;
+    }
+    if (sentence_start < text.size()) {
+        result.push_back(text.substr(sentence_start));
     }
 
     pcre2_match_data_free(match_data);

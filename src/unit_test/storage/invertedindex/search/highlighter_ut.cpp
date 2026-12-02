@@ -175,3 +175,22 @@ TEST_F(HighlighterTest, nfd_document_with_other_analyzer_unchanged) {
     Highlighter::instance().GetHighlight("ti\u1ebfng", raw_text, output, analyzer.get());
     EXPECT_EQ(output, raw_text);
 }
+
+// The sentences cover the whole text: a run of terminators stays with the sentence before it, or with the first one when
+// the text begins with it, and neither moves the highlights after it nor disappears.
+TEST_F(HighlighterTest, hit_after_a_run_of_terminators) {
+    if (!analyzer_)
+        FAIL() << "RAGAnalyzer not loaded, skipping test";
+    const std::vector<std::array<std::string, 3>> cases = {
+        {"\u0110\u00e2y... con c\u00e1o ch\u1ea1y r\u1ea5t nhanh.", "ch\u1ea1y", " ... con c\u00e1o <em>ch\u1ea1y</em> r\u1ea5t nhanh."},
+        {"Wait... the fox runs", "fox", " ... the <em>fox</em> runs"},
+        {"What?! Really... a fox. Yes?! No fox here!", "fox", " ... a <em>fox</em>.  ... No <em>fox</em> here!"},
+        {". the fox ran.", "fox", ". the <em>fox</em> ran."},
+        {"a fox... fox runs", "fox", "a <em>fox</em>... <em>fox</em> runs"},
+    };
+    for (const auto &[raw_text, query, expected] : cases) {
+        std::string output;
+        Highlighter::instance().GetHighlight(query, raw_text, output, analyzer_);
+        EXPECT_EQ(output, expected) << raw_text;
+    }
+}
