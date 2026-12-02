@@ -247,11 +247,18 @@ class TestInfinity:
             row_ids_before, _ = tb_obj.output(["_row_id"]).to_df()
             assert len(before) == 1
 
-            # `c1 = c1` matches the single row for every type without embedding a
-            # column literal into SQL text (vector values have no SQL literal)
+            # A predicate over `c1` itself, so no column literal has to be
+            # embedded in SQL text (vector values have no SQL literal). A
+            # vector column cannot be compared with itself - the C++ binder
+            # rejects `c1 = c1` on an embedding with 3013 - so those rows are
+            # selected with `is not null`, which still matches on `c1`.
+            column_type = common_values.types_array[i]
+            predicate = (
+                "c1 is not null" if column_type.startswith("vector") else "c1 = c1"
+            )
             new_value = self._updated_value(i)
-            res = tb_obj.update("c1 = c1", {"c2": new_value})
-            assert res.error_code == ErrorCode.OK
+            res = tb_obj.update(predicate, {"c2": new_value})
+            assert res.error_code == ErrorCode.OK, predicate
 
             after, _ = tb_obj.output(["*"]).to_df()
             row_ids_after, _ = tb_obj.output(["_row_id"]).to_df()
