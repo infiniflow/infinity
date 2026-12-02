@@ -3518,8 +3518,9 @@ impl Engine {
             }
         }
         // The charge is all this records. Whether it warrants a reclaim pass is
-        // `reclaim_memory`'s decision, taken from the process's watermarks on
-        // the next tick - a write does not request a drain.
+        // `admit_statement`'s and `reclaim_memory`'s decision, taken from the
+        // process's watermarks (`admit` on the cached verdict, the tick on a
+        // live one) - this hook does not request a drain.
     }
 }
 

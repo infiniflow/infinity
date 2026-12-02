@@ -215,12 +215,13 @@ async fn dump_chain(engine: std::sync::Weak<Engine>) {
     }
 }
 
-/// The memory governor: one pass, every tick.
+/// The memory governor: a decision every tick, a pass only when it is due.
 ///
-/// The pass is unconditional because a read-only server grows its page cache
-/// without a single transaction, and that process is the one an OOM killer
-/// finds. Its cheap steps - the result and plan caches - involve no I/O and no
-/// hot-path lock, so a tick is cheap when nothing is over.
+/// `memory_tick` reclaims when `admit` left a request behind or a **live**
+/// reading is over the high watermark, and returns immediately otherwise. A
+/// read-only server that never crosses `high` therefore costs one `/proc`
+/// read per tick, not a reclaim pass - and a statement that was itself over
+/// `high` (but admitted) is what leaves that request.
 ///
 /// The unsealed drain runs only under memory pressure (`reclaim_memory`), and
 /// the bound on the restart gap is the periodic checkpoint's job, not this

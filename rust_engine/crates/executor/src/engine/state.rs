@@ -6846,11 +6846,12 @@ pub(crate) struct Context {
     pub(crate) unsealed_backoff_until: std::sync::atomic::AtomicU64,
     /// Set when a reclaim pass should run ahead of the next periodic tick.
     ///
-    /// The write path **does not set this** - a batch that grows the ledger
-    /// only makes the next tick's pressure verdict worse, and that verdict is
-    /// what decides. The flag exists for an explicit external request (an
-    /// operator, a test); `reclaim_memory` takes it as "under pressure"
-    /// regardless of the measured figure.
+    /// `admit_statement` sets it for a statement that measured between `high`
+    /// and `critical`: the statement is admitted, and the governor is told to
+    /// reclaim on its next tick rather than waiting for the live figure to cross
+    /// `high` a second time. An external request (an operator, a test) may set
+    /// it too. `reclaim_memory` takes it as "reclaim", regardless of what the
+    /// measured figure says.
     pub(crate) unsealed_reclaim_requested: std::sync::atomic::AtomicBool,
     /// How many periodic checkpoints have completed, bumped by `storage_chain`.
     ///

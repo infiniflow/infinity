@@ -174,10 +174,12 @@ async fn start_background_tasks_sets_processor() {
 /// start. With one tick loop that was not true - everything waited behind
 /// whatever was in front of it (`docs/MAP_MANAGER_PLAN.md` §13.4).
 ///
-/// `memory_checked_at` is written by `memory_tick` on every tick, so it is the
-/// observable "the memory chain ran". The storage chain's interval is zero here
-/// (it does nothing), which is enough: what this asserts is that the chain is a
-/// task of its own, not a step behind another chain's work.
+/// `memory_checked_at` is stamped by every pass, and a comfortable tick runs
+/// none, so the observable "the memory chain ran" is a request it consumes: the
+/// test leaves one behind and waits for the tick to take it. The storage
+/// chain's interval is zero here (it does nothing), which is enough: what this
+/// asserts is that the chain is a task of its own, not a step behind another
+/// chain's work.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_memory_chain_ticks_independently_of_the_others() {
     let dir = tempdir().unwrap();
@@ -194,19 +196,23 @@ async fn the_memory_chain_ticks_independently_of_the_others() {
             std::time::Duration::ZERO,
         )
         .await;
-    let first = engine
-        .context
-        .memory_checked_at
-        .load(std::sync::atomic::Ordering::Relaxed);
+    // A request is what makes the chain do visible work; it is consumed by the
+    // pass and set again here every round.
+    let requested = || {
+        engine
+            .context
+            .unsealed_reclaim_requested
+            .load(std::sync::atomic::Ordering::Relaxed)
+    };
     // The chain sleeps a second between ticks, so a couple of seconds proves it
     // is running on its own rather than being driven by a statement.
     for _ in 0..40 {
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-        let now = engine
+        engine
             .context
-            .memory_checked_at
-            .load(std::sync::atomic::Ordering::Relaxed);
-        if now > first {
+            .unsealed_reclaim_requested
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        if !requested() {
             engine.drain_background_tasks().await;
             drop(engine);
             return;

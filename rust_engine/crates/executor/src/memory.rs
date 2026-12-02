@@ -94,8 +94,10 @@ impl Ceiling {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub(crate) enum Pressure {
+    /// Below the high watermark: admit, and take no reclaim work.
     Ok,
-    /// Over the high watermark: reclaim on the next tick.
+    /// Over the high watermark but under the critical one: admit, and ask the
+    /// governor to reclaim on its next tick.
     High,
     /// Over the critical watermark: reclaim, and refuse new statements.
     Critical,
@@ -104,6 +106,11 @@ pub(crate) enum Pressure {
 impl Pressure {
     pub(crate) fn refuses_new_work(self) -> bool {
         matches!(self, Self::Critical)
+    }
+
+    /// Whether a pass should reclaim: anything at or over the high watermark.
+    fn wants_reclaim(self) -> bool {
+        !matches!(self, Self::Ok)
     }
 
     fn from_byte(value: u8) -> Self {
@@ -394,17 +401,51 @@ fn cgroup_usage_at(limit: &CgroupLimit) -> Option<u64> {
     proc::usage(limit)
 }
 
-/// The cgroup's soft limit (`memory.high`): the kernel throttles at it instead
-/// of killing, so it is the best high watermark when it is set.
+/// The cgroup's soft limit from `memory.high`: a hard figure in bytes, not a
+/// percentage of anything. It is accepted as the high watermark only when it
+/// falls **strictly between** `low` and `critical` ([`cgroup_high_between`]);
+/// the kernel throttles at that figure instead of killing, so it is the right
+/// high mark when it is set.
 pub(crate) fn cgroup_high() -> Option<u64> {
     proc::high()
 }
 
-/// `(low, high, critical)` for `ceiling`, with `memory.high` overriding the
-/// high watermark when the kernel has one.
+/// A `memory.high` reading, gated to one ceiling's watermarks.
+///
+/// `high` is a charge in bytes while `critical` is a percentage of the ceiling,
+/// so the two are only comparable once the ceiling is known. Two steps, so the
+/// gate is never evaluated against a ceiling that is not in force: without
+/// one, `critical` is zero and every figure is "outside" the interval.
+fn cgroup_high_between(ceiling: u64) -> Option<u64> {
+    if ceiling == 0 {
+        return None;
+    }
+    let low = low_watermark(ceiling);
+    let critical = critical_watermark(ceiling);
+    cgroup_high().filter(|high| *high > low && *high < critical)
+}
+
+/// The low watermark: where a pass stops. `0` when nothing governs the process.
+fn low_watermark(ceiling: u64) -> u64 {
+    ceiling * LOW_PERCENT / 100
+}
+
+/// The critical watermark: where statements are refused.
+fn critical_watermark(ceiling: u64) -> u64 {
+    ceiling * CRITICAL_PERCENT / 100
+}
+
+/// The high (`middle`) watermark: where a reclaim pass starts, and the level
+/// above which `admit` asks the governor for one.
+fn high_watermark(ceiling: u64) -> u64 {
+    watermarks(ceiling, cgroup_high_between(ceiling)).1
+}
+
+/// `(low, high, critical)` for `ceiling`, with `memory.high` overriding the high
+/// watermark when the kernel has one.
 fn watermarks(ceiling: u64, kernel_high: Option<u64>) -> (u64, u64, u64) {
-    let low = ceiling * LOW_PERCENT / 100;
-    let critical = ceiling * CRITICAL_PERCENT / 100;
+    let low = low_watermark(ceiling);
+    let critical = critical_watermark(ceiling);
     let high = kernel_high
         .filter(|high| *high > low && *high < critical)
         .unwrap_or(ceiling * HIGH_PERCENT / 100);
@@ -548,7 +589,7 @@ impl super::Engine {
         if ceiling.bytes == 0 {
             return Pressure::Ok;
         }
-        let (_, high, critical) = watermarks(ceiling.bytes, cgroup_high());
+        let (_, high, critical) = watermarks(ceiling.bytes, cgroup_high_between(ceiling.bytes));
         match self.usage_against(cgroup) {
             usage if usage >= critical => Pressure::Critical,
             usage if usage >= high => Pressure::High,
@@ -563,7 +604,9 @@ impl super::Engine {
     /// memory that is neither page cache nor the ledger. So they are released
     /// on every governor pass rather than only at the critical watermark - a
     /// read-only server has no unsealed rows to drain and would otherwise never
-    /// release anything.
+    /// release anything. A comfortable tick runs no pass and therefore clears
+    /// nothing: the caches are a buffer, not a liability, until there is
+    /// pressure to answer.
     fn release_copies(&self) -> u64 {
         let cached = {
             let mut result = self.result_cache.lock().unwrap();
@@ -601,7 +644,8 @@ impl super::Engine {
     ///    hand back arenas the dumps immediately refill.
     ///
     /// The result and plan caches are **not** here: they are released by every
-    /// governor pass, not only by a pressure pass ([`Self::release_copies`]).
+    /// governor pass that runs, not by this function - and a pass that finds
+    /// the process comfortable does not run at all ([`Self::memory_tick`]).
     ///
     /// **There is no `madvise(DONTNEED)` step, and that is deliberate.** Every
     /// mapping here is `MAP_SHARED` over a read-only descriptor of an immutable
@@ -611,16 +655,19 @@ impl super::Engine {
     /// target and suppressed the `munmap` that does give address space back.
     pub(crate) async fn reclaim_memory(&self) -> u64 {
         let before = self.memory_usage();
-        // The middle watermark decides, plus an explicit external ask. A write
-        // never sets `requested`; a batch that grows the ledger only makes the
-        // measured figure worse, and that figure is the one place that answers
-        // "reclaim now".
-        let pressure = self.under_memory_pressure()
-            || self
-                .context
-                .unsealed_reclaim_requested
-                .swap(false, Ordering::Relaxed);
-        if !pressure {
+        // Over the high watermark, or an explicit ask. The ask is what `admit`
+        // leaves behind when a statement was itself over `high` (see
+        // `admit_statement`): it is admitted, but the tick it lands in must
+        // reclaim.
+        //
+        // The swap happens **first**, not inside an `||`: `under_memory_pressure`
+        // is true exactly when the flag is most likely set, and short-circuiting
+        // would leave it behind to fire a second, needless pass.
+        let requested = self
+            .context
+            .unsealed_reclaim_requested
+            .swap(false, Ordering::Relaxed);
+        if !(requested || self.under_memory_pressure()) {
             return 0;
         }
         // 1. The address space. `want` is unbounded here: this pass exists to get
@@ -630,9 +677,9 @@ impl super::Engine {
         self.reclaim_unsealed_memory().await;
         // 3. The allocator, on **every** pressure pass - not only when a dump
         //    ran. A read-only engine has nothing unsealed to dump, yet the
-        //    result and plan caches that `memory_tick` clears every tick leave
-        //    their arenas behind, and mimalloc's purge timer does not return
-        //    them (`storage::trim_allocator`). Without this the process can sit
+        //    result and plan caches this pass clears leave their arenas behind,
+        //    and mimalloc's purge timer does not return them
+        //    (`storage::trim_allocator`). Without this the process can sit
         //    above the critical watermark for ever and refuse reads.
         //
         //    Still **last**: a dump allocates, so trimming before it would hand
@@ -648,7 +695,7 @@ impl super::Engine {
         if ceiling.bytes == 0 {
             return 0;
         }
-        watermarks(ceiling.bytes, cgroup_high()).0
+        low_watermark(ceiling.bytes)
     }
 
     /// The middle watermark (`high`): where a reclaim pass **starts**.
@@ -663,7 +710,7 @@ impl super::Engine {
         if ceiling.bytes == 0 {
             return 0;
         }
-        watermarks(ceiling.bytes, cgroup_high()).1
+        high_watermark(ceiling.bytes)
     }
 
     /// Whether the process is over its **middle** watermark - the level at which
@@ -675,6 +722,20 @@ impl super::Engine {
     pub(crate) fn under_memory_pressure(&self) -> bool {
         let ceiling = self.memory_ceiling();
         ceiling.bytes != 0 && self.memory_usage() > self.memory_middle()
+    }
+
+    /// Whether the governor should run a pass now: the request `admit` left
+    /// behind, or a **live** reading over the high watermark.
+    ///
+    /// The live reading, not the 200 ms cache, is what `admit` reads. The cache
+    /// exists to keep a `/proc` read off every write, and admitting a statement
+    /// can afford one already-made verdict; a tick runs once a second and is
+    /// where the reclaim decision belongs, so it measures.
+    pub(crate) fn reclaim_due(&self) -> bool {
+        self.context
+            .unsealed_reclaim_requested
+            .load(Ordering::Relaxed)
+            || self.under_memory_pressure()
     }
     /// Unmaps idle mappings the process no longer needs, until `want` bytes are
     /// released or nothing idle is left.
@@ -780,7 +841,18 @@ impl super::Engine {
         //
         // The loop below re-measures after each pass, so a stale reading costs
         // at most one reclaim attempt, never a missed refusal.
-        if !self.memory_pressure().refuses_new_work() {
+        let pressure = self.memory_pressure();
+        if !pressure.refuses_new_work() {
+            // Over the high watermark the statement still runs, but the
+            // governor is told to reclaim on its next tick. This is the band a
+            // single large statement lands in: refusing it would turn an
+            // ordinary burst into an error, and doing nothing would let the
+            // next statement in the burst be the one refused.
+            if pressure.wants_reclaim() {
+                self.context
+                    .unsealed_reclaim_requested
+                    .store(true, Ordering::Relaxed);
+            }
             return Ok(());
         }
         // Reclaim now; if memory is actively draining (released > 0 or RSS is
@@ -823,18 +895,22 @@ impl super::Engine {
     /// behind `needs_cleanup`: a read-only server can grow its page cache without
     /// a single transaction. Returns the bytes it released.
     ///
-    /// **One call, both cases.** A tick under the ceiling and a tick over it run
-    /// the same [`Self::reclaim_memory`], which decides for itself whether there
-    /// is pressure. Splitting them meant two callers that each had to know the
-    /// conditions, and the ones under the ceiling drifted.
+    /// **Nothing to do is the common case.** A tick under the high watermark with
+    /// no request returns without measuring, clearing or reclaiming; [`Pressure`]
+    /// is what `admit` reads, and the request flag is what a statement over
+    /// `high` (but under `critical`) leaves behind. The pure copies go only when
+    /// a pass runs: clearing them on a comfortable tick threw away the result
+    /// cache every second for no gain.
     pub(crate) async fn memory_tick(&self) -> u64 {
+        // The request is the cached verdict of a statement that was over `high`;
+        // the live reading catches rows that arrived without one (a bulk import
+        // whose statements each landed under the watermark).
+        if !self.reclaim_due() {
+            return 0;
+        }
         // One snapshot: the pass measures and stamps against the same limit.
         let (generation, cgroup) = cgroup_snapshot();
         let ceiling = self.ceiling_from(cgroup.as_ref());
-        // The pure copies go on **every** tick, governed or not: they are the
-        // only memory a read-only process holds that is neither page cache nor
-        // the unsealed ledger, and dropping them costs a hash map.
-        self.release_copies();
         let stamp = |level: Option<Pressure>| {
             if let Some(level) = level {
                 self.context
@@ -848,6 +924,10 @@ impl super::Engine {
                 .memory_ceiling_generation
                 .store(generation, Ordering::Relaxed);
         };
+        // Only a pass clears them: they are the one structure a read-only
+        // process holds that is neither page cache nor the unsealed ledger, and
+        // a pass is the only place that can make use of the released arenas.
+        self.release_copies();
         let released = self.reclaim_memory().await;
         // Measure rather than reusing what the pass assumed: when nothing can be
         // released (a ceiling below the working set) the level is still critical,
@@ -862,7 +942,7 @@ impl super::Engine {
             self.context
                 .memory_reclaimed_bytes
                 .fetch_add(released, Ordering::Relaxed);
-            let critical = watermarks(ceiling.bytes, cgroup_high()).2;
+            let critical = critical_watermark(ceiling.bytes);
             if released == 0 && usage >= critical {
                 // Nothing left to give: the ceiling is smaller than the working
                 // set. Said once per pass because the next lever is the
@@ -929,6 +1009,104 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("memory limit exceeded"), "{err}");
+    }
+
+    /// The ceiling that puts the process in one band, derived from the live
+    /// figure so a machine with a different resident size still lands there.
+    ///
+    /// `ceiling = rss * 100 / percent` makes `rss` exactly `percent` of the
+    /// ceiling. The band is then read back through `memory_pressure` rather
+    /// than assumed, because `cgroup_high` can move the high mark.
+    fn ceiling_at_percent(percent: u64) -> u64 {
+        let rss = crate::engine::state::process_rss_bytes().max(1);
+        (rss.saturating_mul(100) / percent).max(1)
+    }
+
+    /// A statement over the high watermark is **admitted**, and leaves the
+    /// governor a request; one under it leaves nothing behind.
+    ///
+    /// This is the band between `high` and `critical`: refusing there turned an
+    /// ordinary burst into an error, and admitting without the request let the
+    /// next statement of the burst be the one refused.
+    #[tokio::test]
+    async fn a_statement_over_the_high_watermark_admits_and_requests_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = super::super::Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE band (id INT);").await.unwrap();
+
+        // Comfortable: nothing to request, nothing refused.
+        e.set_memory_limit(1 << 44);
+        assert_eq!(e.memory_pressure(), Pressure::Ok);
+        e.execute("INSERT INTO band VALUES (1);").await.unwrap();
+        assert!(
+            !e.context.unsealed_reclaim_requested.load(Ordering::Relaxed),
+            "an admitted statement under `high` must not ask for a pass"
+        );
+
+        // Aim for the middle band, then assert it actually landed there: the
+        // kernel's `memory.high`, when set, replaces the percentage.
+        for percent in [80u64, 82, 78] {
+            e.set_memory_limit(ceiling_at_percent(percent));
+            if e.memory_pressure() == Pressure::High {
+                break;
+            }
+        }
+        assert_eq!(
+            e.memory_pressure(),
+            Pressure::High,
+            "the fixture must sit between `high` and `critical`"
+        );
+        e.execute("INSERT INTO band VALUES (2);").await.unwrap();
+        assert!(
+            e.context.unsealed_reclaim_requested.load(Ordering::Relaxed),
+            "an admitted statement over `high` must ask for a pass"
+        );
+
+        // And the tick acts on the request even though the request is all it has.
+        let _ = e.memory_tick().await;
+        assert!(
+            !e.context.unsealed_reclaim_requested.load(Ordering::Relaxed),
+            "the tick consumed the request"
+        );
+    }
+
+    /// A comfortable tick does nothing at all: no pass, no cache clear.
+    ///
+    /// The round's cost is what made the previous shape expensive - a read-only
+    /// engine cleared its result cache every second and `mi_collect`'d for
+    /// nothing. The decision (`reclaim_due`) is the gate.
+    #[tokio::test]
+    async fn a_comfortable_tick_returns_without_a_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = super::super::Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE idle (id INT);").await.unwrap();
+        e.set_memory_limit(1 << 44);
+        assert!(!e.under_memory_pressure(), "the fixture is comfortable");
+        assert!(!e.reclaim_due());
+
+        let released = e.memory_tick().await;
+        assert_eq!(released, 0);
+        assert_eq!(
+            e.context.memory_reclaim_passes.load(Ordering::Relaxed),
+            0,
+            "a comfortable tick must not run a pass"
+        );
+
+        // A request alone is enough to make the next tick run one.
+        e.context
+            .unsealed_reclaim_requested
+            .store(true, Ordering::Relaxed);
+        assert!(e.reclaim_due());
+        let _ = e.memory_tick().await;
+        assert_eq!(
+            e.context.memory_reclaim_passes.load(Ordering::Relaxed),
+            1,
+            "the requested tick ran a pass"
+        );
     }
 
     /// A ceiling below the working set is the one case the levers cannot fix, so
