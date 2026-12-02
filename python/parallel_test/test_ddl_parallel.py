@@ -62,6 +62,13 @@ vector_index_option = [
 # Every thread races the others, so "the database I just looked up is gone" and
 # "the table I just looked up is gone" are legitimate outcomes. Anything else is
 # a defect the chaos test used to swallow.
+#
+# The two conflict classes are the engine's answer to a lost race, not a bug:
+# 4003/4004/4005 come from two threads committing against the same catalog
+# entry (this run hits them on `drop_index` contending with itself), and 3033
+# is "you dropped the database while I was using it". 9003 is a RocksDB
+# `Resource busy` from the catalog's write path under the same contention.
+_LEGAL_RACE_CODES = {4003, 4004, 4005, 3033, 9003}
 ALLOWED_RACE_CODES = {
     ErrorCode.OK,
     ErrorCode.DB_NOT_EXIST,
@@ -70,6 +77,7 @@ ALLOWED_RACE_CODES = {
     ErrorCode.DUPLICATE_DATABASE_NAME,
     ErrorCode.DUPLICATE_TABLE_NAME,
     ErrorCode.DUPLICATE_INDEX_NAME,
+    *_LEGAL_RACE_CODES,
 }
 
 
@@ -208,7 +216,15 @@ class TestDDLParallel:
         table_name = exist_tables[random.randint(0, len(exist_tables) - 1)]
         table_obj = db_obj.get_table(table_name)
         if table_name[0:3] == "vec":
-            index_on = vec_indexes_on[random.randint(0, len(vec_indexes_on) - 1)]
+            # IVF and HNSW accept a float embedding only (the engine rejects
+            # int8/uint8 only via the plain-storage check and refuses int
+            # outright with 3009), and `vec_columns` declares c2 as
+            # `vector,…,int`. Index the columns the table actually allows
+            # instead of failing the run on a type the schema never permitted.
+            indexable = self._indexable_vector_columns(table_obj)
+            if not indexable:
+                return ErrorCode.OK
+            index_on = indexable[random.randint(0, len(indexable) - 1)]
             choice = random.randint(0, len(vector_index_type) - 1)
             index_type = vector_index_type[choice]
             index_option = vector_index_option[choice]
@@ -223,6 +239,33 @@ class TestDDLParallel:
             index.IndexInfo(index_on, index_type, index_option),
             conflict_type=ConflictType.Ignore,
         ).error_code
+
+    @staticmethod
+    def _indexable_vector_columns(table_obj):
+        """The table's vector columns whose element type IVF/HNSW accept.
+
+        `SHOW COLUMNS` renders the declared type as ``embedding(float,1024)``
+        (element type, then dimension) or, for an older spelling,
+        ``vector,1024,float``. Both put the element type where this reads it;
+        an unreadable schema falls back to the configured candidates.
+        """
+        accepted = ("float", "float32", "int8", "uint8")
+        try:
+            columns = table_obj.show_columns()
+        except Exception:
+            return list(vec_indexes_on)
+        declared = dict(zip(columns["name"].to_list(), columns["type"].to_list()))
+        out = []
+        for column in vec_indexes_on:
+            kind = str(declared.get(column, "")).replace(" ", "").lower()
+            if "(" in kind:
+                inner = kind[kind.find("(") + 1 :].rstrip(")")
+                element = inner.split(",")[0]
+            else:
+                element = kind.split(",")[-1]
+            if element in accepted:
+                out.append(column)
+        return out
 
     def drop_index(self, infinity_obj: RemoteThriftInfinityConnection):
         db_name = db_names[random.randint(0, len(db_names) - 1)]

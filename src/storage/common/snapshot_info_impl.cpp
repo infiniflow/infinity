@@ -193,6 +193,7 @@ nlohmann::json ChunkIndexSnapshotInfo::Serialize() {
     json_res["base_name"] = base_name_;
     json_res["base_row_id"] = base_row_id_.ToString();
     json_res["row_cnt"] = row_cnt_;
+    json_res["term_count"] = term_cnt_;
     json_res["index_size"] = index_size_;
     json_res["index_filename"] = index_filename_;
     for (const auto &file : full_text_files_) {
@@ -207,6 +208,9 @@ std::shared_ptr<ChunkIndexSnapshotInfo> ChunkIndexSnapshotInfo::Deserialize(cons
     chunk_index_snapshot->base_name_ = chunk_index_json["base_name"];
     chunk_index_snapshot->base_row_id_ = RowID::FromUint64(std::stoull(chunk_index_json["base_row_id"].get<std::string>()));
     chunk_index_snapshot->row_cnt_ = chunk_index_json["row_cnt"];
+    // Snapshots taken before the token total was recorded have no
+    // `term_count`; `0` is what they meant (BM25 falls back to no scoring).
+    chunk_index_snapshot->term_cnt_ = chunk_index_json.value("term_count", size_t{0});
     chunk_index_snapshot->index_size_ = chunk_index_json["index_size"];
     chunk_index_snapshot->index_filename_ = chunk_index_json["index_filename"];
     if (chunk_index_json.contains("full_text_files")) {

@@ -259,29 +259,46 @@ TEST_F(ConfigTest, TestValidValues) {
     EXPECT_EQ(config.PersistenceDir(), "/var/infinity/persistence");
 }
 
+// The shipped file keeps `buffer_manager_size` and `unsealed_memory_quota`
+// commented out (a Rust build derives them from the machine), but the C++ Config
+// falls back to its own constants - `DEFAULT_BUFFER_MANAGER_SIZE` and
+// `DEFAULT_MEMINDEX_MEMORY_QUOTA` - so the parser still has to accept both
+// spellings and the Rust-only keys the file does name.
 TEST_F(ConfigTest, TestDefaultConfWithRustUnsealedOptions) {
     using namespace infinity;
     std::shared_ptr<std::string> path = std::make_shared<std::string>("conf/infinity_conf.toml");
     Config config;
     auto status = config.Init(path, nullptr);
     ASSERT_TRUE(status.ok()) << status.message();
-    EXPECT_EQ(config.MemIndexMemoryQuota(), 1024l * 1024l * 1024l);
+    EXPECT_EQ(config.BufferManagerSize(), 8 * 1024l * 1024l * 1024l);
+    EXPECT_EQ(config.MemIndexMemoryQuota(), 4 * 1024l * 1024l * 1024l);
 }
 
+// The quota spelling (`memindex_memory_quota` / `unsealed_memory_quota`), the
+// `0` that disables reclaim, and the refusal to name both at once. The file no
+// longer pins either key, so the cases are inserted into its `[buffer]` section
+// instead of looked up by line.
 TEST_F(ConfigTest, TestUnsealedMemoryQuotaZeroAndDuplicate) {
     using namespace infinity;
     std::ifstream base_in("conf/infinity_conf.toml");
     ASSERT_TRUE(base_in.is_open());
     std::string base_content((std::istreambuf_iterator<char>(base_in)), std::istreambuf_iterator<char>());
 
+    // The next section starts with `[wal]`; anything inserted before it lands in
+    // `[buffer]`.
+    const std::string wal_section = "\n[wal]";
+    const size_t buffer_end = base_content.find(wal_section);
+    ASSERT_NE(buffer_end, std::string::npos);
+    auto insert_into_buffer = [&](const std::string &line) {
+        std::string content = base_content;
+        content.insert(buffer_end, "\n" + line);
+        return content;
+    };
+
     const std::string zero_path = "/tmp/test_unsealed_zero.toml";
     {
-        std::string zero_content = base_content;
-        auto pos = zero_content.find("unsealed_memory_quota    = \"1GB\"");
-        ASSERT_NE(pos, std::string::npos);
-        zero_content.replace(pos, std::string("unsealed_memory_quota    = \"1GB\"").size(), "unsealed_memory_quota = 0");
         std::ofstream out(zero_path);
-        out << zero_content;
+        out << insert_into_buffer("unsealed_memory_quota = 0");
     }
     Config zero_cfg;
     auto zero_status = zero_cfg.Init(std::make_shared<std::string>(zero_path), nullptr);
@@ -291,12 +308,8 @@ TEST_F(ConfigTest, TestUnsealedMemoryQuotaZeroAndDuplicate) {
 
     const std::string dup_path = "/tmp/test_unsealed_dup.toml";
     {
-        std::string dup_content = base_content;
-        auto pos = dup_content.find("unsealed_memory_quota    = \"1GB\"");
-        ASSERT_NE(pos, std::string::npos);
-        dup_content.insert(pos, "memindex_memory_quota = \"4GB\"\n");
         std::ofstream out(dup_path);
-        out << dup_content;
+        out << insert_into_buffer("unsealed_memory_quota = \"2GB\"\nmemindex_memory_quota = \"4GB\"");
     }
     Config dup_cfg;
     auto dup_status = dup_cfg.Init(std::make_shared<std::string>(dup_path), nullptr);

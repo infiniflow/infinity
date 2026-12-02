@@ -818,6 +818,7 @@ std::tuple<std::shared_ptr<ChunkIndexSnapshotInfo>, Status> ChunkIndexMeta::MapM
     chunk_index_snapshot_info->base_name_ = chunk_info_->base_name_;
     chunk_index_snapshot_info->base_row_id_ = chunk_info_->base_row_id_;
     chunk_index_snapshot_info->row_cnt_ = chunk_info_->row_cnt_;
+    chunk_index_snapshot_info->term_cnt_ = chunk_info_->term_cnt_;
     chunk_index_snapshot_info->index_size_ = chunk_info_->index_size_;
 
     chunk_index_snapshot_info->index_filename_ = IndexFileName(chunk_id);

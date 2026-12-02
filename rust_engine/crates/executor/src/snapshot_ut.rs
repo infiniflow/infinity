@@ -214,6 +214,9 @@ async fn a_table_snapshot_records_the_index_chunks_the_catalog_holds() {
         field(chunk, "row_cnt"),
         expression::json::Json::Int(record_row_count)
     );
+    // `ChunkIndexMetaInfo::term_cnt_` is carried through so a restored table's
+    // BM25 still has a document-term total; a secondary chunk reports 0.
+    assert_eq!(field(chunk, "term_count"), expression::json::Json::Int(0));
     // `SecondaryIndexInMem::GetChunkIndexMetaInfo` records 0 for a secondary
     // chunk; the types whose memory index reports its own footprint (HNSW,
     // BMP) are not covered here.
@@ -239,7 +242,7 @@ async fn a_table_snapshot_records_the_index_chunks_the_catalog_holds() {
                 "\"segment_indexes\":[{{\"chunk_indexes\":[{{\"base_name\":\"\",",
                 "\"base_row_id\":\"0\",\"chunk_id\":0,",
                 "\"index_filename\":\"chunk_0.idx\",\"index_size\":0,",
-                "\"row_cnt\":{}}}],\"segment_id\":0}}]}}]"
+                "\"row_cnt\":{},\"term_count\":0}}],\"segment_id\":0}}]}}]"
             ),
             // `index_dir` is `db_1/tbl_{table}/idx_1`; the assertion above
             // already pinned its shape, so take it from the record.

@@ -190,6 +190,23 @@ TEST_P(TableSnapshotTest, test_restore_table_rollback_basic) {
     status = txn_mgr->CommitTxn(restore_txn);
     EXPECT_TRUE(status.ok());
 
+    // The restored table's full-text index must still answer: BM25 divides the
+    // document count by `ChunkIndexMetaInfo::term_cnt_`, and a snapshot that
+    // dropped that number restored with 0, so every `MATCH TEXT` returned
+    // nothing (`PhysicalMatch: iter is nullptr`). The fixture indexes `col2`
+    // with 20 appends of `abcdefghijklmnopqrstuvwxyz`; the default analyzer
+    // tokenizes it to one term, which is what the query names.
+    {
+        std::string match_sql = fmt::format("SELECT col1 FROM {} SEARCH MATCH TEXT ('col2', 'abcdefghijklmnopqrstuvwxyz')", *table_name);
+        std::unique_ptr<QueryContext> query_context = MakeQueryContext();
+        QueryResult query_result = query_context->Query(match_sql);
+        SCOPED_TRACE(match_sql);
+        ASSERT_TRUE(HandleQueryResult(query_result));
+        // A hit, not merely "no error": a zero term count used to silence the
+        // whole query, so the row count is the assertion that matters.
+        EXPECT_GT(query_result.result_table_->row_count(), 0u);
+    }
+
     // Verify that the table was restored with data
     NewTxn *check_txn1 = txn_mgr->BeginTxn(std::make_unique<std::string>("check table"), TransactionType::kRead);
     auto [table_info1, check_status1] = check_txn1->GetTableInfo("default_db", "tb1");

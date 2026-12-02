@@ -387,11 +387,16 @@ class TestInfinity:
         Floating-point literals must reproduce the stored value exactly: the
         column is widened to f64 before comparison, so ``str()`` of an f32
         (``0.33333334``) parses to a different f64 than the stored
-        ``0.3333333432674408`` and the predicate would match nothing.
+        ``0.3333333432674408`` and the predicate would match nothing. A value
+        the test wrote as a Python float (``1.1``) is rounded to the column's
+        own width first - an f32 column holds ``1.100000023841858``, so
+        ``repr(1.1)`` would match nothing.
         """
         if column_type.startswith("vector"):
             return "c1 = c1"
         if isinstance(value, (float, np.floating)):
+            if column_type in ("float", "float32"):
+                value = np.float32(value)
             return "c1 = " + repr(float(value))
         if column_type == "varchar":
             return "c1 = '" + str(value).replace("'", "''") + "'"

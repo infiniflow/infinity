@@ -618,6 +618,13 @@ impl Engine {
                             ),
                             ("index_size".into(), Json::Int(info.index_size as i64)),
                             ("row_cnt".into(), Json::Int(info.row_count as i64)),
+                            // `ChunkIndexMetaInfo::term_cnt_`: the chunk's token
+                            // total, which BM25 divides the document term count
+                            // by (`FullTextColumnLengthReader::GetDocTermCount`).
+                            // A snapshot that omits it restores with `0`, and
+                            // every `match_text` on the restored table then
+                            // returns nothing.
+                            ("term_count".into(), Json::Int(info.term_count as i64)),
                         ];
                         if fulltext {
                             let base = format!("{index_dir}/seg_{segment_id}/{}", info.base_name);
