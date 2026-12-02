@@ -508,7 +508,7 @@ impl Engine {
             storage: Storage {
                 catalog,
                 flush_lock: tokio::sync::RwLock::new(()),
-                hnsw_dump_locks: Default::default(),
+                index_dump_locks: Default::default(),
                 // The subsystems are built above, so the storage is writable
                 // the moment it exists: the reference's standalone/leader
                 // startup path reaches `kWritable` in `AdminToWriter` before

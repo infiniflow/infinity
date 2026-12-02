@@ -22220,7 +22220,7 @@ mod tests {
             .id;
         let gate = e
             .storage
-            .hnsw_dump_locks
+            .index_dump_locks
             .lock()
             .unwrap()
             .entry((table_id, index_id))
@@ -22240,6 +22240,66 @@ mod tests {
         );
         drop(held);
         e.dump_hnsw_index("hd", "hd_i").await.unwrap();
+    }
+
+    /// Two dumps of one PLAID index must not run together either.
+    ///
+    /// `write_plaid_index` derives the rows it writes from the chunk list it
+    /// reads first, so two dumps that both see the same list write the same rows
+    /// into two chunks - stored twice, not lost, but the mirror then describes
+    /// 320 documents for 260 rows.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn two_plaid_dumps_of_one_index_are_serialised() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE pd2 (id INT, t TENSOR(FLOAT,2));")
+            .await
+            .unwrap();
+        let rows: Vec<String> = (0..40)
+            .map(|i| format!("({i}, [[{}.0,{}]] )", i % 5, (i % 3) as f32 * 0.5))
+            .collect();
+        e.execute(&format!("INSERT INTO pd2 VALUES {};", rows.join(",")))
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX pd2_i ON pd2 (t) USING PLAID WITH (nbits = 4, n_centroids = 8);")
+            .await
+            .unwrap();
+        let index_id = e
+            .index_ids_on_column_of_kind("pd2", "t", &["PLAID"])
+            .into_iter()
+            .next()
+            .unwrap();
+        let table_id = e
+            .storage
+            .catalog
+            .get_table_by_name(&e.qualified_table("pd2"))
+            .unwrap()
+            .unwrap()
+            .id;
+        let gate = e
+            .storage
+            .index_dump_locks
+            .lock()
+            .unwrap()
+            .entry((table_id, index_id))
+            .or_default()
+            .clone();
+        // One dump holds this index: the second must wait for it rather than
+        // read the same chunk list.
+        let held = gate.lock().await;
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(300),
+            e.write_plaid_index("pd2", "pd2_i"),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "a second PLAID dump of the same index ran beside the first"
+        );
+        drop(held);
+        e.write_plaid_index("pd2", "pd2_i").await.unwrap();
     }
 
     /// An aggregate inside a larger expression keeps its DISTINCT flag and its

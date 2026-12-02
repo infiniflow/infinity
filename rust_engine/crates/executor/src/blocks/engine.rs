@@ -6990,7 +6990,7 @@ impl Engine {
         // short (`ix_31: HNSW self-query 1168`).
         let dump_gate = self
             .storage
-            .hnsw_dump_locks
+            .index_dump_locks
             .lock()
             .unwrap()
             .entry((meta.id, index_meta.id))
@@ -10686,7 +10686,37 @@ impl Engine {
     /// first chunk's global centroids instead of retraining.
     pub async fn write_plaid_index(&self, table: &str, index_name: &str) -> Result<usize> {
         let table = self.qualified_table(table);
-        let mirror = self.plaid_mirror(&table, index_name)?;
+        // One dump of this index at a time, for the same reason HNSW takes it:
+        // what this function writes is derived from what is already published.
+        // It reads the chunk list, takes the highest `base_row_id + row_count`
+        // as a document watermark, and writes the rows past it - none of which
+        // is atomic. `flush_lock` cannot exclude the second dump because every
+        // dump holds its read half, so two dumps that both see the same list
+        // write the same rows into two chunks (measured: 260 rows became 320
+        // documents across three chunks).
+        let index_id = self.index_position(&table, index_name)? as u64;
+        if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) {
+            let dump_gate = self
+                .storage
+                .index_dump_locks
+                .lock()
+                .unwrap()
+                .entry((meta.id, index_id))
+                .or_default()
+                .clone();
+            let _dump_held = dump_gate.lock().await;
+            return self.write_plaid_index_locked(&table, index_name).await;
+        }
+        self.write_plaid_index_locked(&table, index_name).await
+    }
+
+    /// [`Self::write_plaid_index`] with this index's dump gate already held.
+    async fn write_plaid_index_locked(&self, table: &str, index_name: &str) -> Result<usize> {
+        // The body was written against an owned, qualified name: it passes
+        // `&table` to helpers that take `&str` and compares against the
+        // qualified form.
+        let table = table.to_string();
+        let mirror = self.plaid_mirror(table.as_str(), index_name)?;
         if mirror.elem != 6 {
             return Err(Error::Invalid(
                 "PLAID only indexes TENSOR(FLOAT, dim) columns".into(),

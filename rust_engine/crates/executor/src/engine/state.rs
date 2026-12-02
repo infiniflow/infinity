@@ -5335,10 +5335,10 @@ impl SparseIndex {
 }
 
 /// The gate one dump of one index holds, keyed `(table id, index id)`.
-pub(crate) type HnswDumpGate = Arc<tokio::sync::Mutex<()>>;
+pub(crate) type IndexDumpGate = Arc<tokio::sync::Mutex<()>>;
 
-/// Every index's dump gate (`Storage::hnsw_dump_locks`).
-pub(crate) type HnswDumpGates = Mutex<HashMap<(u64, u64), HnswDumpGate>>;
+/// Every index's dump gate (`Storage::index_dump_locks`).
+pub(crate) type IndexDumpGates = Mutex<HashMap<(u64, u64), IndexDumpGate>>;
 
 /// The storage layer: the catalog and the KV store.
 ///
@@ -5354,16 +5354,20 @@ pub struct Storage {
     /// a bulk FLUSH has many independent indexes to seal, and serialising them
     /// behind one mutex made the wall time grow with the table count.
     pub(crate) flush_lock: tokio::sync::RwLock<()>,
-    /// One lock per `(table id, index id)`, held for the whole of a HNSW dump.
+    /// One lock per `(table id, index id)`, held for the whole of an index dump
+    /// whose output is derived from "what is already published".
     ///
     /// `flush_lock`'s read half is what lets a bulk FLUSH seal many indexes at
     /// once, and it deliberately does **not** exclude two dumps of the *same*
-    /// index: a checkpoint's `DumpMemIndex` and an insert's capacity dump could
-    /// both read one memory graph and write a chunk each, which leaves the same
-    /// row labelled in two chunks. `knn_scan::all_covered` decides coverage from
-    /// the label **count**, so duplicates inflate it, the index looks complete,
-    /// and the query answers short instead of falling back to the exact scan.
-    pub(crate) hnsw_dump_locks: HnswDumpGates,
+    /// index. For HNSW both dumps read one memory graph and write a chunk each,
+    /// leaving the same row labelled in two chunks; `knn_scan::all_covered`
+    /// decides coverage from the label **count**, so duplicates inflate it, the
+    /// index looks complete, and the query answers short. For PLAID both dumps
+    /// read the same chunk list, derive the same document watermark from it and
+    /// write the rows past it, so the rows are stored twice (measured: 260 rows
+    /// became 320 documents). One gate covers both: an index id names one
+    /// index, so it is only ever one of the two kinds.
+    pub(crate) index_dump_locks: IndexDumpGates,
     /// The lifecycle mode (`Storage::current_storage_mode_`).
     pub(crate) mode: Mutex<StorageMode>,
 }

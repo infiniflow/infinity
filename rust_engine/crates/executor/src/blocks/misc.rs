@@ -3197,6 +3197,64 @@ mod tests {
         engine
     }
 
+    /// Two dumps of one PLAID index that run together must not write the rows
+    /// twice.
+    ///
+    /// `write_plaid_index` reads the chunk list, derives a document watermark
+    /// from the highest `base_row_id + row_count`, and writes the rows past it.
+    /// None of that is atomic, and `flush_lock` cannot exclude the second dump
+    /// because every dump holds its read half - so both used to see the same
+    /// watermark and write the same span. Measured before the per-index gate:
+    /// six concurrent dumps turned 260 rows into 320 documents across three
+    /// chunks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_plaid_dumps_write_each_row_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.set_plaid_chunk_target_rows(200);
+        engine
+            .execute("CREATE TABLE cd (id INT, t TENSOR(FLOAT,2));")
+            .await
+            .unwrap();
+        engine
+            .execute(&format!("INSERT INTO cd VALUES {};", plaid_rows(0, 200)))
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX cdi ON cd (t) USING PLAID WITH (nbits = 4, n_centroids = 8);")
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+        engine.dump_index_transaction("cd", "cdi").await.unwrap();
+        engine
+            .execute(&format!("INSERT INTO cd VALUES {};", plaid_rows(200, 260)))
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let e = engine.clone();
+                crate::scheduler::scheduler().spawn_task(async move {
+                    e.write_plaid_index("cd", "cdi").await.unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let chunks = engine.read_plaid_index_chunks("cd", "cdi").unwrap();
+        let docs: usize = chunks.iter().map(|c| c.doc_num() as usize).sum();
+        assert_eq!(docs, 260, "each of the 260 rows is one document, not more");
+        // And the fold of the chain describes the same 260 documents.
+        assert_eq!(engine.read_plaid_index("cd", "cdi").unwrap().doc_num(), 260);
+    }
+
     /// Every mem-index dump appends a chunk (`GetAndSetNextChunkID`), and a
     /// later chunk shares the first one's global centroids instead of
     /// retraining them.
