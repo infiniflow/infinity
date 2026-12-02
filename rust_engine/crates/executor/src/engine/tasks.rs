@@ -72,12 +72,18 @@ pub(crate) async fn trigger_loop(
     compact_interval: std::time::Duration,
     optimize_interval: std::time::Duration,
 ) {
-    // **Four chains, not one.** Everything used to run in a single tick, so a
+    // **Five chains, not one.** Everything used to run in a single tick, so a
     // checkpoint that took two minutes also stopped the memory governor and the
     // WAL flush for two minutes - and a long reclaim stopped the checkpoint.
-    // The steps fall into four groups by which lock they contend on:
+    // The steps fall into five groups by which lock they contend on:
     //
-    //   storage: checkpoint → WAL flush. Owns `flush_lock` for writing.
+    //   storage: checkpoint. Owns `flush_lock` for writing for its publish step.
+    //   wal:     `flush_per_second`'s timer. Takes `sync_lock` only, and must
+    //            not share a chain with anything that can run for minutes: a
+    //            checkpoint that holds `flush_lock` while it rewrites a block
+    //            mirror would otherwise keep every commit of that window
+    //            unsynced (`flush_wal_if_due` is the whole timer half - the
+    //            commit path only syncs the first commit of each second).
     //   dump:    the seal of every table's unsealed data, after a checkpoint.
     //            Takes `flush_lock` for reading, and can take minutes - so it
     //            must share a chain with neither the checkpoint nor the WAL
@@ -91,6 +97,7 @@ pub(crate) async fn trigger_loop(
     // chain keeps its own cadence, so a chain that overruns its interval simply
     // runs late; it does not delay the others.
     crate::scheduler::scheduler().spawn_task(storage_chain(engine.clone(), checkpoint_interval));
+    crate::scheduler::scheduler().spawn_task(wal_chain(engine.clone()));
     crate::scheduler::scheduler().spawn_task(dump_chain(engine.clone()));
     crate::scheduler::scheduler().spawn_task(memory_chain(engine.clone()));
     crate::scheduler::scheduler().spawn_task(index_chain(
@@ -142,13 +149,12 @@ fn chain_interval(engine: &Engine, key: &str, default: std::time::Duration) -> s
         .map_or(default, std::time::Duration::from_secs)
 }
 
-/// The checkpoint and the WAL flush.
+/// The periodic checkpoint.
 ///
-/// Both are storage-level and both are cheap when due and idle; the checkpoint
-/// is the one long step here, and nothing else waits on this chain. The dump
-/// that follows is **not** here: it takes `flush_lock` for reading (which this
-/// chain holds for writing during a checkpoint) and can run for minutes, which
-/// would keep the WAL timer below waiting.
+/// It is the one long step on this side of the engine, so it gets a chain of
+/// its own: the WAL timer (`wal_chain`) and the dump (`dump_chain`) both take
+/// locks a checkpoint holds, and minutes of block-mirror rewrite must not push
+/// either past its deadline.
 async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std::time::Duration) {
     let mut last = std::time::Instant::now();
     loop {
@@ -167,10 +173,26 @@ async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
         }
-        // `flush_per_second`'s timer half: the commit path syncs the first
-        // commit of each one-second window and returns without syncing the
-        // rest, so without this the last commit before a quiet period would
-        // never reach the disk.
+        drop(engine);
+        tokio::time::sleep(TICK).await;
+    }
+}
+
+/// `flush_per_second`'s timer half.
+///
+/// The commit path syncs the first commit of each one-second window and returns
+/// without syncing the rest, so a quiet window's last commit reaches the disk
+/// only from here. That makes the interval a **durability** bound, not a
+/// convenience: it must keep its cadence while a checkpoint rewrites a block
+/// mirror or a dump seals a table, which is why it has its own chain. Sharing
+/// the checkpoint's chain (the previous shape) left every commit of a
+/// two-minute checkpoint unsynced for two minutes - exactly the window a crash
+/// eats, and the case `a_wal_flush_is_not_blocked_by_a_checkpoint` pins.
+async fn wal_chain(engine: std::sync::Weak<Engine>) {
+    loop {
+        let Some(engine) = engine.upgrade() else {
+            return;
+        };
         if let Err(err) = engine.txn.flush_wal_if_due().await {
             eprintln!("wal flush_per_second: {err}");
         }
@@ -302,7 +324,62 @@ async fn index_chain(
 
 #[cfg(test)]
 mod tests {
-    use super::interval_secs;
+    use super::{interval_secs, wal_chain};
+    use crate::engine::state::Engine;
+
+    /// The WAL timer is a chain of its own, so a checkpoint cannot starve it.
+    ///
+    /// This is the shape the previous layout broke: `flush_per_second` syncs
+    /// only the first commit of each window, and the rest wait for
+    /// `flush_wal_if_due`. With the timer behind the checkpoint on one chain, a
+    /// two-minute checkpoint left two minutes of commits appended-only - the
+    /// window a crash eats. Here a "checkpoint" holds `checkpoint_lock` for its
+    /// whole duration (which is what `flush_storage` does) while `wal_chain`
+    /// runs; the timer must still sync inside a couple of ticks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn the_wal_timer_runs_while_a_checkpoint_holds_its_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute("CREATE TABLE wq (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.txn.set_wal_flush(txn::WalFlush::FlushPerSecond);
+        // A window's first commit syncs, the next one inside it does not.
+        e.txn.reset_sync_window();
+        e.execute("INSERT INTO wq VALUES (0, 'alpha');")
+            .await
+            .unwrap();
+        let synced_before = e.txn.wal_synced_ts();
+        e.execute("INSERT INTO wq VALUES (1, 'beta');")
+            .await
+            .unwrap();
+        assert!(
+            e.txn.wal_appended_ts() > synced_before,
+            "the commit inside the window is appended past the last sync"
+        );
+
+        // A checkpoint in progress: it holds `checkpoint_lock` for its whole
+        // run, so anything sharing its chain would not run until it finished.
+        let held = e.storage.checkpoint_lock.lock().await;
+        let timer =
+            crate::scheduler::scheduler().spawn_task(wal_chain(std::sync::Arc::downgrade(&e)));
+        // Two ticks is the timer's cadence plus slack; the point is that it runs
+        // at all while the checkpoint is still holding its lock.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while e.txn.wal_synced_ts() < e.txn.wal_appended_ts() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the WAL timer did not run while a checkpoint held its lock"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        timer.abort();
+        drop(held);
+    }
 
     /// The config map is seeded from `Config::config_values`, which renders
     /// intervals with a unit suffix; `SET CONFIG` may store a bare number.
