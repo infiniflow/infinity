@@ -65,10 +65,10 @@
 //!
 //! Both lanes are ordinary tests and run in `cargo test --workspace`; **one at
 //! a time** - they share one machine, and two live engines checkpointing at once
-//! starve each other. Each lane is bounded (`INDEX_SOAK_BUDGET_SECS`, 15 min by
-//! default), so a hang fails with a message instead of waiting forever: the
-//! knobs scale the lanes without touching the code - the numbers below are past
-//! what CI runs:
+//! starve each other. Each lane is bounded (`INDEX_SOAK_BUDGET_SECS`, 8 min on
+//! eight or more cores and proportionally more below that), so a hang fails
+//! with a message instead of waiting forever: the knobs scale the lanes without
+//! touching the code - the numbers below are past what CI runs:
 //!
 //! ```text
 //! cargo test -p executor --test index_combination_soak -- --nocapture
