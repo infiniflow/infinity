@@ -21109,9 +21109,11 @@ mod tests {
             "the row is buffered"
         );
 
-        // One candidate, and `low` (70% of a 1 MiB ceiling) is far above what it
-        // holds - so this is the "total already fits" case and the round picks
-        // nothing. That is correct: there is nothing to gain.
+        // The fixture's ledger is far under `low` (70% of a 1 MiB ceiling), yet
+        // the **process** is far over it - a test binary is tens of MiB whatever
+        // it holds. That is exactly the case that used to select nothing: the
+        // stop test compared the ledger against a watermark drawn from the
+        // process figure. The table must be picked anyway.
         let ledger: u64 = e
             .unsealed_table_stats()
             .iter()
@@ -21122,12 +21124,21 @@ mod tests {
             "the fixture's ledger ({ledger}) is under the watermark ({})",
             e.memory_low()
         );
-        // With the watermark **below** the single table, the table must be
-        // picked. A 1-byte ceiling puts `low` at 0, so any ledger exceeds it.
-        e.set_memory_limit(1);
-        let chosen = e.choose_under_low_for_test();
+        assert!(
+            e.memory_usage() > e.memory_low(),
+            "the process is over the watermark even though the ledger is not"
+        );
         assert_eq!(
-            chosen,
+            e.choose_under_low_for_test(),
+            vec![e.table_key("default_db.sole")],
+            "a table is selected when the process is over the watermark, even              though the ledger alone is under it"
+        );
+
+        // And with an even smaller ceiling, still exactly that one table: there
+        // is nothing else to pick, and picking it twice is not possible.
+        e.set_memory_limit(1);
+        assert_eq!(
+            e.choose_under_low_for_test(),
             vec![e.table_key("default_db.sole")],
             "a sole table over the watermark is selected, not skipped"
         );

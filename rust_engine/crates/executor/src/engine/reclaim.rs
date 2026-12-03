@@ -199,24 +199,44 @@ impl Engine {
         dumped
     }
 
-    /// The tables this pressure round dumps: largest first, stopping as soon as
-    /// the **unvisited** total would fit under the low watermark.
+    /// The tables this pressure round dumps: largest first, until what the
+    /// process would be left holding fits under the low watermark.
     ///
     /// Serial, and the only serial step: a sort plus a subtraction over numbers
     /// already collected, against the parallel `dump_table` calls that follow.
-    /// `remaining` is decremented before the check, so it always describes the
-    /// tables not yet visited.
+    ///
+    /// # Why `remaining` starts from the process, not the ledger
+    ///
+    /// The stopping point is compared against `memory_low()`, a share of the
+    /// **process's** ceiling - and admission (`admit_statement`) refuses writes
+    /// from the same process figure. So the round has to answer "how much will
+    /// the process hold afterwards", not "how much of the ledger is left".
+    ///
+    /// It used to add up the ledger instead, and that deadlocks a workload whose
+    /// process sits far above its ledger. Measured on the S scenario: the ledger
+    /// was 538 MiB against a 717 MiB low watermark while the process held 933
+    /// MiB, so the first check `remaining <= low` was true, the round chose
+    /// nothing, nothing was ever dumped, the ledger could not fall, and
+    /// admission refused every write for ever. "reclaim dump" did not appear
+    /// once in 248 rounds.
+    ///
+    /// The gap between the two figures is memory no dump can reach (allocator
+    /// overhead, decoded structures, the result cache). Starting from the process
+    /// is still the right direction for this decision: if that residue alone
+    /// exceeds the watermark, the round dumps every eligible table and the next
+    /// pass reports "nothing left to release", which is the truth.
+    ///
+    /// # What is subtracted
+    ///
+    /// Only tables the round may actually visit. A backed-off table's bytes stay
+    /// in `remaining` - it is skipped, not freed - so a round with a failing
+    /// table selects every healthy one rather than stopping early. That is the
+    /// safe direction: it dumps more, not less.
     fn choose_under_low(&self) -> Vec<String> {
         let all = self.unsealed_table_stats();
         if all.is_empty() {
             return Vec::new();
         }
-        // `remaining` counts **every** table's bytes, including the ones in their
-        // retry backoff. A table being skipped is not a table that was freed: its
-        // rows are still in memory, so leaving them out would let a failing table
-        // satisfy the watermark on behalf of the whole engine and stop the round
-        // while healthy tables still held their tails.
-        let mut remaining: u64 = all.iter().map(|stat| stat.unsealed_bytes).sum();
         let mut stats: Vec<TableStat> = all
             .into_iter()
             .filter(|stat| self.reclaim_candidate_eligible(stat))
@@ -232,16 +252,20 @@ impl Engine {
         self.log_reclaim_plan(&stats);
 
         let low = self.memory_low();
-        // Check before subtracting: the test is "is what is left, over the whole
-        // ledger, still above the watermark". Taking the table first and stopping
-        // afterwards leaves the largest table in memory while reporting the rest
-        // as the remaining total - with one table, or with a total just over
-        // `low`, nothing was picked at all.
+        // What the process holds now, less what each chosen dump would release.
         //
-        // A backed-off table's bytes never leave `remaining`, so a round where
-        // one is failing selects every eligible table rather than stopping early.
-        // That is the safe direction - it dumps more, not less - and the next
-        // round finds the ledger genuinely lower.
+        // `low == 0` (no ceiling, or a ceiling so small the watermark rounds to
+        // zero) selects every eligible table, because `remaining` cannot be
+        // below it. That is the previous behaviour and the right one: a round
+        // only runs when something asked for it, and "fit under zero" cannot be
+        // met by leaving tables behind.
+        //
+        // A backed-off table's bytes are part of this figure and never leave it:
+        // the loop only subtracts the tables it takes, so a skipped table's bytes
+        // stay counted and the round keeps selecting healthy ones. That is the
+        // direction to err in - it dumps more, not less.
+        let mut remaining: u64 = self.memory_usage();
+
         let mut chosen = Vec::new();
         for stat in stats {
             if remaining <= low {
