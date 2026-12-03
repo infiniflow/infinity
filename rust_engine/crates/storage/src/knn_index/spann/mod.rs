@@ -629,12 +629,54 @@ impl<'a> Chunk<'a> {
     }
 }
 
-/// CRC-32C (Castagnoli), the polynomial §6.1 names. Bitwise on purpose: the
-/// chunk hashes run once per file, not per query.
+/// CRC-32C (Castagnoli), the polynomial §6.1 names.
+///
+/// **Table-driven, not bitwise.** `Layout::open` verifies every section of a
+/// chunk on every `FileIndex::open`, and the lazy SPANN loader opens **all** of
+/// an index's chunks on the first query after a restart. With the bit-at-a-time
+/// loop this port first shipped, that load was ~14 MiB/s in a debug build: a
+/// single 10 MiB chunk cost about a second of runtime-worker time, and two
+/// lanes sharing a 2-core runner turned one restart into a 480 s "stall" (the
+/// soak's watchdog caught it in `Layout::open -> crc32c`). Four bytes per step
+/// (slicing-by-4) is the same checksum and is what stays fast at
+/// `opt-level = 0`; the eight-byte form needs the optimiser to be worth it.
 pub fn crc32c(data: &[u8]) -> u32 {
     let mut crc = Crc32c::new();
     crc.update(data);
     crc.finish()
+}
+
+/// One table per byte position, reflected form of `0x82F6_3B78`.
+const CRC32C_TABLES: [[u32; 256]; 4] = build_crc32c_tables();
+
+const fn build_crc32c_tables() -> [[u32; 256]; 4] {
+    let mut tables = [[0u32; 256]; 4];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0x82F6_3B78
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        tables[0][i] = crc;
+        i += 1;
+    }
+    let mut t = 1;
+    while t < 4 {
+        let mut i = 0;
+        while i < 256 {
+            let prev = tables[t - 1][i];
+            tables[t][i] = (prev >> 8) ^ tables[0][(prev & 0xFF) as usize];
+            i += 1;
+        }
+        t += 1;
+    }
+    tables
 }
 
 /// Incremental CRC-32C, so a section can be hashed while it is being written
@@ -648,16 +690,17 @@ impl Crc32c {
     }
 
     pub fn update(&mut self, data: &[u8]) {
+        let (chunks, remainder) = data.as_chunks::<4>();
         let mut crc = self.0;
-        for byte in data {
-            crc ^= u32::from(*byte);
-            for _ in 0..8 {
-                crc = if crc & 1 != 0 {
-                    (crc >> 1) ^ 0x82F6_3B78
-                } else {
-                    crc >> 1
-                };
-            }
+        for chunk in chunks {
+            let x = crc ^ u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+            crc = CRC32C_TABLES[3][(x & 0xFF) as usize]
+                ^ CRC32C_TABLES[2][((x >> 8) & 0xFF) as usize]
+                ^ CRC32C_TABLES[1][((x >> 16) & 0xFF) as usize]
+                ^ CRC32C_TABLES[0][((x >> 24) & 0xFF) as usize];
+        }
+        for &byte in remainder {
+            crc = CRC32C_TABLES[0][((crc ^ u32::from(byte)) & 0xFF) as usize] ^ (crc >> 8);
         }
         self.0 = crc;
     }
@@ -1369,6 +1412,37 @@ mod tests {
     #[test]
     fn crc32c_matches_the_reference_vector() {
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+        assert_eq!(crc32c(b""), 0);
+    }
+
+    /// The table-driven form must equal the bit-at-a-time definition for every
+    /// length, including each `as_chunks::<4>` remainder, and the incremental
+    /// form must equal the one-shot form across an arbitrary split.
+    #[test]
+    fn crc32c_slicing_matches_the_bitwise_definition() {
+        let data: Vec<u8> = (0..300usize).map(|i| (i as u8).wrapping_mul(37)).collect();
+        for len in 0..=300 {
+            let slice = &data[..len];
+            let mut slow = 0xFFFF_FFFFu32;
+            for &byte in slice {
+                slow ^= u32::from(byte);
+                for _ in 0..8 {
+                    slow = if slow & 1 != 0 {
+                        (slow >> 1) ^ 0x82F6_3B78
+                    } else {
+                        slow >> 1
+                    };
+                }
+            }
+            assert_eq!(crc32c(slice), !slow, "len {len}");
+        }
+        let expected = crc32c(&data);
+        for split in [0, 1, 7, 8, 9, 64, 299, 300] {
+            let mut hasher = Crc32c::new();
+            hasher.update(&data[..split]);
+            hasher.update(&data[split..]);
+            assert_eq!(hasher.finish(), expected, "split at {split}");
+        }
     }
 
     /// The streaming writer and the in-memory one are the same bytes: a dump

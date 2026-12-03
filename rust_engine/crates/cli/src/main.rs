@@ -109,7 +109,7 @@ fn usage() -> ! {
 /// Reads `key = "value"` out of a TOML text without pulling in a parser.
 ///
 /// A trailing `# comment` is dropped, and only outside a quoted string: an
-/// operator who writes `unsealed_memory_quota = "512MB" # container budget`
+/// operator who writes `buffer_manager_size = "512MB" # container budget`
 /// means the size, and the stricter validation below would otherwise reject the
 /// whole line and refuse to start. A `#` inside the quotes stays part of the
 /// value.
@@ -298,8 +298,8 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
     // The embedded host's shutdown, which a server did not have
     // (`docs/checkpoint.md` §5 item 6). Without it a stopped server's last
     // writes stay in memory: the next open replays them from the WAL and
-    // rebuilds them into every index, and a table the reclaim round never had to
-    // touch carries the whole session's gap.
+    // rebuilds them into every index, and a table the periodic checkpoint never
+    // happened to seal carries the whole session's gap.
     if engine.has_work_since_checkpoint().await {
         engine.set_flush_dumps_mem_index(true);
         if let Err(e) = engine.flush().await {
@@ -386,9 +386,6 @@ async fn configure_server(
     let buffer_size = resolved.buffer_manager_size();
     engine.set_buffer_budget(usize::try_from(buffer_size).unwrap_or(usize::MAX));
     engine.set_memory_limit(buffer_size as u64);
-    // Half of the resolved buffer unless the file names its own value; the
-    // getter derives both from the same figure, so they cannot disagree.
-    engine.set_unsealed_memory_quota(resolved.mem_index_memory_quota() as u64);
     // `[storage] mem_index_capacity` — rows an in-memory index holds before it
     // is dumped into a sealed chunk (the reference defaults to 65536 rows).
     let capacity = toml_value(text, "mem_index_capacity")
@@ -420,43 +417,6 @@ async fn configure_server(
     let compact = resolved.compact_interval();
     let optimize = configured_interval(text, "optimize_interval")?
         .unwrap_or(config::DEFAULT_OPTIMIZE_INTERVAL_SECS);
-    // `[buffer] unsealed_*`: the loop that reclaims memory from tables nobody
-    // writes any more (`docs/MEMORY_RECLAIM.md` §5). An absent key keeps the
-    // engine's default, so "not configured" must not become `0` - that value
-    // means "scheduler off" for the interval. `"250ms"` is a request, not a
-    // zero: `configured_interval` rejects anything a positive value cannot
-    // express in whole seconds instead of silently disabling the sweep.
-    if let Some(secs) = configured_interval(text, "unsealed_reclaim_interval")? {
-        engine.set_unsealed_reclaim_interval(secs);
-    }
-    if let Some(raw) = toml_value(text, "unsealed_max_tables_per_round") {
-        let raw = raw.trim();
-        if !raw.is_empty() {
-            // `0` is the documented "no limit"; anything unparseable is an
-            // operator error, not a reason to fall back to 100 tables.
-            let tables = raw.parse::<usize>().map_err(|_| {
-                common::Error::Invalid(format!(
-                    "[buffer] unsealed_max_tables_per_round: '{raw}' is not a count \
-                     (expected a non-negative integer; 0 means no limit)"
-                ))
-            })?;
-            engine.set_unsealed_max_tables_per_round(tables);
-        }
-    }
-    // `[buffer] unsealed_max_tail_age`: the age bound that caps the gap a
-    // restart has to rebuild (`docs/checkpoint.md` R2). An absent key keeps the
-    // engine's 60 s; `"0s"` disables the trigger for a deployment that would
-    // rather dump on size alone.
-    if let Some(secs) = configured_interval(text, "unsealed_max_tail_age")? {
-        engine.set_unsealed_max_tail_age(secs);
-    }
-    // `[buffer] recovery_budget`: how long the open path may spend filling
-    // index gaps before the query path's exact scan takes over. A server wants
-    // this bounded (R3 of `docs/checkpoint.md`); an absent key keeps 0, which is
-    // the desktop's "pay it once, at open".
-    if let Some(secs) = configured_interval(text, "recovery_budget")? {
-        engine.set_recovery_budget_ms(secs.saturating_mul(1000));
-    }
     if !maintenance {
         engine
             .start_background_tasks(
@@ -464,7 +424,6 @@ async fn configure_server(
                 std::time::Duration::from_secs(cleanup),
                 std::time::Duration::from_secs(compact),
                 std::time::Duration::from_secs(optimize),
-                std::time::Duration::from_millis(engine.unsealed_reclaim_interval_ms()),
             )
             .await;
     }
@@ -1351,11 +1310,11 @@ mod config_parse_tests {
     /// value by name; this covers the duration one still read here.
     #[test]
     fn an_invalid_interval_names_its_field() {
-        let text = "unsealed_reclaim_interval = \"250ms\"\n";
-        let err = configured_interval(text, "unsealed_reclaim_interval")
+        let text = "cleanup_interval = \"250ms\"\n";
+        let err = configured_interval(text, "cleanup_interval")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("unsealed_reclaim_interval"), "{err}");
+        assert!(err.contains("cleanup_interval"), "{err}");
     }
 
     /// An inline comment after a quoted value is not part of the value.
@@ -1364,9 +1323,9 @@ mod config_parse_tests {
     /// stricter validation would otherwise reject the size and stop startup.
     #[test]
     fn an_inline_comment_is_not_part_of_the_value() {
-        let text = "unsealed_memory_quota = \"512MB\" # container budget\n";
+        let text = "buffer_manager_size = \"512MB\" # container budget\n";
         assert_eq!(
-            toml_value(text, "unsealed_memory_quota").as_deref(),
+            toml_value(text, "buffer_manager_size").as_deref(),
             Some("512MB")
         );
         // A `#` inside the quotes is part of the value.
@@ -1377,11 +1336,7 @@ mod config_parse_tests {
         );
         // No comment at all still works, and a bare number survives.
         assert_eq!(
-            toml_value(
-                "unsealed_max_tables_per_round = 25\n",
-                "unsealed_max_tables_per_round"
-            )
-            .as_deref(),
+            toml_value("cleanup_interval = 25\n", "cleanup_interval").as_deref(),
             Some("25")
         );
     }

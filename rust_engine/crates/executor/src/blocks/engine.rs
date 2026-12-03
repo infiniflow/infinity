@@ -441,7 +441,8 @@ impl Engine {
     /// table's bottom gate instead of blocking on it.
     pub async fn write_blocks_bounded_async(&self, table: &str, bound_ts: u64) -> Result<usize> {
         let gate = self.bottom_gate(table);
-        let _turn = gate.lock().await;
+        let _turn =
+            crate::engine::statements::lock_or_report(&gate, "block write: bottom gate").await;
         self.write_blocks_mode(table, &[], false, bound_ts)
     }
 
@@ -471,6 +472,31 @@ impl Engine {
     /// before the write turns `bound_ts` into a real hole.
     pub(crate) fn write_blocks_bounded_locked(&self, table: &str, bound_ts: u64) -> Result<usize> {
         self.write_blocks_mode(table, &[], false, bound_ts)
+    }
+
+    /// [`Self::write_blocks_bounded_locked`] as a **pure async** call: it awaits
+    /// the table's bottom gate, then runs the write itself on the blocking pool.
+    ///
+    /// This is the shape a caller needs when the chain above it must not block -
+    /// the reclaim fan-out dumps many tables concurrently, and a synchronous
+    /// encode-and-write on a fan-out task would occupy a runtime worker for the
+    /// whole of each block write.
+    ///
+    /// The gate is taken **here** (not by the caller) and held across the pool
+    /// job, which is what keeps `bound_ts` complete: no later append can reach
+    /// the buffer while the write runs.
+    pub(crate) async fn write_blocks_bounded_locked_async(
+        self: &std::sync::Arc<Self>,
+        table: &str,
+        bound_ts: u64,
+    ) -> Result<usize> {
+        let gate = self.bottom_gate(table);
+        let _turn = gate.lock().await;
+        let engine = std::sync::Arc::clone(self);
+        let table = table.to_string();
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || engine.write_blocks_mode(&table, &[], false, bound_ts))
+            .await
     }
 
     /// Writes only the blocks this commit's rows and deletes land in.
@@ -2105,7 +2131,11 @@ impl Engine {
     async fn flush_table(&self, meta: &catalog::TableMeta, bound_ts: u64) -> Result<bool> {
         let key = self.table_key(&meta.name);
         let gate = self.bottom_gate(&key);
-        let _turn = gate.lock().await;
+        let _turn = crate::engine::statements::lock_or_report(
+            &gate,
+            &format!("checkpoint: bottom gate of {key}"),
+        )
+        .await;
         // The gate is held for the rest of the call, so the rest *is* the
         // table's bottom and is marked as such: anything it reaches that asks
         // `HeldBottom::holds` must not take the gate again.
@@ -2553,8 +2583,12 @@ impl Engine {
                         table_id: table_id.to_string(),
                         segments: Vec::new(),
                     };
-                    let mut next_id =
-                        self.next_index_chunk_id(&set, &index_id.to_string(), *segment);
+                    let mut next_id = self.storage.catalog.take_next_chunk_id(
+                        &set.db_id,
+                        &set.table_id,
+                        index_id as u64,
+                        *segment,
+                    )?;
                     // The bytes the seal just encoded, one image per dump: the
                     // reference's chunk **is** that image
                     // (`BMPHandler::SaveToPtr`), so nothing is rebuilt from the
@@ -2649,8 +2683,12 @@ impl Engine {
                         table_id: table_id.to_string(),
                         segments: Vec::new(),
                     };
-                    let mut next_id =
-                        self.next_index_chunk_id(&set, &index_id.to_string(), *segment);
+                    let mut next_id = self.storage.catalog.take_next_chunk_id(
+                        &set.db_id,
+                        &set.table_id,
+                        index_id as u64,
+                        *segment,
+                    )?;
                     publish_fulltext_chunks(&seg_dir, &existing_chunks, &mut next_id)
                 } else if im.index_type.eq_ignore_ascii_case("PLAID") {
                     // `PopulatePlaidIndexInner` / `DumpSegmentMemIndex`'s
@@ -2718,7 +2756,12 @@ impl Engine {
                         table_id: table_id.to_string(),
                         segments: Vec::new(),
                     };
-                    let chunk_id = self.next_index_chunk_id(&set, &index_id.to_string(), *segment);
+                    let chunk_id = self.storage.catalog.take_next_chunk_id(
+                        &set.db_id,
+                        &set.table_id,
+                        index_id as u64,
+                        *segment,
+                    )?;
                     if std::fs::create_dir_all(&seg_dir).is_err()
                         || storage::definition::format::write_synced(
                             &seg_dir.join(format!("chunk_{chunk_id}.idx")),
@@ -2865,7 +2908,12 @@ impl Engine {
                         table_id: table_id.to_string(),
                         segments: Vec::new(),
                     };
-                    let chunk_id = self.next_index_chunk_id(&set, &index_id.to_string(), *segment);
+                    let chunk_id = self.storage.catalog.take_next_chunk_id(
+                        &set.db_id,
+                        &set.table_id,
+                        index_id as u64,
+                        *segment,
+                    )?;
                     if std::fs::create_dir_all(&seg_dir).is_err() {
                         continue;
                     }
@@ -3345,7 +3393,7 @@ impl Engine {
                 }
             }
             for id in ready {
-                if self.spann_lazy_load(table, id).is_some() {
+                if self.spann_lazy_load(table, id).await.is_some() {
                     continue;
                 }
                 // Nothing to map (every record of this pass failed to land): a
@@ -6965,7 +7013,7 @@ impl Engine {
         // short (`ix_31: HNSW self-query 1168`).
         let dump_gate = self
             .storage
-            .hnsw_dump_locks
+            .derived_dump_locks
             .lock()
             .unwrap()
             .entry((meta.id, index_meta.id))
@@ -7145,13 +7193,12 @@ impl Engine {
             // it below handed the same id out twice when the process died in
             // between: the orphan `chunk_N.idx` was still on disk, so the next
             // dump wrote its chunk over it instead of appending a new one.
-            let chunk_id = self
-                .storage
-                .catalog
-                .take_next_chunk_id(&set.db_id, &set.table_id, index_id as u64, *segment)
-                .unwrap_or_else(|_| {
-                    self.next_index_chunk_id(&set, &index_id.to_string(), *segment)
-                });
+            let chunk_id = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id as u64,
+                *segment,
+            )?;
             let name = format!("chunk_{chunk_id}.idx");
             storage::definition::format::write_synced(&dir.join(name), &chunk).map_err(|e| {
                 Error::Io {
@@ -8791,41 +8838,37 @@ impl Engine {
             if rows == 0 {
                 continue;
             }
-            // `DumpMemIndex` dumps the segment's **memory index**, which holds
-            // only the rows appended since that segment's last dump
-            // (`IVFIndexInMem::GetChunkIndexMetaInfo` reports
-            // `begin_row_id_`/`input_row_count_`, and `AppendMemIndex` starts a
-            // new one at the first row no chunk covers). Writing the whole
-            // segment again made a 130-row table's second dump a 100-row chunk
-            // where the reference's was the 30 rewritten/appended rows, so the
-            // chunks no longer tiled the segment.
-            // `PopulateIndex(…, kCreateIndex)` is what the reference's
-            // `CREATE INDEX` runs, so its chunk exists before any dump. The port
-            // defers that work to the first dump, so a segment with **no**
-            // chunk yet is still populated as a whole - and its record then
-            // replaces (there is nothing to extend).
-            let recorded: u64 = catalog::layout::read_index_chunks(
-                self.storage.catalog.store().as_ref(),
-                &db_id.to_string(),
-                &meta.id.to_string(),
-                &index_id.to_string(),
-            )
-            .unwrap_or_default()
-            .into_iter()
-            .find(|(id, _)| *id == segment)
-            .map(|(_, chunks)| chunks.iter().map(|(_, info)| info.row_count).sum())
-            .unwrap_or(0);
-            let populate_whole = !tail || recorded == 0;
-            let from = if populate_whole {
-                0
-            } else {
+            // A dump writes the segment's **memory index** and nothing else,
+            // exactly as HNSW and full-text do: `IVFIndexInMem` is created at
+            // `AppendMemIndex`'s `base_row_id` and holds the rows appended since
+            // that segment's last dump, so the chunk is the serialisation of
+            // what is buffered (`IVFIndexInMem::GetChunkIndexMetaInfo` ->
+            // `ChunkIndexMetaInfo{begin_row_id_, input_row_count_}`).
+            //
+            // The segment's **whole** set is written once, by `CREATE INDEX`'s
+            // `PopulateIndex(…, kCreateIndex)` (`write_ivf_index`, `tail =
+            // false`), which materialises the first chunk before any dump runs.
+            // That is the arrangement HNSW and full-text already use: their
+            // create-index statement fills the memory index, and every later
+            // dump serialises the tail. Writing the whole segment here instead
+            // made a 130-row table's second dump a 100-row chunk where the
+            // reference's was the 30 appended rows, so the chunks stopped
+            // tiling the segment.
+            //
+            let from = if tail {
+                // A **dump** writes only what the segment's memory index holds.
+                // With nothing buffered it contributes nothing: `DumpMemIndex`
+                // returns "empty mem index" before a chunk is allocated, and
+                // leaves no record either.
                 let (first, rows) = self.ivf_memory_tail(&table, index_id as u64, segment);
                 if rows == 0 {
-                    // `DumpMemIndex` returns "empty mem index" before a chunk
-                    // is allocated, and so leaves no record either.
                     continue;
                 }
                 first
+            } else {
+                // `CREATE INDEX` / compaction / import: `PopulateIvfIndexInner`
+                // is handed a `SegmentMeta` and builds the segment's whole set.
+                0
             };
             let (count, chunk) = self
                 .ivf_chunk_from(&table, &column, &options, Some(segment), from)
@@ -8846,11 +8889,12 @@ impl Engine {
             // That is what let `dump_index_transaction` drop its global
             // `flush_lock` for this step
             // (`docs/MAP_MANAGER_PLAN.md` §13.3).
-            let chunk_id = self
-                .storage
-                .catalog
-                .take_next_chunk_id(&set.db_id, &set.table_id, index_id as u64, segment)
-                .unwrap_or_else(|_| self.next_index_chunk_id(&set, &index_id.to_string(), segment));
+            let chunk_id = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id as u64,
+                segment,
+            )?;
             let name = format!("chunk_{chunk_id}.idx");
             storage::definition::format::write_synced(&dir.join(&name), &chunk).map_err(|e| {
                 Error::Io {
@@ -8876,7 +8920,7 @@ impl Engine {
                 index_size: 0,
                 commit_ts: crate::engine::chunk_commit_ts(self),
             };
-            if !populate_whole {
+            if tail {
                 // A dump's chunk **extends** the segment's coverage, so it is
                 // appended like any other (`AddNewChunkIndex1`); replacing the
                 // list would drop the earlier chunk's rows.
@@ -10551,7 +10595,10 @@ impl Engine {
         // they never land on a source's file or a retired id.
         let set = self.index_segment_set(table);
         let index_id = self.index_position(table, index_name)? as u64;
-        let next = self.next_index_chunk_id(&set, &index_id.to_string(), 0);
+        let next =
+            self.storage
+                .catalog
+                .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
         let deprecate_ids: Vec<u32> = chunks.iter().map(|c| c.id as u32).collect();
         let indexes: Vec<&PlaidIndex> = chunks.iter().map(|c| &c.index).collect();
         let merged = Self::merge_plaid_chunk_indexes(&indexes)?;
@@ -10661,7 +10708,37 @@ impl Engine {
     /// first chunk's global centroids instead of retraining.
     pub async fn write_plaid_index(&self, table: &str, index_name: &str) -> Result<usize> {
         let table = self.qualified_table(table);
-        let mirror = self.plaid_mirror(&table, index_name)?;
+        // One dump of this index at a time, for the same reason HNSW takes it:
+        // what this function writes is derived from what is already published.
+        // It reads the chunk list, takes the highest `base_row_id + row_count`
+        // as a document watermark, and writes the rows past it - none of which
+        // is atomic. `flush_lock` cannot exclude the second dump because every
+        // dump holds its read half, so two dumps that both see the same list
+        // write the same rows into two chunks (measured: 260 rows became 320
+        // documents across three chunks).
+        let index_id = self.index_position(&table, index_name)? as u64;
+        if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) {
+            let dump_gate = self
+                .storage
+                .derived_dump_locks
+                .lock()
+                .unwrap()
+                .entry((meta.id, index_id))
+                .or_default()
+                .clone();
+            let _dump_held = dump_gate.lock().await;
+            return self.write_plaid_index_locked(&table, index_name).await;
+        }
+        self.write_plaid_index_locked(&table, index_name).await
+    }
+
+    /// [`Self::write_plaid_index`] with this index's dump gate already held.
+    async fn write_plaid_index_locked(&self, table: &str, index_name: &str) -> Result<usize> {
+        // The body was written against an owned, qualified name: it passes
+        // `&table` to helpers that take `&str` and compares against the
+        // qualified form.
+        let table = table.to_string();
+        let mirror = self.plaid_mirror(table.as_str(), index_name)?;
         if mirror.elem != 6 {
             return Err(Error::Invalid(
                 "PLAID only indexes TENSOR(FLOAT, dim) columns".into(),
@@ -10705,7 +10782,17 @@ impl Engine {
             // comes back and two dumps never share a file.
             let set = self.index_segment_set(&table);
             let index_id = self.index_position(&table, index_name)? as u64;
-            let chunk_id = self.next_index_chunk_id(&set, &index_id.to_string(), 0);
+            // **Atomic**: `take_next_chunk_id` bumps the counter under a lock
+            // in the same batch it reads it. A read-then-write derivation handed
+            // two dumps the same id, and the second overwrote the first's
+            // `chunk_{id}.idx` **and** its `rows_{id}.bin`. The first dump's
+            // rows then had no file and no record left; a reload could not name
+            // them, and a self-query for one was answered short - the lane's
+            // `ix_26` miss.
+            let chunk_id =
+                self.storage
+                    .catalog
+                    .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
             let path = mirror.dir.join(format!("chunk_{chunk_id}.idx"));
             let written = Self::write_plaid_chunk_file(&path, &index)?;
             Self::write_plaid_chunk_rows(&mirror.dir, u64::from(chunk_id), &rows)?;
@@ -10867,7 +10954,10 @@ impl Engine {
         // extending here made a checkpoint rewrite the newest chunk (an O(tail)
         // copy per dump) and hid the growth from the loader, which then had to
         // merge the whole chain on every open.
-        let next = self.next_index_chunk_id(&set, &index_id.to_string(), 0);
+        let next =
+            self.storage
+                .catalog
+                .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
         let path = mirror.dir.join(format!("chunk_{next}.idx"));
         let written = Self::write_plaid_chunk_file(&path, &index)?;
         Self::write_plaid_chunk_rows(&mirror.dir, u64::from(next), &rows)?;

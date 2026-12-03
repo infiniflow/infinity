@@ -7,10 +7,19 @@ name: PR Assistant
 # fork's workflow file must not be the one that decides whether the fork passed.
 # Nothing below checks out or executes the PR's code.
 #
-# Each job reports through a comment keyed by an identifier, so a push edits the
-# existing comment instead of adding another; the comment is deleted once the
-# problem is fixed (the `everpcpc/comment-on-pr-action` behavior). Which of these
-# are blocking is set below; `quality` and `ai_assistance` start as advisory.
+# **One job, not four.** Each check used to be its own job, which meant four
+# `uv run --python 3.13` invocations and four virtualenv builds of this
+# repository's SDK - minutes of dependency download per PR for validators that
+# are stdlib-only and finish in milliseconds. They now share one job, one
+# Python, and no project environment (`uv run --no-project`), which is the
+# whole cost: the checks themselves are pure text processing plus two GitHub
+# API calls.
+#
+# Steps keep their identity through `id` + `GITHUB_OUTPUT`, and each check
+# still comments under its own identifier, so a push edits the existing comment
+# instead of adding another; a fixed problem deletes its comment
+# (the `everpcpc/comment-on-pr-action` behavior). Every check runs even when an
+# earlier one fails (`if: always()`), so one push reports all of them.
 
 on:
   pull_request_target:
@@ -26,69 +35,27 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  title:
-    name: title
+  # Blocking: the description bar is what AI_POLICY.md asks reviewers to hold,
+  # so a job that only warns on every PR is a gate that never closes.
+  assistant:
+    name: assistant
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
         with:
           persist-credentials: false
+      # `--no-project`: the validators import nothing outside the standard
+      # library, and a project environment would build this repository's SDK
+      # (numpy, pyarrow, polars, ...) before running them - minutes per PR for
+      # milliseconds of work.
       - uses: astral-sh/setup-uv@v7
+
       - name: Check the PR title
-        id: check
-        run: uv run --python 3.13 python .github/scripts/check_pr_title.py
-      - name: Apply the type label
-        if: always() && steps.check.outputs.title == 'semantic'
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const labels = (process.env.LABELS || '').split(',').filter(Boolean);
-            if (labels.length) {
-              await github.rest.issues.addLabels({
-                ...context.repo,
-                issue_number: context.issue.number,
-                labels,
-              });
-            }
-        env:
-          LABELS: ${{ steps.check.outputs.labels }}
-      - name: Comment on a non-semantic title
-        if: always() && steps.check.outputs.title == 'not-semantic'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: pr-assistant-title
-          body: |
-            The PR title is not semantic. @${{ github.event.pull_request.user.login }} please update it.
+        id: title
+        run: uv run --no-project --python 3.13 python .github/scripts/check_pr_title.py
 
-            Valid format:
-
-            ```
-            fix(executor): keep the read timestamp on a resumed task
-              ^      ^            ^
-              |      |            +-> Imperative summary.
-              |      +-> Optional scope: lowercase letters, digits, hyphens.
-              +-------> Type: feat, fix, perf, refactor, test, ci, docs, chore
-            ```
-      - name: Remove the stale comment
-        if: always() && steps.check.outputs.title == 'semantic'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: pr-assistant-title
-          delete: true
-
-  # The PR template asks for a test kind and a change type. This job only checks
-  # that one box was ticked; the writing quality is `quality`'s job.
-  description:
-    name: description
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
       - name: Check the checkbox sections
-        id: check
+        id: description
         uses: actions/github-script@v9
         with:
           script: |
@@ -111,8 +78,76 @@ jobs:
             core.setOutput('kind', ticked(section('Type of change')) ? 'ok' : 'missing');
             if (!ticked(section('Tests'))) core.setFailed('At least one test kind must be ticked');
             if (!ticked(section('Type of change'))) core.setFailed('At least one change type must be ticked');
+
+      - name: Check the description quality
+        id: quality
+        if: always()
+        run: uv run --no-project --python 3.13 python .github/scripts/check_pr_quality.py
+
+      - name: Check the `## AI assistance` section
+        id: ai
+        if: always()
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: uv run --no-project --python 3.13 python .github/scripts/check_pr_ai_assistance.py
+
+      # The validator scripts are code; they get their own tests. A gate whose
+      # own logic is untested fails shut in the wrong places. They run in the
+      # same job - the same reason the checks share it.
+      - name: Test the PR Assistant validators
+        if: always()
+        run: |
+          uv run --no-project --python 3.13 python .github/scripts/test_check_pr_title.py
+          uv run --no-project --python 3.13 python .github/scripts/test_check_pr_quality.py
+          uv run --no-project --python 3.13 python .github/scripts/test_check_pr_ai_assistance.py
+
+      # --- comments and labels, per check -----------------------------------
+
+      - name: Apply the type label
+        if: always() && steps.title.outputs.title == 'semantic'
+        uses: actions/github-script@v9
+        with:
+          script: |
+            const labels = (process.env.LABELS || '').split(',').filter(Boolean);
+            if (labels.length) {
+              await github.rest.issues.addLabels({
+                ...context.repo,
+                issue_number: context.issue.number,
+                labels,
+              });
+            }
+        env:
+          LABELS: ${{ steps.title.outputs.labels }}
+
+      - name: Comment on a non-semantic title
+        if: always() && steps.title.outputs.title == 'not-semantic'
+        uses: everpcpc/comment-on-pr-action@v1
+        with:
+          token: ${{ github.token }}
+          identifier: pr-assistant-title
+          body: |
+            The PR title is not semantic. @${{ github.event.pull_request.user.login }} please update it.
+
+            Valid format:
+
+            ```
+            fix(executor): keep the read timestamp on a resumed task
+              ^      ^            ^
+              |      |            +-> Imperative summary.
+              |      +-> Optional scope: lowercase letters, digits, hyphens.
+              +-------> Type: feat, fix, perf, refactor, test, ci, docs, chore
+            ```
+
+      - name: Remove the stale title comment
+        if: always() && steps.title.outputs.title == 'semantic'
+        uses: everpcpc/comment-on-pr-action@v1
+        with:
+          token: ${{ github.token }}
+          identifier: pr-assistant-title
+          delete: true
+
       - name: Comment when a box is missing
-        if: always() && (steps.check.outputs.tests != 'ok' || steps.check.outputs.kind != 'ok')
+        if: always() && (steps.description.outputs.tests != 'ok' || steps.description.outputs.kind != 'ok')
         uses: everpcpc/comment-on-pr-action@v1
         with:
           token: ${{ github.token }}
@@ -121,30 +156,17 @@ jobs:
             The PR description is missing a required checkbox. @${{ github.event.pull_request.user.login }} please tick:
             - at least one item under `## Tests` (or `No Test` with a reason in Summary)
             - at least one item under `## Type of change`
-      - name: Remove the stale comment
-        if: always() && steps.check.outputs.tests == 'ok' && steps.check.outputs.kind == 'ok'
+
+      - name: Remove the stale description comment
+        if: always() && steps.description.outputs.tests == 'ok' && steps.description.outputs.kind == 'ok'
         uses: everpcpc/comment-on-pr-action@v1
         with:
           token: ${{ github.token }}
           identifier: pr-assistant-description
           delete: true
 
-  # Blocking: the description bar is what AI_POLICY.md asks reviewers to hold,
-  # so a job that only warns on every PR is a gate that never closes. A miss
-  # leaves a comment naming the problem; the job still fails.
-  quality:
-    name: quality
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-      - name: Check the description quality
-        id: check
-        run: uv run --python 3.13 python .github/scripts/check_pr_quality.py
       - name: Comment on a description below the bar
-        if: always() && steps.check.outputs.quality == 'invalid'
+        if: always() && steps.quality.outputs.quality == 'invalid'
         uses: everpcpc/comment-on-pr-action@v1
         with:
           token: ${{ github.token }}
@@ -153,28 +175,23 @@ jobs:
             The PR description does not meet the writing bar (see [AI_POLICY.md](../blob/main/AI_POLICY.md)).
             @${{ github.event.pull_request.user.login }} please update it.
 
-            ${{ steps.check.outputs.problems }}
+            ${{ steps.quality.outputs.problems }}
 
             Describe the change as you would explain it to a reviewer: the concrete
             problem, why it matters, and how you validated it - in your own words.
             Do not paste model transcripts, long logs, or stack traces; link a gist
             or wrap them in a `<details>` block.
 
-  ai_assistance:
-    name: ai_assistance
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
+      - name: Remove the stale quality comment
+        if: always() && steps.quality.outputs.quality == 'valid'
+        uses: everpcpc/comment-on-pr-action@v1
         with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-      - name: Check the `## AI assistance` section
-        id: check
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: uv run --python 3.13 python .github/scripts/check_pr_ai_assistance.py
+          token: ${{ github.token }}
+          identifier: pr-assistant-quality
+          delete: true
+
       - name: Comment on an incomplete declaration
-        if: always() && steps.check.outputs.ai == 'invalid'
+        if: always() && steps.ai.outputs.ai == 'invalid'
         uses: everpcpc/comment-on-pr-action@v1
         with:
           token: ${{ github.token }}
@@ -182,7 +199,7 @@ jobs:
           body: |
             The `## AI assistance` section is incomplete. @${{ github.event.pull_request.user.login }} please fill it in.
 
-            ${{ steps.check.outputs.problems }}
+            ${{ steps.ai.outputs.problems }}
 
             Required format (see [AI_POLICY.md](../blob/main/AI_POLICY.md)):
 
@@ -193,26 +210,11 @@ jobs:
             - Responsible human: @your-github-id
             - [x] The responsible human has read every line of this diff and can explain each change
             ```
-      - name: Remove the stale comment
-        if: always() && steps.check.outputs.ai == 'valid'
+
+      - name: Remove the stale AI assistance comment
+        if: always() && steps.ai.outputs.ai == 'valid'
         uses: everpcpc/comment-on-pr-action@v1
         with:
           token: ${{ github.token }}
           identifier: pr-assistant-ai-assistance
           delete: true
-
-  # The validator scripts are code; they get their own tests. A gate whose own
-  # logic is untested fails shut in the wrong places.
-  assistant_tests:
-    name: assistant_tests
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          persist-credentials: false
-      - uses: astral-sh/setup-uv@v7
-      - name: Test the PR Assistant validators
-        run: |
-          uv run --python 3.13 python .github/scripts/test_check_pr_title.py
-          uv run --python 3.13 python .github/scripts/test_check_pr_quality.py
-          uv run --python 3.13 python .github/scripts/test_check_pr_ai_assistance.py

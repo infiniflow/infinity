@@ -2042,6 +2042,38 @@ impl TxnManager {
         self.synced.load(Ordering::SeqCst)
     }
 
+    /// Highest commit timestamp whose WAL entry is on the disk.
+    ///
+    /// Distinct from [`Self::synced_ts`], which tracks the checkpoint's SSTs: a
+    /// `flush_per_second` engine advances this one on commit (the window's first
+    /// commit) and on the timer, and the gap between the two is the durability
+    /// bound a crash exposes.
+    pub fn wal_synced_ts(&self) -> TxnTimeStamp {
+        self.wal_synced.load(Ordering::SeqCst)
+    }
+
+    /// Highest commit timestamp written into the WAL.
+    ///
+    /// `wal_synced_ts` behind this is the window `flush_per_second` leaves to
+    /// its timer: the entries are appended but not yet `fsync`ed.
+    pub fn wal_appended_ts(&self) -> TxnTimeStamp {
+        self.last_appended.load(Ordering::SeqCst)
+    }
+
+    /// Moves the `flush_per_second` window into the past, so the next commit
+    /// opens a fresh one.
+    ///
+    /// A test cannot sleep a second to get the same state, and the window's
+    /// whole point is that only its **first** commit syncs: every later commit
+    /// stays appended-only until `flush_wal_if_due` closes the gap. `cfg(test)`
+    /// is not enough - the engine's tests live in another crate - so this is
+    /// hidden from the docs rather than compiled out.
+    #[doc(hidden)]
+    pub fn reset_sync_window(&self) {
+        self.last_wal_sync_ms
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub fn wal_path(&self) -> &PathBuf {
         &self.wal_path
     }

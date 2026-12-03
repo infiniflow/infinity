@@ -5334,11 +5334,11 @@ impl SparseIndex {
     }
 }
 
-/// The gate one dump of one index holds, keyed `(table id, index id)`.
-pub(crate) type HnswDumpGate = Arc<tokio::sync::Mutex<()>>;
+/// The gate one dump of one derived index holds, keyed `(table id, index id)`.
+pub(crate) type DerivedDumpGate = Arc<tokio::sync::Mutex<()>>;
 
-/// Every index's dump gate (`Storage::hnsw_dump_locks`).
-pub(crate) type HnswDumpGates = Mutex<HashMap<(u64, u64), HnswDumpGate>>;
+/// Every derived index's dump gate (`Storage::derived_dump_locks`).
+pub(crate) type DerivedDumpGates = Mutex<HashMap<(u64, u64), DerivedDumpGate>>;
 
 /// The storage layer: the catalog and the KV store.
 ///
@@ -5354,16 +5354,40 @@ pub struct Storage {
     /// a bulk FLUSH has many independent indexes to seal, and serialising them
     /// behind one mutex made the wall time grow with the table count.
     pub(crate) flush_lock: tokio::sync::RwLock<()>,
-    /// One lock per `(table id, index id)`, held for the whole of a HNSW dump.
+    /// Serialises whole checkpoints against each other.
+    ///
+    /// `flush_lock` used to do this too, which meant a checkpoint held it for
+    /// the *whole* mirror rewrite. Every index dump takes `flush_lock` for
+    /// reading to stay off a checkpoint's chunk publication, so a dump reached
+    /// from a commit's bottom half either blocked on that write (closing the
+    /// commit -> flush_lock / checkpoint -> bottom-gate cycle) or skipped, and
+    /// skipping for the length of a rewrite let the unsealed tails pile up and
+    /// made the next checkpoint slower still. This lock keeps two checkpoints
+    /// apart; `flush_lock` now covers only the publication step, which is what
+    /// the dumps actually have to exclude.
+    pub(crate) checkpoint_lock: tokio::sync::Mutex<()>,
+    /// One lock per `(table id, index id)`, held for the whole of a dump whose
+    /// output is **derived from what is already published**.
+    ///
+    /// **Not every index kind needs this.** A full-text, secondary or BMP dump
+    /// serialises the memory tail it takes out of the index (`claim_seal`), so
+    /// two dumps of one such index cannot both own the same rows. HNSW and
+    /// PLAID are the two that read the published state first - HNSW reads the
+    /// memory graph's segment, PLAID reads the chunk list and the watermark
+    /// derived from it - and only then write, so two concurrent dumps of one of
+    /// them duplicate rows. A new kind belongs here only if its dump has that
+    /// shape.
     ///
     /// `flush_lock`'s read half is what lets a bulk FLUSH seal many indexes at
     /// once, and it deliberately does **not** exclude two dumps of the *same*
-    /// index: a checkpoint's `DumpMemIndex` and an insert's capacity dump could
-    /// both read one memory graph and write a chunk each, which leaves the same
-    /// row labelled in two chunks. `knn_scan::all_covered` decides coverage from
-    /// the label **count**, so duplicates inflate it, the index looks complete,
-    /// and the query answers short instead of falling back to the exact scan.
-    pub(crate) hnsw_dump_locks: HnswDumpGates,
+    /// index. For HNSW both dumps write a chunk each, leaving the same row
+    /// labelled in two chunks; `knn_scan::all_covered` decides coverage from the
+    /// label **count**, so duplicates inflate it, the index looks complete, and
+    /// the query answers short. For PLAID both dumps derive the same document
+    /// watermark and write the rows past it, so the rows are stored twice
+    /// (measured: 260 rows became 320 documents). One table covers both: an
+    /// index id names one index, so it is only ever one of the two kinds.
+    pub(crate) derived_dump_locks: DerivedDumpGates,
     /// The lifecycle mode (`Storage::current_storage_mode_`).
     pub(crate) mode: Mutex<StorageMode>,
 }
@@ -5588,6 +5612,7 @@ impl Default for TableEntry {
             text: Default::default(),
             text_epoch: 0,
             text_built: Default::default(),
+            built_up_to: 0,
             text_min_ts: 0,
             secondary: Default::default(),
             vector: Default::default(),
@@ -5974,10 +5999,10 @@ pub(crate) struct TableEntry {
     /// When this table was last read or written, on the engine's committed
     /// clock (`TxnManager::current_ts`).
     ///
-    /// The age arm of the reclaim fusion (`docs/MAP_MANAGER_PLAN.md` §6
-    /// decision 4): a table nobody has touched in a long time is the first one a
-    /// reclaim round should take, and the size arm alone would keep picking a
-    /// large table that is in active use.
+    /// Reported by `SHOW TABLES` and used to rank a table by how long it has
+    /// been idle. The reclaim round itself orders by unsealed bytes, not by
+    /// this: what it is asked to do is free memory, and the biggest table does
+    /// that fastest.
     ///
     /// A **committed** ts, not the accessing transaction's own: that one is not
     /// published until its commit lands, so a write would stamp a time no other
@@ -6082,6 +6107,32 @@ pub(crate) struct TableEntry {
     /// a bump was built from the layout that bump retired, and one built at an
     /// older `read_ts` names rows a later merge moved.
     pub(crate) text_built: HashMap<u64, (u64, u64)>,
+    /// The highest row id the table's **unsealed segment** held when every
+    /// in-memory index was last known to be complete for it. `0` means "not
+    /// established yet".
+    ///
+    /// The reference has exactly **one** unsealed segment per table: the one an
+    /// `APPEND`/`UPDATE` is filling (`TableEntry::row_counter` is its
+    /// `(segment, offset, sealed)`). It is not necessarily the highest-numbered
+    /// segment - an `APPEND` followed by an `IMPORT` leaves the import's sealed
+    /// segment above it - so "the table's last row" is the wrong figure here and
+    /// the unsealed segment's own end is the right one.
+    ///
+    /// A build derives this without asking any index: the rows the **blocks**
+    /// hold minus the rows the index's **chunks** cover is the delta it has to
+    /// feed into the memory index (`recover_mem_index`'s `gap`). Feeding that
+    /// delta makes the memory index hold every block row, so the watermark is
+    /// the unsealed segment's highest id - the top of the appends that are about
+    /// to arrive - and a writer whose batch ends at or below it needs to add
+    /// nothing.
+    ///
+    /// **Only written when the walk could vouch for every index of the table.**
+    /// The value is a promise each of them has to keep, so one it could not
+    /// account for - a column that is not a decodable vector, options it cannot
+    /// parse, a load that failed - leaves the table without one. Missing is the
+    /// safe direction: a writer then adds a batch it may not have needed, while
+    /// a wrong watermark would skip a batch and lose its entries for good.
+    pub(crate) built_up_to: u64,
     /// The commit ts of the last compaction whose drops are visible. A build
     /// that read at an older ts saw the source segments, so its postings name
     /// rows the merge retired; publishing it is refused.
@@ -6775,12 +6826,22 @@ pub(crate) struct Context {
     pub(crate) block_map_misses: std::sync::atomic::AtomicU64,
     /// session/global configuration set via `SET CONFIG …`
     pub(crate) config: Mutex<HashMap<String, String>>,
-    /// `[buffer] unsealed_memory_quota`, in bytes. `0` disables the periodic
-    /// quota trigger.
-    pub(crate) unsealed_memory_quota: std::sync::atomic::AtomicU64,
     /// Serialises `reclaim_unsealed_memory` rounds (both periodic and RSS-pressure
     /// triggered) so concurrent writers do not dump the same tables twice.
     pub(crate) unsealed_reclaim_lock: tokio::sync::Mutex<()>,
+    /// Test-only probe: `(concurrent dumps in flight, peak so far)`.
+    ///
+    /// The reclaim fan-out is unbounded, and "is it actually parallel" cannot be
+    /// asserted from outside - a serial loop and a fan-out produce the same
+    /// chunks. The probe is set by a test and incremented inside `dump_table`,
+    /// so a peak above 1 is the proof.
+    #[cfg(test)]
+    pub(crate) dump_probe: std::sync::Mutex<
+        Option<(
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        )>,
+    >,
     /// Process RSS ceiling (`0` = unset). The cleanup pass reads it and, when
     /// the process is over it, gives the mapped pages back instead of waiting
     /// for an index to go idle - the difference between a slow query and an OOM
@@ -6834,61 +6895,22 @@ pub(crate) struct Context {
     /// Commit ts before which no reclaim round may start, because the last one
     /// released nothing.
     pub(crate) unsealed_backoff_until: std::sync::atomic::AtomicU64,
-    /// Set by the write path when a batch pushed the byte ledger over
-    /// `unsealed_memory_quota`.
+    /// Set when a reclaim pass should run ahead of the next periodic tick.
     ///
-    /// The write path **does not drain**. Draining there would have to take
-    /// other tables' bottom gates from inside its own table's bottom half - the
-    /// cross-table cycle the block drain documents - and it would put a block
-    /// write plus an index dump on the statement's latency. It only raises this
-    /// flag; the trigger loop's next tick runs the same `reclaim_unsealed_memory` the
-    /// periodic sweep runs, so there is one drain and one place that performs
-    /// it.
+    /// `admit_statement` sets it for a statement that measured between `high`
+    /// and `critical`: the statement is admitted, and the governor is told to
+    /// reclaim on its next tick rather than waiting for the live figure to cross
+    /// `high` a second time. An external request (an operator, a test) may set
+    /// it too. `reclaim_memory` takes it as "reclaim", regardless of what the
+    /// measured figure says.
     pub(crate) unsealed_reclaim_requested: std::sync::atomic::AtomicBool,
-    /// `[buffer] unsealed_reclaim_interval` in milliseconds: how often the
-    /// staleness sweep runs. `0` disables that path.
-    pub(crate) unsealed_reclaim_interval: std::sync::atomic::AtomicU64,
-    /// When an interval-driven drain last ran, in monotonic milliseconds.
+    /// How many periodic checkpoints have completed, bumped by `storage_chain`.
     ///
-    /// Zero means "never", so the first pass after start-up is due at once -
-    /// which is what an idle engine that already holds rows needs. Kept in the
-    /// shared context rather than in the chain loop so every pass shares one
-    /// clock: a drain the pressure path or the write path asked for counts as
-    /// the interval's run too, and the next tick does not drain again for no
-    /// reason.
-    pub(crate) unsealed_drained_at: std::sync::atomic::AtomicU64,
-    /// `[buffer] unsealed_max_tables_per_round`: how many tables one round may
-    /// dump. `0` means unlimited.
-    pub(crate) unsealed_max_tables_per_round: std::sync::atomic::AtomicUsize,
-    /// `[buffer] unsealed_max_tail_age` in milliseconds: how long a table's
-    /// unsealed rows may sit before a round dumps them **whatever the ledger
-    /// says**. `0` disables the age trigger.
-    ///
-    /// This is the only bound that caps *recovery*: `rows_gap <= write_rate ×
-    /// age`. The quota alone lets a lightly written table keep its tail until
-    /// the process exits, so a crash replays the whole session into six
-    /// indexes (`docs/checkpoint.md` §3.1, R2).
-    pub(crate) unsealed_max_tail_age_ms: std::sync::atomic::AtomicU64,
-    /// `[buffer] recovery_budget` in milliseconds: how long `recover_mem_index`
-    /// may spend filling gaps before it leaves the rest to the next dump. `0`
-    /// means no bound.
-    ///
-    /// A gap left unfilled is **correct** - the query path scans it exactly - but
-    /// it is invisible to the sweep while the tail stays empty
-    /// (`TailState::Empty -> continue`), which is the state
-    /// `docs/checkpoint.md` §5.2 calls permanent. Every index this budget stops
-    /// is therefore marked unsealed, so the next dump rebuilds it rather than
-    /// forgetting it.
-    pub(crate) recovery_budget_ms: std::sync::atomic::AtomicU64,
-    /// When each table was **first seen holding unsealed rows**, in monotonic
-    /// milliseconds, so the age bound above has a clock.
-    ///
-    /// Commit ts cannot serve: it is a counter that advances by two per write
-    /// transaction, not a wall clock, so "60 s" has no meaning on it. A table
-    /// leaves this map when its unsealed figure returns to zero, which is what
-    /// makes the next batch of rows start a fresh window instead of inheriting
-    /// the age of a table that has been busy all day.
-    pub(crate) unsealed_first_seen_ms: Mutex<std::collections::HashMap<String, u64>>,
+    /// The dump runs on its **own** chain so a long one cannot hold up the WAL
+    /// timer, but it must still follow a checkpoint rather than race it. This
+    /// counter is what it waits on: the dump marks the value it has seen and
+    /// only dumps once a newer one appears.
+    pub(crate) checkpoints_completed: std::sync::atomic::AtomicU64,
     /// Per-index recall monitors (§11.3 item 4), keyed by table **and** catalog
     /// index id: an id is unique within a table, not across the engine, so keying
     /// on it alone let two tables with an index of the same id share one target,
@@ -6940,6 +6962,21 @@ pub(crate) struct Context {
     /// bound, and it belongs to the write path - the only thing that knows it is
     /// outrunning the timer.
     pub(crate) pending_budget: std::sync::atomic::AtomicUsize,
+    /// One notification per full-text index a write is building out of the
+    /// bottom half, keyed `(table, index id)`.
+    ///
+    /// A second writer that needs the same index waits on this instead of
+    /// building it too. Removing the entry is the "build finished" signal, so a
+    /// waiter that arrives after it simply finds the cached index.
+    /// One index-builder gate per table, held by the pass a write runs after its
+    /// bottom half.
+    ///
+    /// **One builder per table**: the append whose bottom half finishes first
+    /// takes the gate and runs every index hook for its batch; a concurrent
+    /// append of the same table waits here, so the two apply in commit order and
+    /// only one of them is inside the index code at a time.
+    pub(crate) index_builder_gates:
+        Mutex<std::collections::HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// `query_count` global/session variable: statements executed so far.
     pub(crate) query_count: std::sync::atomic::AtomicU64,
     /// `connected_timestamp` session variable: when the engine was opened.
@@ -7610,7 +7647,13 @@ impl storage::wal::bottom_executor::BottomTask for BottomWork {
                     // very worker that has to poll whatever holds the gate.
                     let mut turns = Vec::with_capacity(self.gates.len());
                     for gate in &self.gates {
-                        turns.push(gate.lock().await);
+                        turns.push(
+                            crate::engine::statements::lock_or_report(
+                                gate,
+                                &format!("drain: bottom gate of {}", self.table_id),
+                            )
+                            .await,
+                        );
                     }
                     work().await
                 }
@@ -7909,9 +7952,19 @@ impl<'a> EngineTxn<'a> {
             return task.wait().await;
         }
         let mut turns = Vec::with_capacity(gates.len());
-        for gate in &gates {
-            turns.push(gate.lock().await);
+        for (at, gate) in gates.iter().enumerate() {
+            let name = gate_keys.get(at).map(String::as_str).unwrap_or("?");
+            turns.push(
+                crate::engine::statements::lock_or_report(
+                    gate,
+                    &format!("commit inline: bottom gate of {name}"),
+                )
+                .await,
+            );
         }
+        // The dump this reaches takes `flush_lock` with `try_read` only, so it
+        // cannot close the commit -> flush_lock / checkpoint -> bottom-gate
+        // cycle (`dump_index_transaction` explains why that is unconditional).
         run_bottom(self.engine, &appends, &deletes, &dumps, txn).await
     }
 
@@ -8212,11 +8265,15 @@ pub(crate) async fn optimize_text_index_unlocked(
     // Async, so the index lock is taken the same way every other caller takes
     // it. The chunk rewrite and its fsyncs are CPU and I/O, which is what the
     // caller's `spawn_blocking` is for - not the lock.
-    let gate = {
+    let (gate, gate_dir) = {
         let index = shared.read().await;
-        index.gate.clone()
+        (index.gate.clone(), index.dir.clone())
     };
-    let _serial = gate.lock().await;
+    let _serial = crate::engine::statements::lock_or_report(
+        &gate,
+        &format!("text dir gate {gate_dir} (optimize merge)"),
+    )
+    .await;
     let (plan, dir) = {
         let index = shared.read().await;
         let Some(plan) = index.plan_merge(deleted)? else {

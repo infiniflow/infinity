@@ -3003,6 +3003,384 @@ mod tests {
         assert_eq!(rows, vec![vec!["1".to_string()], vec!["2".to_string()]]);
     }
 
+    /// Concurrent dumps of one PLAID index must never share a chunk id.
+    ///
+    /// The id comes from `SegmentIndexMeta::GetAndSetNextChunkID`, a counter
+    /// that has to be **advanced in the same step it is read**. A read-then-write
+    /// derivation handed two dumps the same id, so the second overwrote the
+    /// first's `chunk_{id}.idx` and `rows_{id}.bin`: the first dump's rows kept a
+    /// file but lost their record, or lost both, and a reload could not name
+    /// them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_plaid_dumps_never_share_a_chunk_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.set_plaid_chunk_target_rows(16);
+        engine
+            .execute("CREATE TABLE pid (id INT, t TENSOR(FLOAT,2));")
+            .await
+            .unwrap();
+        engine
+            .execute(&format!("INSERT INTO pid VALUES {};", plaid_rows(0, 32)))
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX pidi ON pid (t) USING PLAID WITH (nbits = 4, n_centroids = 8);")
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+        engine.dump_index_transaction("pid", "pidi").await.unwrap();
+        engine
+            .execute(&format!("INSERT INTO pid VALUES {};", plaid_rows(32, 200)))
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+
+        // Many dumps at once, each with rows to write.
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let e = engine.clone();
+                crate::scheduler::scheduler().spawn_task(async move {
+                    let _ = e.write_plaid_index("pid", "pidi").await;
+                })
+            })
+            .collect();
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        // Every chunk id on disk must be distinct, and each must name as many
+        // rows as its file holds.
+        let mirror = engine.plaid_mirror("pid", "pidi").unwrap();
+        let mut ids = Vec::new();
+        for entry in std::fs::read_dir(&mirror.dir).unwrap() {
+            let name = entry.unwrap().file_name();
+            if let Some(rest) = name.to_str().and_then(|n| n.strip_prefix("chunk_")) {
+                if let Some(id) = rest.strip_suffix(".idx") {
+                    ids.push(id.parse::<u64>().unwrap());
+                }
+            }
+        }
+        ids.sort_unstable();
+        let mut unique = ids.clone();
+        unique.dedup();
+        assert_eq!(ids, unique, "two dumps wrote the same chunk file: {ids:?}");
+
+        // And the mirror describes 200 documents, once each.
+        assert_eq!(
+            engine.read_plaid_index("pid", "pidi").unwrap().doc_num(),
+            200,
+            "the mirror lost rows to an overwritten chunk"
+        );
+    }
+
+    /// When a chunk's row list is missing, the loader must still reach every
+    /// row it can name from the record - not stop at the first chunk whose
+    /// offset runs past the row sequence.
+    ///
+    /// Two dumps can write overlapping spans, so a later chunk's `base_row_id`
+    /// plus its document count can exceed the rows a loader reconstructed. The
+    /// slice loop breaks there, which drops that chunk **and every chunk after
+    /// it**; nothing re-adds those rows to the buffer, so they become
+    /// unreachable. This deletes one chunk's `rows_*.bin` to force the
+    /// record-offset path and asks every row.
+    #[tokio::test]
+    async fn a_plaid_reload_without_row_lists_still_reaches_every_row() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let engine = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            engine.set_plaid_chunk_target_rows(40);
+            engine
+                .execute("CREATE TABLE pr (id INT, t TENSOR(FLOAT,2));")
+                .await
+                .unwrap();
+            engine
+                .execute(&format!("INSERT INTO pr VALUES {};", plaid_rows(0, 60)))
+                .await
+                .unwrap();
+            engine
+                .execute(
+                    "CREATE INDEX pri ON pr (t) USING PLAID WITH (nbits = 4, n_centroids = 8);",
+                )
+                .await
+                .unwrap();
+            engine.flush().await.unwrap();
+            engine.dump_index_transaction("pr", "pri").await.unwrap();
+            engine
+                .execute(&format!("INSERT INTO pr VALUES {};", plaid_rows(60, 120)))
+                .await
+                .unwrap();
+            engine.flush().await.unwrap();
+            engine.dump_index_transaction("pr", "pri").await.unwrap();
+        }
+        // Drop one row list: the loader now has to fall back to the records'
+        // document offsets for the whole mirror.
+        let mirror_dir = {
+            let engine = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            engine.plaid_mirror("pr", "pri").unwrap().dir
+        };
+        let mut removed = 0;
+        for entry in std::fs::read_dir(&mirror_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("rows_"))
+            {
+                std::fs::remove_file(&path).unwrap();
+                removed += 1;
+                break;
+            }
+        }
+        assert_eq!(removed, 1, "a row list was removed");
+
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let mut missing = Vec::new();
+        for id in 0..120usize {
+            let sql = format!(
+                "SELECT id FROM pr SEARCH MATCH TENSOR \
+                 (t, [[{},{1}]], 'float', 'maxsim', \
+                  'topn=400;plaid_centroid_score_threshold=0;\
+                   plaid_n_doc_to_score=8192;plaid_n_full_scores=8192');",
+                (id % 5) as f32 * 0.5,
+                (id % 4) as f32 - 1.0,
+            );
+            let rows = row_strings(&engine, &sql).await;
+            if !rows.iter().any(|r| r[0] == id.to_string()) {
+                missing.push(id);
+            }
+        }
+        assert!(
+            missing.is_empty(),
+            "rows unreachable after reload: {missing:?}"
+        );
+    }
+
+    /// A self-query must reach its row no matter which container the index is
+    /// between - the memory index, the chunks, or the buffer.
+    ///
+    /// `dump_index_transaction` drops the registered index after a chunk write
+    /// (`invalidate_multivector_index`), so a query that lands right after a
+    /// dump rebuilds it from the chunk list and the buffer. The lane's
+    /// `ix_26: PLAID recall@100 self-query 100 answered [...], retried [...]`
+    /// is that window: the row is committed, `COUNT(*)` and `SUM(id)` see it,
+    /// and the search does not. This drives dumps and queries together at the
+    /// smallest table that still builds a PLAID index, and asks every row.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_plaid_self_query_survives_dumps_landing_between_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.set_plaid_chunk_target_rows(24);
+        engine.set_memindex_capacity(24);
+        engine
+            .execute("CREATE TABLE pq (id INT, t TENSOR(FLOAT,2));")
+            .await
+            .unwrap();
+        engine
+            .execute(&format!("INSERT INTO pq VALUES {};", plaid_rows(0, 96)))
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX pqi ON pq (t) USING PLAID WITH (nbits = 4, n_centroids = 8);")
+            .await
+            .unwrap();
+        engine.checkpoint().await.unwrap();
+
+        let query = |id: usize| {
+            format!(
+                "SELECT id FROM pq SEARCH MATCH TENSOR \
+                 (t, [[{},{1}]], 'float', 'maxsim', \
+                  'topn=400;plaid_centroid_score_threshold=0;\
+                   plaid_n_doc_to_score=8192;plaid_n_full_scores=8192');",
+                (id % 5) as f32 * 0.5,
+                (id % 4) as f32 - 1.0,
+            )
+        };
+
+        // The dumper hammers the same window a checkpoint and a capacity dump
+        // share: write a chunk, drop the registered index, repeat. `join!`
+        // interleaves the two on this task, which is the interleaving that
+        // matters - a query that lands between a dump and the reload it forces.
+        let dumper = async {
+            for _ in 0..12 {
+                let _ = engine.write_plaid_index("pq", "pqi").await;
+                engine.invalidate_multivector_index_for_test("pq", "pqi");
+                tokio::task::yield_now().await;
+            }
+        };
+        let reader = async {
+            let mut misses = Vec::new();
+            for _ in 0..12 {
+                for id in 0..96usize {
+                    let rows = row_strings(&engine, &query(id)).await;
+                    if !rows.iter().any(|r| r[0] == id.to_string()) {
+                        misses.push(id);
+                    }
+                }
+                tokio::task::yield_now().await;
+            }
+            misses
+        };
+        let ((), misses) = tokio::join!(dumper, reader);
+        assert!(
+            misses.is_empty(),
+            "rows a dump made unreachable: {misses:?}"
+        );
+    }
+
+    /// A dump whose build pauses and resumes across batches still names every
+    /// row exactly once.
+    ///
+    /// `build_plaid_chunk` serialises the walk (`for_each_tensor_doc`) in
+    /// batches, and `Pause` resumes from a cursor whose `seen` and `within` are
+    /// two independent counters over the same documents. A row counted twice is
+    /// stored twice; a row skipped leaves a gap no chunk's `rows_{id}.bin`
+    /// names, and a search can then never reach it - which is what a short
+    /// `PLAID recall@100` answer looks like.
+    #[tokio::test]
+    async fn a_paused_plaid_build_names_every_row_once() {
+        let dir = tempfile::tempdir().unwrap();
+        // 4 tokens x 4 dims x 4 bytes = 64 bytes per document, so 128 bytes is
+        // exactly two documents per batch: every third row crosses a pause.
+        crate::blocks::PLAID_BUILD_BATCH_BYTES_OVERRIDE
+            .store(128, std::sync::atomic::Ordering::Relaxed);
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine.set_plaid_chunk_target_rows(1000);
+        engine
+            .execute("CREATE TABLE pz (id INT, t TENSOR(FLOAT,4));")
+            .await
+            .unwrap();
+        let rows: Vec<String> = (0..40)
+            .map(|i| {
+                let tokens: Vec<String> = (0..4)
+                    .map(|j| format!("[{},0.5,0.25,0.125]", (i % 7) as f32 + j as f32 * 0.5))
+                    .collect();
+                format!("({i}, [{}])", tokens.join(","))
+            })
+            .collect();
+        engine
+            .execute(&format!("INSERT INTO pz VALUES {};", rows.join(",")))
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX pzi ON pz (t) USING PLAID WITH (n_centroids = 4);")
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+        engine.dump_index_transaction("pz", "pzi").await.unwrap();
+        crate::blocks::PLAID_BUILD_BATCH_BYTES_OVERRIDE
+            .store(0, std::sync::atomic::Ordering::Relaxed);
+
+        let listed = engine.plaid_chunk_rows("pz", "pzi").unwrap();
+        let mut named: Vec<u64> = listed.values().flatten().copied().collect();
+        named.sort_unstable();
+        let want: Vec<u64> = (0..40).collect();
+        assert_eq!(
+            named, want,
+            "the chunks must name rows 0..40 once each, in order, with no gap"
+        );
+        // And the lists describe the chunks' documents, which is the check a
+        // loader makes before trusting a chunk at all.
+        for chunk in engine.read_plaid_chunks("pz", "pzi").unwrap() {
+            let named = listed.get(&chunk.id).cloned().unwrap_or_default();
+            assert_eq!(named.len(), chunk.index.doc_num() as usize);
+        }
+    }
+
+    /// `CREATE INDEX` writes the first IVF chunk; a later dump writes only the
+    /// rows appended since.
+    ///
+    /// This is the arrangement HNSW and full-text use: the create-index
+    /// statement materialises the segment's whole set, and every dump after it
+    /// serialises the memory tail. The port used to defer that first build to
+    /// the first dump and re-read the whole segment there (`recorded == 0`),
+    /// which made a dump's chunk describe rows it did not own.
+    #[tokio::test]
+    async fn create_index_writes_the_first_ivf_chunk_and_dumps_extend_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE ivc (id INT, v EMBEDDING(FLOAT,2));")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO ivc VALUES (1,[0,0]), (2,[0,1]), (3,[10,10]), (4,[10,11]);")
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX ivc_idx ON ivc (v) USING IVF WITH (metric = l2);")
+            .await
+            .unwrap();
+        let index_id = engine
+            .index_ids_on_column_of_kind("ivc", "v", &["IVF"])
+            .into_iter()
+            .next()
+            .unwrap();
+        let chunks = |e: &Engine| e.catalog_index_files("ivc", index_id).len();
+        assert_eq!(
+            chunks(&engine),
+            1,
+            "CREATE INDEX builds and publishes the first chunk"
+        );
+
+        // The rows written after the create are the dump's whole job.
+        engine
+            .execute("INSERT INTO ivc VALUES (5,[20,20]), (6,[20,21]);")
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+        engine
+            .dump_index_transaction("ivc", "ivc_idx")
+            .await
+            .unwrap();
+        assert_eq!(chunks(&engine), 2, "the dump appended one chunk");
+
+        let meta = engine
+            .storage
+            .catalog
+            .get_table_by_name("default_db.ivc")
+            .unwrap()
+            .unwrap();
+        let levels = catalog::layout::read_index_chunks(
+            engine.storage.catalog.store().as_ref(),
+            &engine.database_id_of("default_db.ivc").to_string(),
+            &meta.id.to_string(),
+            &index_id.to_string(),
+        )
+        .unwrap();
+        let mut records: Vec<(u64, u64)> = levels
+            .into_iter()
+            .flat_map(|(_, entries)| entries)
+            .map(|(_, info)| (info.base_row_id, info.row_count))
+            .collect();
+        records.sort_unstable();
+        let counts: Vec<u64> = records.iter().map(|(_, rows)| *rows).collect();
+        assert_eq!(
+            counts,
+            vec![4, 2],
+            "the first chunk covers the four rows CREATE INDEX found, \
+             the second only the two appended after it"
+        );
+    }
+
     #[tokio::test]
     async fn ivf_index_mirror_roundtrips_the_vectors() {
         let dir = tempfile::tempdir().unwrap();
@@ -3195,6 +3573,64 @@ mod tests {
         engine.flush().await.unwrap();
         engine.dump_index_transaction("pc", "pidx").await.unwrap();
         engine
+    }
+
+    /// Two dumps of one PLAID index that run together must not write the rows
+    /// twice.
+    ///
+    /// `write_plaid_index` reads the chunk list, derives a document watermark
+    /// from the highest `base_row_id + row_count`, and writes the rows past it.
+    /// None of that is atomic, and `flush_lock` cannot exclude the second dump
+    /// because every dump holds its read half - so both used to see the same
+    /// watermark and write the same span. Measured before the per-index gate:
+    /// six concurrent dumps turned 260 rows into 320 documents across three
+    /// chunks.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_plaid_dumps_write_each_row_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.set_plaid_chunk_target_rows(200);
+        engine
+            .execute("CREATE TABLE cd (id INT, t TENSOR(FLOAT,2));")
+            .await
+            .unwrap();
+        engine
+            .execute(&format!("INSERT INTO cd VALUES {};", plaid_rows(0, 200)))
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX cdi ON cd (t) USING PLAID WITH (nbits = 4, n_centroids = 8);")
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+        engine.dump_index_transaction("cd", "cdi").await.unwrap();
+        engine
+            .execute(&format!("INSERT INTO cd VALUES {};", plaid_rows(200, 260)))
+            .await
+            .unwrap();
+        engine.flush().await.unwrap();
+
+        let handles: Vec<_> = (0..6)
+            .map(|_| {
+                let e = engine.clone();
+                crate::scheduler::scheduler().spawn_task(async move {
+                    e.write_plaid_index("cd", "cdi").await.unwrap();
+                })
+            })
+            .collect();
+        for h in handles {
+            h.await.unwrap();
+        }
+
+        let chunks = engine.read_plaid_index_chunks("cd", "cdi").unwrap();
+        let docs: usize = chunks.iter().map(|c| c.doc_num() as usize).sum();
+        assert_eq!(docs, 260, "each of the 260 rows is one document, not more");
+        // And the fold of the chain describes the same 260 documents.
+        assert_eq!(engine.read_plaid_index("cd", "cdi").unwrap().doc_num(), 260);
     }
 
     /// Every mem-index dump appends a chunk (`GetAndSetNextChunkID`), and a

@@ -463,8 +463,86 @@ impl Engine {
         })
     }
 
-    /// `NewTxn::RecoverMemIndex`: rebuilds an index's memory tail from the rows
-    /// its sealed chunks do not cover.
+    /// Loads **one** index into this process, the way the open walk would.
+    ///
+    /// A statement that creates indexes inside its own transaction - a snapshot
+    /// restore is the one that does - has to leave every one of them loaded: a
+    /// query reads the registered index and never builds one, so an index that
+    /// is only in the catalog would make the first `MATCH` on the restored table
+    /// fail (`test_basic_snapshot_*`).
+    ///
+    /// Best effort: a build that fails leaves that column on the exact scan,
+    /// which is the state a failed index is in everywhere else too.
+    pub(crate) async fn recover_index_of(
+        &self,
+        table: &str,
+        index_name: &str,
+        column: &str,
+        kind: &str,
+    ) {
+        let table = self.qualified_table(table);
+        let kind = kind.trim();
+        if crate::engine::types::is_secondary_kind(kind) {
+            // The chunk chain + the gap rows; `build_index` is this path.
+            let _ = self.build_index(&table, column);
+            return;
+        }
+        if kind.eq_ignore_ascii_case("BMP") || kind.eq_ignore_ascii_case("SPARSE") {
+            let Some(width) = self
+                .table_schema(&table)
+                .ok()
+                .and_then(|schema| schema.iter().position(|c| c == column))
+                .and_then(|i| self.column_types(&table).ok()?.get(i).cloned())
+                .map(|ty| sparse_idx_width(&ty))
+            else {
+                return;
+            };
+            let Some(id) = self.index_id_named(&table, index_name) else {
+                return;
+            };
+            let _ = self.sparse_index_by_id(&table, column, id, width);
+            return;
+        }
+        if is_multivector_kind(kind) {
+            let Some(dims) = self
+                .table_schema(&table)
+                .ok()
+                .and_then(|schema| schema.iter().position(|c| c == column))
+                .and_then(|i| self.column_types(&table).ok()?.get(i).cloned())
+                .and_then(|ty| crate::type_dim(&ty))
+            else {
+                return;
+            };
+            if dims == 0 {
+                return;
+            }
+            let Some(id) = self.index_id_named(&table, index_name) else {
+                return;
+            };
+            let _ = self.multivector_index_by_id(&table, column, id, dims).await;
+            return;
+        }
+        if kind.eq_ignore_ascii_case("FULLTEXT") {
+            let tokenizer = self.index_tokenizer(&table, column);
+            if let Some(id) = self.index_id_named(&table, index_name) {
+                let _ = self.text_index_build(&table, id, column, tokenizer).await;
+            }
+        }
+    }
+
+    /// The catalog id of the index called `index_name` on `table`.
+    fn index_id_named(&self, table: &str, index_name: &str) -> Option<u64> {
+        self.storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))
+            .ok()?
+            .into_iter()
+            .find(|im| im.name == index_name)
+            .map(|im| im.id)
+    }
+
+    /// `NewTxn::RecoverMemIndex`: rebuilds every index's memory state from the
+    /// rows its sealed chunks do not cover.
     ///
     /// A checkpoint only flushes blocks (`NewTxn::CheckpointTable`); a memory
     /// index keeps its rows until a dump transaction seals them
@@ -473,22 +551,24 @@ impl Engine {
     /// appends only the rows no chunk covers (`AppendIndex`), so the tail comes
     /// back without re-indexing the table.
     ///
-    /// A multi-vector index is registered here empty and its chunks are mapped
-    /// by the first search (`multivector_index_by_id`), which appends the rows
-    /// the tail collected meanwhile; the sparse indexes are rebuilt from the
-    /// rows on first use; a secondary index is rebuilt from every row by
-    /// `rebuild_indexes`, which already covers the gap.
+    /// **Every kind does that here.** The walk used to leave two of them to
+    /// somebody else - a multi-vector index was registered empty for the first
+    /// search to fill, and a secondary index's gap was filled by
+    /// `rebuild_indexes` - which made "is this table's memory state complete"
+    /// unanswerable at one place, and the answer is what the table-wide
+    /// watermark needs.
     pub(crate) async fn recover_mem_index(&self) -> Result<()> {
         let indexes = self.storage.catalog.list_indexes()?;
         if indexes.is_empty() {
             return Ok(());
         }
-        // A gap left unfilled is **correct**, only slower: the query path scans
-        // the rows no chunk covers (`knn_scan`'s uncovered set). What a server
-        // cannot afford is an unbounded open, so the pass stops once the budget
-        // is spent (`[buffer] recovery_budget`, `docs/checkpoint.md` R3).
+        // A gap the data cannot express (a column that is not a decodable
+        // vector, options this build cannot parse) is left unfilled and the
+        // query path scans those rows exactly (`knn_scan`'s uncovered set).
+        // There is deliberately **no time budget** here: stopping halfway
+        // through leaves an index that is neither recovered nor honestly
+        // incomplete, and the next open has no way to tell which half it got.
         let started = std::time::Instant::now();
-        let budget = self.recovery_budget_ms();
         // The startup cost, reported in one line at the end. A restart used to
         // log nothing about which step spent the time: the four walks
         // (`recover_block_floors`, `recover_into_floors`, `rebuild_indexes`,
@@ -496,6 +576,14 @@ impl Engine {
         // guessed at.
         let mut mounted = 0usize;
         let mut filled_rows = 0usize;
+        // Per table, `(indexes this walk saw, of those it can vouch for)`.
+        //
+        // `built_up_to` is a promise about **every** index of the table, so it
+        // is written only where the two agree (see the tail of this function).
+        // Counted per table, not once for the whole walk: two tables are two
+        // promises, and one table's undecodable column must not hold back an
+        // unrelated table that came up complete.
+        let mut walked: std::collections::HashMap<String, (usize, usize)> = Default::default();
         // The id list `row_ids_including_deleted` builds is a property of the
         // **table**, not of an index, and it is the one part of this walk that is
         // linear in the table rather than in the gap: it mmaps every block to add
@@ -514,21 +602,24 @@ impl Engine {
             let Some(ci) = schema.iter().position(|c| c == &meta.column) else {
                 continue;
             };
-            // A multi-vector index's memory index is registered here, **empty**.
+            // A multi-vector index's memory state is rebuilt from the **gap**
+            // between the blocks and its chunks - the same walk FULLTEXT uses -
+            // not registered empty and left for the first query to fill.
             //
-            // Two things depend on the registry entry existing: the write hook
-            // (`update_multivector_indexes`) looks the index up and returns when
-            // it is absent, and the quota can only seal a tail that was filled.
-            // Without this registration an import into a fresh process never
-            // filled one, so nothing was ever dumped - and the first query then
-            // rebuilt the whole index from the rows while the chunks it should
-            // have mapped sat on disk (measured: 248 s and 8.4 GiB for one query
-            // over 62 k units, one 776-document chunk, empty tail).
+            // Registering it empty made the load a read-path job: a query
+            // loaded the chunks and buffered the rows past them (measured: 248 s
+            // and 8.4 GiB for one query over 62 k units), and until then the
+            // table's rows were outside its memory index. That also meant the
+            // table-wide watermark could not cover a table with one of these -
+            // nothing here knew whether the rows were in it.
             //
-            // No row is read here. The tail fills from the write path, the quota
-            // seals it in batches, and the first search loads the chunks and
-            // appends whatever the tail still holds.
+            // `multivector_index_by_id` is that loader: it maps every chunk the
+            // catalog lists and puts exactly the rows no chunk covers into the
+            // tail. Calling it here makes the recovery do the work once, at
+            // open, for every table, instead of once per process per column on
+            // the first search.
             if is_multivector_kind(kind) {
+                walked.entry(table.clone()).or_default().0 += 1;
                 let Some(dims) = self
                     .column_types(&table)
                     .ok()
@@ -537,36 +628,95 @@ impl Engine {
                     continue;
                 };
                 if dims == 0 {
+                    // Not a decodable multi-vector column: nothing to index, and
+                    // no watermark - a writer must not skip rows this index can
+                    // never hold.
                     continue;
                 }
-                let key = crate::engine::state::mem_index_key(&table, meta.id);
-                let index = MultiVectorIndex::new(
-                    self.dir.join("multivector").join(key.replace('/', "_")),
-                    dims,
-                    self.mv_plaid_config(&table, &meta.name),
-                    self.mv_smve_config(&table, &meta.name),
-                    self.mv_emvb_config(&table, &meta.name),
-                );
-                self.tables
-                    .lock()
-                    .unwrap()
-                    .entry(self.table_key(&table))
-                    .or_default()
-                    .mv
-                    .insert(meta.id, std::sync::Arc::new(std::sync::RwLock::new(index)));
+                self.multivector_index_by_id(&table, &meta.column, meta.id, dims)
+                    .await?;
+                mounted += 1;
+                walked.entry(table.clone()).or_default().1 += 1;
+                let elapsed = index_started.elapsed().as_millis();
+                if elapsed >= SLOW_INDEX_RECOVERY_MS {
+                    eprintln!(
+                        "info: mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
+                        meta.name
+                    );
+                }
                 continue;
             }
-            // A secondary index is rebuilt from the rows by `rebuild_indexes`
-            // (`build_index`), which rewrites its chunk files; adding the
-            // chunk-gap rows to the tail here as well would count them twice.
-            let handled = !is_secondary_kind(kind)
-                && (kind.eq_ignore_ascii_case("HNSW")
-                    || kind.eq_ignore_ascii_case("IVF")
-                    || kind.eq_ignore_ascii_case("FULLTEXT")
-                    || kind.eq_ignore_ascii_case("SPANN"));
-            if !handled {
+            // A secondary index and a sparse one each map their chunks and put
+            // exactly the rows no chunk covers into their memory tail:
+            // `load_secondary_index` and `sparse_index_by_id` are that walk, and
+            // `rebuild_indexes` runs both before this one. Doing it again here
+            // would append the gap twice, so this walk only **vouches** for
+            // them - and only when the earlier walk left them cached, which is
+            // its record that it ran. A secondary index whose load failed leaves
+            // no entry, and then the table gets no watermark.
+            let sparse = kind.eq_ignore_ascii_case("BMP") || kind.eq_ignore_ascii_case("SPARSE");
+            if is_secondary_kind(kind) || sparse {
+                walked.entry(table.clone()).or_default().0 += 1;
+                let cached = {
+                    let tables = self.tables.lock().unwrap();
+                    tables.get(&self.table_key(&table)).is_some_and(|entry| {
+                        if sparse {
+                            entry.sparse.contains_key(&meta.id)
+                        } else {
+                            entry.secondary.indexes.contains_key(&meta.id)
+                        }
+                    })
+                };
+                if cached {
+                    walked.entry(table.clone()).or_default().1 += 1;
+                }
                 continue;
             }
+            // A multi-vector index's memory state is rebuilt from the **gap**
+            // between the blocks and its chunks - the same walk FULLTEXT uses -
+            // not registered empty and left for the first query to fill.
+            //
+            // Registering it empty made the load a read-path job: a query
+            // loaded the chunks and buffered the rows past them (measured: 248 s
+            // and 8.4 GiB for one query over 62 k units), and until then the
+            // table's rows were outside its memory index. That also meant the
+            // table-wide watermark could not cover a table with one of these -
+            // nothing here knew whether the rows were in it.
+            //
+            // `multivector_index_by_id` is that loader: it maps every chunk the
+            // catalog lists and puts exactly the rows no chunk covers into the
+            // tail. Calling it here makes the recovery do the work once, at
+            // open, for every table, instead of once per process per column on
+            // the first search.
+            if is_multivector_kind(kind) {
+                walked.entry(table.clone()).or_default().0 += 1;
+                let Some(dims) = self
+                    .column_types(&table)
+                    .ok()
+                    .and_then(|types| types.get(ci).and_then(|t| crate::type_dim(t)))
+                else {
+                    continue;
+                };
+                if dims == 0 {
+                    // Not a decodable multi-vector column: nothing to index, and
+                    // no watermark - a writer must not skip rows this index can
+                    // never hold.
+                    continue;
+                }
+                self.multivector_index_by_id(&table, &meta.column, meta.id, dims)
+                    .await?;
+                mounted += 1;
+                walked.entry(table.clone()).or_default().1 += 1;
+                let elapsed = index_started.elapsed().as_millis();
+                if elapsed >= SLOW_INDEX_RECOVERY_MS {
+                    eprintln!(
+                        "info: mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
+                        meta.name
+                    );
+                }
+                continue;
+            }
+            walked.entry(table.clone()).or_default().0 += 1;
             let Some(table_meta) = self.storage.catalog.get_table_by_name(&table)? else {
                 continue;
             };
@@ -587,6 +737,7 @@ impl Engine {
                 let tokenizer = self.index_tokenizer(&table, &meta.column);
                 self.text_index_for(&table, &meta.column, tokenizer).await?;
                 mounted += 1;
+                walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
                     eprintln!(
@@ -651,34 +802,10 @@ impl Engine {
             };
             let gap: Vec<usize> = ids_outside(&covered, rows.as_slice());
             if gap.is_empty() {
-                continue;
-            }
-            if budget > 0
-                && started.elapsed().as_millis() as u64 >= budget
-                && kind.eq_ignore_ascii_case("HNSW")
-            {
-                // HNSW is the kind whose gap is expensive: filling it means
-                // building the graph, which is the same work a rebuild costs.
-                // Skipping is safe (the uncovered rows are scanned exactly) and
-                // the next dump or compaction rebuilds the segment.
-                //
-                // SPANN and IVF deliberately do not take this branch: their
-                // tails only collect vectors, so filling one is cheap and is the
-                // only thing that stops §5.2's permanent thinning. FULLTEXT
-                // cannot be skipped at all - a text query reads chunks plus the
-                // tail and would miss the gap outright.
-                //
-                // Named, not silent: the rows stay outside the graph until the
-                // next dump or a compaction, so every query over them pays the
-                // exact scan - and an operator who raised the budget deserves to
-                // know what it bought.
-                eprintln!(
-                    "warning: mem index recovery: {table}.{} (HNSW) skipped its {} uncovered \
-                     row(s): the {budget} ms recovery budget was spent. They are scanned exactly \
-                     per query until the next dump or compaction rebuilds the segment",
-                    meta.name,
-                    gap.len()
-                );
+                // Delta empty: the chunks already hold every block row, so this
+                // index covers the table. It counts towards the table-wide
+                // watermark, but only together with every other index of it.
+                walked.entry(table.clone()).or_default().1 += 1;
                 continue;
             }
             // Only the missing rows are read, and only this index's column:
@@ -704,6 +831,10 @@ impl Engine {
                         meta.column,
                         gap.len()
                     );
+                    // Data the index can never hold: this is its final answer, and
+                    // holding the watermark back for it would make every write
+                    // re-feed the batch for ever.
+                    walked.entry(table.clone()).or_default().1 += 1;
                     continue;
                 }
                 let mut cursor = self.block_cursor(&table)?;
@@ -756,6 +887,7 @@ impl Engine {
                 }
                 mounted += 1;
                 filled_rows += filled;
+                walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
                     eprintln!(
@@ -821,6 +953,7 @@ impl Engine {
                     entry.ivf_mem.entry(meta.id).or_default().extend(recovered);
                     mounted += 1;
                     filled_rows += recovered_rows as usize;
+                    walked.entry(table.clone()).or_default().1 += 1;
                     let elapsed = index_started.elapsed().as_millis();
                     if elapsed >= SLOW_INDEX_RECOVERY_MS {
                         eprintln!(
@@ -870,6 +1003,10 @@ impl Engine {
                         meta.column,
                         gap.len()
                     );
+                    // Data the index can never hold: this is its final answer, and
+                    // holding the watermark back for it would make every write
+                    // re-feed the batch for ever.
+                    walked.entry(table.clone()).or_default().1 += 1;
                     continue;
                 }
                 let Ok(opts) = crate::spann_mem::options_from(&meta.options) else {
@@ -880,6 +1017,10 @@ impl Engine {
                         meta.name,
                         gap.len()
                     );
+                    // Data the index can never hold: this is its final answer, and
+                    // holding the watermark back for it would make every write
+                    // re-feed the batch for ever.
+                    walked.entry(table.clone()).or_default().1 += 1;
                     continue;
                 };
                 let Some((dim, element_type)) = crate::blocks::embedding_shape(&schema[ci]) else {
@@ -893,6 +1034,10 @@ impl Engine {
                         meta.column,
                         gap.len()
                     );
+                    // Data the index can never hold: this is its final answer, and
+                    // holding the watermark back for it would make every write
+                    // re-feed the batch for ever.
+                    walked.entry(table.clone()).or_default().1 += 1;
                     continue;
                 };
                 let mut recovered: Vec<(u64, Vec<f32>)> = Vec::new();
@@ -923,6 +1068,10 @@ impl Engine {
                         meta.name,
                         gap.len()
                     );
+                    // Data the index can never hold: this is its final answer, and
+                    // holding the watermark back for it would make every write
+                    // re-feed the batch for ever.
+                    walked.entry(table.clone()).or_default().1 += 1;
                     continue;
                 }
                 let mut tables = self.tables.lock().unwrap();
@@ -943,6 +1092,7 @@ impl Engine {
                 entry.bump_unsealed(meta.id, held);
                 mounted += 1;
                 filled_rows += held as usize;
+                walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
                     eprintln!(
@@ -959,6 +1109,17 @@ impl Engine {
                  filled, {:?} in this walk",
                 started.elapsed()
             );
+        }
+        // One promise per table, written only where every index this walk saw
+        // on it can be vouched for. Every kind now recovers its gap the same
+        // way - the rows the blocks hold minus the rows its chunks cover - so a
+        // table is covered exactly when each of its indexes was loaded (or
+        // already was) and none of them could not be expressed (a column that
+        // is not a decodable vector, options this build cannot parse).
+        for (table, (seen, vouched)) in &walked {
+            if *seen > 0 && seen == vouched {
+                self.note_built_up_to_unsealed_end(table);
+            }
         }
         Ok(())
     }
@@ -1384,7 +1545,7 @@ impl Engine {
     /// also the only place that must not answer from a stale tree, so a restart
     /// resolves on the first query instead of at open (`docs/SPANN_DESIGN.md`
     /// §6).
-    pub(crate) fn spann_lazy_load(
+    pub(crate) async fn spann_lazy_load(
         &self,
         table: &str,
         index_id: u64,
@@ -1396,7 +1557,20 @@ impl Engine {
             .ok()?
             .into_iter()
             .find(|im| im.id == index_id && im.index_type.eq_ignore_ascii_case("SPANN"))?;
-        let tree = self.load_spann_index(&meta.table, &meta.name, &meta.options)?;
+        // Mapping each chunk and verifying its sections is bounded but real I/O
+        // plus one CRC per section: on a runtime worker it parks the statement
+        // behind a file read (AGENTS.md §7.2). Run it on the blocking pool.
+        let tree = match self.engine_handle() {
+            Some(engine) => {
+                let table = meta.table.clone();
+                let name = meta.name.clone();
+                let options = meta.options.clone();
+                crate::scheduler::scheduler()
+                    .spawn_blocking(move || engine.load_spann_index(&table, &name, &options))
+                    .await?
+            }
+            None => self.load_spann_index(&meta.table, &meta.name, &meta.options)?,
+        };
         self.tables
             .lock()
             .unwrap()
@@ -1815,6 +1989,48 @@ impl Engine {
         files > recorded
     }
 
+    /// The highest row id of `table`'s **unsealed segment**, when it holds any
+    /// row.
+    ///
+    /// The reference keeps exactly one unsealed segment per table - the one an
+    /// `APPEND`/`UPDATE` is filling - and `TableEntry::row_counter` is its
+    /// `(segment, next offset, sealed)`. It is not necessarily the table's
+    /// highest-numbered segment: an `IMPORT` that follows an `APPEND` opens a
+    /// **newer, sealed** segment above it, and appends then continue in the
+    /// older unsealed one. So the "last row of the table" is the wrong bound for
+    /// a writer's batch, while this is the right one.
+    ///
+    /// `None` when the seg is fresh (`offset == 0`) or nothing has been written.
+    pub(crate) fn unsealed_segment_max_row(&self, table: &str) -> Option<u64> {
+        let (seg, off, _) = self
+            .tables
+            .lock()
+            .unwrap()
+            .get(&self.table_key(table))
+            .and_then(|entry| entry.row_counter)?;
+        (off > 0).then(|| ((seg as u64) << 32) | u64::from(off - 1))
+    }
+
+    /// Records that `table`'s indexes now hold every row up to its unsealed
+    /// segment's end, by clamping [`TableEntry::built_up_to`] to that id.
+    ///
+    /// Clamped, not assigned: the caller writes it once per walk, but a later
+    /// walk may find a shorter unsealed segment (a compaction renumbers rows, a
+    /// segment seals), and a value that only ever falls can only make a writer
+    /// add a batch it did not need to.
+    fn note_built_up_to_unsealed_end(&self, table: &str) {
+        let Some(end) = self.unsealed_segment_max_row(table) else {
+            return;
+        };
+        let mut tables = self.tables.lock().unwrap();
+        let entry = tables.entry(self.table_key(table)).or_default();
+        entry.built_up_to = if entry.built_up_to == 0 {
+            end
+        } else {
+            entry.built_up_to.min(end)
+        };
+    }
+
     /// Whether rows on disk are not covered by any chunk of this index yet.
     ///
     /// Only the kinds whose chunk is a **whole-segment dump** can answer this
@@ -1952,13 +2168,16 @@ impl Engine {
         // returned below has published nothing, so it must not spend one - the
         // reference's empty dump ("skipped dumping MemIndex ... since it
         // doesn't exist", `NewTxn::DumpMemIndex`) spends none either.
-        let early = if crate::engine::statements::HeldBottom::holds(&self.table_key(&table)) {
-            match self.storage.flush_lock.try_read() {
-                Ok(guard) => Some(guard),
-                Err(_) => return Ok(()),
-            }
-        } else {
-            None
+        // `flush_lock` now covers only a checkpoint's chunk publication, not its
+        // block mirror, so this excludes a few milliseconds rather than a whole
+        // rewrite. It is still `try_read` and not `read`: the caller is inside a
+        // commit's bottom half, and blocking there while a checkpoint waits for
+        // that same table's bottom gate is the cycle this lock exists to avoid.
+        // A skip costs one dump interval; the tail stays in memory and the next
+        // dump writes the same rows.
+        let early = match self.storage.flush_lock.try_read() {
+            Ok(guard) => Some(guard),
+            Err(_) => return Ok(()),
         };
         let turn = self.txn.reserve_commit_ts();
         let ts = turn.ts();
@@ -1986,7 +2205,13 @@ impl Engine {
             // which the checkpoint's shared lock already allows.
             let _serial = match early {
                 Some(guard) => guard,
-                None => self.storage.flush_lock.read().await,
+                None => {
+                    crate::engine::statements::lock_or_report_read(
+                        &self.storage.flush_lock,
+                        "index dump: flush_lock read",
+                    )
+                    .await
+                }
             };
             // The decisive read, with imports excluded: `stage_import` holds
             // this lock to raise the marker, so a marker that is absent here
@@ -2480,6 +2705,22 @@ impl Engine {
 
     /// Drops one multi-vector index's cached instance so the next query
     /// rebuilds or reloads it from the chunks the dump just wrote.
+    /// [`Self::invalidate_multivector_index`] by index name, for a test that
+    /// drives the same window a dump leaves.
+    #[cfg(debug_assertions)]
+    pub fn invalidate_multivector_index_for_test(&self, table: &str, index: &str) {
+        let id = self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))
+            .ok()
+            .and_then(|indexes| indexes.into_iter().find(|im| im.name == index))
+            .map(|im| im.id);
+        if let Some(id) = id {
+            self.invalidate_multivector_index(table, id);
+        }
+    }
+
     fn invalidate_multivector_index(&self, table: &str, index_id: u64) {
         let key = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
@@ -2623,14 +2864,43 @@ impl Engine {
         F: std::future::Future<Output = R> + Send,
         R: Send,
     {
+        let (gate, dir) = {
+            let index = shared.read().await;
+            (index.gate.clone(), index.dir.clone())
+        };
+        // The gate is `tokio::sync::Mutex`: the publish awaits for its whole
+        // span, so the guard has to be one that may cross an await. Taken
+        // through `lock_or_report` so a stall names this site as the holder -
+        // a bare `lock()` left the watchdog reporting `holder=None`, which
+        // says nothing about who kept a build waiting.
+        let _serial = crate::engine::statements::lock_or_report(
+            &gate,
+            &format!("text dir gate {dir} (seal/publish)"),
+        )
+        .await;
+        publish.await
+    }
+
+    /// [`Self::with_text_dir_gate`] that **skips** instead of waiting when the
+    /// gate is already held, for a caller whose work is optional.
+    ///
+    /// The append path's capacity seal is exactly that caller: its chunk is a
+    /// convenience (the next dump writes the same rows from the same tail), so
+    /// queueing it behind a full-column rebuild or an optimize merge turns an
+    /// ordinary `INSERT` into a statement-long wait for something it does not
+    /// need. The guard is returned so the caller holds the gate for its own
+    /// publish; `None` means "somebody else is writing this directory, skip".
+    ///
+    /// Same nesting rule as [`Self::with_text_dir_gate`]:
+    /// `gate -> {index, tables, catalog}`, never the reverse.
+    pub(crate) async fn try_text_dir_gate(
+        shared: &SharedTextIndex,
+    ) -> Option<tokio::sync::OwnedMutexGuard<()>> {
         let gate = {
             let index = shared.read().await;
             index.gate.clone()
         };
-        // The gate is `tokio::sync::Mutex`: the publish awaits for its whole
-        // span, so the guard has to be one that may cross an await.
-        let _serial = gate.lock().await;
-        publish.await
+        gate.try_lock_owned().ok()
     }
 
     /// Writes the catalog record for every chunk `column` sealed and has not
@@ -2749,13 +3019,14 @@ impl Engine {
             // here and appending below let two recorders of one index read the
             // same value and publish two chunks under one id
             // (`append_index_chunk` overwrites, it does not reject).
-            let chunk_id = self
-                .storage
-                .catalog
-                .take_next_chunk_id(&set.db_id, &set.table_id, index_id, chunk.segment)
-                .unwrap_or_else(|_| {
-                    self.next_index_chunk_id(&set, &index_id.to_string(), chunk.segment)
-                });
+            let Ok(chunk_id) = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id,
+                chunk.segment,
+            ) else {
+                continue;
+            };
             let record = catalog::layout::IndexChunk {
                 chunk_id,
                 base_name: chunk.base_name.clone(),
@@ -2888,64 +3159,13 @@ impl Engine {
             ))
     }
 
-    /// The chunk id a new chunk of `index_id` on `segment` gets: the id the
-    /// catalog says comes next (`SegmentIndexMeta::GetAndSetNextChunkID`).
-    ///
-    /// **Derived from the catalog, never from the directory.** Counting files
-    /// picks a name an earlier generation already used whenever a file outlives
-    /// its record, and misses the gap when one was removed.
-    pub(crate) fn next_index_chunk_id(
-        &self,
-        set: &catalog::layout::SegmentSet,
-        index_id_str: &str,
-        segment: u32,
-    ) -> u32 {
-        // `SegmentIndexMeta::GetAndSetNextChunkID` is a counter, not a count of
-        // what is left: an id is never handed out twice, not even after
-        // `Cleanup` removed the chunk that held it.
-        let tag = self
-            .storage
-            .catalog
-            .store()
-            .get(
-                storage::catalog_format::catalog_index_segment_tag_key(
-                    &set.db_id,
-                    &set.table_id,
-                    index_id_str,
-                    segment,
-                    "next_chunk_id",
-                )
-                .as_bytes(),
-            )
-            .ok()
-            .flatten()
-            .and_then(|v| String::from_utf8_lossy(&v).parse::<u32>().ok())
-            .unwrap_or(0);
-        let from_records = catalog::layout::read_index_chunks(
-            self.storage.catalog.store().as_ref(),
-            &set.db_id,
-            &set.table_id,
-            index_id_str,
-        )
-        .ok()
-        .and_then(|records| {
-            records
-                .into_iter()
-                .find(|(id, _)| *id == segment)
-                .and_then(|(_, chunks)| chunks.iter().map(|(id, _)| *id).max())
-                .map(|id| id as u32 + 1)
-        })
-        .unwrap_or(0);
-        tag.max(from_records)
-    }
-
     /// Records one chunk a writer just put on disk (`AddNewChunkIndex1`).
     ///
     /// The record is the reader's whole input: `live_chunk_files` and
     /// `load_sealed` walk the catalog's chunk list and never list a directory.
     /// A driver that writes a chunk itself (PLAID/IVF/index dumps) therefore has
     /// to publish its record in the same step, under the id
-    /// [`Self::next_index_chunk_id`] handed out.
+    /// [`catalog::Catalog::take_next_chunk_id`] handed out.
     pub(crate) fn record_chunk(&self, set: &catalog::layout::SegmentSet, chunk: RecordedChunk) {
         let RecordedChunk {
             index_id,
@@ -3196,8 +3416,15 @@ impl Engine {
                     entries.sort_by(|a, b| a.0.order(&b.0));
                     // The chunk id comes from the catalog's counter
                     // (`GetAndSetNextChunkID`), never from a count of files.
-                    let next =
-                        self.next_index_chunk_id(&set, &index_id.to_string(), segment as u32);
+                    let Ok(next) = self.storage.catalog.take_next_chunk_id(
+                        &set.db_id,
+                        &set.table_id,
+                        index_id,
+                        segment as u32,
+                    ) else {
+                        all_written = false;
+                        continue;
+                    };
                     let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
                     if std::fs::create_dir_all(&seg_dir).is_err() {
                         all_written = false;
@@ -3655,7 +3882,15 @@ impl Engine {
             if entries.is_empty() {
                 continue;
             }
-            let next = self.next_index_chunk_id(&set, &index_id.to_string(), segment as u32);
+            let Ok(next) = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id,
+                segment as u32,
+            ) else {
+                all_written = false;
+                continue;
+            };
             let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
             if std::fs::create_dir_all(&seg_dir).is_err() {
                 all_written = false;
@@ -3981,7 +4216,14 @@ impl Engine {
             // The merged chunk gets the id the **catalog** says comes next
             // (`GetAndSetNextChunkID`), so it never lands on a source's file.
             let set = self.index_segment_set(table);
-            let next = self.next_index_chunk_id(&set, &index_id.to_string(), segment);
+            let Ok(next) = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id,
+                segment,
+            ) else {
+                continue;
+            };
             let seg_dir = self.index_segment_dir(table, index_id, segment);
             if std::fs::create_dir_all(&seg_dir).is_err() {
                 continue;
@@ -4125,7 +4367,14 @@ impl Engine {
             // The merged chunk gets the id the **catalog** says comes next
             // (`GetAndSetNextChunkID`), so it never lands on a source's file.
             let set = self.index_segment_set(table);
-            let next = self.next_index_chunk_id(&set, &index_id.to_string(), segment);
+            let Ok(next) = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id,
+                segment,
+            ) else {
+                continue;
+            };
             let seg_dir = self.index_segment_dir(table, index_id, segment);
             if std::fs::create_dir_all(&seg_dir).is_err() {
                 continue;

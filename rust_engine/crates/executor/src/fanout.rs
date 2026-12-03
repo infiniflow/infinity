@@ -52,6 +52,22 @@ where
     index::parallel::for_each_async(items, workers, f).await
 }
 
+/// [`for_each_async`] that collects the values, in input order.
+pub(crate) async fn map_async<T, U, F, Fut>(
+    items: Vec<T>,
+    workers: usize,
+    f: F,
+) -> common::Result<Vec<U>>
+where
+    T: Send + 'static,
+    U: Send + 'static,
+    F: Fn(T) -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = common::Result<U>> + Send + 'static,
+{
+    let _ = crate::scheduler::scheduler();
+    index::parallel::map_async(items, workers, f).await
+}
+
 /// Whether the caller is a **runtime worker** (driving tasks), as opposed to a
 /// blocking-pool thread or a plain thread.
 ///

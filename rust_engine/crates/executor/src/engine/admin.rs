@@ -309,9 +309,23 @@ impl Engine {
             let chunk_id = match by_base.get(base_name) {
                 Some(id) => *id,
                 None => {
-                    let next = next_by_segment.entry(*segment).or_insert_with(|| {
-                        self.next_index_chunk_id(&set, &index_id.to_string(), *segment)
-                    });
+                    if let std::collections::hash_map::Entry::Vacant(slot) =
+                        next_by_segment.entry(*segment)
+                    {
+                        // Taken once per segment, atomically: `next_by_segment`
+                        // then hands out consecutive ids without touching the
+                        // catalog again.
+                        let Ok(first) = self.storage.catalog.take_next_chunk_id(
+                            &set.db_id,
+                            &set.table_id,
+                            index_id,
+                            *segment,
+                        ) else {
+                            continue;
+                        };
+                        slot.insert(first);
+                    }
+                    let next = next_by_segment.get_mut(segment).expect("just inserted");
                     let id = *next;
                     *next += 1;
                     id
@@ -560,7 +574,7 @@ impl Engine {
                 eprintln!("[SPANN] rebuild {} after compaction: {e}", im.name);
                 continue;
             }
-            self.spann_lazy_load(table, im.id);
+            self.spann_lazy_load(table, im.id).await;
         }
     }
 
@@ -809,6 +823,12 @@ impl Engine {
                     for built in entry.text_built.values_mut() {
                         built.0 = epoch;
                     }
+                    // The merge **renumbers** rows, so a watermark stated in the
+                    // old ids says nothing about the new layout - the ids it
+                    // names were retired and their rows now carry higher ones.
+                    // Clearing it makes the next write take its batch instead of
+                    // skipping it, which is what a renumbered table needs.
+                    entry.built_up_to = 0;
                     entry.sparse.clear();
                     entry.mv.clear();
                     entry.hnsw_mem.clear();
@@ -1023,10 +1043,64 @@ impl Engine {
                 .filter(|(_, (_, built_ts))| *built_ts < entry.text_min_ts)
                 .map(|(index_id, _)| *index_id)
                 .collect();
-            for index_id in stale {
-                entry.text.remove(&index_id);
-                entry.text_built.remove(&index_id);
+            for index_id in &stale {
+                entry.text.remove(index_id);
+                entry.text_built.remove(index_id);
+                // A cache dropped for being older than the visible layout takes
+                // the table-wide promise with it.
+                entry.built_up_to = 0;
             }
+        }
+        // Every full-text index the table declares that this process does not
+        // hold a usable cache for is built **here**, inside the compaction's
+        // bottom half.
+        //
+        // Read the other way round, that is the rule a query follows: it takes
+        // the cache and never builds one, so an index with none has to be
+        // rebuilt by a writer. The compaction is one - it renumbers every row,
+        // which is why the caches above were retired - and doing it here means
+        // the commit is still unpublished (`_visible` is alive), so no statement
+        // can observe the gap between "retired" and "rebuilt".
+        //
+        // The set is every full-text index the catalog lists, not just the ones
+        // this pass dropped: a cache the process never had (a table whose first
+        // statement after open is a compaction, a load that failed) needs the
+        // same answer.
+        let Ok(list) = self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))
+        else {
+            return Ok(());
+        };
+        let tkey = self.table_key(table);
+        for im in list
+            .iter()
+            .filter(|im| im.index_type.eq_ignore_ascii_case("FULLTEXT"))
+        {
+            let cached = {
+                let tables = self.tables.lock().unwrap();
+                tables.get(&tkey).is_some_and(|entry| {
+                    entry.text.get(&im.id).is_some_and(|_| {
+                        entry
+                            .text_built
+                            .get(&im.id)
+                            .is_some_and(|(built_epoch, built_ts)| {
+                                *built_epoch == entry.text_epoch && *built_ts >= entry.text_min_ts
+                            })
+                    })
+                })
+            };
+            if cached {
+                continue;
+            }
+            let tokenizer = self.index_tokenizer(table, &im.column);
+            // Best effort: a build that fails here leaves the column on the
+            // exact scan, which is the state a failed index is in everywhere
+            // else too.
+            let _ = self
+                .text_index_build(table, im.id, &im.column, tokenizer)
+                .await;
         }
         Ok(())
     }
@@ -1388,8 +1462,18 @@ impl Engine {
     }
 
     pub(crate) async fn flush_storage(&self) -> Result<()> {
-        // One checkpoint at a time: the block mirror is rewritten in place.
-        let _serial = self.storage.flush_lock.write().await;
+        // One checkpoint at a time: the block mirror is rewritten in place. This
+        // used to be `flush_lock` for writing, which a dump also has to exclude -
+        // holding it across the whole mirror rewrite made every bottom-half dump
+        // either block (the commit -> flush_lock / checkpoint -> bottom-gate
+        // cycle) or skip for the rewrite's whole length. `checkpoint_lock` only
+        // separates two checkpoints; `flush_lock` below covers the publication,
+        // which is the part a dump shares files with.
+        let _checkpoint = crate::engine::statements::lock_or_report(
+            &self.storage.checkpoint_lock,
+            "checkpoint: checkpoint_lock",
+        )
+        .await;
         // `NewTxn::Checkpoint`: the blocks are written at this transaction's
         // `begin_ts`, so only rows of transactions that already finished reach
         // the files. The frame's payload is what the store flush covers, which
@@ -1407,8 +1491,8 @@ impl Engine {
         // reconstructed from the chunk gap on the next open
         // (`recover_mem_index`).
         //
-        // The memory indexes still need a bound on a long import; that is the
-        // quota (the reclaim round, `reclaim_unsealed_memory`) and the per-batch
+        // The memory indexes still need a bound on a long import; that is
+        // `reclaim_unsealed_memory` (under memory pressure) and the per-batch
         // capacity dumps, not this function.
         // `INFINITY_PROFILE_OPEN=1` also times the checkpoint's phases: a
         // checkpoint that crosses a client's RPC timeout is invisible otherwise,
@@ -1446,6 +1530,16 @@ impl Engine {
                 eprintln!("object dir: persisting failed: {e}");
             }
         }
+        // From here on the checkpoint **publishes index chunks**, which is the
+        // one step a dump shares files with (both write `chunk_{id}.idx`). The
+        // write half is taken only for this step, not for the mirror rewrite
+        // above, so a dump reached from a commit's bottom half never waits on a
+        // checkpoint's block writes.
+        let _publish = crate::engine::statements::lock_or_report_write(
+            &self.storage.flush_lock,
+            "checkpoint: flush_lock write (publish)",
+        )
+        .await;
         // spann is a **rebuild-mode** index (`docs/SPANN_DESIGN.md` §9.4): its
         // chunk is a snapshot of the whole column, so the checkpoint — after the
         // blocks are final — is the natural place to refresh it. There is no

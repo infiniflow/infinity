@@ -176,6 +176,270 @@ thread_local! {
 type SelectFuture<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(Vec<String>, Batch)>> + Send + 'a>>;
 
+/// Locks `gate`, and reports what it was waiting on if that takes too long.
+///
+/// The report has to be produced **without touching the wait**: wrapping
+/// `lock()` in `tokio::time::timeout` cancels the waiter on expiry, and a
+/// cancelled waiter goes to the back of the queue when it asks again. Under a
+/// stream of commits on the same table that made the checkpoint lose the gate
+/// for ever - each 60 s timeout re-queued it behind the next commit, which is
+/// starvation this helper would have *caused*, not observed.
+///
+/// So the wait is a plain `lock().await`, and a separate task prints after the
+/// deadline. It is started before the wait and aborted when the guard arrives.
+/// Every gate wait currently in flight, keyed by the gate's address.
+///
+/// Only filled when `INF_DEADLOCK_SECS` is set. A stall where every thread is
+/// parked has no thread *inside* a wait, so the report has to come from the
+/// waiting tasks themselves; this map is what lets a late report name the
+/// others waiting on the same gate.
+static GATE_WAITERS: std::sync::Mutex<Option<std::collections::HashMap<usize, Vec<String>>>> =
+    std::sync::Mutex::new(None);
+
+fn gate_waiter_enter(addr: usize, what: &str) {
+    let mut map = GATE_WAITERS.lock().unwrap();
+    if map.is_none() {
+        *map = Some(Default::default());
+    }
+    map.as_mut()
+        .unwrap()
+        .entry(addr)
+        .or_default()
+        .push(what.to_string());
+}
+
+fn gate_waiter_leave(addr: usize, what: &str) {
+    let mut map = GATE_WAITERS.lock().unwrap();
+    if let Some(map) = map.as_mut() {
+        if let Some(list) = map.get_mut(&addr) {
+            if let Some(at) = list.iter().position(|w| w == what) {
+                list.remove(at);
+            }
+            if list.is_empty() {
+                map.remove(&addr);
+            }
+        }
+    }
+}
+
+/// The gate each task currently **holds**, keyed by the gate's address.
+///
+/// A deadlock report names the waiters; this names the holder, which is the
+/// half no thread dump can show (the holder is not parked on a lock, it simply
+/// never returns). The instant is when it was taken, so the report can say
+/// whether the holder has been in there for 5 s (slow work) or 400 s (stuck).
+/// Only filled when `INF_DEADLOCK_SECS` is set.
+/// One held gate: the token that owns the entry, what took it, and when.
+type GateHold = (u64, String, std::time::Instant);
+
+static GATE_HOLDERS: std::sync::Mutex<Option<std::collections::HashMap<usize, GateHold>>> =
+    std::sync::Mutex::new(None);
+
+/// Hands out holder tokens, so a release can only clear **its own** entry.
+///
+/// `gate_holder_clear(addr)` used to remove whatever was registered, which let
+/// a late drop erase the entry of the task that had taken the gate since -
+/// and a report then said `holder=None` for a gate that really was held, the
+/// one answer that sends an investigation the wrong way.
+static GATE_HOLDER_TOKENS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn gate_holder_set(addr: usize, what: &str) -> u64 {
+    let token = GATE_HOLDER_TOKENS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut map = GATE_HOLDERS.lock().unwrap();
+    if map.is_none() {
+        *map = Some(Default::default());
+    }
+    map.as_mut()
+        .unwrap()
+        .insert(addr, (token, what.to_string(), std::time::Instant::now()));
+    token
+}
+
+pub(crate) fn gate_holder_clear(addr: usize, token: u64) {
+    let mut map = GATE_HOLDERS.lock().unwrap();
+    if let Some(map) = map.as_mut() {
+        if map.get(&addr).is_some_and(|(held, _, _)| *held == token) {
+            map.remove(&addr);
+        }
+    }
+}
+
+fn gate_holder(addr: usize) -> Option<String> {
+    GATE_HOLDERS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&addr).cloned())
+        .map(|(_, what, since)| format!("{what} (held {:?})", since.elapsed()))
+}
+
+/// Every registered holder, `addr -> what`. Printed beside a report whose
+/// `holder=None`, so the address the waiter asked about can be compared against
+/// the ones actually registered - a gate taken through a path that does not
+/// register, or an address that differs by one deref, both look like "nobody
+/// holds it" otherwise.
+fn gate_holders_snapshot(addr: usize) -> String {
+    let map = GATE_HOLDERS.lock().unwrap();
+    let Some(map) = map.as_ref() else {
+        return "uninitialised".to_string();
+    };
+    if map.is_empty() {
+        return "empty".to_string();
+    }
+    map.iter()
+        .map(|(a, (_, what, since))| format!("{a:#x}={what} ({:?})", since.elapsed()))
+        .collect::<Vec<_>>()
+        .join(", ")
+        + &format!(" [asked {addr:#x}]")
+}
+
+fn gate_waiters(addr: usize) -> Vec<String> {
+    GATE_WAITERS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|m| m.get(&addr).cloned())
+        .unwrap_or_default()
+}
+
+pub(crate) async fn lock_or_report<'a, T>(
+    gate: &'a tokio::sync::Mutex<T>,
+    what: &str,
+) -> GateGuard<'a, T> {
+    let Some(secs) = std::env::var("INF_DEADLOCK_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+    else {
+        return GateGuard {
+            guard: gate.lock().await,
+            addr: 0,
+            token: 0,
+        };
+    };
+    let addr = gate as *const _ as usize;
+    gate_waiter_enter(addr, what);
+    // `abort()` cannot stop a task that has already woken from its sleep and is
+    // in the middle of `eprintln!`, so the report would sometimes print "still
+    // waiting after 45s" for a gate acquired at 44.9 s - a false positive is
+    // worse than no report. This flag is the authoritative answer, set by the
+    // waiter itself the instant the guard arrives.
+    let acquired = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let report = crate::scheduler::scheduler().spawn_task({
+        let what = what.to_string();
+        let acquired = std::sync::Arc::clone(&acquired);
+        async move {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            if acquired.load(std::sync::atomic::Ordering::Acquire) {
+                return;
+            }
+            // `{:#?}` forces the capture: `Display` prints "<disabled>" unless
+            // `RUST_LIB_BACKTRACE` is set, and this is exactly the run where it
+            // is worth having.
+            eprintln!(
+                "[DEADLOCK] {what}: still waiting after {secs}s; holder={:?} holders=[{}] \
+                 waiters={:?}\n{:#?}",
+                gate_holder(addr),
+                gate_holders_snapshot(addr),
+                gate_waiters(addr),
+                std::backtrace::Backtrace::force_capture()
+            );
+        }
+    });
+    let guard = gate.lock().await;
+    acquired.store(true, std::sync::atomic::Ordering::Release);
+    report.abort();
+    gate_waiter_leave(addr, what);
+    let token = gate_holder_set(addr, what);
+    GateGuard { guard, addr, token }
+}
+
+/// A guard that also clears the holder registry when the lock is released.
+pub(crate) struct GateGuard<'a, T> {
+    guard: tokio::sync::MutexGuard<'a, T>,
+    addr: usize,
+    token: u64,
+}
+
+impl<T> std::ops::Deref for GateGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for GateGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.guard
+    }
+}
+
+impl<T> Drop for GateGuard<'_, T> {
+    fn drop(&mut self) {
+        gate_holder_clear(self.addr, self.token);
+    }
+}
+
+/// [`lock_or_report`] for an `RwLock`'s **write** half.
+pub(crate) async fn lock_or_report_write<'a, T>(
+    lock: &'a tokio::sync::RwLock<T>,
+    what: &str,
+) -> tokio::sync::RwLockWriteGuard<'a, T>
+where
+    T: ?Sized,
+{
+    let Some(secs) = std::env::var("INF_DEADLOCK_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+    else {
+        return lock.write().await;
+    };
+    let report = crate::scheduler::scheduler().spawn_task({
+        let what = what.to_string();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            eprintln!(
+                "[DEADLOCK] {what}: still waiting for the write lock after {secs}s\n{:#?}",
+                std::backtrace::Backtrace::force_capture()
+            );
+        }
+    });
+    let guard = lock.write().await;
+    report.abort();
+    guard
+}
+
+/// [`lock_or_report`] for an `RwLock`'s **read** half.
+pub(crate) async fn lock_or_report_read<'a, T>(
+    lock: &'a tokio::sync::RwLock<T>,
+    what: &str,
+) -> tokio::sync::RwLockReadGuard<'a, T>
+where
+    T: ?Sized,
+{
+    let Some(secs) = std::env::var("INF_DEADLOCK_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|s| *s > 0)
+    else {
+        return lock.read().await;
+    };
+    let report = crate::scheduler::scheduler().spawn_task({
+        let what = what.to_string();
+        async move {
+            tokio::time::sleep(std::time::Duration::from_secs(secs)).await;
+            eprintln!(
+                "[DEADLOCK] {what}: still waiting for the read lock after {secs}s\n{:#?}",
+                std::backtrace::Backtrace::force_capture()
+            );
+        }
+    });
+    let guard = lock.read().await;
+    report.abort();
+    guard
+}
+
 /// Marks one table's bottom as running for as long as it lives.
 ///
 /// Two forms, because the bottom has two callers:
@@ -508,7 +772,8 @@ impl Engine {
             storage: Storage {
                 catalog,
                 flush_lock: tokio::sync::RwLock::new(()),
-                hnsw_dump_locks: Default::default(),
+                checkpoint_lock: tokio::sync::Mutex::new(()),
+                derived_dump_locks: Default::default(),
                 // The subsystems are built above, so the storage is writable
                 // the moment it exists: the reference's standalone/leader
                 // startup path reaches `kWritable` in `AdminToWriter` before
@@ -523,19 +788,15 @@ impl Engine {
                 block_map_hits: std::sync::atomic::AtomicU64::new(0),
                 block_map_misses: std::sync::atomic::AtomicU64::new(0),
                 config: Mutex::new(HashMap::new()),
-                unsealed_memory_quota: std::sync::atomic::AtomicU64::new(0),
                 unsealed_reclaim_lock: tokio::sync::Mutex::new(()),
+                #[cfg(test)]
+                dump_probe: Mutex::new(None),
                 memindex_total: std::sync::atomic::AtomicUsize::new(0),
                 memindex_capacity: std::sync::atomic::AtomicUsize::new(64 * 1024),
                 flush_dumps_mem_index: std::sync::atomic::AtomicBool::new(false),
                 unsealed_backoff_until: std::sync::atomic::AtomicU64::new(0),
                 unsealed_reclaim_requested: std::sync::atomic::AtomicBool::new(false),
-                unsealed_reclaim_interval: std::sync::atomic::AtomicU64::new(30_000),
-                unsealed_drained_at: std::sync::atomic::AtomicU64::new(0),
-                unsealed_max_tables_per_round: std::sync::atomic::AtomicUsize::new(100),
-                unsealed_max_tail_age_ms: std::sync::atomic::AtomicU64::new(60_000),
-                recovery_budget_ms: std::sync::atomic::AtomicU64::new(0),
-                unsealed_first_seen_ms: Mutex::new(std::collections::HashMap::new()),
+                checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
                 recall: std::sync::Mutex::new(std::collections::HashMap::new()),
                 object_store: Mutex::new(None),
                 hnsw_budget: std::sync::atomic::AtomicUsize::new(8 * 1024 * 1024 * 1024),
@@ -557,6 +818,7 @@ impl Engine {
                 spann_page_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_PAGE_BUDGET),
                 spann_dirty_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_DIRTY_BUDGET),
                 pending_budget: std::sync::atomic::AtomicUsize::new(512 * 1024 * 1024),
+                index_builder_gates: Mutex::new(Default::default()),
                 query_count: std::sync::atomic::AtomicU64::new(0),
                 connected_at: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -842,27 +1104,19 @@ impl Engine {
             .unwrap_or(1)
     }
 
-    /// The write path's quota check: note that a batch pushed the ledger over
-    /// `[buffer] unsealed_memory_quota`, and let the trigger loop drain.
+    /// Folds a batch's memory growth into the ledger the memory governor reads.
     ///
-    /// **This does not drain.** Draining here would take other tables' bottom
-    /// gates from inside its own table's bottom half (the cross-table cycle the
-    /// block drain documents) and would put a block write plus an index dump on
-    /// the statement's latency. It raises
-    /// [`Context::unsealed_reclaim_requested`] instead; the trigger loop's next
-    /// tick runs the same [`Engine::reclaim_unsealed_memory`] the periodic sweep runs.
-    /// One drain, one place that performs it.
+    /// **This does not drain and does not request a drain.** Draining here would
+    /// take other tables' bottom gates from inside its own table's bottom half
+    /// (the cross-table cycle the block drain documents) and would put a block
+    /// write plus an index dump on the statement's latency. Whether to reclaim
+    /// is `reclaim_memory`'s decision, taken from the process's own watermarks
+    /// once per tick; a write only has to make sure the ledger it reads is
+    /// current.
     ///
     /// `table` names the table whose charge changed (the per-row call); `None`
-    /// asks for a full recompute first (an explicit check).
+    /// asks for a full recompute (an explicit check).
     pub(crate) fn enforce_unsealed_memory_quota(&self, table: Option<&str>) {
-        let quota = self
-            .context
-            .unsealed_memory_quota
-            .load(std::sync::atomic::Ordering::Relaxed) as usize;
-        if quota == 0 {
-            return;
-        }
         // A write in flight owns its indexes until it commits: the
         // reference's `NewTxn::Import` never reaches the tracer (`PopulateIndex`
         // is the only thing that dumps, once per index per segment, at the
@@ -880,11 +1134,6 @@ impl Engine {
             None => {
                 self.recompute_memindex_total();
             }
-        }
-        if (self.budget_bytes() as u64) > self.reclaim_target() {
-            self.context
-                .unsealed_reclaim_requested
-                .store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -1419,7 +1668,8 @@ impl Engine {
         }
         if self.engine_handle().is_none() || !self.bottom_pool_attached() {
             let gate = self.bottom_gate(table);
-            let _turn = gate.lock().await;
+            let _turn =
+                lock_or_report(&gate, &format!("commit bottom: bottom gate of {key}")).await;
             return HeldBottom::scope(&key, work(self)).await;
         }
         let engine = self.engine_handle().expect("checked above");
@@ -5030,6 +5280,80 @@ impl Engine {
             .await
     }
 
+    /// The **cached** index for `column`, or an error — never a build.
+    ///
+    /// A query may read an index; it may not create one. Building on the read
+    /// path meant a `MATCH` decoded the column, tokenised it and filled the gap
+    /// between the blocks and the chunks, all inside a statement that was only
+    /// asking a question — and it did so again for every column whose cache a
+    /// compaction had cleared. The two places that may fill a gap are the open
+    /// walk (`recover_mem_index`) and the pass a write runs after its bottom
+    /// half (`apply_index_batch`); by the time a client can query, both have
+    /// run.
+    ///
+    /// A missing cache is therefore an internal inconsistency, not a reason to
+    /// rebuild: the caller that has another answer (an exact scan) uses it, and
+    /// the one that does not reports this.
+    ///
+    /// **Not for the planner's `filter_fulltext` push-down.** That one is a
+    /// narrowing hint whose alternative is decoding every row of every column,
+    /// so it keeps the loading form ([`Self::text_index_with_tokenizer`]); see
+    /// its comment.
+    pub(crate) async fn cached_text_index_for(
+        &self,
+        table: &str,
+        column: &str,
+    ) -> Result<SharedTextIndex> {
+        let (index_id, _) = self.fulltext_record(table, column).ok_or_else(|| {
+            Error::Invalid(format!(
+                "fulltext index does not exist for column '{column}'"
+            ))
+        })?;
+        self.cached_text_index_of_id(table, index_id, column).await
+    }
+
+    /// [`Self::cached_text_index_for`] for **one** catalog record.
+    ///
+    /// The listed index is reused only while it still describes the visible
+    /// layout (`built_epoch == text_epoch` and not older than `text_min_ts`),
+    /// which is the same test `usable_text_index` applies; a stale entry is a
+    /// miss, not something to rebuild here.
+    pub(crate) async fn cached_text_index_of_id(
+        &self,
+        table: &str,
+        index_id: u64,
+        column: &str,
+    ) -> Result<SharedTextIndex> {
+        let tkey = self.table_key(table);
+        let cached = {
+            let tables = self.tables.lock().unwrap();
+            tables.get(&tkey).and_then(|entry| {
+                entry
+                    .text
+                    .get(&index_id)
+                    .filter(|_| {
+                        entry
+                            .text_built
+                            .get(&index_id)
+                            .is_some_and(|(built_epoch, built_ts)| {
+                                *built_epoch == entry.text_epoch && *built_ts >= entry.text_min_ts
+                            })
+                    })
+                    .cloned()
+            })
+        };
+        cached.ok_or_else(|| {
+            // `Storage` rather than `Invalid`: the statement is well formed and
+            // the index exists, so this is the engine's own state being
+            // unexpected. It says where the row would have been loaded, because
+            // the reader that hits it has to know it is a bug and not a typo.
+            Error::Storage(format!(
+                "full-text index of '{table}.{column}' is not loaded; \
+                 it is filled at open and after a write, never by a query"
+            ))
+        })
+    }
+
     /// [`Self::text_index_with_tokenizer`] for **one** catalog record.
     ///
     /// The write path needs this form: a column may carry two `FULLTEXT`
@@ -5592,7 +5916,11 @@ impl Engine {
     /// The build reads once, so its postings describe exactly the snapshot the
     /// statement sees; a merge that commits while it runs therefore invalidates
     /// the *cache*, never the answer - see [`TextPublish`].
-    async fn text_index_build(
+    ///
+    /// **One of the two places that may fill a gap.** The other is
+    /// `recover_mem_index`; a query reads what these left behind
+    /// (`cached_text_index_for`) and never builds.
+    pub(crate) async fn text_index_build(
         &self,
         table: &str,
         index_id: u64,
@@ -5717,7 +6045,7 @@ impl Engine {
         // exists, so no index lock is held while waiting, and released before the
         // publish takes `tables`.
         let gate = crate::engine::text_index::dir_gate(&dir);
-        let serial = gate.lock().await;
+        let _serial = lock_or_report(&gate, &format!("text build: dir gate {dir}")).await;
         // A build that lost the race for the gate would otherwise rebuild the
         // same column from scratch right after the winner published - six
         // readers that all missed the cache meant six sequential rebuilds.
@@ -5791,10 +6119,14 @@ impl Engine {
         // `index` is still local (the seal below runs before the publish), so
         // this is the in-place seal rather than `seal_text_index_at`.
         index.seal().await;
+        // **No table-wide watermark here.** This build covers one column's
+        // index; the other indexes of the table may still be behind, and
+        // `built_up_to` is a promise about all of them. The walk that does know
+        // - `recover_mem_index`, which visits every index - writes it.
         // The chunks on disk are consistent and complete now; only the publish
         // touches shared state, and it must not run with the gate held (it takes
         // `tables`, which the gate may not nest inside).
-        drop(serial);
+        drop(_serial);
         let shared = Arc::new(tokio::sync::RwLock::new(index));
         #[cfg(test)]
         run_text_build_hook().await;
@@ -6249,10 +6581,13 @@ impl Engine {
         Ok(chunks)
     }
 
-    /// The multi-vector index a `MATCH TENSOR` on `column` resolves to: the
-    /// column's first `PLAID`/`SMVE`/`EMVB` record, or an error when it has
-    /// none (`PhysicalMatchTensorScan::PlanWithIndex` leaves such a column to
-    /// the block scan).
+    /// Loads the multi-vector index a `MATCH TENSOR` on `column` resolves to.
+    ///
+    /// **Test-only.** It builds the index when the registry has none, which is
+    /// exactly what a query must not do (see `cached_multivector_index`): a
+    /// test that wants "the index for this column" without going through a
+    /// statement still needs a way to ask, and production has none.
+    #[cfg(test)]
     pub(crate) async fn multivector_index_for(
         &self,
         table: &str,
@@ -6665,7 +7000,7 @@ impl Engine {
         if filters.is_empty() {
             return Ok(std::collections::HashSet::new());
         }
-        match self.columnar_mask_rows(table, filters).await {
+        match self.columnar_mask_rows(table, filters).await? {
             Some(mask) => Ok(mask.iter().collect()),
             None => self.match_filter_rows(table, filters).await,
         }
@@ -6714,9 +7049,9 @@ impl Engine {
         &self,
         table: &str,
         filters: &[&Expr],
-    ) -> Option<common::RowMask> {
+    ) -> Result<Option<common::RowMask>> {
         if filters.is_empty() {
-            return None;
+            return Ok(None);
         }
         // A secondary index answers a predicate without any column being decoded:
         // `lang = ?` is a bitmap read, a range on an ordered key a slice, and a
@@ -6725,7 +7060,7 @@ impl Engine {
         // to be the filter's own, not a subset, or a search would lose rows -
         // see `indexed_filter_rows`.
         if let Some(rows) = self.indexed_filter_rows(table, filters) {
-            return Some(common::RowMask::from_rows(rows.into_iter().collect()));
+            return Ok(Some(common::RowMask::from_rows(rows.into_iter().collect())));
         }
         // A `filter_fulltext` conjunct is answered by the column's inverted
         // index, never by decoding the text column and matching terms per row.
@@ -6746,12 +7081,20 @@ impl Engine {
         for filter in filters {
             flatten_and(filter, &mut conjuncts);
         }
+        // A `filter_fulltext` under an `OR` is not separable into a column
+        // mask: there is no intersection to take. This function answers the
+        // **conjunctive** shape only, and the disjunction is left to the caller.
+        //
+        // The scan path does not simply read every row for that: it asks
+        // `index_filter_row_ids` for the row set first, and that one evaluates
+        // each side exactly (a posting set for the full-text side, a key range
+        // or a single-column scan for the other). This function deliberately
+        // does **not** recurse into `disjunct_rows`, which calls back here.
         for conjunct in conjuncts {
             if pure_fulltext(conjunct) {
                 fulltext_filters.push(conjunct);
             } else if crate::engine::state::fulltext_column(conjunct).is_some() {
-                // A `filter_fulltext` nested under an `OR`: not separable.
-                return None;
+                return Ok(None);
             } else {
                 other_filters.push(conjunct);
             }
@@ -6764,6 +7107,7 @@ impl Engine {
                 Some(prev) => prev.intersection(&set).copied().collect(),
             });
         }
+
         let mut wanted: Vec<usize> = Vec::new();
         for filter in &other_filters {
             collect_columns(filter, &mut wanted);
@@ -6784,11 +7128,11 @@ impl Engine {
                 .iter()
                 .all(|filter| filter.eval_predicate(&[]))
             {
-                return admitted.map(|rows| {
+                return Ok(admitted.map(|rows| {
                     common::RowMask::from_rows(rows.into_iter().collect::<common::RowBitmap>())
-                });
+                }));
             }
-            return Some(common::RowMask::from_rows(Default::default()));
+            return Ok(Some(common::RowMask::from_rows(Default::default())));
         }
         // A column the mask cannot read exactly must not be guessed at: a
         // hidden `#_row_id` (past the catalog's columns) or a vector/tensor
@@ -6797,15 +7141,19 @@ impl Engine {
         // error a pushed-down filter may not make.
         let types = self.column_types(table).unwrap_or_default();
         for pos in &wanted {
-            let decl = types.get(*pos)?;
+            let Some(decl) = types.get(*pos) else {
+                return Ok(None);
+            };
             if is_embedding_type(decl) || is_tensor_type(decl) || is_sparse_type(decl) {
-                return None;
+                return Ok(None);
             }
         }
-        let rows = self
+        let Ok(rows) = self
             .fetch_rows_with_ids_projected_some(table, &wanted)
             .await
-            .ok()?;
+        else {
+            return Ok(None);
+        };
         let seqs: Vec<usize> = rows.iter().map(|(seq, _)| *seq).collect();
         let batch =
             crate::columnar::Batch::from_rows(rows.into_iter().map(|(_, cells)| cells).collect());
@@ -6813,14 +7161,18 @@ impl Engine {
         let column = |pos: usize| (pos < width).then_some(pos);
         let mut keep: Option<Vec<bool>> = None;
         for filter in &other_filters {
-            let mask = crate::columnar_filter::predicate_mask(filter, &batch, &column)?;
+            let Some(mask) = crate::columnar_filter::predicate_mask(filter, &batch, &column) else {
+                return Ok(None);
+            };
             let kept = crate::columnar_filter::matches(&mask);
             keep = Some(match keep {
                 None => kept,
                 Some(prev) => prev.iter().zip(&kept).map(|(a, b)| *a && *b).collect(),
             });
         }
-        let keep = keep?;
+        let Some(keep) = keep else {
+            return Ok(None);
+        };
         // `fetch_rows_with_ids_projected_some` is the live population, so the
         // tombstones are already gone from `seqs`. Folding the journal in again
         // would be redundant work on every filtered query; `with_excluded` is
@@ -6836,9 +7188,126 @@ impl Engine {
         if let Some(admitted) = &admitted {
             rows.retain(|seq| admitted.contains(seq));
         }
-        Some(common::RowMask::from_rows(
+        Ok(Some(common::RowMask::from_rows(
             rows.into_iter().collect::<common::RowBitmap>(),
-        ))
+        )))
+    }
+
+    /// The rows **one side of an `OR`** admits, exactly.
+    ///
+    /// Only called for a disjunct that contains a `filter_fulltext`: the other
+    /// side is a `filter_fulltext` (a posting set) or a predicate this evaluates
+    /// exactly - a secondary index's key range, or a column scan restricted to
+    /// the columns it names. `None` means this side has no exact answer, and the
+    /// caller then answers the whole statement from the rows.
+    ///
+    /// "Exactly" is the requirement, not "cheaply": a disjunct is a union, so a
+    /// side that answered a **superset** would silently add rows, and one that
+    /// answered a subset would drop them. The scan below is therefore the same
+    /// `columnar_mask_rows` the conjunctive path uses, over this side alone.
+    fn disjunct_rows<'a>(&'a self, table: &'a str, expr: &'a Expr) -> DisjunctFuture<'a> {
+        Box::pin(self.disjunct_rows_inner(table, expr))
+    }
+
+    async fn disjunct_rows_inner(
+        &self,
+        table: &str,
+        expr: &Expr,
+    ) -> Result<Option<std::collections::HashSet<u64>>> {
+        // The full-text half of the disjunction, when this side is one.
+        if let Some(set) = self.pure_fulltext_rows(table, expr).await? {
+            return Ok(Some(set));
+        }
+        // `a OR b`: both sides must have an exact answer, and the disjunct is
+        // their union. One side without one means no answer at all - a union
+        // that dropped a side would lose rows.
+        if let Expr::Or(a, b) = expr {
+            let (left, right) = (
+                self.disjunct_rows(table, a).await?,
+                self.disjunct_rows(table, b).await?,
+            );
+            return Ok(match (left, right) {
+                (Some(left), Some(right)) => Some(left.union(&right).copied().collect()),
+                _ => None,
+            });
+        }
+        // `a AND b` inside a disjunct (`ft(x) AND y` as one side of an `OR`):
+        // the full-text part is exact and the other part is a column predicate,
+        // so it is their intersection - the `AND` shape the top level uses.
+        if let Expr::And(a, b) = expr {
+            let (left, right) = (
+                self.disjunct_rows(table, a).await?,
+                self.disjunct_rows(table, b).await?,
+            );
+            return Ok(match (left, right) {
+                (Some(left), Some(right)) => Some(left.intersection(&right).copied().collect()),
+                _ => None,
+            });
+        }
+        // Everything else: the column path, over the columns this side names.
+        match self.columnar_mask_rows(table, &[expr]).await? {
+            Some(mask) => Ok(Some(mask.iter().collect())),
+            None => Ok(None),
+        }
+    }
+
+    /// [`Self::disjunct_rows`] for a side that is made only of `filter_fulltext`
+    /// conjuncts: the intersection of their posting sets.
+    async fn pure_fulltext_rows(
+        &self,
+        table: &str,
+        expr: &Expr,
+    ) -> Result<Option<std::collections::HashSet<u64>>> {
+        if !pure_fulltext(expr) {
+            return Ok(None);
+        }
+        let mut conjuncts: Vec<&Expr> = Vec::new();
+        flatten_and(expr, &mut conjuncts);
+        let mut out: Option<std::collections::HashSet<u64>> = None;
+        for conjunct in conjuncts {
+            let set = self.fulltext_filter_rows(table, conjunct).await?;
+            out = Some(match out {
+                None => set,
+                Some(prev) => prev.intersection(&set).copied().collect(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The row ids an index-scan candidate admits, when every part of it can be
+    /// answered exactly by an index or by a scan of the columns it names.
+    ///
+    /// The scan needs this **before** reading rows: its filter is exact over row
+    /// ids, so a disjunction (`filter_text(a) OR num > 2`) costs the union of its
+    /// two sides instead of the whole table - the full-text side is a posting
+    /// set, and the other side is a key range when its column carries a
+    /// secondary index, or a scan of that one column when it does not.
+    ///
+    /// `None` means this candidate has no exact row-set answer; the caller then
+    /// reads every row and applies the filter to them, which is the same answer
+    /// at the old cost.
+    pub(crate) async fn index_filter_row_ids(
+        &self,
+        table: &str,
+        candidate: &planner::index_scan::IndexScanCandidate,
+        index_positions: &[usize],
+    ) -> Option<Vec<u64>> {
+        // The candidate's expression is written against the scan's own column
+        // order (`index_positions` maps it onto the table's), so a disjunct is
+        // resolved against the same scope the evaluator uses.
+        // The candidate's expression is written against the scan's own column
+        // order; everything below works in the table's, so remap first.
+        let expr = crate::engine::state::remap_columns(&candidate.index_filter, index_positions);
+        // `MAX` marks a column the remap could not place, so no index below can
+        // resolve it: refuse rather than answer the wrong column.
+        if mentions_missing_column(&expr) {
+            return None;
+        }
+        let rows = self.disjunct_rows(table, &expr).await.ok()??;
+        // Ascending, which `fetch_rows_by_ids_wanted` and the scan both assume.
+        let mut ids: Vec<u64> = rows.into_iter().collect();
+        ids.sort_unstable();
+        Some(ids)
     }
 
     /// The rows a `filter_fulltext` predicate admits, from the column's
@@ -6856,13 +7325,18 @@ impl Engine {
         &self,
         table: &str,
         filter: &Expr,
-    ) -> Option<std::collections::HashSet<u64>> {
+    ) -> Result<std::collections::HashSet<u64>> {
         use planner::index_scan::IndexFilterEvaluator;
 
-        let columns = self.table_schema(table).ok()?;
-        let column = columns
-            .get(crate::engine::state::fulltext_column(filter)?)?
-            .clone();
+        let columns = self.table_schema(table)?;
+        let Some(column) = crate::engine::state::fulltext_column(filter)
+            .and_then(|pos| columns.get(pos))
+            .cloned()
+        else {
+            return Err(Error::Invalid(
+                "fulltext filter names no column of the table".into(),
+            ));
+        };
         // The analyzer is what the index stores, so the query tree has to hold
         // its analyzed terms: a standard analyzer stores the stem `famili` for
         // `families`, and a lookup for the raw `family` finds neither. The
@@ -6875,27 +7349,46 @@ impl Engine {
         catalog.fulltext_terms = self.fulltext_query_terms(table, &columns, filter);
         let pushed = planner::index_scan::FilterExpressionPushDown::push_down_to_index_scan(
             filter, &catalog,
-        )
-        .ok()?;
+        )?;
         let IndexFilterEvaluator::Fulltext(evaluator) = pushed.index_filter_evaluator else {
-            return None;
+            return Err(Error::Invalid(
+                "fulltext filter could not be pushed down to an index".into(),
+            ));
         };
         // A positive `threshold=` needs a BM25 score, and `LockedFulltext`
         // supplies none (`FulltextIndex::score` defaults to 0.0), so every
         // candidate would fail `score < threshold` and the mask would answer
-        // "nothing" with confidence. Leave threshold filters to the exact scan,
-        // which scores from the rows.
+        // "nothing" with confidence. This one **is** left to the exact scan:
+        // answering it from the index would be wrong, and the rows are the only
+        // place the score exists.
         if evaluator.score_threshold > 0.0 {
-            return None;
+            return Err(Error::Invalid(
+                "a thresholded fulltext filter needs the exact scan".into(),
+            ));
         }
         // The column's index and the tokenizer its postings were written with:
         // a column carrying two `FULLTEXT` records tokenizes each one its own
         // way, and a term looked up with the other one finds nothing.
+        //
+        // This one **may** load: `filter_fulltext` is a narrowing hint, and the
+        // caller's alternative is a full exact scan that decodes every row of
+        // every column (`filter_text_pushdown_is_wrong_under_concurrent_writes`
+        // went from milliseconds to over a minute when this stopped loading).
+        // It is not a query the user wrote against an index; it is the planner
+        // asking whether one can shortcut the scan.
+        // The column's index and the tokenizer its postings were written with:
+        // a column carrying two `FULLTEXT` records tokenizes each one its own
+        // way, and a term looked up with the other one finds nothing.
+        //
+        // **No index is an error.** The reference's `PhysicalIndexScan` for a
+        // `filter_fulltext` resolves a `ColumnIndexReader` up front and fails the
+        // statement when the column has none (`IndexSource`); it never falls back
+        // to reading the text column row by row. Doing that here made a missing
+        // index look like a slow query instead of the schema mistake it is.
         let tokenizer = self.index_tokenizer(table, &column);
         let (index, tokenizer) = self
             .text_index_with_tokenizer(table, &column, tokenizer)
-            .await
-            .ok()?;
+            .await?;
         // A writer holding the column invalidates this whole answer, and the
         // `FulltextIndex` trait cannot report it: `postings` returns positions
         // only. `RowFulltextProvider` falls back to `local_hit` on a busy index,
@@ -6907,13 +7400,16 @@ impl Engine {
         // Hold the read lock across the whole evaluation instead: a writer then
         // waits rather than being mistaken for an empty result. The guard cannot
         // cross an `await`, and none of the evaluation below awaits.
-        let guard = match index.try_read() {
-            Ok(guard) => guard,
-            // Busy: leave it to the exact scan, which reads the rows' text.
-            Err(_) => return None,
-        };
+        // Busy is **not** "give up": waiting for the writer keeps the statement
+        // on the index, while falling back to the exact scan decodes every row
+        // of every column (measured: over a minute for a 900-row probe). The
+        // guard cannot be held across an await, so the wait is taken here and
+        // the evaluation below holds the guard it got.
+        let guard = index.read().await;
         if guard.tokenizer != tokenizer {
-            return None;
+            return Err(Error::Invalid(format!(
+                "fulltext index of '{table}.{column}' was built with a different analyzer"
+            )));
         }
         // The live population, from the block layer's own set (blocks plus the
         // append buffer, tombstones removed) - not a full row read of the table,
@@ -6935,13 +7431,11 @@ impl Engine {
         };
         let ctx =
             planner::index_scan::IndexEvalContext::new(live.len() as u32).with_fulltext(&provider);
-        let mask = evaluator.evaluate(&ctx).ok()?;
-        Some(
-            (0..live.len() as u32)
-                .filter(|i| mask.is_true(*i))
-                .map(|i| live[i as usize] as u64)
-                .collect(),
-        )
+        let mask = evaluator.evaluate(&ctx)?;
+        Ok((0..live.len() as u32)
+            .filter(|i| mask.is_true(*i))
+            .map(|i| live[i as usize] as u64)
+            .collect())
     }
 
     /// The row ids whose tensor parses, ascending: the document order a PLAID
@@ -9500,9 +9994,11 @@ impl Engine {
             // guards stay alive for the whole scan because the streams borrow
             // the indexes.
             let mut indexes = Vec::with_capacity(field_specs.len());
-            for (ci, boost, d) in &field_specs {
+            for (ci, boost, _) in &field_specs {
                 let name = schema[*ci].clone();
-                indexes.push((*boost, self.text_index_for(table, &name, d.clone()).await?));
+                // Read the cache: a query does not build an index (see
+                // `cached_text_index_for`).
+                indexes.push((*boost, self.cached_text_index_for(table, &name).await?));
             }
             let held =
                 super::text_query::LockedTextIndexes::read(indexes.iter().map(|(_, index)| index))
@@ -9735,9 +10231,11 @@ impl Engine {
         // positions of the document it is parked on, so neither the posting
         // lists nor a per-document position map is ever materialised.
         let mut indexes = Vec::with_capacity(field_specs.len());
-        for (ci, boost, d) in &field_specs {
+        for (ci, boost, _) in &field_specs {
             let name = schema[*ci].clone();
-            indexes.push((*boost, self.text_index_for(table, &name, d.clone()).await?));
+            // Read the cache: a query does not build an index (see
+            // `cached_text_index_for`).
+            indexes.push((*boost, self.cached_text_index_for(table, &name).await?));
         }
         let rank_scores = self
             .rank_feature_scores(table, &schema, &rank_features)
@@ -10070,8 +10568,7 @@ impl Engine {
         let mut tags = Vec::new();
         for (ci, per_tag) in rank_features {
             let name = schema[*ci].clone();
-            let tokenizer = self.index_tokenizer(table, &name);
-            let index = self.text_index_for(table, &name, tokenizer).await?;
+            let index = self.cached_text_index_for(table, &name).await?;
             let guard = index.read().await;
             for (tag, weight) in per_tag {
                 tags.push((*weight, guard.doc_payloads(tag)));
@@ -10192,14 +10689,7 @@ impl Engine {
             let Some(&id) = bindings.get(&field) else {
                 continue;
             };
-            let (index, _) = self
-                .text_index_with_tokenizer_of_id(
-                    &qualified,
-                    id,
-                    column,
-                    self.index_tokenizer(&qualified, column),
-                )
-                .await?;
+            let index = self.cached_text_index_of_id(&qualified, id, column).await?;
             lookup.insert(field, index);
         }
         let dead = self.tombstone_set(table)?;
@@ -10301,7 +10791,7 @@ impl Engine {
                 if toks.is_empty() {
                     continue;
                 }
-                let index = self.text_index_for(table, field_name, d.clone()).await?;
+                let index = self.cached_text_index_for(table, field_name).await?;
                 let guard = index.read().await;
                 let merged = guard.merge(&toks);
                 for list in merged.postings.values() {
@@ -10479,9 +10969,7 @@ impl Engine {
                         .collect()
                 })
                 .unwrap_or_default();
-            let index = self
-                .text_index_for(table, &field.name, field.tokenizer.clone())
-                .await?;
+            let index = self.cached_text_index_for(table, &field.name).await?;
             let guard = index.read().await;
             let merged = guard.merge(&terms);
             n_docs = n_docs.max(merged.n_docs);
@@ -11716,11 +12204,18 @@ impl Engine {
                     if dims > 0 && !q_flat.is_empty() && q_flat.len().is_multiple_of(dims) {
                         let query: Vec<Vec<f32>> =
                             q_flat.chunks_exact(dims).map(|c| c.to_vec()).collect();
-                        // No catalog index on the column: the reference's
-                        // `PlanWithIndex` simply leaves the index out and the
-                        // scan reads the blocks, so a missing record falls
-                        // through to the exact scan below.
-                        let index = self.multivector_index_for(table, &column, dims).await.ok();
+                        // **Only the registered memory index**, which is what
+                        // holds this process's mapped chunks plus its unsealed
+                        // tail. A query does not load one: the chunks are
+                        // mapped and the tail is filled at open
+                        // (`recover_mem_index`) and after a write
+                        // (`apply_index_batch`). No index registered means no
+                        // answer from it, and the reference's `PlanWithIndex`
+                        // does the same - it leaves the index out and the scan
+                        // reads the blocks.
+                        let index = self
+                            .multivector_index_id(table, &column)
+                            .and_then(|id| self.cached_multivector_index(table, id));
                         // Does the index hold anything to answer from? A PLAID
                         // index below its build threshold holds no document at
                         // all - the reference's `PlaidIndexInMem::SearchWithBitmask`
@@ -11948,13 +12443,18 @@ impl Engine {
                     .chain(in_filter.as_ref())
                     .chain(search_filter.as_ref())
                     .collect();
-                self.columnar_mask_rows(table, &filters).await.map(|mask| {
-                    if dead.is_empty() {
-                        mask
-                    } else {
-                        mask.with_excluded(Some((**dead).clone()))
-                    }
-                })
+                match self.columnar_mask_rows(table, &filters).await {
+                    Ok(mask) => mask.map(|mask| {
+                        if dead.is_empty() {
+                            mask
+                        } else {
+                            mask.with_excluded(Some((**dead).clone()))
+                        }
+                    }),
+                    // The filter names an index the engine cannot answer from;
+                    // there is no row set to hand the search.
+                    Err(_) => None,
+                }
             }
             (true, None) => None,
             (false, Some(dead)) if !dead.is_empty() => {
@@ -12946,13 +13446,43 @@ impl Engine {
 
     /// The checkpoint alone: `flush_storage` and nothing else.
     ///
-    /// The periodic trigger uses this, not [`Self::flush`]: the reference's
-    /// `PeriodicTriggerThread` only checkpoints, so
-    /// `[storage] flush_dumps_mem_index` must not turn every interval into a
-    /// dump of every index (each non-empty tail spends a commit ts).
+    /// A checkpoint and a memory-index dump are **independent transactions** -
+    /// blocks versus chunks - so this stays single-purpose and the caller
+    /// composes them. That is what the periodic trigger does
+    /// ([`Self::dump_unsealed_all`] right after), and what `FLUSH DATA` must
+    /// *not* do by default: the reference's `PhysicalFlush` only checkpoints, so
+    /// `[storage] flush_dumps_mem_index` remains the sole switch for it
+    /// ([`Self::flush`]), and the cross-engine byte gates - which compare
+    /// directories after `flush_data()` - keep matching.
     pub async fn checkpoint(&self) -> Result<()> {
         self.ensure_writable()?;
         self.flush_storage().await
+    }
+
+    /// Dumps every table's unsealed data: the append buffers plus every
+    /// in-memory index tail, concurrently.
+    ///
+    /// This is the bound on the **gap a restart rebuilds** into each memory
+    /// index (`recover_mem_index`). The periodic trigger runs it after each
+    /// checkpoint, so the gap is what one checkpoint interval wrote rather than
+    /// what the process's whole lifetime wrote.
+    ///
+    /// It must be called **outside** a checkpoint: `flush_storage` holds
+    /// `flush_lock` for writing and `dump_index_transaction` takes the same lock
+    /// for reading, which the guard is not re-entrant for. A separate call also
+    /// makes the two transactions independent, which they are.
+    pub async fn dump_unsealed_all(&self) -> usize {
+        let keys = self.tables_with_unsealed();
+        if keys.is_empty() {
+            return 0;
+        }
+        let dumped = self.dump_all_in_parallel(keys).await;
+        if dumped > 0 {
+            // One trim for the whole round: `mi_collect` walks every arena, so
+            // it belongs here rather than inside each dump.
+            crate::engine::reclaim::trim_allocator_async().await;
+        }
+        dumped
     }
 
     /// True when the log holds commits the newest checkpoint frame does not
@@ -13146,10 +13676,6 @@ impl Engine {
         cleanup_interval: std::time::Duration,
         compact_interval: std::time::Duration,
         optimize_interval: std::time::Duration,
-        // The staleness sweep's period (`[buffer] unsealed_reclaim_interval`).
-        // Zero disables that path; it is the fifth interval rather than a field
-        // read inside the loop so a test that passes four zeros stays inert.
-        reclaim_interval: std::time::Duration,
     ) {
         {
             let mut config = self.context.config.lock().unwrap();
@@ -13187,7 +13713,6 @@ impl Engine {
                 cleanup_interval,
                 compact_interval,
                 optimize_interval,
-                reclaim_interval,
             )
             .await
         });
@@ -13886,6 +14411,19 @@ fn flatten_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 /// `Or` over a full-text predicate is not: the index can only say which rows a
 /// term matches, and an `OR` with a plain predicate would need the union, not
 /// the intersection, of two different sources.
+/// A boxed future for [`Engine::disjunct_rows`].
+///
+/// The helper recurses through `AND` to intersect a disjunct's two sides, and a
+/// self-referential `async fn` cannot prove its own `Send` - naming the boxed
+/// form breaks the cycle (AGENTS.md §7.7/§7.9).
+type DisjunctFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<Option<std::collections::HashSet<u64>>>>
+            + Send
+            + 'a,
+    >,
+>;
+
 fn pure_fulltext(expr: &Expr) -> bool {
     match expr {
         Expr::FullText(..) => true,
@@ -13899,6 +14437,17 @@ fn pure_fulltext(expr: &Expr) -> bool {
 /// Used to project a filtered scan onto the columns its predicate names: a
 /// `WHERE id < 10` must not decode the embedding or the text column
 /// (`docs/SPANN_DESIGN.md` §12.5).
+/// Whether any column position `expr` names is the remap's "missing" marker.
+///
+/// [`crate::engine::state::remap_columns`] answers `usize::MAX` for a position
+/// the scan's projection does not carry. An index lookup on that position would
+/// silently read the wrong column, so the caller refuses instead.
+fn mentions_missing_column(expr: &Expr) -> bool {
+    let mut positions = Vec::new();
+    collect_columns(expr, &mut positions);
+    positions.contains(&usize::MAX)
+}
+
 fn collect_columns(expr: &Expr, out: &mut Vec<usize>) {
     match expr {
         Expr::Column(pos) => out.push(*pos),

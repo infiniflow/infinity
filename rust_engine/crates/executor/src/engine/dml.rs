@@ -183,7 +183,16 @@ impl Engine {
             // `Key::cmp` is the chunk's own order: u64 for integers and hashed
             // text, the float order for a FLOAT/DOUBLE column.
             entries.sort_by(|a, b| a.0.order(&b.0));
-            let next = self.next_index_chunk_id(&set, &index_id.to_string(), segment as u32);
+            // Atomic: a read-only derivation handed two writers one id, and the
+            // second then overwrote the first's chunk file.
+            let Ok(next) = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id,
+                segment as u32,
+            ) else {
+                continue;
+            };
             let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
             if std::fs::create_dir_all(&seg_dir).is_err() {
                 continue;
@@ -998,6 +1007,22 @@ impl Engine {
         let range_seq = move |k: usize| range.seq_at(k);
         let row_count = rows.len();
         let bottom_row_count = rows.len();
+        // The index pass runs **after** the bottom half, with no gate held, so
+        // it needs its own copy of what the hooks read: the raw rows (secondary,
+        // multi-vector, sparse, vector) and the rendered cells (full text).
+        // Cloned once here rather than re-read from the mirror afterwards: the
+        // cells are already rendered, and a block read would decode them again.
+        let index_cells = cells.clone();
+        let index_rows = rows.clone();
+        // The row ids as the index hooks number them; `range` itself moves into
+        // the closure below, so the mapping is copied out first.
+        let allocated_seq = {
+            let range = *allocated.lock().unwrap();
+            move |k: usize| range.seq_at(k)
+        };
+        // `prepared` belongs to the index pass now (it is only read there), so
+        // the closure no longer captures it.
+        let mut index_prepared = prepared_text.take();
         let bottom_rows = rows;
         let bottom_cells = cells;
         let gate_wait = std::time::Instant::now();
@@ -1025,81 +1050,6 @@ impl Engine {
                         (base as u64 & 0xffff_ffff) + bottom_row_count as u64,
                     );
                 }
-                // With no index of any kind in memory there is nothing to maintain;
-                // skipping the per-row hook avoids a catalog lookup + string render
-                // for every inserted row (the reference's insert path has the same
-                // guard).
-                if engine.table_has_memory_index(&bottom_table)
-                    || engine.has_index_declaration(&bottom_table)
-                {
-                    let index_table = bottom_table.clone();
-                    // The cells rendered once above are the index's input too: the
-                    // full-text hook tokenises them, the multi-value/sparse/vector
-                    // hooks parse their own column and the secondary hook decodes
-                    // only the columns it indexes.
-                    // The index work runs on **this table's** bottom worker: every
-                    // index has its own lock and two tables share none, so a
-                    // directory with a hundred thousand tables keeps its index
-                    // updates in parallel instead of queueing behind one appender
-                    // thread (the reference's `MemIndexAppender` is a single
-                    // thread, which is the one structural deviation here).
-                    let schema = engine.table_schema(&index_table).unwrap_or_default();
-                    // One batch: the full-text terms of the whole append are
-                    // tokenised without the column lock and inserted under it once.
-                    let batch: Vec<(usize, &[String])> = (0..bottom_row_count)
-                        .map(|k| (range_seq(k), bottom_cells[k].as_slice()))
-                        .collect();
-                    // A `NULL` must reach a secondary index as `Value::Null`
-                    // (`value_to_tail_keys` skips it). The batch form converts the
-                    // indexed column of each row only: converting the whole row
-                    // copied every vector as text (23% of an insert for an index on
-                    // `num`).
-                    engine.update_secondary_indexes_batch_rows(
-                        &index_table,
-                        &bottom_rows,
-                        &schema,
-                        range_seq,
-                    );
-                    // The row ids are known now: point the pre-tokenised batch at
-                    // the allocated range. A column that gained an index after the
-                    // batch was tokenised is not covered and is tokenised here.
-                    if let Some(prepared) = prepared_text.as_mut() {
-                        prepared.set_seqs((0..bottom_row_count).map(range_seq).collect());
-                    }
-                    engine
-                        .update_text_indexes_batch_async(
-                            &index_table,
-                            &batch,
-                            &schema,
-                            prepared_text.as_mut(),
-                        )
-                        .await;
-                    engine.note_hnsw_insert_batch(&index_table, &batch).await;
-                    let has_ivf = {
-                        let tkey = engine.table_key(&index_table);
-                        engine
-                            .tables
-                            .lock()
-                            .unwrap()
-                            .get(&tkey)
-                            .is_some_and(|e| !e.ivf_mem.is_empty())
-                    };
-                    if has_ivf {
-                        for (seq, texts) in &batch {
-                            engine.note_ivf_insert(&index_table, *seq as u64, texts);
-                        }
-                    }
-                    // C++ `AppendMemIndex`: a segment that reached
-                    // `mem_index_capacity` rows is dumped right after the batch.
-                    engine.dump_hnsw_over_capacity(&index_table).await;
-                    engine
-                        .dump_sparse_and_multivector_over_capacity(&index_table)
-                        .await;
-                    engine.dump_secondary_over_capacity_blocking(&index_table);
-                }
-                // Fold this batch's index growth into the engine-wide total (plan
-                // 4.2): one table's delta, not a scan of every table.
-                engine.refresh_memindex_charge(&bottom_table);
                 engine.bump_writes(&bottom_table);
                 engine.note_live_rows(&bottom_table, bottom_row_count as isize);
                 // No row key for the multi-value/tensor tables either: their WAL
@@ -1127,6 +1077,27 @@ impl Engine {
             })
         })
         .await?;
+        // The bottom half released the table's gate with that call. The index
+        // work runs here, under the table's **builder gate**, so exactly one
+        // append per table is inside the index code at a time and the batches
+        // apply in commit order; still inside the statement, so this insert's
+        // rows are in the indexes before the client sees the result.
+        {
+            let gate = {
+                let mut gates = self.context.index_builder_gates.lock().unwrap();
+                std::sync::Arc::clone(gates.entry(self.table_key(table)).or_default())
+            };
+            let _turn = gate.lock().await;
+            self.apply_index_batch(
+                table,
+                &index_rows,
+                &index_cells,
+                row_count,
+                &|k: usize| allocated_seq(k),
+                &mut index_prepared,
+            )
+            .await;
+        }
         // Give the allocator's per-batch scratch back to the OS. Trimming on
         // every batch walks the whole heap; once every few batches is enough
         // to keep RSS flat and avoids adding milliseconds to each commit.
@@ -2015,6 +1986,92 @@ impl Engine {
         }
     }
 
+    /// Makes sure every multi-vector and sparse index of `table` has a memory
+    /// entry, loading the one that is missing from its chunks and the blocks.
+    ///
+    /// The write hooks only feed indexes they find registered; an absent one is
+    /// skipped in silence, because "no index" and "not loaded yet" look the
+    /// same to them. That silence is correct for a column with no index and
+    /// wrong for one whose cache went away: a compaction clears both registries
+    /// (`admin.rs`, before it renumbers), and a load that could not decode a
+    /// column leaves none to begin with.
+    ///
+    /// Both loaders are the same `blocks - chunks` walk the open path uses, so
+    /// calling one here costs the gap and not the table, and an index already
+    /// registered is returned as it stands.
+    async fn ensure_multivector_and_sparse_caches(&self, table: &str) {
+        let tkey = self.table_key(table);
+        let (mv_missing, sparse_missing) = {
+            let tables = self.tables.lock().unwrap();
+            let entry = tables.get(&tkey);
+            let mv = entry.is_none_or(|e| e.mv.is_empty());
+            let sparse = entry.is_none_or(|e| e.sparse.is_empty());
+            (mv, sparse)
+        };
+        if mv_missing {
+            let Ok(indexes) = self
+                .storage
+                .catalog
+                .indexes_of_table(&self.qualified_table(table))
+            else {
+                return;
+            };
+            let Ok(schema) = self.table_schema(table) else {
+                return;
+            };
+            for im in indexes
+                .iter()
+                .filter(|im| is_multivector_kind(&im.index_type))
+            {
+                let Some(ci) = schema.iter().position(|c| c == &im.column) else {
+                    continue;
+                };
+                let Some(dims) = self
+                    .column_types(table)
+                    .ok()
+                    .and_then(|types| types.get(ci).and_then(|t| crate::type_dim(t)))
+                else {
+                    continue;
+                };
+                if dims == 0 {
+                    continue;
+                }
+                let _ = self
+                    .multivector_index_by_id(table, &im.column, im.id, dims)
+                    .await;
+            }
+        }
+        if sparse_missing {
+            let Ok(indexes) = self
+                .storage
+                .catalog
+                .indexes_of_table(&self.qualified_table(table))
+            else {
+                return;
+            };
+            let Ok(schema) = self.table_schema(table) else {
+                return;
+            };
+            for im in indexes.iter().filter(|im| {
+                im.index_type.eq_ignore_ascii_case("BMP")
+                    || im.index_type.eq_ignore_ascii_case("SPARSE")
+            }) {
+                let Some(ci) = schema.iter().position(|c| c == &im.column) else {
+                    continue;
+                };
+                let Some(width) = self
+                    .column_types(table)
+                    .ok()
+                    .and_then(|types| types.get(ci).cloned())
+                    .map(|ty| sparse_idx_width(&ty))
+                else {
+                    continue;
+                };
+                let _ = self.sparse_index_by_id(table, &im.column, im.id, width);
+            }
+        }
+    }
+
     /// `index id -> column` for the table's indexes, resolved from the catalog.
     ///
     /// The in-memory registries are keyed by index id, so a hook that walks one
@@ -2360,6 +2417,126 @@ impl Engine {
         })
     }
 
+    /// Maintains every index of `table` for one appended batch, with **no bottom
+    /// gate held**.
+    ///
+    /// A commit's bottom half only publishes the rows; this pass keeps the
+    /// indexes. It has to run outside the bottom: several of its steps reach for
+    /// `flush_lock` or a checkpoint's seal, and a checkpoint holds those while
+    /// it waits for a table's bottom gate - running them inside the bottom is
+    /// the cycle that left every writer of one table idle for a whole stall
+    /// budget (`holder=commit bottom`, `waiter=checkpoint`).
+    ///
+    /// **One builder per table.** Callers go through `schedule_index_batch`,
+    /// which gives each table its own queue and a single drainer: two appends of
+    /// one table apply in commit order, and a batch whose rows an overtaking
+    /// build already covers is skipped rather than written twice.
+    async fn apply_index_batch(
+        &self,
+        table: &str,
+        rows: &[Vec<Literal>],
+        cells: &[Vec<String>],
+        batch_len: usize,
+        range_seq: &impl Fn(usize) -> usize,
+        prepared: &mut Option<PreparedText>,
+    ) {
+        // With no index of any kind in memory there is nothing to maintain;
+        // skipping the per-row hook avoids a catalog lookup + string render
+        // for every inserted row (the reference's insert path has the same
+        // guard).
+        if self.table_has_memory_index(table) || self.has_index_declaration(table) {
+            let index_table = table;
+            // **Already in the memory indexes.** A build fills the delta between
+            // what the blocks hold and what the chunks cover, then records the
+            // table's **unsealed segment** end (`TableEntry::built_up_to`) - the
+            // one segment an `APPEND`/`UPDATE` is filling, which is not
+            // necessarily the table's highest-numbered one. So this batch needs
+            // its own index entries only when its last row is **above** that
+            // watermark; at or below it every index already holds the row, and
+            // feeding it again would double the postings, the coverage count and
+            // the ranking.
+            //
+            // Index-kind neutral: both sides are facts about row ids, not about
+            // an index's own state. One comparison, no index lock, so a writer
+            // never queues behind a build or a query.
+            if batch_len > 0 {
+                let last = range_seq(batch_len - 1) as u64;
+                let built_up_to = self
+                    .tables
+                    .lock()
+                    .unwrap()
+                    .get(&self.table_key(index_table))
+                    .map_or(0, |entry| entry.built_up_to);
+                if built_up_to != 0 && last <= built_up_to {
+                    self.refresh_memindex_charge(table);
+                    return;
+                }
+            }
+            // The cells rendered once above are the index's input too: the
+            // full-text hook tokenises them, the multi-value/sparse/vector
+            // hooks parse their own column and the secondary hook decodes
+            // only the columns it indexes.
+            // The index work runs on **this table's** bottom worker: every
+            // index has its own lock and two tables share none, so a
+            // directory with a hundred thousand tables keeps its index
+            // updates in parallel instead of queueing behind one appender
+            // thread (the reference's `MemIndexAppender` is a single
+            // thread, which is the one structural deviation here).
+            let schema = self.table_schema(index_table).unwrap_or_default();
+            // One batch: the full-text terms of the whole append are
+            // tokenised without the column lock and inserted under it once.
+            let batch: Vec<(usize, &[String])> = (0..batch_len)
+                .map(|k| (range_seq(k), cells[k].as_slice()))
+                .collect();
+            // A `NULL` must reach a secondary index as `Value::Null`
+            // (`value_to_tail_keys` skips it). The batch form converts the
+            // indexed column of each row only: converting the whole row
+            // copied every vector as text (23% of an insert for an index on
+            // `num`).
+            self.update_secondary_indexes_batch_rows(index_table, rows, &schema, range_seq);
+            // The row ids are known now: point the pre-tokenised batch at
+            // the allocated range. A column that gained an index after the
+            // batch was tokenised is not covered and is tokenised here.
+            if let Some(prepared) = prepared.as_mut() {
+                prepared.set_seqs((0..batch_len).map(range_seq).collect());
+            }
+            self.update_text_indexes_batch_async(index_table, &batch, &schema, prepared.as_mut())
+                .await;
+            self.note_hnsw_insert_batch(index_table, &batch).await;
+            let has_ivf = {
+                let tkey = self.table_key(index_table);
+                self.tables
+                    .lock()
+                    .unwrap()
+                    .get(&tkey)
+                    .is_some_and(|e| !e.ivf_mem.is_empty())
+            };
+            if has_ivf {
+                for (seq, texts) in &batch {
+                    self.note_ivf_insert(index_table, *seq as u64, texts);
+                }
+            }
+            // C++ `AppendMemIndex`: a segment that reached
+            // `mem_index_capacity` rows is dumped right after the batch.
+            self.dump_hnsw_over_capacity(index_table).await;
+            self.dump_sparse_and_multivector_over_capacity(index_table)
+                .await;
+            self.dump_secondary_over_capacity_blocking(index_table);
+        }
+        // This batch's index growth, folded into the engine-wide total (plan
+        // 4.2): one table's delta, not a scan of every table. It belongs here,
+        // after the hooks above, because those are what change the tails it
+        // sums.
+        self.refresh_memindex_charge(table);
+    }
+
+    /// Builds the full-text indexes a write found uncached, now that its bottom
+    /// half has released the table's gate.
+    ///
+    /// Called by the write statement itself, before it returns, so a client
+    /// never sees a committed row that its index does not hold. Idempotent: a
+    /// concurrent statement that queued the same index waits on the same build
+    /// lock and takes the cached result.
     /// Keeps existing inverted indexes in step with a batch of inserted or
     /// rewritten rows.
     ///
@@ -2400,6 +2577,16 @@ impl Engine {
         // The multi-vector and sparse indexes share this DML hook: it is the one
         // place every write path (SQL INSERT/UPDATE, COPY, Thrift insert) goes
         // through.
+        //
+        // The hooks feed **cached** indexes only: one that is not registered is
+        // skipped in silence. A cache goes away for reasons that say nothing
+        // about the rows - a compaction renumbers and clears it, a load that
+        // could not decode a column leaves none - so the builder fills it from
+        // the blocks first (the same `blocks - chunks` gap the open walk fills)
+        // and the batch then lands on top. Without this a write after a
+        // compaction left those rows in neither the tail nor a chunk, and only a
+        // later rebuild from the blocks could find them.
+        self.ensure_multivector_and_sparse_caches(table).await;
         self.update_multivector_indexes_batch(table, rows, schema);
         self.update_sparse_indexes_batch(table, rows, schema);
         let tkey = self.table_key(table);
@@ -2445,6 +2632,11 @@ impl Engine {
                     .filter(|id| !indexes.iter().any(|(has, _, _)| has == id))
                     .collect();
                 for id in pending {
+                    // The build runs here, with **no bottom gate held**: the
+                    // caller is `apply_index_batch`, which a write runs after its
+                    // bottom half released the gate. That is what keeps this from
+                    // waiting on a checkpoint's seal while the checkpoint waits
+                    // for that gate.
                     let Ok((shared, _)) = self
                         .text_index_with_tokenizer_of_id(table, id, &column, tokenizer.clone())
                         .await
@@ -2453,6 +2645,22 @@ impl Engine {
                     };
                     indexes.push((id, column.clone(), shared));
                 }
+            }
+        }
+        // A build that went first (the table's builder gate serialises them)
+        // already read every committed row, so an index that now holds this
+        // batch's **last** row must not take the batch again - every posting
+        // would count twice. The last row decides it: ids are never reused and
+        // a build reads in id order, so covering it covers the whole batch.
+        if let Some(last) = rows.last().map(|(seq, _)| *seq as u64) {
+            indexes.retain(|(_, _, shared)| match shared.try_read() {
+                Ok(index) => !index.covers_rows(&[last]),
+                // Locked by a seal or a query: keep it, the write is cheap and
+                // skipping a real batch would lose its postings.
+                Err(_) => true,
+            });
+            if indexes.is_empty() {
+                return;
             }
         }
         // One task per index, joined here. The indices touch disjoint state -
@@ -2735,7 +2943,18 @@ impl Engine {
                     // chunk list between the two would not see the chunk,
                     // re-index its rows and write the same
                     // `ft_{base_row_id}` name (`Engine::with_text_dir_gate`).
-                    Self::with_text_dir_gate(&shared, async {
+                    //
+                    // **Non-blocking.** The gate is also held by a full-column
+                    // rebuild (a `MATCH` on an uncached index holds it for the
+                    // whole re-index) and by an optimize merge, which is O(the
+                    // chunk set). Waiting here put an ordinary INSERT behind
+                    // one of those for a whole statement - measured: three
+                    // writers idle 466 s while the readers and the checkpoint
+                    // kept working, every thread computing, so it looked like a
+                    // deadlock and was not. A skipped seal is harmless: the
+                    // tail stays in memory, readers merge it, and the next
+                    // write or checkpoint seals the same rows.
+                    if let Some(_serial) = Self::try_text_dir_gate(&shared).await {
                         crate::engine::state::seal_text_index_gated(&shared).await;
                         // Only this index's own chunks. The recorder is reached
                         // under this index's gate, but a column-wide record
@@ -2745,8 +2964,7 @@ impl Engine {
                         // rebuilt from a catalog missing a finished chunk.
                         self.record_sealed_text_chunks_of_at(table, index_id, None)
                             .await;
-                    })
-                    .await;
+                    }
                 }
                 drop(ticket);
             }
@@ -3381,19 +3599,6 @@ impl Engine {
             .store(dirty_bytes.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
-    /// Sets `[buffer] unsealed_memory_quota` (bytes).
-    ///
-    /// This is the budget for **everything not yet on disk**: the append buffer
-    /// plus every in-memory index tail. Crossing it drives two things that run
-    /// the same drain - the write path's quota check and the periodic loop - so
-    /// the two can never disagree about what "over" means. `0` turns the whole
-    /// mechanism off.
-    pub fn set_unsealed_memory_quota(&self, bytes: u64) {
-        self.context
-            .unsealed_memory_quota
-            .store(bytes, std::sync::atomic::Ordering::Relaxed);
-    }
-
     /// Sets `[storage] mem_index_capacity` (rows). The reference dumps an
     /// in-memory index as soon as it holds this many rows; `0` disables the
     /// row trigger.
@@ -3401,68 +3606,6 @@ impl Engine {
         self.context
             .memindex_capacity
             .store(rows, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Sets `[buffer] unsealed_reclaim_interval` (seconds): how often the
-    /// staleness sweep runs. `0` disables that path.
-    pub fn set_unsealed_reclaim_interval(&self, secs: u64) {
-        self.context.unsealed_reclaim_interval.store(
-            secs.saturating_mul(1000),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-
-    /// Sets `[buffer] unsealed_max_tables_per_round`. `0` means unlimited.
-    pub fn set_unsealed_max_tables_per_round(&self, tables: usize) {
-        self.context
-            .unsealed_max_tables_per_round
-            .store(tables, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Sets `[buffer] unsealed_max_tail_age` (seconds): how long a table's
-    /// unsealed rows may sit before a round dumps them regardless of the
-    /// ledger. `0` disables the age trigger.
-    ///
-    /// This is the bound that caps the **gap a restart has to rebuild**, not
-    /// the memory a process holds - the quota already does the latter, and a
-    /// lightly written table never crosses it (`docs/checkpoint.md` R2).
-    pub fn set_unsealed_max_tail_age(&self, secs: u64) {
-        self.context.unsealed_max_tail_age_ms.store(
-            secs.saturating_mul(1000),
-            std::sync::atomic::Ordering::Relaxed,
-        );
-    }
-
-    /// `[buffer] unsealed_max_tail_age` in milliseconds; `0` means no age bound.
-    pub fn unsealed_max_tail_age_ms(&self) -> u64 {
-        self.context
-            .unsealed_max_tail_age_ms
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// Sets `[buffer] recovery_budget` (milliseconds): how long the open path
-    /// may spend filling index gaps. `0` means no bound, which is the default
-    /// because a desktop opens once and would rather pay it now.
-    pub fn set_recovery_budget_ms(&self, millis: u64) {
-        self.context
-            .recovery_budget_ms
-            .store(millis, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// `[buffer] recovery_budget` in milliseconds; `0` means no bound.
-    pub fn recovery_budget_ms(&self) -> u64 {
-        self.context
-            .recovery_budget_ms
-            .load(std::sync::atomic::Ordering::Relaxed)
-    }
-
-    /// `[buffer] unsealed_reclaim_interval` in milliseconds, read back by the
-    /// CLI so an absent key falls through to the engine default instead of
-    /// becoming `0` (which would disable the sweep).
-    pub fn unsealed_reclaim_interval_ms(&self) -> u64 {
-        self.context
-            .unsealed_reclaim_interval
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `SET VARIABLE <name> <value>` at `scope`.
@@ -3529,27 +3672,21 @@ impl Engine {
     }
 
     /// Accounts `count` rows about to be inserted into `table` against each
-    /// HNSW memory index, and raises the reclaim flag when that crosses the
-    /// budget.
+    /// HNSW memory index.
     ///
     /// The reference dumps an index when its tracer reports the memory limit
     /// (`MemIndexTracer::IncreaseMemoryUsage`), and this port used to do the
     /// same inline. It no longer does: a dump here is a chunk write plus an
     /// index catalog scan **on the statement's latency**, and it can take
-    /// another table's bottom gate while this one holds its own. The decided
-    /// shape is one drain, on the trigger loop's tick (`reclaim_unsealed_memory`), so
-    /// the write path only keeps the charge current and raises
-    /// [`Context::unsealed_reclaim_requested`].
+    /// another table's bottom gate while this one holds its own. Whether to
+    /// reclaim is `reclaim_memory`'s decision, taken from the process's
+    /// watermarks on the tick; the write path only keeps the charge current.
     ///
     /// The separate **row-capacity** bound (`dump_hnsw_over_capacity`) is
     /// untouched: it is a different question - how many rows one in-memory
     /// graph may hold - and it is what keeps a long import's footprint flat.
     pub(crate) fn note_index_insert(&self, table: &str, count: usize) {
-        let quota = self
-            .context
-            .unsealed_memory_quota
-            .load(std::sync::atomic::Ordering::Relaxed) as usize;
-        if quota == 0 || count == 0 {
+        if count == 0 {
             return;
         }
         let Ok(schema) = self.table_schema(table) else {
@@ -3582,13 +3719,10 @@ impl Engine {
                 *entry.index_pending_bytes.entry(im.id).or_insert(0) += bytes;
             }
         }
-        // One atomic read after the charge update, not per index: the scan's
-        // own check is authoritative, this only has to wake it up.
-        if (self.budget_bytes() as u64) > self.reclaim_target() {
-            self.context
-                .unsealed_reclaim_requested
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+        // The charge is all this records. Whether it warrants a reclaim pass is
+        // `admit_statement`'s and `reclaim_memory`'s decision, taken from the
+        // process's watermarks (`admit` on the cached verdict, the tick on a
+        // live one) - this hook does not request a drain.
     }
 }
 

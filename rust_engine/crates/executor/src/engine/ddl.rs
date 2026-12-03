@@ -416,6 +416,9 @@ impl Engine {
             }
             for id in &text_ids {
                 entry.text_built.remove(id);
+                // The watermark is a promise about *every* index of the table;
+                // it cannot stand once one of them is gone.
+                entry.built_up_to = 0;
             }
             let texts: Vec<SharedTextIndex> = text_ids
                 .iter()
