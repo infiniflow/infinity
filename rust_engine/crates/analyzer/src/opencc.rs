@@ -120,10 +120,7 @@ impl OpenCcDict {
             if index == word as usize {
                 let start = *self.lexicon_index.get(first)? as usize;
                 let candidate = self.lexicon.get(start..)?;
-                let len = candidate
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(candidate.len());
+                let len = candidate.iter().position(|&c| c == 0)?;
                 return Some(&candidate[..len]);
             }
             first = end + 1;
