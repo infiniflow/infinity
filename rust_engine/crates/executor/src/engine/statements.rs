@@ -10073,17 +10073,22 @@ impl Engine {
                         });
                         continue;
                     }
-                    let term = toks[0].clone();
-                    let cursor = text.term_stream(&term);
-                    if cursor.df() == 0 {
-                        continue;
+                    // One cursor per token: a bare word the analyzer splits
+                    // (`e-mail`) is an `OR` of its tokens in the reference
+                    // (`SearchDriver::AnalyzeAndBuildQueryNode`). A token this
+                    // column lacks still gets its cursor: `BlockMaxWandIterator`
+                    // drops the empty stream but keeps its position, and the
+                    // position is what names the token in every column when
+                    // `operator=and` counts the matched tokens.
+                    for term in toks {
+                        let cursor = text.term_stream(term);
+                        wand_units.push(WandUnit {
+                            stream: WandStream::Term(cursor),
+                            weight,
+                            idf: idf_of(term),
+                            delta: None,
+                        });
                     }
-                    wand_units.push(WandUnit {
-                        stream: WandStream::Term(cursor),
-                        weight,
-                        idf: idf_of(&term),
-                        delta: None,
-                    });
                 }
                 fields.push(WandField {
                     n_docs: text.total_docs(),
@@ -10096,12 +10101,30 @@ impl Engine {
             } else {
                 wand::WandMode::Bm25
             };
+            // Under `operator=and` the reference ANDs every analysed term, so
+            // each token cursor of a bare word is a required clause. A quoted
+            // phrase is one cursor here, so it counts once; `similarity=boolean`
+            // gives a phrase one cursor per token, so there each token counts.
+            let wand_min_should = if require_all {
+                units
+                    .iter()
+                    .map(|(phrase, toks, _, _)| {
+                        if *phrase && toks.len() > 1 && !boolean {
+                            1
+                        } else {
+                            toks.len()
+                        }
+                    })
+                    .sum()
+            } else {
+                min_should
+            };
             let mut iterator = wand::BlockMaxWandIterator::new(
                 fields,
                 topn.max(1),
                 &dead,
                 delta_term as f32,
-                min_should,
+                wand_min_should,
                 mode,
             );
             if let Some(filter) = filter.as_ref() {
