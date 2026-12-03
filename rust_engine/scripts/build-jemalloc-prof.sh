@@ -16,7 +16,12 @@
 # then builds.
 #
 # Usage:
-#   scripts/build-jemalloc-prof.sh [--release] [-- <extra cargo args>]
+#   scripts/build-jemalloc-prof.sh [--release | --profile <name>] [extra cargo args]
+#
+# `--profile profiling` is the one that produces `file:line` in `jeprof`: the
+# `profiling` profile sets `debug = 1` and keeps the symbols (see the workspace
+# Cargo.toml), while `--release` has `.symtab` only, so a heap profile resolves
+# to function names with `cgu:?` instead of a source line.
 #
 # The binary lands in target/<profile>/infinity. Run it with the profiler on.
 # The variable is `_RJEM_MALLOC_CONF`, not `MALLOC_CONF`: the sys crate builds
@@ -24,12 +29,12 @@
 # `_RJEM_` + the usual name. Measured - `MALLOC_CONF` is accepted and ignored,
 # and `opt.prof` stays 0.
 #
-#   _RJEM_MALLOC_CONF="prof:true,prof_active:true,lg_prof_sample:19,prof_prefix:/tmp/heap" \
-#     target/release/infinity -f conf/infinity_conf.toml
+#   _RJEM_MALLOC_CONF="prof:true,prof_active:true,lg_prof_sample:19,prof_prefix:$PWD/.scratch/heap" \
+#     target/profiling/infinity -f conf/infinity_conf.toml
 #
 # `kill -USR2 <pid>` writes a snapshot while the server runs, and
-# `jeprof --show_bytes --base a.heap b.heap <binary>` shows what grew between
-# two of them (see crates/alloc-jemalloc/src/lib.rs for the full recipe).
+# `jeprof --show_bytes --lines --base a.heap b.heap <binary>` shows what grew
+# between two of them (see crates/alloc-jemalloc/src/lib.rs for the full recipe).
 set -euo pipefail
 
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -37,13 +42,23 @@ root="$(dirname "$here")"
 cd "$root"
 
 profile_flag=""
+profile_name="release"
 cargo_extra=()
-for arg in "$@"; do
-  case "$arg" in
-    --release) profile_flag="--release" ;;
-    *) cargo_extra+=("$arg") ;;
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --release) profile_flag="--release"; profile_name="release"; shift ;;
+    # `--profile <name>` is two arguments, so it has to be consumed as a pair -
+    # passing the bare `--profile` through to cargo makes it read the *next*
+    # argument as its value and silently build the wrong thing.
+    --profile) profile_flag="--profile $2"; profile_name="$2"; shift 2 ;;
+    *) cargo_extra+=("$1"); shift ;;
   esac
 done
+# `--release` and `--profile <name>` are the same cargo flag spelled two ways;
+# the binary path below depends on which one was given.
+if [ -z "$profile_flag" ]; then
+  profile_name="debug"
+fi
 
 # Build once with the flag `--keep-going` off: the first attempt is expected to
 # fail at the link, and all it has to do is make cargo unpack and configure
@@ -73,7 +88,6 @@ echo "== building"
 cargo build -p cli --bin infinity --no-default-features --features jemalloc-prof \
   $profile_flag "${cargo_extra[@]}"
 
-bin="target/debug/infinity"
-[ -n "$profile_flag" ] && bin="target/release/infinity"
+bin="target/$profile_name/infinity"
 echo "== built $bin"
-echo "   run it with: _RJEM_MALLOC_CONF=\"prof:true,prof_active:true,prof_prefix:/tmp/heap,lg_prof_sample:19\" $bin -f conf/infinity_conf.toml"
+echo "   run it with: _RJEM_MALLOC_CONF=\"prof:true,prof_active:true,prof_prefix:$PWD/.scratch/heap,lg_prof_sample:19\" $bin -f conf/infinity_conf.toml"
