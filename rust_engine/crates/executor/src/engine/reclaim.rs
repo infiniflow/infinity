@@ -103,7 +103,11 @@ pub(crate) struct TableStat {
     /// Buffered rows plus index tails: what a dump of this table releases, and
     /// the size the ordering ranks on. Cached index bytes only affect *ordering*,
     /// never the decision to dump.
-    pub(crate) unsealed: u64,
+    ///
+    /// The per-table term of the engine-wide `unsealed_bytes` the plan reports,
+    /// and the same number `TableEntry::unsealed_bytes()` names - hence the same
+    /// name, rather than `unsealed` here and `ledger` there for one quantity.
+    pub(crate) unsealed_bytes: u64,
     /// **Resident** bytes of this table's file mappings - the part of `RssFile`
     /// it owns.
     ///
@@ -212,7 +216,7 @@ impl Engine {
         // rows are still in memory, so leaving them out would let a failing table
         // satisfy the watermark on behalf of the whole engine and stop the round
         // while healthy tables still held their tails.
-        let mut remaining: u64 = all.iter().map(|stat| stat.unsealed).sum();
+        let mut remaining: u64 = all.iter().map(|stat| stat.unsealed_bytes).sum();
         let mut stats: Vec<TableStat> = all
             .into_iter()
             .filter(|stat| self.reclaim_candidate_eligible(stat))
@@ -220,7 +224,11 @@ impl Engine {
         if stats.is_empty() {
             return Vec::new();
         }
-        stats.sort_by(|a, b| b.unsealed.cmp(&a.unsealed).then_with(|| a.key.cmp(&b.key)));
+        stats.sort_by(|a, b| {
+            b.unsealed_bytes
+                .cmp(&a.unsealed_bytes)
+                .then_with(|| a.key.cmp(&b.key))
+        });
         self.log_reclaim_plan(&stats);
 
         let low = self.memory_low();
@@ -239,7 +247,7 @@ impl Engine {
             if remaining <= low {
                 break;
             }
-            remaining = remaining.saturating_sub(stat.unsealed);
+            remaining = remaining.saturating_sub(stat.unsealed_bytes);
             chosen.push(stat.key);
         }
         chosen
@@ -377,7 +385,13 @@ impl Engine {
     /// cannot say which table paid.
     fn log_reclaim_plan(&self, stats: &[TableStat]) {
         let before = crate::engine::state::process_rss_split();
-        let planned: u64 = stats.iter().map(|s| s.unsealed).sum();
+        // **The ledger has one name.** It used to be `unsealed` on a table,
+        // `total_bytes` as the round's sum and `ledger` in the breakdown - three
+        // spellings of one quantity, which read as three different figures and
+        // made a reader check every one before trusting the comparison against
+        // `low_watermark`. `row_buffer` + `index_tails` is its **decomposition**,
+        // not a second measurement, so only the parts are reported.
+        let unsealed_bytes: u64 = stats.iter().map(|s| s.unsealed_bytes).sum();
         let resident_total: u64 = stats.iter().map(|s| s.mapped_resident).sum();
         let extent_total: u64 = stats.iter().map(|s| s.mapped_extent).sum();
         // **One record per round.** The per-table list used to be a line each,
@@ -398,7 +412,7 @@ impl Engine {
             // the address space it covers (what unmapping gives back).
             table_rows.push(common::log::json_object(&[
                 ("table", &common::log::json_string(&stat.key)),
-                ("unsealed", &stat.unsealed.to_string()),
+                ("unsealed_bytes", &stat.unsealed_bytes.to_string()),
                 ("mapped_resident", &stat.mapped_resident.to_string()),
                 ("mapped_extent", &stat.mapped_extent.to_string()),
             ]));
@@ -407,21 +421,22 @@ impl Engine {
         common::log_info!(
             "reclaim plan: {} table(s) hold unsealed data, total={}; now {}",
             stats.len(),
-            human_bytes(planned),
+            human_bytes(unsealed_bytes),
             before;
             tables = common::log::FieldValue::raw(&tables_json),
             tables_total = stats.len() as u64,
             tables_shown = table_rows.len() as u64,
-            total_bytes = planned,
+            unsealed_bytes = unsealed_bytes,
             mapped_resident = resident_total,
             mapped_extent = extent_total,
             low_watermark = self.memory_low(),
             vm_rss = before.vm_rss,
             rss_anon = before.rss_anon,
             rss_file = before.rss_file,
+            // The ledger's decomposition. Together they sum to `unsealed_bytes`;
+            // neither is a separate measurement of it.
             row_buffer = self.row_buffer_bytes(),
             index_tails = self.memindex_bytes() as u64,
-            ledger = self.budget_bytes() as u64,
             decoded_blocks = self.decoded_block_bytes(),
             decoded_chunks = self.decoded_chunk_bytes(),
             decoded_ivf = self.decoded_ivf_bytes(),
@@ -485,7 +500,7 @@ impl Engine {
                     .unwrap_or(0);
                 Some(TableStat {
                     key: key.clone(),
-                    unsealed: (entry.unsealed_bytes() + memindex) as u64,
+                    unsealed_bytes: (entry.unsealed_bytes() + memindex) as u64,
                     mapped_resident: resident,
                     mapped_extent: extent,
                     last_attempt_ts: entry.last_attempt_ts,

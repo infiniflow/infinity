@@ -21115,7 +21115,7 @@ mod tests {
         let ledger: u64 = e
             .unsealed_table_stats()
             .iter()
-            .map(|stat| stat.unsealed)
+            .map(|stat| stat.unsealed_bytes)
             .sum();
         assert!(
             ledger <= e.memory_low(),
@@ -21751,7 +21751,7 @@ mod tests {
         let total: u64 = e
             .unsealed_table_stats()
             .iter()
-            .map(|stat| stat.unsealed)
+            .map(|stat| stat.unsealed_bytes)
             .sum();
         e.set_memory_limit(total); // low = 70% of it, strictly under total
         assert!(e.memory_low() < total, "the watermark is below the ledger");

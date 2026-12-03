@@ -3662,20 +3662,6 @@ impl Engine {
         total + charged
     }
 
-    /// The engine-wide figure the quota compares against: the in-memory indexes
-    /// **plus** the rows still in the append buffers.
-    ///
-    /// [`Self::memindex_bytes`] stays the index total - it is what the dumps
-    /// report and what the existing accounting checks expect - and the rows are
-    /// added here, where the budget is decided.
-    pub(crate) fn budget_bytes(&self) -> usize {
-        let unsealed: usize = {
-            let tables = self.tables.lock().unwrap();
-            tables.values().map(|entry| entry.unsealed_bytes()).sum()
-        };
-        self.memindex_bytes() + unsealed
-    }
-
     /// Moves the process-wide total by `table`'s change and remembers the new
     /// charge on the table. Call it after anything that grows or shrinks this
     /// table's memory indexes.
@@ -3738,13 +3724,11 @@ impl Engine {
         }
     }
 
-    /// The engine-wide total: one atomic load. It is what the quota compares
-    /// against, and it never takes the table lock or an index lock.
     /// Bytes the append buffers hold across every table.
     ///
-    /// The row half of the unsealed ledger (`budget_bytes` adds the index tails
-    /// to it). Reported separately so a reclaim plan can say which of the two
-    /// it is looking at: a dump moves both, but only the buffers hold decoded
+    /// The row half of the unsealed ledger - `memindex_bytes` is the other half,
+    /// and a reclaim plan reports both so it can say which of the two it is
+    /// looking at: a dump moves both, but only the buffers hold decoded
     /// `Value`s, which is the expensive shape.
     pub(crate) fn row_buffer_bytes(&self) -> u64 {
         let tables = self.tables.lock().unwrap();
@@ -3802,6 +3786,8 @@ impl Engine {
             .sum()
     }
 
+    /// The engine-wide index-tail total: one atomic load. It is what the quota
+    /// compares against, and it never takes the table lock or an index lock.
     pub(crate) fn memindex_bytes(&self) -> usize {
         self.context
             .memindex_total
