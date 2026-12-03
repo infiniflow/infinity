@@ -2670,12 +2670,20 @@ impl Engine {
         self.sync_unsealed_mark(&table, meta);
     }
 
-    /// Sets one index's unsealed mark to what the index actually holds.
+    /// Sets one index's unsealed mark to what the index actually holds, and
+    /// returns what the probe saw.
     ///
     /// Called from the dump path only (after a seal), where the index's own
     /// locks are already part of the operation; the per-tick candidate scan
-    /// never calls this.
-    pub(crate) fn sync_unsealed_mark(&self, table: &str, meta: &IndexMeta) {
+    /// never calls this. `dump_table` calls it once per index as well, because
+    /// `dump_index_transaction` skips its seal when the tail is already empty -
+    /// and that skip is the case where the mark most needs clearing.
+    ///
+    /// The return value is what lets a caller tell "this index really is empty
+    /// now" (`Empty`) from "the probe could not look" (`Unknown`). A caller
+    /// that treats the two alike would stop retrying a tail a query was merely
+    /// holding.
+    pub(crate) fn sync_unsealed_mark(&self, table: &str, meta: &IndexMeta) -> TailState {
         let holds = self.index_has_memory_tail(table, meta);
         let key = self.table_key(table);
         if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
@@ -2701,6 +2709,7 @@ impl Engine {
                 TailState::Unknown => {}
             }
         }
+        holds
     }
 
     /// Drops one multi-vector index's cached instance so the next query
@@ -2750,14 +2759,25 @@ impl Engine {
         let key = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
         if let Some(e) = tables.get_mut(&key) {
+            // Which segments this index held **before** the retain below drops
+            // the ones that reached a chunk. The charge is per index, so it may
+            // only go to zero once every segment that had rows is in a chunk -
+            // and after the retain the sealed ones are gone, so asking then
+            // would always answer "none left" and zero the charge while an
+            // unsealed graph still holds rows.
+            let held: Vec<u32> = e
+                .hnsw_mem
+                .keys()
+                .filter(|(id, _)| *id == index_id)
+                .map(|(_, seg)| *seg)
+                .collect();
+            let all_sealed = sealed.is_some_and(|done| held.iter().all(|seg| done.contains(seg)));
             e.hnsw_mem.retain(|(id, seg), _| {
                 *id != index_id || sealed.is_some_and(|done| !done.contains(seg))
             });
-            // The charge covers the index, so it may only zero once no graph of
-            // this index is left - which is the case whenever the dump sealed
-            // every segment that held rows.
-            let emptied = !e.hnsw_mem.keys().any(|(id, _)| *id == index_id);
-            if emptied || sealed.is_none() {
+            // `sealed == None` means the caller rewrote every segment, so the
+            // whole index is covered by construction.
+            if all_sealed || sealed.is_none() {
                 e.index_pending_bytes.insert(index_id, 0);
             }
             e.hnsw_topup = true;

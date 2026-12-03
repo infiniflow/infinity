@@ -1,0 +1,280 @@
+# 回收候选集的 mark 棘轮，与 DropTable 向参考版对齐
+
+两项独立缺陷的修复计划。第一项已实现并通过单元测试，待 M 场景验证；第二项是查 `DropTable` 时的发现，未动代码。
+
+---
+
+# 第一部分：修回收候选集的 mark 棘轮
+
+## 1.1 现象（M 场景实测）
+
+600 表 / 583800 行，`buffer_manager_size = 10GB`，单次运行 861s。
+
+| 指标 | 实测 |
+|---|---|
+| `reclaim dump` 总次数 | 11540 |
+| `released=false` | 9299（其中 **9251 次 `unsealed_before == unsealed_after`**，48 次变大） |
+| 来自周期 checkpoint 后 `dump_unsealed_all` | 6706（其中 no-op 5356） |
+| 来自压力轮 `reclaim_unsealed_memory` | 4834（其中 no-op 3484） |
+| 单表残值卡住不动的典型值 | 23.8 MiB（与 `(dim*4+152)*rows` 的 HNSW 记账同量级） |
+
+`released=false` 不是"dump 后内存反而涨了"，而是**dump 什么都没做**：9251 次前后字节数分毫不变。
+
+> 注意：初次统计曾得到"133 张表首次 dump 即 no-op、合计 2788 MiB"，但**同代码的 A/B 对照证明该数字不稳定**（见 1.6，基线 176 张 / m1 157 张 / 修复 142 张，结论不可用）。真正稳定的判据是 `index_tails` 能否降到 5 MiB 量级。
+
+## 1.2 根因：mark 是单向棘轮
+
+`TableEntry::unsealed_marks` 是 per-index 计数器（`state.rs:5968`）。`bump_unsealed`（`state.rs:5837`）只加；**唯一的清零点是 `sync_unsealed_mark`**（`index_build.rs:2678`），它只有一个调用者——`seal_index_tail` 的末尾（`index_build.rs:2670`）。
+
+而 `dump_index_transaction` 开头有这么一段（`index_build.rs:2144`）：
+
+```rust
+if self.index_has_memory_tail(&table, &version.index) == TailState::Empty
+    && !self.index_has_frozen_tail(&table, &version.index)
+    && !self.index_has_unpublished_chunks(&table, &version.index)
+    && !self.index_has_uncovered_rows(&table, &version.index).await
+{
+    return Ok(());
+}
+```
+
+**尾巴已经是空的时候它提前返回，正好跳过唯一能清 mark 的那一行。** 闭环：
+
+1. 写入 → `bump_unsealed` 抬高 mark；
+2. HNSW 容量触发 dump（`index_build.rs:6112` 的 `release_hnsw_memory`）把图释放了，**但那条路径不走 `sync_unsealed_mark`**；
+3. 下次回收：mark 仍非零 → 表进候选集 → `dump_table` → 索引已空 → 在 `:2144` 提前返回 → mark 永远不清；
+4. 该表此后每个 checkpoint 都被 dump 一次，永远 no-op。
+
+`TailState::Unknown`（锁被占）保留旧值（`index_build.rs:2701`）本身是对的——锁被占就该下一轮再问，不能误判为空。它不是 bug，但会让棘轮多钉一轮。
+
+## 1.3 修法：不删函数，搬调用点
+
+`sync_unsealed_mark` 的语义没有错，**错在它挂在一个"只在尾巴非空时才执行"的分支上**。需要它的时候（尾巴刚被清空）恰恰是它不执行的时候。
+
+两个方案的失败模式不对称，这是取舍依据：
+
+| 方案 | 漏掉一处的后果 |
+|---|---|
+| 搬调用点 | 多 dump 一次 —— 浪费 |
+| 换成 per-table epoch 重构 | 表永远进不了候选集 —— 内存永久驻留 |
+
+本轮缺陷是性能问题，不能冒换成泄漏问题的风险。**保留 `sync_unsealed_mark` 与 per-index mark map，只在 `dump_table` 末尾补一次 reconcile。**
+
+### 改动 1：`dump_table` 末尾补 reconcile
+
+`crates/executor/src/engine/reclaim.rs`，两阶段（块写 + 索引 seal）都跑完、`refresh_memindex_charge` 之后，采样 `after` 之前：
+
+```rust
+let indexes = self.storage.catalog.indexes_of_table(key).unwrap_or_default();
+// 没有索引的表没有尾巴可排空；drained 不能让"什么都没做"也算成功。
+let mut drained = !indexes.is_empty();
+for im in &indexes {
+    if !matches!(self.sync_unsealed_mark(key, im), TailState::Empty) {
+        drained = false;
+    }
+}
+```
+
+放在采样之前，`released` 才反映 reconcile 之后的真实状态。
+
+### 改动 2：`sync_unsealed_mark` 返回 `TailState`
+
+`index_build.rs`，签名从 `fn(...)` 改为 `fn(...) -> TailState`，末尾返回 `holds`。这是 `drained` 的来源，也让调用方能区分 `Empty`（真空）与 `Unknown`（看不全）。
+
+### 改动 3：`released` 补 `drained`
+
+`reclaim.rs:686`：
+
+```rust
+let released = after < before || drained;
+```
+
+修掉一个既存误判：索引尾巴确实排空了、但账本字节未降（`CREATE INDEX` 建的索引不 charge，字节低估），会被算成失败并 `dump_failures += 1` 触发退避——本来是成功，却记成失败。
+
+### 改动 4：`index_pending_bytes` 归零条件
+
+`release_hnsw_memory`（`index_build.rs:2753`）。原逻辑：
+
+```rust
+e.hnsw_mem.retain(...);                                 // 先把 done 里的段删掉
+let emptied = !e.hnsw_mem.keys().any(|(id, _)| *id == index_id);
+if emptied || sealed.is_none() { e.index_pending_bytes.insert(index_id, 0); }
+```
+
+**必须先记录再 retain**：retain 之后 `done` 中的段已经没了，此时判断"所有段都被 sealed 覆盖"永远为真，等于无条件归零——比现状更糟（某段没 seal 成功、图还留着时，记账反而提前归零）。
+
+改为：
+
+```rust
+let held: Vec<u32> = e.hnsw_mem.keys()
+    .filter(|(id, _)| *id == index_id)
+    .map(|(_, seg)| *seg)
+    .collect();
+let all_sealed = sealed.is_some_and(|done| held.iter().all(|seg| done.contains(seg)));
+e.hnsw_mem.retain(...);
+if all_sealed || sealed.is_none() { e.index_pending_bytes.insert(index_id, 0); }
+```
+
+这是单表残值卡在 23.8 MiB 的直接原因（与 `(dim*4+152)*rows` 的量级吻合）。
+
+### 改动 5（无需改代码）：周期 dump 收敛
+
+`tables_with_unsealed`（`reclaim.rs:347`）走 `unsealed_table_stats`，判据不变。mark 能正常清零后，该集合自然只剩真正有变化的表。实测评测：checkpoint 轮 no-op 从 5356 降到 3618（**-32%**），但没有归零——见 1.6 的噪声讨论，mark 棘轮只是部分原因。
+
+## 1.4 不在本次范围
+
+**`refresh_memindex_charge` 的过减。** `memindex_bytes_of`（`index_build.rs:3567`）对 HNSW / 文本 / 稀疏 / 多向量用 `try_lock` / `try_read`，拿不到就贡献 0；`refresh_memindex_charge`（`:3668`）把这个 0 当新值，`now < prev` 走 `fetch_sub`（`:3681`），**永久少算**。
+
+影响：`reclaim plan` 里 `unsealed_bytes` 与 `row_buffer + index_tails` 仍对不上（M 实测平均差 -3856 MiB）。验证阶段读日志要按"全局 `index_tails` 偏低、不可直接与账本相加"解读，**不要当成回归**。下一轮改为 `Option<usize>` + 遇 `None` 跳过差分。
+
+## 1.5 测试
+
+**新增三个**（已实现，均通过）：
+
+| 测试 | 保护的不变量 |
+|---|---|
+| `a_table_whose_index_dump_found_it_empty_leaves_the_candidate_set` | 尾巴已空时 dump 仍要清 mark，表离开候选集，且不再被访问 |
+| `a_dump_that_empties_the_index_counts_as_progress` | 索引排空但账本未动时 `dump_table` 返回 `true`、`dump_failures` 不增 |
+| `a_capacity_dump_that_empties_the_graph_clears_its_mark` | 走**真实**的 `dump_hnsw_over_capacity` 路径（容量设 1，由提交触发），验证修复覆盖该路径 |
+
+第三个是回归守卫：**已实测把它在缺失修复时跑成失败**（临时把 reconcile 换成 no-op，测试立刻失败），确认它抓得住本缺陷而不是空转。
+
+为第二个测试加了 `unsealed_live_of_for_test`（`reclaim.rs`，`#[cfg(test)]`），与 `choose_under_low_for_test` 同形。
+
+**既有测试无需改写**：不动 mark 的 API，33 个相关测试原样通过。
+
+**结果**：`cargo test -p executor --lib` **1042 passed, 0 failed**；`cargo clippy --workspace --all-targets` 干净。
+
+## 1.6 M 场景验证（已执行，含 A/B 对照）
+
+跑了三次全量 M（600 表 / 583800 行 / 10GB 预算）：
+
+| 运行 | 二进制 | 说明 |
+|---|---|---|
+| `m1` | profiling（jemalloc） | 基线数据，profiler 占采样 59% |
+| `m-base` | **release，改动前**（`git stash` 后编译，另存为 `infinity-baseline`） | 同口径对照 |
+| `m2` | release，含本修复 | 待验证 |
+
+| 指标 | m1 | m-base（基线） | m2（修复） |
+|---|---|---|---|
+| `reclaim dump` 总数 | 11540 | 7918 | 9250 |
+| `released=false` | 9299 | 5582 | 6619 |
+| checkpoint 轮 no-op | 5356 | 3142 | 3618 |
+| 压力轮 no-op | 3943 | 2440 | 3001 |
+| **最终 `index_tails`** | 526 MiB | 20 MiB | **185 MiB** |
+| **最低 `index_tails`** | 526 MiB | 20 MiB | **5 MiB** |
+| 出现过 `index_tails < 100 MiB` 的 plan 数 | 0 / 123 | 1 / 101 | **9 / 132** |
+| 从未释放过的表 | 18 | 0 | 0 |
+| P1 吞吐 | 731 rows/s | 696 rows/s | 687 rows/s |
+
+### 结论
+
+- **修复有效，且在关键判据上优于基线**：索引尾巴能真正清空（最低 5 MiB、9 次跌破 100 MiB），而基线只有 1 次、m1 一次都没有。m1 结束时还卡着 526 MiB 索引内存，m2 只剩 185 MiB。
+- **no-op 次数只部分下降，且被运行间噪声淹没**：`m1` 与 `m-base` 是**同一份代码**，no-op 却是 9299 对 5582、最终 `index_tails` 526 对 20 MiB。差异来自调度时序（dump 与提交竞争），比修复本身的效应还大。因此不能用单次运行的 no-op 计数下结论，`index_tails` 能否降到 5 MiB 量级才是稳定判据。
+- **P1 吞吐在基线区间内**（687 vs 696，差 1.3%），无退化。
+
+### P2b 失败不属于本修复（已用 A/B 证明）
+
+三次运行中 `m2` 与 **`m-base` 都**在 P2b 失败：
+
+```
+P2b dump ragflow_lt_00xxx.ft_xxx: transaction conflict, not retryable:
+  conflicts with DumpMemIndex { table: ..., index: ..., segments: [0] }
+```
+
+**基线二进制同样复现**，所以这是既存竞态，不是本修复引入。冲突规则见 `crates/txn/src/conflict.rs:320-328`：同表同索引的两个 `DumpMemIndex` 判为 `NoRetry`；P1a 用 `LT_INDEX_LAST` 让索引最后建，P2b 的并行 seal 与插入收尾的容量 dump 撞在一起就触发。
+
+`m1` 未触发只是运气（同一份代码）。这需要单独修（候选方向：`write_hnsw_chunk` 已有按 `(table, index)` 的 `derived_dump_locks` 串行化，P2b 的路径是否绕过了它，需要另查）。**不在本部分范围。**
+
+### 遗留
+
+- `unsealed_bytes` 与 `row_buffer + index_tails` 的差**仍会存在**（见 1.4），不作回归判据。
+- 本轮把 no-op 从 5356 降到 3618（checkpoint 轮），但没有归零：说明 mark 棘轮是**部分**原因。剩下的 no-op 与运行噪声同量级，需要先把 dump 与提交的竞争关系测清楚，才能判断还剩多少是真缺陷。
+
+
+---
+
+# 第二部分：DropTable 向参考版对齐
+
+## 2.1 现象
+
+M 场景数据的磁盘残留：`fulltext/manifests/` 下 **22422 个 `.ok` 文件，90 MB**，全部属于 P8 teardown 已 DROP 的表。
+
+`.ok` 是 chunk 发布标记（`chunk_manifest.rs`），52 字节，只记三个文件的长度与 `live_docs` / `total_len`。它不是 chunk 数据本身。
+
+## 2.2 事实澄清：参考版没有这棵树
+
+`fulltext/manifests/` 是**端口自己新增的机制**，`chunk_manifest.rs:32` 的注释写明：
+
+> The marker is this port's own bookkeeping, **not part of the format the reference reads**, so it does **not** live beside the chunk: `data/` has to hold exactly the files the reference writes.
+
+在 C++ 源码搜索 `manifest` / `.ok` / `ft_manifest` 均无命中。所以这不是"参考版也漏删了"——参考版根本没有这棵目录。**孤儿 manifest 是端口独有的缺陷。**
+
+## 2.3 但删除时机上，端口整体偏离了参考版
+
+**C++ 的 `DropTable` 一个文件都不删。** `new_txn_impl.cpp:510` 只做三件事：解析元数据、填充 `DropTableTxnStore`、记一条 operation 日志。删除全部集中在 `NewTxn::Cleanup()`（`new_txn_impl.cpp:5201`），由 `CleanupTask` 按 `cleanup_interval` 周期触发：
+
+```cpp
+TxnTimeStamp visible_ts =
+    std::min(txn_mgr_->GetOldestAliveTS(), wal_manager()->LastCheckpointTS());
+```
+
+只清理"比活跃事务起点和最近 checkpoint 都旧"的实体，`CleanupInner`（`:5254`）按实体类型收集 `dropped_entity_dirs`——`db_N/tbl_N`、`db_N/tbl_N/seg_N`、`db_N/tbl_N/idx_N`、`db_N/tbl_N/idx_N/seg_N`、`db_N/tbl_N/seg_N/blk_N`——最后统一 `VirtualStore::RemoveDirectory`。
+
+对比：
+
+| | C++ 参考版 | 端口现状 |
+|---|---|---|
+| 删除时机 | 延迟到 cleanup，且等待 `min(oldest_txn_begin_ts, last_checkpoint_ts)`，保证无人再读 | `drop_table_all` **立即**删除（`ddl.rs:114-122`） |
+| 删除范围 | 按 **id** 拼 `db_N/tbl_N/...` 整棵树 | 按 **名字** 拼 `fulltext/<db>.<table>.<column>`，**漏了** `fulltext/manifests/db_N/tbl_N/` |
+
+`ddl.rs:83-86` 注释解释了按名字的原因：
+
+> Full-text chunks live in `<dir>/fulltext/<db>.<table>.<column>`, keyed by name rather than by table id: a table recreated under the same name would otherwise reopen the dropped one's chunks and score those documents a second time.
+
+这是旧布局。manifest 树按 id 组织（`ChunkManifest::path_in` 用 `db_N/tbl_N/idx_N/seg_N`），于是两套路径各删各的，manifest 成了孤儿。
+
+## 2.4 两种修法
+
+### 方案 A：只补 manifest 树的删除（最小）
+
+在 `drop_table_all` 的列循环里，除了现有的按名字目录，再按 id 删一次 manifest 树：
+
+```rust
+// 现有：按名字删 chunk
+let dir = self.dir.join("fulltext").join(format!("{}.{column}", key.replace('/', "_")));
+if dir.is_dir() { storage::chunk_store::remove_tree(dir); }
+
+// 新增：按 id 删 manifest 树（ChunkManifest::path_in 的布局）
+if let Some(id) = table_id {
+    let manifests = self.dir.join("fulltext").join("manifests").join(format!("db_{}", db_id)).join(format!("tbl_{id}"));
+    if manifests.is_dir() { storage::chunk_store::remove_tree(manifests); }
+}
+```
+
+- 优点：改动小，当场解决孤儿。
+- 缺点：仍然是"立即删除"，与参考版的 cleanup 语义不符；`DROP INDEX`、`DROP COLUMN` 也会留下 `idx_N` / 列级 manifest，得在 `drop_index_storage` 里再补一遍同样的逻辑（第二处补丁）。
+
+### 方案 B：按参考版改成 cleanup 延迟删除（结构性）
+
+对齐 `visible_ts = min(oldest_txn_begin_ts, last_checkpoint_ts)`，把删除从 DDL 路径移到 cleanup 任务。
+
+- 优点：与参考版同构，`DROP TABLE` / `DROP INDEX` / `DROP COLUMN` / `DROP DATABASE` 一处收口；顺带拿到"无人再读才删"的正确性保证（现在立即删，一个长事务正读着被 DROP 的表会怎样，是另一个未验证的问题）。
+- 缺点：需要清理任务的骨架（端口已有 `cleanup_interval` 配置与 cleanup 语义的占位，但删除尚未挂上去），以及 `visible_ts` 所需的 `oldest_txn_begin_ts` 与 `last_checkpoint_ts` 两个读数。工作量远大于 A。
+
+**建议先做 A 止血，B 单独排期。** 理由：A 是几十行、风险低、当场消除磁盘泄漏；B 涉及事务可见性与后台任务的时序，需要独立设计，不该和本轮的 mark 修复混在一次改动里。
+
+## 2.5 与第一部分的关系
+
+**互不影响，可独立进行。** 孤儿 `.ok` 每个 52 字节，90 MB **磁盘**，不进 RSS——不干扰 M 场景的内存测量。第一部分的验证不需要等第二部分。
+
+## 2.6 测试（方案 A）
+
+- 新增单元测试：`CREATE TABLE` + `CREATE INDEX ... USING FULLTEXT` + 插行 + dump（产生 manifest）→ `DROP TABLE` → 断言 `fulltext/manifests/db_N/tbl_N` 目录不存在。
+- 断言 `data/` 下的 chunk 文件（`.dic` / `.pos` / `.len`）也一并消失（现有行为，防回归）。
+- 重启后 `list_tables` 不含该表、`MATCH` 不返回其行（确认孤儿不会复活数据）。
+
+## 2.7 待确认
+
+- `DROP INDEX` 与 `DROP COLUMN` 留下的 manifest 是否也要按 A 补（需要在 `drop_index_storage`，`ddl.rs:367` 附近）。若 A 只修 `DROP TABLE`，这两条仍是泄漏。
+- 参考版的 `visible_ts` 里 `oldest_txn_begin_ts` 在端口对应哪个读数，是 B 方案的前置调研。

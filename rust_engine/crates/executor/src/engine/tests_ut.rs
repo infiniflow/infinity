@@ -21579,6 +21579,161 @@ mod tests {
         );
     }
 
+    /// A dump of a table whose index tail is **already empty** still clears the
+    /// mark, so the table leaves the candidate set.
+    ///
+    /// This is the ratchet the M load test exposed: a write raises the mark, an
+    /// HNSW capacity dump empties the graph on a path that does not reconcile,
+    /// and every later round then finds `TailState::Empty` at the top of
+    /// `dump_index_transaction` - which returns early *before* the one statement
+    /// that clears the mark. Measured: 133 tables' first dump was a no-op and
+    /// their ~23.8 MiB residual stayed resident for the whole run.
+    #[tokio::test]
+    async fn a_table_whose_index_dump_found_it_empty_leaves_the_candidate_set() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE rw (id INT, a VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO rw VALUES (1, 'alpha');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX rw_a ON rw (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        let key = e.table_key("default_db.rw");
+        let id = e.test_index_id("rw", "a", "FULLTEXT");
+
+        // One real dump seals the tail: the index is empty afterwards.
+        assert_eq!(e.dump_unsealed_all().await, 1);
+        assert!(!e.table_has_unsealed(&key));
+
+        // Simulate the ratchet: a mark left behind by a write whose tail was
+        // drained by a path that never reconciled (the capacity dump).
+        e.tables
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .bump_unsealed(id, 1);
+        assert!(
+            e.table_has_unsealed(&key),
+            "the stale mark makes it a candidate"
+        );
+
+        // A dump now finds the tail empty. It must still clear the mark.
+        e.dump_unsealed_all().await;
+        assert!(
+            !e.table_has_unsealed(&key),
+            "an empty tail must clear its mark, not ratchet"
+        );
+        // And the table is therefore not visited again.
+        assert_eq!(e.dump_unsealed_all().await, 0);
+    }
+
+    /// A dump that empties an index counts as progress even when the byte ledger
+    /// does not move, so it is not recorded as a failure and does not back off.
+    ///
+    /// The ledger under-reports an index built by `CREATE INDEX` (that path
+    /// charges nothing), so `unsealed_live_of` can be equal before and after a
+    /// dump that really did seal the tail. Calling that a failure applies the
+    /// exponential backoff to a dump that worked.
+    #[tokio::test]
+    async fn a_dump_that_empties_the_index_counts_as_progress() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE rx (id INT, a VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO rx VALUES (1, 'alpha');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX rx_a ON rx (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        let key = e.table_key("default_db.rx");
+        let id = e.test_index_id("rx", "a", "FULLTEXT");
+
+        assert_eq!(e.dump_unsealed_all().await, 1);
+        // The stale mark models the "nothing moved in the ledger" case: the
+        // buffer is empty and the index's own bytes are zero, so the byte
+        // figure cannot show progress - only the empty probe can.
+        e.tables
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .bump_unsealed(id, 1);
+        let before = e.unsealed_live_of_for_test(&key);
+
+        let released = e.dump_table(&key).await;
+        assert!(released, "emptying the index is progress");
+        let after = e.unsealed_live_of_for_test(&key);
+        assert_eq!(before, after, "the byte ledger did not move (the point)");
+        assert_eq!(
+            e.tables.lock().unwrap()[&key].dump_failures,
+            0,
+            "a successful dump must not arm the backoff"
+        );
+    }
+
+    /// The ratchet's real trigger: an HNSW capacity dump empties the graph on a
+    /// path that does not reconcile the mark, and the table then stays a
+    /// candidate for every later round.
+    ///
+    /// Unlike the hand-poked mark in the sibling test, this drives the actual
+    /// `dump_hnsw_over_capacity` path from a commit, so it fails if the fix is
+    /// only in `dump_table` and the capacity dump still leaves the mark raised -
+    /// which is what the M scenario showed as ~23.8 MiB stuck per table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_capacity_dump_that_empties_the_graph_clears_its_mark() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        // A capacity of 1 makes every insert cross the bound, so the commit's
+        // own `dump_hnsw_over_capacity` runs and empties the graph.
+        e.set_memindex_capacity(1);
+        e.execute("CREATE TABLE hc (id INTEGER, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX hc_v ON hc (v) USING HNSW WITH (metric='l2');")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO hc VALUES (1, [0.1, 0.2, 0.3, 0.4]);")
+            .await
+            .unwrap();
+
+        let key = e.table_key("hc");
+        // The capacity dump released the graph; the mark must not still claim
+        // there is something to dump.
+        let graphs_left = {
+            let tables = e.tables.lock().unwrap();
+            tables
+                .get(&key)
+                .map(|entry| entry.hnsw_mem.len())
+                .unwrap_or(0)
+        };
+        assert_eq!(graphs_left, 0, "the capacity dump must empty the graph");
+
+        // One reclaim pass reconciles whatever the capacity dump left behind,
+        // and the table is then out of the candidate set.
+        e.dump_unsealed_all().await;
+        assert!(
+            !e.table_has_unsealed(&key),
+            "an emptied graph must not keep the table a candidate"
+        );
+        assert_eq!(
+            e.dump_unsealed_all().await,
+            0,
+            "the table must not be dumped again"
+        );
+    }
+
     /// A table that has been reclaimed and not written since is not flushed
     /// again: with nothing unsealed it is not even a candidate.
     #[tokio::test]

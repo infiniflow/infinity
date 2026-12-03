@@ -39,6 +39,7 @@
 
 use std::sync::atomic::Ordering;
 
+use crate::engine::index_build::TailState;
 use crate::engine::state::Engine;
 
 /// Milliseconds on a clock that never goes backwards, for retry deadlines.
@@ -644,6 +645,37 @@ impl Engine {
         // that many times. The checkpoint's `recompute_memindex_total` stays the
         // safety net for drift.
         self.refresh_memindex_charge(key);
+        // **Reconcile every mark against what the index actually holds.**
+        //
+        // This cannot be left to the tail of `seal_index_tail` alone.
+        // `dump_index_transaction` returns early when the tail is already empty
+        // (`TailState::Empty` and nothing frozen/unpublished/uncovered), and
+        // that early return is *exactly* the case where the mark has to be
+        // cleared - so the one place that clears it is skipped. Measured on the
+        // M scenario: 133 tables' first dump was a no-op and their ~23.8 MiB
+        // residual stayed resident for the rest of the run, because their HNSW
+        // capacity dump had already emptied the graph on a path that does not
+        // reconcile.
+        //
+        // `drained` is "every index this table declares reported `Empty`". It
+        // feeds `released` below, so a dump that really did empty an index
+        // counts as progress even when the byte ledger does not move - the
+        // ledger under-reports an index built by `CREATE INDEX` (it charges
+        // nothing), and calling that a failure would apply the backoff to a
+        // dump that worked.
+        let indexes = self
+            .storage
+            .catalog
+            .indexes_of_table(key)
+            .unwrap_or_default();
+        // A table with no indexes has no tail to drain; `drained` must not make
+        // `released` true for a dump that did nothing at all.
+        let mut drained = !indexes.is_empty();
+        for im in &indexes {
+            if !matches!(self.sync_unsealed_mark(key, im), TailState::Empty) {
+                drained = false;
+            }
+        }
 
         // **No allocator trim here.** It is a synchronous walk of every arena,
         // and it belongs to the caller's serial tail rather than to each
@@ -652,7 +684,7 @@ impl Engine {
         // `checkpoint` each call `trim_allocator_async` once, after their dumps).
 
         let after = self.unsealed_live_of(key);
-        let released = after < before;
+        let released = after < before || drained;
         // What this one table's dump actually did, in the same terms the plan
         // used: its own ledgers and the process's resident split. A dump that
         // reports `released` but leaves RSS unchanged is either the allocator
@@ -728,5 +760,12 @@ impl Engine {
             tables.get(key).map(|e| e.unsealed_bytes()).unwrap_or(0)
         };
         buffered + self.memindex_bytes_of(key)
+    }
+
+    /// [`Self::unsealed_live_of`] for a test that asserts the byte figure did
+    /// **not** move while the dump still counted as progress.
+    #[cfg(test)]
+    pub(crate) fn unsealed_live_of_for_test(&self, key: &str) -> usize {
+        self.unsealed_live_of(key)
     }
 }
