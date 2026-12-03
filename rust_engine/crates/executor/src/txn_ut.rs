@@ -822,3 +822,86 @@ async fn secondary_index_high_cardinality_txn() {
     assert_eq!(index.row_count(), 10);
     assert_eq!(index.unique_key_count(), 0);
 }
+
+/// A restored table answers every kind of query immediately.
+///
+/// The restore creates its indexes inside its own transaction, and a query
+/// reads the **registered** index rather than building one. An index that
+/// reached only the catalog would therefore make the first `MATCH` on the
+/// restored table fail - the state the pysdk snapshot suite hit
+/// (`test_basic_snapshot_operations`, `test_large_dataset_remote`).
+#[tokio::test]
+async fn a_restored_table_answers_every_index_kind() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(
+        "CREATE TABLE rs (id INTEGER, num INTEGER, body VARCHAR, \
+         v EMBEDDING(FLOAT,4), sv SPARSE(FLOAT,INT8,8), tb TENSOR(FLOAT,4));",
+    )
+    .await
+    .unwrap();
+    let mut values = Vec::new();
+    for i in 0..40 {
+        values.push(format!(
+            "({i}, {i}, 'harmful chemical row{i}', [{}.0,1.0,0.0,0.0], \
+             '{{1:0.5,2:0.25}}', [[1.0,0.0,0.0,0.0]])",
+            i % 7
+        ));
+    }
+    e.execute(&format!("INSERT INTO rs VALUES {};", values.join(",")))
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX rs_ft ON rs (body) USING FULLTEXT;")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX rs_num ON rs (num);").await.unwrap();
+    e.execute("CREATE INDEX rs_v ON rs (v) USING HNSW;")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX rs_sv ON rs (sv) USING BMP;")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX rs_tb ON rs (tb) USING PLAID WITH (nbits = 4, n_centroids = 2);")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    e.create_table_snapshot("default_db", "rs", "rs_snap")
+        .await
+        .unwrap();
+
+    e.execute("DROP TABLE rs;").await.unwrap();
+    e.execute("RESTORE TABLE SNAPSHOT rs_snap;").await.unwrap();
+
+    // No write in between: every index has to be loaded by the restore itself.
+    let ft = rows_of(
+        &e,
+        "SELECT id FROM rs SEARCH MATCH TEXT (body, 'harmful', 3);",
+    )
+    .await;
+    assert_eq!(ft.len(), 3, "full-text answered {ft:?}");
+    let sec = rows_of(&e, "SELECT id FROM rs WHERE num = 7;").await;
+    assert_eq!(sec, vec![vec!["7".to_string()]]);
+    let hnsw = rows_of(
+        &e,
+        "SELECT id FROM rs SEARCH MATCH VECTOR (v, [0.0,1.0,0.0,0.0], 'float', 'l2', 3);",
+    )
+    .await;
+    assert_eq!(hnsw.len(), 3, "hnsw answered {hnsw:?}");
+    let plaid = rows_of(
+        &e,
+        "SELECT id FROM rs SEARCH MATCH TENSOR (tb, [[1.0,0.0,0.0,0.0]], 'float', 'maxsim', 'topn=3');",
+    )
+    .await;
+    assert_eq!(plaid.len(), 3, "plaid answered {plaid:?}");
+}
+
+async fn rows_of(e: &Engine, sql: &str) -> Vec<Vec<String>> {
+    for r in e.execute(sql).await.unwrap() {
+        if let QueryResult::Rows { .. } = r {
+            return r.rows_text();
+        }
+    }
+    Vec::new()
+}

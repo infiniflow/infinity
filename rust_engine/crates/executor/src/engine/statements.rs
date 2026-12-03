@@ -7081,17 +7081,20 @@ impl Engine {
         for filter in filters {
             flatten_and(filter, &mut conjuncts);
         }
+        // A `filter_fulltext` under an `OR` is not separable into a column
+        // mask: there is no intersection to take. This function answers the
+        // **conjunctive** shape only, and the disjunction is left to the caller.
+        //
+        // The scan path does not simply read every row for that: it asks
+        // `index_filter_row_ids` for the row set first, and that one evaluates
+        // each side exactly (a posting set for the full-text side, a key range
+        // or a single-column scan for the other). This function deliberately
+        // does **not** recurse into `disjunct_rows`, which calls back here.
         for conjunct in conjuncts {
             if pure_fulltext(conjunct) {
                 fulltext_filters.push(conjunct);
             } else if crate::engine::state::fulltext_column(conjunct).is_some() {
-                // A `filter_fulltext` nested under an `OR`: not separable. This
-                // is a schema/plan error, not "use the exact scan" - the rows
-                // would have to be read one by one and matched against the text,
-                // which is the fallback `filter_fulltext` exists to avoid.
-                return Err(Error::Invalid(
-                    "filter_fulltext cannot be combined under OR".into(),
-                ));
+                return Ok(None);
             } else {
                 other_filters.push(conjunct);
             }
@@ -7104,6 +7107,7 @@ impl Engine {
                 Some(prev) => prev.intersection(&set).copied().collect(),
             });
         }
+
         let mut wanted: Vec<usize> = Vec::new();
         for filter in &other_filters {
             collect_columns(filter, &mut wanted);
@@ -7187,6 +7191,123 @@ impl Engine {
         Ok(Some(common::RowMask::from_rows(
             rows.into_iter().collect::<common::RowBitmap>(),
         )))
+    }
+
+    /// The rows **one side of an `OR`** admits, exactly.
+    ///
+    /// Only called for a disjunct that contains a `filter_fulltext`: the other
+    /// side is a `filter_fulltext` (a posting set) or a predicate this evaluates
+    /// exactly - a secondary index's key range, or a column scan restricted to
+    /// the columns it names. `None` means this side has no exact answer, and the
+    /// caller then answers the whole statement from the rows.
+    ///
+    /// "Exactly" is the requirement, not "cheaply": a disjunct is a union, so a
+    /// side that answered a **superset** would silently add rows, and one that
+    /// answered a subset would drop them. The scan below is therefore the same
+    /// `columnar_mask_rows` the conjunctive path uses, over this side alone.
+    fn disjunct_rows<'a>(&'a self, table: &'a str, expr: &'a Expr) -> DisjunctFuture<'a> {
+        Box::pin(self.disjunct_rows_inner(table, expr))
+    }
+
+    async fn disjunct_rows_inner(
+        &self,
+        table: &str,
+        expr: &Expr,
+    ) -> Result<Option<std::collections::HashSet<u64>>> {
+        // The full-text half of the disjunction, when this side is one.
+        if let Some(set) = self.pure_fulltext_rows(table, expr).await? {
+            return Ok(Some(set));
+        }
+        // `a OR b`: both sides must have an exact answer, and the disjunct is
+        // their union. One side without one means no answer at all - a union
+        // that dropped a side would lose rows.
+        if let Expr::Or(a, b) = expr {
+            let (left, right) = (
+                self.disjunct_rows(table, a).await?,
+                self.disjunct_rows(table, b).await?,
+            );
+            return Ok(match (left, right) {
+                (Some(left), Some(right)) => Some(left.union(&right).copied().collect()),
+                _ => None,
+            });
+        }
+        // `a AND b` inside a disjunct (`ft(x) AND y` as one side of an `OR`):
+        // the full-text part is exact and the other part is a column predicate,
+        // so it is their intersection - the `AND` shape the top level uses.
+        if let Expr::And(a, b) = expr {
+            let (left, right) = (
+                self.disjunct_rows(table, a).await?,
+                self.disjunct_rows(table, b).await?,
+            );
+            return Ok(match (left, right) {
+                (Some(left), Some(right)) => Some(left.intersection(&right).copied().collect()),
+                _ => None,
+            });
+        }
+        // Everything else: the column path, over the columns this side names.
+        match self.columnar_mask_rows(table, &[expr]).await? {
+            Some(mask) => Ok(Some(mask.iter().collect())),
+            None => Ok(None),
+        }
+    }
+
+    /// [`Self::disjunct_rows`] for a side that is made only of `filter_fulltext`
+    /// conjuncts: the intersection of their posting sets.
+    async fn pure_fulltext_rows(
+        &self,
+        table: &str,
+        expr: &Expr,
+    ) -> Result<Option<std::collections::HashSet<u64>>> {
+        if !pure_fulltext(expr) {
+            return Ok(None);
+        }
+        let mut conjuncts: Vec<&Expr> = Vec::new();
+        flatten_and(expr, &mut conjuncts);
+        let mut out: Option<std::collections::HashSet<u64>> = None;
+        for conjunct in conjuncts {
+            let set = self.fulltext_filter_rows(table, conjunct).await?;
+            out = Some(match out {
+                None => set,
+                Some(prev) => prev.intersection(&set).copied().collect(),
+            });
+        }
+        Ok(out)
+    }
+
+    /// The row ids an index-scan candidate admits, when every part of it can be
+    /// answered exactly by an index or by a scan of the columns it names.
+    ///
+    /// The scan needs this **before** reading rows: its filter is exact over row
+    /// ids, so a disjunction (`filter_text(a) OR num > 2`) costs the union of its
+    /// two sides instead of the whole table - the full-text side is a posting
+    /// set, and the other side is a key range when its column carries a
+    /// secondary index, or a scan of that one column when it does not.
+    ///
+    /// `None` means this candidate has no exact row-set answer; the caller then
+    /// reads every row and applies the filter to them, which is the same answer
+    /// at the old cost.
+    pub(crate) async fn index_filter_row_ids(
+        &self,
+        table: &str,
+        candidate: &planner::index_scan::IndexScanCandidate,
+        index_positions: &[usize],
+    ) -> Option<Vec<u64>> {
+        // The candidate's expression is written against the scan's own column
+        // order (`index_positions` maps it onto the table's), so a disjunct is
+        // resolved against the same scope the evaluator uses.
+        // The candidate's expression is written against the scan's own column
+        // order; everything below works in the table's, so remap first.
+        let expr = crate::engine::state::remap_columns(&candidate.index_filter, index_positions);
+        // `MAX` marks a column the remap could not place, so no index below can
+        // resolve it: refuse rather than answer the wrong column.
+        if mentions_missing_column(&expr) {
+            return None;
+        }
+        let rows = self.disjunct_rows(table, &expr).await.ok()??;
+        // Ascending, which `fetch_rows_by_ids_wanted` and the scan both assume.
+        let mut ids: Vec<u64> = rows.into_iter().collect();
+        ids.sort_unstable();
+        Some(ids)
     }
 
     /// The rows a `filter_fulltext` predicate admits, from the column's
@@ -14290,6 +14411,19 @@ fn flatten_and<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
 /// `Or` over a full-text predicate is not: the index can only say which rows a
 /// term matches, and an `OR` with a plain predicate would need the union, not
 /// the intersection, of two different sources.
+/// A boxed future for [`Engine::disjunct_rows`].
+///
+/// The helper recurses through `AND` to intersect a disjunct's two sides, and a
+/// self-referential `async fn` cannot prove its own `Send` - naming the boxed
+/// form breaks the cycle (AGENTS.md §7.7/§7.9).
+type DisjunctFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = Result<Option<std::collections::HashSet<u64>>>>
+            + Send
+            + 'a,
+    >,
+>;
+
 fn pure_fulltext(expr: &Expr) -> bool {
     match expr {
         Expr::FullText(..) => true,
@@ -14303,6 +14437,17 @@ fn pure_fulltext(expr: &Expr) -> bool {
 /// Used to project a filtered scan onto the columns its predicate names: a
 /// `WHERE id < 10` must not decode the embedding or the text column
 /// (`docs/SPANN_DESIGN.md` §12.5).
+/// Whether any column position `expr` names is the remap's "missing" marker.
+///
+/// [`crate::engine::state::remap_columns`] answers `usize::MAX` for a position
+/// the scan's projection does not carry. An index lookup on that position would
+/// silently read the wrong column, so the caller refuses instead.
+fn mentions_missing_column(expr: &Expr) -> bool {
+    let mut positions = Vec::new();
+    collect_columns(expr, &mut positions);
+    positions.contains(&usize::MAX)
+}
+
 fn collect_columns(expr: &Expr, out: &mut Vec<usize>) {
     match expr {
         Expr::Column(pos) => out.push(*pos),

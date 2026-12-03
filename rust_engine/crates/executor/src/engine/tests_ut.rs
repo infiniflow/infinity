@@ -22099,6 +22099,81 @@ mod tests {
         );
     }
 
+    /// A `filter_fulltext` under an `OR` is pushed down when each side has an
+    /// exact answer: the full-text side is its posting set, and the other side
+    /// is a secondary key lookup (or a scan of just the columns it names).
+    ///
+    /// The row set must equal the one the row-by-row evaluation produces; a
+    /// disjunct is a union, so a side answering a superset or a subset would
+    /// add or drop rows rather than merely cost more.
+    #[tokio::test]
+    async fn a_fulltext_disjunction_is_answered_by_the_indexes_it_names() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE orpd (id INTEGER, num INTEGER, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO orpd VALUES \
+             (1, 1, 'first text'), (2, 2, 'second text multiple'), \
+             (3, 3, 'third text many words'), (4, 9, 'fourth'), (5, 4, 'fifth text');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX orpd_ft ON orpd (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX orpd_num ON orpd (num);")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        // The row-by-row answers, which the push-down has to reproduce exactly.
+        // (1) fulltext OR an unindexed column: `num > 3` is 4 and 5.
+        assert_eq!(
+            ids_of(&e, "orpd", "filter_text('body','second') OR num > 3").await,
+            vec![2, 4, 5]
+        );
+        // (2) two fulltext sides: 1 and 2.
+        assert_eq!(
+            ids_of(
+                &e,
+                "orpd",
+                "filter_text('body','first') OR filter_text('body','second')"
+            )
+            .await,
+            vec![1, 2]
+        );
+        // (3) the disjunction under an `AND`: only row 1 has `num < 2`.
+        assert_eq!(
+            ids_of(
+                &e,
+                "orpd",
+                "(filter_text('body','first') OR filter_text('body','second')) AND num < 2"
+            )
+            .await,
+            vec![1]
+        );
+        // (4) the secondary-indexed side alone.
+        assert_eq!(
+            ids_of(&e, "orpd", "filter_text('body','third') OR num = 9").await,
+            vec![3, 4]
+        );
+        // (5) a side this cannot answer exactly falls back without changing the
+        //     answer: `body` LIKE is not a posting set nor a key range.
+        assert_eq!(
+            ids_of(
+                &e,
+                "orpd",
+                "filter_text('body','fifth') OR body LIKE '%fourth%'"
+            )
+            .await,
+            vec![4, 5]
+        );
+    }
+
     /// The dump runs on its own chain and follows a **completed** checkpoint.
     ///
     /// It cannot share `storage_chain`: it takes `flush_lock` for reading while

@@ -463,6 +463,84 @@ impl Engine {
         })
     }
 
+    /// Loads **one** index into this process, the way the open walk would.
+    ///
+    /// A statement that creates indexes inside its own transaction - a snapshot
+    /// restore is the one that does - has to leave every one of them loaded: a
+    /// query reads the registered index and never builds one, so an index that
+    /// is only in the catalog would make the first `MATCH` on the restored table
+    /// fail (`test_basic_snapshot_*`).
+    ///
+    /// Best effort: a build that fails leaves that column on the exact scan,
+    /// which is the state a failed index is in everywhere else too.
+    pub(crate) async fn recover_index_of(
+        &self,
+        table: &str,
+        index_name: &str,
+        column: &str,
+        kind: &str,
+    ) {
+        let table = self.qualified_table(table);
+        let kind = kind.trim();
+        if crate::engine::types::is_secondary_kind(kind) {
+            // The chunk chain + the gap rows; `build_index` is this path.
+            let _ = self.build_index(&table, column);
+            return;
+        }
+        if kind.eq_ignore_ascii_case("BMP") || kind.eq_ignore_ascii_case("SPARSE") {
+            let Some(width) = self
+                .table_schema(&table)
+                .ok()
+                .and_then(|schema| schema.iter().position(|c| c == column))
+                .and_then(|i| self.column_types(&table).ok()?.get(i).cloned())
+                .map(|ty| sparse_idx_width(&ty))
+            else {
+                return;
+            };
+            let Some(id) = self.index_id_named(&table, index_name) else {
+                return;
+            };
+            let _ = self.sparse_index_by_id(&table, column, id, width);
+            return;
+        }
+        if is_multivector_kind(kind) {
+            let Some(dims) = self
+                .table_schema(&table)
+                .ok()
+                .and_then(|schema| schema.iter().position(|c| c == column))
+                .and_then(|i| self.column_types(&table).ok()?.get(i).cloned())
+                .and_then(|ty| crate::type_dim(&ty))
+            else {
+                return;
+            };
+            if dims == 0 {
+                return;
+            }
+            let Some(id) = self.index_id_named(&table, index_name) else {
+                return;
+            };
+            let _ = self.multivector_index_by_id(&table, column, id, dims).await;
+            return;
+        }
+        if kind.eq_ignore_ascii_case("FULLTEXT") {
+            let tokenizer = self.index_tokenizer(&table, column);
+            if let Some(id) = self.index_id_named(&table, index_name) {
+                let _ = self.text_index_build(&table, id, column, tokenizer).await;
+            }
+        }
+    }
+
+    /// The catalog id of the index called `index_name` on `table`.
+    fn index_id_named(&self, table: &str, index_name: &str) -> Option<u64> {
+        self.storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))
+            .ok()?
+            .into_iter()
+            .find(|im| im.name == index_name)
+            .map(|im| im.id)
+    }
+
     /// `NewTxn::RecoverMemIndex`: rebuilds every index's memory state from the
     /// rows its sealed chunks do not cover.
     ///

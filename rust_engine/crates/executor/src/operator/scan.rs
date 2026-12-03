@@ -133,11 +133,45 @@ impl TableScan {
             let (mut rows, row_ids) = match self.override_rows.take() {
                 Some(rows) => (rows, None),
                 None if needs_ids => {
-                    let pairs = engine
-                        .fetch_rows_with_ids_wanted(&self.table, &[], wanted.as_deref())
-                        .await?;
-                    let ids: Vec<usize> = pairs.iter().map(|(id, _)| *id).collect();
-                    (pairs.into_iter().map(|(_, row)| row).collect(), Some(ids))
+                    // Ask the indexes for the matching rows **before** reading
+                    // them. The filter's evaluator is exact over row ids, so a
+                    // disjunction (`filter_text(a) OR num > 2`) costs its two
+                    // sides instead of the whole table: the full-text side is a
+                    // posting set and the other side is a key range when its
+                    // column is indexed, or a scan of that one column when it is
+                    // not.
+                    //
+                    // A shape the row-set pass cannot answer exactly returns
+                    // `None`, and this falls back to reading every row - the
+                    // same answer, only slower.
+                    let preselected = match (&self.candidate, &self.index_positions) {
+                        (Some(candidate), Some(positions)) => {
+                            engine
+                                .index_filter_row_ids(&self.table, candidate, positions)
+                                .await
+                        }
+                        _ => None,
+                    };
+                    let (rows, ids) = match preselected {
+                        // Only the rows the indexes named: the filter then
+                        // confirms them, and nothing else is decoded.
+                        Some(ids) => {
+                            let rows = engine.fetch_rows_by_ids_wanted(
+                                &self.table,
+                                &ids,
+                                wanted.as_deref(),
+                            )?;
+                            (rows, ids.iter().map(|id| *id as usize).collect::<Vec<_>>())
+                        }
+                        None => {
+                            let pairs = engine
+                                .fetch_rows_with_ids_wanted(&self.table, &[], wanted.as_deref())
+                                .await?;
+                            let ids: Vec<usize> = pairs.iter().map(|(id, _)| *id).collect();
+                            (pairs.into_iter().map(|(_, row)| row).collect(), ids)
+                        }
+                    };
+                    (rows, Some(ids))
                 }
                 None => (
                     engine

@@ -844,7 +844,14 @@ impl Engine {
                 .is_ok()
                 && self.table_schema(&name)?.iter().any(|c| c == &column)
             {
-                let _ = self.build_index(&name, &column);
+                // `build_index` is secondary-only; every other kind gets the
+                // same `blocks - chunks` recovery the open walk runs, so a
+                // restored table answers a query immediately. A query reads the
+                // registered index and never builds one, so an index left
+                // unloaded here would make the restored table's `MATCH` fail
+                // until something wrote to it (`test_basic_snapshot_*`).
+                self.recover_index_of(&name, &index_name, &column, &kind)
+                    .await;
             }
         }
         // The id the restore actually handed out, which is what the WAL command
