@@ -15,10 +15,10 @@ log_dir                  = "/var/infinity/log"
 # Write each record to the console as well as the file. The start-up handshake
 # (`serving on ...`) is printed to stdout either way, so a supervisor that waits
 # for it does not depend on this.
-log_to_stdout            = true
+log_to_stdout            = false
 # The file is rotated once a record would take it past this size; `.1` .. `.N`
 # are kept, oldest dropped (`infinity.1.log`, like the reference).
-log_file_max_size        = "1GB"
+log_file_max_size        = "100MB"
 log_file_rotate_count    = 8
 
 # trace/debug/info/warning/error/critical 6 log levels, default: info

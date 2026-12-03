@@ -284,13 +284,23 @@ impl Engine {
         self.choose_under_low()
     }
 
-    /// Dumps `keys` concurrently, **without a concurrency limit**, and returns how    /// many released anything.
+    /// Dumps `keys` concurrently, **at most one per runtime worker**, and
+    /// returns how many released anything.
     ///
-    /// The limit is not needed: every wait inside `dump_table` is an `.await`
-    /// (the table's bottom gate, `flush_lock`, the block write's blocking-pool
-    /// job), so a queued table costs a future rather than a worker. What does
-    /// occupy a thread is the block write itself, and tokio's blocking pool
-    /// bounds that on its own.
+    /// It used to be unbounded. The reason given was that every wait inside
+    /// `dump_table` is an `.await`, so a queued table costs a future rather
+    /// than a thread. That is true of the *waits*, and not of the work: each
+    /// dump hands its block write and its index seal to the blocking pool, and
+    /// the blocking pool is not the limit - the workers are, because the task
+    /// that awaits a pool job has to be polled for that job's result to be
+    /// taken. An unbounded fan-out therefore does not make the round finish
+    /// sooner past the worker count; it makes every additional dump hold its
+    /// table's rows in memory while it queues.
+    ///
+    /// Measured on the S scenario, the unbounded version peaked at 2082 MiB
+    /// against a 1 GiB ceiling while sealing 2950 indexes. Bounding it costs
+    /// nothing in throughput - the pool was already the real parallelism - and
+    /// bounds how much a round keeps allocated at once.
     async fn dump_in_parallel(&self, keys: Vec<String>) -> usize {
         if keys.is_empty() {
             return 0;
@@ -308,7 +318,12 @@ impl Engine {
             }
             return dumped;
         };
-        let workers = keys.len();
+        // One dump per worker: that is how many can make progress at once, and
+        // the rest only add to the bytes the round holds while it waits.
+        let workers = crate::scheduler::scheduler()
+            .workers()
+            .min(keys.len())
+            .max(1);
         let results = crate::fanout::map_async(keys, workers, move |key: String| {
             let engine = std::sync::Arc::clone(&engine);
             async move { Ok(engine.dump_table(&key).await) }

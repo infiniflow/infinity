@@ -236,8 +236,8 @@ impl Default for Config {
             peer_send_timeout: 0,
             log_filename: "infinity.log".into(),
             log_dir: "/var/infinity/log".into(),
-            log_to_stdout: true,
-            log_file_max_size: 1024 * 1024 * 1024,
+            log_to_stdout: false,
+            log_file_max_size: 100 * 1024 * 1024,
             log_file_rotate_count: 8,
             log_level: LogLevel::Info,
             data_dir: "/var/infinity/data".into(),
@@ -1015,8 +1015,8 @@ mod tests {
         assert_eq!(config.log_file_name(), "infinity.log");
         assert_eq!(config.log_dir(), "/var/infinity/log");
         assert_eq!(config.log_file_path(), "/var/infinity/log/infinity.log");
-        assert!(config.log_to_stdout());
-        assert_eq!(config.log_file_max_size(), 1024 * 1024 * 1024);
+        assert!(!config.log_to_stdout());
+        assert_eq!(config.log_file_max_size(), 100 * 1024 * 1024);
         assert_eq!(config.log_file_rotate_count(), 8);
         assert_eq!(config.log_level(), LogLevel::Info);
         assert_eq!(config.data_dir(), "/var/infinity/data");
