@@ -909,3 +909,86 @@ func TestCondition(t *testing.T) {
 		})
 	}
 }
+
+// TestParseExprInKeepsArgumentsWhoseRunesEndInAQuoteByte checks that every
+// element of an IN list survives parsing as its own argument. splitByComma used
+// to close a string literal on any rune whose low byte equals the quote byte
+// (大 is U+5927, 性 is U+6027), which glued the rest of the list into that
+// argument. ParsedExprToString prints the broken tree back as the original
+// text, so the round-trip tests above cannot see it: the argument list itself
+// has to be checked.
+func TestParseExprInKeepsArgumentsWhoseRunesEndInAQuoteByte(t *testing.T) {
+	tests := []struct {
+		name     string
+		expr     string
+		expected []string
+	}{
+		{"cjk first", "name IN ('大.pdf_para_1', '大.pdf_para_2')", []string{"大.pdf_para_1", "大.pdf_para_2"}},
+		{"cjk in the middle", "name IN ('a', '性', 'b')", []string{"a", "性", "b"}},
+		{"not in", "name NOT IN ('氧', 'b')", []string{"氧", "b"}},
+		{"ascii unchanged", "name IN ('a', 'b')", []string{"a", "b"}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parsed, err := infinity.ParseExpr(tt.expr)
+			if err != nil {
+				t.Fatalf("Failed to parse expression '%s': %v", tt.expr, err)
+			}
+			in := parsed.Type.InExpr
+			if in == nil {
+				t.Fatalf("Expression '%s' did not parse to an IN node: %s", tt.expr, infinity.ParsedExprToString(parsed))
+			}
+			if len(in.Arguments) != len(tt.expected) {
+				t.Fatalf("Expression '%s' parsed into %d IN arguments, want %d",
+					tt.expr, len(in.Arguments), len(tt.expected))
+			}
+			for i, arg := range in.Arguments {
+				c := arg.Type.ConstantExpr
+				if c == nil || c.StrValue == nil || *c.StrValue != tt.expected[i] {
+					t.Errorf("Argument %d of '%s' = %v, want %q", i, tt.expr, arg.Type, tt.expected[i])
+				}
+			}
+		})
+	}
+}
+
+// TestParseExprStringLiteralKeepsEscapedQuote checks that a quote escaped by
+// QuoteStringLiteral (doubled) comes back as one quote: QuoteStringLiteral and
+// splitByOperator already speak that form, parseConstant used to hand the pair
+// on untouched, so `QuoteStringLiteral("it's")` never matched a stored `it's`.
+func TestParseExprStringLiteralKeepsEscapedQuote(t *testing.T) {
+	for _, value := range []string{"it's", "a''b", "O'Neil", "plain"} {
+		expr := "name = " + infinity.QuoteStringLiteral(value)
+		parsed, err := infinity.ParseExpr(expr)
+		if err != nil {
+			t.Fatalf("Failed to parse expression '%s': %v", expr, err)
+		}
+		fn := parsed.Type.FunctionExpr
+		if fn == nil || len(fn.Arguments) != 2 {
+			t.Fatalf("Expression '%s' did not parse to a binary node: %s", expr, infinity.ParsedExprToString(parsed))
+		}
+		c := fn.Arguments[1].Type.ConstantExpr
+		if c == nil || c.StrValue == nil || *c.StrValue != value {
+			t.Errorf("'%s' parsed its right-hand literal as %v, want %q", expr, c, value)
+		}
+	}
+
+	// The same escape inside an IN list, and inside RegexFilter.
+	inParsed, err := infinity.ParseExpr("name IN (" + infinity.QuoteStringLiteral("it's") + ", 'other')")
+	if err != nil {
+		t.Fatalf("Failed to parse the IN expression: %v", err)
+	}
+	if in := inParsed.Type.InExpr; in == nil || len(in.Arguments) != 2 ||
+		*in.Arguments[0].Type.ConstantExpr.StrValue != "it's" || *in.Arguments[1].Type.ConstantExpr.StrValue != "other" {
+		t.Fatalf("IN list with an escaped quote parsed to %s", infinity.ParsedExprToString(inParsed))
+	}
+	reParsed, err := infinity.ParseExpr(infinity.RegexFilter("content", "(?i)it's a match"))
+	if err != nil {
+		t.Fatalf("Failed to parse the regex filter: %v", err)
+	}
+	fn := reParsed.Type.FunctionExpr
+	if fn == nil || len(fn.Arguments) != 2 || *fn.Arguments[1].Type.ConstantExpr.StrValue != "(?i)it's a match" {
+		t.Fatalf("RegexFilter with an escaped quote parsed to %s", infinity.ParsedExprToString(reParsed))
+	}
+}
