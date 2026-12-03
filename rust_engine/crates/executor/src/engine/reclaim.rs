@@ -284,23 +284,25 @@ impl Engine {
         self.choose_under_low()
     }
 
-    /// Dumps `keys` concurrently, **at most one per runtime worker**, and
+    /// Dumps `keys` concurrently, **at most two per runtime worker**, and
     /// returns how many released anything.
     ///
     /// It used to be unbounded. The reason given was that every wait inside
     /// `dump_table` is an `.await`, so a queued table costs a future rather
     /// than a thread. That is true of the *waits*, and not of the work: each
     /// dump hands its block write and its index seal to the blocking pool, and
-    /// the blocking pool is not the limit - the workers are, because the task
-    /// that awaits a pool job has to be polled for that job's result to be
-    /// taken. An unbounded fan-out therefore does not make the round finish
-    /// sooner past the worker count; it makes every additional dump hold its
-    /// table's rows in memory while it queues.
+    /// the task that awaits a pool job still has to be polled for that job's
+    /// result to be taken. Past the point where every worker can keep one dump
+    /// moving, an extra one does not finish sooner - it holds its table's rows
+    /// in memory while it queues.
+    ///
+    /// Two per worker rather than one: a dump spends part of its life waiting
+    /// on its pool job, and during that wait its worker is free to poll another
+    /// dump. One per worker would leave that gap unused; two keeps it filled
+    /// without letting the queue outrun the pool.
     ///
     /// Measured on the S scenario, the unbounded version peaked at 2082 MiB
-    /// against a 1 GiB ceiling while sealing 2950 indexes. Bounding it costs
-    /// nothing in throughput - the pool was already the real parallelism - and
-    /// bounds how much a round keeps allocated at once.
+    /// against a 1 GiB ceiling while sealing 2950 indexes.
     async fn dump_in_parallel(&self, keys: Vec<String>) -> usize {
         if keys.is_empty() {
             return 0;
@@ -318,10 +320,13 @@ impl Engine {
             }
             return dumped;
         };
-        // One dump per worker: that is how many can make progress at once, and
-        // the rest only add to the bytes the round holds while it waits.
-        let workers = crate::scheduler::scheduler()
-            .workers()
+        // Two dumps per worker. A dump is not pure CPU: its block write and its
+        // index seal go to the blocking pool, so while one dump's job runs the
+        // worker that handed it over is free to poll another. Two per worker
+        // keeps a worker busy through that hand-off without letting the queue
+        // grow past what the pool can drain - each queued dump still holds its
+        // table's rows, which is the memory the cap exists to bound.
+        let workers = (2 * crate::scheduler::scheduler().workers())
             .min(keys.len())
             .max(1);
         let results = crate::fanout::map_async(keys, workers, move |key: String| {

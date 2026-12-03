@@ -22390,13 +22390,13 @@ mod tests {
 
         let peak = peak.load(std::sync::atomic::Ordering::SeqCst);
         assert!(peak > 1, "the dumps must overlap, but the peak was {peak}");
-        // Bounded by the runtime's worker count: past that, an extra dump can
-        // only queue (see `dump_in_parallel`). Eight tables against a machine
-        // with at least two workers exercises both halves of the bound.
-        let workers = crate::scheduler::scheduler().workers();
+        // Bounded at two dumps per worker: past that, an extra dump can only
+        // queue (see `dump_in_parallel`). Eight tables against a machine with
+        // at least two workers exercises both halves of the bound.
+        let cap = 2 * crate::scheduler::scheduler().workers();
         assert!(
-            peak <= workers,
-            "the fan-out is capped at one dump per worker: peak {peak} > {workers}"
+            peak <= cap,
+            "the fan-out is capped at two dumps per worker: peak {peak} > {cap}"
         );
         for key in &keys {
             assert!(!e.table_has_unsealed(key), "{key} was drained");
