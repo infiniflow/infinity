@@ -29,7 +29,7 @@ use std::path::Path;
 /// default, the check in `Config::validate` and the accessor cannot disagree.
 pub const BUILD_VERSION: &str = "0.7.5";
 
-pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 10;
+pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 20;
 pub const DEFAULT_OPTIMIZE_INTERVAL_SECS: u64 = 30;
 pub const DEFAULT_CLEANUP_INTERVAL_SECS: u64 = 60;
 
@@ -790,6 +790,13 @@ impl Config {
             ("log_dir", self.log_dir.clone()),
             ("log_filename", self.log_filename.clone()),
             ("log_to_stdout", self.log_to_stdout.to_string()),
+            // Both are read by the file sink; leaving them out of the start-up
+            // line made a rotation that never fired look like a missing setting.
+            ("log_file_max_size", bytes_human(self.log_file_max_size)),
+            (
+                "log_file_rotate_count",
+                self.log_file_rotate_count.to_string(),
+            ),
             (
                 "optimize_interval",
                 format!("{}s", self.optimize_index_interval()),
@@ -1017,7 +1024,7 @@ mod tests {
         assert_eq!(config.storage_type(), StorageType::Local);
         assert_eq!(config.lru_num(), 7);
         assert_eq!(config.temp_dir(), "/var/infinity/tmp");
-        assert_eq!(config.checkpoint_interval(), 10);
+        assert_eq!(config.checkpoint_interval(), 20);
         assert_eq!(config.optimize_interval, 30);
         assert_eq!(config.cleanup_interval(), 60);
         assert_eq!(config.compact_interval(), 10);

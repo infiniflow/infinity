@@ -1,6 +1,6 @@
 [general]
 version                  = "0.7.5"
-time_zone                = "utc-8"
+time_zone                = "utc+8"
 
 [network]
 server_address           = "0.0.0.0"
@@ -15,11 +15,11 @@ log_dir                  = "/var/infinity/log"
 # Write each record to the console as well as the file. The start-up handshake
 # (`serving on ...`) is printed to stdout either way, so a supervisor that waits
 # for it does not depend on this.
-log_to_stdout            = false
+log_to_stdout            = true
 # The file is rotated once a record would take it past this size; `.1` .. `.N`
 # are kept, oldest dropped (`infinity.1.log`, like the reference).
-log_file_max_size        = "10GB"
-log_file_rotate_count    = 10
+log_file_max_size        = "1GB"
+log_file_rotate_count    = 8
 
 # trace/debug/info/warning/error/critical 6 log levels, default: info
 log_level               = "info"
@@ -40,9 +40,9 @@ catalog_dir             = "/var/infinity/catalog"
 # s means seconds, for example "60s", 60 seconds
 # m means minutes, for example "60m", 60 minutes
 # h means hours, for example "1h", 1 hour
-optimize_interval        = "10s"
+optimize_interval        = "30s"
 cleanup_interval         = "60s"
-compact_interval         = "120s"
+compact_interval         = "10s"
 storage_type             = "local"
 
 # dump memory index entry when it reachs the capacity
@@ -56,7 +56,7 @@ mem_index_capacity       = 65536
 # secret_key               = "minioadmin"
 # enable_https             = false
 
-snapshot_dir            = "/var/infinity/snapshots"
+snapshot_dir            = "/var/infinity/snapshot"
 
 [buffer]
 # Left unset on purpose. The Rust engine derives 90% of this machine's memory,
@@ -75,7 +75,7 @@ result_cache             = "off"
 # `FLUSH DATA` does not dump unless `[storage] flush_dumps_mem_index` is on.
 [wal]
 wal_dir                       = "/var/infinity/wal"
-checkpoint_interval      = "86400s"
+checkpoint_interval      = "20s"
 wal_compact_threshold         = "1GB"
 
 # flush_at_once: write and flush log each commit
