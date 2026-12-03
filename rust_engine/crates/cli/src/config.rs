@@ -179,11 +179,6 @@ pub struct Config {
     /// that default unreachable, and on a 30 GiB host it capped ingest at an
     /// eighth of the RAM nobody asked it to cap.
     buffer_manager_size: Option<i64>,
-    /// `[buffer] recovery_budget` in seconds: how long the open path may spend
-    /// filling index gaps before leaving the rest to the query path's exact
-    /// scan. `0` means no bound, which is the desktop default.
-    recovery_budget: u64,
-
     checkpoint_interval: u64,
     wal_compact_threshold: i64,
     wal_flush: String,
@@ -247,7 +242,6 @@ impl Default for Config {
             lru_num: 7,
             temp_dir: "/var/infinity/tmp".into(),
             buffer_manager_size: None,
-            recovery_budget: 0,
             checkpoint_interval: DEFAULT_CHECKPOINT_INTERVAL_SECS,
             wal_compact_threshold: 1024 * 1024 * 1024,
             wal_flush: txn::DEFAULT_WAL_FLUSH.as_str().into(),
@@ -455,7 +449,6 @@ impl Config {
             }
             ("buffer", "lru_num") => self.lru_num = integer()? as usize,
             ("buffer", "temp_dir") => self.temp_dir = string(),
-            ("buffer", "recovery_budget") => self.recovery_budget = parse_time_info(&string())?,
             ("buffer", "result_cache") => self.result_cache = string(),
             ("buffer", "cache_result_capacity") => self.cache_result_capacity = integer()? as u64,
             ("wal", "wal_dir") => self.wal_dir = string(),
@@ -650,10 +643,6 @@ impl Config {
     pub fn temp_dir(&self) -> &str {
         &self.temp_dir
     }
-    /// `[buffer] recovery_budget` in seconds; `0` means no bound.
-    pub fn recovery_budget(&self) -> u64 {
-        self.recovery_budget
-    }
     /// `[buffer] buffer_manager_size` in bytes.
     /// `[buffer] buffer_manager_size` in bytes.
     ///
@@ -757,7 +746,6 @@ impl Config {
                 "buffer_manager_size",
                 bytes_human(self.buffer_manager_size()),
             ),
-            ("recovery_budget", format!("{}s", self.recovery_budget)),
             ("mem_index_capacity", self.mem_index_capacity.to_string()),
             ("lru_num", self.lru_num.to_string()),
             ("temp_dir", self.temp_dir.clone()),
@@ -1327,7 +1315,6 @@ wal_flush = "only_write"
 
         for key in [
             "buffer_manager_size",
-            "recovery_budget",
             "wal_flush",
             "catalog_dir",
             "storage_type",
@@ -1378,7 +1365,6 @@ wal_flush = "only_write"
                 .contains("iB"),
             "the ceiling carries its unit"
         );
-        assert!(object.contains_key("recovery_budget"));
         assert_eq!(object["wal_flush"], "flush_per_second");
 
         // A value containing a quote and a backslash still yields valid JSON.
@@ -1416,15 +1402,6 @@ wal_flush = "only_write"
             checked += 1;
         }
         assert!(checked > 0, "conf/ holds configs to check");
-    }
-
-    /// The checked-in config carries the recovery budget, so `Config::init`
-    /// has to accept it: a key it does not know is `InvalidConfig`.
-    #[test]
-    fn the_shipped_config_loads_its_recovery_budget() {
-        let mut config = Config::default();
-        config.init(Some(&fixture("infinity_conf.toml"))).unwrap();
-        assert_eq!(config.recovery_budget(), 0);
     }
 
     /// `[wal] wal_flush` takes each of the engine's three modes; anything else

@@ -118,13 +118,11 @@ memory_tick()                                 // trigger_loop 的 memory 链，�
 ```toml
 [buffer]
 buffer_manager_size = "4GB"     # 上限；水位由它的百分比派生
-recovery_budget     = "0s"      # open 时填 gap 的时间预算；0 = 不限
 ```
 
 | 项 | 默认 | 说明 |
 |---|---|---|
 | `buffer_manager_size` | 物理内存的 90%（有 cgroup 上限时按它） | `memory_low` = 70%，`memory_middle` = 80%，critical = 90% |
-| `recovery_budget` | `0` | `recover_mem_index` 的时间预算 |
 
 **没有"未落盘配额"这个键**。内存压力由进程水位判定，重启 gap 由 checkpoint 节奏界定——两者都不需要额外阈值。
 

@@ -823,6 +823,12 @@ impl Engine {
                     for built in entry.text_built.values_mut() {
                         built.0 = epoch;
                     }
+                    // The merge **renumbers** rows, so a watermark stated in the
+                    // old ids says nothing about the new layout - the ids it
+                    // names were retired and their rows now carry higher ones.
+                    // Clearing it makes the next write take its batch instead of
+                    // skipping it, which is what a renumbered table needs.
+                    entry.built_up_to = 0;
                     entry.sparse.clear();
                     entry.mv.clear();
                     entry.hnsw_mem.clear();
@@ -1037,10 +1043,64 @@ impl Engine {
                 .filter(|(_, (_, built_ts))| *built_ts < entry.text_min_ts)
                 .map(|(index_id, _)| *index_id)
                 .collect();
-            for index_id in stale {
-                entry.text.remove(&index_id);
-                entry.text_built.remove(&index_id);
+            for index_id in &stale {
+                entry.text.remove(index_id);
+                entry.text_built.remove(index_id);
+                // A cache dropped for being older than the visible layout takes
+                // the table-wide promise with it.
+                entry.built_up_to = 0;
             }
+        }
+        // Every full-text index the table declares that this process does not
+        // hold a usable cache for is built **here**, inside the compaction's
+        // bottom half.
+        //
+        // Read the other way round, that is the rule a query follows: it takes
+        // the cache and never builds one, so an index with none has to be
+        // rebuilt by a writer. The compaction is one - it renumbers every row,
+        // which is why the caches above were retired - and doing it here means
+        // the commit is still unpublished (`_visible` is alive), so no statement
+        // can observe the gap between "retired" and "rebuilt".
+        //
+        // The set is every full-text index the catalog lists, not just the ones
+        // this pass dropped: a cache the process never had (a table whose first
+        // statement after open is a compaction, a load that failed) needs the
+        // same answer.
+        let Ok(list) = self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))
+        else {
+            return Ok(());
+        };
+        let tkey = self.table_key(table);
+        for im in list
+            .iter()
+            .filter(|im| im.index_type.eq_ignore_ascii_case("FULLTEXT"))
+        {
+            let cached = {
+                let tables = self.tables.lock().unwrap();
+                tables.get(&tkey).is_some_and(|entry| {
+                    entry.text.get(&im.id).is_some_and(|_| {
+                        entry
+                            .text_built
+                            .get(&im.id)
+                            .is_some_and(|(built_epoch, built_ts)| {
+                                *built_epoch == entry.text_epoch && *built_ts >= entry.text_min_ts
+                            })
+                    })
+                })
+            };
+            if cached {
+                continue;
+            }
+            let tokenizer = self.index_tokenizer(table, &im.column);
+            // Best effort: a build that fails here leaves the column on the
+            // exact scan, which is the state a failed index is in everywhere
+            // else too.
+            let _ = self
+                .text_index_build(table, im.id, &im.column, tokenizer)
+                .await;
         }
         Ok(())
     }

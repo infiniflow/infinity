@@ -417,13 +417,6 @@ async fn configure_server(
     let compact = resolved.compact_interval();
     let optimize = configured_interval(text, "optimize_interval")?
         .unwrap_or(config::DEFAULT_OPTIMIZE_INTERVAL_SECS);
-    // `[buffer] recovery_budget`: how long the open path may spend filling
-    // index gaps before the query path's exact scan takes over. A server wants
-    // this bounded (R3 of `docs/checkpoint.md`); an absent key keeps 0, which is
-    // the desktop's "pay it once, at open".
-    if let Some(secs) = configured_interval(text, "recovery_budget")? {
-        engine.set_recovery_budget_ms(secs.saturating_mul(1000));
-    }
     if !maintenance {
         engine
             .start_background_tasks(

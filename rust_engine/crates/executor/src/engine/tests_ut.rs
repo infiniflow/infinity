@@ -819,11 +819,13 @@ mod tests {
             3,
             "and the kept cache still answers for the merged layout"
         );
-        // A build of the *merged* layout still publishes: with the kept cache
-        // dropped, the next query rebuilds it and the one after that reuses the
-        // same instance. A segment check that refused those instead would
-        // rebuild the column on every query - the shape that once kept a `MATCH`
-        // running for a whole gate timeout.
+        // A build of the *merged* layout still publishes, and a query reuses it.
+        //
+        // The build is driven from the builder (`text_index_build`), not from a
+        // query: a query reads the cache and never fills one. Both are the same
+        // code the open walk and the write path run, so what this pins is that a
+        // build over live segments is accepted while one over a retired segment
+        // (above) is refused.
         {
             let mut tables = e.tables.lock().unwrap();
             let entry = tables.entry(tkey.clone()).or_default();
@@ -837,13 +839,16 @@ mod tests {
                 .get(&tkey)
                 .and_then(|entry| entry.text.get(&index_id).cloned())
         };
-        assert_eq!(rows(&e, q).await.len(), 3);
+        let tokenizer = e.index_tokenizer("retired", "body");
+        e.text_index_build("retired", index_id, "body", tokenizer)
+            .await
+            .expect("a build of the merged layout publishes");
         let first = cached(&e).expect("the build of the merged layout was published");
         assert_eq!(rows(&e, q).await.len(), 3);
         let again = cached(&e).expect("the published cache is still there");
         assert!(
             std::sync::Arc::ptr_eq(&first, &again),
-            "the merged layout is rebuilt on every query instead of reused"
+            "a query must reuse the published cache, not rebuild it"
         );
     }
 
@@ -1005,13 +1010,11 @@ mod tests {
         );
     }
 
-    /// The worst schedule: every attempt is both renumbered *and* left without a
-    /// cache to read. Answering from such a build returns rows no fetch can
-    /// resolve (an empty `MATCH` on a table full of matches), so the statement
-    /// has to fail instead.
+    /// The worst schedule: the build is renumbered *and* left without a cache
+    /// to publish into. It must still answer for the snapshot it read and must
+    /// not be cached, because its postings name ids a merge retired.
     #[tokio::test]
-    async fn a_build_that_can_never_publish_fails_instead_of_answering() {
-        let q = "SELECT doctitle FROM raced2 SEARCH MATCH TEXT (body, 'harmful chemical', 3);";
+    async fn a_build_that_can_never_publish_answers_only_its_own_snapshot() {
         let dir = tempdir().unwrap();
         let e = std::sync::Arc::new(
             Engine::open_async(dir.path(), Default::default())
@@ -1060,31 +1063,51 @@ mod tests {
                 }
             })
         })));
-        let result = e.execute(q).await;
+        // The builder is driven directly: a query reads the cache and never
+        // builds, so the "every attempt is invalidated" schedule can only be
+        // exercised through the builder itself.
+        let index_id = e
+            .fulltext_index_id("raced2", "body")
+            .expect("the index is recorded in the catalog");
+        let tokenizer = e.index_tokenizer("raced2", "body");
+        let built = e
+            .text_index_build("raced2", index_id, "body", tokenizer)
+            .await;
         crate::engine::statements::set_text_build_hook(None);
-        // A build a merge invalidated still describes the rows *this* statement
-        // read (one read, one snapshot), so it answers this query and is simply
-        // not cached. Retrying it instead is what kept one `MATCH` running for
-        // the whole gate timeout: with a cache that never catches up (imports
+        // A build a merge invalidated still describes the rows *its* read saw
+        // (one read, one snapshot), so the builder returns it and caches
+        // nothing. Retrying instead is what kept one `MATCH` running for the
+        // whole gate timeout: with a cache that never catches up (imports
         // bypass the DML hooks) every attempt rebuilt the column and every
         // rebuild was invalidated again.
-        let Ok(out) = result else {
-            panic!("the query was answered by a failed index: {result:?}");
+        let built = match built {
+            Ok(built) => built,
+            Err(err) => panic!("the build answered nothing at all: {err}"),
         };
-        let QueryResult::Rows { rows: hits, .. } = &out[0] else {
-            panic!("the query returned no rows: {out:?}");
-        };
+        // It queried its own snapshot: every row it read has a document.
         assert_eq!(
-            hits.len(),
-            3,
-            "the invalidated build did not answer its own snapshot: {hits:?}"
+            built.read().await.covered_rows(),
+            30,
+            "the invalidated build did not cover the rows it read"
+        );
+        // And it is not in the cache, so the next statement cannot be served
+        // ids a merge retired.
+        let cached = {
+            let tables = e.tables.lock().unwrap();
+            tables
+                .get(&e.table_key("raced2"))
+                .and_then(|entry| entry.text.get(&index_id).cloned())
+        };
+        assert!(
+            cached.is_none(),
+            "a build a merge invalidated was published anyway"
         );
     }
 
-    /// The caches a compaction drops are read by every query and written by
-    /// every rebuild, so the two race in production. Churn them from several
-    /// threads: a query may answer from a build that a merge invalidated, but a
-    /// build may not land in the cache, so no hit may go missing.
+    /// The caches a compaction touches are read by every query and written by
+    /// the builder, so the two race in production. Churn them from several
+    /// threads: the reader must keep answering while merges land, and no hit may
+    /// go missing.
     #[tokio::test]
     async fn concurrent_compactions_never_lose_fulltext_hits() {
         let q = "SELECT id FROM ch SEARCH MATCH TEXT (body, 'harmful chemical', 500);";
@@ -1537,21 +1560,19 @@ mod tests {
                 entry.text_built.clear();
             }
         }
-        assert_eq!(rows(&engine, q).await.len(), 3, "during the compaction");
+        // The builder, not a query: a query reads the cache and never fills one.
+        //
         // The catalog still names segment 0's chunk, so a build that trusted the
-        // records covered a segment the table no longer has: `publish_text_index`
-        // refuses it and the cache stays empty. A build over live segments only
-        // is the layout's own answer and is cached.
+        // records would map a segment the table no longer has. The live-segment
+        // filter must drop it, and what gets published holds only the merged
+        // segment.
+        let tokenizer = engine.index_tokenizer("retired_chunk", "body");
+        let built = engine
+            .text_index_build("retired_chunk", index_id, "body", tokenizer)
+            .await
+            .expect("a build over the live layout publishes");
         {
-            let cached = {
-                let tables = engine.tables.lock().unwrap();
-                tables
-                    .get(&tkey)
-                    .and_then(|entry| entry.text.get(&index_id))
-                    .cloned()
-            };
-            let cached = cached.expect("the build mapped rows the table no longer has");
-            let index = cached.read().await;
+            let index = built.read().await;
             for segment in &index.reader.segments {
                 assert_eq!(
                     (segment.reader.base_row_id() >> 32) as u32,
@@ -5683,7 +5704,8 @@ mod tests {
         let mask = e
             .columnar_mask_rows("cm", &[&both])
             .await
-            .expect("a fulltext conjunct must not defeat the whole mask");
+            .expect("a fulltext conjunct must not defeat the whole mask")
+            .expect("a mask for a shape the columnar path covers");
         let mut admitted: Vec<u64> = mask.iter().collect();
         admitted.sort_unstable();
         // Row 0 is `(1,1,'alpha chemical')`: the only one both conjuncts keep.
@@ -5734,7 +5756,8 @@ mod tests {
         let mask = e
             .columnar_mask_rows("cf", &[&both])
             .await
-            .expect("a constant-false conjunct must still yield a candidate mask");
+            .expect("a constant-false conjunct must still yield a candidate mask")
+            .expect("a mask for a shape the columnar path covers");
         let admitted: Vec<u64> = mask.iter().collect();
         assert!(
             admitted.is_empty(),
@@ -5798,7 +5821,11 @@ mod tests {
                 .filter(|(_, row)| row[pos("avail")] == Value::Int(1) && both.eval_predicate(row))
                 .map(|(seq, _)| seq as u64)
                 .collect();
-            let mut got: Vec<u64> = mask.expect("mask").iter().collect();
+            let mut got: Vec<u64> = mask
+                .expect("the mask call")
+                .expect("a mask for this shape")
+                .iter()
+                .collect();
             got.sort_unstable();
             assert_eq!(got, row_path, "query {query:?} opts {opts:?}");
         }
@@ -5838,6 +5865,7 @@ mod tests {
                 .columnar_mask_rows("st", &[&fulltext])
                 .await
                 .expect("mask")
+                .expect("a mask")
                 .iter()
                 .collect();
             mask.sort_unstable();
@@ -5880,8 +5908,8 @@ mod tests {
         let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
         let scored = Expr::FullText(pos("body"), "alpha".into(), "threshold=0.5".into());
         assert!(
-            e.fulltext_filter_rows("th", &scored).await.is_none(),
-            "a threshold filter must defer to the exact scan"
+            e.fulltext_filter_rows("th", &scored).await.is_err(),
+            "a threshold filter has no index answer and must say so"
         );
 
         // The query still answers the matching row.
@@ -17923,29 +17951,6 @@ mod tests {
         assert_eq!(pending, 0, "the dump released the recovered tail");
     }
 
-    /// The budget is exercised by the acceptance run in `§6.3` (a real dataset
-    /// with a measured open), not here: `recover_mem_index` starts its own clock,
-    /// so a unit-sized gap finishes before any millisecond bound can bite, and a
-    /// test that slept to cross one would measure the sleep.
-    #[test]
-    fn the_recovery_budget_round_trips() {
-        let dir = tempdir().unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
-        let e = rt
-            .block_on(Engine::open_async(dir.path(), Default::default()))
-            .unwrap();
-        assert_eq!(
-            e.recovery_budget_ms(),
-            0,
-            "the desktop default is unbounded"
-        );
-        e.set_recovery_budget_ms(5_000);
-        assert_eq!(e.recovery_budget_ms(), 5_000);
-    }
-
     /// A tree the process already holds is **serialised** instead of being
     /// rebuilt (`docs/checkpoint.md` §5 item 3).
     ///
@@ -21759,6 +21764,338 @@ mod tests {
         assert!(
             !chosen.contains(&big),
             "the backed-off table itself is not attempted: {chosen:?}"
+        );
+    }
+
+    /// The watermark is the **unsealed segment's** end, recorded by the walk
+    /// that fills the chunk gap, and it gates a writer's batch.
+    ///
+    /// The reference keeps exactly one unsealed segment per table - the one an
+    /// `APPEND`/`UPDATE` fills - and it is not necessarily the table's
+    /// highest-numbered segment (an `IMPORT` after an `APPEND` leaves a newer,
+    /// sealed segment above it). So the watermark has to be that segment's end:
+    /// the table's last row would claim rows no append ever touched, and a later
+    /// append skipped against it would lose its postings.
+    ///
+    /// The writer is [`Engine::recover_mem_index`]: it is the one walk that knows
+    /// both sides of the delta (the block rows and the rows the chunks cover) for
+    /// **every** index of the table, which is what makes a table-wide bound
+    /// sound. A single-column build cannot vouch for its siblings, so it does
+    /// not write one.
+    #[tokio::test]
+    async fn the_build_watermark_is_the_unsealed_segments_end() {
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE wm (id INT, body VARCHAR);")
+                .await
+                .unwrap();
+            e.execute("INSERT INTO wm VALUES (0, 'alpha'), (1, 'beta');")
+                .await
+                .unwrap();
+            let key = e.table_key("default_db.wm");
+            // Nothing has recovered anything yet, so nothing may be skipped.
+            assert_eq!(
+                e.tables
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map_or(0, |x| x.built_up_to),
+                0,
+                "no build yet, so no watermark"
+            );
+            assert_eq!(
+                e.unsealed_segment_max_row("default_db.wm"),
+                Some(1),
+                "both appends are in one unsealed segment"
+            );
+            e.execute("CREATE INDEX wm_i ON wm (body) USING FULLTEXT;")
+                .await
+                .unwrap();
+        }
+        // Reopen: the recover walk rebuilds the rows the chunks do not cover,
+        // and that is what establishes the table-wide bound.
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let key = e.table_key("default_db.wm");
+        assert_eq!(
+            e.tables
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map_or(0, |x| x.built_up_to),
+            1,
+            "the recovery walk recorded the unsealed segment's end"
+        );
+
+        // The writer's rule, stated the way `apply_index_batch` applies it.
+        let skipped = |last: u64| {
+            let up_to = e
+                .tables
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map_or(0, |x| x.built_up_to);
+            up_to != 0 && last <= up_to
+        };
+        assert!(skipped(1), "a batch the walk already indexed is skipped");
+        assert!(
+            !skipped(2),
+            "a batch past the watermark still needs entries"
+        );
+
+        // And the behaviour behind that rule: a row appended after the reopen is
+        // searchable, i.e. its batch was not skipped.
+        e.execute("INSERT INTO wm VALUES (2, 'gamma');")
+            .await
+            .unwrap();
+        let found = rows(
+            &e,
+            "SELECT id FROM wm SEARCH MATCH TEXT (body, 'gamma', 10);",
+        )
+        .await;
+        assert_eq!(
+            found,
+            vec![vec!["2".to_string()]],
+            "the appended row reached the index"
+        );
+    }
+
+    /// A MULTIVECTOR index recovers its gap at open like every other kind, so
+    /// a table carrying one **does** get a watermark - and a batch it already
+    /// holds is skipped instead of being written twice.
+    ///
+    /// It used to be registered empty and left for the first search to fill,
+    /// which is why this table had no watermark: nothing at open knew whether
+    /// its rows were in the index. The recovery walk now loads it, which makes
+    /// the same promise the full-text index beside it makes.
+    #[tokio::test]
+    async fn a_multivector_index_recovers_its_gap_at_open() {
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE mvw (id INT, body VARCHAR, t TENSOR(FLOAT,2));")
+                .await
+                .unwrap();
+            e.execute(
+                "INSERT INTO mvw VALUES (0, 'alpha', [[1.0,0.0]]), (1, 'beta', [[0.0,1.0]]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX mvw_ft ON mvw (body) USING FULLTEXT;")
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE INDEX mvw_mv ON mvw (t) USING PLAID WITH (nbits = 4, n_centroids = 2);",
+            )
+            .await
+            .unwrap();
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let key = e.table_key("default_db.mvw");
+        assert_eq!(
+            e.tables
+                .lock()
+                .unwrap()
+                .get(&key)
+                .map_or(0, |x| x.built_up_to),
+            1,
+            "the walk loaded every index, so the table has a watermark"
+        );
+        // Rows appended after the reopen still reach both indexes.
+        e.execute("INSERT INTO mvw VALUES (2, 'gamma', [[1.0,1.0]]);")
+            .await
+            .unwrap();
+        let found = rows(
+            &e,
+            "SELECT id FROM mvw SEARCH MATCH TENSOR (t, [[1.0,0.0]], 'float', 'maxsim', 'topn=3');",
+        )
+        .await;
+        assert!(
+            found.iter().any(|r| r[0] == "2"),
+            "the appended tensor row is searchable: {found:?}"
+        );
+        let text = rows(
+            &e,
+            "SELECT id FROM mvw SEARCH MATCH TEXT (body, 'gamma', 10);",
+        )
+        .await;
+        assert_eq!(text, vec![vec!["2".to_string()]], "and the text one too");
+    }
+
+    /// A multi-vector index whose cache a compaction cleared is refilled by the
+    /// next append, not silently skipped.
+    ///
+    /// A merge renumbers every row and drops the `mv` registry entry. The write
+    /// hook only feeds an index it finds registered, so without a gap fill at
+    /// the write the appended row landed in neither the tail nor a chunk - and
+    /// nothing but a later rebuild from the blocks could find it.
+    #[tokio::test]
+    async fn an_append_after_a_compaction_refills_the_multivector_cache() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mvc (id INT, t TENSOR(FLOAT,2));")
+            .await
+            .unwrap();
+        for part in 0..4 {
+            let mut values = Vec::new();
+            for i in 0..8192 {
+                let id = part * 8192 + i;
+                values.push(format!("({id}, [[{},{}]])", id % 7, (id + 1) % 5));
+            }
+            let path = dir.path().join(format!("mvc{part}.csv"));
+            let body: String = values
+                .iter()
+                .map(|row| {
+                    let inner = row
+                        .trim_start_matches('(')
+                        .trim_end_matches(')')
+                        .split_once(", ")
+                        .map(|(id, t)| format!("{id},\"{t}\""))
+                        .unwrap();
+                    format!("{inner}\n")
+                })
+                .collect();
+            std::fs::write(&path, body).unwrap();
+            e.execute(&format!(
+                "COPY mvc FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+                path.display()
+            ))
+            .await
+            .unwrap();
+        }
+        e.execute("CREATE INDEX mvc_mv ON mvc (t) USING PLAID WITH (nbits = 4, n_centroids = 4);")
+            .await
+            .unwrap();
+        assert_eq!(e.notify_compact().await, 1);
+        // The merge cleared the registry; the tables entry must have no `mv`.
+        let tkey = e.table_key("default_db.mvc");
+        assert!(
+            e.tables
+                .lock()
+                .unwrap()
+                .get(&tkey)
+                .is_none_or(|x| x.mv.is_empty()),
+            "the compaction cleared the cache"
+        );
+        // An append after it must reach the tensor index. The check is on the
+        // write, not on a later search: the search path loads a missing index
+        // itself, so a short answer would prove nothing about this hook.
+        e.execute("INSERT INTO mvc VALUES (40000, [[1.0,1.0]]);")
+            .await
+            .unwrap();
+        let registered = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&tkey)
+            .map(|entry| {
+                entry
+                    .mv
+                    .contains_key(&e.test_index_id("default_db.mvc", "t", "PLAID"))
+            })
+            .unwrap_or(false);
+        assert!(
+            registered,
+            "the write re-registered the multi-vector index the compaction dropped"
+        );
+        // `plaid_n_full_scores` asks the index to score its whole candidate
+        // pool exactly, so a short answer is a missing row and not an
+        // approximation (PLAID is approximate by construction).
+        let found = rows(
+            &e,
+            "SELECT id FROM mvc SEARCH MATCH TENSOR (t, [[1.0,1.0]], 'float', 'maxsim', \
+             'topn=40000;plaid_centroid_score_threshold=0;plaid_n_full_scores=40000');",
+        )
+        .await;
+        assert!(
+            found.iter().any(|r| r[0] == "40000"),
+            "the appended row reached the refilled index: {} hits",
+            found.len()
+        );
+    }
+
+    /// A query never builds an index, and a compaction leaves the cache in a
+    /// state a query can read.
+    ///
+    /// The read path takes the registered index and nothing else: it does not
+    /// map chunks, does not read blocks, and does not fill the gap between them.
+    /// That is only safe while the two writers - the open walk and the pass a
+    /// write runs after its bottom half - leave every cache loaded, which is
+    /// why a compaction rebuilds the caches its own ageing drops before the
+    /// commit is published.
+    #[tokio::test]
+    async fn a_query_reads_the_cache_and_never_builds_one() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE qnb (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX qnb_body ON qnb (body) USING FULLTEXT")
+            .await
+            .unwrap();
+        for i in 0..40 {
+            e.execute(&format!(
+                "INSERT INTO qnb VALUES ({i}, 'harmful chemical row{i}');"
+            ))
+            .await
+            .unwrap();
+        }
+        e.flush().await.unwrap();
+        let q = "SELECT id FROM qnb SEARCH MATCH TEXT (body, 'harmful chemical', 3);";
+        assert_eq!(rows(&e, q).await.len(), 3);
+
+        let index_id = e
+            .fulltext_index_id("qnb", "body")
+            .expect("the index is recorded in the catalog");
+        let cached = |e: &Engine| {
+            e.tables
+                .lock()
+                .unwrap()
+                .get(&e.table_key("qnb"))
+                .and_then(|entry| entry.text.get(&index_id).cloned())
+        };
+        // Drop the cache, then query: the statement must fail rather than build.
+        // A query that silently rebuilt here is what put a column's analysis on
+        // the read path in the first place.
+        {
+            let mut tables = e.tables.lock().unwrap();
+            let entry = tables.entry(e.table_key("qnb")).or_default();
+            entry.text.clear();
+            entry.text_built.clear();
+        }
+        let cold = e.execute(q).await;
+        assert!(
+            cold.is_err(),
+            "a query built the index it was only supposed to read: {cold:?}"
+        );
+        assert!(
+            cached(&e).is_none(),
+            "the failed statement still published a cache"
+        );
+
+        // A compaction owns its caches: it rebuilds what its ageing dropped, in
+        // its own bottom half, so the next query is served again.
+        e.compact_all_segments("default_db.qnb").await.unwrap();
+        assert!(
+            cached(&e).is_some(),
+            "the compaction left the column without a cache"
+        );
+        assert_eq!(
+            rows(&e, q).await.len(),
+            3,
+            "the next query is answered from the cache the compaction rebuilt"
         );
     }
 

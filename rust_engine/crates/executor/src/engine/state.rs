@@ -5612,6 +5612,7 @@ impl Default for TableEntry {
             text: Default::default(),
             text_epoch: 0,
             text_built: Default::default(),
+            built_up_to: 0,
             text_min_ts: 0,
             secondary: Default::default(),
             vector: Default::default(),
@@ -6106,6 +6107,32 @@ pub(crate) struct TableEntry {
     /// a bump was built from the layout that bump retired, and one built at an
     /// older `read_ts` names rows a later merge moved.
     pub(crate) text_built: HashMap<u64, (u64, u64)>,
+    /// The highest row id the table's **unsealed segment** held when every
+    /// in-memory index was last known to be complete for it. `0` means "not
+    /// established yet".
+    ///
+    /// The reference has exactly **one** unsealed segment per table: the one an
+    /// `APPEND`/`UPDATE` is filling (`TableEntry::row_counter` is its
+    /// `(segment, offset, sealed)`). It is not necessarily the highest-numbered
+    /// segment - an `APPEND` followed by an `IMPORT` leaves the import's sealed
+    /// segment above it - so "the table's last row" is the wrong figure here and
+    /// the unsealed segment's own end is the right one.
+    ///
+    /// A build derives this without asking any index: the rows the **blocks**
+    /// hold minus the rows the index's **chunks** cover is the delta it has to
+    /// feed into the memory index (`recover_mem_index`'s `gap`). Feeding that
+    /// delta makes the memory index hold every block row, so the watermark is
+    /// the unsealed segment's highest id - the top of the appends that are about
+    /// to arrive - and a writer whose batch ends at or below it needs to add
+    /// nothing.
+    ///
+    /// **Only written when the walk could vouch for every index of the table.**
+    /// The value is a promise each of them has to keep, so one it could not
+    /// account for - a column that is not a decodable vector, options it cannot
+    /// parse, a load that failed - leaves the table without one. Missing is the
+    /// safe direction: a writer then adds a batch it may not have needed, while
+    /// a wrong watermark would skip a batch and lose its entries for good.
+    pub(crate) built_up_to: u64,
     /// The commit ts of the last compaction whose drops are visible. A build
     /// that read at an older ts saw the source segments, so its postings name
     /// rows the merge retired; publishing it is refused.
@@ -6884,17 +6911,6 @@ pub(crate) struct Context {
     /// counter is what it waits on: the dump marks the value it has seen and
     /// only dumps once a newer one appears.
     pub(crate) checkpoints_completed: std::sync::atomic::AtomicU64,
-    /// `[buffer] recovery_budget` in milliseconds: how long `recover_mem_index`
-    /// may spend filling gaps before it leaves the rest to the next dump. `0`
-    /// means no bound.
-    ///
-    /// A gap left unfilled is **correct** - the query path scans it exactly - but
-    /// it is invisible to the sweep while the tail stays empty
-    /// (`TailState::Empty -> continue`), which is the state
-    /// `docs/checkpoint.md` §5.2 calls permanent. Every index this budget stops
-    /// is therefore marked unsealed, so the next dump rebuilds it rather than
-    /// forgetting it.
-    pub(crate) recovery_budget_ms: std::sync::atomic::AtomicU64,
     /// Per-index recall monitors (§11.3 item 4), keyed by table **and** catalog
     /// index id: an id is unique within a table, not across the engine, so keying
     /// on it alone let two tables with an index of the same id share one target,

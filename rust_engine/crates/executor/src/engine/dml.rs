@@ -1986,6 +1986,92 @@ impl Engine {
         }
     }
 
+    /// Makes sure every multi-vector and sparse index of `table` has a memory
+    /// entry, loading the one that is missing from its chunks and the blocks.
+    ///
+    /// The write hooks only feed indexes they find registered; an absent one is
+    /// skipped in silence, because "no index" and "not loaded yet" look the
+    /// same to them. That silence is correct for a column with no index and
+    /// wrong for one whose cache went away: a compaction clears both registries
+    /// (`admin.rs`, before it renumbers), and a load that could not decode a
+    /// column leaves none to begin with.
+    ///
+    /// Both loaders are the same `blocks - chunks` walk the open path uses, so
+    /// calling one here costs the gap and not the table, and an index already
+    /// registered is returned as it stands.
+    async fn ensure_multivector_and_sparse_caches(&self, table: &str) {
+        let tkey = self.table_key(table);
+        let (mv_missing, sparse_missing) = {
+            let tables = self.tables.lock().unwrap();
+            let entry = tables.get(&tkey);
+            let mv = entry.is_none_or(|e| e.mv.is_empty());
+            let sparse = entry.is_none_or(|e| e.sparse.is_empty());
+            (mv, sparse)
+        };
+        if mv_missing {
+            let Ok(indexes) = self
+                .storage
+                .catalog
+                .indexes_of_table(&self.qualified_table(table))
+            else {
+                return;
+            };
+            let Ok(schema) = self.table_schema(table) else {
+                return;
+            };
+            for im in indexes
+                .iter()
+                .filter(|im| is_multivector_kind(&im.index_type))
+            {
+                let Some(ci) = schema.iter().position(|c| c == &im.column) else {
+                    continue;
+                };
+                let Some(dims) = self
+                    .column_types(table)
+                    .ok()
+                    .and_then(|types| types.get(ci).and_then(|t| crate::type_dim(t)))
+                else {
+                    continue;
+                };
+                if dims == 0 {
+                    continue;
+                }
+                let _ = self
+                    .multivector_index_by_id(table, &im.column, im.id, dims)
+                    .await;
+            }
+        }
+        if sparse_missing {
+            let Ok(indexes) = self
+                .storage
+                .catalog
+                .indexes_of_table(&self.qualified_table(table))
+            else {
+                return;
+            };
+            let Ok(schema) = self.table_schema(table) else {
+                return;
+            };
+            for im in indexes.iter().filter(|im| {
+                im.index_type.eq_ignore_ascii_case("BMP")
+                    || im.index_type.eq_ignore_ascii_case("SPARSE")
+            }) {
+                let Some(ci) = schema.iter().position(|c| c == &im.column) else {
+                    continue;
+                };
+                let Some(width) = self
+                    .column_types(table)
+                    .ok()
+                    .and_then(|types| types.get(ci).cloned())
+                    .map(|ty| sparse_idx_width(&ty))
+                else {
+                    continue;
+                };
+                let _ = self.sparse_index_by_id(table, &im.column, im.id, width);
+            }
+        }
+    }
+
     /// `index id -> column` for the table's indexes, resolved from the catalog.
     ///
     /// The in-memory registries are keyed by index id, so a hook that walks one
@@ -2360,6 +2446,32 @@ impl Engine {
         // guard).
         if self.table_has_memory_index(table) || self.has_index_declaration(table) {
             let index_table = table;
+            // **Already in the memory indexes.** A build fills the delta between
+            // what the blocks hold and what the chunks cover, then records the
+            // table's **unsealed segment** end (`TableEntry::built_up_to`) - the
+            // one segment an `APPEND`/`UPDATE` is filling, which is not
+            // necessarily the table's highest-numbered one. So this batch needs
+            // its own index entries only when its last row is **above** that
+            // watermark; at or below it every index already holds the row, and
+            // feeding it again would double the postings, the coverage count and
+            // the ranking.
+            //
+            // Index-kind neutral: both sides are facts about row ids, not about
+            // an index's own state. One comparison, no index lock, so a writer
+            // never queues behind a build or a query.
+            if batch_len > 0 {
+                let last = range_seq(batch_len - 1) as u64;
+                let built_up_to = self
+                    .tables
+                    .lock()
+                    .unwrap()
+                    .get(&self.table_key(index_table))
+                    .map_or(0, |entry| entry.built_up_to);
+                if built_up_to != 0 && last <= built_up_to {
+                    self.refresh_memindex_charge(table);
+                    return;
+                }
+            }
             // The cells rendered once above are the index's input too: the
             // full-text hook tokenises them, the multi-value/sparse/vector
             // hooks parse their own column and the secondary hook decodes
@@ -2465,6 +2577,16 @@ impl Engine {
         // The multi-vector and sparse indexes share this DML hook: it is the one
         // place every write path (SQL INSERT/UPDATE, COPY, Thrift insert) goes
         // through.
+        //
+        // The hooks feed **cached** indexes only: one that is not registered is
+        // skipped in silence. A cache goes away for reasons that say nothing
+        // about the rows - a compaction renumbers and clears it, a load that
+        // could not decode a column leaves none - so the builder fills it from
+        // the blocks first (the same `blocks - chunks` gap the open walk fills)
+        // and the batch then lands on top. Without this a write after a
+        // compaction left those rows in neither the tail nor a chunk, and only a
+        // later rebuild from the blocks could find them.
+        self.ensure_multivector_and_sparse_caches(table).await;
         self.update_multivector_indexes_batch(table, rows, schema);
         self.update_sparse_indexes_batch(table, rows, schema);
         let tkey = self.table_key(table);
@@ -3484,22 +3606,6 @@ impl Engine {
         self.context
             .memindex_capacity
             .store(rows, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// Sets `[buffer] recovery_budget` (milliseconds): how long the open path
-    /// may spend filling index gaps. `0` means no bound, which is the default
-    /// because a desktop opens once and would rather pay it now.
-    pub fn set_recovery_budget_ms(&self, millis: u64) {
-        self.context
-            .recovery_budget_ms
-            .store(millis, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// `[buffer] recovery_budget` in milliseconds; `0` means no bound.
-    pub fn recovery_budget_ms(&self) -> u64 {
-        self.context
-            .recovery_budget_ms
-            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// `SET VARIABLE <name> <value>` at `scope`.

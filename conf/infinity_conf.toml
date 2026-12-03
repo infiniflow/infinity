@@ -61,10 +61,6 @@ result_cache             = "off"
 #   * after every periodic checkpoint - every table holding unsealed data is
 #     dumped, which bounds the gap a restart has to rebuild.
 # `FLUSH DATA` does not dump unless `[storage] flush_dumps_mem_index` is on.
-# recovery_budget: how long the open path may spend filling index gaps before
-#                  leaving the rest to the query path's exact scan; 0 = no bound.
-# recovery_budget          = "0s"
-
 [wal]
 wal_dir                       = "/var/infinity/wal"
 checkpoint_interval      = "86400s"
