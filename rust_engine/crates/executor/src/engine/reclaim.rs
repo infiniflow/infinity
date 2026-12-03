@@ -429,6 +429,15 @@ impl Engine {
     /// cannot say which table paid.
     fn log_reclaim_plan(&self, stats: &[TableStat]) {
         let before = crate::engine::state::process_rss_split();
+        // What the allocator thinks it holds, beside the process's own figure.
+        // `resident - allocated` is memory the engine freed and the allocator
+        // kept: neither in our ledgers nor in the mappings, so it is the one
+        // part of RSS a reclaim decision could not previously see.
+        //
+        // All zero under mimalloc, which cannot report it (see
+        // `alloc-mimalloc`); a profiling build links `alloc-jemalloc` and gets
+        // real numbers here.
+        let alloc = storage::allocator_stats();
         // **The ledger has one name.** It used to be `unsealed` on a table,
         // `total_bytes` as the round's sum and `ledger` in the breakdown - three
         // spellings of one quantity, which read as three different figures and
@@ -484,6 +493,14 @@ impl Engine {
             decoded_blocks = self.decoded_block_bytes(),
             decoded_chunks = self.decoded_chunk_bytes(),
             decoded_ivf = self.decoded_ivf_bytes(),
+            // The allocator's own account. `allocator_retained` is the part
+            // freed by the engine and held for reuse; `allocator_unreturned` is
+            // `resident - allocated`, the whole gap between what is live and
+            // what the process pays for.
+            allocator_allocated = alloc.allocated,
+            allocator_resident = alloc.resident,
+            allocator_retained = alloc.retained,
+            allocator_unreturned = alloc.resident.saturating_sub(alloc.allocated),
         );
     }
 

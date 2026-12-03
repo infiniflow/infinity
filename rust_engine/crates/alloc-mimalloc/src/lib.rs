@@ -65,11 +65,32 @@ fn trim() {
 }
 
 /// Links nothing by itself; the reference from `lib.rs` is what keeps it in.
+/// mimalloc cannot answer these, and this says so instead of guessing.
+///
+/// Its statistics live behind `MI_STAT`, which `types.h` defines as 0 whenever
+/// `MI_DEBUG == 0` - and a release build sets `MI_DEBUG=0` (`libmimalloc-sys`'s
+/// `build.rs`). So `mi_stats_get` returns a zeroed struct, and there is no
+/// `stats.retained` equivalent even if it did: mimalloc keeps free pages in its
+/// arenas and purges them on a timer, without a counter for "kept, not given
+/// back".
+///
+/// A zero `AllocatorStats` is the honest answer: a reader can tell "the
+/// allocator reports nothing" from a figure, and the reclaim log says which
+/// allocator is linked. This is also why a profiling build links
+/// `alloc-jemalloc` - not only for the heap profile, but because it can answer
+/// this question at all.
+fn stats() -> storage::AllocatorStats {
+    storage::AllocatorStats::default()
+}
+
 #[used]
 static TRIM: fn() = trim;
+#[used]
+static STATS: fn() -> storage::AllocatorStats = stats;
 
 // Registered at load, before any engine call can ask.
 #[ctor::ctor]
 fn register() {
     storage::set_allocator_trim(TRIM);
+    storage::set_allocator_stats(STATS);
 }

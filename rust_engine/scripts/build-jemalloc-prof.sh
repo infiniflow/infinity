@@ -58,7 +58,9 @@ set -e
 # installs into; the link directive looks in `out/lib`. Link every one of them:
 # a hash directory per feature/version combination, and more than one may exist.
 linked=0
-for dep_out in target/*/build/tikv-jemalloc-sys-*/out; do
+# `target/<profile>/build/tikv-jemalloc-sys/<hash>/out`: cargo nests the hash
+# one level below the crate name, so the glob has to as well.
+for dep_out in target/*/build/tikv-jemalloc-sys/*/out; do
   [ -d "$dep_out/lib64" ] || continue
   if [ ! -e "$dep_out/lib" ]; then
     ln -s lib64 "$dep_out/lib"

@@ -116,12 +116,62 @@ fn dump_profile() {
     }
 }
 
+/// jemalloc's own accounting.
+///
+/// `stats::*::read()` returns whatever jemalloc last **cached**, and it caches on
+/// its own schedule - so a reader that skips `epoch::advance()` sees a snapshot
+/// that may be minutes old. Measured here: without the advance, `allocated` sat
+/// at 1.01 MiB across 300 MiB of RSS movement. databend reads these the same way
+/// (`src/query/storages/system/src/malloc_stats_totals_table.rs`: `epoch::mib()?
+/// .advance()?` before the reads).
+///
+/// The three figures:
+///
+/// * `allocated` - bytes handed out to live objects.
+/// * `resident` - pages jemalloc holds in RAM.
+/// * `retained` - bytes of **virtual address space** jemalloc kept mapped
+///   instead of returning to the OS. Not a resident figure: it is normally
+///   several times the RSS, and it says how much jemalloc has reserved rather
+///   than how much the process pays for.
+///
+/// `resident - allocated` is the one gap the reclaim pass could not see any
+/// other way - memory the engine freed and the allocator still holds in RAM. It
+/// is reported as `allocator_unreturned` in the plan.
+///
+/// A failed read leaves its field at zero rather than guessing.
+fn stats() -> storage::AllocatorStats {
+    use tikv_jemalloc_ctl::stats;
+
+    // Refresh jemalloc's cache; without it the reads below return a stale
+    // snapshot. Failure is not fatal - the reads then answer with whatever was
+    // last computed, which is still better than no figure at all.
+    let _ = tikv_jemalloc_ctl::epoch::mib().and_then(|epoch| epoch.advance());
+
+    storage::AllocatorStats {
+        allocated: stats::allocated::mib()
+            .and_then(|mib| mib.read())
+            .map(|value| value as u64)
+            .unwrap_or(0),
+        resident: stats::resident::mib()
+            .and_then(|mib| mib.read())
+            .map(|value| value as u64)
+            .unwrap_or(0),
+        retained: stats::retained::mib()
+            .and_then(|mib| mib.read())
+            .map(|value| value as u64)
+            .unwrap_or(0),
+    }
+}
+
 #[used]
 static TRIM: fn() = trim;
+#[used]
+static STATS: fn() -> storage::AllocatorStats = stats;
 
 #[ctor::ctor]
 fn register() {
     storage::set_allocator_trim(TRIM);
+    storage::set_allocator_stats(STATS);
 }
 
 /// SIGUSR2 takes a snapshot.
