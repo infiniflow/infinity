@@ -184,7 +184,51 @@ P2b dump ragflow_lt_00xxx.ft_xxx: transaction conflict, not retryable:
 
 **基线二进制同样复现**，所以这是既存竞态，不是本修复引入。冲突规则见 `crates/txn/src/conflict.rs:320-328`：同表同索引的两个 `DumpMemIndex` 判为 `NoRetry`；P1a 用 `LT_INDEX_LAST` 让索引最后建，P2b 的并行 seal 与插入收尾的容量 dump 撞在一起就触发。
 
-`m1` 未触发只是运气（同一份代码）。这需要单独修（候选方向：`write_hnsw_chunk` 已有按 `(table, index)` 的 `derived_dump_locks` 串行化，P2b 的路径是否绕过了它，需要另查）。**不在本部分范围。**
+`m1` 未触发只是运气（同一份代码）。**不在本部分范围。**
+
+### P2b 竞态的根因（已查清，未修）
+
+参考版把这件事故意当作不可能：
+
+```cpp
+// new_txn_impl.cpp:4095
+case TransactionType::kDumpMemIndex: {
+    UnrecoverableError("There should be no concurrent dump txns.");
+}
+```
+
+也就是说，**"同一索引同时有两个 dump"在参考版里是编程错误**，而不是需要重试的冲突。端口把它降级成 `NoRetry` 报错，于是本该"不可能发生"的状态变成了一个用户可见的失败。
+
+冲突的两方是：
+
+| 一方 | 入口 | 是否取 `derived_dump_locks` |
+|---|---|---|
+| 客户端的 `DumpIndex` RPC（P2b 逐索引串行调用） | `service.rs` → `dump_index_transaction` | **否** |
+| 后台回收 / checkpoint 的整表 dump | `dump_table` → `dump_every_table_index` → 同一个 `dump_index_transaction` | **否**（只有 HNSW/PLAID 的 chunk 写入路径取） |
+
+`claim_seal` 只保证两个 dump 不取到**同一批行**，不保证两个 `DumpMemIndex` **事务**不并存。M 场景里 P2b 正在逐个 dump 35400 个索引时，回收 tick 还在 drain 同一批表，于是撞车。
+
+### 尝试过的修法与为什么放弃
+
+目标是让 `dump_index_transaction` 也取 `derived_dump_locks`，按 `(table id, index id)` 串行化同一索引的两次 dump。
+
+| 方案 | 结果 |
+|---|---|
+| 在 `dump_index_transaction` 里**阻塞** `lock().await` | 锁序成环：本函数是 `dump_gate → flush_lock → bottom gate`，而写入的容量 dump 是 `bottom gate → dump_gate`，checkpoint 是 `flush_lock → bottom gate` |
+| 在 `dump_index_transaction` 里 `try_lock_owned`，拿不到就跳过 | 不再成环，但 `seal_index_tail` 的 HNSW/PLAID 分支会**再次**取同一把锁（`write_hnsw_chunk` / `write_plaid_index` 自己取锁），`tokio::sync::Mutex` 不可重入 → **任务永久 park** |
+| 上一条 + 给 `seal_index_tail` 加 `gate_held`，让这两个分支走 `_locked` 变体 | 仍然挂死：`multivector_index_is_built_at_write_time`（`CREATE INDEX ... USING PLAID`）超时。说明还有未被 `_locked` 覆盖的取锁路径，或 `CREATE INDEX` 自身的 dump 与外层 guard 交互 |
+
+验证方式：`cargo test -p executor --lib -- multivector_index_is_built_at_write_time` 在基线 **0.07s 通过**，带改动**挂死超过 60s**，用 gdb 抓栈确认所有 tokio worker 已 park、无业务帧（典型 task 等待永不满足的锁）。已全部回退。
+
+### 下一步建议
+
+不要再用"给 `dump_index_transaction` 加锁"的思路，它与三条既有锁序互斥。两个方向：
+
+1. **从源头消除并发**：`CREATE INDEX` / import 的 dump 与后台 sweep 之间本来就有先后关系，可以在 `dump_every_table_index` 层面按**表**排他（该层已经持有表的 bottom gate），而不是按索引加第二把锁。
+2. **让冲突可重试**：参考版认为这是编程错误，所以没有重试语义；如果端口无法保证不并发，就应把 `DumpMemIndex` vs `DumpMemIndex` 从 `NoRetry` 改成 `Retry`，让调用方重跑。代价是偏离参考版的冲突矩阵（`conflict.rs` 有逐条对照表，需要显式注明这处偏离）。
+
+方向 2 更小、更诚实；方向 1 更接近参考版的"不该发生"。两者都需要先补一个能稳定复现的单测（P2b 的失败依赖时序，单元测试要人为制造两个并发 `DumpIndex`）。
+
 
 ### 遗留
 
