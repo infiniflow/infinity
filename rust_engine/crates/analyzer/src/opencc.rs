@@ -104,7 +104,9 @@ impl OpenCcDict {
         (p, i)
     }
 
-    /// The conversion string of `word`-th entry, or `None`.
+    /// The first candidate of the `word`-th entry, or `None`. Each entry lists
+    /// its candidates' offsets in `lexicon` up to a `u32::MAX`, and each
+    /// candidate ends with a NUL there; C++ `converter.c` copies the first one.
     pub(crate) fn lexicon_entry(&self, word: i32) -> Option<&[u32]> {
         if word < 0 || word as usize >= self.lexicon_count {
             return None;
@@ -117,8 +119,9 @@ impl OpenCcDict {
             }
             if index == word as usize {
                 let start = *self.lexicon_index.get(first)? as usize;
-                let len = end - first;
-                return self.lexicon.get(start..start + len);
+                let candidate = self.lexicon.get(start..)?;
+                let len = candidate.iter().position(|&c| c == 0)?;
+                return Some(&candidate[..len]);
             }
             first = end + 1;
         }
