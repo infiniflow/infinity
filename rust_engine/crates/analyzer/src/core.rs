@@ -2878,6 +2878,26 @@ mod analyzer_pool_tests {
         assert_eq!(converter.convert(""), "");
     }
 
+    /// A dictionary entry converts to its whole first candidate, as C++
+    /// `converter.c` copies `match_rs[0]` up to its NUL: a phrase keeps all
+    /// of its characters, and an entry with several candidates adds no NUL.
+    #[test]
+    fn test_opencc_converts_to_the_whole_first_candidate() {
+        if !resource_available() {
+            panic!(
+                "Resource directory {} not available; opencc cannot be loaded",
+                resource_dir().display()
+            );
+        }
+        let converter = OpenCcConverter::load(resource_dir()).unwrap();
+        // Phrase table entries.
+        assert_eq!(converter.convert("一目瞭然"), "一目了然");
+        assert_eq!(converter.convert("乾乾淨淨"), "干干净净");
+        // Character table entries with two candidates (`沈`, `沉`).
+        assert_eq!(converter.convert("沈靜下來"), "沈静下来");
+        assert_eq!(converter.convert("瀋陽"), "沈阳");
+    }
+
     /// C++ `TraditionalChineseAnalyzer::Parse`: convert, then run the jieba
     /// analyzer over the simplified text. `traditional-fine` switches the
     /// jieba cut grain.
