@@ -5,6 +5,6 @@
 # Nightly, for `std::simd` in the posting codec: fastpfor's SIMD-BP128 blocks
 # are decoded with portable SIMD. Pinning a dated nightly keeps the "same
 # compiler everywhere" property the channel pin had.
-channel = "nightly-2026-10-29"
+channel = "nightly-2026-12-01"
 components = ["rustfmt", "clippy"]
 profile = "minimal"

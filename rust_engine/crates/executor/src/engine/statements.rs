@@ -13476,15 +13476,24 @@ impl Engine {
     /// makes the two transactions independent, which they are.
     pub async fn dump_unsealed_all(&self) -> usize {
         let keys = self.tables_with_unsealed();
-        if keys.is_empty() {
-            return 0;
-        }
-        let dumped = self.dump_all_in_parallel(keys).await;
-        if dumped > 0 {
+        // **Trim even when there is nothing to dump.** A round with an empty
+        // candidate set used to return here, and a checkpoint that ran while the
+        // process was holding free arenas then left them held: `mi_collect` is
+        // the only lever that returns them, and `dumped > 0` gated it. The
+        // pressure pass does not have this hole (`memory.rs` trims on every
+        // entry), so the two rounds disagreed about the same allocator.
+        //
+        // The cost is one `mi_collect` per checkpoint, which the pass pays
+        // either way; skipping it saved a walk whose result was "nothing to
+        // free" only when the arenas were already empty.
+        let dumped = if keys.is_empty() {
+            0
+        } else {
             // One trim for the whole round: `mi_collect` walks every arena, so
             // it belongs here rather than inside each dump.
-            crate::engine::reclaim::trim_allocator_async().await;
-        }
+            self.dump_all_in_parallel(keys).await
+        };
+        crate::engine::reclaim::trim_allocator_async().await;
         dumped
     }
 

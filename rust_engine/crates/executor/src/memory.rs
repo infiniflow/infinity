@@ -906,6 +906,17 @@ impl super::Engine {
         // the live reading catches rows that arrived without one (a bulk import
         // whose statements each landed under the watermark).
         if !self.reclaim_due() {
+            // Nothing is over a watermark, so there is no pass to run - but the
+            // allocator may still hold free arenas from work that has since been
+            // dropped (a statement's result set, a cache this process cleared on
+            // its own). `mi_collect` is the only lever that returns them, and
+            // gating it on "a pass ran" left a comfortable process holding them
+            // for as long as it stayed comfortable.
+            //
+            // A forced `mi_collect` skips mimalloc's `purge_delay` (1000 ms on
+            // v3), so this is an immediate walk, not a request to a timer. It is
+            // on the blocking pool, so the worker that called the tick is free.
+            crate::engine::reclaim::trim_allocator_async().await;
             return 0;
         }
         // One snapshot: the pass measures and stamps against the same limit.
