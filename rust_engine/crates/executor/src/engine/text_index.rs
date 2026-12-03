@@ -1758,9 +1758,12 @@ impl TextIndex {
                     && !storage::definition::format::is_merged_fulltext_base_name(&chunk.base_name)
             }) {
                 if ft_trace_enabled(&self.dir) {
-                    eprintln!(
+                    common::log_debug!(
                         "[FT] {} drops chunk {} (rows {}..{}): a merged chunk covers it",
-                        self.dir, chunk.base_name, chunk.base_row_id, chunk.row_count
+                        self.dir,
+                        chunk.base_name,
+                        chunk.base_row_id,
+                        chunk.row_count
                     );
                 }
                 continue;
@@ -1775,9 +1778,11 @@ impl TextIndex {
                 storage::invertedindex::format::OPTION_FLAG_ALL,
             ) else {
                 if ft_trace_enabled(&self.dir) {
-                    eprintln!(
+                    common::log_warn!(
                         "[FT] {} catalog chunk {} in {} could not be opened",
-                        self.dir, chunk.base_name, chunk.dir
+                        self.dir,
+                        chunk.base_name,
+                        chunk.dir
                     );
                 }
                 broken = true;
@@ -1816,7 +1821,7 @@ impl TextIndex {
         }
         if broken {
             if ft_trace_enabled(&self.dir) {
-                eprintln!(
+                common::log_warn!(
                     "[FT] {} rebuild: a catalog chunk could not be read",
                     self.dir
                 );

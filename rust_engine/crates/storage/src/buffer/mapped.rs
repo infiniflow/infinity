@@ -630,32 +630,39 @@ pub fn idle_mapping_limit() -> usize {
     *IDLE_MAPPING_LIMIT
 }
 
-/// Bytes the mapping table holds on `table`'s behalf.
+/// **Resident** bytes the mapping table holds on `table`'s behalf - the part of
+/// `RssFile` charged to it.
 ///
-/// The size arm of the table-level reclaim fusion: a table's footprint is what
-/// it holds unsealed **plus** how much of its mappings is **resident**, because
-/// a scan over a large index leaves those pages in RSS and dropping the
-/// table's mappings is one of the ways to get them back.
+/// Not the mapping length: a `MAP_SHARED` read-only mapping of an immutable file
+/// serves its pages from the page cache, so nothing has to enter this process's
+/// page tables and the figure is often **zero** even for a table with gigabytes
+/// mapped. For "how much address space would unmapping give back", use
+/// [`mapped_extent_by_table`].
 ///
 /// Sums each object's [`Entry::share_of`], so an object shared by two tables
 /// (a persistence object holding both their chunks) is split between them
 /// instead of counted twice.
-pub fn mapped_bytes_of(table: u64) -> u64 {
+pub fn mapped_resident_of(table: u64) -> u64 {
     resident_totals().get(&table).copied().unwrap_or(0)
 }
 
-/// Every table with at least one live mapping, and what it holds.
+/// Every table with at least one live mapping, and how many **resident** bytes
+/// it holds.
+///
+/// Resident, not extent: this is the part of `RssFile` the table owns, which is
+/// what a footprint report compares against the unsealed ledger. For "how much
+/// address space would unmapping give back", use [`mapped_extent_by_table`].
 ///
 /// One pass for the whole fusion rather than a call per table: the reclaim loop
-/// needs the mapped size of every candidate, and a per-table query would walk
+/// needs the resident size of every candidate, and a per-table query would walk
 /// the registry once per table.
-pub fn mapped_bytes_by_table() -> std::collections::HashMap<u64, u64> {
+pub fn mapped_resident_by_table() -> std::collections::HashMap<u64, u64> {
     resident_totals()
 }
 
 /// Every table with at least one live mapping, and the mapping bytes it covers.
 ///
-/// The **extent**, where [`mapped_bytes_by_table`] is the resident figure. The
+/// The **extent**, where [`mapped_resident_by_table`] is the resident figure. The
 /// two answer different questions and the reclaim decision needs this one:
 ///
 /// * A mapping nothing has faulted in reports **zero** resident bytes (a read

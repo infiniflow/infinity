@@ -44,6 +44,7 @@ pub mod datetime;
 pub mod error;
 pub mod fp16;
 pub mod json;
+pub mod log;
 pub mod mt19937;
 pub mod row_text;
 pub mod simd;

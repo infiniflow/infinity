@@ -336,7 +336,7 @@ pub(crate) async fn lock_or_report<'a, T>(
             // `{:#?}` forces the capture: `Display` prints "<disabled>" unless
             // `RUST_LIB_BACKTRACE` is set, and this is exactly the run where it
             // is worth having.
-            eprintln!(
+            common::log_error!(
                 "[DEADLOCK] {what}: still waiting after {secs}s; holder={:?} holders=[{}] \
                  waiters={:?}\n{:#?}",
                 gate_holder(addr),
@@ -1001,8 +1001,8 @@ impl Engine {
         // report and stays silent - the same rule the per-index lines in
         // `recover_mem_index` follow.
         if replayed_commands > 0 || restored_rows > 0 || restored_deletes > 0 {
-            eprintln!(
-                "info: recovery: replayed {replayed_commands} WAL command(s) above ts {applied}, \
+            common::log_info!(
+                "recovery: replayed {replayed_commands} WAL command(s) above ts {applied}, \
                  restored {restored_rows} row(s) and {restored_deletes} delete(s) over \
                  {floor_tables} table floor(s); {mapped_tables} table(s) / {mapped_segments} \
                  segment(s) mapped, {:?} so far",
@@ -1058,7 +1058,7 @@ impl Engine {
         engine.recompute_memindex_total();
         mark("recover_mem_index");
         if profile {
-            eprintln!("open total: {:?}", open_start.elapsed());
+            common::log_debug!("open total: {:?}", open_start.elapsed());
         }
         // The engine is complete: its `Drop` releases the registration, and the
         // guard must not undo it under a live engine.
@@ -5078,7 +5078,7 @@ impl Engine {
             }
         }
         if profile {
-            eprintln!(
+            common::log_debug!(
                 "hnsw build profile: {:?} for {inserted} rows (since statement start {:?})",
                 t_build.elapsed(),
                 t_read.elapsed()
@@ -5897,14 +5897,14 @@ impl Engine {
         };
         if complete >= reserved {
             if ft_trace_enabled(key) {
-                eprintln!(
+                common::log_debug!(
                     "[FT] {key} reuse docs={complete} reserved={reserved} segs={segments} tail={tail} overridden={overridden}"
                 );
             }
             return (Some(idx), epoch);
         }
         if ft_trace_enabled(key) {
-            eprintln!(
+            common::log_debug!(
                 "[FT] {key} rebuild: cached docs={complete} < reserved={reserved} segs={segments} tail={tail} overridden={overridden}"
             );
         }
@@ -6061,7 +6061,7 @@ impl Engine {
         // only, not for the whole table.
         let mut first = index.load_sealed_scoped(&catalog_chunks) as usize;
         if ft_trace_enabled(&key) {
-            eprintln!(
+            common::log_debug!(
                 "[FT] {key} build dir={build_dir} segs_loaded={} first={first} catalog_chunks={}",
                 index.reader.segments.len(),
                 catalog_chunks.len()
@@ -6088,7 +6088,7 @@ impl Engine {
             if let Some(hole) = index.first_coverage_hole() {
                 let dropped = index.drop_chunks_from(hole);
                 if ft_trace_enabled(&key) {
-                    eprintln!(
+                    common::log_debug!(
                         "[FT] {key} chunks cover {covered} < reserved {reserved}, hole at row \
                          {hole}: dropped {dropped} chunk(s), rebuilding from there"
                     );
@@ -6254,7 +6254,7 @@ impl Engine {
         // is empty`).
         if !entry.segments.is_empty() && !covered.iter().all(|id| entry.segments.contains_key(id)) {
             if ft_trace_enabled(tkey) {
-                eprintln!(
+                common::log_warn!(
                     "[FT] {tkey}.{index_id} publish refused: build covers retired segments {covered:?}, live {:?}",
                     entry.segments.keys().collect::<Vec<_>>()
                 );
@@ -6289,7 +6289,7 @@ impl Engine {
         };
         if superseded {
             if ft_trace_enabled(tkey) {
-                eprintln!(
+                common::log_warn!(
                     "[FT] {tkey}.{index_id} publish refused: build has {built_docs} doc(s), the \
                      cache has {}",
                     cached_docs.unwrap_or(0)
@@ -6478,7 +6478,7 @@ impl Engine {
                     .flat_map(|m| m.docs.keys().copied())
                     .filter(|row| g.overridden.contains(row))
                     .count();
-                eprintln!(
+                common::log_debug!(
                     "[FT] {tkey}.{column} reindexed {} rows at base={base} segs={} tail={} overridden={} shadowed_tail_rows={shadowed}",
                     rows.len(),
                     g.reader.segments.len(),
@@ -9608,7 +9608,7 @@ impl Engine {
                 match shared {
                     Some(shared) => {
                         let g = shared.read().await;
-                        eprintln!(
+                        common::log_debug!(
                             "[FT] {tkey}.{} MATCH {:?} -> 0 rows; docs={} segs={} tail={} overridden={}",
                             m.column,
                             m.args.first().map(|a| format!("{a:?}")).unwrap_or_default(),
@@ -9618,7 +9618,10 @@ impl Engine {
                             g.overridden.len()
                         );
                     }
-                    None => eprintln!("[FT] {tkey}.{} MATCH -> 0 rows; no cached index", m.column),
+                    None => common::log_debug!(
+                        "[FT] {tkey}.{} MATCH -> 0 rows; no cached index",
+                        m.column
+                    ),
                 }
             }
         }
@@ -10174,7 +10177,7 @@ impl Engine {
                                 None => (Vec::new(), None, 0, 0),
                             }
                         };
-                        eprintln!(
+                        common::log_warn!(
                             "[FT] {key} MATCH unfetchable: topn={} missing={missing:?} read_ts={} epoch={epoch} min_ts={min_ts} built={built:?} live={segs:?}",
                             wanted.len(),
                             crate::read_ts()

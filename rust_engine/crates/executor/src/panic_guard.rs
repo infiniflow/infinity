@@ -62,7 +62,7 @@ pub fn message(payload: &(dyn Any + Send)) -> String {
 /// The error a panicked request answers with, after reporting the panic once.
 pub fn to_error(payload: Box<dyn Any + Send>) -> Error {
     let text = message(payload.as_ref());
-    eprintln!("infinity: request panicked: {text}");
+    common::log_error!("infinity: request panicked: {text}");
     Error::Unrecoverable(format!("internal error: {text}"))
 }
 

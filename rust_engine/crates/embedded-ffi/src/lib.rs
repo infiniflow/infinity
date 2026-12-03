@@ -171,7 +171,7 @@ fn boot(
                     // from the rows rather than mapping the chunks.
                     engine.set_flush_dumps_mem_index(true);
                     if let Err(e) = engine.flush().await {
-                        eprintln!("embedded engine: final checkpoint failed: {e}");
+                        common::log_error!("embedded engine: final checkpoint failed: {e}");
                     }
                 }
                 // The secondary tails, always: a dump is a key-to-rows map
@@ -185,7 +185,7 @@ fn boot(
                 // ever wrote, which is the disk half of the same
                 // problem the replay half had.
                 if let Err(e) = engine.cleanup().await {
-                    eprintln!("embedded engine: final cleanup failed: {e}");
+                    common::log_error!("embedded engine: final cleanup failed: {e}");
                 }
             });
             // The select drops `serve` mid-listen; the unix socket file is

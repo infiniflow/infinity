@@ -616,7 +616,7 @@ impl super::Engine {
         };
         self.plan_cache.clear();
         if cached > 0 {
-            eprintln!("info: reclaim lever: cleared {cached} result-cache entries");
+            common::log_info!("reclaim lever: cleared {cached} result-cache entries");
         }
         // The caches report their entry count, not their bytes, so the byte
         // figure is unknown here; the caller measures the process instead.
@@ -947,10 +947,13 @@ impl super::Engine {
                 // Nothing left to give: the ceiling is smaller than the working
                 // set. Said once per pass because the next lever is the
                 // operator's.
-                eprintln!(
+                common::log_error!(
                     "memory: {usage} bytes in use against a {} ceiling ({}) and nothing left to \
                      release; writes are refused until it drops",
-                    ceiling.bytes, ceiling.source
+                    ceiling.bytes, ceiling.source;
+                    usage = usage,
+                    ceiling = ceiling.bytes,
+                    ceiling_source = common::log::FieldValue::string(ceiling.source),
                 );
             }
         }

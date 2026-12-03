@@ -11521,7 +11521,7 @@ impl BgTask for CleanupTask {
         Box::pin(async move {
             if let Some(engine) = self.engine.upgrade() {
                 if let Err(error) = engine.cleanup().await {
-                    eprintln!("background cleanup failed: {error}");
+                    common::log_error!("background cleanup failed: {error}");
                 }
             }
         })
@@ -11537,7 +11537,7 @@ impl BgTask for OptimizeTask {
         Box::pin(async move {
             if let Some(engine) = self.engine.upgrade() {
                 if let Err(error) = engine.optimize_indexes_async().await {
-                    eprintln!("background optimize failed: {error}");
+                    common::log_error!("background optimize failed: {error}");
                 }
             }
         })
@@ -11573,7 +11573,7 @@ impl BgTask for SpannRebuildTask {
             drop(guard);
             match joined {
                 Ok(()) => {}
-                Err(error) => eprintln!("background spann rebuild failed: {error}"),
+                Err(error) => common::log_error!("background spann rebuild failed: {error}"),
             }
         })
     }

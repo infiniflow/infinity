@@ -99,7 +99,7 @@ async fn test_hnsw_index_buffer_obj_shutdown() {
         .get_table_by_name("default_db.test_hnsw")
         .ok()
         .flatten()
-        .map(|meta| storage::mapped::mapped_bytes_of(meta.id))
+        .map(|meta| storage::mapped::mapped_resident_of(meta.id))
         .unwrap_or(0);
     assert_eq!(charged, 0, "a dropped table holds no mapping");
 }

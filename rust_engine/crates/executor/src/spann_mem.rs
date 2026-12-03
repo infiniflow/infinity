@@ -193,7 +193,7 @@ fn recover_poisoned<T>(result: std::sync::LockResult<T>, what: &str) -> T {
         Ok(guard) => guard,
         Err(poisoned) => {
             if !POISON_REPORTED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                eprintln!(
+                common::log_warn!(
                     "spann: {what} lock was poisoned by a panic; continuing from the last state"
                 );
             }

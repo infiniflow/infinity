@@ -108,6 +108,21 @@ pub enum LogLevel {
     Critical,
 }
 
+/// The same levels as the logger's own enum, so the config's spelling and the
+/// filter agree by construction rather than by two `match`es being kept in sync.
+impl From<LogLevel> for common::log::Level {
+    fn from(level: LogLevel) -> common::log::Level {
+        match level {
+            LogLevel::Trace => common::log::Level::Trace,
+            LogLevel::Debug => common::log::Level::Debug,
+            LogLevel::Info => common::log::Level::Info,
+            LogLevel::Warning => common::log::Level::Warning,
+            LogLevel::Error => common::log::Level::Error,
+            LogLevel::Critical => common::log::Level::Critical,
+        }
+    }
+}
+
 /// C++: `StorageType`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum StorageType {
@@ -581,6 +596,28 @@ impl Config {
     }
     pub fn log_file_path(&self) -> String {
         format!("{}/{}", self.log_dir, self.log_filename)
+    }
+    /// The logger settings this file describes.
+    ///
+    /// The file sink is omitted when `log_filename` is empty: that is the
+    /// reference's way of saying "console only", and creating a file named by an
+    /// empty path would fail at startup instead.
+    pub fn log_settings(&self) -> common::log::Settings {
+        let file = if self.log_filename.trim().is_empty() {
+            None
+        } else {
+            Some(common::log::FileSettings::new(
+                self.log_dir(),
+                self.log_file_name(),
+                self.log_file_max_size as u64,
+                self.log_file_rotate_count,
+            ))
+        };
+        common::log::Settings {
+            level: self.log_level.into(),
+            to_console: self.log_to_stdout,
+            file,
+        }
     }
     pub fn log_to_stdout(&self) -> bool {
         self.log_to_stdout

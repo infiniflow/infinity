@@ -104,6 +104,24 @@ pub(crate) struct TableStat {
     /// the size the ordering ranks on. Cached index bytes only affect *ordering*,
     /// never the decision to dump.
     pub(crate) unsealed: u64,
+    /// **Resident** bytes of this table's file mappings - the part of `RssFile`
+    /// it owns.
+    ///
+    /// Reported, never used to rank or to decide: a dump does not free a
+    /// mapping (`unmap_idle_mappings` does, and only the governor knows when),
+    /// so counting it in `unsealed` would make the round stop early on bytes it
+    /// cannot return.
+    ///
+    /// Usually **zero**: a `MAP_SHARED` read-only mapping serves its pages from
+    /// the page cache, so reading a table does not raise this process's RSS.
+    pub(crate) mapped_resident: u64,
+    /// Bytes of address space this table's mappings **cover** - what unmapping
+    /// would give back.
+    ///
+    /// Beside the resident figure because the two diverge: a table can cover
+    /// gigabytes and be resident in none of it. Reporting only one of them makes
+    /// the other look like a bug.
+    pub(crate) mapped_extent: u64,
     /// When the loop last tried and failed, in **monotonic milliseconds**. The
     /// per-table retry gate compares it against the same clock, so a failed dump
     /// becomes due on time even when nothing commits in between.
@@ -360,48 +378,53 @@ impl Engine {
     fn log_reclaim_plan(&self, stats: &[TableStat]) {
         let before = crate::engine::state::process_rss_split();
         let planned: u64 = stats.iter().map(|s| s.unsealed).sum();
-        eprintln!(
-            "info: reclaim plan: {} table(s) hold unsealed data, total={}; now {}",
+        let resident_total: u64 = stats.iter().map(|s| s.mapped_resident).sum();
+        let extent_total: u64 = stats.iter().map(|s| s.mapped_extent).sum();
+        // **One record per round.** The per-table list used to be a line each,
+        // which made a 16-table round 20 log lines and a 10 000-table round
+        // unreadable. The same data belongs in one object: `fields.tables` is an
+        // array a query can filter (`jq 'select(.fields.planned > 419430400)'`),
+        // and the cap is a count rather than a set of omitted lines.
+        //
+        // Capped because a wide round would otherwise carry a 10 000-element
+        // array on every tick; `tables_shown` and `tables_total` say exactly how
+        // much was dropped.
+        const PLAN_DETAIL: usize = 32;
+        let mut table_rows = Vec::with_capacity(stats.len().min(PLAN_DETAIL));
+        for stat in stats.iter().take(PLAN_DETAIL) {
+            // Both mapping figures, because they diverge and each alone reads
+            // as a bug: `mapped_resident` is the part of `RssFile` the table
+            // owns (usually zero for a read-only mapping), `mapped_extent` is
+            // the address space it covers (what unmapping gives back).
+            table_rows.push(common::log::json_object(&[
+                ("table", &common::log::json_string(&stat.key)),
+                ("unsealed", &stat.unsealed.to_string()),
+                ("mapped_resident", &stat.mapped_resident.to_string()),
+                ("mapped_extent", &stat.mapped_extent.to_string()),
+            ]));
+        }
+        let tables_json = common::log::json_array(&table_rows);
+        common::log_info!(
+            "reclaim plan: {} table(s) hold unsealed data, total={}; now {}",
             stats.len(),
             human_bytes(planned),
-            before,
-        );
-        // Per-table detail, so a later comparison has the inputs and not just the
-        // totals. Capped: a 10 000-table round would otherwise print 10 000 lines
-        // on every tick.
-        const PLAN_DETAIL: usize = 32;
-        for stat in stats.iter().take(PLAN_DETAIL) {
-            eprintln!(
-                "info: reclaim plan:   {} unsealed={}",
-                stat.key,
-                human_bytes(stat.unsealed),
-            );
-        }
-        if stats.len() > PLAN_DETAIL {
-            eprintln!(
-                "info: reclaim plan:   ... {} more",
-                stats.len() - PLAN_DETAIL
-            );
-        }
-        // The stopping point, so the numbers above can be read without knowing
-        // the configuration.
-        eprintln!(
-            "info: reclaim plan: stops when the unvisited total is under {} \
-             (low watermark)",
-            human_bytes(self.memory_low()),
-        );
-        // The heap, broken down by the structures that account for it. This is
-        // the line that answers "what is `RssAnon`": the resident split says
-        // *how much* is anonymous, this says *whose*.
-        eprintln!(
-            "info: reclaim plan: heap breakdown: row buffer={} index tails={} \
-             (ledger total={}) | decoded blocks={} decoded chunks={} ivf segments={}",
-            human_bytes(self.row_buffer_bytes()),
-            human_bytes(self.memindex_bytes() as u64),
-            human_bytes(self.budget_bytes() as u64),
-            human_bytes(self.decoded_block_bytes()),
-            human_bytes(self.decoded_chunk_bytes()),
-            human_bytes(self.decoded_ivf_bytes()),
+            before;
+            tables = common::log::FieldValue::raw(&tables_json),
+            tables_total = stats.len() as u64,
+            tables_shown = table_rows.len() as u64,
+            total_bytes = planned,
+            mapped_resident = resident_total,
+            mapped_extent = extent_total,
+            low_watermark = self.memory_low(),
+            vm_rss = before.vm_rss,
+            rss_anon = before.rss_anon,
+            rss_file = before.rss_file,
+            row_buffer = self.row_buffer_bytes(),
+            index_tails = self.memindex_bytes() as u64,
+            ledger = self.budget_bytes() as u64,
+            decoded_blocks = self.decoded_block_bytes(),
+            decoded_chunks = self.decoded_chunk_bytes(),
+            decoded_ivf = self.decoded_ivf_bytes(),
         );
     }
 
@@ -417,6 +440,12 @@ impl Engine {
     /// process's watermarks and bounds the work by `want`. Including them here
     /// would make the dump path responsible for a lever it does not pull.
     pub(crate) fn unsealed_table_stats(&self) -> Vec<TableStat> {
+        // The mapping snapshot, taken **outside** the `tables` lock: it walks the
+        // mapping registry, and the catalog lookups below take their own locks.
+        // Holding `tables` through both would put three locks in a chain for a
+        // figure that is only ever reported.
+        let mapped_resident = storage::mapped::mapped_resident_by_table();
+        let mapped_extent = storage::mapped::mapped_extent_by_table();
         let tables = self.tables.lock().unwrap();
         tables
             .iter()
@@ -438,9 +467,27 @@ impl Engine {
                 } else {
                     entry.memindex_bytes
                 };
+                // The mapping registry keys by catalog table id (`tbl_<id>` in the
+                // data path), and the catalog answers from its in-memory table
+                // cache, so this is a hash lookup rather than a store read.
+                let table_id = self
+                    .storage
+                    .catalog
+                    .get_table_by_name(key)
+                    .ok()
+                    .flatten()
+                    .map(|meta| meta.id);
+                let resident = table_id
+                    .and_then(|id| mapped_resident.get(&id).copied())
+                    .unwrap_or(0);
+                let extent = table_id
+                    .and_then(|id| mapped_extent.get(&id).copied())
+                    .unwrap_or(0);
                 Some(TableStat {
                     key: key.clone(),
                     unsealed: (entry.unsealed_bytes() + memindex) as u64,
+                    mapped_resident: resident,
+                    mapped_extent: extent,
                     last_attempt_ts: entry.last_attempt_ts,
                     dump_failures: entry.dump_failures,
                 })
@@ -536,8 +583,8 @@ impl Engine {
         // holding the arenas or the pages being page cache rather than heap -
         // and the split tells which, because only `Anon` is the allocator.
         let rss_after = crate::engine::state::process_rss_split();
-        eprintln!(
-            "info: reclaim dump: {key} unsealed {} -> {} (released={released}); \
+        common::log_info!(
+            "reclaim dump: {key} unsealed {} -> {} (released={released}); \
              RssAnon {} -> {} ({}), RssFile {} -> {}",
             human_bytes(before as u64),
             human_bytes(after as u64),
@@ -549,7 +596,15 @@ impl Engine {
                 format!("+{}", human_bytes(rss_after.rss_anon - rss_before.rss_anon))
             },
             human_bytes(rss_before.rss_file),
-            human_bytes(rss_after.rss_file),
+            human_bytes(rss_after.rss_file);
+            table = common::log::FieldValue::string(key),
+            unsealed_before = before as u64,
+            unsealed_after = after as u64,
+            released = released,
+            rss_anon_before = rss_before.rss_anon,
+            rss_anon_after = rss_after.rss_anon,
+            rss_file_before = rss_before.rss_file,
+            rss_file_after = rss_after.rss_file,
         );
         let still_unsealed = self.table_has_unsealed(key);
         if let Some(entry) = self.tables.lock().unwrap().get_mut(key) {

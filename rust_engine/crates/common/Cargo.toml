@@ -16,6 +16,11 @@ mimalloc.workspace = true
 # The tombstone / filter bitmaps: the reference's `Bitmask` is a CRoaring
 # bitmap (`roaring_bitmap.cppm`), and every read path builds one per statement.
 roaring.workspace = true
+# The log timestamp. The reference uses spdlog's `%Y-%m-%d %H:%M:%S.%e`, which
+# is a local-time wall clock; `chrono` is what renders the same instant for both
+# the text and the RFC 3339 (json) formats. `std`'s `SystemTime` has no calendar
+# conversion and no timezone offset.
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
 
 [lints]
 workspace = true

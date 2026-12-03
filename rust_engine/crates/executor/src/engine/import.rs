@@ -857,9 +857,13 @@ impl Engine {
         self.seal_pending_over_budget(table).await;
         let t_bottom = t3.elapsed();
         if profile {
-            eprintln!(
+            common::log_debug!(
                 "import profile: rows={} read={:?} encode={:?} commit={:?} bottom={:?}",
-                total_rows, t_read, t_encode, t_commit, t_bottom
+                total_rows,
+                t_read,
+                t_encode,
+                t_commit,
+                t_bottom
             );
         }
         Ok(QueryResult::Inserted { count: total_rows })

@@ -573,6 +573,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 name = "common"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "mimalloc",
  "roaring",
  "thiserror 1.0.69",
@@ -782,6 +783,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 name = "embedded-ffi"
 version = "0.1.0"
 dependencies = [
+ "common",
  "executor",
  "libc",
  "server",

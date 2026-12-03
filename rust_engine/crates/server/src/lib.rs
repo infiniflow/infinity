@@ -592,7 +592,7 @@ impl Server {
                 let listener =
                     tokio::net::TcpListener::from_std(listener).expect("adopt the thrift listener");
                 if let Err(e) = server.run(DefaultIncoming::from(listener)).await {
-                    eprintln!("[THRIFT] server stopped: {e}");
+                    common::log_warn!("[THRIFT] server stopped: {e}");
                 }
             }
             #[cfg(unix)]
@@ -609,7 +609,7 @@ impl Server {
                 // `bind_unix` look like a live server.
                 remove_socket_owned_by(&path, ino);
                 if let Err(e) = out {
-                    eprintln!("[THRIFT] server stopped: {e}");
+                    common::log_warn!("[THRIFT] server stopped: {e}");
                 }
             }
         }

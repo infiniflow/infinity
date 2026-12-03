@@ -3411,7 +3411,7 @@ impl Engine {
                     // statement correct: the buffered tail is written below,
                     // and a staging directory that could not be moved is
                     // recovered on the next open from the WAL extent.
-                    eprintln!("import: adopting staged blocks failed: {err}");
+                    common::log_error!("import: adopting staged blocks failed: {err}");
                 }
                 self.write_blocks_import(table, ts)?;
             }

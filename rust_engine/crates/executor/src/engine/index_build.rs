@@ -241,7 +241,7 @@ impl Engine {
                 }
             }
             if profile {
-                eprintln!(
+                common::log_info!(
                     "rebuild index {} ({}) on {}: {:?}",
                     im.name,
                     im.index_type,
@@ -639,8 +639,8 @@ impl Engine {
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    eprintln!(
-                        "info: mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
+                    common::log_info!(
+                        "mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
                         meta.name
                     );
                 }
@@ -709,8 +709,8 @@ impl Engine {
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    eprintln!(
-                        "info: mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
+                    common::log_info!(
+                        "mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
                         meta.name
                     );
                 }
@@ -740,8 +740,8 @@ impl Engine {
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    eprintln!(
-                        "info: mem index recovery: {table}.{} (FULLTEXT) mounted and re-tokenised \
+                    common::log_info!(
+                        "mem index recovery: {table}.{} (FULLTEXT) mounted and re-tokenised \
                          its gap in {elapsed} ms",
                         meta.name
                     );
@@ -824,8 +824,8 @@ impl Engine {
                     // The same shape as SPANN's warning: without a decodable
                     // vector there is nothing to insert, and the rows stay
                     // outside the graph where every query scans them exactly.
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (HNSW) column {} is not stored \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (HNSW) column {} is not stored \
                          as a decodable vector; the {} uncovered row(s) wait for a rebuild",
                         meta.name,
                         meta.column,
@@ -890,8 +890,8 @@ impl Engine {
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    eprintln!(
-                        "info: mem index recovery: {table}.{} (HNSW) filled {filled} uncovered \
+                    common::log_info!(
+                        "mem index recovery: {table}.{} (HNSW) filled {filled} uncovered \
                          row(s) in {elapsed} ms",
                         meta.name
                     );
@@ -956,8 +956,8 @@ impl Engine {
                     walked.entry(table.clone()).or_default().1 += 1;
                     let elapsed = index_started.elapsed().as_millis();
                     if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                        eprintln!(
-                            "info: mem index recovery: {table}.{} (IVF) filled {recovered_rows} \
+                        common::log_info!(
+                            "mem index recovery: {table}.{} (IVF) filled {recovered_rows} \
                              uncovered row(s) in {elapsed} ms",
                             meta.name
                         );
@@ -967,8 +967,8 @@ impl Engine {
                     // cover. Saying so is the difference between "recovered" and
                     // "the tail is empty and every query scans these rows" - the
                     // same reason SPANN's three ways out are warnings.
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (IVF) read no vector for the {} \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (IVF) read no vector for the {} \
                          uncovered row(s); they stay outside the index and are scanned exactly \
                          per query",
                         meta.name,
@@ -995,8 +995,8 @@ impl Engine {
                 // had recovered when it had not.
                 let dims = self.spann_dims_of(&table, &meta.column);
                 if dims == 0 {
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (SPANN) cannot read column {} \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (SPANN) cannot read column {} \
                          as a vector of known width; the {} uncovered row(s) stay outside the \
                          index and are scanned exactly per query",
                         meta.name,
@@ -1010,8 +1010,8 @@ impl Engine {
                     continue;
                 }
                 let Ok(opts) = crate::spann_mem::options_from(&meta.options) else {
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (SPANN) has options this build \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (SPANN) has options this build \
                          cannot parse; the {} uncovered row(s) stay outside the index and are \
                          scanned exactly per query",
                         meta.name,
@@ -1027,8 +1027,8 @@ impl Engine {
                     // A column the block layout cannot decode as a vector keeps
                     // the rebuild route; adding it to the tail would need the
                     // text parser here, and SPANN only ever reads embeddings.
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (SPANN) column {} is not stored \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (SPANN) column {} is not stored \
                          as a decodable vector; the {} uncovered row(s) wait for a rebuild",
                         meta.name,
                         meta.column,
@@ -1061,8 +1061,8 @@ impl Engine {
                     },
                 )?;
                 if recovered.is_empty() {
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (SPANN) read no vector for the \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (SPANN) read no vector for the \
                          {} uncovered row(s); they stay outside the index and are scanned \
                          exactly per query",
                         meta.name,
@@ -1095,8 +1095,8 @@ impl Engine {
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    eprintln!(
-                        "info: mem index recovery: {table}.{} (SPANN) filled {held} uncovered \
+                    common::log_info!(
+                        "mem index recovery: {table}.{} (SPANN) filled {held} uncovered \
                          row(s) in {elapsed} ms",
                         meta.name
                     );
@@ -1104,8 +1104,8 @@ impl Engine {
             }
         }
         if mounted > 0 {
-            eprintln!(
-                "info: mem index recovery: {mounted} index(es), {filled_rows} uncovered row(s) \
+            common::log_info!(
+                "mem index recovery: {mounted} index(es), {filled_rows} uncovered row(s) \
                  filled, {:?} in this walk",
                 started.elapsed()
             );
@@ -1166,7 +1166,7 @@ impl Engine {
                     if path.exists() {
                         return true;
                     }
-                    eprintln!(
+                    common::log_debug!(
                         "recover: {qualified} index {index_id} segment {segment} chunk \
                          {chunk_id} has a record but no file; treating it as a gap"
                     );
@@ -4056,7 +4056,7 @@ impl Engine {
                 continue;
             }
             if let Err(error) = self.merge_secondary_chunks_of(&im.table, &im.column, im.id) {
-                eprintln!(
+                common::log_error!(
                     "optimize: merging the secondary chunks of {} failed: {error}",
                     im.column
                 );
@@ -4157,7 +4157,7 @@ impl Engine {
                 // records it; re-deriving the list from the directory then
                 // retires every name whose file no longer exists, which is what
                 // leaves the segment consistent again.
-                eprintln!(
+                common::log_error!(
                     "[idx] merge {table} idx {index_id} seg {segment}: a source chunk could not \
                      be read ({}), retiring the record",
                     missing.display()
@@ -4253,7 +4253,7 @@ impl Engine {
                 .replace_segment_chunks(&set, index_id, segment, std::slice::from_ref(&record))
                 .is_err()
             {
-                eprintln!(
+                common::log_error!(
                     "[idx] merge {table} idx {index_id} seg {segment}: catalog replace failed"
                 );
                 continue;

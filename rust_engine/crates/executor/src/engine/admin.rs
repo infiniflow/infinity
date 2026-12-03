@@ -127,7 +127,7 @@ impl Engine {
         // table's deleted rows with it.
         let deleted = self.tombstone_set(table)?;
         if crate::engine::text_index::ft_trace_enabled(&self.table_key(table)) {
-            eprintln!(
+            common::log_debug!(
                 "[FT] optimize_fulltext_locked {table} indexes={} cached={}",
                 catalog_indexes.len(),
                 cached.len()
@@ -153,7 +153,7 @@ impl Engine {
                     }
                     merges += done;
                     if crate::engine::text_index::ft_trace_enabled(&self.table_key(table)) {
-                        eprintln!(
+                        common::log_debug!(
                             "[FT] {table}.{column} optimize merged {done}, republishing records"
                         );
                     }
@@ -190,7 +190,7 @@ impl Engine {
                     }
                     merges += done;
                     if crate::engine::text_index::ft_trace_enabled(&self.table_key(table)) {
-                        eprintln!(
+                        common::log_debug!(
                             "[FT] {table}.{column} optimize merged {done} (uncached), \
                              republishing records"
                         );
@@ -218,7 +218,7 @@ impl Engine {
             return;
         };
         if crate::engine::text_index::ft_trace_enabled(&qualified) {
-            eprintln!(
+            common::log_debug!(
                 "[FT] republish {qualified}.{column} idx={index_id} tbl={}",
                 meta.id
             );
@@ -358,7 +358,7 @@ impl Engine {
                 segment,
                 &chunks,
             ) {
-                eprintln!(
+                common::log_warn!(
                     "[FT] republish {qualified}.{column} idx {index_id} seg {segment}: {error}"
                 );
             }
@@ -571,7 +571,7 @@ impl Engine {
                 .publish_index_chunks(&im.table, meta.id, (im.name.as_str(), ts))
                 .await
             {
-                eprintln!("[SPANN] rebuild {} after compaction: {e}", im.name);
+                common::log_warn!("[SPANN] rebuild {} after compaction: {e}", im.name);
                 continue;
             }
             self.spann_lazy_load(table, im.id).await;
@@ -622,7 +622,7 @@ impl Engine {
                 segment,
                 &[],
             ) {
-                eprintln!("[FT] compact {qualified} idx {index_id} seg {segment}: {error}");
+                common::log_warn!("[FT] compact {qualified} idx {index_id} seg {segment}: {error}");
             }
         }
     }
@@ -990,7 +990,7 @@ impl Engine {
                     .map(|e| (e.segments.keys().copied().collect::<Vec<_>>(), e.live_rows))
                     .unwrap_or_default()
             };
-            eprintln!(
+            common::log_debug!(
                 "[FT] {table} compacted: next_seg={next_seg} merged_rows={} sources={source_ids:?} live_segments={segments:?} live_rows={live_rows:?}",
                 rows.len()
             );
@@ -1244,7 +1244,7 @@ impl Engine {
                 index.build_plaid();
             }
             if let Err(e) = self.write_plaid_index(&im.table, &im.name).await {
-                eprintln!("plaid publish {}: {e}", im.name);
+                common::log_warn!("plaid publish {}: {e}", im.name);
             }
         }
     }
@@ -1457,7 +1457,7 @@ impl Engine {
         // reported as its error - the rows stay buffered and the next write or
         // the periodic checkpoint retries.
         if let Err(err) = self.flush_storage().await {
-            eprintln!("checkpoint after the append buffer passed its budget: {err}");
+            common::log_info!("checkpoint after the append buffer passed its budget: {err}");
         }
     }
 
@@ -1527,7 +1527,7 @@ impl Engine {
             // a checkpoint is already the one call that owns `flush_lock`, and
             // its cost is the file sweep `flush_blocks` above.
             if let Err(e) = pm.persist_directory() {
-                eprintln!("object dir: persisting failed: {e}");
+                common::log_error!("object dir: persisting failed: {e}");
             }
         }
         // From here on the checkpoint **publishes index chunks**, which is the
@@ -1640,7 +1640,7 @@ impl Engine {
         // without refreshing.
         self.recompute_memindex_total();
         if profile {
-            eprintln!("checkpoint total: {:?}", ckpt_start.elapsed());
+            common::log_debug!("checkpoint total: {:?}", ckpt_start.elapsed());
         }
         Ok(())
     }

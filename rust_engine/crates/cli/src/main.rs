@@ -102,6 +102,8 @@ fn usage_text() -> String {
 }
 
 fn usage() -> ! {
+    // Not a log record: this is the command's own help, printed for the person
+    // who typed it, and it has to appear even when `log_to_stdout = false`.
     eprintln!("{}", usage_text());
     std::process::exit(2);
 }
@@ -214,7 +216,7 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
             match client.ensure_bucket() {
                 Ok(()) => Some(Arc::new(client)),
                 Err(e) => {
-                    eprintln!("object store: {e}; keeping data local");
+                    common::log_warn!("object store: {e}; keeping data local");
                     None
                 }
             }
@@ -231,7 +233,7 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
             match storage::s3::restore_tree(client, &root.join(dir), prefix) {
                 Ok(n) if n > 0 => println!("object store: restored {n} {prefix} file(s) from s3"),
                 Ok(_) => {}
-                Err(e) => eprintln!("object store: restoring {prefix} failed: {e}"),
+                Err(e) => common::log_error!("object store: restoring {prefix} failed: {e}"),
             }
         }
     }
@@ -268,7 +270,14 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
     // runs one worker pool instead of four: each front end is a task, an idle
     // connection is a future, and the statements run on the engine's scheduler.
     let http = server::http::HttpServer::bind(&http_addr, engine.clone())?;
-    println!("http listening on {}", http.local_addr()?);
+    // The readiness handshake stays on stdout **and** goes to the log: a
+    // supervisor and the soak scripts watch stdout for it (`grep -q "serving
+    // on"`), while an operator reads it in the log file. `log_to_stdout = false`
+    // must not take the handshake away, so this is a `println!` beside the
+    // record rather than instead of it.
+    let http_addr = http.local_addr()?;
+    println!("http listening on {http_addr}");
+    common::log_info!("http listening on {http_addr}");
     executor::scheduler().spawn_task(http.serve());
     // The reference serves the PostgreSQL wire protocol too
     // (`pg_server.Run()` on `[network] postgres_port`). A port already taken by
@@ -278,13 +287,17 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
     let pg_addr = std::env::var("INFINITY_PG_BIND").unwrap_or_else(|_| format!("{host}:{pg_port}"));
     match server::pg::PgServer::bind(&pg_addr, engine.clone()) {
         Ok(pg) => {
-            println!("postgres listening on {}", pg.local_addr()?);
+            let pg_addr = pg.local_addr()?;
+            println!("postgres listening on {pg_addr}");
+            common::log_info!("postgres listening on {pg_addr}");
             executor::scheduler().spawn_task(pg.serve());
         }
-        Err(e) => eprintln!("postgres front end disabled: {e}"),
+        Err(e) => common::log_warn!("postgres front end disabled: {e}"),
     }
     let server = server::Server::bind_with_engine(&addr, engine.clone())?;
-    println!("serving on {}", server.local_addr()?);
+    let serving_addr = server.local_addr()?;
+    println!("serving on {serving_addr}");
+    common::log_info!("serving on {serving_addr}");
     // The Thrift front end is awaited **in place**: this future is the main
     // task, so its accept loop and the other two front ends share the workers
     // without a second entry into the runtime. `select!` rather than a bare
@@ -303,7 +316,7 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
     if engine.has_work_since_checkpoint().await {
         engine.set_flush_dumps_mem_index(true);
         if let Err(e) = engine.flush().await {
-            eprintln!("shutdown: final checkpoint failed: {e}");
+            common::log_error!("shutdown: final checkpoint failed: {e}");
         }
     }
     // The secondary tails, always: writing one reads no row, and sealing it is
@@ -313,8 +326,9 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
     // normally the background trigger runs it. Stopping is the other moment it
     // matters: without it the log keeps every segment it ever wrote.
     if let Err(e) = engine.cleanup().await {
-        eprintln!("shutdown: final cleanup failed: {e}");
+        common::log_error!("shutdown: final cleanup failed: {e}");
     }
+    common::log::flush();
     Ok(())
 }
 
@@ -361,6 +375,10 @@ async fn configure_server(
     resolved
         .apply_text(text)
         .map_err(|e| common::Error::Invalid(format!("config: {e:?}")))?;
+    // The logger is installed before anything else reports: every record after
+    // this point carries the configured level, format and sink, and the warnings
+    // this function emits below land in the file too.
+    install_logger(&resolved);
     // An entry this build does not know, or a value it cannot take, was skipped
     // while loading rather than failing the startup - an operator's config is
     // written against whichever version they had, and refusing to boot over a
@@ -368,7 +386,7 @@ async fn configure_server(
     // otherwise the setting silently does nothing. One line covers all of them,
     // because a config from another release can produce many.
     if let Some(line) = resolved.warnings_line() {
-        eprintln!("warning: {line}");
+        common::log_warn!("{line}");
     }
     engine.seed_config(resolved.config_values());
     // `[wal] wal_flush` / `flush_method_at_commit`: `Config` already validated it
@@ -455,24 +473,48 @@ async fn configure_server(
     if let Some(kernel) = storage::mapped::kernel_max_map_count() {
         const RECOMMENDED: usize = 1_048_576;
         if kernel < RECOMMENDED {
-            log_info(&format!(
-                "warning: vm.max_map_count is {kernel}; a scan wide enough to map more \
+            common::log_warn!(
+                "vm.max_map_count is {kernel}; a scan wide enough to map more \
                  files than that will fail with ENOMEM. {RECOMMENDED} is recommended \
-                 (`sysctl -w vm.max_map_count={RECOMMENDED}`)"
-            ));
+                 (`sysctl -w vm.max_map_count={RECOMMENDED}`)";
+                current = kernel as u64,
+                recommended = RECOMMENDED as u64,
+            );
         }
     }
     Ok(())
 }
 
-/// One `info` line on stderr.
+/// One `info` line.
 ///
-/// The CLI has no logging crate: the engine's own `[log]` settings are not
-/// wired to a subscriber, so every message it emits is an `eprintln!`. This
-/// keeps that shape and prefixes the level, so a line can be grepped like the
-/// warnings `configure_server` already prints.
+/// The engine now has a logger (`common::log`), so this is a thin alias kept for
+/// the start-up calls below: they run before `Config` is resolved, and a
+/// `log_info!` there is simpler than a local subscriber. The level filter and
+/// the format come from `[log]`, applied by [`install_logger`].
 fn log_info(message: &str) {
-    eprintln!("info: {message}");
+    common::log_info!("{message}");
+}
+
+/// Applies `[log]` and installs the task-id source.
+///
+/// The task id is registered here because `common` cannot depend on tokio: the
+/// engine hands it a closure that reads `tokio::task::try_id()`. Without the
+/// runtime no task id exists, which is the `None` the record then omits.
+///
+/// A log file that cannot be opened is not fatal - the console sink may still
+/// work, and refusing to boot over a log path is worse than logging to the
+/// terminal.
+fn install_logger(config: &config::Config) {
+    common::log::set_task_id_provider(|| {
+        // `Id` has no public accessor for its integer, but it `Display`s as one.
+        tokio::task::try_id().and_then(|id| id.to_string().parse().ok())
+    });
+    if let Err(error) = common::log::init(config.log_settings()) {
+        common::log_warn!(
+            "cannot open the log file {}: {error}; logging to the console only",
+            config.log_file_path()
+        );
+    }
 }
 
 /// `SELECT ROW_ID() FROM <table> SEARCH MATCH VECTOR (...)` — the statement
@@ -605,7 +647,7 @@ fn main() {
                 let (config, maintenance) = match parse_serve_args(&args) {
                     Ok(v) => v,
                     Err(e) => {
-                        eprintln!("error: {e}");
+                        common::log_error!("{e}");
                         usage();
                     }
                 };
@@ -614,7 +656,7 @@ fn main() {
         }
     });
     if let Err(e) = code {
-        eprintln!("error: {e}");
+        common::log_error!("{e}");
         std::process::exit(1);
     }
 }
@@ -1278,7 +1320,7 @@ fn run_conformance_blocking(slt_dir: &str) -> common::Result<()> {
         return Ok(());
     }
     for failure in &failures {
-        eprintln!("{failure}");
+        common::log_error!("{failure}");
     }
     Err(common::Error::Invalid(format!(
         "{} .slt file(s) failed",
