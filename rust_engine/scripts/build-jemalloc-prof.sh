@@ -1,0 +1,77 @@
+#!/usr/bin/env bash
+# Build the engine with jemalloc as the allocator, so a run can take a heap
+# profile and say which allocation path is holding memory.
+#
+# `tikv-jemalloc-sys` runs jemalloc's `configure` with `--prefix=$OUT_DIR`, and
+# this toolchain installs the library into `$OUT_DIR/lib64` while the crate's
+# link directive names `$OUT_DIR/lib`. The build then fails with
+#
+#     could not find native static library `jemalloc_pic`
+#
+# There is no environment variable or feature to change the libdir, and the
+# crate's own build script cannot be reached from ours (cargo compiles a
+# dependency's lib before a dependent's build script runs, so by the time we
+# could add a link search it has already failed). A symlink is the fix, and it
+# has to exist before the link step - hence this script, which creates it and
+# then builds.
+#
+# Usage:
+#   scripts/build-jemalloc-prof.sh [--release] [-- <extra cargo args>]
+#
+# The binary lands in target/<profile>/infinity. Run it with the profiler on.
+# The variable is `_RJEM_MALLOC_CONF`, not `MALLOC_CONF`: the sys crate builds
+# jemalloc with `--with-jemalloc-prefix=_rjem_`, and a prefixed build reads
+# `_RJEM_` + the usual name. Measured - `MALLOC_CONF` is accepted and ignored,
+# and `opt.prof` stays 0.
+#
+#   _RJEM_MALLOC_CONF="prof:true,prof_active:true,lg_prof_sample:19,prof_prefix:/tmp/heap" \
+#     target/release/infinity -f conf/infinity_conf.toml
+#
+# `kill -USR2 <pid>` writes a snapshot while the server runs, and
+# `jeprof --show_bytes --base a.heap b.heap <binary>` shows what grew between
+# two of them (see crates/alloc-jemalloc/src/lib.rs for the full recipe).
+set -euo pipefail
+
+here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+root="$(dirname "$here")"
+cd "$root"
+
+profile_flag=""
+cargo_extra=()
+for arg in "$@"; do
+  case "$arg" in
+    --release) profile_flag="--release" ;;
+    *) cargo_extra+=("$arg") ;;
+  esac
+done
+
+# Build once with the flag `--keep-going` off: the first attempt is expected to
+# fail at the link, and all it has to do is make cargo unpack and configure
+# jemalloc so `out/lib64` exists.
+echo "== preparing tikv-jemalloc-sys (first pass may fail at the link)"
+set +e
+cargo build -p cli --bin infinity --no-default-features --features jemalloc-prof \
+  $profile_flag "${cargo_extra[@]}" 2>&1 | grep -E "^(error|warning: unused)" | head -5
+set -e
+
+# `target/<profile>/build/tikv-jemalloc-sys-<hash>/out/lib64` is what the crate
+# installs into; the link directive looks in `out/lib`. Link every one of them:
+# a hash directory per feature/version combination, and more than one may exist.
+linked=0
+for dep_out in target/*/build/tikv-jemalloc-sys-*/out; do
+  [ -d "$dep_out/lib64" ] || continue
+  if [ ! -e "$dep_out/lib" ]; then
+    ln -s lib64 "$dep_out/lib"
+    linked=$((linked + 1))
+  fi
+done
+echo "== linked $linked lib64 -> lib"
+
+echo "== building"
+cargo build -p cli --bin infinity --no-default-features --features jemalloc-prof \
+  $profile_flag "${cargo_extra[@]}"
+
+bin="target/debug/infinity"
+[ -n "$profile_flag" ] && bin="target/release/infinity"
+echo "== built $bin"
+echo "   run it with: _RJEM_MALLOC_CONF=\"prof:true,prof_active:true,prof_prefix:/tmp/heap,lg_prof_sample:19\" $bin -f conf/infinity_conf.toml"

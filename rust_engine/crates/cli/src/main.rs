@@ -38,6 +38,14 @@ use std::time::Instant;
 
 use catalog::Catalog;
 use executor::{Engine, QueryResult};
+
+// The process allocator. Linking one of these two crates is what selects it;
+// nothing in this file names it, so an `use` keeps the linker from dropping the
+// dependency as unused.
+#[cfg(feature = "jemalloc-prof")]
+use alloc_jemalloc as _;
+#[cfg(feature = "shipped-allocator")]
+use alloc_mimalloc as _;
 use storage::{MetaStore, RocksMetaStore};
 use txn::TxnManager;
 

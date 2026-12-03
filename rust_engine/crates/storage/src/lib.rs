@@ -301,20 +301,35 @@ pub fn physical_memory_bytes() -> Option<u64> {
 /// `mi_collect(true)` purges the free pages of the calling thread's heap and
 /// its arenas, which is mimalloc's own `mi_collect` entry point
 /// (mimalloc.h) - the same call its `free` path defers.
+/// The allocator's own "give the free pages back" call, registered by the crate
+/// that supplies the global allocator.
+///
+/// A function pointer rather than a direct `extern "C" { fn mi_collect }` call:
+/// the allocator is now chosen per build (`alloc-mimalloc` or `alloc-jemalloc`,
+/// see `crates/alloc-mimalloc/src/lib.rs`), so this crate can no longer assume
+/// a symbol. It also must not: linking `mi_collect` from here made every test
+/// binary require mimalloc, and a profiling build - which links jemalloc
+/// instead - failed with `undefined symbol: mi_collect`.
+///
+/// `None` until an allocator crate registers, which is the honest state: a
+/// process that never linked one of them has no allocator-specific trim.
+static TRIM: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers the allocator's trim. Called once, by the allocator crate's
+/// constructor; a second call is ignored.
+pub fn set_allocator_trim(trim: fn()) {
+    let _ = TRIM.set(trim);
+}
+
 #[allow(unsafe_code)]
 pub fn trim_allocator() {
-    // The workspace has exactly one allocator (`common`): mimalloc. Linking is
-    // per binary, and every binary that reaches this crate pulls `common` in,
-    // so the symbol resolves wherever this is called.
-    unsafe extern "C" {
-        fn mi_collect(force: bool);
+    if let Some(trim) = TRIM.get() {
+        trim();
+        return;
     }
-    // SAFETY: `mi_collect` only returns pages mimalloc already owns and has
-    // marked free; it cannot touch a live allocation.
-    unsafe {
-        mi_collect(true);
-    }
-    // Belt and braces for a build where mimalloc is not the global allocator.
+    // No allocator crate registered (a library-only build, or a test binary
+    // that links none). glibc's own trim is the only thing left, and on Linux
+    // it is a real no-op when the allocator is one we did not register.
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {

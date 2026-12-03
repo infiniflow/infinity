@@ -1,6 +1,8 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/alloc-jemalloc",
+    "crates/alloc-mimalloc",
     "crates/common",
     "crates/storage",
     "crates/catalog",
@@ -89,6 +91,8 @@ tokio = { version = "1", default-features = false, features = [
     "signal",
 ] }
 common = { path = "crates/common" }
+alloc-mimalloc = { path = "crates/alloc-mimalloc" }
+alloc-jemalloc = { path = "crates/alloc-jemalloc" }
 storage = { path = "crates/storage" }
 catalog = { path = "crates/catalog" }
 txn = { path = "crates/txn" }
@@ -101,6 +105,9 @@ executor = { path = "crates/executor" }
 server = { path = "crates/server" }
 lz4_flex = "0.13"
 mimalloc = "0.1"
+# Runs the allocator crate's registration at load, before `main`. See
+# `crates/alloc-mimalloc/src/lib.rs`.
+ctor = "0.4"
 arrow-array = "56"
 arrow-buffer = "56"
 arrow-schema = "56"

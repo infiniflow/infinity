@@ -16,6 +16,16 @@ path = "src/main.rs"
 name = "gen-corpus"
 path = "src/bin/gen_corpus.rs"
 
+[features]
+# The allocator this binary links. Exactly one is on: `mimalloc` (default) is the
+# shipped one, `jemalloc-prof` swaps it for a profiling build. They are separate
+# optional dependencies rather than one feature-gated declaration, because
+# `#[global_allocator]` must be declared once and a downstream crate cannot turn
+# off a dependency's default feature - see `crates/alloc-mimalloc/src/lib.rs`.
+default = ["shipped-allocator"]
+shipped-allocator = ["dep:alloc-mimalloc"]
+jemalloc-prof = ["dep:alloc-jemalloc"]
+
 [dependencies]
 common.workspace = true
 storage.workspace = true
@@ -27,13 +37,13 @@ server.workspace = true
 # `tokio::select!` and `tokio::signal::*` for the shutdown path: the supervisor's
 # stop has to interrupt the accept loop, not the process.
 tokio.workspace = true
+# The allocator is a dependency, not a declaration here: linking one of these
+# crates is what selects it.
+alloc-mimalloc = { workspace = true, optional = true }
+alloc-jemalloc = { workspace = true, optional = true }
 # The `.slt` parser and validator the reference's own runner is built from; the
 # conformance command drives the engine through it, so there is one
 # implementation of the format, not two.
-# The allocator is declared in `common` and inherited by `infinity` and the
-# helpers that reference it. `gen-corpus` is std-only, so it never pulls
-# `common` in; it declares the same allocator itself.
-mimalloc.workspace = true
 sqllogictest = "0.29.1"
 
 [dev-dependencies]

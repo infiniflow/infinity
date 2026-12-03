@@ -1,0 +1,16 @@
+[package]
+name = "alloc-mimalloc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mimalloc.workspace = true
+# Registers the trim before `main`: a crate-level `#[ctor]` is the only way to
+# run code when the allocator is linked, and the engine asks for the trim from
+# deep inside a reclaim pass rather than at a point the allocator crate sees.
+ctor.workspace = true
+storage.workspace = true
+
+[lints]
+workspace = true
