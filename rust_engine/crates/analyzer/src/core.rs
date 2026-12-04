@@ -3286,8 +3286,9 @@ mod rag_analyzer_tests {
             ("ĐƯỜNG PHỐ HÀ NỘI", "đường phố hà nội"),
             ("Đà Nẵng PHẢI", "đà nẵng phải"),
             ("ÀÁÂ àáâ ỸỸ", "àáâ àáâ ỹỹ"),
-            // Tokens with digits are not stemmed, as in Python.
-            ("abc123s win10s 100mbps", "abc123s win10s 100mbps"),
+            // Alphanumeric tokens are stemmed now that the `pattern1_` gate is
+            // gone (`abc123s` -> `abc123`); RAGFlow's Tokenize has no gate.
+            ("abc123s win10s 100mbps", "abc123 win10 100mbps"),
             ("南京市长江大桥 cà phê 测试", "南京市 长江大桥 cà phê 测试"),
             (
                 "The quick brown foxes are running quickly",
@@ -3302,11 +3303,19 @@ mod rag_analyzer_tests {
         for (input, expected) in cases {
             let cxx_result = analyzer.tokenize(input);
             assert_eq!(cxx_result, expected, "input '{input}'");
-            assert_eq!(
-                cxx_result,
-                python_tokenize_text(&[input]),
-                "input '{input}'"
-            );
+            // Two documented divergences from Python remain: a non-ASCII
+            // letter is stemmed here and not in Python, and a token with digits
+            // now reaches the stemmer. Otherwise stay byte-identical.
+            let input_ascii = input.is_ascii();
+            let output_ascii = cxx_result.is_ascii();
+            let has_digits = input.bytes().any(|b| b.is_ascii_digit());
+            if input_ascii && output_ascii && !has_digits {
+                assert_eq!(
+                    cxx_result,
+                    python_tokenize_text(&[input]),
+                    "input '{input}'"
+                );
+            }
         }
     }
 
@@ -3356,6 +3365,37 @@ mod rag_analyzer_tests {
         let fine = analyzer.fine_grained_tokenize(&analyzer.tokenize(&mixed));
         assert_eq!(fine.join(" "), expected);
         assert_eq!(python_tokenize_text(&["--fine-grained", &mixed]), expected);
+    }
+
+    /// ragflow f7de7669a: a non-Chinese word is stemmed whatever its script,
+    /// and the line is lower-cased with a UTF-8 aware fold first. The Russian
+    /// forms collapse onto one posting; English keeps accented words whole.
+    #[test]
+    fn test_non_ascii_words_are_stemmed() {
+        let mut analyzer = load_analyzer();
+        let cases: [(&str, &str, &str); 13] = [
+            ("russian", "ДОГОВОРАМИ", "договор"),
+            ("russian", "Договора", "договор"),
+            ("russian", "договорами", "договор"),
+            ("russian", "договор", "договор"),
+            ("german", "schön", "schon"),
+            ("german", "straße", "strass"),
+            ("spanish", "canción", "cancion"),
+            ("spanish", "niño", "niñ"),
+            ("french", "café", "caf"),
+            ("english", "café", "café"),
+            ("english", "naïve", "naïve"),
+            ("english", "CAFÉ", "café"),
+            ("english", "running", "run"),
+        ];
+        for (language, input, expected) in cases {
+            analyzer.set_language(language);
+            assert_eq!(analyzer.tokenize(input), expected, "{language} / {input}");
+        }
+        // Greek is not folded, matching RAGFlow's ToLowerUTF8, so upper and
+        // lower case stay separate tokens. Assert the behaviour, do not "fix" it.
+        analyzer.set_language("english");
+        assert_eq!(analyzer.tokenize("ΣΟΦΟΣ"), "ΣΟΦΟΣ");
     }
 
     /// C++: `test_latin_uppercase_tokenize_with_position` — lowercasing an
