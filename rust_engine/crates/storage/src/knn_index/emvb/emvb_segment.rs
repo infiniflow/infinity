@@ -153,7 +153,20 @@ fn train_residual_pq(
     mut residuals: Vec<Vec<f32>>,
     rotation: &OpqRotation,
 ) -> ResidualPq {
-    let subspace_num = subspace_num.max(1);
+    // `subspace_num` must divide `dims`. The reference's `GetEMVBOPQ` rejects
+    // anything else with an unrecoverable error, and the DDL accepts it, so
+    // the only place the combination can arrive is a build - `TENSOR(FLOAT,4)`
+    // with `pq_subspace_num = 8` is exactly what
+    // `test_multiple_index_types_parallel` creates.
+    //
+    // Without this the split below runs out of coordinates: `width` is
+    // `dims.div_ceil(subspace_num)` = 1, so subspace 5 has `lo = 5 > hi = 4`
+    // and `sub_dim = hi - lo` **underflows** a `usize`. The codebook then
+    // reserves a nonsense capacity (the `capacity overflow` panic seen in
+    // `build_emvb_with`) or slices out of bounds. Clamping costs this build a
+    // coarser quantizer, which is what a dimension that cannot be split evenly
+    // can have; refusing to build would lose the index the DDL accepted.
+    let subspace_num = subspace_num.max(1).min(dims.max(1));
     let width = dims.div_ceil(subspace_num);
     let k = 1usize << bits.min(8);
     // `OPQ::AddEmbeddings` / `OPQ::Train`: quantize `x·R`, not `x`. Rotated in
@@ -871,6 +884,41 @@ mod tests {
                 (row, toks)
             })
             .collect()
+    }
+
+    /// A subspace count larger than the dimension must still build.
+    ///
+    /// The DDL accepts `TENSOR(FLOAT,4) … pq_subspace_num = 8` (the reference
+    /// only rejects it inside `GetEMVBOPQ`, at build time), and the parallel Go
+    /// case creates exactly that. The split in `train_residual_pq` then ran out
+    /// of coordinates - `sub_dim = hi - lo` underflowed a `usize` once
+    /// `lo > dims` - and the build aborted with `capacity overflow` while it
+    /// held the index's `RwLock`, poisoning that index for every later write.
+    #[test]
+    fn a_subspace_count_above_the_dimension_still_builds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("seg_0.emvb");
+        // Dimension 4 (the tensor case), 8 subspaces requested.
+        let d: Vec<(u32, Vec<Vec<f32>>)> = (0..40u32)
+            .map(|row| {
+                let toks = (0..3)
+                    .map(|t| (0..4).map(|i| ((row + t + i) % 5) as f32 / 5.0).collect())
+                    .collect();
+                (row, toks)
+            })
+            .collect();
+        let refs: Vec<(u32, &[Vec<f32>])> = d.iter().map(|(r, t)| (*r, t.as_slice())).collect();
+        let data = build_emvb_with(4, 0, &refs, 8, 8);
+        assert_eq!(data.dims, 4);
+        // Clamped to the dimension: it has to divide 4 for the split to exist.
+        assert!(data.subspace_num <= 4 && 4 % data.subspace_num == 0);
+        assert_eq!(data.doc_lens.len(), 40);
+        // The serialized chunk parses back.
+        let bytes = data.encode();
+        std::fs::write(&path, bytes).unwrap();
+        let reader = EmvbReader::open(&path).unwrap();
+        assert_eq!(reader.header().dims, 4);
+        assert_eq!(reader.header().n_docs, 40);
     }
 
     #[test]
