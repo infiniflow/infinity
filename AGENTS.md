@@ -26,8 +26,8 @@ Infinity is an AI-native database built for LLM applications, providing incredib
   - `network/`: Server-client communication.
   - `common/analyzer/`: Tokenizers and analyzers. The RAG tokenizer here is the
     reference the Rust `rust_engine/crates/analyzer` is checked against, and
-    both are ported from the C++ RAG tokenizer in RAGFlow. See
-    `docs/RAGFLOW_TOKENIZER_PR_LEDGER.md` before changing tokenizer behavior.
+    both are ported from the C++ RAG tokenizer in RAGFlow. A change to either
+    side must be made on both, or the cross-engine analyzer tests diverge.
 - `rust_engine/`: the Rust port. `crates/parser`, `crates/planner`,
   `crates/executor`, `crates/storage`, `crates/analyzer`, `crates/server`,
   `crates/cli` (binary named `infinity`), plus `crates/embedded-ffi` and
