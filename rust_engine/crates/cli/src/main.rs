@@ -754,6 +754,21 @@ fn parse_serve_subcommand(args: &[String]) -> (Vec<String>, Option<String>) {
     (positionals, config)
 }
 
+/// The name the catalog stored for a table it just created.
+///
+/// The C++ key space records it **qualified** (`default_db.t`), while
+/// `create_table` echoes the argument it was handed. Printing the argument made
+/// `create-table` say `t1` and `list-tables` say `default_db.t1` about the same
+/// table; both now report what a later read would.
+fn stored_table_name(catalog: &Catalog, requested: &str, created: &str) -> String {
+    catalog
+        .get_table_by_name(requested)
+        .ok()
+        .flatten()
+        .map(|meta| meta.name)
+        .unwrap_or_else(|| created.to_string())
+}
+
 async fn run(args: &[String]) -> common::Result<()> {
     let cmd = args[0].as_str();
     let dir = PathBuf::from(&args[1]);
@@ -769,9 +784,10 @@ async fn run(args: &[String]) -> common::Result<()> {
             let c = open_catalog(dir.clone()).await?;
             let t = c.create_table(&name, &columns)?;
             c.flush()?;
+            let stored = stored_table_name(&c, &name, &t.name);
             println!(
-                "created table id={} name={} columns={:?}",
-                t.id, t.name, t.columns
+                "created table id={} name={stored} columns={:?}",
+                t.id, t.columns
             );
             Ok(())
         }
@@ -1387,6 +1403,40 @@ mod config_parse_tests {
         // A real engine command stays out of the debug line.
         assert!(engine.contains("serve"));
         assert!(!debug.contains("serve"));
+    }
+
+    /// `create-table` reports the name the catalog stored, not the argument.
+    ///
+    /// A bare argument is recorded qualified (`default_db.t`), so echoing what
+    /// the user typed made `create-table` and `list-tables` disagree about the
+    /// same table.
+    #[test]
+    fn create_table_reports_the_stored_name() {
+        let dir = std::env::temp_dir().join(format!("infcli-name-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let c = Catalog::open(&dir).unwrap();
+
+        // A bare argument: the raw value is not what a later read returns.
+        let t = c.create_table("t1", &["a".to_string()]).unwrap();
+        assert_eq!(t.name, "t1", "create_table echoes the argument");
+        assert_eq!(stored_table_name(&c, "t1", &t.name), "default_db.t1");
+
+        // A qualified argument stays as given.
+        let t2 = c.create_table("default_db.t2", &["x".to_string()]).unwrap();
+        assert_eq!(
+            stored_table_name(&c, "default_db.t2", &t2.name),
+            "default_db.t2"
+        );
+
+        // Both names match what `list-tables` prints.
+        let listed: Vec<String> = c
+            .list_tables()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.name)
+            .collect();
+        assert_eq!(listed, vec!["default_db.t1", "default_db.t2"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A positive value a whole-second interval cannot express is refused, not
