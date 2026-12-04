@@ -887,13 +887,26 @@ Status RAGAnalyzer::Load() {
                 freq = i32(std::log(float(freq) / DENOMINATOR) + 0.5);
                 i32 pos_idx = pos_table_->GetPOSIndex(results[2]);
                 int value = Encode(freq, pos_idx);
+                // Encode puts the POS index in bits 24-31 and bit 31 doubles as
+                // the sign bit, so only 7 bits are usable. A negative result
+                // means either the tag is missing (pos_idx == -1) or the table
+                // has more than 128 entries; Darts rejects negative values with
+                // "failed to insert key: negative value", which says nothing
+                // about which entry caused it. Name the entry instead.
+                if (value < 0) {
+                    throw std::runtime_error(
+                        fmt::format("unknown POS tag '{}' (index {}) for dictionary entry '{}'", results[2], pos_idx, results[0]));
+                }
                 trie_->Add(results[0], value);
                 std::string rkey = RKey(results[0]);
                 trie_->Add(rkey, Encode(1, 0));
             }
             trie_->Build();
         } catch (const std::exception &e) {
-            return Status::InvalidAnalyzerFile("Failed to load RAGAnalyzer analyzer");
+            // Keep the reason: without it every trie-build failure reads as
+            // "Failed to load RAGAnalyzer analyzer" and the entry that broke
+            // is impossible to find.
+            return Status::InvalidAnalyzerFile(fmt::format("Failed to load RAGAnalyzer analyzer: {}", e.what()));
         }
         trie_->Save(trie_path.string());
     }
