@@ -2111,6 +2111,32 @@ impl Catalog {
         Ok(self.store.get(marker.as_bytes())?.is_none())
     }
 
+    /// The **name** recorded for `db_id`, live or dropped.
+    ///
+    /// `list_databases()` filters out a database a `drop|db|…` marker
+    /// deprecated, so it cannot answer this once the database itself is gone -
+    /// which is exactly when a dropped table's files are reclaimed. This walks
+    /// the `catalog|db|{name}|…` records instead and compares their values,
+    /// so a dropped `tenant` still resolves to `"tenant"`.
+    pub fn database_name_of_id(&self, db_id: u64) -> Result<Option<String>> {
+        let wanted = db_id.to_string();
+        for (k, v) in self.store.scan_prefix(b"catalog|db|")? {
+            let key = String::from_utf8_lossy(&k).to_string();
+            let Some(name) = key.split('|').nth(2) else {
+                continue;
+            };
+            if String::from_utf8_lossy(&v).trim() == wanted {
+                return Ok(Some(name.to_string()));
+            }
+        }
+        // `default_db` has no record until the startup transaction writes one,
+        // and its id is 0.
+        if db_id == 0 {
+            return Ok(Some("default_db".to_string()));
+        }
+        Ok(None)
+    }
+
     /// Removes a database registration. `if_exists` tolerates a missing name.
     ///
     /// Like [`Self::drop_table`] this is a marker in the C++ key space:
@@ -2820,6 +2846,44 @@ mod tests {
                 String::from_utf8_lossy(key)
             );
         }
+    }
+
+    /// A dropped database's name still resolves from its id, even though
+    /// `list_databases()` stops reporting it.
+    ///
+    /// The dropped table's files are swept at `Cleanup`, which is exactly when
+    /// `list_databases()` no longer answers - and the directory name is
+    /// `<db>.<table>#<index_id>`.
+    #[test]
+    fn a_dropped_database_still_resolves_from_its_id() {
+        let dir = tempdir().unwrap();
+        let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
+        let c = Catalog::with_store(store.clone());
+        c.create_database("tenant", false).unwrap();
+        let (id, _) = crate::layout::db_record(store.as_ref(), "tenant")
+            .unwrap()
+            .expect("the database has a record");
+        assert_eq!(
+            c.database_name_of_id(id).unwrap().as_deref(),
+            Some("tenant")
+        );
+
+        c.drop_database("tenant", false).unwrap();
+        assert!(
+            !c.list_databases().unwrap().iter().any(|d| d == "tenant"),
+            "the drop must hide the name from list_databases"
+        );
+        assert_eq!(
+            c.database_name_of_id(id).unwrap().as_deref(),
+            Some("tenant"),
+            "the record is still there until Cleanup, so the name must resolve"
+        );
+        // `default_db` has no record on a fresh directory; id 0 is it.
+        assert_eq!(
+            c.database_name_of_id(0).unwrap().as_deref(),
+            Some("default_db")
+        );
+        assert_eq!(c.database_name_of_id(9999).unwrap(), None);
     }
 
     /// The per-table lookup answers exactly what filtering list_indexes

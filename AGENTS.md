@@ -112,21 +112,24 @@ The wrapper is `scripts/ymake.sh` in this repository — there is nothing to
 install:
 
 ```bash
-scripts/ymake.sh d            # or symlink it as `ymake` somewhere on PATH
+./scripts/ymake.sh d            # or symlink it as `ymake` somewhere on PATH
 ```
 
 Run it **from anywhere inside this checkout** (its root or any directory below);
 it locates the root with `git rev-parse --show-toplevel` and stops with an error
 if the current directory is not an Infinity checkout. Its container mounts the
-checkout at the same path, so a checkout outside `$HOME` works too.
+checkout at the same path, so a checkout outside `$HOME` works too. The examples
+below are root-relative (`./scripts/ymake.sh`); from a subdirectory use
+`"$(git rev-parse --show-toplevel)/scripts/ymake.sh"` or put `scripts/` on
+`PATH`.
 
 ```bash
-scripts/ymake.sh              # start (or restart) the builder container and stop
-scripts/ymake.sh d            # Debug: configure on first use, then build everything
-scripts/ymake.sh d infinity   # Debug: build just the `infinity` target
-scripts/ymake.sh d test_main  # Debug: build the unit-test binary
-scripts/ymake.sh rd infinity test_main
-scripts/ymake.sh r all
+./scripts/ymake.sh              # start (or restart) the builder container and stop
+./scripts/ymake.sh d            # Debug: configure on first use, then build everything
+./scripts/ymake.sh d infinity   # Debug: build just the `infinity` target
+./scripts/ymake.sh d test_main  # Debug: build the unit-test binary
+./scripts/ymake.sh rd infinity test_main
+./scripts/ymake.sh r all
 ```
 
 - **Modes**: `d` = Debug, `rd` = RelWithDebInfo, `r` = Release. These map to the
@@ -136,8 +139,11 @@ scripts/ymake.sh r all
 - `init` wipes the build directory and reconfigures, so it costs a full rebuild
   of Infinity. It is applied implicitly when the build directory has no
   `CMakeCache.txt`. To reconfigure **without** wiping, run `cmake` by hand
-  inside the container with the same arguments (see §3.1), or delete only the
-  cached entries you want recomputed.
+  inside the container with the same arguments (see §3.1), pointing `-B` at the
+  build directory you want (`cmake-build-debug`, `cmake-build-reldeb`,
+  `cmake-build-release`) and `-DCMAKE_BUILD_TYPE` at its matching type
+  (`Debug`, `RelWithDebInfo`, `Release`) — a Debug invocation against a Release
+  directory only rewrites the Debug one.
 - A configure on a fresh container resolves every vcpkg port from the image's
   binary cache; there is no compile step. If it starts building ports, the
   triplet or the cache mount is wrong — see §3.1.

@@ -363,3 +363,104 @@ class _FakeServiceClient:
             session_id = 1
 
         return Result()
+
+
+def test_a_failed_reconnect_leaves_the_client_usable(monkeypatch):
+    """A reconnect that keeps failing must not strand `client` as `None`.
+
+    `_close_transport_after_failure` nulls `client`, and the retry loop keeps
+    going on a reconnect failure. Once the server is back, the next RPC must
+    rebuild the client instead of calling a method on `None`.
+    """
+    from infinity import remote_thrift
+
+    client_module = remote_thrift.client
+    state = {"down": False}
+
+    class FlakyService:
+        def Connect(self, request):
+            class Result:
+                error_code = 0
+                error_msg = ""
+                session_id = 1
+
+            return Result()
+
+        def ListDatabase(self, request):
+            if state["down"]:
+                raise client_module.TTransportException("server down")
+            return "ok"
+
+    service = FlakyService()
+
+    class FakeSocket:
+        def __init__(self, host, port):
+            pass
+
+        def setTimeout(self, ms):
+            pass
+
+    class FakeTransport:
+        def __init__(self, sock):
+            pass
+
+        def open(self):
+            if state["down"]:
+                raise client_module.TTransportException("cannot connect")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(client_module.TSocket, "TSocket", FakeSocket)
+    monkeypatch.setattr(client_module.TTransport, "TBufferedTransport", FakeTransport)
+    monkeypatch.setattr(
+        client_module.TBinaryProtocol, "TBinaryProtocol", lambda transport: object()
+    )
+    monkeypatch.setattr(
+        client_module.InfinityService, "Client", lambda protocol: service
+    )
+
+    client = client_module.ThriftInfinityClient(_ADDR, timeout=0.1)
+    state["down"] = True
+    res = client.list_databases()
+    assert res.error_code == client_module.ErrorCode.TOO_MANY_CONNECTIONS
+    assert client.client is None, "the failed reconnect must have nulled the client"
+
+    state["down"] = False
+    assert client.list_databases() == "ok"
+    assert client.client is not None
+
+
+def test_flush_reports_exhausted_retries(monkeypatch):
+    """`flush_data`/`flush_catalog` must not report success for a failed flush.
+
+    `flush` returns `CommonResponse(TOO_MANY_CONNECTIONS)` when its retries run
+    out; discarding that made the failure look like a successful flush.
+    """
+    from infinity import remote_thrift
+    from infinity.common import InfinityException
+
+    client_module = remote_thrift.client
+    infinity_module = remote_thrift.infinity
+
+    response_cls = client_module.CommonResponse
+
+    class FakeClient:
+        def flush(self, request):
+            return response_cls(client_module.ErrorCode.TOO_MANY_CONNECTIONS, "down")
+
+    conn = object.__new__(infinity_module.RemoteThriftInfinityConnection)
+    conn._client = FakeClient()
+
+    for method in (conn.flush_data, conn.flush_catalog):
+        with pytest.raises(InfinityException) as caught:
+            method()
+        assert caught.value.error_code == client_module.ErrorCode.TOO_MANY_CONNECTIONS
+
+    class OkClient:
+        def flush(self, request):
+            return response_cls(client_module.ErrorCode.OK, "")
+
+    conn._client = OkClient()
+    assert conn.flush_data().error_code == client_module.ErrorCode.OK
+    assert conn.flush_catalog().error_code == client_module.ErrorCode.OK

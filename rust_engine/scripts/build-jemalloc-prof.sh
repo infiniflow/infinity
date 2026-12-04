@@ -139,7 +139,14 @@ if [ -z "$target_triple" ]; then
     # built with `sprintf("%c", 39)` instead.
     triple="$(awk '
       BEGIN { dq = sprintf("%c", 34); sq = sprintf("%c", 39) }
-      /^[[:space:]]*\[/ { in_build = ($0 ~ /^[[:space:]]*\[build\][[:space:]]*$/); next }
+      /^[[:space:]]*\[/ {
+        # `[build] # native target` is valid TOML, so drop a trailing comment
+        # before comparing the header.
+        header = $0
+        sub(/[[:space:]]*#.*$/, "", header)
+        in_build = (header ~ /^[[:space:]]*\[build\][[:space:]]*$/)
+        next
+      }
       in_build && /^[[:space:]]*target[[:space:]]*=/ {
         eq = index($0, "=")
         v = substr($0, eq + 1)

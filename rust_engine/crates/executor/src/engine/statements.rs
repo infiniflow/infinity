@@ -9051,6 +9051,14 @@ impl Engine {
             // one, then takes the database's own record and tag away.
             for (tk, tv) in store.scan_prefix(format!("catalog|tbl|{db_id}|").as_bytes())? {
                 let table_id = String::from_utf8_lossy(&tv).to_string();
+                // The table's name-based full-text directories are named from
+                // `<db>.<table>#<index_id>`, and this loop is their only chance:
+                // it deletes the `catalog|tbl|` records the per-table sweep
+                // below would need to resolve the name. The database name is in
+                // the marker itself, so nothing has to be looked up.
+                if let Some(table_name) = String::from_utf8_lossy(&tk).split('|').nth(3) {
+                    remove_named_fulltext(name, table_name);
+                }
                 self.purge_table_records(&store, db_id, &table_id)?;
                 store.delete(&tk)?;
             }
@@ -9094,21 +9102,13 @@ impl Engine {
             delete_all(keys)?;
             remove_entity(format!("db_{db_id}/tbl_{table_id}"));
             // The marker carries `db_id`; the directory's name uses the
-            // database's **name**, so resolve it back.
+            // database's **name**, so resolve it back. `list_databases()` hides
+            // a database a `drop|db|` marker deprecated, and this sweep runs
+            // precisely then - `database_name_of_id` reads the record itself.
             let db_name = self
                 .storage
                 .catalog
-                .list_databases()?
-                .into_iter()
-                .find(|d| {
-                    self.storage
-                        .catalog
-                        .database_id_of_name(d)
-                        .ok()
-                        .flatten()
-                        .map(|id| id.to_string())
-                        == Some(db_id.to_string())
-                })
+                .database_name_of_id(db_id.parse().unwrap_or(0))?
                 .unwrap_or_else(|| "default_db".to_string());
             remove_named_fulltext(&db_name, name);
         }

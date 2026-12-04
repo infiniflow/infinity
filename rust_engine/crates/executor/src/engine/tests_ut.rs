@@ -12376,6 +12376,86 @@ mod tests {
         }
     }
 
+    /// The sweep needs the dropped database's **name**, and `DROP DATABASE`
+    /// makes it invisible to `list_databases()` before the tables are reclaimed.
+    ///
+    /// `DROP DATABASE tenant` only writes `drop|db|tenant/…`; the tables and
+    /// their files go at the next `Cleanup`, when the database is already gone
+    /// from the live list. A `list_databases()` lookup then fell back to
+    /// `default_db`, so `tenant.dt#…` was never swept.
+    #[tokio::test]
+    async fn a_drop_database_reclaims_its_tables_name_based_directories() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let fulltext = dir.path().join("fulltext");
+
+        e.execute("CREATE DATABASE tenant;").await.unwrap();
+        e.execute("CREATE TABLE tenant.dt (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        let owned = fulltext.join("tenant.dt#3");
+        let same_name = fulltext.join("default_db.dt#3");
+        for path in [&owned, &same_name] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("ft_0000000000000001"), b"chunk").unwrap();
+        }
+
+        // Drop the database first - the table's own records are reclaimed with
+        // it, and the name is no longer in `list_databases()`.
+        e.execute("DROP DATABASE tenant;").await.unwrap();
+        e.flush().await.unwrap();
+        e.cleanup().await.unwrap();
+
+        assert!(
+            !owned.exists(),
+            "the dropped database's table directory was not reclaimed"
+        );
+        assert!(
+            same_name.is_dir(),
+            "default_db.dt's directory must not be taken by tenant's sweep"
+        );
+    }
+
+    /// A dropped **table** in a non-default database needs that database's
+    /// name, and `list_databases()` still answers it here - the table's own
+    /// `drop|tbl|` marker carries only the id.
+    ///
+    /// The directory is `<db>.<table>#<index_id>`, so a lookup that fell back to
+    /// `default_db` would leave `tenant.dt#…` on disk.
+    #[tokio::test]
+    async fn a_dropped_table_resolves_its_non_default_database_name() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let fulltext = dir.path().join("fulltext");
+
+        e.execute("CREATE DATABASE tenant;").await.unwrap();
+        e.execute("CREATE TABLE tenant.dt (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        let owned = fulltext.join("tenant.dt#3");
+        let other_db = fulltext.join("default_db.dt#3");
+        for path in [&owned, &other_db] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("ft_0000000000000001"), b"chunk").unwrap();
+        }
+
+        // Only the table is dropped; the database stays, so its name is still
+        // resolvable and the sweep must use it, not `default_db`.
+        e.execute("DROP TABLE tenant.dt;").await.unwrap();
+        e.flush().await.unwrap();
+        e.cleanup().await.unwrap();
+
+        assert!(!owned.exists(), "tenant.dt#3 was not reclaimed");
+        assert!(
+            other_db.is_dir(),
+            "default_db.dt#3 must not be taken by tenant.dt's sweep"
+        );
+    }
+
     /// Cleanup leaves a dropped table's files alone while an older transaction
     /// is still open.
     ///

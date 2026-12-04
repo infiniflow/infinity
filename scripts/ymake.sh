@@ -89,6 +89,11 @@ function get_build_parallel() {
     if (( cpu_cores < var )); then
         var=$cpu_cores
     fi
+    # `free` can report under 700 MiB available, which rounds to 0 GB and would
+    # pass `-j0`; cmake rejects zero before it ever invokes ninja.
+    if (( var < 1 )); then
+        var=1
+    fi
     echo $var
 }
 
@@ -145,11 +150,33 @@ function fix_stdlib_modules() {
     fi
 }
 
+# A running container is only reusable if **this** checkout is visible inside
+# it. The container name is fixed, so a container created for another checkout
+# (one outside $HOME, mounted at its own path) would pass a name check while
+# `$root` does not exist there; the cmake step would then fail at `cd`.
+function container_is_usable() {
+    docker ps --format '{{.Names}}' | grep -qw "^$container$" || return 1
+    docker exec "$container" test -f "$root/CMakeLists.txt" 2>/dev/null
+}
+
+# The container writes as root; hand its outputs back to the caller so the next
+# configure and any test run do not need sudo. Scoped to the build directory and
+# the SDK wheel output - the rest of the checkout is only read.
+function restore_ownership() {
+    if [ "$(id -u)" = "0" ]; then
+        return
+    fi
+    for path in "$build_dir" "$root/wheelhouse"; do
+        [ -e "$path" ] || continue
+        sudo chown -R "$(id -u):$(id -g)" "$path" 2>/dev/null || true
+    done
+}
+
 function ymake() {
     root=$(find_checkout_root) || exit 1
 
     if [ $# -eq 0 ]; then
-        if docker ps --format '{{.Names}}' | grep -qw "^$container$"; then
+        if container_is_usable; then
             docker restart $container >/dev/null
             fix_stdlib_modules
         else
@@ -158,7 +185,7 @@ function ymake() {
         echo "ymake: container $container is up; checkout root is $root"
         return
     fi
-    if ! docker ps --format '{{.Names}}' | grep -qw "^$container$"; then
+    if ! container_is_usable; then
         create_container
     fi
 
@@ -237,17 +264,16 @@ function ymake() {
             docker exec "$container" bash -c "cmake --build '$build_dir' --target $target -j$(get_build_parallel)"
             ;;
         esac
-        if [ $? -ne 0 ]; then
+        status=$?
+        # The container writes as root. Hand the outputs back even when the
+        # target failed, or the next invocation needs sudo to touch them; keep
+        # the build status so the failure is what the caller sees.
+        restore_ownership
+        if [ $status -ne 0 ]; then
             echo "Build of target $target failed."
-            return 1
+            return $status
         fi
     done
-    # The container writes as root; hand the build tree back to the caller so the
-    # next configure and any test run do not need sudo. Scoped to the build
-    # directory - the rest of the checkout is only read.
-    if [ "$(id -u)" != "0" ]; then
-        sudo chown -R "$(id -u):$(id -g)" "$build_dir" 2>/dev/null || true
-    fi
 }
 
 ymake "$@"
