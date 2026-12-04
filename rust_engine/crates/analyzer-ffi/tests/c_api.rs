@@ -330,3 +330,38 @@ fn index_names_open_the_analyzer_the_index_was_built_with() {
         RAGAnalyzer_Destroy(handle);
     }
 }
+
+/// Truncated UTF-8 must be rejected at the FFI boundary, not truncated into
+/// something the analyzer would silently index. C++ has no equivalent guard
+/// (`rag_analyzer_impl.cpp` walks bytes), so this documents a deliberate
+/// difference: the Rust port refuses the input instead of guessing.
+#[test]
+fn truncated_utf8_is_rejected_at_the_ffi_boundary() {
+    let Some(handle) = (unsafe { loaded_handle() }) else {
+        return;
+    };
+    unsafe {
+        let tails: [&[u8]; 4] = [
+            b"p\xC3",     // 2-byte lead, nothing after
+            b"p\xE4\xB8", // 3-byte lead, one byte short
+            b"p\xE4",     // 3-byte lead alone
+            b"p\xF0\x9F", // 4-byte lead, truncated
+        ];
+        for tail in tails {
+            let input = std::ffi::CString::new(tail.to_vec()).unwrap();
+            let out = RAGAnalyzer_Tokenize(handle, input.as_ptr());
+            assert!(
+                out.is_null(),
+                "truncated UTF-8 {:?} was accepted",
+                String::from_utf8_lossy(tail)
+            );
+            assert!(
+                last_error().contains("not UTF-8"),
+                "expected a UTF-8 error, got: {}",
+                last_error()
+            );
+            RAGAnalyzer_FreeString(out);
+        }
+        RAGAnalyzer_Destroy(handle);
+    }
+}

@@ -3331,12 +3331,21 @@ mod rag_analyzer_tests {
     #[test]
     fn test_large_token_tokenize() {
         let analyzer = load_analyzer();
+        // The last two are ragflow #21255's shapes: 20 000 ASCII bytes, and
+        // 6 000 two-byte "ŠÔ" (24 000 bytes). Both exceed the C++ buffer.
         let cases = [
             ("A".repeat(13000), "a".repeat(13000)),
             ("Ầ".repeat(4334), "ầ".repeat(4334)),
+            ("A".repeat(20000), "a".repeat(20000)),
+            ("ŠÔ".repeat(6000), "šô".repeat(6000)),
         ];
         for (input, expected) in &cases {
-            assert_eq!(&analyzer.tokenize(input), expected);
+            assert_eq!(
+                &analyzer.tokenize(input),
+                expected,
+                "{} bytes was cut",
+                input.len()
+            );
             assert_eq!(&python_tokenize_text(&[input.as_str()]), expected);
             let (tokens, positions) = analyzer.tokenize_with_position(input);
             assert_eq!(&tokens, std::slice::from_ref(expected));
