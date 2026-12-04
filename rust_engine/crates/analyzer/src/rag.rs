@@ -1109,13 +1109,24 @@ pub(crate) fn build_trie(root: &Path) -> Result<Vec<u8>, String> {
         // in single precision and the result is *truncated* toward zero, not
         // rounded: log(3/1e6) + 0.5 is -12.2 and int() gives -12.
         let freq = (f64::from((raw as f32 / DENOMINATOR as f32).ln()) + 0.5) as i32;
-        // An unknown tag keeps the reference's -1: POSTable::GetPOSIndex misses
-        // and Encode shifts that into the top byte.
+        // C++: `POSTable::GetPOSIndex` misses with -1, `Encode` puts the index
+        // in bits 24-31, and bit 31 doubles as the sign bit - so only 7 bits
+        // are usable. A negative encoded value therefore means either an
+        // unknown tag or a `pos-id.def` with more than 128 entries. Darts
+        // rejects negative values (`assert!(value >= 0)` in darts_build.rs),
+        // which says nothing about the offending entry, so name it here.
         let pos = pos_tags
             .iter()
             .position(|tag| tag == fields[2])
             .map_or(-1, |i| i as i32);
-        entries.push((fields[0].as_bytes().to_vec(), encode(freq, pos)));
+        let value = encode(freq, pos);
+        if value < 0 {
+            return Err(format!(
+                "unknown POS tag '{}' (index {pos}) for dictionary entry '{}'",
+                fields[2], fields[0]
+            ));
+        }
+        entries.push((fields[0].as_bytes().to_vec(), value));
         entries.push((rkey(fields[0]).into_bytes(), encode(1, 0)));
     }
     Ok(crate::darts_build::build_dictionary(entries))

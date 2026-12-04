@@ -3360,6 +3360,45 @@ mod rag_analyzer_tests {
         assert_eq!(positions, vec![(0, 9), (10, 15)]);
     }
 
+    /// A `huqie.txt` tag missing from `pos-id.def` must produce a readable
+    /// error naming the tag, not the Darts `negative value` abort. This is the
+    /// Rust half of the pair (`bd7a3bb87`); the C++ half is
+    /// `test_unknown_pos_tag_is_reported`.
+    #[test]
+    fn build_trie_reports_an_unknown_pos_tag() {
+        // The crate has no `tempfile` dependency, so build the directory by
+        // hand and remove it at the end.
+        let dir = std::env::temp_dir().join(format!(
+            "infinity_rag_unknown_pos_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let rag = dir.join("rag");
+        std::fs::create_dir_all(&rag).unwrap();
+        std::fs::write(rag.join("huqie.txt"), "测试 3 zzz\n").unwrap();
+        std::fs::write(rag.join("pos-id.def"), "n\nv\n").unwrap();
+
+        let error = build_trie(&dir).expect_err("an unknown tag must be rejected");
+        assert!(
+            error.contains("zzz"),
+            "the error must name the tag, got: {error}"
+        );
+        assert!(
+            !error.contains("negative value"),
+            "the Darts assertion must not be the message, got: {error}"
+        );
+
+        // Reverse case: with the tag present the same directory builds.
+        std::fs::write(rag.join("pos-id.def"), "n\nv\nzzz\n").unwrap();
+        let units = build_trie(&dir).expect("a known tag must build");
+        assert!(!units.is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Every code point of the Latin word-character ranges against the
     /// `LATIN_UPPER`/`LATIN_LOWER` table of `rag_analyzer_impl.cpp`, which is
     /// generated from Python's `str.lower()`.
