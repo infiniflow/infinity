@@ -67,7 +67,7 @@ RAGFlow 的 C++ rag tokenizer（`internal/binding/cpp/`，2026-07-03 的
 
 | 优先级 | 提交 | 影响 | Infinity 位置 |
 |---|---|---|---|
-| **已落地** | （全部 P1–P10） | **§5 的计划已实施完毕并逐条提交**。验证：C++ Debug `RAGAnalyzerTest.*`+`AnalyzerPoolTest.*` 41/41；**C++ ASan（`-DENABLE_SANITIZER_ADDRESS=ON`）`RAGAnalyzerTest.*` 34/34 + `AnalyzerPoolTest.*` 7/7，零 AddressSanitizer 报告**；Rust `analyzer` 92/92、`analyzer-ffi` 12/12；Gate A `208 file(s), 0 failed`；P1 经 `rag-russian` 端到端验证（C++ 与 Rust 对四种俄语形态均命中同一组行）。commit 见下方各行的"Infinity commit"列。 | — |
+| **已落地** | （全部 P1–P10） | **§5 的计划已实施完毕并逐条提交**。验证：C++ Debug `RAGAnalyzerTest.*`+`AnalyzerPoolTest.*` 43/43；**C++ ASan（`-DENABLE_SANITIZER_ADDRESS=ON`）`RAGAnalyzerTest.*` 34/34 + `AnalyzerPoolTest.*` 7/7，零 AddressSanitizer 报告**；Rust `analyzer` 93/93、`analyzer-ffi` 12/12；Gate A `208 file(s), 0 failed`；P1 经 `rag-russian` 端到端验证（C++ 与 Rust 对四种俄语形态均命中同一组行）。commit 见下方各行的"Infinity commit"列。 | — |
 | 高 | `f7de7669a` #21433 | 非 ASCII 词不折叠也不 stem：`ДОГОВОР` / `ДОГОВОРАМИ` / `договор` 落成三个不同 posting。**已决定按 ragflow 的期望修**（整行 Unicode 小写 + 去掉 `Tokenize` 路径上的 `pattern1_` 闸门），代价是法语/德语/西语等语言的带变音符词也会被 stem，详见 §5.1-P1 | `rag_analyzer_impl.cpp:1969`、`:2133` 两处闸门；Rust `rag.rs:700` 的 `normalize_token` |
 | 高 | `58c78b9aa` #22070 的 `StrQ2B` 部分 | 输入以截断的 3 字节序列结尾时，`input[i+2]` 读到字符串末尾之后一格。已用 ASan 复现（见 §5.0-B） | `rag_analyzer_impl.cpp:951` 的三字节分支 |
 | 中/低 | `f17a66d4f` #13970 | 拆两半：`config_reader.c` 的 `static char buff` 在多线程加载下会被并发写（**中，始终可达**）；`text.c` 的行截断与 `sprintf`（**低，当前配置只走 `.ocd`，TEXT 路径不可达**，且 `sprintf` 的缓冲本已精确分配，不溢出）。详见 §5.1-P5 | `config_reader.c:173`、`:188`；`dictionary/text.c:98` |
@@ -812,9 +812,9 @@ P1 改变了分词输出，**旧索引里存的词与新代码查的词可能不
 | P1 非 ASCII 词折叠与 stem | `LowerLatinLetters` 加西里尔分支（`ToLowerCyrillic`）、`StemWord`、去掉 `Tokenize`/`TokenizeWithPosition` 的 `pattern1_` 闸门 | `to_lower_cyrillic` / `lowercase_utf8_char`、`normalize_token` 去 ASCII 闸门 | `7c85e9f6e`（C++）、`a6f138497`（Rust） | `test_non_ascii_words_are_stemmed` 两侧；`rag-russian` 端到端四种形态同命中；ASan 34/34 |
 | P2 `StrQ2B` 三字节边界 | 两分支加 `i + n < size()` | 无需（`&str` + FFI 拒绝） | `77a3f3e08` | `test_truncated_utf8_tail_does_not_crash`（修前触发 `operator[]` 断言 abort）；ASan 下通过 |
 | P3 WordNet `.at()` | `exceptions_[pos]={}` 前移；3 处 `.at` → `find` | 已等价 | `80a7e2ae7`、`17f184ba0`（测试） | `RAGAnalyzerTest.*` 全绿 |
-| P4 POS 编码方案 2 | `value < 0` 抛带 tag/index/word；catch 保留 `e.what()` | `build_trie` 同判据返回 Err | `3c3772853`、`1919a8db2`（C++）、`751b690f9`（Rust） | `test_unknown_pos_tag_is_reported`、`build_trie_reports_an_unknown_pos_tag`，含反向用例 |
+| P4 POS 编码方案 2 | `value < 0` 抛带 tag/index/word；catch 保留 `e.what()` | `build_trie` 同判据返回 Err | `3c3772853`、`1919a8db2`（C++）、`751b690f9`、`27c9b9d68`（Rust） | `test_unknown_pos_tag_is_reported`、`build_trie_reports_an_unknown_pos_tag`，含反向用例 |
 | P5 opencc 并发缓冲 | `config_reader.c` 的 `static char buff` 改栈上、`sprintf`→`snprintf` | 已等价 | `782da37c8` | 现有 analyzer 测试（该路径始终执行）；ASan 下通过 |
-| P6 SSE2 条件 | 两处 `p > sse2_end` → `p <` | 无 SIMD | `a6774ade2` | 改前改后输出逐字节一致（8 组输入实测） |
+| P6 SSE2 条件 | 两处 `p > sse2_end` → `p <`；弱序 `_mm_maskmoveu_si128` 换成 blend + `_mm_storeu_si128` | 无 SIMD | `a6774ade2`、`2db74a2b6`（弱序存储） | 改前改后输出逐字节一致（8 组输入实测） |
 | P7 Stemmer env 复用 | `language_` 成员、幂等 `Init`、`DeInit` 重置 | `OnceLock` 已复用 | `74fb9c00c`、`f35aad1a8`（测试） | 语言切换后 `Stem` 结果正确 |
 | P8 `Join` 窄化 | **不做**（libstdc++ 下编译通过） | — | — | — |
 | P9 长 token 回归 | 20000 字节 ASCII、6000 组 `ŠÔ`、截断 UTF-8 六种 | 20000 / `ŠÔ`；FFI 拒绝非 UTF-8 | `0e2a1b715`、`d05d4e7ab`（C++）、`cc72dde42`（Rust） | 两侧通过；ASan 下通过 |
@@ -827,7 +827,7 @@ cmake -G Ninja -DCMAKE_BUILD_TYPE=Debug -DENABLE_SANITIZER_ADDRESS=ON \
       -DENABLE_JEMALLOC=OFF ... -B cmake-build-asan
 ASAN_OPTIONS=detect_leaks=0 ./cmake-build-asan/src/test_main \
       --gtest_filter='RAGAnalyzerTest.*:AnalyzerPoolTest.*'
-# 41/41 PASSED, 无 AddressSanitizer 报告
+# 43/43 PASSED, 无 AddressSanitizer 报告
 ```
 
 `-DENABLE_JEMALLOC=OFF` 是必需的：`CMakeLists.txt` 默认打开 jemalloc，而
