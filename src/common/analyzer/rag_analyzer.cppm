@@ -137,6 +137,10 @@ private:
 
     std::string Merge(const std::string &tokens) const;
 
+    // Lemmatizes and stems an already-lower-cased word for the current
+    // language. English carries a non-ASCII short-circuit; see the definition.
+    [[nodiscard]] std::string StemWord(const std::string &word) const;
+
     void EnglishNormalize(const std::vector<std::string> &tokens, std::vector<std::string> &res);
 
 public:
