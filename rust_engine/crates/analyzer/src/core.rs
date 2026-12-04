@@ -3367,6 +3367,28 @@ mod rag_analyzer_tests {
         assert_eq!(python_tokenize_text(&["--fine-grained", &mixed]), expected);
     }
 
+    /// The English non-ASCII guard must key off `use_lemmatizer`, not off
+    /// whether the WordNet lemmatizer actually loaded.
+    ///
+    /// `WordNetLemmatizer::load` failures are ignored, so a checkout without
+    /// the `wordnet/` resource runs with `lemmatizer = None` and
+    /// `use_lemmatizer = true`. Keying the guard off `lemmatizer.is_some()`
+    /// would then let `ngày` reach the English Snowball stemmer, whose y -> i
+    /// step turns it into `ngài` — a different term from the one the same
+    /// input produces on a machine where the resource is present.
+    #[test]
+    fn a_missing_lemmatizer_does_not_reach_the_english_stemmer() {
+        let mut analyzer = load_analyzer();
+        // Simulate a failed WordNet load: the flag stays true, the instance is
+        // gone.
+        analyzer.lemmatizer = None;
+        analyzer.use_lemmatizer = true;
+        assert_eq!(analyzer.normalize_token("ngày"), "ngày");
+        assert_eq!(analyzer.normalize_token("ĐƯỜNG"), "đường");
+        // ASCII still goes through the stemmer.
+        assert_eq!(analyzer.normalize_token("running"), "run");
+    }
+
     /// ragflow f7de7669a: a non-Chinese word is stemmed whatever its script,
     /// and the line is lower-cased with a UTF-8 aware fold first. The Russian
     /// forms collapse onto one posting; English keeps accented words whole.

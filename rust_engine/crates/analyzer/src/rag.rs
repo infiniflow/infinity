@@ -708,13 +708,17 @@ impl RAGAnalyzer {
             .chars()
             .map(|c| lowercase_utf8_char(c.to_ascii_lowercase()))
             .collect();
+        // The guard keys off `use_lemmatizer`, not `self.lemmatizer.is_some()`:
+        // WordNet only fails to load when the `wordnet/` resource is missing or
+        // broken, and in that state `use_lemmatizer` is still true. Keying off
+        // the loaded instance would let `ngày` reach the English stemmer
+        // exactly when the resource is absent, so the same input would stem or
+        // not depending on the installation.
+        if self.use_lemmatizer && lower.bytes().any(|b| b >= 0x80) {
+            return lower;
+        }
         let lemma = match (&self.lemmatizer, self.use_lemmatizer) {
-            (Some(lemmatizer), true) => {
-                if lower.bytes().any(|b| b >= 0x80) {
-                    return lower;
-                }
-                lemmatizer.lemmatize(&lower)
-            }
+            (Some(lemmatizer), true) => lemmatizer.lemmatize(&lower),
             _ => lower,
         };
         self.stem_word(&lemma)
