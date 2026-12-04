@@ -14,6 +14,11 @@
 
 module;
 
+#include <unistd.h> // getpid, for the temporary resource directory name
+
+#include <algorithm> // std::all_of in the ASCII/Python parity check
+#include <cstdint>
+
 #include "common/analyzer/unicode_nfc.h"
 #include "unit_test/gtest_expand.h"
 
@@ -578,6 +583,61 @@ TEST_F(RAGAnalyzerTest, test_large_token_tokenize) {
     }
     EXPECT_EQ(fine_tokens, expected);
     EXPECT_EQ(PythonTokenize(mixed, "--fine-grained"), expected);
+}
+
+// A huqie.txt tag missing from pos-id.def must produce a readable error that
+// names the tag, not the Darts "negative value" abort. This is the C++ half of
+// the pair (bd7a3bb87); the Rust half is `build_trie_reports_an_unknown_pos_tag`.
+//
+// The analyzer only builds the trie when rag/huqie.trie is absent, so the
+// temporary directory holds just huqie.txt and pos-id.def.
+TEST_F(RAGAnalyzerTest, test_unknown_pos_tag_is_reported) {
+    const fs::path dir = fs::temp_directory_path() / ("infinity_rag_unknown_pos_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    ASSERT_TRUE(fs::create_directories(dir / "rag", ec)) << ec.message();
+
+    // The reverse case has to reach the end of Load(), which also opens
+    // wordnet/ and opencc/. Seed both from the real resource root; the trie is
+    // still built from the huqie.txt written below because rag/huqie.trie is
+    // absent.
+    const fs::path resource_root("/usr/share/infinity/resource");
+    ASSERT_TRUE(fs::exists(resource_root / "wordnet")) << resource_root;
+    fs::copy(resource_root / "wordnet", dir / "wordnet", fs::copy_options::recursive, ec);
+    ASSERT_FALSE(ec) << "copy wordnet: " << ec.message();
+    fs::copy(resource_root / "opencc", dir / "opencc", fs::copy_options::recursive, ec);
+    ASSERT_FALSE(ec) << "copy opencc: " << ec.message();
+
+    {
+        std::ofstream huqie((dir / "rag" / "huqie.txt").string());
+        huqie << "测试 3 zzz\n";
+    }
+    {
+        std::ofstream pos((dir / "rag" / "pos-id.def").string());
+        pos << "n\nv\n";
+    }
+
+    {
+        RAGAnalyzer analyzer(dir.string());
+        const Status status = analyzer.Load();
+        ASSERT_FALSE(status.ok()) << "an unknown tag must be rejected";
+        const std::string message = status.message();
+        EXPECT_NE(message.find("zzz"), std::string::npos) << "the error must name the tag, got: " << message;
+        EXPECT_EQ(message.find("negative value"), std::string::npos) << "the Darts assertion must not be the message, got: " << message;
+    }
+
+    // Reverse case: with the tag present the same directory loads.
+    {
+        std::ofstream pos((dir / "rag" / "pos-id.def").string());
+        pos << "n\nv\nzzz\n";
+    }
+    {
+        RAGAnalyzer analyzer(dir.string());
+        const Status status = analyzer.Load();
+        EXPECT_TRUE(status.ok()) << "a known tag must load, got: " << status.message();
+    }
+
+    fs::remove_all(dir, ec);
 }
 
 TEST_F(RAGAnalyzerTest, test_latin_uppercase_tokenize_with_position) {
