@@ -129,44 +129,41 @@ impl Engine {
         // Rows are the port's own key space (`row:`/`del:`), not the
         // reference's, so nothing else would ever remove them.
         self.clear_orphan_rows(name)?;
+        // **No file removal here in `catalog_only` mode.**
+        //
+        // `drop_table_meta` writes a `drop|tbl|…` marker there, and `Cleanup`
+        // is what removes the records and every directory they name - the
+        // blocks, each index's chunks and their publish markers - once nothing
+        // can still be reading them. That is the reference's shape:
+        // `NewTxn::DropTable` touches no file at all, and `CleanupInner` does
+        // the deletion under `visible_ts = min(oldest_txn_begin_ts,
+        // last_checkpoint_ts)`.
+        //
+        // Removing the directories inline was wrong twice over: it made a
+        // `DROP TABLE` block on the filesystem, and it deleted under a reader
+        // that was still inside the table. It also had to know every layout
+        // (the `<db>.<table>.<column>` full-text name, the `db_N/tbl_N` block
+        // tree, the `fulltext/manifests` tree keyed by id), and a drop that
+        // missed one leaked it: the M scenario's teardown left 28857 markers.
+        if self.storage.catalog.is_catalog_only() {
+            return Ok(existed);
+        }
+        // The native catalog keeps its records in the same store and writes no
+        // marker, so this path still owns the removal. The directory is named
+        // by the ids the catalog recorded (`db_{id}/tbl_{id}`), so it is
+        // resolved rather than searched for.
+        if let Some(id) = table_id {
+            let db_id = self.database_id_of(&key);
+            let dir = self.blocks_root().join(format!("db_{db_id}/tbl_{id}"));
+            if dir.is_dir() {
+                Self::remove_index_files(dir.to_string_lossy().as_ref());
+            }
+        }
         for column in &fulltext_columns {
             let dir = self
                 .dir
                 .join("fulltext")
                 .join(format!("{}.{column}", key.replace('/', "_")));
-            if dir.is_dir() {
-                Self::remove_index_files(dir.to_string_lossy().as_ref());
-            }
-        }
-        // The publish markers of this table's full-text chunks, under
-        // `fulltext/manifests/db_{db}/tbl_{id}/…`. They are keyed by **id**, not
-        // by the `<db>.<table>.<column>` name the loop above removes, so that
-        // sweep cannot reach them and they would outlive the table for ever.
-        // A teardown that dropped 600 tables left 22422 of them, 90 MB.
-        if let Some(id) = table_id {
-            let manifests = self
-                .dir
-                .join("fulltext")
-                .join("manifests")
-                .join(format!("db_{}", self.database_id_of(&key)))
-                .join(format!("tbl_{id}"));
-            if manifests.is_dir() {
-                storage::chunk_store::remove_tree(manifests.to_string_lossy().into_owned());
-            }
-        }
-        if self.storage.catalog.is_catalog_only() {
-            return Ok(existed);
-        }
-        // The native catalog keeps its records in the same store, so a native
-        // drop is the physical removal: the reference's cleanup step has
-        // nothing to do here.
-        // The C++ block mirror of a dropped table is removed with it, so a
-        // later restart cannot resurrect the data. The directory is named by
-        // the ids the catalog recorded (`db_{id}/tbl_{id}`), so it is resolved
-        // rather than searched for.
-        if let Some(id) = table_id {
-            let db_id = self.database_id_of(&key);
-            let dir = self.blocks_root().join(format!("db_{db_id}/tbl_{id}"));
             if dir.is_dir() {
                 Self::remove_index_files(dir.to_string_lossy().as_ref());
             }
@@ -496,25 +493,36 @@ impl Engine {
             (texts, sparse_indexes, multi_indexes)
         };
 
-        for index in texts {
-            // `try_read`: this is the synchronous drop path, and a chunk that is
-            // locked right now belongs to a write still in flight - its tree is
-            // removed by the next cleanup.
-            if let Ok(g) = index.try_read() {
-                Self::remove_index_files(&g.dir);
+        // **No directory removal here in `catalog_only` mode**, for the same
+        // reason as `drop_table_all`: the catalog records a `drop|idx|…` marker
+        // and `Cleanup` removes `idx_{id}` - and, for a `DROP TABLE`, the whole
+        // `tbl_{id}` directory covers every index under it. Only the in-memory
+        // registries are this function's job, and they are cleared above.
+        //
+        // The tricky layout stays out of the DDL path entirely: a full-text
+        // index owns a `<db>.<table>.<column>` chunk directory *and* a
+        // `fulltext/manifests/db_N/tbl_N/idx_N` marker tree, and the three
+        // registries below used to have to remove both.
+        if !self.storage.catalog.is_catalog_only() {
+            for index in texts {
+                // `try_read`: this is the synchronous drop path, and a chunk
+                // that is locked right now belongs to a write still in flight.
+                if let Ok(g) = index.try_read() {
+                    Self::remove_index_files(&g.dir);
+                }
             }
-        }
-        for index in sparse_indexes {
-            if let Ok(dir) = index.read().map(|g| g.dir.clone()) {
-                Self::remove_index_files(dir.to_string_lossy().as_ref());
+            for index in sparse_indexes {
+                if let Ok(dir) = index.read().map(|g| g.dir.clone()) {
+                    Self::remove_index_files(dir.to_string_lossy().as_ref());
+                }
             }
-        }
-        for index in multi_indexes {
-            if let Ok(dir) = index.read().map(|g| g.dir.clone()) {
-                // Nothing writes under it any more (a multi-vector chunk is a
-                // row-id list); the tree may still hold `seg_*.mvec` files from
-                // before that change.
-                Self::remove_index_files(dir.to_string_lossy().as_ref());
+            for index in multi_indexes {
+                if let Ok(dir) = index.read().map(|g| g.dir.clone()) {
+                    // Nothing writes under it any more (a multi-vector chunk is
+                    // a row-id list); the tree may still hold `seg_*.mvec` files
+                    // from before that change.
+                    Self::remove_index_files(dir.to_string_lossy().as_ref());
+                }
             }
         }
         self.recompute_memindex_total();

@@ -8875,9 +8875,59 @@ impl Engine {
                 keys.into_iter().map(|k| (k, None)).collect();
             store.atomic_batch(&batch)
         };
+        // Remove a dropped entity's data directory **and its publish markers**.
+        //
+        // The markers live in a sibling `fulltext/manifests/` tree keyed by the
+        // same `db_N/tbl_N/idx_N/seg_N` path, so sweeping only `data/` leaves
+        // one `.ok` per sealed chunk behind for ever. Removing both here - the
+        // single place a drop's files are reclaimed - is what makes the two
+        // trees impossible to disagree: the M scenario's teardown used to leave
+        // 28857 of them, 90 MB, after dropping all 600 tables.
+        let remove_entity = |rel: String| {
+            storage::chunk_store::remove_tree(root.join(&rel));
+            let manifests = self.dir.join("fulltext").join("manifests").join(&rel);
+            if manifests.is_dir() {
+                storage::chunk_store::remove_tree(&manifests);
+            }
+        };
+
+        // **Only what nothing can still be reading.**
+        //
+        // The reference's `NewTxn::Cleanup` computes
+        // `visible_ts = min(oldest_txn_begin_ts, last_checkpoint_ts)` and hands
+        // it to `NewCatalog::GetCleanedMeta`, so an entity dropped while an
+        // older transaction is still walking it stays on disk until that
+        // transaction ends. The port used to delete it inline from the DDL,
+        // which made `DROP TABLE` remove a directory a concurrent reader might
+        // be inside.
+        //
+        // A `drop|…` marker's **value** is the commit ts of the statement that
+        // wrote it (`Catalog::restamp` replaces the `DDL_TS_SENTINEL` in it), so
+        // the filter needs nothing the marker does not already carry.
+        //
+        // `oldest_alive_ts` is **0 when no transaction is open** ("nothing can
+        // be reading"), and 0 must mean "no constraint", not "no timestamp is
+        // old enough": `min(0, checkpoint_ts)` is 0, and `ts <= 0` would never
+        // hold, so an idle engine would never reclaim anything.
+        let oldest = self.txn.oldest_alive_ts();
+        let visible_ts = if oldest == 0 {
+            u64::MAX
+        } else {
+            oldest.min(self.checkpoint_ts())
+        };
+        let reclaimable = |value: &[u8]| -> bool {
+            let ts = String::from_utf8_lossy(value).parse::<u64>().unwrap_or(0);
+            // A marker whose value is not a timestamp (`0` from the parse
+            // failure) is left alone: guessing would reclaim something a reader
+            // might still hold.
+            ts != 0 && ts <= visible_ts
+        };
 
         // `drop|db|{name}/{create_ts}/{db_id}`
-        for (key, _) in store.scan_prefix(b"drop|db|")? {
+        for (key, value) in store.scan_prefix(b"drop|db|")? {
+            if !reclaimable(&value) {
+                continue;
+            }
             let text = String::from_utf8_lossy(&key).to_string();
             let Some(rest) = text.strip_prefix("drop|db|") else {
                 continue;
@@ -8903,11 +8953,14 @@ impl Engine {
                     .into_bytes(),
             );
             delete_all(keys)?;
-            storage::chunk_store::remove_tree(root.join(format!("db_{db_id}")));
+            remove_entity(format!("db_{db_id}"));
         }
 
         // `drop|tbl|{db_id}/{name}/{create_ts}/{table_id}`
-        for (key, _) in store.scan_prefix(b"drop|tbl|")? {
+        for (key, value) in store.scan_prefix(b"drop|tbl|")? {
+            if !reclaimable(&value) {
+                continue;
+            }
             let text = String::from_utf8_lossy(&key).to_string();
             let Some(rest) = text.strip_prefix("drop|tbl|") else {
                 continue;
@@ -8929,11 +8982,14 @@ impl Engine {
                 .into_bytes(),
             );
             delete_all(keys)?;
-            storage::chunk_store::remove_tree(root.join(format!("db_{db_id}/tbl_{table_id}")));
+            remove_entity(format!("db_{db_id}/tbl_{table_id}"));
         }
 
         // `drop|idx|{db_id}/{table_id}/{name}/{create_ts}/{index_id}`
-        for (key, _) in store.scan_prefix(b"drop|idx|")? {
+        for (key, value) in store.scan_prefix(b"drop|idx|")? {
+            if !reclaimable(&value) {
+                continue;
+            }
             let text = String::from_utf8_lossy(&key).to_string();
             let Some(rest) = text.strip_prefix("drop|idx|") else {
                 continue;
@@ -8946,9 +9002,7 @@ impl Engine {
                 (parts[0], parts[1], parts[2], parts[3], parts[4]);
             self.purge_index_records(&store, db_id, table_id, name, create_ts, index_id)?;
             delete_all(vec![key])?;
-            storage::chunk_store::remove_tree(
-                root.join(format!("db_{db_id}/tbl_{table_id}/idx_{index_id}")),
-            );
+            remove_entity(format!("db_{db_id}/tbl_{table_id}/idx_{index_id}"));
         }
         Ok(())
     }

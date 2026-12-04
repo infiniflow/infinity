@@ -12300,10 +12300,71 @@ mod tests {
             "the dump must have written a marker to remove"
         );
 
+        // The chunk files, not only the markers: both trees are Cleanup's job.
+        let chunks_before = files_under(&dir.path().join("data"));
+        assert!(!chunks_before.is_empty(), "no chunk files to reclaim");
+
         e.execute("DROP TABLE dm;").await.unwrap();
+        // **Deferred, like the reference's `DropTable`**: the statement only
+        // writes the `drop|tbl|` marker, so a reader still inside the table is
+        // not yanked out from under.
+        assert!(
+            !files_under(&manifests).is_empty(),
+            "DROP TABLE removed the markers inline; it must leave them to Cleanup"
+        );
+        assert!(
+            !files_under(&dir.path().join("data")).is_empty(),
+            "DROP TABLE removed the chunk files inline; it must leave them to Cleanup"
+        );
+
+        e.cleanup().await.unwrap();
         assert!(
             files_under(&manifests).is_empty(),
-            "DROP TABLE left the publish markers behind"
+            "Cleanup left the publish markers behind"
+        );
+    }
+
+    /// Cleanup leaves a dropped table's files alone while an older transaction
+    /// is still open.
+    ///
+    /// This is the reference's `visible_ts = min(oldest_txn_begin_ts,
+    /// last_checkpoint_ts)`: a `DROP TABLE` that commits while a reader began
+    /// earlier must not delete what that reader may still be walking.
+    #[tokio::test]
+    async fn cleanup_keeps_a_drop_that_a_reader_can_still_see() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let manifests = dir.path().join("fulltext").join("manifests");
+
+        e.execute("CREATE TABLE vs (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO vs VALUES (1,'alpha beta');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX vs_i ON vs(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        assert!(!files_under(&manifests).is_empty(), "no marker to protect");
+
+        // A reader opens its snapshot *before* the drop commits.
+        let reader = e.txn.begin();
+        e.execute("DROP TABLE vs;").await.unwrap();
+        e.cleanup().await.unwrap();
+        assert!(
+            !files_under(&manifests).is_empty(),
+            "Cleanup reclaimed a drop an open transaction can still see"
+        );
+
+        // Once it ends, the next Cleanup takes it.
+        drop(reader);
+        e.cleanup().await.unwrap();
+        assert!(
+            files_under(&manifests).is_empty(),
+            "Cleanup did not reclaim the drop after the reader ended"
         );
     }
 
@@ -12333,23 +12394,32 @@ mod tests {
         let before = files_under(&manifests).len();
         assert!(before >= 2, "expected a marker per index, got {before}");
 
+        // Deferred: `DROP INDEX` writes a `drop|idx|` marker, so the files are
+        // still there. Only one index's marker is pending, not both.
         e.execute("DROP INDEX dx_a;").await.unwrap();
+        assert_eq!(
+            files_under(&manifests).len(),
+            before,
+            "DROP INDEX removed the files inline; it must leave them to Cleanup"
+        );
+        e.cleanup().await.unwrap();
         let after = files_under(&manifests).len();
         assert!(
             after < before,
-            "DROP INDEX left its marker behind ({before} -> {after})"
+            "Cleanup did not remove the dropped index's markers ({before} -> {after})"
         );
         assert!(
             after > 0,
-            "DROP INDEX removed the surviving index's marker too"
+            "Cleanup removed the surviving index's markers too"
         );
 
         // A column may only be dropped once no index uses it, so the surviving
         // index goes first; its marker must go with it.
         e.execute("DROP INDEX dx_b;").await.unwrap();
+        e.cleanup().await.unwrap();
         assert!(
             files_under(&manifests).is_empty(),
-            "DROP INDEX left the publish markers behind"
+            "Cleanup left the publish markers behind"
         );
         e.execute("ALTER TABLE dx DROP COLUMN b;").await.unwrap();
         assert!(

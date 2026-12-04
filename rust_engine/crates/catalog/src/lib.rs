@@ -2975,9 +2975,29 @@ impl Catalog {
         if self.catalog_only {
             let mut indexes = self.indexes()?;
             let before = indexes.len();
+            // The record being dropped, before it leaves the list: its id names
+            // the `idx_{id}` directory a later `Cleanup` removes. Without the
+            // marker the catalog would forget the index while its chunk files
+            // stayed on disk for ever.
+            let dropped = indexes
+                .iter()
+                .find(|i| i.name == name && (i.table == table || i.table == short))
+                .cloned();
             indexes.retain(|i| !(i.name == name && (i.table == table || i.table == short)));
             if indexes.len() == before {
                 return Ok(false);
+            }
+            if let (Some(im), Some((db_id, table_id, create_ts))) =
+                (dropped, self.table_record_cached(table)?)
+            {
+                let key = crate::layout::dropped_index_key(
+                    &db_id.to_string(),
+                    &table_id.to_string(),
+                    &im.name,
+                    create_ts,
+                    &im.id.to_string(),
+                );
+                self.stage(&[(key.into_bytes(), Some(Self::drop_marker_value()))])?;
             }
             self.rewrite_catalog(&self.databases()?, &self.tables()?, &indexes)?;
             return Ok(true);

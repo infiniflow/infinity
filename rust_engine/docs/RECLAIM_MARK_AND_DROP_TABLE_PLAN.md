@@ -278,82 +278,92 @@ TxnTimeStamp visible_ts =
 
 这是旧布局。manifest 树按 id 组织（`ChunkManifest::path_in` 用 `db_N/tbl_N/idx_N/seg_N`），于是两套路径各删各的，manifest 成了孤儿。
 
-## 2.4 两种修法
+## 2.4 最终实现：方案 B（延迟到 Cleanup）
 
-### 方案 A：只补 manifest 树的删除（最小）
+用户决定：**所有会丢弃元数据或数据的 DDL 都不立即删文件，统一交给 Cleanup**，与参考版同构。
 
-在 `drop_table_all` 的列循环里，除了现有的按名字目录，再按 id 删一次 manifest 树：
+参考版的形状：`NewTxn::DropTable` 只写一条 txn store 记录，一个文件都不删；`CleanupTask` 周期运行 `NewTxn::Cleanup()`，用
 
-```rust
-// 现有：按名字删 chunk
-let dir = self.dir.join("fulltext").join(format!("{}.{column}", key.replace('/', "_")));
-if dir.is_dir() { storage::chunk_store::remove_tree(dir); }
-
-// 新增：按 id 删 manifest 树（ChunkManifest::path_in 的布局）
-if let Some(id) = table_id {
-    let manifests = self.dir.join("fulltext").join("manifests").join(format!("db_{}", db_id)).join(format!("tbl_{id}"));
-    if manifests.is_dir() { storage::chunk_store::remove_tree(manifests); }
-}
+```cpp
+TxnTimeStamp visible_ts =
+    std::min(txn_mgr_->GetOldestAliveTS(), wal_manager()->LastCheckpointTS());
 ```
 
-- 优点：改动小，当场解决孤儿。
-- 缺点：仍然是"立即删除"，与参考版的 cleanup 语义不符；`DROP INDEX`、`DROP COLUMN` 也会留下 `idx_N` / 列级 manifest，得在 `drop_index_storage` 里再补一遍同样的逻辑（第二处补丁）。
+只清理"比活跃事务起点和最近 checkpoint 都旧"的实体，`CleanupInner` 再按类型删 `db_N/tbl_N/…` 目录。
 
-### 方案 B：按参考版改成 cleanup 延迟删除（结构性）
+端口本来就有一半：引擎以 `Catalog::with_store_catalog_only` 打开，`drop_table_meta` / `drop_index_on` 在 `catalog_only` 下写 `drop|tbl|` / `drop|idx|` 标记，`Engine::cleanup` → `reclaim_deprecated_segments` → `reclaim_dropped_entities` 负责删除。**缺的是两件事**：`drop_index_on` 没写标记（`DROP INDEX` 的文件没人回收），以及 DDL 仍在 inline 删文件。
 
-对齐 `visible_ts = min(oldest_txn_begin_ts, last_checkpoint_ts)`，把删除从 DDL 路径移到 cleanup 任务。
+### 改动
 
-- 优点：与参考版同构，`DROP TABLE` / `DROP INDEX` / `DROP COLUMN` / `DROP DATABASE` 一处收口；顺带拿到"无人再读才删"的正确性保证（现在立即删，一个长事务正读着被 DROP 的表会怎样，是另一个未验证的问题）。
-- 缺点：需要清理任务的骨架（端口已有 `cleanup_interval` 配置与 cleanup 语义的占位，但删除尚未挂上去），以及 `visible_ts` 所需的 `oldest_txn_begin_ts` 与 `last_checkpoint_ts` 两个读数。工作量远大于 A。
+| 位置 | 改动 |
+|---|---|
+| `Catalog::drop_index_on` | `catalog_only` 下补写 `drop\|idx\|…` 标记（用 `table_record_cached` 取 `db_id`/`table_id`/`create_ts`） |
+| `Engine::drop_table_all` | `catalog_only` 下不再删任何文件：full-text 名字目录、`data/db_N/tbl_N`、manifest 树全部留给 Cleanup。native 模式（不写标记）保留 inline 删除 |
+| `Engine::drop_index_storage` | 同上：只清内存注册表，目录交给 Cleanup |
+| `Engine::reclaim_dropped_entities` | 新增 `remove_entity` 闭包，删 `data/` 目录时**同时**删同路径的 `fulltext/manifests/` 子树；新增 `visible_ts` 过滤 |
 
-**建议先做 A 止血，B 单独排期。** 理由：A 是几十行、风险低、当场消除磁盘泄漏；B 涉及事务可见性与后台任务的时序，需要独立设计，不该和本轮的 mark 修复混在一次改动里。
+`DROP COLUMN` 原本就已延迟（写 marker 由 cleanup 删列文件），无需改动。
 
-**（A 已实现，见 §2.6。）**
+### `visible_ts` 的端口实现
+
+标记的 **value** 已经是写入它的语句的提交时间戳（`Catalog::restamp` 把 `DDL_TS_SENTINEL` 换成 commit ts），所以过滤不需要额外存储：
+
+```rust
+let oldest = self.txn.oldest_alive_ts();
+let visible_ts = if oldest == 0 { u64::MAX } else { oldest.min(self.checkpoint_ts()) };
+let reclaimable = |value: &[u8]| {
+    let ts = parse(value);
+    ts != 0 && ts <= visible_ts
+};
+```
+
+`oldest_alive_ts` 在**没有活跃事务时返回 0**，必须解释成"无约束"而不是"没有时间戳够旧"——否则 `min(0, checkpoint_ts) = 0`，`ts <= 0` 永不成立，空闲引擎将永不回收任何东西。这一点在实现时踩到了，已加注释。
+
+## 2.4.1 为什么不做"只补 manifest 删除"
+
+早先的最小方案（在 DDL 里补一行删 manifest）能止血，但：
+
+- 仍与参考版的删除时机不符；
+- 需要在 `drop_table_all` / `drop_index_storage` 各自知道全部布局（名字目录、id 目录、manifest 树），漏一处就是泄漏——这正是本轮 bug 的成因；
+- 删文件发生在 `DROP TABLE` 的语句延迟里，还可能踩到仍在读的读者。
+
+统一到 Cleanup 后，布局知识只在 `reclaim_dropped_entities` 一处。
 
 ## 2.5 与第一部分的关系
 
 **互不影响，可独立进行。** 孤儿 `.ok` 每个 52 字节，90 MB **磁盘**，不进 RSS——不干扰 M 场景的内存测量。第一部分的验证不需要等第二部分。
 
-## 2.6 实现（方案 A，已完成）
+## 2.6 测试
 
-改动三处，统一走一个辅助函数：
+新增三个单元测试，且**都已实测在缺失对应修复时失败**：
 
-| 位置 | 改动 |
-|---|---|
-| `storage::invertedindex::chunk_manifest::ChunkManifest::dir_for_index` | 新增：由某个索引目录推出其 manifest 目录（`data/` 之外的兄弟树），不在 `data/` 下时返回 `None` |
-| `Engine::remove_index_files`（`ddl.rs`） | 新增：删索引目录 + 其 manifest 目录，供 `drop_index_storage` 的三个分支（text / sparse / multi-vector）复用 |
-| `drop_table_all` | 按 **id** 删 `fulltext/manifests/db_{db}/tbl_{id}` 整棵子树 |
+| 测试 | 保护的不变量 | 去掉修复后 |
+|---|---|---|
+| `a_drop_removes_the_fulltext_publish_markers` | DROP 后文件仍在（延迟）；`cleanup()` 后 `data/` 与 `fulltext/manifests/` 都清空 | FAILED |
+| `dropping_an_index_removes_only_its_own_markers` | `DROP INDEX` 只清自己那份，兄弟索引的保留；逐个删完则全空 | FAILED |
+| `cleanup_keeps_a_drop_that_a_reader_can_still_see` | 有活跃事务时 cleanup 不清理；事务结束后下一次 cleanup 清理 | FAILED |
 
-最后一条是必需的：`drop_table_all` 原来的 fulltext 清理按 `<db>.<table>.<column>` **名字**拼路径，而 manifest 按 **id** 组织，名字那条路走不到它。
+第三个直接验证 `visible_ts`：去掉过滤后它立即失败。
 
-## 2.6.1 测试
+`cargo test -p executor --lib` **1045 passed, 0 failed**；`cargo clippy --workspace --all-targets` 干净。
 
-新增两个单元测试，且**已实测在缺失修复时失败**（回退 `ddl.rs` 后两个都 FAILED）：
+## 2.7 M 场景实测
 
-| 测试 | 保护的不变量 |
-|---|---|
-| `a_drop_removes_the_fulltext_publish_markers` | dump 产生 `.ok` → `DROP TABLE` → `fulltext/manifests` 下再无任何文件 |
-| `dropping_an_index_removes_only_its_own_markers` | `DROP INDEX` 只删自己那份、保留兄弟索引的；逐个删完则清空 |
-
-`cargo test -p executor --lib` **1044 passed, 0 failed**；`cargo clippy --workspace --all-targets` 干净。
-
-## 2.6.2 M 场景实测
-
-用 M/100 跑完整 teardown（6 张表，P8 会 `DROP TABLE` 每张）：
+M/100 跑完整 teardown（P8 逐表 `DROP TABLE`）：
 
 | | marker 数 | 表目录数 |
 |---|---|---|
-| 修复前（`data-m2`，600 表全量） | **28857** | 600 |
-| 修复后（`data-m-drop`，M/100） | **0** | 0 |
+| 方案 B 之前（`data-m2`，600 表全量） | **28857** | 600 |
+| 方案 B（`data-m-defer`，M/100） | **0** | 0 |
 
-修复前那些是 m2 的 600 表 teardown 留下的（每表约 48 个 `.ok`，90 MB）；修复后连 `tbl_N` 目录本身都不再存在。
+需要注意：结果里 0 不是"DROP 时立刻删的"，而是**关停时 clean**——`crates/cli/src/main.rs:336` 在停止路径上调用了 `Engine::cleanup()`。这与参考版把 Cleanup 作为最终清理一致，也正是延迟语义想要的。进程内"DROP 后文件仍在"由单元测试覆盖。
 
-## 2.7 未做：方案 B（cleanup 延迟删除）
+## 2.8 与参考版的剩余差异
 
-参考版把删除放在 `NewTxn::Cleanup()`，并等 `visible_ts = min(oldest_txn_begin_ts, last_checkpoint_ts)`。端口仍是**立即删除**，因此：
+| | C++ | 端口（本轮之后） |
+|---|---|---|
+| 删除时机 | `Cleanup` 周期 + 关停 | 同（`cleanup_interval` 周期 + 关停） |
+| 可见性保护 | `visible_ts = min(oldest_alive_ts, last_checkpoint_ts)` | 同 |
+| 删除范围 | id 命名的 `db_N/tbl_N/...` | 同，**外加** manifest 树（端口自有布局） |
 
-- 与参考版的删除时机不同构（`drop_table_all` 的文档注释已说明这点，并指向 `reclaim_dropped_entities`）；
-- "一个长事务正读着被 DROP 的表"这类的可见性问题没有验证过，需要单独调研 `oldest_txn_begin_ts` 在端口的对应读数。
-
-方案 A 只解决磁盘泄漏，不动删除时机。B 仍建议单独排期。
-
+仍不同的是 `last_cleanup_ts` 的增量语义：参考版跳过"没有新东西"的 tick（`last_cleanup_ts < visible_ts` 才干活），端口目前每个 tick 都全量扫描 `drop|` 前缀。这是性能差异，不是正确性差异；`drop|` 标记为空时扫描很便宜，暂不优化。
