@@ -12329,6 +12329,133 @@ mod tests {
         );
     }
 
+    /// A drop reclaims the **name-based** full-text directory a build falls back
+    /// to when its table has no catalog record.
+    ///
+    /// The fallback directory is named from `mem_index_key(table, index_id)` =
+    /// `<table>#<index_id>`, not `<db>.<table>.<column>`, and `<table>` is the
+    /// caller's spelling - bare from a query, database-qualified from the write
+    /// paths. Both spellings must be swept, and a table whose name merely
+    /// starts the same way (`dt2`) must keep its own.
+    #[tokio::test]
+    async fn a_drop_reclaims_the_name_based_fulltext_directory() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let fulltext = dir.path().join("fulltext");
+
+        e.execute("CREATE TABLE dt (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        // The two spellings a build can produce, plus two neighbours that must
+        // survive: a longer table name and another database's same-named table.
+        let owned = [fulltext.join("dt#7"), fulltext.join("default_db.dt#9")];
+        let kept = [
+            fulltext.join("dt2#7"),
+            fulltext.join("default_db.dt2#9"),
+            fulltext.join("other_db.dt#7"),
+        ];
+        for path in owned.iter().chain(kept.iter()) {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("ft_0000000000000001"), b"chunk").unwrap();
+        }
+
+        e.execute("DROP TABLE dt;").await.unwrap();
+        // Deferred like the block tree: nothing is removed before the drop is
+        // covered by a checkpoint.
+        assert!(owned.iter().all(|p| p.is_dir()));
+        e.flush().await.unwrap();
+        e.cleanup().await.unwrap();
+
+        for path in &owned {
+            assert!(!path.exists(), "Cleanup left {} behind", path.display());
+        }
+        for path in &kept {
+            assert!(path.is_dir(), "Cleanup removed {}", path.display());
+        }
+    }
+
+    /// The sweep needs the dropped database's **name**, and `DROP DATABASE`
+    /// makes it invisible to `list_databases()` before the tables are reclaimed.
+    ///
+    /// `DROP DATABASE tenant` only writes `drop|db|tenant/…`; the tables and
+    /// their files go at the next `Cleanup`, when the database is already gone
+    /// from the live list. A `list_databases()` lookup then fell back to
+    /// `default_db`, so `tenant.dt#…` was never swept.
+    #[tokio::test]
+    async fn a_drop_database_reclaims_its_tables_name_based_directories() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let fulltext = dir.path().join("fulltext");
+
+        e.execute("CREATE DATABASE tenant;").await.unwrap();
+        e.execute("CREATE TABLE tenant.dt (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        let owned = fulltext.join("tenant.dt#3");
+        let same_name = fulltext.join("default_db.dt#3");
+        for path in [&owned, &same_name] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("ft_0000000000000001"), b"chunk").unwrap();
+        }
+
+        // Drop the database first - the table's own records are reclaimed with
+        // it, and the name is no longer in `list_databases()`.
+        e.execute("DROP DATABASE tenant;").await.unwrap();
+        e.flush().await.unwrap();
+        e.cleanup().await.unwrap();
+
+        assert!(
+            !owned.exists(),
+            "the dropped database's table directory was not reclaimed"
+        );
+        assert!(
+            same_name.is_dir(),
+            "default_db.dt's directory must not be taken by tenant's sweep"
+        );
+    }
+
+    /// A dropped **table** in a non-default database needs that database's
+    /// name, and `list_databases()` still answers it here - the table's own
+    /// `drop|tbl|` marker carries only the id.
+    ///
+    /// The directory is `<db>.<table>#<index_id>`, so a lookup that fell back to
+    /// `default_db` would leave `tenant.dt#…` on disk.
+    #[tokio::test]
+    async fn a_dropped_table_resolves_its_non_default_database_name() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let fulltext = dir.path().join("fulltext");
+
+        e.execute("CREATE DATABASE tenant;").await.unwrap();
+        e.execute("CREATE TABLE tenant.dt (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        let owned = fulltext.join("tenant.dt#3");
+        let other_db = fulltext.join("default_db.dt#3");
+        for path in [&owned, &other_db] {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("ft_0000000000000001"), b"chunk").unwrap();
+        }
+
+        // Only the table is dropped; the database stays, so its name is still
+        // resolvable and the sweep must use it, not `default_db`.
+        e.execute("DROP TABLE tenant.dt;").await.unwrap();
+        e.flush().await.unwrap();
+        e.cleanup().await.unwrap();
+
+        assert!(!owned.exists(), "tenant.dt#3 was not reclaimed");
+        assert!(
+            other_db.is_dir(),
+            "default_db.dt#3 must not be taken by tenant.dt's sweep"
+        );
+    }
+
     /// Cleanup leaves a dropped table's files alone while an older transaction
     /// is still open.
     ///
@@ -23104,13 +23231,18 @@ mod tests {
         assert_eq!(rows(&e, "SELECT id FROM ck ORDER BY id;").await.len(), 2);
     }
 
-    /// The round dumps its tables **concurrently**, with no cap on how many.
+    /// The round dumps its tables **concurrently**, bounded at two per worker.
     ///
     /// The probe is the peak number of dumps that were inside `dump_table` at
     /// once, measured on a shared counter. A serial implementation can only ever
     /// reach 1, so this fails if the fan-out is ever bounded back to a single
     /// worker.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    ///
+    /// **The table count has to exceed the cap**, or the bound half is vacuous:
+    /// eight tables against four or more workers makes `cap >= 8`, so an
+    /// unbounded fan-out would also pass. The fixture is sized from `cap`
+    /// instead (`cap + 4` tables), so both claims hold on any worker count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn dumps_run_in_parallel() {
         let dir = tempdir().unwrap();
         let e = std::sync::Arc::new(
@@ -23127,9 +23259,10 @@ mod tests {
         let peak = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         e.set_dump_probe(live.clone(), peak.clone());
 
-        // Eight tables, each with a full-text tail to seal.
+        let cap = 2 * crate::scheduler::scheduler().workers();
+        let tables = cap + 4;
         let mut keys = Vec::new();
-        for i in 0..8 {
+        for i in 0..tables {
             let name = format!("par{i}");
             e.execute(&format!("CREATE TABLE {name} (id INT, body VARCHAR);"))
                 .await
@@ -23148,17 +23281,20 @@ mod tests {
             }
             keys.push(e.table_key(&format!("default_db.{name}")));
         }
-        assert_eq!(e.dump_unsealed_all().await, 8, "every table is dumped");
+        assert_eq!(e.dump_unsealed_all().await, tables, "every table is dumped");
 
         let peak = peak.load(std::sync::atomic::Ordering::SeqCst);
         assert!(peak > 1, "the dumps must overlap, but the peak was {peak}");
         // Bounded at two dumps per worker: past that, an extra dump can only
-        // queue (see `dump_in_parallel`). Eight tables against a machine with
-        // at least two workers exercises both halves of the bound.
-        let cap = 2 * crate::scheduler::scheduler().workers();
+        // queue (see `dump_in_parallel`). `tables > cap`, so an unbounded
+        // fan-out would have to exceed this bound on every worker count.
         assert!(
             peak <= cap,
             "the fan-out is capped at two dumps per worker: peak {peak} > {cap}"
+        );
+        assert!(
+            tables > cap,
+            "the fixture ({tables}) must exceed the cap ({cap}) to test it"
         );
         for key in &keys {
             assert!(!e.table_has_unsealed(key), "{key} was drained");

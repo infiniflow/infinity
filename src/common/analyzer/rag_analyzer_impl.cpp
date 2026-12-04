@@ -16,6 +16,7 @@ module;
 
 #define PCRE2_CODE_UNIT_WIDTH 8
 
+#include <algorithm> // std::any_of / std::lower_bound in the lower-casing helpers
 #include <cassert>
 #include <openccxx.h>
 #include <pcre2.h>
@@ -117,13 +118,46 @@ static_assert(std::is_sorted(LATIN_UPPER.begin(), LATIN_UPPER.end()));
 
 static inline bool IsUTF8Continuation(char c) { return (static_cast<unsigned char>(c) & 0xC0) == 0x80; }
 
-// Lowercase the LATIN_UPPER letters of a UTF-8 buffer in place.
+// Simple (1:1) lower-case mapping for Cyrillic U+0400-U+04FF, matching
+// RAGFlow's `ToLowerCyrillic`. Upper/lower pairs are contiguous inside the main
+// blocks; U+0460-U+0481 and U+048A-U+04BF interleave them (upper first), while
+// U+04C3-U+04CE interleave with the upper case on the odd code point.
+// U+04C0/U+04C1 are the two exceptions Unicode defines outside that pattern.
+[[nodiscard]] static constexpr uint32_t ToLowerCyrillic(uint32_t cp) noexcept {
+    if (cp >= 0x0400 && cp <= 0x040F)
+        return cp + 0x50;
+    if (cp >= 0x0410 && cp <= 0x042F)
+        return cp + 0x20;
+    if (cp >= 0x0460 && cp <= 0x0481 && (cp & 1) == 0)
+        return cp + 1;
+    if (cp >= 0x048A && cp <= 0x04BF && (cp & 1) == 0)
+        return cp + 1;
+    if (cp == 0x04C0)
+        return 0x04CF;
+    if (cp == 0x04C1)
+        return 0x04C2;
+    if (cp >= 0x04C3 && cp <= 0x04CE && (cp & 1) == 1)
+        return cp + 1;
+    if (cp >= 0x04D0 && cp <= 0x04FF && (cp & 1) == 0)
+        return cp + 1;
+    return cp;
+}
+
+// Lowercase the LATIN_UPPER letters of a UTF-8 buffer in place, then the
+// upper-case Cyrillic of U+0400-U+04FF. Greek is deliberately not folded:
+// RAGFlow's ToLowerUTF8 has no Greek table either, so `ΣΟΦΟΣ` stays as it is
+// on both sides. Every folding here keeps the byte length unchanged, which is
+// what lets TokenizeWithPosition keep its offsets.
 static void LowerLatinLetters(char *data, std::size_t len) {
     for (std::size_t i = 0; i < len;) {
         const auto lead = static_cast<unsigned char>(data[i]);
         std::size_t n = 0;
         char16_t cp = 0;
         if (lead >= 0xC3 && lead <= 0xC9 && i + 1 < len && IsUTF8Continuation(data[i + 1])) {
+            n = 2;
+            cp = static_cast<char16_t>(((lead & 0x1F) << 6) | (data[i + 1] & 0x3F));
+        } else if (lead >= 0xD0 && lead <= 0xD3 && i + 1 < len && IsUTF8Continuation(data[i + 1])) {
+            // Cyrillic U+0400-U+04FF lives under the two-byte leads D0-D3.
             n = 2;
             cp = static_cast<char16_t>(((lead & 0x1F) << 6) | (data[i + 1] & 0x3F));
         } else if (lead == 0xE1 && i + 2 < len && IsUTF8Continuation(data[i + 1]) && IsUTF8Continuation(data[i + 2])) {
@@ -143,6 +177,15 @@ static void LowerLatinLetters(char *data, std::size_t len) {
                 data[i] = static_cast<char>(0xE0 | (lower >> 12));
                 data[i + 1] = static_cast<char>(0x80 | ((lower >> 6) & 0x3F));
                 data[i + 2] = static_cast<char>(0x80 | (lower & 0x3F));
+            }
+        } else if (n == 2 && cp >= 0x0400 && cp <= 0x04FF) {
+            // Cyrillic occupies the two-byte leads D0-D3 and every folding
+            // stays inside the same block, so the encoded length never changes.
+            const uint32_t folded = ToLowerCyrillic(cp);
+            if (folded != cp) {
+                const uint32_t offset = folded - 0x400u;
+                data[i] = static_cast<char>(0xD0u + (offset >> 6));
+                data[i + 1] = static_cast<char>(0x80u + (offset & 0x3F));
             }
         }
         i += n;
@@ -887,13 +930,26 @@ Status RAGAnalyzer::Load() {
                 freq = i32(std::log(float(freq) / DENOMINATOR) + 0.5);
                 i32 pos_idx = pos_table_->GetPOSIndex(results[2]);
                 int value = Encode(freq, pos_idx);
+                // Encode puts the POS index in bits 24-31 and bit 31 doubles as
+                // the sign bit, so only 7 bits are usable. A negative result
+                // means either the tag is missing (pos_idx == -1) or the table
+                // has more than 128 entries; Darts rejects negative values with
+                // "failed to insert key: negative value", which says nothing
+                // about which entry caused it. Name the entry instead.
+                if (value < 0) {
+                    throw std::runtime_error(
+                        fmt::format("unknown POS tag '{}' (index {}) for dictionary entry '{}'", results[2], pos_idx, results[0]));
+                }
                 trie_->Add(results[0], value);
                 std::string rkey = RKey(results[0]);
                 trie_->Add(rkey, Encode(1, 0));
             }
             trie_->Build();
         } catch (const std::exception &e) {
-            return Status::InvalidAnalyzerFile("Failed to load RAGAnalyzer analyzer");
+            // Keep the reason: without it every trie-build failure reads as
+            // "Failed to load RAGAnalyzer analyzer" and the entry that broke
+            // is impossible to find.
+            return Status::InvalidAnalyzerFile(fmt::format("Failed to load RAGAnalyzer analyzer: {}", e.what()));
         }
         trie_->Save(trie_path.string());
     }
@@ -956,14 +1012,19 @@ std::string RAGAnalyzer::StrQ2B(const std::string &input) {
         unsigned char c = input[i];
 
         uint32_t codepoint = 0;
+        // A truncated sequence at the end of the input must not read past it.
+        // `input[i + 1]` at i + 1 == size() is the string's NUL and legal, but
+        // the three-byte branch would touch input[i + 2] one past that, which
+        // is out of bounds (found by test_truncated_utf8_tail_does_not_crash).
+        // Both checks fall through to the byte-for-byte copy below.
         if (c < 0x80) {
             codepoint = c;
             i += 1;
-        } else if ((c & 0xE0) == 0xC0) {
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < input.size()) {
             codepoint = (c & 0x1F) << 6;
             codepoint |= (input[i + 1] & 0x3F);
             i += 2;
-        } else if ((c & 0xF0) == 0xE0) {
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < input.size()) {
             codepoint = (c & 0x0F) << 12;
             codepoint |= (input[i + 1] & 0x3F) << 6;
             codepoint |= (input[i + 2] & 0x3F);
@@ -1573,25 +1634,41 @@ void RAGAnalyzer::MergeWithPosition(const std::vector<std::string> &tokens,
     merged_positions = std::move(res_positions);
 }
 
+// Lemmatizes and stems an already-lower-cased word for the current language.
+//
+// The English branch has a non-ASCII short-circuit, copied from RAGFlow's
+// `RAGAnalyzer::StemWord`: WordNet and the English Snowball stemmer only know
+// ASCII words, and the stemmer's y -> i step turns Vietnamese "ngày" (day) into
+// "ngài" (sir). A word carrying a non-ASCII byte is therefore returned as it
+// is - it has already been lower-cased by the caller, so `CAFÉ` still becomes
+// `café`; only the stem/lemma step is skipped.
+std::string RAGAnalyzer::StemWord(const std::string &word) const {
+    std::string lemma = word;
+    if (use_lemmatizer_) {
+        if (std::any_of(word.begin(), word.end(), [](unsigned char c) { return c >= 0x80; })) {
+            return word;
+        }
+        if (wordnet_lemma_ != nullptr) {
+            lemma = wordnet_lemma_->Lemmatize(word);
+        }
+    }
+    if (!use_stemmer_ || stemmer_ == nullptr) {
+        return lemma;
+    }
+    std::string stem;
+    if (!stemmer_->Stem(lemma, stem)) {
+        return lemma;
+    }
+    return stem;
+}
+
 void RAGAnalyzer::EnglishNormalize(const std::vector<std::string> &tokens, std::vector<std::string> &res) {
     for (auto &t : tokens) {
         if (re2::RE2::FullMatch(t, pattern1_)) {
             // Apply lowercase before lemmatization to match Python NLTK behavior
             std::string large_term;
             char *lowercase_term = LowercaseTerm(t, lowercase_string_buffer_, large_term);
-            std::string term_to_stem;
-            if (use_lemmatizer_) {
-                term_to_stem = wordnet_lemma_->Lemmatize(lowercase_term);
-            } else {
-                term_to_stem = lowercase_term;
-            }
-            std::string stem_term;
-            if (use_stemmer_) {
-                stemmer_->Stem(term_to_stem, stem_term);
-            } else {
-                stem_term = term_to_stem;
-            }
-            res.push_back(stem_term);
+            res.push_back(StemWord(lowercase_term));
         } else {
             res.push_back(t);
         }
@@ -1965,24 +2042,11 @@ std::string RAGAnalyzer::Tokenize(const std::string &line) {
                 // Apply lowercase before lemmatization to match Python NLTK behavior
                 std::string large_term;
                 char *lowercase_term = LowercaseTerm(term_list[i], lowercase_string_buffer_, large_term);
-                // Like rag_tokenizer.py, only all-ASCII words are lemmatized and stemmed.
-                if (!re2::RE2::FullMatch(lowercase_term, pattern1_)) {
-                    res.push_back(lowercase_term);
-                    continue;
-                }
-                std::string term_to_stem;
-                if (use_lemmatizer_) {
-                    term_to_stem = wordnet_lemma_->Lemmatize(lowercase_term);
-                } else {
-                    term_to_stem = lowercase_term;
-                }
-                std::string stem_term;
-                if (use_stemmer_) {
-                    stemmer_->Stem(term_to_stem, stem_term);
-                } else {
-                    stem_term = term_to_stem;
-                }
-                res.push_back(stem_term);
+                // No `pattern1_` gate here: RAGFlow's Tokenize stems every
+                // non-Chinese word, which is what folds ДОГОВОРАМИ / Договора /
+                // договорами onto one posting. StemWord keeps English words
+                // with a non-ASCII byte intact.
+                res.push_back(StemWord(lowercase_term));
             }
             continue;
         }
@@ -2129,23 +2193,10 @@ std::pair<std::vector<std::string>, std::vector<std::pair<unsigned, unsigned>>> 
                         // Apply lowercase before lemmatization to match Python NLTK behavior
                         std::string large_term;
                         char *lowercase_term = LowercaseTerm(term, lowercase_string_buffer_, large_term);
-                        std::string stem_term;
-                        if (!re2::RE2::FullMatch(lowercase_term, pattern1_)) {
-                            // Like rag_tokenizer.py, only all-ASCII words are lemmatized and stemmed.
-                            stem_term = lowercase_term;
-                        } else {
-                            std::string term_to_stem;
-                            if (use_lemmatizer_) {
-                                term_to_stem = wordnet_lemma_->Lemmatize(lowercase_term);
-                            } else {
-                                term_to_stem = lowercase_term;
-                            }
-                            if (use_stemmer_) {
-                                stemmer_->Stem(term_to_stem, stem_term);
-                            } else {
-                                stem_term = term_to_stem;
-                            }
-                        }
+                        // Same as Tokenize: no `pattern1_` gate, so a
+                        // non-Chinese word reaches StemWord whatever its
+                        // script. See StemWord for the English short-circuit.
+                        const std::string stem_term = StemWord(lowercase_term);
 
                         tokens.push_back(stem_term);
 
@@ -2477,18 +2528,10 @@ void RAGAnalyzer::EnglishNormalizeWithPosition(const std::vector<std::string> &t
             // Apply lowercase before lemmatization to match Python NLTK behavior
             std::string large_term;
             char *lowercase_term = LowercaseTerm(token, lowercase_string_buffer_, large_term);
-            std::string term_to_stem;
-            if (use_lemmatizer_) {
-                term_to_stem = wordnet_lemma_->Lemmatize(lowercase_term);
-            } else {
-                term_to_stem = lowercase_term;
-            }
-            std::string stem_term;
-            if (use_stemmer_) {
-                stemmer_->Stem(term_to_stem, stem_term);
-            } else {
-                stem_term = term_to_stem;
-            }
+            // The `pattern1_` gate stays here: RAGFlow keeps it in
+            // EnglishNormalizeWithPosition even though it dropped the one in
+            // TokenizeWithPosition. Only the lemmatize+stem body is shared.
+            const std::string stem_term = StemWord(lowercase_term);
 
             normalize_tokens.push_back(stem_term);
             normalize_positions.emplace_back(start_pos, end_pos);

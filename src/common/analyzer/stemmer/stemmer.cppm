@@ -52,7 +52,7 @@ public:
     bool Stem(const std::string &term, std::string &resultWord);
 
 private:
-    // int stemLang_; ///< language for stemming
+    Language language_{STEM_LANG_UNKNOWN}; ///< language the current env was built for
 
     void *stem_function_; ///< stemming function
 };

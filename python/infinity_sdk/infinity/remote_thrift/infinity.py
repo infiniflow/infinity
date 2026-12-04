@@ -35,10 +35,12 @@ class ConfigResponse:
 
 
 class RemoteThriftInfinityConnection(InfinityConnection, ABC):
-    def __init__(self, uri, logger: logging.Logger = None):
+    def __init__(
+        self, uri, logger: logging.Logger = None, timeout: float | None = None
+    ):
         super().__init__(uri)
         self.db_name = "default_db"
-        self._client = ThriftInfinityClient(uri, logger=logger)
+        self._client = ThriftInfinityClient(uri, logger=logger, timeout=timeout)
         self._is_connected = True
 
     def __del__(self):
@@ -159,12 +161,23 @@ class RemoteThriftInfinityConnection(InfinityConnection, ABC):
     def flush_data(self):
         flush_request = ttypes.FlushRequest()
         flush_request.flush_type = "data"
-        self._client.flush(flush_request)
+        return self._flush(flush_request)
 
     def flush_catalog(self):
         flush_request = ttypes.FlushRequest()
         flush_request.flush_type = "catalog"
-        self._client.flush(flush_request)
+        return self._flush(flush_request)
+
+    def _flush(self, flush_request: ttypes.FlushRequest):
+        # `flush` goes through `retry_wrapper`, which returns a
+        # `CommonResponse(TOO_MANY_CONNECTIONS)` once its retries are exhausted
+        # instead of raising. Discarding it here made a failed flush look like a
+        # successful one.
+        res = self._client.flush(flush_request)
+        if res.error_code == ErrorCode.OK:
+            return res
+        else:
+            raise InfinityException(res.error_code, res.error_msg)
 
     def disconnect(self):
         res = self._client.disconnect()

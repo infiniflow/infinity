@@ -3286,8 +3286,9 @@ mod rag_analyzer_tests {
             ("ĐƯỜNG PHỐ HÀ NỘI", "đường phố hà nội"),
             ("Đà Nẵng PHẢI", "đà nẵng phải"),
             ("ÀÁÂ àáâ ỸỸ", "àáâ àáâ ỹỹ"),
-            // Tokens with digits are not stemmed, as in Python.
-            ("abc123s win10s 100mbps", "abc123s win10s 100mbps"),
+            // Alphanumeric tokens are stemmed now that the `pattern1_` gate is
+            // gone (`abc123s` -> `abc123`); RAGFlow's Tokenize has no gate.
+            ("abc123s win10s 100mbps", "abc123 win10 100mbps"),
             ("南京市长江大桥 cà phê 测试", "南京市 长江大桥 cà phê 测试"),
             (
                 "The quick brown foxes are running quickly",
@@ -3302,11 +3303,19 @@ mod rag_analyzer_tests {
         for (input, expected) in cases {
             let cxx_result = analyzer.tokenize(input);
             assert_eq!(cxx_result, expected, "input '{input}'");
-            assert_eq!(
-                cxx_result,
-                python_tokenize_text(&[input]),
-                "input '{input}'"
-            );
+            // Two documented divergences from Python remain: a non-ASCII
+            // letter is stemmed here and not in Python, and a token with digits
+            // now reaches the stemmer. Otherwise stay byte-identical.
+            let input_ascii = input.is_ascii();
+            let output_ascii = cxx_result.is_ascii();
+            let has_digits = input.bytes().any(|b| b.is_ascii_digit());
+            if input_ascii && output_ascii && !has_digits {
+                assert_eq!(
+                    cxx_result,
+                    python_tokenize_text(&[input]),
+                    "input '{input}'"
+                );
+            }
         }
     }
 
@@ -3331,12 +3340,21 @@ mod rag_analyzer_tests {
     #[test]
     fn test_large_token_tokenize() {
         let analyzer = load_analyzer();
+        // The last two are ragflow #21255's shapes: 20 000 ASCII bytes, and
+        // 6 000 two-byte "ŠÔ" (24 000 bytes). Both exceed the C++ buffer.
         let cases = [
             ("A".repeat(13000), "a".repeat(13000)),
             ("Ầ".repeat(4334), "ầ".repeat(4334)),
+            ("A".repeat(20000), "a".repeat(20000)),
+            ("ŠÔ".repeat(6000), "šô".repeat(6000)),
         ];
         for (input, expected) in &cases {
-            assert_eq!(&analyzer.tokenize(input), expected);
+            assert_eq!(
+                &analyzer.tokenize(input),
+                expected,
+                "{} bytes was cut",
+                input.len()
+            );
             assert_eq!(&python_tokenize_text(&[input.as_str()]), expected);
             let (tokens, positions) = analyzer.tokenize_with_position(input);
             assert_eq!(&tokens, std::slice::from_ref(expected));
@@ -3349,6 +3367,59 @@ mod rag_analyzer_tests {
         assert_eq!(python_tokenize_text(&["--fine-grained", &mixed]), expected);
     }
 
+    /// The English non-ASCII guard must key off `use_lemmatizer`, not off
+    /// whether the WordNet lemmatizer actually loaded.
+    ///
+    /// `WordNetLemmatizer::load` failures are ignored, so a checkout without
+    /// the `wordnet/` resource runs with `lemmatizer = None` and
+    /// `use_lemmatizer = true`. Keying the guard off `lemmatizer.is_some()`
+    /// would then let `ngày` reach the English Snowball stemmer, whose y -> i
+    /// step turns it into `ngài` — a different term from the one the same
+    /// input produces on a machine where the resource is present.
+    #[test]
+    fn a_missing_lemmatizer_does_not_reach_the_english_stemmer() {
+        let mut analyzer = load_analyzer();
+        // Simulate a failed WordNet load: the flag stays true, the instance is
+        // gone.
+        analyzer.lemmatizer = None;
+        analyzer.use_lemmatizer = true;
+        assert_eq!(analyzer.normalize_token("ngày"), "ngày");
+        assert_eq!(analyzer.normalize_token("ĐƯỜNG"), "đường");
+        // ASCII still goes through the stemmer.
+        assert_eq!(analyzer.normalize_token("running"), "run");
+    }
+
+    /// ragflow f7de7669a: a non-Chinese word is stemmed whatever its script,
+    /// and the line is lower-cased with a UTF-8 aware fold first. The Russian
+    /// forms collapse onto one posting; English keeps accented words whole.
+    #[test]
+    fn test_non_ascii_words_are_stemmed() {
+        let mut analyzer = load_analyzer();
+        let cases: [(&str, &str, &str); 13] = [
+            ("russian", "ДОГОВОРАМИ", "договор"),
+            ("russian", "Договора", "договор"),
+            ("russian", "договорами", "договор"),
+            ("russian", "договор", "договор"),
+            ("german", "schön", "schon"),
+            ("german", "straße", "strass"),
+            ("spanish", "canción", "cancion"),
+            ("spanish", "niño", "niñ"),
+            ("french", "café", "caf"),
+            ("english", "café", "café"),
+            ("english", "naïve", "naïve"),
+            ("english", "CAFÉ", "café"),
+            ("english", "running", "run"),
+        ];
+        for (language, input, expected) in cases {
+            analyzer.set_language(language);
+            assert_eq!(analyzer.tokenize(input), expected, "{language} / {input}");
+        }
+        // Greek is not folded, matching RAGFlow's ToLowerUTF8, so upper and
+        // lower case stay separate tokens. Assert the behaviour, do not "fix" it.
+        analyzer.set_language("english");
+        assert_eq!(analyzer.tokenize("ΣΟΦΟΣ"), "ΣΟΦΟΣ");
+    }
+
     /// C++: `test_latin_uppercase_tokenize_with_position` — lowercasing an
     /// accented capital keeps its UTF-8 length, so the offsets still point into
     /// the original input ("Ờ" and "Ố" are 3 bytes, "Đ" and "Ư" are 2).
@@ -3358,6 +3429,45 @@ mod rag_analyzer_tests {
         let (tokens, positions) = analyzer.tokenize_with_position("ĐƯỜNG PHỐ");
         assert_eq!(tokens, vec!["đường".to_string(), "phố".to_string()]);
         assert_eq!(positions, vec![(0, 9), (10, 15)]);
+    }
+
+    /// A `huqie.txt` tag missing from `pos-id.def` must produce a readable
+    /// error naming the tag, not the Darts `negative value` abort. This is the
+    /// Rust half of the pair (`bd7a3bb87`); the C++ half is
+    /// `test_unknown_pos_tag_is_reported`.
+    #[test]
+    fn build_trie_reports_an_unknown_pos_tag() {
+        // The crate has no `tempfile` dependency, so build the directory by
+        // hand and remove it at the end.
+        let dir = std::env::temp_dir().join(format!(
+            "infinity_rag_unknown_pos_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(0)
+        ));
+        let rag = dir.join("rag");
+        std::fs::create_dir_all(&rag).unwrap();
+        std::fs::write(rag.join("huqie.txt"), "测试 3 zzz\n").unwrap();
+        std::fs::write(rag.join("pos-id.def"), "n\nv\n").unwrap();
+
+        let error = build_trie(&dir).expect_err("an unknown tag must be rejected");
+        assert!(
+            error.contains("zzz"),
+            "the error must name the tag, got: {error}"
+        );
+        assert!(
+            !error.contains("negative value"),
+            "the Darts assertion must not be the message, got: {error}"
+        );
+
+        // Reverse case: with the tag present the same directory builds.
+        std::fs::write(rag.join("pos-id.def"), "n\nv\nzzz\n").unwrap();
+        let units = build_trie(&dir).expect("a known tag must build");
+        assert!(!units.is_empty());
+
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Every code point of the Latin word-character ranges against the

@@ -47,8 +47,18 @@ __all__ = [
 ]
 
 
-def connect(uri=LOCAL_HOST, logger: logging.Logger = None) -> InfinityConnection:
+def connect(
+    uri=LOCAL_HOST,
+    logger: logging.Logger = None,
+    timeout: float | None = None,
+) -> InfinityConnection:
+    """Open a connection.
+
+    `timeout` is a per-socket I/O timeout in seconds, applied to the initial
+    handshake and every later request (and automatic reconnect). Omitted (the
+    default) keeps the historical behaviour of waiting indefinitely.
+    """
     if isinstance(uri, NetworkAddress):
-        return RemoteThriftInfinityConnection(uri, logger)
+        return RemoteThriftInfinityConnection(uri, logger, timeout=timeout)
     else:
         raise InfinityException(ErrorCode.INVALID_SERVER_ADDRESS, f"Unknown uri: {uri}")

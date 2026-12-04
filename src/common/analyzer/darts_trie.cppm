@@ -32,13 +32,10 @@ public:
 
     Status Load();
 
-    const char *GetPOS(i32 index) const;
-
     i32 GetPOSIndex(const std::string &tag) const;
 
 private:
     std::string file_;
-    i32 table_size_{0};
     std::vector<std::string> pos_vec_;
     std::map<std::string, i32> pos_map_;
 };

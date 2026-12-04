@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import logging
+import math
 from functools import wraps
 
 from readerwriterlock import rwlock
@@ -85,15 +86,45 @@ from infinity.remote_thrift.infinity_thrift_rpc.ttypes import (
 TRY_TIMES = 10
 
 
+def _validate_timeout(timeout: float | None) -> float | None:
+    """Reject a timeout that would defeat its own purpose.
+
+    `None` is the historical behaviour (wait forever) and stays the default.
+    Zero, a negative value, NaN or infinity would either busy-loop the socket
+    or silently disable the timeout, so they are refused here rather than
+    producing a request that hangs the same way the missing timeout did.
+    """
+    if timeout is None:
+        return None
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError(f"timeout must be a number of seconds or None, got {timeout!r}")
+    value = float(timeout)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(
+            f"timeout must be a positive finite number of seconds, got {timeout!r}"
+        )
+    return value
+
+
 class ThriftInfinityClient:
     def __init__(
-        self, uri: URI, *, try_times: int = TRY_TIMES, logger: logging.Logger = None
+        self,
+        uri: URI,
+        *,
+        try_times: int = TRY_TIMES,
+        logger: logging.Logger = None,
+        timeout: float | None = None,
     ):
         # Every call shares one transport/protocol pair, so calls must be
         # exclusive: with a reader lock two threads interleave
         # `readMessageBegin` and split each other's replies (seen as
         # "unknown result" or a client that waits forever).
         self.lock = rwlock.RWLockWrite()
+
+        # A per-socket I/O timeout in seconds, applied before every open and
+        # `Connect` (including reconnects). `retry_wrapper` still retries a
+        # transport failure, so this bounds one attempt, not the whole RPC.
+        self.timeout = _validate_timeout(timeout)
 
         self.session_id = -1
         self.uri = uri
@@ -131,13 +162,24 @@ class ThriftInfinityClient:
             self.transport.close()
             self.transport = None
         # self.transport = TTransport.TFramedTransport(TSocket.TSocket(self.uri.ip, self.uri.port))  # async
-        self.transport = TTransport.TBufferedTransport(
-            TSocket.TSocket(self.uri.ip, self.uri.port)
-        )  # sync
+        socket = TSocket.TSocket(self.uri.ip, self.uri.port)
+        if self.timeout is not None:
+            # `setTimeout` takes milliseconds and applies to every read/write
+            # on the socket, so a server that accepts TCP but never answers
+            # `Connect` (or a later RPC) fails instead of blocking forever.
+            socket.setTimeout(self.timeout * 1000.0)
+        self.transport = TTransport.TBufferedTransport(socket)  # sync
         self.protocol = TBinaryProtocol.TBinaryProtocol(self.transport)
         # self.protocol = TCompactProtocol.TCompactProtocol(self.transport)
         self.client = InfinityService.Client(self.protocol)
-        self.transport.open()
+        try:
+            self.transport.open()
+        except Exception:
+            # A failed open leaves a half-initialised transport behind; close
+            # it so the socket is released before the exception propagates
+            # (`retry_wrapper` will call `_reconnect` again).
+            self._close_transport_after_failure()
+            raise
 
         # version: 0.2.0.dev2, client_version: 1
         # version: 0.2.0.dev3, client_version: 2
@@ -180,13 +222,36 @@ class ThriftInfinityClient:
             res = self.client.Connect(ConnectRequest(client_version=37))  # 0.7.5
         except TApplicationException as e:
             # `Connect` bypasses `retry_wrapper`, so the mapping lives here too.
+            self._close_transport_after_failure()
             raise InfinityException(
                 ErrorCode.PROTOCOL_ERROR,
                 f"protocol error from server: {e.message or e}",
             ) from e
+        except Exception:
+            # Includes the transport timeout this client just configured: the
+            # handshake did not complete, so release the socket before the
+            # caller sees the error.
+            self._close_transport_after_failure()
+            raise
         if res.error_code != 0:
+            self._close_transport_after_failure()
             raise InfinityException(res.error_code, res.error_msg)
         self.session_id = res.session_id
+
+    def _close_transport_after_failure(self):
+        """Release the transport after a failed open or Connect.
+
+        `transport`/`client` are nulled so a later `_reconnect` (from
+        `retry_wrapper`) does not try to close the same dead socket twice.
+        """
+        transport = self.transport
+        self.transport = None
+        self.client = None
+        if transport is not None:
+            try:
+                transport.close()
+            except Exception:
+                pass
 
     def retry_wrapper(func):
         @wraps(func)
@@ -195,12 +260,29 @@ class ThriftInfinityClient:
                 try:
                     with self.lock.gen_wlock():
                         old_session_i = self.session_i
+                        # A previous attempt may have failed to reconnect and
+                        # left `client` as None (see `_close_transport_after_failure`).
+                        # Rebuild it here, under the same write lock, so the next
+                        # RPC does not call a method on None.
+                        if self.client is None:
+                            self._reconnect()
                         ret = func(self, *args, **kwargs)
                         break
                 except TTransportException as e:
                     with self.lock.gen_wlock():
                         if old_session_i == self.session_i:
-                            self._reconnect()
+                            try:
+                                self._reconnect()
+                            except (TTransportException, OSError) as reconnect_error:
+                                # The server is still down. This is the same
+                                # class of failure as the one that brought us
+                                # here, so stay inside the retry loop instead of
+                                # letting it escape: `client` is None now, and
+                                # the next iteration rebuilds it.
+                                self.logger.debug(
+                                    f"Tried {i} times, reconnect failed: {reconnect_error!s}"
+                                )
+                                continue
                             self.session_i += 1
                             self.logger.debug(
                                 f"Tried {i} times, session_id: {self.session_id}, session_i: {self.session_i}, exception: {e!s}"

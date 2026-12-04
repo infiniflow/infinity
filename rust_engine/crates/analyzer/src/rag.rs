@@ -695,14 +695,26 @@ impl RAGAnalyzer {
             .collect()
     }
 
-    /// The reference's per-token pipeline: lower-case, optionally lemmatize
-    /// (English only), then stem with the selected Snowball algorithm.
+    /// C++: `RAGAnalyzer::StemWord` — lemmatize (English only) then stem an
+    /// already-lower-cased word.
+    ///
+    /// A word carrying a non-ASCII byte is returned as it is under the English
+    /// pipeline: WordNet and the English Snowball stemmer only know ASCII
+    /// words, and the stemmer's y -> i step turns Vietnamese "ngày" (day) into
+    /// "ngài" (sir). It has already been lower-cased by the caller, so `CAFÉ`
+    /// still becomes `café`; only the lemma/stem step is skipped.
     pub(crate) fn normalize_token(&self, token: &str) -> String {
         let lower: String = token
             .chars()
-            .map(|c| lowercase_latin_letter(c.to_ascii_lowercase()))
+            .map(|c| lowercase_utf8_char(c.to_ascii_lowercase()))
             .collect();
-        if !is_ascii_word(&lower) {
+        // The guard keys off `use_lemmatizer`, not `self.lemmatizer.is_some()`:
+        // WordNet only fails to load when the `wordnet/` resource is missing or
+        // broken, and in that state `use_lemmatizer` is still true. Keying off
+        // the loaded instance would let `ngày` reach the English stemmer
+        // exactly when the resource is absent, so the same input would stem or
+        // not depending on the installation.
+        if self.use_lemmatizer && lower.bytes().any(|b| b >= 0x80) {
             return lower;
         }
         let lemma = match (&self.lemmatizer, self.use_lemmatizer) {
@@ -1109,13 +1121,24 @@ pub(crate) fn build_trie(root: &Path) -> Result<Vec<u8>, String> {
         // in single precision and the result is *truncated* toward zero, not
         // rounded: log(3/1e6) + 0.5 is -12.2 and int() gives -12.
         let freq = (f64::from((raw as f32 / DENOMINATOR as f32).ln()) + 0.5) as i32;
-        // An unknown tag keeps the reference's -1: POSTable::GetPOSIndex misses
-        // and Encode shifts that into the top byte.
+        // C++: `POSTable::GetPOSIndex` misses with -1, `Encode` puts the index
+        // in bits 24-31, and bit 31 doubles as the sign bit - so only 7 bits
+        // are usable. A negative encoded value therefore means either an
+        // unknown tag or a `pos-id.def` with more than 128 entries. Darts
+        // rejects negative values (`assert!(value >= 0)` in darts_build.rs),
+        // which says nothing about the offending entry, so name it here.
         let pos = pos_tags
             .iter()
             .position(|tag| tag == fields[2])
             .map_or(-1, |i| i as i32);
-        entries.push((fields[0].as_bytes().to_vec(), encode(freq, pos)));
+        let value = encode(freq, pos);
+        if value < 0 {
+            return Err(format!(
+                "unknown POS tag '{}' (index {pos}) for dictionary entry '{}'",
+                fields[2], fields[0]
+            ));
+        }
+        entries.push((fields[0].as_bytes().to_vec(), value));
         entries.push((rkey(fields[0]).into_bytes(), encode(1, 0)));
     }
     Ok(crate::darts_build::build_dictionary(entries))
@@ -1600,6 +1623,54 @@ pub(crate) fn lowercase_latin_letter(c: char) -> char {
         (Some(l), None) if l.len_utf8() == c.len_utf8() && is_latin_with_diacritic(l) => l,
         _ => c,
     }
+}
+
+/// C++: `ToLowerCyrillic` — simple 1:1 folding for U+0400..=U+04FF, matching
+/// RAGFlow's table. The encoded length never changes, so byte offsets survive.
+pub(crate) fn to_lower_cyrillic(cp: u32) -> u32 {
+    if (0x0400..=0x040F).contains(&cp) {
+        return cp + 0x50;
+    }
+    if (0x0410..=0x042F).contains(&cp) {
+        return cp + 0x20;
+    }
+    if (0x0460..=0x0481).contains(&cp) && (cp & 1) == 0 {
+        return cp + 1;
+    }
+    if (0x048A..=0x04BF).contains(&cp) && (cp & 1) == 0 {
+        return cp + 1;
+    }
+    if cp == 0x04C0 {
+        return 0x04CF;
+    }
+    if cp == 0x04C1 {
+        return 0x04C2;
+    }
+    if (0x04C3..=0x04CE).contains(&cp) && (cp & 1) == 1 {
+        return cp + 1;
+    }
+    if (0x04D0..=0x04FF).contains(&cp) && (cp & 1) == 0 {
+        return cp + 1;
+    }
+    cp
+}
+
+/// C++: `LowerLatinLetters` plus the Cyrillic half of `ToLowerUTF8`.
+///
+/// Greek is deliberately not folded: RAGFlow's `ToLowerUTF8` has no Greek table
+/// either, so `ΣΟΦΟΣ` stays as it is on both sides. Every folding keeps the
+/// byte length unchanged, which is what lets `tokenize_with_position` keep its
+/// offsets.
+pub(crate) fn lowercase_utf8_char(c: char) -> char {
+    let folded = lowercase_latin_letter(c.to_ascii_lowercase());
+    if folded != c {
+        return folded;
+    }
+    let cp = c as u32;
+    if (0x0400..=0x04FF).contains(&cp) {
+        return char::from_u32(to_lower_cyrillic(cp)).unwrap_or(c);
+    }
+    folded
 }
 
 /// C++: `re2::RE2::FullMatch(token, RAGAnalyzer::pattern1_)` — the whole

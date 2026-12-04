@@ -14,6 +14,11 @@
 
 module;
 
+#include <unistd.h> // getpid, for the temporary resource directory name
+
+#include <algorithm> // std::all_of in the ASCII/Python parity check
+#include <cstdint>
+
 #include "common/analyzer/unicode_nfc.h"
 #include "unit_test/gtest_expand.h"
 
@@ -26,6 +31,8 @@ import :rag_analyzer;
 import :darts_trie;
 import :darts;
 import :status;
+import :wordnet_lemmatizer;
+import :stemmer;
 
 using namespace infinity;
 
@@ -509,8 +516,9 @@ TEST_F(RAGAnalyzerTest, test_latin_diacritics_parity_with_python) {
         {"ĐƯỜNG PHỐ HÀ NỘI", "đường phố hà nội"},
         {"Đà Nẵng PHẢI", "đà nẵng phải"},
         {"ÀÁÂ àáâ ỸỸ", "àáâ àáâ ỹỹ"},
-        // Tokens with digits are not stemmed, as in Python.
-        {"abc123s win10s 100mbps", "abc123s win10s 100mbps"},
+        // Alphanumeric tokens are stemmed now that the `pattern1_` gate is
+        // gone (`abc123s` -> `abc123`); RAGFlow's Tokenize has no gate.
+        {"abc123s win10s 100mbps", "abc123 win10 100mbps"},
         {"南京市长江大桥 cà phê 测试", "南京市 长江大桥 cà phê 测试"},
         {"The quick brown foxes are running quickly", "the quick brown fox are run quick"},
         {"RAGFlow 支持 English 和 中文 mixed text", "ragflow 支持 english 和 中文 mix text"},
@@ -519,7 +527,15 @@ TEST_F(RAGAnalyzerTest, test_latin_diacritics_parity_with_python) {
     for (const auto &[input, expected] : cases) {
         std::string cxx_result = analyzer_->Tokenize(input);
         EXPECT_EQ(cxx_result, expected);
-        EXPECT_EQ(cxx_result, PythonTokenize(input));
+        // Two documented divergences from Python remain: a non-ASCII letter is
+        // stemmed here and not in Python, and a token carrying digits now
+        // reaches the stemmer. Everything else must stay byte-identical.
+        const bool input_ascii = std::all_of(input.begin(), input.end(), [](unsigned char c) { return c < 0x80; });
+        const bool output_ascii = std::all_of(cxx_result.begin(), cxx_result.end(), [](unsigned char c) { return c < 0x80; });
+        const bool has_digits = std::any_of(input.begin(), input.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+        if (input_ascii && output_ascii && !has_digits) {
+            EXPECT_EQ(cxx_result, PythonTokenize(input)) << input;
+        }
     }
 }
 
@@ -536,8 +552,56 @@ TEST_F(RAGAnalyzerTest, test_math_signs_in_latin1_unchanged) {
     for (const auto &[input, expected] : cases) {
         std::string cxx_result = analyzer_->Tokenize(input);
         EXPECT_EQ(cxx_result, expected);
-        EXPECT_EQ(cxx_result, PythonTokenize(input));
+        // Two documented divergences from Python remain: a non-ASCII letter is
+        // stemmed here and not in Python, and a token carrying digits now
+        // reaches the stemmer. Everything else must stay byte-identical.
+        const bool input_ascii = std::all_of(input.begin(), input.end(), [](unsigned char c) { return c < 0x80; });
+        const bool output_ascii = std::all_of(cxx_result.begin(), cxx_result.end(), [](unsigned char c) { return c < 0x80; });
+        const bool has_digits = std::any_of(input.begin(), input.end(), [](unsigned char c) { return c >= '0' && c <= '9'; });
+        if (input_ascii && output_ascii && !has_digits) {
+            EXPECT_EQ(cxx_result, PythonTokenize(input)) << input;
+        }
     }
+}
+
+TEST_F(RAGAnalyzerTest, test_non_ascii_words_are_stemmed) {
+    if (!analyzer_) {
+        FAIL() << "RAGAnalyzer not loaded, skipping test";
+    }
+    struct Case {
+        const char *language;
+        const char *input;
+        const char *expected;
+    };
+    const Case cases[] = {
+        // Russian: all four forms share one stem.
+        {"russian", "ДОГОВОРАМИ", "договор"},
+        {"russian", "Договора", "договор"},
+        {"russian", "договорами", "договор"},
+        {"russian", "договор", "договор"},
+        // German / Spanish / French fold and stem the accented word.
+        {"german", "schön", "schon"},
+        {"german", "straße", "strass"},
+        {"spanish", "canción", "cancion"},
+        {"spanish", "niño", "niñ"},
+        {"french", "café", "caf"},
+        // English: the non-ASCII short-circuit keeps the word as it is, but
+        // ASCII capitals in it are still folded.
+        {"english", "café", "café"},
+        {"english", "naïve", "naïve"},
+        {"english", "CAFÉ", "café"},
+        {"english", "running", "run"},
+    };
+    for (const auto &c : cases) {
+        analyzer_->SetLanguage(c.language);
+        const std::string got = analyzer_->Tokenize(c.input);
+        EXPECT_EQ(got, c.expected) << c.language << " / " << c.input;
+    }
+    // Greek is not folded, matching RAGFlow's ToLowerUTF8, so upper and lower
+    // case stay separate tokens. Assert the behaviour rather than "fix" it.
+    analyzer_->SetLanguage("english");
+    EXPECT_EQ(analyzer_->Tokenize("ΣΟΦΟΣ"), "ΣΟΦΟΣ");
+    analyzer_->SetLanguage("english");
 }
 
 TEST_F(RAGAnalyzerTest, test_large_token_tokenize) {
@@ -553,15 +617,28 @@ TEST_F(RAGAnalyzerTest, test_large_token_tokenize) {
         latin_upper += "Ầ";
         latin_lower += "ầ";
     }
+    // 6 000 "ŠÔ" (U+0160 U+00D4) fold to 6 000 "šô" (U+0161 U+00F4); both are
+    // two-byte sequences so the byte length is unchanged.
+    std::string so_upper;
+    std::string so_lower;
+    for (int i = 0; i < 6000; ++i) {
+        so_upper += "ŠÔ";
+        so_lower += "šô";
+    }
     const std::pair<std::string, std::string> cases[] = {
         {std::string(13000, 'A'), std::string(13000, 'a')},
         {latin_upper, latin_lower},
+        // The shapes ragflow's #21255 added: 20 000 ASCII bytes and 24 000
+        // bytes of two-byte letters. Both exceed term_string_buffer_limit_
+        // (4096*3) and must come back whole.
+        {std::string(20000, 'A'), std::string(20000, 'a')},
+        {so_upper, so_lower},
     };
     for (const auto &[input, expected] : cases) {
         EXPECT_EQ(analyzer_->Tokenize(input), expected);
         EXPECT_EQ(PythonTokenize(input), expected);
         auto [tokens, positions] = analyzer_->TokenizeWithPosition(input);
-        ASSERT_EQ(tokens.size(), 1u);
+        ASSERT_EQ(tokens.size(), 1u) << "a " << input.size() << "-byte term was split";
         EXPECT_EQ(tokens[0], expected);
         ASSERT_EQ(positions.size(), 1u);
         EXPECT_EQ(positions[0].first, 0u);
@@ -578,6 +655,176 @@ TEST_F(RAGAnalyzerTest, test_large_token_tokenize) {
     }
     EXPECT_EQ(fine_tokens, expected);
     EXPECT_EQ(PythonTokenize(mixed, "--fine-grained"), expected);
+}
+
+// ragflow #21255's third case: input ending in a truncated UTF-8 sequence.
+// The 3-byte lead 0xE4 at the very end is the shape that reads one byte past
+// the buffer in StrQ2B (P2); the 2-byte 0xC3 tail is the shape the lowercase
+// path sees. Neither may crash: this test is only meaningful under ASan, and
+// asserts nothing about the output because the input is not valid UTF-8.
+TEST_F(RAGAnalyzerTest, test_truncated_utf8_tail_does_not_crash) {
+    if (!analyzer_) {
+        FAIL() << "RAGAnalyzer not loaded, skipping test";
+    }
+    const std::string tails[] = {
+        std::string("pôdorys ") + '\xC3',     // 2-byte lead, nothing after
+        std::string("pôdorys ") + "\xE4\xB8", // 3-byte lead, one byte short
+        std::string("pôdorys ") + '\xE4',     // 3-byte lead alone
+        std::string(64, 'a') + '\xE4',        // long run then a 3-byte lead
+        std::string(13000, 'a') + '\xE4',     // past the 12 KB buffer
+        std::string("x") + "\xF0\x9F",        // 4-byte lead, truncated
+    };
+    for (const std::string &input : tails) {
+        // Tokenize must not crash and must terminate. The exact tokens are
+        // undefined because the input is malformed - a truncated lead byte is
+        // not a word character, so an all-invalid tail legitimately tokenizes
+        // to nothing. Only "does not abort and does not read out of bounds"
+        // is asserted here; under ASan that is the whole point.
+        const std::string tokens = analyzer_->Tokenize(input);
+        (void)tokens;
+        auto [terms, positions] = analyzer_->TokenizeWithPosition(input);
+        EXPECT_EQ(terms.size(), positions.size());
+    }
+}
+
+// A huqie.txt tag missing from pos-id.def must produce a readable error that
+// names the tag, not the Darts "negative value" abort. This is the C++ half of
+// the pair (bd7a3bb87); the Rust half is `build_trie_reports_an_unknown_pos_tag`.
+//
+// The analyzer only builds the trie when rag/huqie.trie is absent, so the
+// temporary directory holds just huqie.txt and pos-id.def.
+// ragflow 4ec5bdd24: `Stemmer::Init` must be idempotent for the language it
+// already holds, and must release the old env before switching. Recreating the
+// env on every call leaked one SN_env per call, which is what the reference PR
+// fixed; here it also has to survive a language switch without keeping the old
+// stemmer's behaviour.
+TEST_F(RAGAnalyzerTest, test_stemmer_reuses_its_env) {
+    Stemmer stemmer;
+
+    ASSERT_TRUE(stemmer.Init(STEM_LANG_DUTCH));
+    std::string dutch;
+    ASSERT_TRUE(stemmer.Stem("huizen", dutch));
+    EXPECT_EQ(dutch, "huiz");
+
+    // Same language again: a no-op. Repeated calls must not change the result
+    // (they used to rebuild the env and leak the previous one).
+    for (int i = 0; i < 1000; ++i) {
+        ASSERT_TRUE(stemmer.Init(STEM_LANG_DUTCH)) << "call " << i;
+    }
+    std::string dutch_again;
+    ASSERT_TRUE(stemmer.Stem("huizen", dutch_again));
+    EXPECT_EQ(dutch_again, "huiz") << "the env stopped stemming after re-Init";
+
+    // Switching language must replace the env: English leaves "huizen" alone.
+    ASSERT_TRUE(stemmer.Init(STEM_LANG_ENGLISH));
+    std::string english;
+    ASSERT_TRUE(stemmer.Stem("huizen", english));
+    EXPECT_EQ(english, "huizen") << "the Dutch env survived the switch";
+    std::string running;
+    ASSERT_TRUE(stemmer.Stem("running", running));
+    EXPECT_EQ(running, "run");
+
+    // An out-of-range language is rejected without touching the current env.
+    EXPECT_FALSE(stemmer.Init(STEM_LANG_EOS));
+    std::string still_english;
+    ASSERT_TRUE(stemmer.Stem("running", still_english));
+    EXPECT_EQ(still_english, "run") << "a rejected Init damaged the live env";
+
+    stemmer.DeInit();
+    std::string after;
+    EXPECT_FALSE(stemmer.Stem("running", after)) << "Stem succeeded after DeInit";
+}
+
+// ragflow 752dc0215: a WordNet `.exc` file is optional. Deleting verb.exc must
+// leave Load() succeeding and, crucially, `Lemmatize(form, "v")` must not throw
+// `std::out_of_range` from `exceptions_.at("v")` - the fix seeds an empty map
+// for every POS before opening the file.
+//
+// The exception is reached through the public `Lemmatize(form, pos)` because
+// `Morphy` is private; the noun path is checked too, since that is what the
+// analyzer actually calls.
+TEST_F(RAGAnalyzerTest, test_missing_exception_file_does_not_throw) {
+    const fs::path dir = fs::temp_directory_path() / ("infinity_rag_missing_exc_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    ASSERT_TRUE(fs::create_directories(dir, ec)) << ec.message();
+
+    const fs::path resource_root("/usr/share/infinity/resource/wordnet");
+    ASSERT_TRUE(fs::exists(resource_root / "verb.exc")) << resource_root;
+    fs::copy(resource_root, dir, fs::copy_options::recursive, ec);
+    ASSERT_FALSE(ec) << "copy wordnet: " << ec.message();
+    ASSERT_TRUE(fs::remove(dir / "verb.exc", ec)) << "remove verb.exc: " << ec.message();
+    ASSERT_FALSE(fs::exists(dir / "verb.exc"));
+
+    {
+        WordNetLemmatizer lemmatizer(dir.string());
+        const Status status = lemmatizer.Load();
+        EXPECT_TRUE(status.ok()) << "a missing verb.exc must not fail Load(): " << status.message();
+        // "running" -> "running" here (verb.exc held "running run"); the point
+        // is that the lookup returns instead of throwing.
+        EXPECT_NO_THROW({
+            const std::string verb = lemmatizer.Lemmatize("running", "v");
+            (void)verb;
+        }) << "Lemmatize(form, \"v\") threw with verb.exc absent";
+        // The noun path still works: the map is seeded, and noun.exc is intact.
+        EXPECT_EQ(lemmatizer.Lemmatize("cats", "n"), "cat");
+        // An unknown POS returns empty replacements rather than throwing.
+        EXPECT_NO_THROW({
+            const std::string other = lemmatizer.Lemmatize("running", "z");
+            (void)other;
+        }) << "an unknown POS threw";
+    }
+
+    fs::remove_all(dir, ec);
+}
+
+TEST_F(RAGAnalyzerTest, test_unknown_pos_tag_is_reported) {
+    const fs::path dir = fs::temp_directory_path() / ("infinity_rag_unknown_pos_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    ASSERT_TRUE(fs::create_directories(dir / "rag", ec)) << ec.message();
+
+    // The reverse case has to reach the end of Load(), which also opens
+    // wordnet/ and opencc/. Seed both from the real resource root; the trie is
+    // still built from the huqie.txt written below because rag/huqie.trie is
+    // absent.
+    const fs::path resource_root("/usr/share/infinity/resource");
+    ASSERT_TRUE(fs::exists(resource_root / "wordnet")) << resource_root;
+    fs::copy(resource_root / "wordnet", dir / "wordnet", fs::copy_options::recursive, ec);
+    ASSERT_FALSE(ec) << "copy wordnet: " << ec.message();
+    fs::copy(resource_root / "opencc", dir / "opencc", fs::copy_options::recursive, ec);
+    ASSERT_FALSE(ec) << "copy opencc: " << ec.message();
+
+    {
+        std::ofstream huqie((dir / "rag" / "huqie.txt").string());
+        huqie << "测试 3 zzz\n";
+    }
+    {
+        std::ofstream pos((dir / "rag" / "pos-id.def").string());
+        pos << "n\nv\n";
+    }
+
+    {
+        RAGAnalyzer analyzer(dir.string());
+        const Status status = analyzer.Load();
+        ASSERT_FALSE(status.ok()) << "an unknown tag must be rejected";
+        const std::string message = status.message();
+        EXPECT_NE(message.find("zzz"), std::string::npos) << "the error must name the tag, got: " << message;
+        EXPECT_EQ(message.find("negative value"), std::string::npos) << "the Darts assertion must not be the message, got: " << message;
+    }
+
+    // Reverse case: with the tag present the same directory loads.
+    {
+        std::ofstream pos((dir / "rag" / "pos-id.def").string());
+        pos << "n\nv\nzzz\n";
+    }
+    {
+        RAGAnalyzer analyzer(dir.string());
+        const Status status = analyzer.Load();
+        EXPECT_TRUE(status.ok()) << "a known tag must load, got: " << status.message();
+    }
+
+    fs::remove_all(dir, ec);
 }
 
 TEST_F(RAGAnalyzerTest, test_latin_uppercase_tokenize_with_position) {

@@ -68,9 +68,13 @@ inline size_t ToLower(const char *data, size_t len, char *out, size_t out_limit)
     const auto a_minus1 = _mm_set1_epi8('A' - 1);
     const auto z_plus1 = _mm_set1_epi8('Z' + 1);
     const auto delta = _mm_set1_epi8('a' - 'A');
-    for (; p > sse2_end; p += SSE2_BYTES) {
+    for (; p < sse2_end; p += SSE2_BYTES) {
         auto bytes = _mm_loadu_si128((const __m128i *)p);
-        _mm_maskmoveu_si128(_mm_xor_si128(bytes, delta), _mm_and_si128(_mm_cmpgt_epi8(bytes, a_minus1), _mm_cmpgt_epi8(z_plus1, bytes)), p);
+        auto mask = _mm_and_si128(_mm_cmpgt_epi8(bytes, a_minus1), _mm_cmpgt_epi8(z_plus1, bytes));
+        // Blend and store normally: `_mm_maskmoveu_si128` is a non-temporal,
+        // weakly ordered store, so a caller that hands the buffer to another
+        // thread could still read the original uppercase bytes.
+        _mm_storeu_si128((__m128i *)p, _mm_or_si128(_mm_and_si128(mask, _mm_xor_si128(bytes, delta)), _mm_andnot_si128(mask, bytes)));
     }
 #endif
     for (; p < end; p += 1) {
@@ -95,9 +99,12 @@ inline std::string ToLowerString(std::string_view s) {
     const auto a_minus1 = _mm_set1_epi8('A' - 1);
     const auto z_plus1 = _mm_set1_epi8('Z' + 1);
     const auto delta = _mm_set1_epi8('a' - 'A');
-    for (; p > sse2_end; p += SSE2_BYTES) {
+    for (; p < sse2_end; p += SSE2_BYTES) {
         auto bytes = _mm_loadu_si128((const __m128i *)p);
-        _mm_maskmoveu_si128(_mm_xor_si128(bytes, delta), _mm_and_si128(_mm_cmpgt_epi8(bytes, a_minus1), _mm_cmpgt_epi8(z_plus1, bytes)), p);
+        auto mask = _mm_and_si128(_mm_cmpgt_epi8(bytes, a_minus1), _mm_cmpgt_epi8(z_plus1, bytes));
+        // Ordinary store, not `_mm_maskmoveu_si128`: see the note in the
+        // three-argument `ToLower` above.
+        _mm_storeu_si128((__m128i *)p, _mm_or_si128(_mm_and_si128(mask, _mm_xor_si128(bytes, delta)), _mm_andnot_si128(mask, bytes)));
     }
 #endif
     for (; p < end; p += 1) {
