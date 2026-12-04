@@ -12318,6 +12318,10 @@ mod tests {
             "DROP TABLE removed the chunk files inline; it must leave them to Cleanup"
         );
 
+        // The drop must be covered by a checkpoint before its files may go: a
+        // reopen replays from the last checkpoint, and deleting earlier would
+        // take the files a restored table still needs.
+        e.flush().await.unwrap();
         e.cleanup().await.unwrap();
         assert!(
             files_under(&manifests).is_empty(),
@@ -12360,8 +12364,11 @@ mod tests {
             "Cleanup reclaimed a drop an open transaction can still see"
         );
 
-        // Once it ends, the next Cleanup takes it.
+        // Once it ends, the next Cleanup takes it - provided a checkpoint
+        // covers the drop, which is the separate bound `reclaim_dropped_entities`
+        // applies.
         drop(reader);
+        e.flush().await.unwrap();
         e.cleanup().await.unwrap();
         assert!(
             files_under(&manifests).is_empty(),
@@ -12496,6 +12503,56 @@ mod tests {
         assert!(chunks(&e) > before, "the real dump must seal a chunk");
     }
 
+    /// A drop that no checkpoint covers keeps its files.
+    ///
+    /// `Cleanup`'s bound is `min(oldest_txn_begin_ts, last_checkpoint_ts)`, and
+    /// the checkpoint term is not droppable: a reopen replays from the newest
+    /// `Checkpoint { max_commit_ts }`, so a drop committed after it can be undone
+    /// - and deleting its files first would leave the restored table pointing at
+    /// nothing. Using `current_ts()` for that term (the newest commit, not the
+    /// newest checkpoint) let exactly that happen.
+    #[tokio::test]
+    async fn a_drop_after_the_last_checkpoint_keeps_its_files() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let manifests = dir.path().join("fulltext").join("manifests");
+
+        e.execute("CREATE TABLE ck (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX ck_i ON ck(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ck VALUES (1,'alpha');")
+            .await
+            .unwrap();
+        // A dump writes the chunk (and its marker); the checkpoint that follows
+        // is what makes the store's state durable up to this ts.
+        e.dump_unsealed_all().await;
+        e.checkpoint().await.unwrap();
+        let covered = files_under(&manifests).len();
+        assert!(covered > 0, "no marker to protect");
+
+        // The drop commits **after** that checkpoint.
+        e.execute("DROP TABLE ck;").await.unwrap();
+        e.cleanup().await.unwrap();
+        assert_eq!(
+            files_under(&manifests).len(),
+            covered,
+            "Cleanup deleted a drop no checkpoint covers"
+        );
+
+        // A checkpoint that covers it releases the files.
+        e.checkpoint().await.unwrap();
+        e.cleanup().await.unwrap();
+        assert!(
+            files_under(&manifests).is_empty(),
+            "Cleanup did not reclaim the drop once a checkpoint covered it"
+        );
+    }
+
     /// `DROP INDEX` takes the markers of the index it drops and leaves a
     /// sibling index's markers alone; dropping each in turn clears them all.
     #[tokio::test]
@@ -12530,6 +12587,7 @@ mod tests {
             before,
             "DROP INDEX removed the files inline; it must leave them to Cleanup"
         );
+        e.flush().await.unwrap();
         e.cleanup().await.unwrap();
         let after = files_under(&manifests).len();
         assert!(
@@ -12544,6 +12602,7 @@ mod tests {
         // A column may only be dropped once no index uses it, so the surviving
         // index goes first; its marker must go with it.
         e.execute("DROP INDEX dx_b;").await.unwrap();
+        e.flush().await.unwrap();
         e.cleanup().await.unwrap();
         assert!(
             files_under(&manifests).is_empty(),

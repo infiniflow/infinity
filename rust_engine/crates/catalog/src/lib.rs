@@ -1342,12 +1342,14 @@ impl Catalog {
         not_nulls: &[bool],
     ) -> Result<TableMeta> {
         let _ddl = self.begin_ddl();
+        // Same default as `create_table`: the C++ encoding requires a type, so
+        // an untyped column becomes `VARCHAR` rather than failing the write.
         self.add_columns_typed(
             name,
             columns,
             defaults,
             not_nulls,
-            &vec![String::new(); columns.len()],
+            &vec!["VARCHAR".to_string(); columns.len()],
             &vec![None; columns.len()],
         )
     }

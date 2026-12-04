@@ -8720,8 +8720,8 @@ impl Engine {
     /// CleanSegment` is what removes the segment's blocks, its index chunks and
     /// the mark itself. The port therefore keeps the source directories while
     /// the table is merely compacted (`write_blocks`) and drops them here.
-    pub(crate) fn reclaim_deprecated_segments(&self) -> Result<()> {
-        self.reclaim_dropped_entities()?;
+    pub(crate) fn reclaim_deprecated_segments(&self, checkpoint: TxnTimeStamp) -> Result<()> {
+        self.reclaim_dropped_entities(checkpoint)?;
         for meta in self.storage.catalog.list_tables()? {
             let db_id = self.database_id_of(&meta.name);
             let dropped = self
@@ -8842,7 +8842,7 @@ impl Engine {
     ///
     /// The port therefore keeps the directories while the entity is merely
     /// dropped and removes them here, and only here.
-    pub(crate) fn reclaim_dropped_entities(&self) -> Result<()> {
+    pub(crate) fn reclaim_dropped_entities(&self, checkpoint: TxnTimeStamp) -> Result<()> {
         let store = self.storage.catalog.store().clone();
         let root = self.blocks_root();
         let prefix_keys = |prefix: &str| -> Result<Vec<Vec<u8>>> {
@@ -8890,15 +8890,28 @@ impl Engine {
         // wrote it (`Catalog::restamp` replaces the `DDL_TS_SENTINEL` in it), so
         // the filter needs nothing the marker does not already carry.
         //
-        // `oldest_alive_ts` is **0 when no transaction is open** ("nothing can
-        // be reading"), and 0 must mean "no constraint", not "no timestamp is
-        // old enough": `min(0, checkpoint_ts)` is 0, and `ts <= 0` would never
-        // hold, so an idle engine would never reclaim anything.
+        // The two terms mean different things and only one of them may be
+        // dropped:
+        //
+        // * `oldest_alive_ts` is **0 when no transaction is open** - "nothing can
+        //   be reading", so it imposes no constraint. Taking `min(0, x)` would
+        //   give 0 and `ts <= 0` never holds, so 0 has to be read as "no
+        //   horizon", not as a very small timestamp.
+        // * `applied_ts` is the newest `Checkpoint { max_commit_ts }` in the
+        //   WAL - how far a reopen can trust the store. It is **not** droppable:
+        //   a drop committed after the last checkpoint is undone by replay in
+        //   no-WAL mode, and `Cleanup` would already have deleted the files the
+        //   restored table needs. Using `current_ts()` here was wrong for the
+        //   same reason - it names the newest commit, not the newest checkpoint.
         let oldest = self.txn.oldest_alive_ts();
-        let visible_ts = if oldest == 0 {
-            u64::MAX
-        } else {
-            oldest.min(self.checkpoint_ts())
+        // No checkpoint yet (`0`): nothing can be undone, so the checkpoint term
+        // imposes no constraint. `oldest == 0` likewise means no transaction is
+        // open. Both zero means "reclaim everything the markers name".
+        let visible_ts = match (oldest, checkpoint) {
+            (0, 0) => u64::MAX,
+            (0, c) => c,
+            (o, 0) => o,
+            (o, c) => o.min(c),
         };
         let reclaimable = |value: &[u8]| -> bool {
             let ts = String::from_utf8_lossy(value).parse::<u64>().unwrap_or(0);
@@ -14276,7 +14289,15 @@ impl Engine {
             let mirrored = self.mirrored_ts.load(std::sync::atomic::Ordering::Relaxed);
             let _ = self.txn.drop_sealed_wal_up_to(applied.min(mirrored)).await;
         }
-        self.reclaim_deprecated_segments()?;
+        // The newest `Checkpoint { max_commit_ts }` in the WAL: how far a reopen
+        // can trust the store, and therefore the only bound under which a
+        // dropped entity's files may go.
+        // `0` means the WAL holds **no** checkpoint frame: a reopen replays
+        // from the beginning, so no drop can be undone and every drop is
+        // reclaimable. (An absent bound read as "nothing is old enough" would
+        // stop `Cleanup` from ever removing anything on a fresh directory.)
+        let checkpoint = self.txn.applied_ts().await.unwrap_or(0);
+        self.reclaim_deprecated_segments(checkpoint)?;
         // The column files an `ALTER TABLE … DROP COLUMN` left behind: the
         // drop writes a marker per block and `Cleanup` removes the file, the
         // way the reference does (its marker stays).
