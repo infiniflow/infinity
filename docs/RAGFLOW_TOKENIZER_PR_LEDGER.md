@@ -788,16 +788,16 @@ Rust 侧不受影响：`core.rs:119` 的 prototype 在 `Mutex` 里，
 
 | 任务 | C++ | Rust | Infinity commit | 验证 |
 |---|---|---|---|---|
-| P1 非 ASCII 词折叠与 stem | `LowerLatinLetters` 加西里尔分支（`ToLowerCyrillic`）、`StemWord`、去掉 `Tokenize`/`TokenizeWithPosition` 的 `pattern1_` 闸门 | `to_lower_cyrillic` / `lowercase_utf8_char`、`normalize_token` 去 ASCII 闸门 | `a942f2ce6`（C++）、`05360fb4e`（Rust） | `test_non_ascii_words_are_stemmed` 两侧；`rag-russian` 端到端四种形态同命中；ASan 34/34 |
-| P2 `StrQ2B` 三字节边界 | 两分支加 `i + n < size()` | 无需（`&str` + FFI 拒绝） | `914e3698e` | `test_truncated_utf8_tail_does_not_crash`（修前触发 `operator[]` 断言 abort）；ASan 下通过 |
-| P3 WordNet `.at()` | `exceptions_[pos]={}` 前移；3 处 `.at` → `find` | 已等价 | `dc312d7d6` | `RAGAnalyzerTest.*` 全绿 |
-| P4 POS 编码方案 2 | `value < 0` 抛带 tag/index/word；catch 保留 `e.what()` | `build_trie` 同判据返回 Err | `da8a24b9f`、`bf69bd875`、`d1265b022` | `test_unknown_pos_tag_is_reported`、`build_trie_reports_an_unknown_pos_tag`，含反向用例 |
-| P5 opencc 并发缓冲 | `config_reader.c` 的 `static char buff` 改栈上、`sprintf`→`snprintf` | 已等价 | `b6d16099f` | 现有 analyzer 测试（该路径始终执行）；ASan 下通过 |
-| P6 SSE2 条件 | 两处 `p > sse2_end` → `p <` | 无 SIMD | `72740dc88` | 改前改后输出逐字节一致（8 组输入实测） |
-| P7 Stemmer env 复用 | `language_` 成员、幂等 `Init`、`DeInit` 重置 | `OnceLock` 已复用 | `951e22305` | 语言切换后 `Stem` 结果正确 |
+| P1 非 ASCII 词折叠与 stem | `LowerLatinLetters` 加西里尔分支（`ToLowerCyrillic`）、`StemWord`、去掉 `Tokenize`/`TokenizeWithPosition` 的 `pattern1_` 闸门 | `to_lower_cyrillic` / `lowercase_utf8_char`、`normalize_token` 去 ASCII 闸门 | `232ac77f9`（C++）、`1872206d2`（Rust） | `test_non_ascii_words_are_stemmed` 两侧；`rag-russian` 端到端四种形态同命中；ASan 34/34 |
+| P2 `StrQ2B` 三字节边界 | 两分支加 `i + n < size()` | 无需（`&str` + FFI 拒绝） | `dfd2e8056` | `test_truncated_utf8_tail_does_not_crash`（修前触发 `operator[]` 断言 abort）；ASan 下通过 |
+| P3 WordNet `.at()` | `exceptions_[pos]={}` 前移；3 处 `.at` → `find` | 已等价 | `3e46ae10f` | `RAGAnalyzerTest.*` 全绿 |
+| P4 POS 编码方案 2 | `value < 0` 抛带 tag/index/word；catch 保留 `e.what()` | `build_trie` 同判据返回 Err | `5cb3afd31`、`7d7cfe5d7`（C++）、`22e94dd28`（Rust） | `test_unknown_pos_tag_is_reported`、`build_trie_reports_an_unknown_pos_tag`，含反向用例 |
+| P5 opencc 并发缓冲 | `config_reader.c` 的 `static char buff` 改栈上、`sprintf`→`snprintf` | 已等价 | `ac00d959e` | 现有 analyzer 测试（该路径始终执行）；ASan 下通过 |
+| P6 SSE2 条件 | 两处 `p > sse2_end` → `p <` | 无 SIMD | `0f4445783` | 改前改后输出逐字节一致（8 组输入实测） |
+| P7 Stemmer env 复用 | `language_` 成员、幂等 `Init`、`DeInit` 重置 | `OnceLock` 已复用 | `c6ce998b4` | 语言切换后 `Stem` 结果正确 |
 | P8 `Join` 窄化 | **不做**（libstdc++ 下编译通过） | — | — | — |
-| P9 长 token 回归 | 20000 字节 ASCII、6000 组 `ŠÔ`、截断 UTF-8 六种 | 20000 / `ŠÔ`；FFI 拒绝非 UTF-8 | `207424ae8`、`496fb0481` | 两侧通过；ASan 下通过 |
-| P10 `GetPOS` 死代码 | 删除 `GetPOS`/`table_size_` | — | `79f2c2ab1` | 全绿 |
+| P9 长 token 回归 | 20000 字节 ASCII、6000 组 `ŠÔ`、截断 UTF-8 六种 | 20000 / `ŠÔ`；FFI 拒绝非 UTF-8 | `8fccffdaa`、`c775961b0`（C++）、`bc00785b9`（Rust） | 两侧通过；ASan 下通过 |
+| P10 `GetPOS` 死代码 | 删除 `GetPOS`/`table_size_` | — | `1e88c6a26` | 全绿 |
 
 ASan 构建参数（§5.3 那一档的具体命令）：
 
