@@ -558,15 +558,28 @@ TEST_F(RAGAnalyzerTest, test_large_token_tokenize) {
         latin_upper += "Ầ";
         latin_lower += "ầ";
     }
+    // 6 000 "ŠÔ" (U+0160 U+00D4) fold to 6 000 "šô" (U+0161 U+00F4); both are
+    // two-byte sequences so the byte length is unchanged.
+    std::string so_upper;
+    std::string so_lower;
+    for (int i = 0; i < 6000; ++i) {
+        so_upper += "ŠÔ";
+        so_lower += "šô";
+    }
     const std::pair<std::string, std::string> cases[] = {
         {std::string(13000, 'A'), std::string(13000, 'a')},
         {latin_upper, latin_lower},
+        // The shapes ragflow's #21255 added: 20 000 ASCII bytes and 24 000
+        // bytes of two-byte letters. Both exceed term_string_buffer_limit_
+        // (4096*3) and must come back whole.
+        {std::string(20000, 'A'), std::string(20000, 'a')},
+        {so_upper, so_lower},
     };
     for (const auto &[input, expected] : cases) {
         EXPECT_EQ(analyzer_->Tokenize(input), expected);
         EXPECT_EQ(PythonTokenize(input), expected);
         auto [tokens, positions] = analyzer_->TokenizeWithPosition(input);
-        ASSERT_EQ(tokens.size(), 1u);
+        ASSERT_EQ(tokens.size(), 1u) << "a " << input.size() << "-byte term was split";
         EXPECT_EQ(tokens[0], expected);
         ASSERT_EQ(positions.size(), 1u);
         EXPECT_EQ(positions[0].first, 0u);
