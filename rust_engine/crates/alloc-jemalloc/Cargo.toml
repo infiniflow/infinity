@@ -1,0 +1,26 @@
+[package]
+name = "alloc-jemalloc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# `profiling` turns on jemalloc's sampling profiler (`--enable-prof`), which is
+# what makes `MALLOC_CONF=prof:true` do anything; `stats` keeps the counters a
+# profile is built from. Both are off in the shipped `mimalloc` build, so this
+# crate is a profiling tool and not an alternative default.
+tikv-jemallocator = { version = "0.6", features = ["profiling", "stats"] }
+# `mallctl` for the purge; the allocator itself comes from `tikv-jemallocator`.
+tikv-jemalloc-sys = { version = "0.6", features = ["profiling", "stats"] }
+# The typed `stats::*` reads plus `epoch::advance`. Reading `stats.*` through a
+# raw `mallctl` returns the last cached snapshot, which in this engine meant a
+# figure that never moved; `advance` is what makes jemalloc refresh it before the
+# read. databend does the same (`malloc_stats_totals_table.rs`).
+tikv-jemalloc-ctl = { version = "0.6", features = ["stats", "use_std"] }
+ctor.workspace = true
+# The SIGUSR2 handler that takes a profile while the server runs.
+libc = "0.2"
+storage.workspace = true
+
+[lints]
+workspace = true

@@ -1525,7 +1525,7 @@ impl Engine {
                         .as_bytes(),
                         &block_filters.encode(build_time),
                     ) {
-                        eprintln!("[FRF] put failed: {e}");
+                        common::log_error!("[FRF] put failed: {e}");
                     }
                     seg_filters.merge(&block_filters);
                 }
@@ -3187,7 +3187,7 @@ impl Engine {
                         if !dangling.is_empty()
                             || chain_after.len() as u64 != covered as u64 + moved
                         {
-                            eprintln!(
+                            common::log_warn!(
                                 "spann: delta for segment {segment} refused: {} rows, \
                                  expected {}, dangling {dangling:?}",
                                 chain_after.len(),
@@ -7315,7 +7315,7 @@ impl Engine {
                         // merge them again), which is noisier than losing
                         // them but never loses a row.
                         if let Err(error) = self.deprecate_chunks(table, index, *segment, ids, ts) {
-                            eprintln!(
+                            common::log_error!(
                                 "optimize: deprecating the chunks {index} superseded failed: {error}"
                             );
                         }
@@ -7332,7 +7332,9 @@ impl Engine {
                     // merge leaves the source chunks readable instead of rolling
                     // back the vector work.
                     if let Err(error) = self.optimize_all_fulltext_indexes_async().await {
-                        eprintln!("optimize: merging the full-text chunks failed: {error}");
+                        common::log_error!(
+                            "optimize: merging the full-text chunks failed: {error}"
+                        );
                     }
                     // The secondary half of `OptimizeIndexInner`
                     // (`new_txn_index_impl.cpp:336-340`): a segment with more than
@@ -7340,7 +7342,9 @@ impl Engine {
                     // catalog records are derived from the files, so it also runs
                     // after the vector commit.
                     if let Err(error) = self.optimize_all_secondary_indexes().await {
-                        eprintln!("optimize: merging the secondary chunks failed: {error}");
+                        common::log_error!(
+                            "optimize: merging the secondary chunks failed: {error}"
+                        );
                     }
                     Ok(())
                 }
@@ -7421,7 +7425,7 @@ impl Engine {
                 // the files on disk is either not catalogued yet (the count here
                 // comes from `SegmentIndexIDs -> ChunkIDs`) or was never counted.
                 if crate::engine::text_index::ft_trace_enabled("opt") {
-                    eprintln!(
+                    common::log_info!(
                         "[OPT] {}.{} skip: {} live chunk(s), {} row(s)",
                         im.table,
                         im.name,
@@ -7452,9 +7456,10 @@ impl Engine {
                 // over-counted `rows` (a replayed append buffer added to rows a
                 // chunk already covers) parks the index here for good.
                 if crate::engine::text_index::ft_trace_enabled("opt") {
-                    eprintln!(
+                    common::log_info!(
                         "[OPT] {}.{} skip: newest chunk covers {covered} of {rows} row(s)",
-                        im.table, im.name
+                        im.table,
+                        im.name
                     );
                 }
                 continue;

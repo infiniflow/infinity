@@ -5999,7 +5999,7 @@ mod tests {
             .await
             .unwrap();
         seed(&e).await;
-        // The C++ keys the C++ engine reads sit beside the native catalog in
+        // The C++ keys the C++ engine reads are the whole catalog, in
         // the same `<dir>/catalog` store.
         let cpp = catalog::layout::read_layout(e.catalog().store().as_ref()).unwrap();
         assert_eq!(cpp.len(), 1, "expected one C++ table record");
@@ -6022,7 +6022,8 @@ mod tests {
     #[tokio::test]
     async fn opens_a_directory_written_by_the_cpp_engine() {
         // A C++ engine's schema, dropped into an otherwise empty directory's
-        // catalog store with no native catalog: opening it must import it.
+        // catalog store: the engine reads that key space directly, so opening
+        // the directory must see the table.
         let src = tempdir().unwrap();
         let cat = Catalog::open(src.path()).unwrap();
         cat.create_table_typed(
@@ -12265,6 +12266,519 @@ mod tests {
             .await
             .len(),
             1
+        );
+    }
+
+    /// A drop removes the full-text **publish markers**, not only the chunks.
+    ///
+    /// The `.ok` marker is this port's own bookkeeping and lives in a sibling
+    /// `fulltext/manifests/` tree (see `ChunkManifest::path_in`), so a sweep of
+    /// the index's `data/` directory never reaches it. Left behind, they
+    /// accumulate for ever: the M scenario's teardown dropped every table and
+    /// still left 22422 markers, 90 MB.
+    #[tokio::test]
+    async fn a_drop_removes_the_fulltext_publish_markers() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let manifests = dir.path().join("fulltext").join("manifests");
+
+        e.execute("CREATE TABLE dm (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dm VALUES (1,'alpha beta'),(2,'alpha gamma');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX dm_i ON dm(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        assert!(
+            files_under(&manifests)
+                .iter()
+                .any(|p| p.extension().is_some_and(|x| x == "ok")),
+            "the dump must have written a marker to remove"
+        );
+
+        // The chunk files, not only the markers: both trees are Cleanup's job.
+        let chunks_before = files_under(&dir.path().join("data"));
+        assert!(!chunks_before.is_empty(), "no chunk files to reclaim");
+
+        e.execute("DROP TABLE dm;").await.unwrap();
+        // **Deferred, like the reference's `DropTable`**: the statement only
+        // writes the `drop|tbl|` marker, so a reader still inside the table is
+        // not yanked out from under.
+        assert!(
+            !files_under(&manifests).is_empty(),
+            "DROP TABLE removed the markers inline; it must leave them to Cleanup"
+        );
+        assert!(
+            !files_under(&dir.path().join("data")).is_empty(),
+            "DROP TABLE removed the chunk files inline; it must leave them to Cleanup"
+        );
+
+        // The drop must be covered by a checkpoint before its files may go: a
+        // reopen replays from the last checkpoint, and deleting earlier would
+        // take the files a restored table still needs.
+        e.flush().await.unwrap();
+        e.cleanup().await.unwrap();
+        assert!(
+            files_under(&manifests).is_empty(),
+            "Cleanup left the publish markers behind"
+        );
+    }
+
+    /// Cleanup leaves a dropped table's files alone while an older transaction
+    /// is still open.
+    ///
+    /// This is the reference's `visible_ts = min(oldest_txn_begin_ts,
+    /// last_checkpoint_ts)`: a `DROP TABLE` that commits while a reader began
+    /// earlier must not delete what that reader may still be walking.
+    #[tokio::test]
+    async fn cleanup_keeps_a_drop_that_a_reader_can_still_see() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let manifests = dir.path().join("fulltext").join("manifests");
+
+        e.execute("CREATE TABLE vs (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO vs VALUES (1,'alpha beta');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX vs_i ON vs(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        assert!(!files_under(&manifests).is_empty(), "no marker to protect");
+
+        // A reader opens its snapshot *before* the drop commits.
+        let reader = e.txn.begin();
+        e.execute("DROP TABLE vs;").await.unwrap();
+        e.cleanup().await.unwrap();
+        assert!(
+            !files_under(&manifests).is_empty(),
+            "Cleanup reclaimed a drop an open transaction can still see"
+        );
+
+        // Once it ends, the next Cleanup takes it - provided a checkpoint
+        // covers the drop, which is the separate bound `reclaim_dropped_entities`
+        // applies.
+        drop(reader);
+        e.flush().await.unwrap();
+        e.cleanup().await.unwrap();
+        assert!(
+            files_under(&manifests).is_empty(),
+            "Cleanup did not reclaim the drop after the reader ended"
+        );
+    }
+
+    /// A contended index lock must not shrink the engine-wide charge.
+    ///
+    /// `memindex_bytes_of` probes with `try_lock` because it must not block, and
+    /// a failed probe used to read as **0**. `refresh_memindex_charge` then wrote
+    /// that 0 into the table's charge and subtracted the whole difference from
+    /// `memindex_total`, so one contended read left `index_tails` under-counted
+    /// for the rest of the process - and the reclaim plan reported a figure the
+    /// per-table ledger could not explain.
+    #[tokio::test]
+    async fn a_contended_index_lock_does_not_shrink_the_memindex_total() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cl (id INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX cl_v ON cl (v) USING HNSW WITH (metric='l2');")
+            .await
+            .unwrap();
+        let key = e.table_key("cl");
+        let index_id = e.test_index_id("cl", "v", "HNSW");
+        // A graph that holds rows: the charge must be non-zero before the probe.
+        e.execute("INSERT INTO cl VALUES (1, [0.1,0.2,0.3,0.4]);")
+            .await
+            .unwrap();
+        e.refresh_memindex_charge("cl");
+        let before = e.memindex_bytes_of(&key);
+        assert!(
+            before > 0,
+            "the index holds rows, so its charge is not zero"
+        );
+        let total_before = e.memindex_bytes();
+
+        // A reader holds the graph, so `try_lock` cannot look.
+        let graphs: Vec<_> = {
+            let tables = e.tables.lock().unwrap();
+            tables[&key]
+                .hnsw_mem
+                .iter()
+                .filter(|((id, _), _)| *id == index_id)
+                .map(|(_, g)| std::sync::Arc::clone(g))
+                .collect()
+        };
+        assert!(!graphs.is_empty(), "the graph was never materialised");
+        let held = graphs[0].lock().await;
+
+        // The probe cannot look, so it reports that rather than zero...
+        assert_eq!(e.memindex_bytes_probe(&key), None);
+        // ...and the refresh leaves the total alone instead of subtracting.
+        e.refresh_memindex_charge("cl");
+        assert_eq!(
+            e.memindex_bytes(),
+            total_before,
+            "a contended probe shrank the engine-wide charge"
+        );
+        drop(held);
+
+        // With the lock free the figure is readable again.
+        assert!(e.memindex_bytes_probe(&key).is_some());
+    }
+
+    /// A second dump of one index is skipped, not failed.
+    ///
+    /// Two `DumpMemIndex` transactions on one index are a `NoRetry` conflict
+    /// (the reference calls them `UnrecoverableError`), so a background sweep
+    /// that overlaps a client's `DumpIndex` used to fail the client's statement.
+    /// The claim makes the second one return `Ok` **without sealing anything** -
+    /// which the chunk set proves: a skipped dump writes no chunk.
+    #[tokio::test]
+    async fn a_concurrent_dump_of_one_index_is_skipped_not_refused() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cs (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        // The index first, then a row: `CREATE INDEX` seals its build, so a
+        // row inserted before it leaves no tail for a dump to find.
+        e.execute("CREATE INDEX cs_i ON cs(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO cs VALUES (1,'alpha beta');")
+            .await
+            .unwrap();
+
+        let chunks = |e: &Engine| e.index_files("cs", "cs_i").len();
+        let before = chunks(&e);
+
+        let version = e.dump_version("cs", "cs_i").unwrap();
+        // Another dump holds this index.
+        let held = e.claim_dump_slot(&version).expect("the slot was free");
+
+        // It must not touch the transaction manager (no conflict) and must not
+        // seal (no chunk).
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            e.dump_index_transaction("cs", "cs_i"),
+        )
+        .await
+        .expect("a skipped dump must not wait");
+        assert!(
+            second.is_ok(),
+            "a concurrent dump reported an error: {second:?}"
+        );
+        assert_eq!(chunks(&e), before, "the skipped dump sealed a chunk anyway");
+        let meta = e
+            .storage
+            .catalog
+            .indexes_of_table(&e.qualified_table("cs"))
+            .unwrap()
+            .into_iter()
+            .find(|im| im.name == "cs_i")
+            .unwrap();
+        assert_eq!(
+            e.index_has_memory_tail(&e.qualified_table("cs"), &meta),
+            crate::engine::index_build::TailState::HasRows,
+            "the skipped dump must leave the tail in memory"
+        );
+
+        // Releasing the claim lets the next dump run for real.
+        drop(held);
+        assert!(e.dump_index_transaction("cs", "cs_i").await.is_ok());
+        assert!(chunks(&e) > before, "the real dump must seal a chunk");
+    }
+
+    /// A dump of one database's index must not block an unrelated index that
+    /// happens to share the same ids.
+    ///
+    /// Table ids are allocated per database and index ids per table, so the
+    /// first table and first index of `default_db` and of `db2` both produce
+    /// `(0, 1)` - keying the claim by ids would make one database's dump look
+    /// like a duplicate of the other's.
+    #[tokio::test]
+    async fn a_dump_claim_is_scoped_to_the_database() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for db in ["default_db", "db2"] {
+            e.execute(&format!("CREATE DATABASE {db};")).await.ok();
+            e.execute(&format!("CREATE TABLE {db}.t (id INT, body VARCHAR);"))
+                .await
+                .unwrap();
+        }
+        e.execute("CREATE INDEX i ON default_db.t(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX i ON db2.t(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+
+        let a = e.dump_version("default_db.t", "i").unwrap();
+        let b = e.dump_version("db2.t", "i").unwrap();
+        assert_eq!(a.table.id, b.table.id, "the tables share an id");
+        assert_eq!(a.index.id, b.index.id, "the indexes share an id");
+
+        let held = e.claim_dump_slot(&a).expect("first claim");
+        // The other database's index is a different index and must be free.
+        let other = e
+            .claim_dump_slot(&b)
+            .expect("a second database's index is not the same dump");
+        drop(other);
+        drop(held);
+    }
+
+    /// A table-scoped `DROP INDEX` writes a marker the reader actually matches.
+    ///
+    /// The marker's ts must be the **index's** create ts (what
+    /// `layout::index_record` returns), not the table's. With the table's ts
+    /// the marker is never matched, the index still looks present, and its
+    /// chunk directory is never reclaimed - a leak that only shows after the
+    /// table and the index were created at different timestamps.
+    #[tokio::test]
+    async fn a_dropped_index_marker_uses_the_index_create_ts() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mk (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        // A later statement advances the clock, so the index's create ts is not
+        // the table's.
+        e.execute("CREATE TABLE mk2 (id INT);").await.unwrap();
+        e.execute("CREATE INDEX mk_i ON mk(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+
+        let table = e.qualified_table("mk");
+        let (db_id, table_id, table_ts) = e
+            .storage
+            .catalog
+            .table_record_cached(&table)
+            .unwrap()
+            .unwrap();
+        let (index_id, index_ts) = catalog::layout::index_record(
+            e.storage.catalog.store().as_ref(),
+            &db_id.to_string(),
+            &table_id.to_string(),
+            "mk_i",
+        )
+        .unwrap()
+        .expect("the index record");
+        assert_ne!(
+            table_ts, index_ts,
+            "the case needs differing timestamps: table={table_ts} index={index_ts}"
+        );
+
+        // The table-scoped drop is what `ALTER TABLE … DROP COLUMN` reaches
+        // (`DROP INDEX` goes through `drop_index`, which already uses the
+        // index's ts).
+        assert!(e.storage.catalog.drop_index_on(&table, "mk_i").unwrap());
+        let expected = catalog::layout::dropped_index_key(
+            &db_id.to_string(),
+            &table_id.to_string(),
+            "mk_i",
+            index_ts,
+            &index_id.to_string(),
+        );
+        let keys: Vec<String> = e
+            .storage
+            .catalog
+            .store()
+            .scan_prefix(b"drop|idx|")
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| String::from_utf8_lossy(&k).to_string())
+            .collect();
+        assert!(
+            keys.contains(&expected),
+            "no marker matches the index record; wrote {keys:?}, wanted {expected}"
+        );
+    }
+
+    /// A drop that no checkpoint covers keeps its files.
+    ///
+    /// `Cleanup`'s bound is `min(oldest_txn_begin_ts, last_checkpoint_ts)`, and
+    /// the checkpoint term is not droppable: a reopen replays from the newest
+    /// `Checkpoint { max_commit_ts }`, so a drop committed after it can be undone
+    /// - and deleting its files first would leave the restored table pointing at
+    /// nothing. Using `current_ts()` for that term (the newest commit, not the
+    /// newest checkpoint) let exactly that happen.
+    #[tokio::test]
+    async fn a_drop_after_the_last_checkpoint_keeps_its_files() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let manifests = dir.path().join("fulltext").join("manifests");
+
+        e.execute("CREATE TABLE ck (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX ck_i ON ck(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ck VALUES (1,'alpha');")
+            .await
+            .unwrap();
+        // A dump writes the chunk (and its marker); the checkpoint that follows
+        // is what makes the store's state durable up to this ts.
+        e.dump_unsealed_all().await;
+        e.checkpoint().await.unwrap();
+        let covered = files_under(&manifests).len();
+        assert!(covered > 0, "no marker to protect");
+        // The **row data** directory is the other half of the same question:
+        // the table sweep in `reclaim_deprecated_segments` walks the block root
+        // and used to remove a `tbl_N` as soon as `list_tables` stopped naming
+        // it - which a drop does at once, at whatever ts.
+        let data_dirs = dir.path().join("data");
+        let before_rows = files_under(&data_dirs).len();
+        assert!(before_rows > 0, "the table wrote no block file");
+
+        // The drop commits **after** that checkpoint.
+        e.execute("DROP TABLE ck;").await.unwrap();
+        e.cleanup().await.unwrap();
+        assert_eq!(
+            files_under(&manifests).len(),
+            covered,
+            "Cleanup deleted a drop no checkpoint covers"
+        );
+        assert_eq!(
+            files_under(&data_dirs).len(),
+            before_rows,
+            "Cleanup deleted the rows of a drop no checkpoint covers"
+        );
+
+        // A checkpoint that covers it releases the files.
+        e.checkpoint().await.unwrap();
+        e.cleanup().await.unwrap();
+        assert!(
+            files_under(&manifests).is_empty(),
+            "Cleanup did not reclaim the drop once a checkpoint covered it"
+        );
+        assert!(
+            files_under(&data_dirs).is_empty(),
+            "Cleanup did not reclaim the dropped table's rows once a checkpoint covered it"
+        );
+    }
+
+    /// An unreadable checkpoint frame must **skip** the reclaim, not read as
+    /// "no bound".
+    ///
+    /// `cleanup` used `applied_ts().await.unwrap_or(0)`, and `0` means "nothing
+    /// is old enough to keep" - so one failed WAL read released every pending
+    /// drop's files, including a drop a reopen was still going to undo. The
+    /// test corrupts the WAL with a header that claims a large record but whose
+    /// tail does not match, which `decode_entries` reports as damage.
+    #[tokio::test]
+    async fn an_unreadable_checkpoint_frame_skips_the_drop_reclaim() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let data_dirs = dir.path().join("data");
+        e.execute("CREATE TABLE cu (id INT);").await.unwrap();
+        e.execute("INSERT INTO cu VALUES (1);").await.unwrap();
+        e.checkpoint().await.unwrap();
+        let before = files_under(&data_dirs).len();
+        assert!(before > 0, "the table wrote no block file");
+        e.execute("DROP TABLE cu;").await.unwrap();
+
+        // Corrupt the active WAL: 24-byte header, a size that fits, but a tail
+        // word that does not repeat it, so the record cannot decode.
+        let wal = e.txn.wal_path().clone();
+        let mut bytes = std::fs::read(&wal).unwrap();
+        let fake = 4096i32.to_le_bytes();
+        let mut damaged = fake.to_vec();
+        damaged.extend_from_slice(&[0u8; 20]);
+        bytes.extend_from_slice(&damaged);
+        // The declared size reaches past the buffer, so append filler too.
+        bytes.extend(std::iter::repeat_n(0u8, 4096));
+        std::fs::write(&wal, bytes).unwrap();
+
+        e.cleanup().await.unwrap();
+        assert_eq!(
+            files_under(&data_dirs).len(),
+            before,
+            "a checkpoint read failure must not release a drop's files"
+        );
+    }
+
+    /// `DROP INDEX` takes the markers of the index it drops and leaves a
+    /// sibling index's markers alone; dropping each in turn clears them all.
+    #[tokio::test]
+    async fn dropping_an_index_removes_only_its_own_markers() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let manifests = dir.path().join("fulltext").join("manifests");
+
+        e.execute("CREATE TABLE dx (id INT, a VARCHAR, b VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dx VALUES (1,'alpha','one'),(2,'beta','two');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX dx_a ON dx(a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX dx_b ON dx(b) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        let before = files_under(&manifests).len();
+        assert!(before >= 2, "expected a marker per index, got {before}");
+
+        // Deferred: `DROP INDEX` writes a `drop|idx|` marker, so the files are
+        // still there. Only one index's marker is pending, not both.
+        e.execute("DROP INDEX dx_a;").await.unwrap();
+        assert_eq!(
+            files_under(&manifests).len(),
+            before,
+            "DROP INDEX removed the files inline; it must leave them to Cleanup"
+        );
+        e.flush().await.unwrap();
+        e.cleanup().await.unwrap();
+        let after = files_under(&manifests).len();
+        assert!(
+            after < before,
+            "Cleanup did not remove the dropped index's markers ({before} -> {after})"
+        );
+        assert!(
+            after > 0,
+            "Cleanup removed the surviving index's markers too"
+        );
+
+        // A column may only be dropped once no index uses it, so the surviving
+        // index goes first; its marker must go with it.
+        e.execute("DROP INDEX dx_b;").await.unwrap();
+        e.flush().await.unwrap();
+        e.cleanup().await.unwrap();
+        assert!(
+            files_under(&manifests).is_empty(),
+            "Cleanup left the publish markers behind"
+        );
+        e.execute("ALTER TABLE dx DROP COLUMN b;").await.unwrap();
+        assert!(
+            files_under(&manifests).is_empty(),
+            "DROP COLUMN left the publish markers behind"
         );
     }
 
@@ -21109,25 +21623,36 @@ mod tests {
             "the row is buffered"
         );
 
-        // One candidate, and `low` (70% of a 1 MiB ceiling) is far above what it
-        // holds - so this is the "total already fits" case and the round picks
-        // nothing. That is correct: there is nothing to gain.
+        // The fixture's ledger is far under `low` (70% of a 1 MiB ceiling), yet
+        // the **process** is far over it - a test binary is tens of MiB whatever
+        // it holds. That is exactly the case that used to select nothing: the
+        // stop test compared the ledger against a watermark drawn from the
+        // process figure. The table must be picked anyway.
         let ledger: u64 = e
             .unsealed_table_stats()
             .iter()
-            .map(|stat| stat.unsealed)
+            .map(|stat| stat.unsealed_bytes)
             .sum();
         assert!(
             ledger <= e.memory_low(),
             "the fixture's ledger ({ledger}) is under the watermark ({})",
             e.memory_low()
         );
-        // With the watermark **below** the single table, the table must be
-        // picked. A 1-byte ceiling puts `low` at 0, so any ledger exceeds it.
-        e.set_memory_limit(1);
-        let chosen = e.choose_under_low_for_test();
+        assert!(
+            e.memory_usage() > e.memory_low(),
+            "the process is over the watermark even though the ledger is not"
+        );
         assert_eq!(
-            chosen,
+            e.choose_under_low_for_test(),
+            vec![e.table_key("default_db.sole")],
+            "a table is selected when the process is over the watermark, even              though the ledger alone is under it"
+        );
+
+        // And with an even smaller ceiling, still exactly that one table: there
+        // is nothing else to pick, and picking it twice is not possible.
+        e.set_memory_limit(1);
+        assert_eq!(
+            e.choose_under_low_for_test(),
             vec![e.table_key("default_db.sole")],
             "a sole table over the watermark is selected, not skipped"
         );
@@ -21568,6 +22093,214 @@ mod tests {
         );
     }
 
+    /// A dump of a table whose index tail is **already empty** still clears the
+    /// mark, so the table leaves the candidate set.
+    ///
+    /// This is the ratchet the M load test exposed: a write raises the mark, an
+    /// HNSW capacity dump empties the graph on a path that does not reconcile,
+    /// and every later round then finds `TailState::Empty` at the top of
+    /// `dump_index_transaction` - which returns early *before* the one statement
+    /// that clears the mark. Measured: 133 tables' first dump was a no-op and
+    /// their ~23.8 MiB residual stayed resident for the whole run.
+    #[tokio::test]
+    async fn a_table_whose_index_dump_found_it_empty_leaves_the_candidate_set() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE rw (id INT, a VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO rw VALUES (1, 'alpha');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX rw_a ON rw (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        let key = e.table_key("default_db.rw");
+        let id = e.test_index_id("rw", "a", "FULLTEXT");
+
+        // One real dump seals the tail: the index is empty afterwards.
+        assert_eq!(e.dump_unsealed_all().await, 1);
+        assert!(!e.table_has_unsealed(&key));
+
+        // Simulate the ratchet: a mark left behind by a write whose tail was
+        // drained by a path that never reconciled (the capacity dump).
+        e.tables
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .bump_unsealed(id, 1);
+        assert!(
+            e.table_has_unsealed(&key),
+            "the stale mark makes it a candidate"
+        );
+
+        // A dump now finds the tail empty. It must still clear the mark.
+        e.dump_unsealed_all().await;
+        assert!(
+            !e.table_has_unsealed(&key),
+            "an empty tail must clear its mark, not ratchet"
+        );
+        // And the table is therefore not visited again.
+        assert_eq!(e.dump_unsealed_all().await, 0);
+    }
+
+    /// A dump that empties an index counts as progress even when the byte ledger
+    /// does not move, so it is not recorded as a failure and does not back off.
+    ///
+    /// The ledger under-reports an index built by `CREATE INDEX` (that path
+    /// charges nothing), so `unsealed_live_of` can be equal before and after a
+    /// dump that really did seal the tail. Calling that a failure applies the
+    /// exponential backoff to a dump that worked.
+    #[tokio::test]
+    async fn a_dump_that_empties_the_index_counts_as_progress() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE rx (id INT, a VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO rx VALUES (1, 'alpha');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX rx_a ON rx (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        let key = e.table_key("default_db.rx");
+        let id = e.test_index_id("rx", "a", "FULLTEXT");
+
+        assert_eq!(e.dump_unsealed_all().await, 1);
+        // The stale mark models the "nothing moved in the ledger" case: the
+        // buffer is empty and the index's own bytes are zero, so the byte
+        // figure cannot show progress - only the empty probe can.
+        e.tables
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .bump_unsealed(id, 1);
+        let before = e.unsealed_live_of_for_test(&key);
+
+        let released = e.dump_table(&key).await;
+        assert!(released, "emptying the index is progress");
+        let after = e.unsealed_live_of_for_test(&key);
+        assert_eq!(before, after, "the byte ledger did not move (the point)");
+        assert_eq!(
+            e.tables.lock().unwrap()[&key].dump_failures,
+            0,
+            "a successful dump must not arm the backoff"
+        );
+    }
+
+    /// An idle dump that writes **no row** and clears **no mark** is not
+    /// progress, and must not reset the failure counter.
+    ///
+    /// The block writer returns `Ok(0)` when the files are already the newest
+    /// copy (`write_blocks_mode`'s early return), and every declared index can
+    /// already be empty. `drained && wrote` used to accept that pair as success:
+    /// the counter reset and the backoff never armed, so a table whose rows are
+    /// stuck (a segment window that does not cover them, a write that keeps
+    /// failing) was retried every tick instead of backing off.
+    #[tokio::test]
+    async fn an_idle_dump_is_not_progress() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ri (id INT, a VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ri VALUES (1, 'alpha');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX ri_a ON ri (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        let key = e.table_key("default_db.ri");
+        // One real dump writes the rows and empties the index.
+        assert!(e.dump_table(&key).await);
+        // The writer now finds the files already newest (`Ok(0)`), and the
+        // index is already empty: the dump has nothing left to do.
+        e.tables
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .dump_failures = 3;
+        let before = e.unsealed_live_of_for_test(&key);
+        let released = e.dump_table(&key).await;
+        assert!(
+            !released,
+            "an idle dump writes no row and clears no mark; it is not progress"
+        );
+        assert_eq!(
+            e.unsealed_live_of_for_test(&key),
+            before,
+            "nothing moved, which is the point"
+        );
+        assert_eq!(e.unsealed_live_of_for_test(&key), before, "nothing moved");
+        assert_eq!(
+            e.tables.lock().unwrap()[&key].dump_failures,
+            4,
+            "an idle dump is recorded as a failed attempt, so the backoff grows"
+        );
+    }
+
+    /// The ratchet's real trigger: an HNSW capacity dump empties the graph on a
+    /// path that does not reconcile the mark, and the table then stays a
+    /// candidate for every later round.
+    /// Unlike the hand-poked mark in the sibling test, this drives the actual
+    /// `dump_hnsw_over_capacity` path from a commit, so it fails if the fix is
+    /// only in `dump_table` and the capacity dump still leaves the mark raised -
+    /// which is what the M scenario showed as ~23.8 MiB stuck per table.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_capacity_dump_that_empties_the_graph_clears_its_mark() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        // A capacity of 1 makes every insert cross the bound, so the commit's
+        // own `dump_hnsw_over_capacity` runs and empties the graph.
+        e.set_memindex_capacity(1);
+        e.execute("CREATE TABLE hc (id INTEGER, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX hc_v ON hc (v) USING HNSW WITH (metric='l2');")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO hc VALUES (1, [0.1, 0.2, 0.3, 0.4]);")
+            .await
+            .unwrap();
+
+        let key = e.table_key("hc");
+        // The capacity dump released the graph; the mark must not still claim
+        // there is something to dump.
+        let graphs_left = {
+            let tables = e.tables.lock().unwrap();
+            tables
+                .get(&key)
+                .map(|entry| entry.hnsw_mem.len())
+                .unwrap_or(0)
+        };
+        assert_eq!(graphs_left, 0, "the capacity dump must empty the graph");
+
+        // One reclaim pass reconciles whatever the capacity dump left behind,
+        // and the table is then out of the candidate set.
+        e.dump_unsealed_all().await;
+        assert!(
+            !e.table_has_unsealed(&key),
+            "an emptied graph must not keep the table a candidate"
+        );
+        assert_eq!(
+            e.dump_unsealed_all().await,
+            0,
+            "the table must not be dumped again"
+        );
+    }
+
     /// A table that has been reclaimed and not written since is not flushed
     /// again: with nothing unsealed it is not even a candidate.
     #[tokio::test]
@@ -21751,7 +22484,7 @@ mod tests {
         let total: u64 = e
             .unsealed_table_stats()
             .iter()
-            .map(|stat| stat.unsealed)
+            .map(|stat| stat.unsealed_bytes)
             .sum();
         e.set_memory_limit(total); // low = 70% of it, strictly under total
         assert!(e.memory_low() < total, "the watermark is below the ledger");
@@ -21764,6 +22497,46 @@ mod tests {
         assert!(
             !chosen.contains(&big),
             "the backed-off table itself is not attempted: {chosen:?}"
+        );
+    }
+
+    /// A zero watermark selects **every** eligible table, even after a single
+    /// candidate has already consumed what was left.
+    ///
+    /// `remaining` is a `u64` and `saturating_sub` floors it at 0, so one table
+    /// larger than the process figure drives it to 0. With `low == 0` the stop
+    /// condition `remaining <= low` then fired at the *second* candidate and the
+    /// rest were never visited - contradicting the documented "fit under zero
+    /// selects every eligible table". The loop is driven here with an explicit
+    /// `remaining`, because the engine entry starts from `memory_usage()` and no
+    /// live process reaches zero that way.
+    #[test]
+    fn a_zero_watermark_selects_every_eligible_table() {
+        let stats: Vec<crate::engine::reclaim::TableStat> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| crate::engine::reclaim::TableStat {
+                key: format!("default_db.{name}"),
+                unsealed_bytes: 10,
+                mapped_resident: 0,
+                mapped_extent: 0,
+                dump_failures: 0,
+                last_attempt_ts: 0,
+            })
+            .collect();
+        // 10 bytes left, a 10-byte candidate, and no bound: all three selected.
+        let chosen = crate::Engine::select_under_low_for_test(&stats, 10, 0);
+        assert_eq!(
+            chosen.len(),
+            3,
+            "every eligible table is selected: {chosen:?}"
+        );
+        // A real bound still stops the round: 10 left, a 10-byte table, then
+        // nothing left for the rest.
+        let bounded = crate::Engine::select_under_low_for_test(&stats, 10, 5);
+        assert_eq!(
+            bounded.len(),
+            1,
+            "the bound still ends the round: {bounded:?}"
         );
     }
 
@@ -22379,6 +23152,14 @@ mod tests {
 
         let peak = peak.load(std::sync::atomic::Ordering::SeqCst);
         assert!(peak > 1, "the dumps must overlap, but the peak was {peak}");
+        // Bounded at two dumps per worker: past that, an extra dump can only
+        // queue (see `dump_in_parallel`). Eight tables against a machine with
+        // at least two workers exercises both halves of the bound.
+        let cap = 2 * crate::scheduler::scheduler().workers();
+        assert!(
+            peak <= cap,
+            "the fan-out is capped at two dumps per worker: peak {peak} > {cap}"
+        );
         for key in &keys {
             assert!(!e.table_has_unsealed(key), "{key} was drained");
         }

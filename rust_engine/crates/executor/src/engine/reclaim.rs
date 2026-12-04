@@ -103,7 +103,29 @@ pub(crate) struct TableStat {
     /// Buffered rows plus index tails: what a dump of this table releases, and
     /// the size the ordering ranks on. Cached index bytes only affect *ordering*,
     /// never the decision to dump.
-    pub(crate) unsealed: u64,
+    ///
+    /// The per-table term of the engine-wide `unsealed_bytes` the plan reports,
+    /// and the same number `TableEntry::unsealed_bytes()` names - hence the same
+    /// name, rather than `unsealed` here and `ledger` there for one quantity.
+    pub(crate) unsealed_bytes: u64,
+    /// **Resident** bytes of this table's file mappings - the part of `RssFile`
+    /// it owns.
+    ///
+    /// Reported, never used to rank or to decide: a dump does not free a
+    /// mapping (`unmap_idle_mappings` does, and only the governor knows when),
+    /// so counting it in `unsealed` would make the round stop early on bytes it
+    /// cannot return.
+    ///
+    /// Usually **zero**: a `MAP_SHARED` read-only mapping serves its pages from
+    /// the page cache, so reading a table does not raise this process's RSS.
+    pub(crate) mapped_resident: u64,
+    /// Bytes of address space this table's mappings **cover** - what unmapping
+    /// would give back.
+    ///
+    /// Beside the resident figure because the two diverge: a table can cover
+    /// gigabytes and be resident in none of it. Reporting only one of them makes
+    /// the other look like a bug.
+    pub(crate) mapped_extent: u64,
     /// When the loop last tried and failed, in **monotonic milliseconds**. The
     /// per-table retry gate compares it against the same clock, so a failed dump
     /// becomes due on time even when nothing commits in between.
@@ -177,24 +199,44 @@ impl Engine {
         dumped
     }
 
-    /// The tables this pressure round dumps: largest first, stopping as soon as
-    /// the **unvisited** total would fit under the low watermark.
+    /// The tables this pressure round dumps: largest first, until what the
+    /// process would be left holding fits under the low watermark.
     ///
     /// Serial, and the only serial step: a sort plus a subtraction over numbers
     /// already collected, against the parallel `dump_table` calls that follow.
-    /// `remaining` is decremented before the check, so it always describes the
-    /// tables not yet visited.
+    ///
+    /// # Why `remaining` starts from the process, not the ledger
+    ///
+    /// The stopping point is compared against `memory_low()`, a share of the
+    /// **process's** ceiling - and admission (`admit_statement`) refuses writes
+    /// from the same process figure. So the round has to answer "how much will
+    /// the process hold afterwards", not "how much of the ledger is left".
+    ///
+    /// It used to add up the ledger instead, and that deadlocks a workload whose
+    /// process sits far above its ledger. Measured on the S scenario: the ledger
+    /// was 538 MiB against a 717 MiB low watermark while the process held 933
+    /// MiB, so the first check `remaining <= low` was true, the round chose
+    /// nothing, nothing was ever dumped, the ledger could not fall, and
+    /// admission refused every write for ever. "reclaim dump" did not appear
+    /// once in 248 rounds.
+    ///
+    /// The gap between the two figures is memory no dump can reach (allocator
+    /// overhead, decoded structures, the result cache). Starting from the process
+    /// is still the right direction for this decision: if that residue alone
+    /// exceeds the watermark, the round dumps every eligible table and the next
+    /// pass reports "nothing left to release", which is the truth.
+    ///
+    /// # What is subtracted
+    ///
+    /// Only tables the round may actually visit. A backed-off table's bytes stay
+    /// in `remaining` - it is skipped, not freed - so a round with a failing
+    /// table selects every healthy one rather than stopping early. That is the
+    /// safe direction: it dumps more, not less.
     fn choose_under_low(&self) -> Vec<String> {
         let all = self.unsealed_table_stats();
         if all.is_empty() {
             return Vec::new();
         }
-        // `remaining` counts **every** table's bytes, including the ones in their
-        // retry backoff. A table being skipped is not a table that was freed: its
-        // rows are still in memory, so leaving them out would let a failing table
-        // satisfy the watermark on behalf of the whole engine and stop the round
-        // while healthy tables still held their tails.
-        let mut remaining: u64 = all.iter().map(|stat| stat.unsealed).sum();
         let mut stats: Vec<TableStat> = all
             .into_iter()
             .filter(|stat| self.reclaim_candidate_eligible(stat))
@@ -202,29 +244,63 @@ impl Engine {
         if stats.is_empty() {
             return Vec::new();
         }
-        stats.sort_by(|a, b| b.unsealed.cmp(&a.unsealed).then_with(|| a.key.cmp(&b.key)));
+        stats.sort_by(|a, b| {
+            b.unsealed_bytes
+                .cmp(&a.unsealed_bytes)
+                .then_with(|| a.key.cmp(&b.key))
+        });
         self.log_reclaim_plan(&stats);
 
         let low = self.memory_low();
-        // Check before subtracting: the test is "is what is left, over the whole
-        // ledger, still above the watermark". Taking the table first and stopping
-        // afterwards leaves the largest table in memory while reporting the rest
-        // as the remaining total - with one table, or with a total just over
-        // `low`, nothing was picked at all.
+        // What the process holds now, less what each chosen dump would release.
         //
-        // A backed-off table's bytes never leave `remaining`, so a round where
-        // one is failing selects every eligible table rather than stopping early.
-        // That is the safe direction - it dumps more, not less - and the next
-        // round finds the ledger genuinely lower.
+        // `low == 0` (no ceiling, or a ceiling so small the watermark rounds to
+        // zero) selects every eligible table, because `remaining` cannot be
+        // below it. That is the previous behaviour and the right one: a round
+        // only runs when something asked for it, and "fit under zero" cannot be
+        // met by leaving tables behind.
+        //
+        // A backed-off table's bytes are part of this figure and never leave it:
+        // the loop only subtracts the tables it takes, so a skipped table's bytes
+        // stay counted and the round keeps selecting healthy ones. That is the
+        // direction to err in - it dumps more, not less.
+        Self::select_under_low(&stats, self.memory_usage(), low)
+    }
+
+    /// The selection loop of [`Self::choose_under_low`], over an explicit
+    /// starting figure.
+    ///
+    /// Split out so the watermark boundary can be tested directly: the engine
+    /// entry starts from `memory_usage()`, which is never zero in a live
+    /// process, so a `low == 0` case cannot arise there and a guard on it could
+    /// not be observed through the public path.
+    fn select_under_low(stats: &[TableStat], remaining: u64, low: u64) -> Vec<String> {
+        let mut remaining = remaining;
         let mut chosen = Vec::new();
         for stat in stats {
-            if remaining <= low {
+            // `low == 0` must not stop the loop. `remaining` is a `u64` and
+            // `saturating_sub` floors it at 0, so a candidate larger than what
+            // is left drives it to 0 - and `0 <= 0` would then end the round
+            // with eligible tables still unvisited, the opposite of what "fit
+            // under zero" means. The bound is only meaningful above zero.
+            if low != 0 && remaining <= low {
                 break;
             }
-            remaining = remaining.saturating_sub(stat.unsealed);
-            chosen.push(stat.key);
+            remaining = remaining.saturating_sub(stat.unsealed_bytes);
+            chosen.push(stat.key.clone());
         }
         chosen
+    }
+
+    /// [`Self::select_under_low`] for a test that drives the loop with an
+    /// explicit starting figure.
+    #[cfg(test)]
+    pub(crate) fn select_under_low_for_test(
+        stats: &[TableStat],
+        remaining: u64,
+        low: u64,
+    ) -> Vec<String> {
+        Self::select_under_low(stats, remaining, low)
     }
 
     /// [`Self::choose_under_low`], for a test that asserts the selection directly
@@ -234,13 +310,25 @@ impl Engine {
         self.choose_under_low()
     }
 
-    /// Dumps `keys` concurrently, **without a concurrency limit**, and returns how    /// many released anything.
+    /// Dumps `keys` concurrently, **at most two per runtime worker**, and
+    /// returns how many released anything.
     ///
-    /// The limit is not needed: every wait inside `dump_table` is an `.await`
-    /// (the table's bottom gate, `flush_lock`, the block write's blocking-pool
-    /// job), so a queued table costs a future rather than a worker. What does
-    /// occupy a thread is the block write itself, and tokio's blocking pool
-    /// bounds that on its own.
+    /// It used to be unbounded. The reason given was that every wait inside
+    /// `dump_table` is an `.await`, so a queued table costs a future rather
+    /// than a thread. That is true of the *waits*, and not of the work: each
+    /// dump hands its block write and its index seal to the blocking pool, and
+    /// the task that awaits a pool job still has to be polled for that job's
+    /// result to be taken. Past the point where every worker can keep one dump
+    /// moving, an extra one does not finish sooner - it holds its table's rows
+    /// in memory while it queues.
+    ///
+    /// Two per worker rather than one: a dump spends part of its life waiting
+    /// on its pool job, and during that wait its worker is free to poll another
+    /// dump. One per worker would leave that gap unused; two keeps it filled
+    /// without letting the queue outrun the pool.
+    ///
+    /// Measured on the S scenario, the unbounded version peaked at 2082 MiB
+    /// against a 1 GiB ceiling while sealing 2950 indexes.
     async fn dump_in_parallel(&self, keys: Vec<String>) -> usize {
         if keys.is_empty() {
             return 0;
@@ -258,7 +346,15 @@ impl Engine {
             }
             return dumped;
         };
-        let workers = keys.len();
+        // Two dumps per worker. A dump is not pure CPU: its block write and its
+        // index seal go to the blocking pool, so while one dump's job runs the
+        // worker that handed it over is free to poll another. Two per worker
+        // keeps a worker busy through that hand-off without letting the queue
+        // grow past what the pool can drain - each queued dump still holds its
+        // table's rows, which is the memory the cap exists to bound.
+        let workers = (2 * crate::scheduler::scheduler().workers())
+            .min(keys.len())
+            .max(1);
         let results = crate::fanout::map_async(keys, workers, move |key: String| {
             let engine = std::sync::Arc::clone(&engine);
             async move { Ok(engine.dump_table(&key).await) }
@@ -359,49 +455,78 @@ impl Engine {
     /// cannot say which table paid.
     fn log_reclaim_plan(&self, stats: &[TableStat]) {
         let before = crate::engine::state::process_rss_split();
-        let planned: u64 = stats.iter().map(|s| s.unsealed).sum();
-        eprintln!(
-            "info: reclaim plan: {} table(s) hold unsealed data, total={}; now {}",
-            stats.len(),
-            human_bytes(planned),
-            before,
-        );
-        // Per-table detail, so a later comparison has the inputs and not just the
-        // totals. Capped: a 10 000-table round would otherwise print 10 000 lines
-        // on every tick.
+        // What the allocator thinks it holds, beside the process's own figure.
+        // `resident - allocated` is memory the engine freed and the allocator
+        // kept: neither in our ledgers nor in the mappings, so it is the one
+        // part of RSS a reclaim decision could not previously see.
+        //
+        // All zero under mimalloc, which cannot report it (see
+        // `alloc-mimalloc`); a profiling build links `alloc-jemalloc` and gets
+        // real numbers here.
+        let alloc = storage::allocator_stats();
+        // **The ledger has one name.** It used to be `unsealed` on a table,
+        // `total_bytes` as the round's sum and `ledger` in the breakdown - three
+        // spellings of one quantity, which read as three different figures and
+        // made a reader check every one before trusting the comparison against
+        // `low_watermark`. `row_buffer` + `index_tails` is its **decomposition**,
+        // not a second measurement, so only the parts are reported.
+        let unsealed_bytes: u64 = stats.iter().map(|s| s.unsealed_bytes).sum();
+        let resident_total: u64 = stats.iter().map(|s| s.mapped_resident).sum();
+        let extent_total: u64 = stats.iter().map(|s| s.mapped_extent).sum();
+        // **One record per round.** The per-table list used to be a line each,
+        // which made a 16-table round 20 log lines and a 10 000-table round
+        // unreadable. The same data belongs in one object: `fields.tables` is an
+        // array a query can filter (`jq 'select(.fields.planned > 419430400)'`),
+        // and the cap is a count rather than a set of omitted lines.
+        //
+        // Capped because a wide round would otherwise carry a 10 000-element
+        // array on every tick; `tables_shown` and `tables_total` say exactly how
+        // much was dropped.
         const PLAN_DETAIL: usize = 32;
+        let mut table_rows = Vec::with_capacity(stats.len().min(PLAN_DETAIL));
         for stat in stats.iter().take(PLAN_DETAIL) {
-            eprintln!(
-                "info: reclaim plan:   {} unsealed={}",
-                stat.key,
-                human_bytes(stat.unsealed),
-            );
+            // Both mapping figures, because they diverge and each alone reads
+            // as a bug: `mapped_resident` is the part of `RssFile` the table
+            // owns (usually zero for a read-only mapping), `mapped_extent` is
+            // the address space it covers (what unmapping gives back).
+            table_rows.push(common::log::json_object(&[
+                ("table", &common::log::json_string(&stat.key)),
+                ("unsealed_bytes", &stat.unsealed_bytes.to_string()),
+                ("mapped_resident", &stat.mapped_resident.to_string()),
+                ("mapped_extent", &stat.mapped_extent.to_string()),
+            ]));
         }
-        if stats.len() > PLAN_DETAIL {
-            eprintln!(
-                "info: reclaim plan:   ... {} more",
-                stats.len() - PLAN_DETAIL
-            );
-        }
-        // The stopping point, so the numbers above can be read without knowing
-        // the configuration.
-        eprintln!(
-            "info: reclaim plan: stops when the unvisited total is under {} \
-             (low watermark)",
-            human_bytes(self.memory_low()),
-        );
-        // The heap, broken down by the structures that account for it. This is
-        // the line that answers "what is `RssAnon`": the resident split says
-        // *how much* is anonymous, this says *whose*.
-        eprintln!(
-            "info: reclaim plan: heap breakdown: row buffer={} index tails={} \
-             (ledger total={}) | decoded blocks={} decoded chunks={} ivf segments={}",
-            human_bytes(self.row_buffer_bytes()),
-            human_bytes(self.memindex_bytes() as u64),
-            human_bytes(self.budget_bytes() as u64),
-            human_bytes(self.decoded_block_bytes()),
-            human_bytes(self.decoded_chunk_bytes()),
-            human_bytes(self.decoded_ivf_bytes()),
+        let tables_json = common::log::json_array(&table_rows);
+        common::log_info!(
+            "reclaim plan: {} table(s) hold unsealed data, total={}; now {}",
+            stats.len(),
+            human_bytes(unsealed_bytes),
+            before;
+            tables = common::log::FieldValue::raw(&tables_json),
+            tables_total = stats.len() as u64,
+            tables_shown = table_rows.len() as u64,
+            unsealed_bytes = unsealed_bytes,
+            mapped_resident = resident_total,
+            mapped_extent = extent_total,
+            low_watermark = self.memory_low(),
+            vm_rss = before.vm_rss,
+            rss_anon = before.rss_anon,
+            rss_file = before.rss_file,
+            // The ledger's decomposition. Together they sum to `unsealed_bytes`;
+            // neither is a separate measurement of it.
+            row_buffer = self.row_buffer_bytes(),
+            index_tails = self.memindex_bytes() as u64,
+            decoded_blocks = self.decoded_block_bytes(),
+            decoded_chunks = self.decoded_chunk_bytes(),
+            decoded_ivf = self.decoded_ivf_bytes(),
+            // The allocator's own account. `allocator_retained` is the part
+            // freed by the engine and held for reuse; `allocator_unreturned` is
+            // `resident - allocated`, the whole gap between what is live and
+            // what the process pays for.
+            allocator_allocated = alloc.allocated,
+            allocator_resident = alloc.resident,
+            allocator_retained = alloc.retained,
+            allocator_unreturned = alloc.resident.saturating_sub(alloc.allocated),
         );
     }
 
@@ -417,6 +542,12 @@ impl Engine {
     /// process's watermarks and bounds the work by `want`. Including them here
     /// would make the dump path responsible for a lever it does not pull.
     pub(crate) fn unsealed_table_stats(&self) -> Vec<TableStat> {
+        // The mapping snapshot, taken **outside** the `tables` lock: it walks the
+        // mapping registry, and the catalog lookups below take their own locks.
+        // Holding `tables` through both would put three locks in a chain for a
+        // figure that is only ever reported.
+        let mapped_resident = storage::mapped::mapped_resident_by_table();
+        let mapped_extent = storage::mapped::mapped_extent_by_table();
         let tables = self.tables.lock().unwrap();
         tables
             .iter()
@@ -438,9 +569,27 @@ impl Engine {
                 } else {
                     entry.memindex_bytes
                 };
+                // The mapping registry keys by catalog table id (`tbl_<id>` in the
+                // data path), and the catalog answers from its in-memory table
+                // cache, so this is a hash lookup rather than a store read.
+                let table_id = self
+                    .storage
+                    .catalog
+                    .get_table_by_name(key)
+                    .ok()
+                    .flatten()
+                    .map(|meta| meta.id);
+                let resident = table_id
+                    .and_then(|id| mapped_resident.get(&id).copied())
+                    .unwrap_or(0);
+                let extent = table_id
+                    .and_then(|id| mapped_extent.get(&id).copied())
+                    .unwrap_or(0);
                 Some(TableStat {
                     key: key.clone(),
-                    unsealed: (entry.unsealed_bytes() + memindex) as u64,
+                    unsealed_bytes: (entry.unsealed_bytes() + memindex) as u64,
+                    mapped_resident: resident,
+                    mapped_extent: extent,
                     last_attempt_ts: entry.last_attempt_ts,
                     dump_failures: entry.dump_failures,
                 })
@@ -478,6 +627,11 @@ impl Engine {
         #[cfg(test)]
         let _probe = self.dump_probe_guard();
         let before = self.unsealed_live_of(key);
+        // How many indexes held a non-zero mark. A mark that clears is progress
+        // even when the byte ledger does not move (an index `CREATE INDEX`
+        // charged nothing), but only the **transition** counts: an index that
+        // was already empty goes from zero to zero and proves nothing.
+        let marks_before = self.nonzero_marks_of(key);
         // The process's resident split, taken so this table's dump can be
         // attributed: the round-level "before/after" in `reclaim result` is the
         // sum of many dumps and cannot say which one moved what.
@@ -497,12 +651,15 @@ impl Engine {
         // on the blocking pool: the whole call is `.await`-shaped, so an
         // unbounded fan-out over tables (see `dump_in_parallel`) costs futures
         // rather than workers.
-        match self.engine_handle() {
-            Some(engine) => {
-                let _ = engine
-                    .write_blocks_bounded_locked_async(key, bound_ts)
-                    .await;
-            }
+        // A failed block write is **not** progress, even when every index is
+        // already empty: `drained` would otherwise report success, reset the
+        // failure counter and bypass the backoff for a table whose rows are
+        // still buffered.
+        let wrote = match self.engine_handle() {
+            Some(engine) => engine
+                .write_blocks_bounded_locked_async(key, bound_ts)
+                .await
+                .is_ok(),
             // No self-handle (an engine not held in an `Arc`): no pool to hand
             // it to, and no way to build a `'static` job, so the write runs
             // here. It still needs the table's bottom gate - the contract of
@@ -511,9 +668,9 @@ impl Engine {
             None => {
                 let gate = self.bottom_gate(key);
                 let _turn = gate.lock().await;
-                let _ = self.write_blocks_bounded_locked(key, bound_ts);
+                self.write_blocks_bounded_locked(key, bound_ts).is_ok()
             }
-        }
+        };
         // Phase 2: seal every index tail, with no gate held.
         self.dump_every_table_index(Some(key)).await;
         // Only this table's charge, not a full reconciliation: a round of many
@@ -521,6 +678,46 @@ impl Engine {
         // that many times. The checkpoint's `recompute_memindex_total` stays the
         // safety net for drift.
         self.refresh_memindex_charge(key);
+        // **Reconcile every mark against what the index actually holds.**
+        //
+        // This cannot be left to the tail of `seal_index_tail` alone.
+        // `dump_index_transaction` returns early when the tail is already empty
+        // (`TailState::Empty` and nothing frozen/unpublished/uncovered), and
+        // that early return is *exactly* the case where the mark has to be
+        // cleared - so the one place that clears it is skipped. Measured on the
+        // M scenario: 133 tables' first dump was a no-op and their ~23.8 MiB
+        // residual stayed resident for the rest of the run, because their HNSW
+        // capacity dump had already emptied the graph on a path that does not
+        // reconcile.
+        //
+        // `drained` is "every index this table declares reported `Empty`",
+        // recomputed against the live tail. It is no longer part of the
+        // progress test (see below), but the reconciliation itself is: an
+        // index whose tail is empty but whose mark is still raised must have
+        // that mark cleared here, or the table stays a candidate for every
+        // later round. Measured on the M scenario: 133 tables' first dump was
+        // a no-op and their ~23.8 MiB residual stayed resident for the rest of
+        // the run, because their HNSW capacity dump had already emptied the
+        // graph on a path that does not reconcile.
+        let indexes = self
+            .storage
+            .catalog
+            .indexes_of_table(key)
+            .unwrap_or_default();
+        for im in &indexes {
+            self.sync_unsealed_mark(key, im);
+        }
+        // **The mark count is the progress `drained` cannot give.** An index
+        // that was *already* `Empty` reports `Empty` again, and a successful
+        // block write can still return without having moved a row (its
+        // "the files are already the newest copy" early return). Either alone
+        // proves nothing, and together they used to make an idle table look
+        // like a dump that worked: the failure counter reset and the backoff
+        // never armed, so a table whose rows were stuck was retried every tick.
+        // Only a mark that went from non-zero to zero, or a byte ledger that
+        // actually shrank, is progress.
+        let marks_after = self.nonzero_marks_of(key);
+        let marks_drained = marks_after < marks_before;
 
         // **No allocator trim here.** It is a synchronous walk of every arena,
         // and it belongs to the caller's serial tail rather than to each
@@ -529,15 +726,25 @@ impl Engine {
         // `checkpoint` each call `trim_allocator_async` once, after their dumps).
 
         let after = self.unsealed_live_of(key);
-        let released = after < before;
+        let bytes_released = after < before;
+        // Progress is **only** one of two observable changes: the byte ledger
+        // shrank, or a mark that was set is now clear **and** phase 1 wrote
+        // what it was handed. `drained` alone cannot join the test - an
+        // already-empty index reports `Empty` again and the block writer's
+        // "already newest" early return still counts as success, so the pair
+        // was true for a dump that did nothing at all. That let an idle table
+        // reset its failure counter every tick and never back off
+        // (`an_idle_dump_is_not_progress`), and a failing write on an
+        // already-empty table look healthy (`a_failed_block_write_...`).
+        let released = bytes_released || (marks_drained && wrote);
         // What this one table's dump actually did, in the same terms the plan
         // used: its own ledgers and the process's resident split. A dump that
         // reports `released` but leaves RSS unchanged is either the allocator
         // holding the arenas or the pages being page cache rather than heap -
         // and the split tells which, because only `Anon` is the allocator.
         let rss_after = crate::engine::state::process_rss_split();
-        eprintln!(
-            "info: reclaim dump: {key} unsealed {} -> {} (released={released}); \
+        common::log_info!(
+            "reclaim dump: {key} unsealed {} -> {} (released={released}); \
              RssAnon {} -> {} ({}), RssFile {} -> {}",
             human_bytes(before as u64),
             human_bytes(after as u64),
@@ -549,7 +756,15 @@ impl Engine {
                 format!("+{}", human_bytes(rss_after.rss_anon - rss_before.rss_anon))
             },
             human_bytes(rss_before.rss_file),
-            human_bytes(rss_after.rss_file),
+            human_bytes(rss_after.rss_file);
+            table = common::log::FieldValue::string(key),
+            unsealed_before = before as u64,
+            unsealed_after = after as u64,
+            released = released,
+            rss_anon_before = rss_before.rss_anon,
+            rss_anon_after = rss_after.rss_anon,
+            rss_file_before = rss_before.rss_file,
+            rss_file_after = rss_after.rss_file,
         );
         let still_unsealed = self.table_has_unsealed(key);
         if let Some(entry) = self.tables.lock().unwrap().get_mut(key) {
@@ -597,5 +812,21 @@ impl Engine {
             tables.get(key).map(|e| e.unsealed_bytes()).unwrap_or(0)
         };
         buffered + self.memindex_bytes_of(key)
+    }
+
+    /// [`Self::unsealed_live_of`] for a test that asserts the byte figure did
+    /// **not** move while the dump still counted as progress.
+    #[cfg(test)]
+    pub(crate) fn unsealed_live_of_for_test(&self, key: &str) -> usize {
+        self.unsealed_live_of(key)
+    }
+
+    /// The number of this table's non-zero index marks, read now.
+    fn nonzero_marks_of(&self, key: &str) -> usize {
+        let tables = self.tables.lock().unwrap();
+        tables
+            .get(key)
+            .map(|e| e.nonzero_unsealed_marks())
+            .unwrap_or(0)
     }
 }

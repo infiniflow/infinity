@@ -1138,7 +1138,7 @@ impl HnswIndex {
         if lsg.is_some() {
             // Loud, not silent: a caller that asked for scaling and got an
             // unscaled graph must not have to read the source to find out.
-            eprintln!(
+            common::log_warn!(
                 "[HNSW] build_type='lsg' is not implemented on this port; \
                  building an unscaled graph (the reference does the same)"
             );

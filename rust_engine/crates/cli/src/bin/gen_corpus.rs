@@ -32,12 +32,11 @@
 //! The output is the `{"id","title","text"}` JSONL that
 //! `infinity fulltext-bench <dir> insert <corpus> <batch>` reads.
 
-// This binary uses nothing but std, so it never references `common` - where the
-// workspace's global allocator is declared - and the linker drops that crate.
-// It declares the same allocator itself so every executable here allocates the
-// same way.
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+// No `#[global_allocator]` here: this is a one-shot corpus generator, not the
+// engine, and it uses nothing but std. It used to declare mimalloc to match the
+// engine's binaries, which stopped working once the allocator became a
+// dependency to link rather than a declaration in `common` - and linking one for
+// a tool that runs for a minute and exits buys nothing.
 
 use std::collections::HashMap;
 use std::fs::File;

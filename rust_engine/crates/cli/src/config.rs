@@ -29,7 +29,7 @@ use std::path::Path;
 /// default, the check in `Config::validate` and the accessor cannot disagree.
 pub const BUILD_VERSION: &str = "0.7.5";
 
-pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 10;
+pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 20;
 pub const DEFAULT_OPTIMIZE_INTERVAL_SECS: u64 = 30;
 pub const DEFAULT_CLEANUP_INTERVAL_SECS: u64 = 60;
 
@@ -106,6 +106,21 @@ pub enum LogLevel {
     Warning,
     Error,
     Critical,
+}
+
+/// The same levels as the logger's own enum, so the config's spelling and the
+/// filter agree by construction rather than by two `match`es being kept in sync.
+impl From<LogLevel> for common::log::Level {
+    fn from(level: LogLevel) -> common::log::Level {
+        match level {
+            LogLevel::Trace => common::log::Level::Trace,
+            LogLevel::Debug => common::log::Level::Debug,
+            LogLevel::Info => common::log::Level::Info,
+            LogLevel::Warning => common::log::Level::Warning,
+            LogLevel::Error => common::log::Level::Error,
+            LogLevel::Critical => common::log::Level::Critical,
+        }
+    }
 }
 
 /// C++: `StorageType`.
@@ -221,8 +236,8 @@ impl Default for Config {
             peer_send_timeout: 0,
             log_filename: "infinity.log".into(),
             log_dir: "/var/infinity/log".into(),
-            log_to_stdout: true,
-            log_file_max_size: 1024 * 1024 * 1024,
+            log_to_stdout: false,
+            log_file_max_size: 100 * 1024 * 1024,
             log_file_rotate_count: 8,
             log_level: LogLevel::Info,
             data_dir: "/var/infinity/data".into(),
@@ -582,6 +597,33 @@ impl Config {
     pub fn log_file_path(&self) -> String {
         format!("{}/{}", self.log_dir, self.log_filename)
     }
+    /// The logger settings this file describes.
+    ///
+    /// The file sink is omitted when `log_filename` is empty: that is the
+    /// reference's way of saying "console only", and creating a file named by an
+    /// empty path would fail at startup instead.
+    pub fn log_settings(&self) -> common::log::Settings {
+        let file = if self.log_filename.trim().is_empty() {
+            None
+        } else {
+            Some(common::log::FileSettings::new(
+                self.log_dir(),
+                self.log_file_name(),
+                self.log_file_max_size as u64,
+                self.log_file_rotate_count,
+            ))
+        };
+        // An empty filename means console-only, so the console sink is
+        // forced on there: `log_to_stdout` defaults to `false` (the reference's
+        // value for a file sink), and honouring it with no file would leave the
+        // logger with no sink at all - every record, including the converted
+        // startup diagnostics, silently discarded.
+        common::log::Settings {
+            level: self.log_level.into(),
+            to_console: self.log_to_stdout || file.is_none(),
+            file,
+        }
+    }
     pub fn log_to_stdout(&self) -> bool {
         self.log_to_stdout
     }
@@ -753,6 +795,13 @@ impl Config {
             ("log_dir", self.log_dir.clone()),
             ("log_filename", self.log_filename.clone()),
             ("log_to_stdout", self.log_to_stdout.to_string()),
+            // Both are read by the file sink; leaving them out of the start-up
+            // line made a rotation that never fired look like a missing setting.
+            ("log_file_max_size", bytes_human(self.log_file_max_size)),
+            (
+                "log_file_rotate_count",
+                self.log_file_rotate_count.to_string(),
+            ),
             (
                 "optimize_interval",
                 format!("{}s", self.optimize_index_interval()),
@@ -971,8 +1020,8 @@ mod tests {
         assert_eq!(config.log_file_name(), "infinity.log");
         assert_eq!(config.log_dir(), "/var/infinity/log");
         assert_eq!(config.log_file_path(), "/var/infinity/log/infinity.log");
-        assert!(config.log_to_stdout());
-        assert_eq!(config.log_file_max_size(), 1024 * 1024 * 1024);
+        assert!(!config.log_to_stdout());
+        assert_eq!(config.log_file_max_size(), 100 * 1024 * 1024);
         assert_eq!(config.log_file_rotate_count(), 8);
         assert_eq!(config.log_level(), LogLevel::Info);
         assert_eq!(config.data_dir(), "/var/infinity/data");
@@ -980,7 +1029,7 @@ mod tests {
         assert_eq!(config.storage_type(), StorageType::Local);
         assert_eq!(config.lru_num(), 7);
         assert_eq!(config.temp_dir(), "/var/infinity/tmp");
-        assert_eq!(config.checkpoint_interval(), 10);
+        assert_eq!(config.checkpoint_interval(), 20);
         assert_eq!(config.optimize_interval, 30);
         assert_eq!(config.cleanup_interval(), 60);
         assert_eq!(config.compact_interval(), 10);
@@ -1041,6 +1090,36 @@ mod tests {
         assert_eq!(buffer_size_for_memory(Some(100), Some(60)), 54);
         assert_eq!(buffer_size_for_memory(Some(60), Some(100)), 54);
         assert_eq!(buffer_size_for_memory(None, Some(60)), 54);
+    }
+
+    /// An empty filename must not leave the logger with **no sink**.
+    ///
+    /// `log_filename = ""` is how the reference says "console only", but
+    /// `log_to_stdout` defaults to `false` (the value for a file sink). Taking
+    /// the two at face value yields neither a file nor a console, and the
+    /// logger drops every record - including the startup diagnostics.
+    #[test]
+    fn an_empty_log_filename_still_logs_to_the_console() {
+        let config = Config {
+            log_filename: String::new(),
+            ..Config::default()
+        };
+        assert!(!config.log_to_stdout(), "the default is still file-only");
+        let settings = config.log_settings();
+        assert!(settings.file.is_none(), "no file sink for an empty name");
+        assert!(settings.to_console, "console-only needs the console sink");
+
+        // A configured filename keeps the documented file-only behaviour.
+        let config = Config {
+            log_filename: "infinity.log".to_string(),
+            ..Config::default()
+        };
+        let settings = config.log_settings();
+        assert!(settings.file.is_some());
+        assert!(
+            !settings.to_console,
+            "a file sink does not silently add a console sink"
+        );
     }
 
     /// C++: `ConfigTest.test2`.

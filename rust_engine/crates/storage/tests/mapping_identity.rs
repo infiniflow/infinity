@@ -399,10 +399,10 @@ fn a_mapping_is_charged_to_its_table() {
     let sum_a: u64 = held_a.chunks(4096).map(|c| u64::from(c[0])).sum();
     let sum_b: u64 = held_b.chunks(4096).map(|c| u64::from(c[0])).sum();
     assert!(sum_a + sum_b > 0);
-    assert_eq!(storage::mapped::mapped_bytes_of(7), 1 << 20);
-    assert_eq!(storage::mapped::mapped_bytes_of(8), 2 << 20);
+    assert_eq!(storage::mapped::mapped_resident_of(7), 1 << 20);
+    assert_eq!(storage::mapped::mapped_resident_of(8), 2 << 20);
     assert_eq!(
-        storage::mapped::mapped_bytes_of(9),
+        storage::mapped::mapped_resident_of(9),
         0,
         "a table with no mapping is charged nothing"
     );
@@ -442,7 +442,7 @@ fn a_shared_object_is_split_between_tables() {
     // Same inode, so one object and one VMA.
     let inode = inode_of(&object);
     assert_eq!(vm_as_for_inode(inode).len(), 1, "one object");
-    let by_table = storage::mapped::mapped_bytes_by_table();
+    let by_table = storage::mapped::mapped_resident_by_table();
     let resident = storage::page_size() as u64;
     assert_eq!(
         by_table.get(&11).copied(),
@@ -486,8 +486,8 @@ fn unmap_idle_of_a_table_leaves_the_other_alone() {
         .map(|(x, y)| u64::from(x[0]) + u64::from(y[0]))
         .sum();
     assert!(sum > 0);
-    assert!(storage::mapped::mapped_bytes_of(21) > 0);
-    assert!(storage::mapped::mapped_bytes_of(22) > 0);
+    assert!(storage::mapped::mapped_resident_of(21) > 0);
+    assert!(storage::mapped::mapped_resident_of(22) > 0);
     drop(held_a);
     drop(held_b);
 
@@ -506,8 +506,8 @@ fn unmap_idle_of_a_table_leaves_the_other_alone() {
     );
     // Released mappings are unmapped, so table 21 has nothing left while table
     // 22 still holds its page.
-    assert_eq!(storage::mapped::mapped_bytes_of(21), 0);
-    assert!(storage::mapped::mapped_bytes_of(22) > 0);
+    assert_eq!(storage::mapped::mapped_resident_of(21), 0);
+    assert!(storage::mapped::mapped_resident_of(22) > 0);
 }
 
 /// The reclaim plan log prints a resident split, and a split is only usable if

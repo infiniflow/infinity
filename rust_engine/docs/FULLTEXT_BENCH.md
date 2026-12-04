@@ -382,7 +382,7 @@ boolean 模式下短语仍按词拆成多个游标（权重取字段 boost）；
 **为什么是 nightly**：`std::arch` 的 intrinsics 早已 stable，但全是 `unsafe`，而这个
 crate 是 `#![deny(unsafe_code)]`（只对 mmap / FFI 逐点 `allow`）；`std::simd` 是安全
 API，但仍是 nightly-only。因此 `rust-toolchain.toml` 固定到
-`nightly-2026-10-29`（仍按日期 pin，保持「同一台机器/CI 用同一个编译器」）。
+`nightly-2026-12-01`（仍按日期 pin，保持「同一台机器/CI 用同一个编译器」）。
 
 **代码生成**（`rustc --emit asm` 核对，不是"看起来像 SIMD"）：`movdqu` / `psrld` /
 `pslld` / `por` / `pandn`。

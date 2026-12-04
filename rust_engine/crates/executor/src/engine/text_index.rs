@@ -1175,6 +1175,11 @@ impl TextTokenizer {
 /// every decision that can make an index empty prints the numbers it decided
 /// on. They are silent unless the variable is set - the write path runs them
 /// for every seal.
+///
+/// The records are written at `Info`, not `Debug`: this switch is the thing the
+/// operator asked for, so it must work at the default level. A `Debug` record
+/// under the guard would make `INF_FT_TRACE=1` print nothing unless
+/// `log_level = "debug"` was also set, which is not what the variable means.
 pub(crate) fn ft_trace_enabled(what: &str) -> bool {
     match std::env::var("INF_FT_TRACE") {
         Ok(v) if v.is_empty() || v == "0" => false,
@@ -1758,9 +1763,12 @@ impl TextIndex {
                     && !storage::definition::format::is_merged_fulltext_base_name(&chunk.base_name)
             }) {
                 if ft_trace_enabled(&self.dir) {
-                    eprintln!(
+                    common::log_info!(
                         "[FT] {} drops chunk {} (rows {}..{}): a merged chunk covers it",
-                        self.dir, chunk.base_name, chunk.base_row_id, chunk.row_count
+                        self.dir,
+                        chunk.base_name,
+                        chunk.base_row_id,
+                        chunk.row_count
                     );
                 }
                 continue;
@@ -1775,9 +1783,11 @@ impl TextIndex {
                 storage::invertedindex::format::OPTION_FLAG_ALL,
             ) else {
                 if ft_trace_enabled(&self.dir) {
-                    eprintln!(
+                    common::log_warn!(
                         "[FT] {} catalog chunk {} in {} could not be opened",
-                        self.dir, chunk.base_name, chunk.dir
+                        self.dir,
+                        chunk.base_name,
+                        chunk.dir
                     );
                 }
                 broken = true;
@@ -1816,7 +1826,7 @@ impl TextIndex {
         }
         if broken {
             if ft_trace_enabled(&self.dir) {
-                eprintln!(
+                common::log_warn!(
                     "[FT] {} rebuild: a catalog chunk could not be read",
                     self.dir
                 );

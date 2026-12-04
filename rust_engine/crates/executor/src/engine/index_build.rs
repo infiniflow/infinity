@@ -241,7 +241,7 @@ impl Engine {
                 }
             }
             if profile {
-                eprintln!(
+                common::log_info!(
                     "rebuild index {} ({}) on {}: {:?}",
                     im.name,
                     im.index_type,
@@ -639,8 +639,8 @@ impl Engine {
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    eprintln!(
-                        "info: mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
+                    common::log_info!(
+                        "mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
                         meta.name
                     );
                 }
@@ -709,8 +709,8 @@ impl Engine {
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    eprintln!(
-                        "info: mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
+                    common::log_info!(
+                        "mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
                         meta.name
                     );
                 }
@@ -740,8 +740,8 @@ impl Engine {
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    eprintln!(
-                        "info: mem index recovery: {table}.{} (FULLTEXT) mounted and re-tokenised \
+                    common::log_info!(
+                        "mem index recovery: {table}.{} (FULLTEXT) mounted and re-tokenised \
                          its gap in {elapsed} ms",
                         meta.name
                     );
@@ -824,8 +824,8 @@ impl Engine {
                     // The same shape as SPANN's warning: without a decodable
                     // vector there is nothing to insert, and the rows stay
                     // outside the graph where every query scans them exactly.
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (HNSW) column {} is not stored \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (HNSW) column {} is not stored \
                          as a decodable vector; the {} uncovered row(s) wait for a rebuild",
                         meta.name,
                         meta.column,
@@ -890,8 +890,8 @@ impl Engine {
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    eprintln!(
-                        "info: mem index recovery: {table}.{} (HNSW) filled {filled} uncovered \
+                    common::log_info!(
+                        "mem index recovery: {table}.{} (HNSW) filled {filled} uncovered \
                          row(s) in {elapsed} ms",
                         meta.name
                     );
@@ -956,8 +956,8 @@ impl Engine {
                     walked.entry(table.clone()).or_default().1 += 1;
                     let elapsed = index_started.elapsed().as_millis();
                     if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                        eprintln!(
-                            "info: mem index recovery: {table}.{} (IVF) filled {recovered_rows} \
+                        common::log_info!(
+                            "mem index recovery: {table}.{} (IVF) filled {recovered_rows} \
                              uncovered row(s) in {elapsed} ms",
                             meta.name
                         );
@@ -967,8 +967,8 @@ impl Engine {
                     // cover. Saying so is the difference between "recovered" and
                     // "the tail is empty and every query scans these rows" - the
                     // same reason SPANN's three ways out are warnings.
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (IVF) read no vector for the {} \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (IVF) read no vector for the {} \
                          uncovered row(s); they stay outside the index and are scanned exactly \
                          per query",
                         meta.name,
@@ -995,8 +995,8 @@ impl Engine {
                 // had recovered when it had not.
                 let dims = self.spann_dims_of(&table, &meta.column);
                 if dims == 0 {
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (SPANN) cannot read column {} \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (SPANN) cannot read column {} \
                          as a vector of known width; the {} uncovered row(s) stay outside the \
                          index and are scanned exactly per query",
                         meta.name,
@@ -1010,8 +1010,8 @@ impl Engine {
                     continue;
                 }
                 let Ok(opts) = crate::spann_mem::options_from(&meta.options) else {
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (SPANN) has options this build \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (SPANN) has options this build \
                          cannot parse; the {} uncovered row(s) stay outside the index and are \
                          scanned exactly per query",
                         meta.name,
@@ -1027,8 +1027,8 @@ impl Engine {
                     // A column the block layout cannot decode as a vector keeps
                     // the rebuild route; adding it to the tail would need the
                     // text parser here, and SPANN only ever reads embeddings.
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (SPANN) column {} is not stored \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (SPANN) column {} is not stored \
                          as a decodable vector; the {} uncovered row(s) wait for a rebuild",
                         meta.name,
                         meta.column,
@@ -1061,8 +1061,8 @@ impl Engine {
                     },
                 )?;
                 if recovered.is_empty() {
-                    eprintln!(
-                        "warning: mem index recovery: {table}.{} (SPANN) read no vector for the \
+                    common::log_warn!(
+                        "mem index recovery: {table}.{} (SPANN) read no vector for the \
                          {} uncovered row(s); they stay outside the index and are scanned \
                          exactly per query",
                         meta.name,
@@ -1095,8 +1095,8 @@ impl Engine {
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    eprintln!(
-                        "info: mem index recovery: {table}.{} (SPANN) filled {held} uncovered \
+                    common::log_info!(
+                        "mem index recovery: {table}.{} (SPANN) filled {held} uncovered \
                          row(s) in {elapsed} ms",
                         meta.name
                     );
@@ -1104,8 +1104,8 @@ impl Engine {
             }
         }
         if mounted > 0 {
-            eprintln!(
-                "info: mem index recovery: {mounted} index(es), {filled_rows} uncovered row(s) \
+            common::log_info!(
+                "mem index recovery: {mounted} index(es), {filled_rows} uncovered row(s) \
                  filled, {:?} in this walk",
                 started.elapsed()
             );
@@ -1166,7 +1166,7 @@ impl Engine {
                     if path.exists() {
                         return true;
                     }
-                    eprintln!(
+                    common::log_debug!(
                         "recover: {qualified} index {index_id} segment {segment} chunk \
                          {chunk_id} has a record but no file; treating it as a gap"
                     );
@@ -2107,6 +2107,26 @@ impl Engine {
     /// entry. Otherwise the tail is sealed **inside** the transaction, so the
     /// chunk it writes carries this statement's ts, exactly like the
     /// reference's `DumpMemIndexTxnStore`.
+    /// Claims the right to open a `DumpMemIndex` transaction for one index.
+    ///
+    /// `None` when another dump already holds it. The claim is released when the
+    /// guard drops, so an early return or a failure cannot leave an index
+    /// permanently un-dumpable.
+    pub(crate) fn claim_dump_slot(&self, version: &DumpVersion) -> Option<DumpSlotGuard<'_>> {
+        // Keyed by the **qualified name**: table ids are per database, so an id
+        // pair shared by `default_db.t` and `db2.t` would make one database's
+        // dump block the other's.
+        let key = (version.table.name.clone(), version.index.id);
+        let mut inflight = self.storage.dumps_in_flight.lock().unwrap();
+        if !inflight.insert(key.clone()) {
+            return None;
+        }
+        Some(DumpSlotGuard {
+            storage: &self.storage,
+            key,
+        })
+    }
+
     pub async fn dump_index_transaction(&self, table: &str, index: &str) -> Result<()> {
         let version = self.dump_version(table, index)?;
         let table = self.qualified_table(table);
@@ -2126,6 +2146,22 @@ impl Engine {
         if self.has_staging_import(&table) {
             return Ok(());
         }
+        // **One `DumpMemIndex` per index at a time.**
+        //
+        // A second one is a `NoRetry` conflict in the matrix - the reference
+        // calls the pair `UnrecoverableError("There should be no concurrent dump
+        // txns.")` - so a background sweep that overlaps a client's `DumpIndex`
+        // fails the client's statement. The registration is a claim, not a wait:
+        // waiting would close the `dump_gate -> flush_lock -> bottom gate` cycle
+        // against a capacity dump's `bottom gate -> dump_gate`, which is why this
+        // is a set and not another mutex.
+        //
+        // A skipped dump costs nothing: the tail stays in memory, readers merge
+        // it, and the holder (or the next round) writes the same rows.
+        let _inflight = match self.claim_dump_slot(&version) {
+            Some(guard) => guard,
+            None => return Ok(()),
+        };
         // The reference skips a dump when the memory index has nothing new
         // ("skipped dumping MemIndex … since it doesn't exist"). Three states
         // count as "something new": a non-empty memory tail; a chunk file the
@@ -2670,12 +2706,20 @@ impl Engine {
         self.sync_unsealed_mark(&table, meta);
     }
 
-    /// Sets one index's unsealed mark to what the index actually holds.
+    /// Sets one index's unsealed mark to what the index actually holds, and
+    /// returns what the probe saw.
     ///
     /// Called from the dump path only (after a seal), where the index's own
     /// locks are already part of the operation; the per-tick candidate scan
-    /// never calls this.
-    pub(crate) fn sync_unsealed_mark(&self, table: &str, meta: &IndexMeta) {
+    /// never calls this. `dump_table` calls it once per index as well, because
+    /// `dump_index_transaction` skips its seal when the tail is already empty -
+    /// and that skip is the case where the mark most needs clearing.
+    ///
+    /// The return value is what lets a caller tell "this index really is empty
+    /// now" (`Empty`) from "the probe could not look" (`Unknown`). A caller
+    /// that treats the two alike would stop retrying a tail a query was merely
+    /// holding.
+    pub(crate) fn sync_unsealed_mark(&self, table: &str, meta: &IndexMeta) -> TailState {
         let holds = self.index_has_memory_tail(table, meta);
         let key = self.table_key(table);
         if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
@@ -2701,6 +2745,7 @@ impl Engine {
                 TailState::Unknown => {}
             }
         }
+        holds
     }
 
     /// Drops one multi-vector index's cached instance so the next query
@@ -2750,14 +2795,25 @@ impl Engine {
         let key = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
         if let Some(e) = tables.get_mut(&key) {
+            // Which segments this index held **before** the retain below drops
+            // the ones that reached a chunk. The charge is per index, so it may
+            // only go to zero once every segment that had rows is in a chunk -
+            // and after the retain the sealed ones are gone, so asking then
+            // would always answer "none left" and zero the charge while an
+            // unsealed graph still holds rows.
+            let held: Vec<u32> = e
+                .hnsw_mem
+                .keys()
+                .filter(|(id, _)| *id == index_id)
+                .map(|(_, seg)| *seg)
+                .collect();
+            let all_sealed = sealed.is_some_and(|done| held.iter().all(|seg| done.contains(seg)));
             e.hnsw_mem.retain(|(id, seg), _| {
                 *id != index_id || sealed.is_some_and(|done| !done.contains(seg))
             });
-            // The charge covers the index, so it may only zero once no graph of
-            // this index is left - which is the case whenever the dump sealed
-            // every segment that held rows.
-            let emptied = !e.hnsw_mem.keys().any(|(id, _)| *id == index_id);
-            if emptied || sealed.is_none() {
+            // `sealed == None` means the caller rewrote every segment, so the
+            // whole index is covered by construction.
+            if all_sealed || sealed.is_none() {
                 e.index_pending_bytes.insert(index_id, 0);
             }
             e.hnsw_topup = true;
@@ -3564,7 +3620,31 @@ impl Engine {
     /// deliberately not counted (they are whole-column objects whose `seal`
     /// only clears `tail`, so counting them would keep the engine over the
     /// limit forever).
+    /// [`Self::memindex_bytes_of`], or `None` when an index lock is held by
+    /// someone else and the figure would be an under-count.
+    ///
+    /// The probes below are `try_lock` / `try_read` (they must not block: a scan
+    /// holds one of these guards while it waits for `tables`). A failed probe
+    /// used to contribute **0**, which is not "empty" but "unknown" - and
+    /// `refresh_memindex_charge` wrote that 0 into the table's charge and
+    /// subtracted the whole difference from the engine-wide total, so a single
+    /// contended read under-counted `index_tails` permanently.
+    pub(crate) fn memindex_bytes_probe(&self, tkey: &str) -> Option<usize> {
+        self.memindex_bytes_inner(tkey, false)
+    }
+
+    /// Bytes one table's in-memory index forms hold right now, with an
+    /// unreadable index counted as zero.
+    ///
+    /// Use [`Self::memindex_bytes_probe`] when the figure feeds a running total:
+    /// this one cannot tell "no rows" from "could not look".
     pub(crate) fn memindex_bytes_of(&self, tkey: &str) -> usize {
+        self.memindex_bytes_inner(tkey, true).unwrap_or(0)
+    }
+
+    /// `strict == false` returns `None` as soon as a probe cannot look;
+    /// `strict == true` counts it as zero.
+    fn memindex_bytes_inner(&self, tkey: &str, tolerant: bool) -> Option<usize> {
         // The `Arc`s are cloned out of `tables` before any index is locked: a
         // scan holds one of these read guards while it fetches rows, and that
         // fetch needs `tables`, so locking an index under `tables` closes the
@@ -3572,7 +3652,7 @@ impl Engine {
         let (text, sparse, mv, hnsw, charged) = {
             let tables = self.tables.lock().unwrap();
             let Some(e) = tables.get(tkey) else {
-                return 0;
+                return Some(0);
             };
             // The graphs are locked *after* `tables` is dropped: a scan holds one of
             // them while it waits for `tables` (`Engine::text_index_for`).
@@ -3641,39 +3721,35 @@ impl Engine {
             // graph's own size. Neither is complete - a `CREATE INDEX` build charges
             // nothing, and a seal shrinks the graph without the charge following - so
             // the larger is the honest figure. Adding them double counts.
-            let size = graph.try_lock().map(|g| g.mem_usage()).unwrap_or(0);
+            let size = match graph.try_lock() {
+                Ok(g) => g.mem_usage(),
+                Err(_) if tolerant => 0,
+                Err(_) => return None,
+            };
             total += charge.max(size);
         }
         for idx in text {
-            if let Ok(g) = idx.try_read() {
-                total += g.mem.mem_used();
+            match idx.try_read() {
+                Ok(g) => total += g.mem.mem_used(),
+                Err(_) if tolerant => {}
+                Err(_) => return None,
             }
         }
         for idx in sparse {
-            if let Ok(g) = idx.read() {
-                total += g.tail_bytes;
+            match idx.read() {
+                Ok(g) => total += g.tail_bytes,
+                Err(_) if tolerant => {}
+                Err(_) => return None,
             }
         }
         for idx in mv {
-            if let Ok(g) = idx.read() {
-                total += g.tail_bytes;
+            match idx.read() {
+                Ok(g) => total += g.tail_bytes,
+                Err(_) if tolerant => {}
+                Err(_) => return None,
             }
         }
-        total + charged
-    }
-
-    /// The engine-wide figure the quota compares against: the in-memory indexes
-    /// **plus** the rows still in the append buffers.
-    ///
-    /// [`Self::memindex_bytes`] stays the index total - it is what the dumps
-    /// report and what the existing accounting checks expect - and the rows are
-    /// added here, where the budget is decided.
-    pub(crate) fn budget_bytes(&self) -> usize {
-        let unsealed: usize = {
-            let tables = self.tables.lock().unwrap();
-            tables.values().map(|entry| entry.unsealed_bytes()).sum()
-        };
-        self.memindex_bytes() + unsealed
+        Some(total + charged)
     }
 
     /// Moves the process-wide total by `table`'s change and remembers the new
@@ -3681,7 +3757,13 @@ impl Engine {
     /// table's memory indexes.
     pub(crate) fn refresh_memindex_charge(&self, table: &str) {
         let tkey = self.table_key(table);
-        let now = self.memindex_bytes_of(&tkey);
+        // A probe that could not look returns `None`, and this must **not** fold
+        // that into the total: it used to arrive as 0, which subtracted the
+        // table's whole charge and left `index_tails` under-counted for the rest
+        // of the process. The cached charge stays until a probe can read it.
+        let Some(now) = self.memindex_bytes_probe(&tkey) else {
+            return;
+        };
         let prev = {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey).or_default();
@@ -3709,13 +3791,27 @@ impl Engine {
         let keys: Vec<String> = self.tables.lock().unwrap().keys().cloned().collect();
         let mut total = 0usize;
         for key in keys {
-            let now = self.memindex_bytes_of(&key);
-            {
-                let mut tables = self.tables.lock().unwrap();
-                if let Some(entry) = tables.get_mut(&key) {
-                    entry.memindex_bytes = now;
+            // Probe **before** taking `tables`: the probe locks it itself, and a
+            // `std::sync::Mutex` is not re-entrant.
+            //
+            // A table whose index is locked right now keeps its previous charge
+            // rather than a zero: the sweep must not read "busy" as "empty".
+            let now = match self.memindex_bytes_probe(&key) {
+                Some(now) => {
+                    let mut tables = self.tables.lock().unwrap();
+                    if let Some(entry) = tables.get_mut(&key) {
+                        entry.memindex_bytes = now;
+                    }
+                    now
                 }
-            }
+                None => self
+                    .tables
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map(|e| e.memindex_bytes)
+                    .unwrap_or(0),
+            };
             total += now;
         }
         self.context
@@ -3738,13 +3834,11 @@ impl Engine {
         }
     }
 
-    /// The engine-wide total: one atomic load. It is what the quota compares
-    /// against, and it never takes the table lock or an index lock.
     /// Bytes the append buffers hold across every table.
     ///
-    /// The row half of the unsealed ledger (`budget_bytes` adds the index tails
-    /// to it). Reported separately so a reclaim plan can say which of the two
-    /// it is looking at: a dump moves both, but only the buffers hold decoded
+    /// The row half of the unsealed ledger - `memindex_bytes` is the other half,
+    /// and a reclaim plan reports both so it can say which of the two it is
+    /// looking at: a dump moves both, but only the buffers hold decoded
     /// `Value`s, which is the expensive shape.
     pub(crate) fn row_buffer_bytes(&self) -> u64 {
         let tables = self.tables.lock().unwrap();
@@ -3802,6 +3896,8 @@ impl Engine {
             .sum()
     }
 
+    /// The engine-wide index-tail total: one atomic load. It is what the quota
+    /// compares against, and it never takes the table lock or an index lock.
     pub(crate) fn memindex_bytes(&self) -> usize {
         self.context
             .memindex_total
@@ -4056,7 +4152,7 @@ impl Engine {
                 continue;
             }
             if let Err(error) = self.merge_secondary_chunks_of(&im.table, &im.column, im.id) {
-                eprintln!(
+                common::log_error!(
                     "optimize: merging the secondary chunks of {} failed: {error}",
                     im.column
                 );
@@ -4157,7 +4253,7 @@ impl Engine {
                 // records it; re-deriving the list from the directory then
                 // retires every name whose file no longer exists, which is what
                 // leaves the segment consistent again.
-                eprintln!(
+                common::log_error!(
                     "[idx] merge {table} idx {index_id} seg {segment}: a source chunk could not \
                      be read ({}), retiring the record",
                     missing.display()
@@ -4253,7 +4349,7 @@ impl Engine {
                 .replace_segment_chunks(&set, index_id, segment, std::slice::from_ref(&record))
                 .is_err()
             {
-                eprintln!(
+                common::log_error!(
                     "[idx] merge {table} idx {index_id} seg {segment}: catalog replace failed"
                 );
                 continue;
@@ -6673,5 +6769,21 @@ fn analyzer_family(name: &str) -> Option<String> {
         | Ok(analyzer::AnalyzerName::Whitespace { .. })
         | Err(_) => None,
         Ok(_) => Some(name.to_string()),
+    }
+}
+
+/// Releases a `dumps_in_flight` claim when the dump ends, however it ends.
+pub(crate) struct DumpSlotGuard<'a> {
+    storage: &'a crate::engine::state::Storage,
+    key: (String, u64),
+}
+
+impl Drop for DumpSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.storage
+            .dumps_in_flight
+            .lock()
+            .unwrap()
+            .remove(&self.key);
     }
 }

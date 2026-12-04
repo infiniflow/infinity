@@ -5002,7 +5002,6 @@ pub(crate) struct SparseIndex {
     pub(crate) store: CatalogSparseStore,
     /// This index's chunk root, `idx_{index_id}`, when the catalog knows one.
     pub(crate) chunk_root: Option<PathBuf>,
-    pub(crate) dir: PathBuf,
     /// The term space declared by the column type (`SPARSE(elem,index,bound)`),
     /// or 0 when the column declares no bound. The reference sizes the BMP
     /// inverted table by the declared bound (`BMPAlg` is constructed with the
@@ -5098,7 +5097,6 @@ pub(crate) fn parse_bmp_search_options(
 
 impl SparseIndex {
     pub(crate) fn new(
-        dir: PathBuf,
         width: storage::bmp::IdxWidth,
         store: CatalogSparseStore,
         block_size: usize,
@@ -5110,7 +5108,6 @@ impl SparseIndex {
             block_size,
             store,
             chunk_root: None,
-            dir,
             terms: 0,
             tail: Default::default(),
             sealed: Vec::new(),
@@ -5388,6 +5385,28 @@ pub struct Storage {
     /// (measured: 260 rows became 320 documents). One table covers both: an
     /// index id names one index, so it is only ever one of the two kinds.
     pub(crate) derived_dump_locks: DerivedDumpGates,
+    /// The `(qualified table name, index id)` pairs a `DumpMemIndex`
+    /// transaction is in flight for.
+    ///
+    /// The **name**, not the table id: ids are allocated per database, so the
+    /// first table of `default_db` and of `db2` share id `0`, and an id pair
+    /// would let a dump of one database's index block an unrelated index in the
+    /// other.
+    ///
+    /// A **second** `DumpMemIndex` on one index is a `NoRetry` conflict in the
+    /// matrix (the reference calls it `UnrecoverableError("There should be no
+    /// concurrent dump txns.")`), so a background sweep overlapping a client's
+    /// `DumpIndex` fails the client's statement. `claim_seal` keeps the two from
+    /// taking the same rows, but it does not order the transactions.
+    ///
+    /// A plain set rather than another `tokio::sync::Mutex`, because a dump must
+    /// not *wait*: a blocking acquire closes the cycle `dump_gate` ->
+    /// `flush_lock` -> bottom gate, against a capacity dump's bottom gate ->
+    /// `dump_gate` (that attempt deadlocked and was reverted). Membership is
+    /// tested and inserted under one short `std::sync::Mutex` that is never held
+    /// across an await, and a dump that finds the pair taken skips: its rows
+    /// stay in memory, readers merge the tail, and the next round writes them.
+    pub(crate) dumps_in_flight: Mutex<std::collections::HashSet<(String, u64)>>,
     /// The lifecycle mode (`Storage::current_storage_mode_`).
     pub(crate) mode: Mutex<StorageMode>,
 }
@@ -5822,6 +5841,19 @@ impl TableEntry {
         self.unsealed_marks
             .values()
             .all(|mark| mark.load(std::sync::atomic::Ordering::Relaxed) == 0)
+    }
+
+    /// How many marks are non-zero right now.
+    ///
+    /// The reclaim pass reads this before and after a dump: a mark that went
+    /// from non-zero to zero is the one progress signal an **empty** index can
+    /// still give, since its byte ledger was already zero. A count, not a bool,
+    /// because two indexes may drain in one dump and only one before it.
+    pub(crate) fn nonzero_unsealed_marks(&self) -> usize {
+        self.unsealed_marks
+            .values()
+            .filter(|mark| mark.load(std::sync::atomic::Ordering::Relaxed) != 0)
+            .count()
     }
 
     /// The mark for `index_id`, created on first use so a write hook never has
@@ -11521,7 +11553,7 @@ impl BgTask for CleanupTask {
         Box::pin(async move {
             if let Some(engine) = self.engine.upgrade() {
                 if let Err(error) = engine.cleanup().await {
-                    eprintln!("background cleanup failed: {error}");
+                    common::log_error!("background cleanup failed: {error}");
                 }
             }
         })
@@ -11537,7 +11569,7 @@ impl BgTask for OptimizeTask {
         Box::pin(async move {
             if let Some(engine) = self.engine.upgrade() {
                 if let Err(error) = engine.optimize_indexes_async().await {
-                    eprintln!("background optimize failed: {error}");
+                    common::log_error!("background optimize failed: {error}");
                 }
             }
         })
@@ -11573,7 +11605,7 @@ impl BgTask for SpannRebuildTask {
             drop(guard);
             match joined {
                 Ok(()) => {}
-                Err(error) => eprintln!("background spann rebuild failed: {error}"),
+                Err(error) => common::log_error!("background spann rebuild failed: {error}"),
             }
         })
     }

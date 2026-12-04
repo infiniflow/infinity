@@ -1716,42 +1716,31 @@ impl Engine {
                     .into_iter()
                     .map(|t| t.name)
                     .collect();
-                let catalog_only = self.storage.catalog.is_catalog_only();
-                let dropped = self
-                    .ddl_commit_typed(
-                        TxnOp::DropDatabase { db: name.clone() },
-                        || {
-                            let existed = self.storage.catalog.drop_database(name, *if_exists)?;
-                            if existed || *if_exists {
-                                for t in &held {
-                                    if catalog_only {
-                                        // `DROP DATABASE` is a marker; its
-                                        // tables go with it in `Cleanup`
-                                        // (`NewCatalog::CleanDB`), so the
-                                        // in-memory registry is all this
-                                        // branch has to forget - and that
-                                        // happens after the commit, below.
-                                    } else {
-                                        self.drop_table_all(t)?;
-                                    }
-                                }
-                            }
-                            Ok(existed)
-                        },
-                        |_batch| drop_db_cmd,
-                    )
-                    .await?;
-                // The registry cleanup is a table-map write, so it is done
-                // here: the capture callback above is synchronous and runs on a
-                // runtime worker, where neither `.await` nor `blocking_lock()`
-                // is available.
-                if catalog_only && dropped {
-                    let keys: Vec<String> = held.iter().map(|t| self.table_key(t)).collect();
-                    let mut tables = self.tables.lock().unwrap();
-                    for key in keys {
-                        tables.remove(&key);
-                    }
-                }
+                // The registry cleanup runs **inside** the DDL commit, under
+                // its lock, once the commit is applied: doing it after the call
+                // returned would run with no lock, so a `db2` and `db2.t`
+                // re-created in that window (plus a write that registered the
+                // new table) could have their entry removed by this statement.
+                let self_tables = &self.tables;
+                let keys: Vec<String> = held.iter().map(|t| self.table_key(t)).collect();
+                self.ddl_commit_typed_then(
+                    TxnOp::DropDatabase { db: name.clone() },
+                    // `DROP DATABASE` is a marker; its tables go with it in
+                    // `Cleanup` (`NewCatalog::CleanDB`), so the catalog write
+                    // is all this branch has to make.
+                    || self.storage.catalog.drop_database(name, *if_exists),
+                    |_batch| drop_db_cmd,
+                    move |dropped: &bool| {
+                        if !*dropped {
+                            return;
+                        }
+                        let mut tables = self_tables.lock().unwrap();
+                        for key in &keys {
+                            tables.remove(key);
+                        }
+                    },
+                )
+                .await?;
                 Ok(QueryResult::DroppedDatabase { name: name.clone() })
             }
             Statement::Show { text } => {

@@ -6,16 +6,28 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
-# The global allocator lives here because `#[global_allocator]` may be declared
-# only once per program, while every executable and every unit-test binary needs
-# it. `common` is the one crate the whole workspace depends on, so declaring it
-# here covers `infinity`, the helpers under `src/bin/`, the examples and
-# `cargo test` alike - no per-target boilerplate, and no link-time conflict when
-# a binary happens to reach two crates that both wanted it.
-mimalloc.workspace = true
+# The allocator used to live here, because `#[global_allocator]` may be declared
+# once per program and `common` is the one crate everything depends on. It moved
+# to `alloc-mimalloc` / `alloc-jemalloc`: a cargo feature cannot be turned off by
+# a downstream crate, so "one crate depends on `common` with mimalloc, another
+# without" was not expressible. See `crates/alloc-mimalloc/src/lib.rs`.
 # The tombstone / filter bitmaps: the reference's `Bitmask` is a CRoaring
 # bitmap (`roaring_bitmap.cppm`), and every read path builds one per statement.
 roaring.workspace = true
+# The log timestamp. The reference uses spdlog's `%Y-%m-%d %H:%M:%S.%e`, which
+# is a local-time wall clock; `chrono` is what renders the same instant for both
+# the text and the RFC 3339 (json) formats. `std`'s `SystemTime` has no calendar
+# conversion and no timezone offset.
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+
+[dev-dependencies]
+# The unit-test binary needs an allocator too, and it is the same one the
+# shipped binaries use: a test that measured allocation behaviour under glibc
+# would be measuring something the engine never does. `common` does not depend
+# on `alloc-mimalloc` in the normal graph - that would put the allocator into
+# every library crate - so it is a dev-dependency, which only the test target
+# links.
+alloc-mimalloc.workspace = true
 
 [lints]
 workspace = true

@@ -12,6 +12,7 @@ name = "infinity_embedded"
 crate-type = ["cdylib", "staticlib", "rlib"]
 
 [dependencies]
+common.workspace = true
 executor.workspace = true
 server.workspace = true
 tokio.workspace = true

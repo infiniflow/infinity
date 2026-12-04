@@ -1283,75 +1283,6 @@ impl Catalog {
         self.write_layout_with_ts(&recorder, ts_source, dbs, tables, indexes, segments)?;
         Ok(recorder.into_items())
     }
-
-    /// Materializes a **C++-layout** catalog (as written by
-    /// [`Catalog::write_layout`], or by the C++ engine itself) into this
-    /// native catalog, so the engine can open a directory the C++ engine wrote
-    /// (§2.6.1 item 4, the read direction).
-    ///
-    /// Databases, tables, columns (with declared type text, comments, defaults
-    /// for the scalar cases and NOT NULL) and index records are imported;
-    /// returns how many tables were created. A table that already exists under
-    /// the same name is skipped.
-    pub fn import_layout(&self, store: &dyn MetaStore) -> Result<usize> {
-        // This writes table records directly, so it must not read through (or
-        // leave behind) a cached record.
-        let _ddl = self.begin_ddl();
-        let tables = read_layout(store)?;
-        let mut imported = 0usize;
-        for t in &tables {
-            let qualified = format!("{}.{}", t.db_name, t.table_name);
-            if self.get_table_by_name(&qualified)?.is_some() {
-                continue;
-            }
-            self.create_database(&t.db_name, true)?;
-            let columns: Vec<String> = t.columns.iter().map(|c| c.column_name.clone()).collect();
-            let types: Vec<String> = t
-                .columns
-                .iter()
-                .map(|c| type_text_of(&c.column_type).unwrap_or_default())
-                .collect();
-            let comments: Vec<Option<String>> =
-                t.columns.iter().map(|c| c.column_comment.clone()).collect();
-            let defaults: Vec<Option<String>> = t
-                .columns
-                .iter()
-                .map(|c| c.default.as_ref().and_then(default_text_of))
-                .collect();
-            let not_nulls: Vec<bool> = t.columns.iter().map(is_not_null).collect();
-            self.create_table_typed(
-                &qualified, &columns, &defaults, &not_nulls, &types, &comments,
-            )?;
-            imported += 1;
-        }
-        // Index records, resolved against the tables just imported.
-        let table_by_id: std::collections::HashMap<(String, String), String> = tables
-            .iter()
-            .map(|t| {
-                (
-                    (t.db_id.to_string(), t.table_id.to_string()),
-                    format!("{}.{}", t.db_name, t.table_name),
-                )
-            })
-            .collect();
-        for def in read_indexes(store)? {
-            let Some(meta) = index_meta_of_with_map(&def, &table_by_id, &tables) else {
-                continue;
-            };
-            // Keep the reference's id: it names the index's directory
-            // (`idx_{id}/seg_0/`) and its records, so a renumbered index
-            // would have its chunk mirror read as another index's.
-            self.create_index_typed_with_id(
-                &meta.name,
-                &meta.table,
-                &meta.column,
-                &meta.index_type,
-                &meta.options,
-                meta.id,
-            )?;
-        }
-        Ok(imported)
-    }
 }
 
 /// The column records of one table (`tbl|col|{db_id}|{table_id}|…|{ts}`),
@@ -3976,17 +3907,6 @@ mod tests {
         let metas = read_tables_as_meta(store.as_ref()).unwrap();
         assert_eq!(metas[0].types[1], "SPARSE(float,int16,30000)");
         assert_eq!(metas[0].sparse_stores[1], Some(crate::SparseStore::Sorted));
-
-        // Importing the layout into a fresh native catalog keeps the hint.
-        let dst = tempfile::tempdir().unwrap();
-        let imported = Catalog::open(dst.path()).unwrap();
-        imported.import_layout(store.as_ref()).unwrap();
-        let meta = imported
-            .get_table_by_name("default_db.sp")
-            .unwrap()
-            .unwrap();
-        assert_eq!(meta.types[1], "SPARSE(float,int16,30000)");
-        assert_eq!(meta.sparse_stores[1], Some(crate::SparseStore::Sorted));
     }
 
     #[test]
@@ -4239,105 +4159,24 @@ mod tests {
         }
     }
 
-    #[test]
-    fn import_cpp_layout_rebuilds_a_native_catalog() {
-        // Write a catalog into the C++ key space (as the C++ engine would),
-        // then import it into a fresh native catalog and compare.
-        let src = tempfile::tempdir().unwrap();
-        let cat = Catalog::open(src.path()).unwrap();
-        let columns = ["id", "name", "v"].map(String::from).to_vec();
-        let types = ["INTEGER", "VARCHAR", "EMBEDDING(FLOAT,3)"]
-            .map(String::from)
-            .to_vec();
-        cat.create_table_typed(
-            "default_db.t",
-            &columns,
-            &[None, Some("'x'".to_string()), None],
-            &[true, false, false],
-            &types,
-            &[None, Some("note".to_string()), None],
-        )
-        .unwrap();
-        cat.create_index_typed(
-            "idx_ft",
-            "default_db.t",
-            "name",
-            "FULLTEXT",
-            &[("ANALYZER".to_string(), "standard".to_string())],
-        )
-        .unwrap();
-
-        let cpp = tempfile::tempdir().unwrap();
-        let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(cpp.path()).unwrap());
-        cat.write_layout(store.as_ref()).unwrap();
-
-        // A fresh, empty native catalog imports it.
-        let dst = tempfile::tempdir().unwrap();
-        let imported = Catalog::open(dst.path()).unwrap();
-        let n = imported.import_layout(store.as_ref()).unwrap();
-        assert_eq!(n, 1);
-
-        assert!(imported
-            .list_databases()
-            .unwrap()
-            .iter()
-            .any(|i| i == "default_db"));
-        let t = imported.get_table_by_name("default_db.t").unwrap().unwrap();
-        assert_eq!(t.columns, columns);
-        // Types round-trip through the reverse mapping.
-        assert_eq!(t.types[0], "INTEGER");
-        assert_eq!(t.types[1], "VARCHAR");
-        assert_eq!(t.types[2], "EMBEDDING(float,3)");
-        // NOT NULL, comments and defaults come across too.
-        assert_eq!(t.not_nulls, vec![true, false, false]);
-        assert_eq!(t.comments[1], Some("note".to_string()));
-        // The default comes back in the engine's unquoted `.slt` form, which is
-        // what `default_literal` reads as a string.
-        assert_eq!(t.defaults[1], Some("x".to_string()));
-        // The index record is imported with its options.
-        let idx = imported.list_indexes().unwrap();
-        assert_eq!(idx.len(), 1);
-        assert_eq!(idx[0].name, "idx_ft");
-        assert_eq!(idx[0].index_type, "FULLTEXT");
-        assert_eq!(idx[0].table, "default_db.t");
-        assert!(idx[0]
-            .options
-            .iter()
-            .any(|(k, v)| k == "ANALYZER" && v == "standard"));
-
-        // Importing again is a no-op (the tables already exist).
-        assert_eq!(imported.import_layout(store.as_ref()).unwrap(), 0);
-
-        // The direct reader agrees with the import: types, NOT NULL, defaults
-        // and comments all survive the C++ round trip.
-        let meta = read_tables_as_meta(store.as_ref()).unwrap();
-        assert_eq!(meta.len(), 1);
-        assert_eq!(meta[0].name, "default_db.t");
-        assert_eq!(
-            meta[0].types,
-            vec!["INTEGER", "VARCHAR", "EMBEDDING(float,3)"]
-        );
-        assert_eq!(meta[0].not_nulls, vec![true, false, false]);
-        assert_eq!(meta[0].defaults[1], Some("x".to_string()));
-        assert_eq!(meta[0].comments[1], Some("note".to_string()));
-    }
-
+    /// A column type the C++ encoding cannot express is refused **when the
+    /// table is created**, not later at the checkpoint: `catalog_only` writes
+    /// the C++ layout inside the DDL, so the error surfaces where the user can
+    /// still fix the statement.
     #[test]
     fn unsupported_column_type_is_reported() {
         let tmp = tempfile::tempdir().unwrap();
         let cat = Catalog::open(tmp.path()).unwrap();
-        cat.create_table_typed(
-            "default_db.t",
-            &["x".to_string()],
-            &[None],
-            &[false],
-            &["MYSTERY".to_string()],
-            &[None],
-        )
-        .unwrap();
-        let out = tempfile::tempdir().unwrap();
-        let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(out.path()).unwrap());
-        let err = cat.write_layout(store.as_ref()).unwrap_err();
+        let err = cat
+            .create_table_typed(
+                "default_db.t",
+                &["x".to_string()],
+                &[None],
+                &[false],
+                &["MYSTERY".to_string()],
+                &[None],
+            )
+            .unwrap_err();
         assert!(err.to_string().contains("does not cover"), "{err}");
     }
 

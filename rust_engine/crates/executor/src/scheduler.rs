@@ -93,6 +93,14 @@ type Job = Box<dyn FnOnce() + Send + 'static>;
 
 pub struct TaskScheduler {
     runtime: tokio::runtime::Runtime,
+    /// How many worker threads the runtime was built with.
+    ///
+    /// Kept because a fan-out that waits on work needing a worker must not
+    /// outnumber them: past that point the extra tasks queue behind tasks the
+    /// workers are already parked on. `reclaim::dump_in_parallel` is such a
+    /// fan-out (its bodies hand block writes to the blocking pool and await
+    /// them), so it bounds itself by this figure.
+    workers: usize,
 }
 
 impl TaskScheduler {
@@ -161,7 +169,7 @@ impl TaskScheduler {
         // their tasks on it and never build a pool of their own, so a caller
         // outside the engine brings its own runtime and runs the call inside
         // it (`AGENTS.md` §7.5).
-        Self { runtime }
+        Self { runtime, workers }
     }
 
     /// Runs a fragment's tasklet as an **async task**.
@@ -366,6 +374,16 @@ pub fn block_on<F: std::future::Future>(future: F) -> F::Output {
 }
 
 /// The process-wide pool.
+impl TaskScheduler {
+    /// The number of worker threads the engine's runtime runs on.
+    ///
+    /// This is the concurrency a fan-out may use when its bodies need a worker
+    /// to make progress: one task per worker can be polled, one more cannot.
+    pub fn workers(&self) -> usize {
+        self.workers
+    }
+}
+
 pub fn scheduler() -> &'static TaskScheduler {
     static SCHEDULER: OnceLock<TaskScheduler> = OnceLock::new();
     SCHEDULER.get_or_init(TaskScheduler::start)

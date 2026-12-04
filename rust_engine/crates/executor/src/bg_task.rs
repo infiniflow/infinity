@@ -133,7 +133,7 @@ impl BGTaskProcessor {
                 // through the engine's scheduler rather than `tokio::spawn` -
                 // one place that owns every task, and its shutdown.
                 if let Err(error) = crate::scheduler::scheduler().spawn_task(task.run()).await {
-                    eprintln!("background task '{name}' failed: {error}");
+                    common::log_error!("background task '{name}' failed: {error}");
                 }
                 // The decrement and the wake-up happen on **every** exit path,
                 // panic included, so `drain` cannot be left waiting on a task

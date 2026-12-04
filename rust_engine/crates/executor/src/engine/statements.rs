@@ -336,7 +336,7 @@ pub(crate) async fn lock_or_report<'a, T>(
             // `{:#?}` forces the capture: `Display` prints "<disabled>" unless
             // `RUST_LIB_BACKTRACE` is set, and this is exactly the run where it
             // is worth having.
-            eprintln!(
+            common::log_error!(
                 "[DEADLOCK] {what}: still waiting after {secs}s; holder={:?} holders=[{}] \
                  waiters={:?}\n{:#?}",
                 gate_holder(addr),
@@ -712,7 +712,7 @@ impl Engine {
         // The catalog **is** the reference's key space: every DDL writes the
         // C++ layout directly, and no native record exists beside it, so the
         // store holds exactly the keys a C++ engine would have written.
-        let catalog = Catalog::with_store_catalog_only(catalog_store);
+        let catalog = Catalog::with_store(catalog_store);
         catalog.init_key_space()?;
         // The reference keeps its data files in objects and describes them in
         // `pm|object|`; open the `data/` tree before anything reads a block.
@@ -774,6 +774,7 @@ impl Engine {
                 flush_lock: tokio::sync::RwLock::new(()),
                 checkpoint_lock: tokio::sync::Mutex::new(()),
                 derived_dump_locks: Default::default(),
+                dumps_in_flight: Default::default(),
                 // The subsystems are built above, so the storage is writable
                 // the moment it exists: the reference's standalone/leader
                 // startup path reaches `kWritable` in `AdminToWriter` before
@@ -856,22 +857,6 @@ impl Engine {
             #[cfg(feature = "testing")]
             armed_panic: std::sync::atomic::AtomicBool::new(false),
         };
-        // If this directory was written by the C++ engine (its catalog keys are
-        // in the catalog store, but the native catalog is empty), take over its
-        // schema so the engine can open a C++-produced directory (§2.6.1).
-        //
-        // The import has to happen *before* the block recovery: the recovery
-        // walks the native tables, so with the schema still missing it would
-        // find no table to recover the rows of, and the directory would open
-        // with the right schema and no rows.
-        if engine.storage.catalog.list_tables()?.is_empty()
-            && !engine.storage.catalog.is_catalog_only()
-        {
-            let _ = engine
-                .storage
-                .catalog
-                .import_layout(engine.storage.catalog.store().as_ref());
-        }
         // The catalog records first: the reference keeps its catalog store
         // log-less and recovers every committed DDL and every segment/chunk
         // record by replaying the typed WAL command, so a directory that was
@@ -1001,8 +986,8 @@ impl Engine {
         // report and stays silent - the same rule the per-index lines in
         // `recover_mem_index` follow.
         if replayed_commands > 0 || restored_rows > 0 || restored_deletes > 0 {
-            eprintln!(
-                "info: recovery: replayed {replayed_commands} WAL command(s) above ts {applied}, \
+            common::log_info!(
+                "recovery: replayed {replayed_commands} WAL command(s) above ts {applied}, \
                  restored {restored_rows} row(s) and {restored_deletes} delete(s) over \
                  {floor_tables} table floor(s); {mapped_tables} table(s) / {mapped_segments} \
                  segment(s) mapped, {:?} so far",
@@ -1058,7 +1043,7 @@ impl Engine {
         engine.recompute_memindex_total();
         mark("recover_mem_index");
         if profile {
-            eprintln!("open total: {:?}", open_start.elapsed());
+            common::log_info!("open total: {:?}", open_start.elapsed());
         }
         // The engine is complete: its `Drop` releases the registration, and the
         // guard must not undo it under a live engine.
@@ -3123,6 +3108,24 @@ impl Engine {
         self.ddl_commit_typed_opts(op, f, typed_builder, true).await
     }
 
+    /// [`Self::ddl_commit_typed`] with work that has to run **after** the commit
+    /// but **before** the DDL lock is released.
+    ///
+    /// `DROP DATABASE` uses this to forget its tables' registry entries. Doing
+    /// it after the call returns would run with no lock, so a database and table
+    /// re-created in that window (and a write that registered the new table)
+    /// could have their entry removed by the older statement.
+    pub(crate) async fn ddl_commit_typed_then<T>(
+        &self,
+        op: TxnOp,
+        f: impl FnOnce() -> Result<T>,
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
+        after_commit: impl FnOnce(&T),
+    ) -> Result<T> {
+        self.ddl_commit_typed_full(op, f, typed_builder, true, Some(after_commit))
+            .await
+    }
+
     pub(crate) async fn ddl_commit_typed_opts<T>(
         &self,
         op: TxnOp,
@@ -3130,6 +3133,21 @@ impl Engine {
         typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
         check_noop: bool,
     ) -> Result<T> {
+        self.ddl_commit_typed_full(op, f, typed_builder, check_noop, None::<fn(&T)>)
+            .await
+    }
+
+    async fn ddl_commit_typed_full<T, A>(
+        &self,
+        op: TxnOp,
+        f: impl FnOnce() -> Result<T>,
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
+        check_noop: bool,
+        after_commit: Option<A>,
+    ) -> Result<T>
+    where
+        A: FnOnce(&T),
+    {
         // Lock order: per-table `table_ddl_lock` (if any) -> global `ddl_lock`.
         // Same-table DDL holds `table_ddl_lock` across `commit_at`
         // so same-table index mutations cannot conflict on `CheckConflictTxnStore`.
@@ -3209,6 +3227,11 @@ impl Engine {
             self.storage.catalog.invalidate_tables();
         }
         committed?;
+        // Still under `ddl_guard` (a `DropDatabase` never releases it early):
+        // the post-commit work runs while no other DDL can interleave.
+        if let Some(after) = after_commit {
+            after(&out);
+        }
         // The catalog records this DDL wrote are made durable by the commit
         // (`apply_split` flushes the store the moment it takes a batch without
         // RocksDB's log). A directory with `checkpoint_interval = "0s"` keeps
@@ -5078,7 +5101,7 @@ impl Engine {
             }
         }
         if profile {
-            eprintln!(
+            common::log_info!(
                 "hnsw build profile: {:?} for {inserted} rows (since statement start {:?})",
                 t_build.elapsed(),
                 t_read.elapsed()
@@ -5897,14 +5920,14 @@ impl Engine {
         };
         if complete >= reserved {
             if ft_trace_enabled(key) {
-                eprintln!(
+                common::log_info!(
                     "[FT] {key} reuse docs={complete} reserved={reserved} segs={segments} tail={tail} overridden={overridden}"
                 );
             }
             return (Some(idx), epoch);
         }
         if ft_trace_enabled(key) {
-            eprintln!(
+            common::log_info!(
                 "[FT] {key} rebuild: cached docs={complete} < reserved={reserved} segs={segments} tail={tail} overridden={overridden}"
             );
         }
@@ -6061,7 +6084,7 @@ impl Engine {
         // only, not for the whole table.
         let mut first = index.load_sealed_scoped(&catalog_chunks) as usize;
         if ft_trace_enabled(&key) {
-            eprintln!(
+            common::log_info!(
                 "[FT] {key} build dir={build_dir} segs_loaded={} first={first} catalog_chunks={}",
                 index.reader.segments.len(),
                 catalog_chunks.len()
@@ -6088,7 +6111,7 @@ impl Engine {
             if let Some(hole) = index.first_coverage_hole() {
                 let dropped = index.drop_chunks_from(hole);
                 if ft_trace_enabled(&key) {
-                    eprintln!(
+                    common::log_info!(
                         "[FT] {key} chunks cover {covered} < reserved {reserved}, hole at row \
                          {hole}: dropped {dropped} chunk(s), rebuilding from there"
                     );
@@ -6254,7 +6277,7 @@ impl Engine {
         // is empty`).
         if !entry.segments.is_empty() && !covered.iter().all(|id| entry.segments.contains_key(id)) {
             if ft_trace_enabled(tkey) {
-                eprintln!(
+                common::log_warn!(
                     "[FT] {tkey}.{index_id} publish refused: build covers retired segments {covered:?}, live {:?}",
                     entry.segments.keys().collect::<Vec<_>>()
                 );
@@ -6289,7 +6312,7 @@ impl Engine {
         };
         if superseded {
             if ft_trace_enabled(tkey) {
-                eprintln!(
+                common::log_warn!(
                     "[FT] {tkey}.{index_id} publish refused: build has {built_docs} doc(s), the \
                      cache has {}",
                     cached_docs.unwrap_or(0)
@@ -6478,7 +6501,7 @@ impl Engine {
                     .flat_map(|m| m.docs.keys().copied())
                     .filter(|row| g.overridden.contains(row))
                     .count();
-                eprintln!(
+                common::log_info!(
                     "[FT] {tkey}.{column} reindexed {} rows at base={base} segs={} tail={} overridden={} shadowed_tail_rows={shadowed}",
                     rows.len(),
                     g.reader.segments.len(),
@@ -7827,7 +7850,7 @@ impl Engine {
             .find(|im| im.id == index_id)
             .map(|im| index_block_size(&im))
             .unwrap_or(index::sparse::BMP_BLOCK_SIZE);
-        let mut index = SparseIndex::new(dir, width, store, block_size);
+        let mut index = SparseIndex::new(width, store, block_size);
         self.attach_sparse_chunk_root(table, index_id, &mut index);
         // The column type carries the declared bound (`SPARSE(float,int8,8)`);
         // the reference uses it as the index's term space.
@@ -8735,8 +8758,8 @@ impl Engine {
     /// CleanSegment` is what removes the segment's blocks, its index chunks and
     /// the mark itself. The port therefore keeps the source directories while
     /// the table is merely compacted (`write_blocks`) and drops them here.
-    pub(crate) fn reclaim_deprecated_segments(&self) -> Result<()> {
-        self.reclaim_dropped_entities()?;
+    pub(crate) fn reclaim_deprecated_segments(&self, checkpoint: TxnTimeStamp) -> Result<()> {
+        self.reclaim_dropped_entities(checkpoint)?;
         for meta in self.storage.catalog.list_tables()? {
             let db_id = self.database_id_of(&meta.name);
             let dropped = self
@@ -8812,6 +8835,26 @@ impl Engine {
         // hears about their segments and the files would stay behind for ever.
         // Walking the block root is what makes cleanup complete, the way the
         // reference's cleanup removes whatever the catalog does not reference.
+        //
+        // **Only what the checkpoint covers may go.** `list_tables()` excludes
+        // a dropped table at once - it consults the `drop|tbl|…` marker, not the
+        // WAL - so this sweep used to delete a table's directory the moment the
+        // drop committed, even when the drop was newer than the last checkpoint
+        // (a no-WAL reopen then restores the table and finds its rows gone).
+        // The markers in `reclaim_dropped_entities` apply the horizon; this
+        // sweep has to honour the same one, so a `tbl_N` is only unreferenced
+        // **and** eligible, not merely unreferenced. A table dropped before the
+        // checkpoint is removed by its marker there, so nothing leaks.
+        let (oldest, checkpoint_bound) = (self.txn.oldest_alive_ts(), checkpoint);
+        let reclaimable_ts = |ts: u64| -> bool {
+            let horizon = match (oldest, checkpoint_bound) {
+                (0, 0) => u64::MAX,
+                (0, c) => c,
+                (o, 0) => o,
+                (o, c) => o.min(c),
+            };
+            ts != 0 && ts <= horizon
+        };
         let live: std::collections::HashSet<(String, String)> = self
             .storage
             .catalog
@@ -8819,6 +8862,27 @@ impl Engine {
             .iter()
             .map(|m| (self.database_id_of(&m.name).to_string(), m.id.to_string()))
             .collect();
+        // The dropped tables whose drop is **not** past the horizon: their
+        // directories must survive for the reopen that may undo the drop.
+        let mut pending: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        // `drop|tbl|{db_id}/{name}/{create_ts}/{table_id}` - the value is the
+        // drop's commit ts (`Catalog::restamp`), which is what the horizon
+        // compares against.
+        for (key, value) in self.storage.catalog.store().scan_prefix(b"drop|tbl|")? {
+            let ts = String::from_utf8_lossy(&value).parse::<u64>().unwrap_or(0);
+            if reclaimable_ts(ts) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&key).to_string();
+            let Some(rest) = text.strip_prefix("drop|tbl|") else {
+                continue;
+            };
+            let parts: Vec<&str> = rest.split('/').collect();
+            if parts.len() == 4 {
+                pending.insert((parts[0].to_string(), parts[3].to_string()));
+            }
+        }
         let root = self.blocks_root();
         if let Ok(dbs) = std::fs::read_dir(&root) {
             for db in dbs.flatten() {
@@ -8834,9 +8898,11 @@ impl Engine {
                     let Some(table_id) = tbl_name.strip_prefix("tbl_") else {
                         continue;
                     };
-                    if !live.contains(&(db_id.to_string(), table_id.to_string())) {
-                        storage::chunk_store::remove_tree(tbl.path());
+                    let id = (db_id.to_string(), table_id.to_string());
+                    if live.contains(&id) || pending.contains(&id) {
+                        continue;
                     }
+                    storage::chunk_store::remove_tree(tbl.path());
                 }
             }
         }
@@ -8857,7 +8923,7 @@ impl Engine {
     ///
     /// The port therefore keeps the directories while the entity is merely
     /// dropped and removes them here, and only here.
-    pub(crate) fn reclaim_dropped_entities(&self) -> Result<()> {
+    pub(crate) fn reclaim_dropped_entities(&self, checkpoint: TxnTimeStamp) -> Result<()> {
         let store = self.storage.catalog.store().clone();
         let root = self.blocks_root();
         let prefix_keys = |prefix: &str| -> Result<Vec<Vec<u8>>> {
@@ -8875,9 +8941,97 @@ impl Engine {
                 keys.into_iter().map(|k| (k, None)).collect();
             store.atomic_batch(&batch)
         };
+        // Remove a dropped entity's data directory **and its publish markers**.
+        //
+        // The markers live in a sibling `fulltext/manifests/` tree keyed by the
+        // same `db_N/tbl_N/idx_N/seg_N` path, so sweeping only `data/` leaves
+        // one `.ok` per sealed chunk behind for ever. Removing both here - the
+        // single place a drop's files are reclaimed - is what makes the two
+        // trees impossible to disagree: the M scenario's teardown used to leave
+        // 28857 of them, 90 MB, after dropping all 600 tables.
+        let remove_entity = |rel: String| {
+            storage::chunk_store::remove_tree(root.join(&rel));
+            let manifests = self.dir.join("fulltext").join("manifests").join(&rel);
+            if manifests.is_dir() {
+                storage::chunk_store::remove_tree(&manifests);
+            }
+        };
+        // A full-text index **built after its table was dropped** falls back to
+        // the name-based `fulltext/<db>.<table>.<column>` directory, because
+        // `fulltext_index_root_of` answers `None` once the catalog record is
+        // gone. Those files belong to the dropped table and nothing else
+        // removes them, so the sweep takes every directory whose name is
+        // `<db>.<table>.<column>` for this table.
+        let remove_named_fulltext = |table: &str| {
+            let fulltext = self.dir.join("fulltext");
+            let Ok(entries) = std::fs::read_dir(&fulltext) else {
+                return;
+            };
+            // `<db>.<table>.` - the table component must match exactly, so `t`
+            // does not take `t2`'s directories.
+            let suffix = format!(".{table}.");
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if !name.contains(&suffix) {
+                    continue;
+                }
+                storage::chunk_store::remove_tree(entry.path().to_string_lossy().as_ref());
+            }
+        };
+
+        // **Only what nothing can still be reading.**
+        //
+        // The reference's `NewTxn::Cleanup` computes
+        // `visible_ts = min(oldest_txn_begin_ts, last_checkpoint_ts)` and hands
+        // it to `NewCatalog::GetCleanedMeta`, so an entity dropped while an
+        // older transaction is still walking it stays on disk until that
+        // transaction ends. The port used to delete it inline from the DDL,
+        // which made `DROP TABLE` remove a directory a concurrent reader might
+        // be inside.
+        //
+        // A `drop|…` marker's **value** is the commit ts of the statement that
+        // wrote it (`Catalog::restamp` replaces the `DDL_TS_SENTINEL` in it), so
+        // the filter needs nothing the marker does not already carry.
+        //
+        // The two terms mean different things and only one of them may be
+        // dropped:
+        //
+        // * `oldest_alive_ts` is **0 when no transaction is open** - "nothing can
+        //   be reading", so it imposes no constraint. Taking `min(0, x)` would
+        //   give 0 and `ts <= 0` never holds, so 0 has to be read as "no
+        //   horizon", not as a very small timestamp.
+        // * `applied_ts` is the newest `Checkpoint { max_commit_ts }` in the
+        //   WAL - how far a reopen can trust the store. It is **not** droppable:
+        //   a drop committed after the last checkpoint is undone by replay in
+        //   no-WAL mode, and `Cleanup` would already have deleted the files the
+        //   restored table needs. Using `current_ts()` here was wrong for the
+        //   same reason - it names the newest commit, not the newest checkpoint.
+        let oldest = self.txn.oldest_alive_ts();
+        // No checkpoint yet (`0`): nothing can be undone, so the checkpoint term
+        // imposes no constraint. `oldest == 0` likewise means no transaction is
+        // open. Both zero means "reclaim everything the markers name".
+        let visible_ts = match (oldest, checkpoint) {
+            (0, 0) => u64::MAX,
+            (0, c) => c,
+            (o, 0) => o,
+            (o, c) => o.min(c),
+        };
+        let reclaimable = |value: &[u8]| -> bool {
+            let ts = String::from_utf8_lossy(value).parse::<u64>().unwrap_or(0);
+            // A marker whose value is not a timestamp (`0` from the parse
+            // failure) is left alone: guessing would reclaim something a reader
+            // might still hold.
+            ts != 0 && ts <= visible_ts
+        };
 
         // `drop|db|{name}/{create_ts}/{db_id}`
-        for (key, _) in store.scan_prefix(b"drop|db|")? {
+        for (key, value) in store.scan_prefix(b"drop|db|")? {
+            if !reclaimable(&value) {
+                continue;
+            }
             let text = String::from_utf8_lossy(&key).to_string();
             let Some(rest) = text.strip_prefix("drop|db|") else {
                 continue;
@@ -8903,11 +9057,14 @@ impl Engine {
                     .into_bytes(),
             );
             delete_all(keys)?;
-            storage::chunk_store::remove_tree(root.join(format!("db_{db_id}")));
+            remove_entity(format!("db_{db_id}"));
         }
 
         // `drop|tbl|{db_id}/{name}/{create_ts}/{table_id}`
-        for (key, _) in store.scan_prefix(b"drop|tbl|")? {
+        for (key, value) in store.scan_prefix(b"drop|tbl|")? {
+            if !reclaimable(&value) {
+                continue;
+            }
             let text = String::from_utf8_lossy(&key).to_string();
             let Some(rest) = text.strip_prefix("drop|tbl|") else {
                 continue;
@@ -8929,11 +9086,15 @@ impl Engine {
                 .into_bytes(),
             );
             delete_all(keys)?;
-            storage::chunk_store::remove_tree(root.join(format!("db_{db_id}/tbl_{table_id}")));
+            remove_entity(format!("db_{db_id}/tbl_{table_id}"));
+            remove_named_fulltext(name);
         }
 
         // `drop|idx|{db_id}/{table_id}/{name}/{create_ts}/{index_id}`
-        for (key, _) in store.scan_prefix(b"drop|idx|")? {
+        for (key, value) in store.scan_prefix(b"drop|idx|")? {
+            if !reclaimable(&value) {
+                continue;
+            }
             let text = String::from_utf8_lossy(&key).to_string();
             let Some(rest) = text.strip_prefix("drop|idx|") else {
                 continue;
@@ -8946,9 +9107,7 @@ impl Engine {
                 (parts[0], parts[1], parts[2], parts[3], parts[4]);
             self.purge_index_records(&store, db_id, table_id, name, create_ts, index_id)?;
             delete_all(vec![key])?;
-            storage::chunk_store::remove_tree(
-                root.join(format!("db_{db_id}/tbl_{table_id}/idx_{index_id}")),
-            );
+            remove_entity(format!("db_{db_id}/tbl_{table_id}/idx_{index_id}"));
         }
         Ok(())
     }
@@ -9608,7 +9767,7 @@ impl Engine {
                 match shared {
                     Some(shared) => {
                         let g = shared.read().await;
-                        eprintln!(
+                        common::log_info!(
                             "[FT] {tkey}.{} MATCH {:?} -> 0 rows; docs={} segs={} tail={} overridden={}",
                             m.column,
                             m.args.first().map(|a| format!("{a:?}")).unwrap_or_default(),
@@ -9618,7 +9777,10 @@ impl Engine {
                             g.overridden.len()
                         );
                     }
-                    None => eprintln!("[FT] {tkey}.{} MATCH -> 0 rows; no cached index", m.column),
+                    None => common::log_info!(
+                        "[FT] {tkey}.{} MATCH -> 0 rows; no cached index",
+                        m.column
+                    ),
                 }
             }
         }
@@ -10174,7 +10336,7 @@ impl Engine {
                                 None => (Vec::new(), None, 0, 0),
                             }
                         };
-                        eprintln!(
+                        common::log_warn!(
                             "[FT] {key} MATCH unfetchable: topn={} missing={missing:?} read_ts={} epoch={epoch} min_ts={min_ts} built={built:?} live={segs:?}",
                             wanted.len(),
                             crate::read_ts()
@@ -13473,15 +13635,24 @@ impl Engine {
     /// makes the two transactions independent, which they are.
     pub async fn dump_unsealed_all(&self) -> usize {
         let keys = self.tables_with_unsealed();
-        if keys.is_empty() {
-            return 0;
-        }
-        let dumped = self.dump_all_in_parallel(keys).await;
-        if dumped > 0 {
+        // **Trim even when there is nothing to dump.** A round with an empty
+        // candidate set used to return here, and a checkpoint that ran while the
+        // process was holding free arenas then left them held: `mi_collect` is
+        // the only lever that returns them, and `dumped > 0` gated it. The
+        // pressure pass does not have this hole (`memory.rs` trims on every
+        // entry), so the two rounds disagreed about the same allocator.
+        //
+        // The cost is one `mi_collect` per checkpoint, which the pass pays
+        // either way; skipping it saved a walk whose result was "nothing to
+        // free" only when the arenas were already empty.
+        let dumped = if keys.is_empty() {
+            0
+        } else {
             // One trim for the whole round: `mi_collect` walks every arena, so
             // it belongs here rather than inside each dump.
-            crate::engine::reclaim::trim_allocator_async().await;
-        }
+            self.dump_all_in_parallel(keys).await
+        };
+        crate::engine::reclaim::trim_allocator_async().await;
         dumped
     }
 
@@ -14225,10 +14396,40 @@ impl Engine {
             let mirrored = self.mirrored_ts.load(std::sync::atomic::Ordering::Relaxed);
             let _ = self.txn.drop_sealed_wal_up_to(applied.min(mirrored)).await;
         }
-        self.reclaim_deprecated_segments()?;
+        // The newest `Checkpoint { max_commit_ts }` in the WAL: how far a reopen
+        // can trust the store, and therefore the only bound under which a
+        // dropped entity's files may go.
+        //
+        // **A read failure must not become "no bound".** `unwrap_or(0)` read a
+        // transient WAL error as a checkpoint of 0, and `0` means "nothing is
+        // old enough to keep" - so one failed read released every pending
+        // drop's files, including a drop the reopen was still going to undo.
+        // A failed read instead skips the whole reclaim pass: leaving garbage
+        // for the next tick is cheap, and deleting a table a crash can restore
+        // is not.
+        //
+        // `0` from a **successful** read is different and does mean no bound:
+        // the WAL holds no checkpoint frame, so a reopen replays from the
+        // beginning, no drop can be undone, and every drop is reclaimable. (An
+        // absent bound read as "nothing is old enough" would stop `Cleanup`
+        // from ever removing anything on a fresh directory.)
+        let Ok(checkpoint) = self.txn.applied_ts().await else {
+            common::log_warn!(
+                "cleanup: the checkpoint frame could not be read; skipping the drop reclaim this round"
+            );
+            return self.finish_cleanup().await;
+        };
+        self.reclaim_deprecated_segments(checkpoint)?;
         // The column files an `ALTER TABLE … DROP COLUMN` left behind: the
         // drop writes a marker per block and `Cleanup` removes the file, the
         // way the reference does (its marker stays).
+        self.finish_cleanup().await
+    }
+
+    /// The half of [`Self::cleanup`] that does not depend on the checkpoint
+    /// bound: column drop files, index chunks, the trigger's timestamp and the
+    /// `CLEANUP` frame.
+    async fn finish_cleanup(&self) -> Result<()> {
         let _ = self.reclaim_dropped_block_columns();
         let cleaned = self.cleanup_index_chunks().await;
         // `BGTaskProcessor` records the cleanup timestamp so the trigger can

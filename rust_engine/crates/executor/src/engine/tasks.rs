@@ -194,7 +194,7 @@ async fn wal_chain(engine: std::sync::Weak<Engine>) {
             return;
         };
         if let Err(err) = engine.txn.flush_wal_if_due().await {
-            eprintln!("wal flush_per_second: {err}");
+            common::log_warn!("wal flush_per_second: {err}");
         }
         drop(engine);
         tokio::time::sleep(TICK).await;
