@@ -819,9 +819,9 @@ func parseConstant(expr string) (*thriftapi.ConstantExpr, error) {
 	}
 
 	// Try string literal (single or double quotes)
-	if (strings.HasPrefix(expr, "'") && strings.HasSuffix(expr, "'")) ||
-		(strings.HasPrefix(expr, "\"") && strings.HasSuffix(expr, "\"")) {
-		strVal := expr[1 : len(expr)-1]
+	if len(expr) >= 2 && ((strings.HasPrefix(expr, "'") && strings.HasSuffix(expr, "'")) ||
+		(strings.HasPrefix(expr, "\"") && strings.HasSuffix(expr, "\""))) {
+		strVal := unescapeStringLiteral(expr)
 		return &thriftapi.ConstantExpr{
 			LiteralType: thriftapi.LiteralType_String,
 			StrValue:    &strVal,
@@ -829,6 +829,21 @@ func parseConstant(expr string) (*thriftapi.ConstantExpr, error) {
 	}
 
 	return nil, fmt.Errorf("unable to parse constant: %s", expr)
+}
+
+// unescapeStringLiteral returns the text of a quoted literal with the doubled
+// quote characters folded back into one. QuoteStringLiteral escapes a quote by
+// doubling it and splitByOperator steps over the pair, but parseConstant used to
+// hand the pair on untouched, so a value with a quote in it never compared
+// equal to anything.
+//
+// quoted must be a complete literal: at least two characters long and opened
+// and closed by the same quote character. Both ends are sliced off unchecked,
+// so an empty string or a lone quote would panic; parseConstant checks for
+// that before calling.
+func unescapeStringLiteral(quoted string) string {
+	pair := string([]byte{quoted[0], quoted[0]})
+	return strings.ReplaceAll(quoted[1:len(quoted)-1], pair, string(quoted[0]))
 }
 
 // splitByOperator splits an expression by an operator, respecting parentheses and string literals
@@ -1008,14 +1023,25 @@ func splitByComma(expr string) []string {
 	current := ""
 	parenCount := 0
 	inString := false
-	stringQuote := byte(0)
+	stringQuote := rune(0)
 
-	for _, ch := range expr {
-		// Handle string literals
+	runes := []rune(expr)
+	for i := 0; i < len(runes); i++ {
+		ch := runes[i]
+		// Handle string literals. Compare the rune itself: byte(ch) kept only
+		// the low 8 bits, so every character whose code point ends in 0x27 or
+		// 0x22 (大 is U+5927, 性 is U+6027) closed the literal it appeared in.
+		// A doubled quote is the escape QuoteStringLiteral emits, not the end
+		// of the literal; both quotes stay in the text for parseConstant.
 		if !inString && (ch == '\'' || ch == '"') {
 			inString = true
-			stringQuote = byte(ch)
-		} else if inString && byte(ch) == stringQuote {
+			stringQuote = ch
+		} else if inString && ch == stringQuote {
+			if i+1 < len(runes) && runes[i+1] == stringQuote {
+				current += string(ch) + string(ch)
+				i++
+				continue
+			}
 			inString = false
 			stringQuote = 0
 		}
@@ -1543,7 +1569,7 @@ func constantExprToString(expr *thriftapi.ConstantExpr) string {
 		}
 	case thriftapi.LiteralType_String:
 		if expr.StrValue != nil {
-			return fmt.Sprintf("'%s'", *expr.StrValue)
+			return QuoteStringLiteral(*expr.StrValue)
 		}
 	case thriftapi.LiteralType_Null:
 		return "NULL"
