@@ -20,9 +20,17 @@ from infinity.common import NetworkAddress
 
 
 class ConnectionPool:
-    def __init__(self, uri=NetworkAddress("127.0.0.1", 23817), max_size=16):
+    def __init__(
+        self,
+        uri=NetworkAddress("127.0.0.1", 23817),
+        max_size=16,
+        timeout: float | None = None,
+    ):
         self.uri_ = uri
         self.max_size_ = max_size
+        # Forwarded to every connection this pool creates, including the ones
+        # made lazily by get_conn. `None` keeps the historical wait-forever.
+        self.timeout_ = timeout
         self.free_pool_ = []
         self.lock_ = Lock()
         for i in range(max_size):
@@ -35,16 +43,24 @@ class ConnectionPool:
             pass  # Ignore errors in destructor
 
     def _create_conn(self):
-        infinity_coon = infinity.connect(self.uri_)
-        self.free_pool_.append(infinity_coon)
+        # Called both from __init__ (no lock taken yet) and from get_conn (which
+        # deliberately calls it *outside* self.lock_; see get_conn).
+        infinity_coon = infinity.connect(self.uri_, timeout=self.timeout_)
+        with self.lock_:
+            self.free_pool_.append(infinity_coon)
 
     def get_conn(self):
         with self.lock_:
-            if len(self.free_pool_) == 0:
-                self._create_conn()
-            conn = self.free_pool_.pop()
-            logging.debug("get_conn")
-            return conn
+            conn = self.free_pool_.pop() if self.free_pool_ else None
+        if conn is None:
+            # Create the connection outside the lock: a slow or hung handshake
+            # must not block release_conn() from returning healthy idle
+            # connections, which would stall every other borrower as well.
+            self._create_conn()
+            with self.lock_:
+                conn = self.free_pool_.pop()
+        logging.debug("get_conn")
+        return conn
 
     def release_conn(self, conn):
         """
@@ -58,11 +74,20 @@ class ConnectionPool:
             logging.debug("release_conn")
 
     def destroy(self):
+        # Take the lock so a concurrent get_conn/release_conn cannot append to
+        # or pop from the list while it is being cleared. `lock_` may be absent
+        # when __init__ failed before creating it (__del__ still runs).
         if not hasattr(self, "free_pool_"):
             return
-        for conn in iter(self.free_pool_):
+        if hasattr(self, "lock_"):
+            with self.lock_:
+                pool = self.free_pool_
+                self.free_pool_ = []
+        else:
+            pool = self.free_pool_
+            self.free_pool_ = []
+        for conn in pool:
             try:
                 conn.disconnect()
             except Exception:
                 pass  # Ignore errors when disconnecting
-        self.free_pool_.clear()

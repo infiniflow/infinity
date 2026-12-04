@@ -35,10 +35,12 @@ class ConfigResponse:
 
 
 class RemoteThriftInfinityConnection(InfinityConnection, ABC):
-    def __init__(self, uri, logger: logging.Logger = None):
+    def __init__(
+        self, uri, logger: logging.Logger = None, timeout: float | None = None
+    ):
         super().__init__(uri)
         self.db_name = "default_db"
-        self._client = ThriftInfinityClient(uri, logger=logger)
+        self._client = ThriftInfinityClient(uri, logger=logger, timeout=timeout)
         self._is_connected = True
 
     def __del__(self):
