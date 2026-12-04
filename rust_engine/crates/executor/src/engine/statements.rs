@@ -8835,6 +8835,26 @@ impl Engine {
         // hears about their segments and the files would stay behind for ever.
         // Walking the block root is what makes cleanup complete, the way the
         // reference's cleanup removes whatever the catalog does not reference.
+        //
+        // **Only what the checkpoint covers may go.** `list_tables()` excludes
+        // a dropped table at once - it consults the `drop|tbl|…` marker, not the
+        // WAL - so this sweep used to delete a table's directory the moment the
+        // drop committed, even when the drop was newer than the last checkpoint
+        // (a no-WAL reopen then restores the table and finds its rows gone).
+        // The markers in `reclaim_dropped_entities` apply the horizon; this
+        // sweep has to honour the same one, so a `tbl_N` is only unreferenced
+        // **and** eligible, not merely unreferenced. A table dropped before the
+        // checkpoint is removed by its marker there, so nothing leaks.
+        let (oldest, checkpoint_bound) = (self.txn.oldest_alive_ts(), checkpoint);
+        let reclaimable_ts = |ts: u64| -> bool {
+            let horizon = match (oldest, checkpoint_bound) {
+                (0, 0) => u64::MAX,
+                (0, c) => c,
+                (o, 0) => o,
+                (o, c) => o.min(c),
+            };
+            ts != 0 && ts <= horizon
+        };
         let live: std::collections::HashSet<(String, String)> = self
             .storage
             .catalog
@@ -8842,6 +8862,27 @@ impl Engine {
             .iter()
             .map(|m| (self.database_id_of(&m.name).to_string(), m.id.to_string()))
             .collect();
+        // The dropped tables whose drop is **not** past the horizon: their
+        // directories must survive for the reopen that may undo the drop.
+        let mut pending: std::collections::HashSet<(String, String)> =
+            std::collections::HashSet::new();
+        // `drop|tbl|{db_id}/{name}/{create_ts}/{table_id}` - the value is the
+        // drop's commit ts (`Catalog::restamp`), which is what the horizon
+        // compares against.
+        for (key, value) in self.storage.catalog.store().scan_prefix(b"drop|tbl|")? {
+            let ts = String::from_utf8_lossy(&value).parse::<u64>().unwrap_or(0);
+            if reclaimable_ts(ts) {
+                continue;
+            }
+            let text = String::from_utf8_lossy(&key).to_string();
+            let Some(rest) = text.strip_prefix("drop|tbl|") else {
+                continue;
+            };
+            let parts: Vec<&str> = rest.split('/').collect();
+            if parts.len() == 4 {
+                pending.insert((parts[0].to_string(), parts[3].to_string()));
+            }
+        }
         let root = self.blocks_root();
         if let Ok(dbs) = std::fs::read_dir(&root) {
             for db in dbs.flatten() {
@@ -8857,9 +8898,11 @@ impl Engine {
                     let Some(table_id) = tbl_name.strip_prefix("tbl_") else {
                         continue;
                     };
-                    if !live.contains(&(db_id.to_string(), table_id.to_string())) {
-                        storage::chunk_store::remove_tree(tbl.path());
+                    let id = (db_id.to_string(), table_id.to_string());
+                    if live.contains(&id) || pending.contains(&id) {
+                        continue;
                     }
+                    storage::chunk_store::remove_tree(tbl.path());
                 }
             }
         }

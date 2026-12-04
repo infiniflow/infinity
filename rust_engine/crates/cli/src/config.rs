@@ -1100,16 +1100,20 @@ mod tests {
     /// logger drops every record - including the startup diagnostics.
     #[test]
     fn an_empty_log_filename_still_logs_to_the_console() {
-        let mut config = Config::default();
-        config.log_filename = String::new();
+        let config = Config {
+            log_filename: String::new(),
+            ..Config::default()
+        };
         assert!(!config.log_to_stdout(), "the default is still file-only");
         let settings = config.log_settings();
         assert!(settings.file.is_none(), "no file sink for an empty name");
         assert!(settings.to_console, "console-only needs the console sink");
 
         // A configured filename keeps the documented file-only behaviour.
-        let mut config = Config::default();
-        config.log_filename = "infinity.log".to_string();
+        let config = Config {
+            log_filename: "infinity.log".to_string(),
+            ..Config::default()
+        };
         let settings = config.log_settings();
         assert!(settings.file.is_some());
         assert!(

@@ -5843,6 +5843,19 @@ impl TableEntry {
             .all(|mark| mark.load(std::sync::atomic::Ordering::Relaxed) == 0)
     }
 
+    /// How many marks are non-zero right now.
+    ///
+    /// The reclaim pass reads this before and after a dump: a mark that went
+    /// from non-zero to zero is the one progress signal an **empty** index can
+    /// still give, since its byte ledger was already zero. A count, not a bool,
+    /// because two indexes may drain in one dump and only one before it.
+    pub(crate) fn nonzero_unsealed_marks(&self) -> usize {
+        self.unsealed_marks
+            .values()
+            .filter(|mark| mark.load(std::sync::atomic::Ordering::Relaxed) != 0)
+            .count()
+    }
+
     /// The mark for `index_id`, created on first use so a write hook never has
     /// to know whether a dump already registered it.
     pub(crate) fn unsealed_mark(&mut self, index_id: u64) -> &Arc<std::sync::atomic::AtomicU64> {

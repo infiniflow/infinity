@@ -39,7 +39,6 @@
 
 use std::sync::atomic::Ordering;
 
-use crate::engine::index_build::TailState;
 use crate::engine::state::Engine;
 
 /// Milliseconds on a clock that never goes backwards, for retry deadlines.
@@ -628,6 +627,11 @@ impl Engine {
         #[cfg(test)]
         let _probe = self.dump_probe_guard();
         let before = self.unsealed_live_of(key);
+        // How many indexes held a non-zero mark. A mark that clears is progress
+        // even when the byte ledger does not move (an index `CREATE INDEX`
+        // charged nothing), but only the **transition** counts: an index that
+        // was already empty goes from zero to zero and proves nothing.
+        let marks_before = self.nonzero_marks_of(key);
         // The process's resident split, taken so this table's dump can be
         // attributed: the round-level "before/after" in `reclaim result` is the
         // sum of many dumps and cannot say which one moved what.
@@ -686,25 +690,34 @@ impl Engine {
         // capacity dump had already emptied the graph on a path that does not
         // reconcile.
         //
-        // `drained` is "every index this table declares reported `Empty`". It
-        // feeds `released` below, so a dump that really did empty an index
-        // counts as progress even when the byte ledger does not move - the
-        // ledger under-reports an index built by `CREATE INDEX` (it charges
-        // nothing), and calling that a failure would apply the backoff to a
-        // dump that worked.
+        // `drained` is "every index this table declares reported `Empty`",
+        // recomputed against the live tail. It is no longer part of the
+        // progress test (see below), but the reconciliation itself is: an
+        // index whose tail is empty but whose mark is still raised must have
+        // that mark cleared here, or the table stays a candidate for every
+        // later round. Measured on the M scenario: 133 tables' first dump was
+        // a no-op and their ~23.8 MiB residual stayed resident for the rest of
+        // the run, because their HNSW capacity dump had already emptied the
+        // graph on a path that does not reconcile.
         let indexes = self
             .storage
             .catalog
             .indexes_of_table(key)
             .unwrap_or_default();
-        // A table with no indexes has no tail to drain; `drained` must not make
-        // `released` true for a dump that did nothing at all.
-        let mut drained = !indexes.is_empty();
         for im in &indexes {
-            if !matches!(self.sync_unsealed_mark(key, im), TailState::Empty) {
-                drained = false;
-            }
+            self.sync_unsealed_mark(key, im);
         }
+        // **The mark count is the progress `drained` cannot give.** An index
+        // that was *already* `Empty` reports `Empty` again, and a successful
+        // block write can still return without having moved a row (its
+        // "the files are already the newest copy" early return). Either alone
+        // proves nothing, and together they used to make an idle table look
+        // like a dump that worked: the failure counter reset and the backoff
+        // never armed, so a table whose rows were stuck was retried every tick.
+        // Only a mark that went from non-zero to zero, or a byte ledger that
+        // actually shrank, is progress.
+        let marks_after = self.nonzero_marks_of(key);
+        let marks_drained = marks_after < marks_before;
 
         // **No allocator trim here.** It is a synchronous walk of every arena,
         // and it belongs to the caller's serial tail rather than to each
@@ -713,7 +726,17 @@ impl Engine {
         // `checkpoint` each call `trim_allocator_async` once, after their dumps).
 
         let after = self.unsealed_live_of(key);
-        let released = after < before || (drained && wrote);
+        let bytes_released = after < before;
+        // Progress is **only** one of two observable changes: the byte ledger
+        // shrank, or a mark that was set is now clear **and** phase 1 wrote
+        // what it was handed. `drained` alone cannot join the test - an
+        // already-empty index reports `Empty` again and the block writer's
+        // "already newest" early return still counts as success, so the pair
+        // was true for a dump that did nothing at all. That let an idle table
+        // reset its failure counter every tick and never back off
+        // (`an_idle_dump_is_not_progress`), and a failing write on an
+        // already-empty table look healthy (`a_failed_block_write_...`).
+        let released = bytes_released || (marks_drained && wrote);
         // What this one table's dump actually did, in the same terms the plan
         // used: its own ledgers and the process's resident split. A dump that
         // reports `released` but leaves RSS unchanged is either the allocator
@@ -796,5 +819,14 @@ impl Engine {
     #[cfg(test)]
     pub(crate) fn unsealed_live_of_for_test(&self, key: &str) -> usize {
         self.unsealed_live_of(key)
+    }
+
+    /// The number of this table's non-zero index marks, read now.
+    fn nonzero_marks_of(&self, key: &str) -> usize {
+        let tables = self.tables.lock().unwrap();
+        tables
+            .get(key)
+            .map(|e| e.nonzero_unsealed_marks())
+            .unwrap_or(0)
     }
 }

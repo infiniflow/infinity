@@ -12643,6 +12643,13 @@ mod tests {
         e.checkpoint().await.unwrap();
         let covered = files_under(&manifests).len();
         assert!(covered > 0, "no marker to protect");
+        // The **row data** directory is the other half of the same question:
+        // the table sweep in `reclaim_deprecated_segments` walks the block root
+        // and used to remove a `tbl_N` as soon as `list_tables` stopped naming
+        // it - which a drop does at once, at whatever ts.
+        let data_dirs = dir.path().join("data");
+        let before_rows = files_under(&data_dirs).len();
+        assert!(before_rows > 0, "the table wrote no block file");
 
         // The drop commits **after** that checkpoint.
         e.execute("DROP TABLE ck;").await.unwrap();
@@ -12652,6 +12659,11 @@ mod tests {
             covered,
             "Cleanup deleted a drop no checkpoint covers"
         );
+        assert_eq!(
+            files_under(&data_dirs).len(),
+            before_rows,
+            "Cleanup deleted the rows of a drop no checkpoint covers"
+        );
 
         // A checkpoint that covers it releases the files.
         e.checkpoint().await.unwrap();
@@ -12659,6 +12671,10 @@ mod tests {
         assert!(
             files_under(&manifests).is_empty(),
             "Cleanup did not reclaim the drop once a checkpoint covered it"
+        );
+        assert!(
+            files_under(&data_dirs).is_empty(),
+            "Cleanup did not reclaim the dropped table's rows once a checkpoint covered it"
         );
     }
 
@@ -22137,10 +22153,63 @@ mod tests {
         );
     }
 
+    /// An idle dump that writes **no row** and clears **no mark** is not
+    /// progress, and must not reset the failure counter.
+    ///
+    /// The block writer returns `Ok(0)` when the files are already the newest
+    /// copy (`write_blocks_mode`'s early return), and every declared index can
+    /// already be empty. `drained && wrote` used to accept that pair as success:
+    /// the counter reset and the backoff never armed, so a table whose rows are
+    /// stuck (a segment window that does not cover them, a write that keeps
+    /// failing) was retried every tick instead of backing off.
+    #[tokio::test]
+    async fn an_idle_dump_is_not_progress() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ri (id INT, a VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ri VALUES (1, 'alpha');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX ri_a ON ri (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        let key = e.table_key("default_db.ri");
+        // One real dump writes the rows and empties the index.
+        assert!(e.dump_table(&key).await);
+        // The writer now finds the files already newest (`Ok(0)`), and the
+        // index is already empty: the dump has nothing left to do.
+        e.tables
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .dump_failures = 3;
+        let before = e.unsealed_live_of_for_test(&key);
+        let released = e.dump_table(&key).await;
+        assert!(
+            !released,
+            "an idle dump writes no row and clears no mark; it is not progress"
+        );
+        assert_eq!(
+            e.unsealed_live_of_for_test(&key),
+            before,
+            "nothing moved, which is the point"
+        );
+        assert_eq!(e.unsealed_live_of_for_test(&key), before, "nothing moved");
+        assert_eq!(
+            e.tables.lock().unwrap()[&key].dump_failures,
+            4,
+            "an idle dump is recorded as a failed attempt, so the backoff grows"
+        );
+    }
+
     /// The ratchet's real trigger: an HNSW capacity dump empties the graph on a
     /// path that does not reconcile the mark, and the table then stays a
     /// candidate for every later round.
-    ///
     /// Unlike the hand-poked mark in the sibling test, this drives the actual
     /// `dump_hnsw_over_capacity` path from a commit, so it fails if the fix is
     /// only in `dump_table` and the capacity dump still leaves the mark raised -
