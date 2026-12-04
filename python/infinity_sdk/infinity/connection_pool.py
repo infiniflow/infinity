@@ -33,8 +33,11 @@ class ConnectionPool:
         self.timeout_ = timeout
         self.free_pool_ = []
         self.lock_ = Lock()
+        # Pre-create the idle connections. A failing connect here propagates
+        # (the pool is unusable); whatever was opened so far is not leaked
+        # because there is no reference to it yet.
         for i in range(max_size):
-            self._create_conn()
+            self.free_pool_.append(self._create_conn())
 
     def __del__(self):
         try:
@@ -43,11 +46,13 @@ class ConnectionPool:
             pass  # Ignore errors in destructor
 
     def _create_conn(self):
-        # Called both from __init__ (no lock taken yet) and from get_conn (which
-        # deliberately calls it *outside* self.lock_; see get_conn).
-        infinity_coon = infinity.connect(self.uri_, timeout=self.timeout_)
-        with self.lock_:
-            self.free_pool_.append(infinity_coon)
+        """Open a connection and return it; does not touch `free_pool_`.
+
+        Deliberately holds no lock: `get_conn` calls this on the slow path so a
+        hung handshake cannot block `release_conn`. `__init__` collects the
+        results into `free_pool_` itself.
+        """
+        return infinity.connect(self.uri_, timeout=self.timeout_)
 
     def get_conn(self):
         with self.lock_:
@@ -56,9 +61,11 @@ class ConnectionPool:
             # Create the connection outside the lock: a slow or hung handshake
             # must not block release_conn() from returning healthy idle
             # connections, which would stall every other borrower as well.
-            self._create_conn()
-            with self.lock_:
-                conn = self.free_pool_.pop()
+            # The new connection goes straight to this caller: appending it and
+            # popping again would let another borrower take it first (and then
+            # this pop would raise IndexError), and `destroy()` could empty the
+            # list in between.
+            conn = self._create_conn()
         logging.debug("get_conn")
         return conn
 

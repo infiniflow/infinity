@@ -139,6 +139,58 @@ def test_get_conn_creates_outside_the_lock(stub_connect):
     pool.destroy()
 
 
+def test_get_conn_returns_the_new_connection_to_its_creator(stub_connect):
+    """A connection created on the slow path goes straight to that borrower.
+
+    Appending it to `free_pool_` and popping again lets another borrower take
+    it in between (and then this pop raises IndexError), or `destroy()` clear
+    the list first.
+    """
+    pool = ConnectionPool(uri=NetworkAddress("127.0.0.1", 1), max_size=1)
+    pool.get_conn()  # drain the pre-created connection
+
+    got = []
+
+    def create_and_grab():
+        got.append(pool.get_conn())
+
+    thread = threading.Thread(target=create_and_grab, daemon=True)
+    thread.start()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+
+    # Exactly one connection exists, and it belongs to the borrower: the pool
+    # did not keep a copy that another caller could hand out.
+    assert len(got) == 1 and got[0] is not None
+    assert pool.free_pool_ == []
+    pool.destroy()
+
+
+def test_destroy_during_a_slow_create_does_not_break_the_borrower(stub_connect):
+    """`destroy()` emptying the pool while a create is in flight must not
+    make the borrower fail: it gets the connection it created."""
+    pool = ConnectionPool(uri=NetworkAddress("127.0.0.1", 1), max_size=1)
+    pool.get_conn()
+    stub_connect["gate"] = threading.Event()
+
+    result = {}
+
+    def borrower():
+        result["conn"] = pool.get_conn()
+
+    thread = threading.Thread(target=borrower, daemon=True)
+    thread.start()
+    deadline = time.time() + 5
+    while stub_connect["calls"] < 2 and time.time() < deadline:
+        time.sleep(0.01)
+
+    pool.destroy()  # empties free_pool_ while the create is parked
+    stub_connect["gate"].set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    assert result["conn"] is not None, "the borrower lost the connection it created"
+
+
 def test_destroy_disconnects_every_idle_connection(stub_connect):
     pool = ConnectionPool(uri=NetworkAddress("127.0.0.1", 1), max_size=3)
     conns = list(pool.free_pool_)

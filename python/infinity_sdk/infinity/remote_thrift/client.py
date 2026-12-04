@@ -260,12 +260,29 @@ class ThriftInfinityClient:
                 try:
                     with self.lock.gen_wlock():
                         old_session_i = self.session_i
+                        # A previous attempt may have failed to reconnect and
+                        # left `client` as None (see `_close_transport_after_failure`).
+                        # Rebuild it here, under the same write lock, so the next
+                        # RPC does not call a method on None.
+                        if self.client is None:
+                            self._reconnect()
                         ret = func(self, *args, **kwargs)
                         break
                 except TTransportException as e:
                     with self.lock.gen_wlock():
                         if old_session_i == self.session_i:
-                            self._reconnect()
+                            try:
+                                self._reconnect()
+                            except (TTransportException, OSError) as reconnect_error:
+                                # The server is still down. This is the same
+                                # class of failure as the one that brought us
+                                # here, so stay inside the retry loop instead of
+                                # letting it escape: `client` is None now, and
+                                # the next iteration rebuilds it.
+                                self.logger.debug(
+                                    f"Tried {i} times, reconnect failed: {reconnect_error!s}"
+                                )
+                                continue
                             self.session_i += 1
                             self.logger.debug(
                                 f"Tried {i} times, session_id: {self.session_id}, session_i: {self.session_i}, exception: {e!s}"
