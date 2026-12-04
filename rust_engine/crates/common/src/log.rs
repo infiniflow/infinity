@@ -394,23 +394,34 @@ pub fn set_level(level: Level) {
 #[macro_export]
 macro_rules! log_at {
     // Message plus structured fields.
-    ($level:expr, $fmt:literal $(, $arg:expr)* ; $($key:ident = $val:expr),* $(,)?) => {
-        $crate::log::emit_with(
-            $level,
-            module_path!(),
-            format_args!($fmt $(, $arg)*),
-            &[$( (stringify!($key), $crate::log::from_value($val)) ),*],
-        )
-    };
+    ($level:expr, $fmt:literal $(, $arg:expr)* ; $($key:ident = $val:expr),* $(,)?) => {{
+        // The check comes **before** the arguments: Rust evaluates them on the
+        // way into `emit_with`, so a filtered record would still run
+        // `format_args!` and every `from_value` (which allocates for a string).
+        // §7 of the logging docs promises a filtered record costs one atomic
+        // load; `emit` keeps its own check for direct callers.
+        let __level = $level;
+        if $crate::log::enabled(__level) {
+            $crate::log::emit_with(
+                __level,
+                module_path!(),
+                format_args!($fmt $(, $arg)*),
+                &[$( (stringify!($key), $crate::log::from_value($val)) ),*],
+            );
+        }
+    }};
     // Message only.
-    ($level:expr, $($arg:tt)*) => {
-        $crate::log::emit_with(
-            $level,
-            module_path!(),
-            format_args!($($arg)*),
-            &[],
-        )
-    };
+    ($level:expr, $($arg:tt)*) => {{
+        let __level = $level;
+        if $crate::log::enabled(__level) {
+            $crate::log::emit_with(
+                __level,
+                module_path!(),
+                format_args!($($arg)*),
+                &[],
+            );
+        }
+    }};
 }
 
 #[macro_export]
@@ -782,6 +793,34 @@ mod tests {
         assert_eq!(f32::NEG_INFINITY.into_field_value().text, "null");
         // A finite value keeps its digits.
         assert_eq!(1.5f64.into_field_value().text, "1.5");
+    }
+
+    /// A filtered record must not evaluate its arguments.
+    ///
+    /// Rust evaluates a call's arguments before entering the callee, so a macro
+    /// that just forwards to `emit_with` still runs `format_args!` and every
+    /// `from_value` - which allocates for a string - at a level that will
+    /// discard the record. The engine logs several such calls per seal, on the
+    /// write path. The macro checks `enabled` first instead.
+    #[test]
+    fn a_filtered_record_does_not_build_its_fields() {
+        // Default level is `Info`, so a debug record is filtered.
+        assert!(!enabled(Level::Debug));
+        let built = std::cell::Cell::new(0);
+        let value = || {
+            built.set(built.get() + 1);
+            FieldValue::string("never rendered")
+        };
+        log_debug!("filtered"; field = value());
+        assert_eq!(
+            built.get(),
+            0,
+            "the field was converted for a dropped record"
+        );
+        log_at!(Level::Debug, "filtered {}", value().text);
+        // A level that passes still builds everything.
+        log_at!(Level::Critical, "kept"; field = value());
+        assert_eq!(built.get(), 1);
     }
 
     /// A rotation that cannot move the live file must not truncate it.

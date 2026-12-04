@@ -613,9 +613,14 @@ impl Config {
                 self.log_file_rotate_count,
             ))
         };
+        // An empty filename means console-only, so the console sink is
+        // forced on there: `log_to_stdout` defaults to `false` (the reference's
+        // value for a file sink), and honouring it with no file would leave the
+        // logger with no sink at all - every record, including the converted
+        // startup diagnostics, silently discarded.
         common::log::Settings {
             level: self.log_level.into(),
-            to_console: self.log_to_stdout,
+            to_console: self.log_to_stdout || file.is_none(),
             file,
         }
     }
@@ -1085,6 +1090,32 @@ mod tests {
         assert_eq!(buffer_size_for_memory(Some(100), Some(60)), 54);
         assert_eq!(buffer_size_for_memory(Some(60), Some(100)), 54);
         assert_eq!(buffer_size_for_memory(None, Some(60)), 54);
+    }
+
+    /// An empty filename must not leave the logger with **no sink**.
+    ///
+    /// `log_filename = ""` is how the reference says "console only", but
+    /// `log_to_stdout` defaults to `false` (the value for a file sink). Taking
+    /// the two at face value yields neither a file nor a console, and the
+    /// logger drops every record - including the startup diagnostics.
+    #[test]
+    fn an_empty_log_filename_still_logs_to_the_console() {
+        let mut config = Config::default();
+        config.log_filename = String::new();
+        assert!(!config.log_to_stdout(), "the default is still file-only");
+        let settings = config.log_settings();
+        assert!(settings.file.is_none(), "no file sink for an empty name");
+        assert!(settings.to_console, "console-only needs the console sink");
+
+        // A configured filename keeps the documented file-only behaviour.
+        let mut config = Config::default();
+        config.log_filename = "infinity.log".to_string();
+        let settings = config.log_settings();
+        assert!(settings.file.is_some());
+        assert!(
+            !settings.to_console,
+            "a file sink does not silently add a console sink"
+        );
     }
 
     /// C++: `ConfigTest.test2`.

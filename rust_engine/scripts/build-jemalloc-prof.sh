@@ -69,25 +69,45 @@ cargo build -p cli --bin infinity --no-default-features --features jemalloc-prof
   $profile_flag "${cargo_extra[@]}" 2>&1 | grep -E "^(error|warning: unused)" | head -5
 set -e
 
-# `target/<profile>/build/tikv-jemalloc-sys-<hash>/out/lib64` is what the crate
-# installs into; the link directive looks in `out/lib`. Link every one of them:
-# a hash directory per feature/version combination, and more than one may exist.
+# The tree cargo actually built into. `--target-dir`, `CARGO_TARGET_DIR` and a
+# `[build] target-dir` in `.cargo/config.toml` all move it away from `target/`,
+# and the repair below only helps if it looks where the sys crate was unpacked.
+target_dir=""
+for ((i = 0; i < ${#cargo_extra[@]}; i++)); do
+  case "${cargo_extra[$i]}" in
+    --target-dir) target_dir="${cargo_extra[$((i + 1))]}" ;;
+    --target-dir=*) target_dir="${cargo_extra[$i]#--target-dir=}" ;;
+  esac
+done
+if [ -z "$target_dir" ]; then
+  # `cargo metadata` reports the effective directory, so it covers
+  # `CARGO_TARGET_DIR` and the config file. It does not take `--target-dir`,
+  # which is why that is read above.
+  target_dir="$(cargo metadata --format-version 1 --no-deps 2>/dev/null \
+    | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p' | head -1)"
+fi
+[ -n "$target_dir" ] || target_dir="target"
+
+# `<target_dir>/<profile>/build/tikv-jemalloc-sys-<hash>/out/lib64` is what the
+# crate installs into; the link directive looks in `out/lib`. Link every one of
+# them: a hash directory per feature/version combination, and more than one may
+# exist.
 linked=0
-# `target/<profile>/build/tikv-jemalloc-sys/<hash>/out`: cargo nests the hash
-# one level below the crate name, so the glob has to as well.
-for dep_out in target/*/build/tikv-jemalloc-sys/*/out; do
+# Cargo nests the hash one level below the crate name, so the glob has to as
+# well.
+for dep_out in "$target_dir"/*/build/tikv-jemalloc-sys/*/out; do
   [ -d "$dep_out/lib64" ] || continue
   if [ ! -e "$dep_out/lib" ]; then
     ln -s lib64 "$dep_out/lib"
     linked=$((linked + 1))
   fi
 done
-echo "== linked $linked lib64 -> lib"
+echo "== linked $linked lib64 -> lib under $target_dir"
 
 echo "== building"
 cargo build -p cli --bin infinity --no-default-features --features jemalloc-prof \
   $profile_flag "${cargo_extra[@]}"
 
-bin="target/$profile_name/infinity"
+bin="$target_dir/$profile_name/infinity"
 echo "== built $bin"
 echo "   run it with: _RJEM_MALLOC_CONF=\"prof:true,prof_active:true,prof_prefix:$PWD/.scratch/heap,lg_prof_sample:19\" $bin -f conf/infinity_conf.toml"

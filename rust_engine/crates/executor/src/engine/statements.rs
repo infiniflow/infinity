@@ -1043,7 +1043,7 @@ impl Engine {
         engine.recompute_memindex_total();
         mark("recover_mem_index");
         if profile {
-            common::log_debug!("open total: {:?}", open_start.elapsed());
+            common::log_info!("open total: {:?}", open_start.elapsed());
         }
         // The engine is complete: its `Drop` releases the registration, and the
         // guard must not undo it under a live engine.
@@ -5101,7 +5101,7 @@ impl Engine {
             }
         }
         if profile {
-            common::log_debug!(
+            common::log_info!(
                 "hnsw build profile: {:?} for {inserted} rows (since statement start {:?})",
                 t_build.elapsed(),
                 t_read.elapsed()
@@ -5920,14 +5920,14 @@ impl Engine {
         };
         if complete >= reserved {
             if ft_trace_enabled(key) {
-                common::log_debug!(
+                common::log_info!(
                     "[FT] {key} reuse docs={complete} reserved={reserved} segs={segments} tail={tail} overridden={overridden}"
                 );
             }
             return (Some(idx), epoch);
         }
         if ft_trace_enabled(key) {
-            common::log_debug!(
+            common::log_info!(
                 "[FT] {key} rebuild: cached docs={complete} < reserved={reserved} segs={segments} tail={tail} overridden={overridden}"
             );
         }
@@ -6084,7 +6084,7 @@ impl Engine {
         // only, not for the whole table.
         let mut first = index.load_sealed_scoped(&catalog_chunks) as usize;
         if ft_trace_enabled(&key) {
-            common::log_debug!(
+            common::log_info!(
                 "[FT] {key} build dir={build_dir} segs_loaded={} first={first} catalog_chunks={}",
                 index.reader.segments.len(),
                 catalog_chunks.len()
@@ -6111,7 +6111,7 @@ impl Engine {
             if let Some(hole) = index.first_coverage_hole() {
                 let dropped = index.drop_chunks_from(hole);
                 if ft_trace_enabled(&key) {
-                    common::log_debug!(
+                    common::log_info!(
                         "[FT] {key} chunks cover {covered} < reserved {reserved}, hole at row \
                          {hole}: dropped {dropped} chunk(s), rebuilding from there"
                     );
@@ -6501,7 +6501,7 @@ impl Engine {
                     .flat_map(|m| m.docs.keys().copied())
                     .filter(|row| g.overridden.contains(row))
                     .count();
-                common::log_debug!(
+                common::log_info!(
                     "[FT] {tkey}.{column} reindexed {} rows at base={base} segs={} tail={} overridden={} shadowed_tail_rows={shadowed}",
                     rows.len(),
                     g.reader.segments.len(),
@@ -9724,7 +9724,7 @@ impl Engine {
                 match shared {
                     Some(shared) => {
                         let g = shared.read().await;
-                        common::log_debug!(
+                        common::log_info!(
                             "[FT] {tkey}.{} MATCH {:?} -> 0 rows; docs={} segs={} tail={} overridden={}",
                             m.column,
                             m.args.first().map(|a| format!("{a:?}")).unwrap_or_default(),
@@ -9734,7 +9734,7 @@ impl Engine {
                             g.overridden.len()
                         );
                     }
-                    None => common::log_debug!(
+                    None => common::log_info!(
                         "[FT] {tkey}.{} MATCH -> 0 rows; no cached index",
                         m.column
                     ),

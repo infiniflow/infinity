@@ -127,7 +127,7 @@ impl Engine {
         // table's deleted rows with it.
         let deleted = self.tombstone_set(table)?;
         if crate::engine::text_index::ft_trace_enabled(&self.table_key(table)) {
-            common::log_debug!(
+            common::log_info!(
                 "[FT] optimize_fulltext_locked {table} indexes={} cached={}",
                 catalog_indexes.len(),
                 cached.len()
@@ -153,7 +153,7 @@ impl Engine {
                     }
                     merges += done;
                     if crate::engine::text_index::ft_trace_enabled(&self.table_key(table)) {
-                        common::log_debug!(
+                        common::log_info!(
                             "[FT] {table}.{column} optimize merged {done}, republishing records"
                         );
                     }
@@ -190,7 +190,7 @@ impl Engine {
                     }
                     merges += done;
                     if crate::engine::text_index::ft_trace_enabled(&self.table_key(table)) {
-                        common::log_debug!(
+                        common::log_info!(
                             "[FT] {table}.{column} optimize merged {done} (uncached), \
                              republishing records"
                         );
@@ -218,7 +218,7 @@ impl Engine {
             return;
         };
         if crate::engine::text_index::ft_trace_enabled(&qualified) {
-            common::log_debug!(
+            common::log_info!(
                 "[FT] republish {qualified}.{column} idx={index_id} tbl={}",
                 meta.id
             );
@@ -990,7 +990,7 @@ impl Engine {
                     .map(|e| (e.segments.keys().copied().collect::<Vec<_>>(), e.live_rows))
                     .unwrap_or_default()
             };
-            common::log_debug!(
+            common::log_info!(
                 "[FT] {table} compacted: next_seg={next_seg} merged_rows={} sources={source_ids:?} live_segments={segments:?} live_rows={live_rows:?}",
                 rows.len()
             );
@@ -1629,7 +1629,7 @@ impl Engine {
         // without refreshing.
         self.recompute_memindex_total();
         if profile {
-            common::log_debug!("checkpoint total: {:?}", ckpt_start.elapsed());
+            common::log_info!("checkpoint total: {:?}", ckpt_start.elapsed());
         }
         Ok(())
     }

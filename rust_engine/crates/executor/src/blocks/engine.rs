@@ -7425,7 +7425,7 @@ impl Engine {
                 // the files on disk is either not catalogued yet (the count here
                 // comes from `SegmentIndexIDs -> ChunkIDs`) or was never counted.
                 if crate::engine::text_index::ft_trace_enabled("opt") {
-                    common::log_debug!(
+                    common::log_info!(
                         "[OPT] {}.{} skip: {} live chunk(s), {} row(s)",
                         im.table,
                         im.name,
@@ -7456,7 +7456,7 @@ impl Engine {
                 // over-counted `rows` (a replayed append buffer added to rows a
                 // chunk already covers) parks the index here for good.
                 if crate::engine::text_index::ft_trace_enabled("opt") {
-                    common::log_debug!(
+                    common::log_info!(
                         "[OPT] {}.{} skip: newest chunk covers {covered} of {rows} row(s)",
                         im.table,
                         im.name

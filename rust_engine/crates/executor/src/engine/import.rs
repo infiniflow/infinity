@@ -857,7 +857,7 @@ impl Engine {
         self.seal_pending_over_budget(table).await;
         let t_bottom = t3.elapsed();
         if profile {
-            common::log_debug!(
+            common::log_info!(
                 "import profile: rows={} read={:?} encode={:?} commit={:?} bottom={:?}",
                 total_rows,
                 t_read,

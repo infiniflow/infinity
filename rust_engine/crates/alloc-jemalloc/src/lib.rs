@@ -34,8 +34,11 @@
 //!   target/release/infinity -f conf/infinity_conf.toml
 //!
 //! # Send SIGUSR2 for a snapshot without stopping the server. One file per
-//! # signal, named `<prof_prefix>.<pid>.<n>.heap`; the earlier file is the base
-//! # for the diff below.
+//! # signal, named `<prof_prefix>.<pid>.<seq>.m<n>.heap`: `<seq>` counts every
+//! # dump (the final one included), `m<n>` counts **manual** dumps only, and
+//! # `prof.dump` always takes the manual path - so the first two are
+//! # `.0.m0.heap` and `.1.m1.heap`. The earlier file is the base for the diff
+//! # below.
 //! kill -USR2 <pid>
 //! ```
 //!
@@ -47,9 +50,9 @@
 //! Read a profile with `jeprof`:
 //!
 //! ```bash
-//! jeprof --show_bytes --tree <binary> /tmp/heap.<pid>.0.heap
+//! jeprof --show_bytes --tree <binary> /tmp/heap.<pid>.0.m0.heap
 //! # What grew between two snapshots - the question a leak actually asks:
-//! jeprof --show_bytes --base=/tmp/heap.<pid>.0.heap <binary> /tmp/heap.<pid>.1.heap
+//! jeprof --show_bytes --base=/tmp/heap.<pid>.0.m0.heap <binary> /tmp/heap.<pid>.1.m1.heap
 //! ```
 //!
 //! # Why not mimalloc
