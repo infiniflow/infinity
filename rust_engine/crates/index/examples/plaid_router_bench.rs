@@ -513,4 +513,64 @@ fn main() {
         "  candidate approx ({n_cand} docs x {per_row} tokens x {per_row} q): \
          token-outer {token_outer:.3} ms, query-outer {query_outer:.3} ms"
     );
+
+    // Same stage with the scores stored centroid-major: a document token's
+    // `n_query_tokens` scores are then one contiguous 128-byte run, so the max
+    // over tokens is four vector loads per token instead of 32 strided scalar
+    // ones. The router that produces this layout writes each centroid's scores
+    // contiguously, which the block-reuse loop order already does.
+    let mut scores_t = vec![0f32; k * per_row];
+    for q in 0..per_row {
+        for c in 0..k {
+            scores_t[c * per_row + q] = scores[q * k + c];
+        }
+    }
+    let centroid_major = time(5, || {
+        let mut sink = 0.0f32;
+        for c in 0..n_cand {
+            let ids = &cids[c * per_row..(c + 1) * per_row];
+            let mut acc = [f32x8::splat(f32::MIN); 4];
+            for &cid in ids {
+                let row = &scores_t[cid as usize * per_row..(cid as usize + 1) * per_row];
+                for (j, a) in acc.iter_mut().enumerate() {
+                    *a = a.simd_max(f32x8::from_slice(&row[j * 8..]));
+                }
+            }
+            sink += acc.iter().map(|a| a.reduce_max()).sum::<f32>();
+        }
+        sink
+    });
+    println!("    centroid-major + 4x f32x8 max: {centroid_major:.3} ms");
+
+    // The router writes `[n_query_tokens][k]` and that is the layout the flat
+    // path's threshold check and probe ranking also read, so the transposed
+    // copy is the alternative to changing the router: 32x32 tiles keep both
+    // sides of the copy in cache.
+    let together = time(5, || {
+        let mut sink = 0.0f32;
+        let mut t = vec![0f32; k * per_row];
+        const T: usize = 32;
+        for c0 in (0..k).step_by(T) {
+            for q0 in (0..per_row).step_by(T) {
+                for q in q0..(q0 + T).min(per_row) {
+                    for c in c0..(c0 + T).min(k) {
+                        t[c * per_row + q] = scores[q * k + c];
+                    }
+                }
+            }
+        }
+        for c in 0..n_cand {
+            let ids = &cids[c * per_row..(c + 1) * per_row];
+            let mut acc = [f32x8::splat(f32::MIN); 4];
+            for &cid in ids {
+                let row = &t[cid as usize * per_row..(cid as usize + 1) * per_row];
+                for (j, a) in acc.iter_mut().enumerate() {
+                    *a = a.simd_max(f32x8::from_slice(&row[j * 8..]));
+                }
+            }
+            sink += acc.iter().map(|a| a.reduce_max()).sum::<f32>();
+        }
+        sink
+    });
+    println!("    transpose + centroid-major: {together:.3} ms");
 }

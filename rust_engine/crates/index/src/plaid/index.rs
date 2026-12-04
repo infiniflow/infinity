@@ -24,6 +24,8 @@
 //! loaded through `LoadFromPtr`; this port always owns the data (the executor's
 //! chunk loader decodes owned buffers, and mmap is an exempt primitive).
 
+use std::simd::f32x8;
+use std::simd::num::SimdFloat;
 use std::sync::Arc;
 
 use common::{Error, Result};
@@ -1054,57 +1056,71 @@ impl PlaidIndex {
         scores
     }
 
-    /// C++: `PlaidIndex::ApproximateScore`.
+    /// C++: `PlaidIndex::ApproximateScore` and `ApproximateScoreSparse`.
+    ///
+    /// `scores` is centroid-major - one query token's score for every centroid
+    /// of the probe sits in a `stride`-long row, padding `f32::MIN` - so a
+    /// document token's whole score vector is contiguous and the maxima are
+    /// lane-wise vector maxima. `map` translates a centroid id to its row when
+    /// the table holds only the probed centroids.
+    ///
+    /// The sum of the per-query-token maxima is what the token-major walk
+    /// computed; a query token whose centroid was never scored stays at
+    /// `f32::MIN` and is left out, exactly as before.
     fn approximate_score(
-        &self,
         doc_centroid_ids: &[u32],
-        query_centroid_scores: &[f32],
+        scores: &[f32],
         n_query_tokens: usize,
+        stride: usize,
+        map: Option<&[u32]>,
     ) -> f32 {
-        // Query token outer, document tokens inner: `query_centroid_scores` is
-        // `[n_query_tokens][k]`, so one query token's row is a `k`-long window a
-        // document's centroid ids index into. Walking it document-token outer
-        // instead strides `k * 4` bytes per query token - one cache line per
-        // (document token, query token) pair, and a `max_scores` allocation per
-        // candidate. Both orders take the same maxima, and the sum below keeps
-        // the query-token order, so the score is unchanged.
-        let k = self.n_centroids as usize;
-        let mut total = 0.0f32;
-        for row in query_centroid_scores.chunks_exact(k).take(n_query_tokens) {
-            let mut best = f32::MIN;
-            for &cid in doc_centroid_ids {
-                best = best.max(row[cid as usize]);
+        // Up to `MAX_LANES * 8` query tokens stay in registers; a wider query
+        // falls back to the scalar walk over the same rows.
+        const MAX_LANES: usize = 8;
+        let lanes = stride / 8;
+        if lanes > MAX_LANES {
+            let mut total = 0f32;
+            for q in 0..n_query_tokens {
+                let mut best = f32::MIN;
+                for &cid in doc_centroid_ids {
+                    let at = match map {
+                        Some(map) => match map.get(cid as usize) {
+                            Some(&i) if i != u32::MAX => i as usize,
+                            _ => continue,
+                        },
+                        None => cid as usize,
+                    };
+                    best = best.max(scores[at * stride + q]);
+                }
+                if best > f32::MIN {
+                    total += best;
+                }
             }
-            if best > f32::MIN {
-                total += best;
+            return total;
+        }
+        let mut acc = [f32x8::splat(f32::MIN); MAX_LANES];
+        for &cid in doc_centroid_ids {
+            let at = match map {
+                Some(map) => match map.get(cid as usize) {
+                    Some(&i) if i != u32::MAX => i as usize,
+                    _ => continue,
+                },
+                None => cid as usize,
+            };
+            let row = &scores[at * stride..(at + 1) * stride];
+            for (lane, chunk) in acc.iter_mut().zip(row.as_chunks::<8>().0) {
+                *lane = lane.simd_max(f32x8::from_slice(chunk));
+            }
+        }
+        let mut total = 0f32;
+        for (lane, acc) in acc.iter().enumerate().take(lanes) {
+            for (i, &value) in acc.to_array().iter().enumerate() {
+                if lane * 8 + i < n_query_tokens && value > f32::MIN {
+                    total += value;
+                }
             }
         }
         total
-    }
-
-    /// C++: `PlaidIndex::ApproximateScoreSparse`.
-    fn approximate_score_sparse(
-        &self,
-        doc_centroid_ids: &[u32],
-        sparse_scores: &[f32],
-        sparse_centroid_id_map: &[u32],
-        n_query_tokens: usize,
-    ) -> f32 {
-        let mut max_scores = vec![f32::MIN; n_query_tokens];
-        for &cid in doc_centroid_ids {
-            let Some(&sparse_idx) = sparse_centroid_id_map.get(cid as usize) else {
-                continue;
-            };
-            if sparse_idx == u32::MAX {
-                continue;
-            }
-            let row = &sparse_scores
-                [sparse_idx as usize * n_query_tokens..(sparse_idx as usize + 1) * n_query_tokens];
-            for q in 0..n_query_tokens {
-                max_scores[q] = max_scores[q].max(row[q]);
-            }
-        }
-        max_scores.iter().filter(|s| **s > f32::MIN).sum()
     }
 
     /// One f32 row per candidate token: `centroid[centroid_ids[t]] +
@@ -1295,8 +1311,11 @@ impl PlaidIndex {
                 probed = nearest;
             }
         }
-        // Sparse scores, layout [n_sparse, n_query_tokens].
-        let mut sparse = vec![0f32; probed.len() * n_query_tokens];
+        // Sparse scores, layout [n_sparse, nq_pad] so a row is a whole number of
+        // lanes and the padding - `f32::MIN`, never a maximum - lets the
+        // candidate approximation take lane-wise maxima.
+        let nq_pad = n_query_tokens.next_multiple_of(8);
+        let mut sparse = vec![f32::MIN; probed.len() * nq_pad];
         let mut id_map = vec![u32::MAX; k];
         for (i, &cid) in probed.iter().enumerate() {
             id_map[cid as usize] = i as u32;
@@ -1307,7 +1326,7 @@ impl PlaidIndex {
                 if !self.colbertsar_mode {
                     score += norms[cid as usize];
                 }
-                sparse[i * n_query_tokens + q] = score;
+                sparse[i * nq_pad + q] = score;
             }
         }
         (probed, sparse, id_map)
@@ -1414,13 +1433,21 @@ impl PlaidIndex {
         if candidates.is_empty() {
             return PlaidQueryResult::default();
         }
+        // The scores are what makes the approximation cheap to read; the copy
+        // that lays them out centroid-major is paid for by the candidates below,
+        // so it waits until their count is known.
+        let nq_pad = n_query_tokens.next_multiple_of(8);
+        let scores_cm = transpose_centroid_major(&scores, k, n_query_tokens, nq_pad);
         let mut doc_scores: Vec<(f32, u32)> = candidates
             .iter()
             .map(|&doc_id| {
                 let start = self.doc_offsets[doc_id as usize] as usize;
                 let len = self.doc_lens[doc_id as usize] as usize;
                 let ids = &self.centroid_ids[start..start + len];
-                (self.approximate_score(ids, &scores, n_query_tokens), doc_id)
+                (
+                    Self::approximate_score(ids, &scores_cm, n_query_tokens, nq_pad, None),
+                    doc_id,
+                )
             })
             .collect();
 
@@ -1486,7 +1513,13 @@ impl PlaidIndex {
                 let len = self.doc_lens[doc_id as usize] as usize;
                 let ids = &self.centroid_ids[start..start + len];
                 (
-                    self.approximate_score_sparse(ids, &sparse, &id_map, n_query_tokens),
+                    Self::approximate_score(
+                        ids,
+                        &sparse,
+                        n_query_tokens,
+                        n_query_tokens.next_multiple_of(8),
+                        Some(&id_map),
+                    ),
                     doc_id,
                 )
             })
@@ -2078,6 +2111,37 @@ impl PlaidIndex {
 
 fn sort_desc(scores: &mut [(f32, u32)]) {
     scores.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+}
+
+/// `[n_query_tokens][k]` → centroid-major `[k][nq_pad]`, padding `f32::MIN`.
+///
+/// The probe's threshold check and the candidate approximation both read one
+/// centroid's scores for every query token, which the router's row-major product
+/// makes a stride-`k` walk: one cache line per (document token, query token)
+/// pair, and 9x the work of the lane-wise maxima the centroid-major table
+/// allows. Tiling 32x32 keeps both sides of the copy in cache, and the copy is
+/// an eighth of the strided reads it replaces.
+fn transpose_centroid_major(
+    scores: &[f32],
+    k: usize,
+    n_query_tokens: usize,
+    nq_pad: usize,
+) -> Vec<f32> {
+    const T: usize = 32;
+    let mut out = vec![f32::MIN; k * nq_pad];
+    for c0 in (0..k).step_by(T) {
+        let c_end = (c0 + T).min(k);
+        for q0 in (0..n_query_tokens).step_by(T) {
+            let q_end = (q0 + T).min(n_query_tokens);
+            for q in q0..q_end {
+                let src = &scores[q * k + c0..q * k + c_end];
+                for (c, &value) in (c0..c_end).zip(src) {
+                    out[c * nq_pad + q] = value;
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Keeps `top` the `take` highest `(score, id)` pairs seen, descending by score.
