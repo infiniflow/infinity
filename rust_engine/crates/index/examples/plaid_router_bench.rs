@@ -15,7 +15,7 @@
 //! Times PLAID's router — the `n_query_tokens × n_centroids` inner products —
 //! under three loop orders, and the two-level routing of MARS §3.
 //!
-//! `cargo run --release -p index --example plaid_router_bench`
+//! `cargo run --release -p index --example plaid_router_bench [rows] [recall]`
 //!
 //! The three variants compute the same matrix, so this isolates memory traffic
 //! and register reuse, not algorithmic work:
@@ -29,6 +29,16 @@
 //!    token.
 //! 3. `two_level` — MARS §3's routing: score a few thousand coarse centroids,
 //!    then only the leaves under the probed coarse clusters.
+//!
+//! `recall` as the second argument adds an exhaustive-MaxSim comparison. It only
+//! means something on data k-means can compress - real embeddings. Every
+//! generator tried here scored 0 recall for **both** the current code and the
+//! reference port, for a reason each time: i.i.d. uniform tokens leave every
+//! residual as large as the vector, a shared 512-centre lattice makes documents
+//! indistinguishable at the centroid level, and Gaussian tokens over 25k
+//! distinct contents with 4k centroids leave a residual ten times the centroid's
+//! norm. So the mode measures the harness, not quality; use a real corpus
+//! (`tools/bench_multivector.py`) for recall.
 
 #![feature(portable_simd)]
 
@@ -42,6 +52,64 @@ use index::simd::ip;
 /// Query tokens per accumulator group in [`blocked`]: also the length of its
 /// accumulator array.
 const GROUP: usize = 8;
+
+/// Documents that share their token content, i.e. the size of the near-duplicate
+/// group a query is expected to return.
+///
+/// Gaussian tokens alone leave one relevant document per query and recall is
+/// then 0 or 1; a group of near-duplicates makes the metric graded - how much
+/// of the group the shortlist kept - which is the regime PLAID's centroid
+/// approximation is actually stressed in.
+const DUPLICATE_GROUP: usize = 10;
+
+/// Noise a duplicate carries on top of its group's tokens.
+const DUPLICATE_NOISE: f32 = 0.1;
+
+fn gaussian(state: &mut u64) -> f32 {
+    let mut uniform = || {
+        *state ^= *state << 13;
+        *state ^= *state >> 7;
+        *state ^= *state << 17;
+        ((*state >> 40) as f32 + 0.5) / (1u64 << 24) as f32
+    };
+    let u1 = uniform();
+    let u2 = uniform();
+    (-2.0 * u1.ln()).sqrt() * (std::f32::consts::TAU * u2).cos()
+}
+
+/// The group's token `t`, the content [`DUPLICATE_GROUP`] documents share.
+fn group_token(group: usize, token: usize, dim: usize) -> Vec<f32> {
+    let mut state = 0x9E37_79B9_7F4A_7C15u64
+        ^ (group as u64).wrapping_mul(0x0000_0100_0000_01B3)
+        ^ (token as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F);
+    (0..dim).map(|_| gaussian(&mut state)).collect()
+}
+
+/// The corpus the index is built from, regenerated on demand: the recall check
+/// needs the vectors to compute an exhaustive MaxSim, and a run that loads a
+/// cached index does not otherwise hold them.
+///
+/// Tokens are Gaussian, so k-means partitions the space the way it does on real
+/// embeddings. Two degenerate corpora were tried first and both made recall
+/// meaningless: i.i.d. uniform points leave every residual as large as the
+/// vector (8192 centres cannot compress a million noise samples), and drawing
+/// every token from a shared lattice of 512 centres makes the documents
+/// indistinguishable at the centroid level - every document "owns" the same
+/// centroids, so the approximation scores them the same and the shortlist is a
+/// random draw. Both scored 0 recall with the reference code as well.
+fn synthetic_corpus(rows: usize, per_row: usize, dim: usize) -> Vec<f32> {
+    let mut flat = Vec::with_capacity(rows * per_row * dim);
+    for d in 0..rows {
+        let group = d / DUPLICATE_GROUP;
+        let mut state = 0x2545_F491_4F6C_DD1Du64 ^ (d as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        for t in 0..per_row {
+            for value in group_token(group, t, dim) {
+                flat.push(value + DUPLICATE_NOISE * gaussian(&mut state));
+            }
+        }
+    }
+    flat
+}
 
 fn synth(rows: usize, dim: usize, seed: u64) -> Vec<f32> {
     let mut state = seed | 1;
@@ -258,17 +326,7 @@ fn main() {
         );
         index
     } else {
-        let mut flat = Vec::with_capacity(total * dim);
-        for _ in 0..total {
-            flat.extend_from_slice(&synth(1, dim, 0xA5A5_1234_5678_9ABC));
-        }
-        let mut state = 0x9E37_79B9_7F4A_7C15u64;
-        for x in flat.iter_mut() {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            *x += ((state >> 40) as f32 / (1u64 << 24) as f32) - 0.5;
-        }
+        let flat = synthetic_corpus(rows, per_row, dim);
         let lens = vec![per_row as u32; rows];
         let mut index = PlaidIndex::new(0, dim as u32, 4, k, false).unwrap();
         index.train(k, &flat, total, 4).unwrap();
@@ -573,4 +631,126 @@ fn main() {
         sink
     });
     println!("    transpose + centroid-major: {together:.3} ms");
+
+    // ── Recall against an exhaustive MaxSim ───────────────────────────────
+    // `recall` as the second argument. Every setting here runs with the
+    // centroid-score threshold disabled: at this corpus size the default cut
+    // discards every probed centroid, the fallback then fixes the candidate set
+    // at one list per query token, and both the probe count and the
+    // approximation's quality stop showing up in the result.
+    if std::env::args().nth(2).as_deref() == Some("recall") {
+        let flat = synthetic_corpus(rows, per_row, dim);
+        let n_queries = 3usize;
+        // A query is one group's token content with noise on it, so the
+        // exhaustive top ten is that group's ten near-duplicate documents and
+        // recall@10 asks how much of the group the shortlist kept.
+        let n_groups = rows / DUPLICATE_GROUP;
+        let query_of = |qi: usize| {
+            let group = (qi * (n_groups / 3 + 1)) % n_groups;
+            let mut state = 0x51ED_2701_9E37_79B9u64 + qi as u64;
+            let mut q = Vec::with_capacity(per_row * dim);
+            for t in 0..per_row {
+                for value in group_token(group, t, dim) {
+                    q.push(value + 0.05 * gaussian(&mut state));
+                }
+            }
+            q
+        };
+        println!("\nexhaustive FP32 MaxSim over {rows} docs, {n_queries} queries:");
+        let mut truth: Vec<Vec<u32>> = Vec::with_capacity(n_queries);
+        for qi in 0..n_queries {
+            let q = query_of(qi);
+            let t = Instant::now();
+            let mut scored: Vec<(f32, u32)> = (0..rows)
+                .map(|d| {
+                    let mut total = 0f32;
+                    for qt in q.chunks_exact(dim) {
+                        let mut best = f32::MIN;
+                        for dt in 0..per_row {
+                            let at = (d * per_row + dt) * dim;
+                            best = best.max(ip(qt, &flat[at..at + dim]));
+                        }
+                        total += best;
+                    }
+                    (total, d as u32)
+                })
+                .collect();
+            scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+            truth.push(scored.iter().take(10).map(|x| x.1).collect());
+            println!(
+                "  query {qi}: {:.2} s for the scan",
+                t.elapsed().as_secs_f64()
+            );
+            if qi == 0 {
+                // How much room is there between the tenth and twentieth
+                // document? An i.i.d. corpus leaves ~1e-6, which no quantized
+                // score can resolve, and recall then measures nothing.
+                println!(
+                    "    top score {:.6}, rank 10 {:.6}, rank 20 {:.6}, rank 100 {:.6}",
+                    scored[0].0, scored[9].0, scored[19].0, scored[99].0
+                );
+            }
+        }
+        println!("{:<34}{:>10}{:>11}", "setting", "ms/query", "recall@10");
+        for &(label, nprobe, n_doc, n_full) in &[
+            ("nprobe 1,  full 100", 1usize, 1000usize, 100usize),
+            ("nprobe 2,  full 100", 2, 1000, 100),
+            ("nprobe 4,  full 100", 4, 1000, 100),
+            ("nprobe 8,  full 100", 8, 1000, 100),
+            ("nprobe 8,  full 10", 8, 1000, 10),
+            ("nprobe 8,  full 25", 8, 1000, 25),
+            ("nprobe 16, full 100", 16, 1000, 100),
+        ] {
+            let mut ms = 0.0;
+            let mut hit = 0.0;
+            for (qi, want) in truth.iter().enumerate() {
+                let q = query_of(qi);
+                let t = Instant::now();
+                let r =
+                    index.search_with_bitmask(&q, per_row, 10, &mask, nprobe, 0.0, n_doc, n_full);
+                ms += t.elapsed().as_secs_f64() * 1000.0;
+                hit += want.iter().filter(|w| r.ids.contains(w)).count() as f64 / want.len() as f64;
+            }
+            println!(
+                "{label:<34}{:>10.3}{:>11.2}",
+                ms / n_queries as f64,
+                hit / n_queries as f64
+            );
+        }
+        // What the index actually answered, in FP32 terms: a returned id whose
+        // true score is far under the tenth document's means the shortlist is
+        // bad, not that the scores are tied.
+        let q = query_of(0);
+        let true_score = |d: u32| {
+            let mut total = 0f32;
+            for qt in q.chunks_exact(dim) {
+                let mut best = f32::MIN;
+                for dt in 0..per_row {
+                    let at = (d as usize * per_row + dt) * dim;
+                    best = best.max(ip(qt, &flat[at..at + dim]));
+                }
+                total += best;
+            }
+            total
+        };
+        // The same query with the noise removed: a document's own tokens must
+        // retrieve it and its group, which is what the crate's single-token test
+        // asserts. If this fails too, the answer is about the pipeline, not the
+        // noise or the approximation.
+        let exact_q = &flat[..per_row * dim];
+        let exact = index.search_with_bitmask(exact_q, per_row, 10, &mask, 8, 0.0, 1000, 100);
+        println!(
+            "  doc 0's own tokens -> {:?} (want 0..{DUPLICATE_GROUP})",
+            exact.ids
+        );
+        let noisy = index.search_with_bitmask(&q, per_row, 10, &mask, 8, 0.0, 1000, 100);
+        let mut got: Vec<(f32, u32)> = noisy.ids.iter().map(|&d| (true_score(d), d)).collect();
+        got.sort_by(|a, b| b.0.total_cmp(&a.0));
+        println!(
+            "  query 0 answered {:?} -> true best {:.3}, truth's own first {:.3}",
+            noisy.ids,
+            got[0].0,
+            true_score(truth[0][0])
+        );
+    }
 }

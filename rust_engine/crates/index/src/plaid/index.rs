@@ -2379,6 +2379,52 @@ mod tests {
         }
     }
 
+    /// The reconstruct-and-dot kernel against the position-LUT one it replaced.
+    ///
+    /// Both compute `Σ_i max_j q_i·(centroid_j + bucket_weight(code_j))`; the LUT
+    /// adds the buckets of a byte before multiplying and the reconstruct path
+    /// multiplies first, so the two can differ in the last bits and nothing
+    /// else. A score that moved further would change which documents the
+    /// shortlist keeps, which is what recall depends on.
+    #[test]
+    fn the_reconstruct_path_scores_what_the_lut_scored() {
+        let (index, docs) = trained_index();
+        let quantizer = index.quantizer.as_ref().unwrap();
+        let dim = index.embedding_dimension as usize;
+        let packed_dim = index.packed_dim() as usize;
+        let doc_id = 2u32;
+        let n_q = 4usize;
+        let query = &docs[doc_id as usize][..n_q * dim];
+        let offsets = index.doc_offsets();
+        let start = offsets[doc_id as usize] as usize;
+        let len = index.doc_lens()[doc_id as usize] as usize;
+
+        let mut lut_total = 0.0f32;
+        for q in 0..n_q {
+            let token = &query[q * dim..(q + 1) * dim];
+            let table = quantizer.ip_distance_table(token).unwrap();
+            let mut lut = vec![0f32; packed_dim * 256];
+            quantizer.build_position_lut(&table, &mut lut).unwrap();
+            let mut best = f32::MIN;
+            for d in 0..len {
+                let emb = start + d;
+                let cid = index.centroid_ids()[emb] as usize;
+                let centroid = &index.centroids_data()[cid * dim..(cid + 1) * dim];
+                let residual = quantizer.single_ip_distance_from_lut(emb, &lut, index.packed());
+                best = best.max(crate::simd::ip(token, centroid) + residual);
+            }
+            if best > f32::MIN {
+                lut_total += best;
+            }
+        }
+
+        let got = index.exact_score(query, n_q, doc_id);
+        assert!(
+            (got - lut_total).abs() <= 1e-5 * lut_total.abs().max(1.0),
+            "reconstruct path {got} vs position LUT {lut_total}"
+        );
+    }
+
     #[test]
     fn bitmask_filters_candidates() {
         let (index, _) = trained_index();
