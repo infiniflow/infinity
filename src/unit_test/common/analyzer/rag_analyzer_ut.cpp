@@ -693,6 +693,48 @@ TEST_F(RAGAnalyzerTest, test_truncated_utf8_tail_does_not_crash) {
 //
 // The analyzer only builds the trie when rag/huqie.trie is absent, so the
 // temporary directory holds just huqie.txt and pos-id.def.
+// ragflow 4ec5bdd24: `Stemmer::Init` must be idempotent for the language it
+// already holds, and must release the old env before switching. Recreating the
+// env on every call leaked one SN_env per call, which is what the reference PR
+// fixed; here it also has to survive a language switch without keeping the old
+// stemmer's behaviour.
+TEST_F(RAGAnalyzerTest, test_stemmer_reuses_its_env) {
+    Stemmer stemmer;
+
+    ASSERT_TRUE(stemmer.Init(STEM_LANG_DUTCH));
+    std::string dutch;
+    ASSERT_TRUE(stemmer.Stem("huizen", dutch));
+    EXPECT_EQ(dutch, "huiz");
+
+    // Same language again: a no-op. Repeated calls must not change the result
+    // (they used to rebuild the env and leak the previous one).
+    for (int i = 0; i < 1000; ++i) {
+        ASSERT_TRUE(stemmer.Init(STEM_LANG_DUTCH)) << "call " << i;
+    }
+    std::string dutch_again;
+    ASSERT_TRUE(stemmer.Stem("huizen", dutch_again));
+    EXPECT_EQ(dutch_again, "huiz") << "the env stopped stemming after re-Init";
+
+    // Switching language must replace the env: English leaves "huizen" alone.
+    ASSERT_TRUE(stemmer.Init(STEM_LANG_ENGLISH));
+    std::string english;
+    ASSERT_TRUE(stemmer.Stem("huizen", english));
+    EXPECT_EQ(english, "huizen") << "the Dutch env survived the switch";
+    std::string running;
+    ASSERT_TRUE(stemmer.Stem("running", running));
+    EXPECT_EQ(running, "run");
+
+    // An out-of-range language is rejected without touching the current env.
+    EXPECT_FALSE(stemmer.Init(STEM_LANG_EOS));
+    std::string still_english;
+    ASSERT_TRUE(stemmer.Stem("running", still_english));
+    EXPECT_EQ(still_english, "run") << "a rejected Init damaged the live env";
+
+    stemmer.DeInit();
+    std::string after;
+    EXPECT_FALSE(stemmer.Stem("running", after)) << "Stem succeeded after DeInit";
+}
+
 // ragflow 752dc0215: a WordNet `.exc` file is optional. Deleting verb.exc must
 // leave Load() succeeding and, crucially, `Lemmatize(form, "v")` must not throw
 // `std::out_of_range` from `exceptions_.at("v")` - the fix seeds an empty map
