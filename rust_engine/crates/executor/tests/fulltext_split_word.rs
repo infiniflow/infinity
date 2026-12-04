@@ -57,9 +57,18 @@ async fn engine_with(columns: &[&str], analyzer: &str, rows: &str) -> (tempfile:
 }
 
 /// `(id, score)` per returned row, in rank order.
+///
+/// Every argument goes through [`sql_literal`]: a query containing `'` (the
+/// `don't` this file's subject matter invites) would otherwise end the SQL
+/// string early and fail the fixture with a parse error instead of the
+/// assertion the test means to make.
 async fn search(engine: &Engine, fields: &str, query: &str, options: &str) -> Vec<(i64, f64)> {
     let sql = format!(
-        "SELECT id, SCORE() FROM t SEARCH MATCH TEXT ('{fields}', '{query}', '{options}');"
+        "SELECT id, SCORE() FROM t SEARCH MATCH TEXT \
+         ({}, {}, {});",
+        sql_literal(fields),
+        sql_literal(query),
+        sql_literal(options)
     );
     match &engine.execute(&sql).await.unwrap()[0] {
         QueryResult::Rows { rows, .. } => rows
@@ -72,6 +81,12 @@ async fn search(engine: &Engine, fields: &str, query: &str, options: &str) -> Ve
             .collect(),
         other => panic!("expected rows, got {other:?}"),
     }
+}
+
+/// `s` as a SQL single-quoted literal. The lexer treats `''` inside a literal
+/// as one quote, which is the only escape a `'`-delimited string needs.
+fn sql_literal(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "''"))
 }
 
 fn ids(hits: &[(i64, f64)]) -> Vec<i64> {
@@ -176,4 +191,31 @@ async fn a_token_one_column_lacks_is_still_required_in_the_others() {
         let all = search(&engine, "title,body", query, "topn=10;operator=and").await;
         assert_eq!(ids(&all), [3], "{query}: {all:?}");
     }
+}
+
+/// `standard-<language>` keeps the default delimiters and analyzer, so its
+/// tokeniser differs from plain `standard` **only** by the stemmer field. The
+/// WAND path used to pick a tokeniser on the delimiters and the analyzer family
+/// alone, which left it on the default English stemmer: under
+/// `standard-french`, `manger` then searched the literal word while the
+/// parenthesized form searched the French stem, so `mangé` and `mangeais` were
+/// found by one spelling and not the other. Both paths must apply the
+/// language's stemmer, and it must be that stemmer rather than English's.
+#[tokio::test]
+async fn a_standard_language_stemmer_reaches_both_paths() {
+    // The three spellings share a French stem; English keeps them apart.
+    let rows = "(1, 'manger'), (2, 'mangé'), (3, 'mangeais')";
+    let (_dir, french) = engine_with(&["doc"], "standard-french", rows).await;
+    for word in ["manger", "mangé", "mangeais"] {
+        let plain = search(&french, "doc", word, "topn=10").await;
+        let grouped = search(&french, "doc", &format!("({word})"), "topn=10").await;
+        assert_same_hits(&plain, &grouped, word);
+        // The French stemmer folds all three onto one term.
+        assert_eq!(ids(&plain), [1, 2, 3], "{word}: {plain:?}");
+    }
+    // The same rows under plain `standard` must *not* fold: this proves the fix
+    // applies the column's language, not merely "some" stemmer.
+    let (_dir, english) = engine_with(&["doc"], "standard", rows).await;
+    let en = search(&english, "doc", "manger", "topn=10").await;
+    assert_eq!(ids(&en), [1], "plain `standard` keeps `manger` alone");
 }

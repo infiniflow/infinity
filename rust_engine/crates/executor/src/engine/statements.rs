@@ -9911,10 +9911,20 @@ impl Engine {
         // whitespace — see `whitespace_analyzer_impl.cpp`); a column indexed
         // with a real analyzer (`ik`, `rag-chinese`, `ngram`, …) tokenises with
         // that analyzer; anything else uses the standard tokenizer.
+        //
+        // The `stemmer` is a third setting to look for. `standard-<language>`
+        // keeps the default delimiters and analyzer (so `delims` and `analyzer`
+        // both stay `None`) and differs from plain `standard` solely by that
+        // field. A tokeniser chosen on the first two alone therefore stayed on
+        // the default English stemmer while the query-tree path analysed the
+        // same word with the column's language (`analyzer_of_index`), so one
+        // query had two spellings: under `standard-french` a bare `manger`
+        // searched the English stem and missed the rows `mangé`/`mangeais` that
+        // the parenthesized form found through the French stem.
         let tokenizer: TextTokenizer = match_columns(&m.column)
             .iter()
             .map(|c| self.index_tokenizer(table, c))
-            .find(|tok| tok.delims.is_some() || tok.analyzer.is_some())
+            .find(|tok| tok.delims.is_some() || tok.analyzer.is_some() || tok.stemmer.is_some())
             .unwrap_or_default();
         // One unit per quoted phrase / bare word. The analyzer decides what a
         // `"a b"` group tokenises to, so quotes are stripped first.
@@ -10015,6 +10025,9 @@ impl Engine {
                     let ratio = ((n - df) + 0.5) / (df + 0.5);
                     (1.0f64 + f64::from(ratio)).ln() as f32
                 };
+                // One cursor per token of a bare word, so this is a lower bound:
+                // the same word may contribute more than one. It only sizes the
+                // allocation.
                 let mut wand_units: Vec<WandUnit<'_>> = Vec::with_capacity(units.len());
                 // The field boost, rounded once: the reference pushes every
                 // factor down as a `float` and multiplies `float *= float`
@@ -10105,6 +10118,15 @@ impl Engine {
             // each token cursor of a bare word is a required clause. A quoted
             // phrase is one cursor here, so it counts once; `similarity=boolean`
             // gives a phrase one cursor per token, so there each token counts.
+            //
+            // The count comes from `units`, not from the cursors pushed above,
+            // and that is deliberate. The boolean branch drops a token whose
+            // `df` is zero; counting only what it pushed would lower the bar and
+            // let a query with an absent token match, where the reference's
+            // `PhraseQueryNode`/`AndQueryNode` return a null iterator (no rows)
+            // when any child term has no postings. Deriving the clause from the
+            // word's token count keeps that "a missing token requires the whole
+            // clause" behaviour, so it must not be re-based on `cursors.len()`.
             let wand_min_should = if require_all {
                 units
                     .iter()
