@@ -31,6 +31,8 @@ import :rag_analyzer;
 import :darts_trie;
 import :darts;
 import :status;
+import :wordnet_lemmatizer;
+import :stemmer;
 
 using namespace infinity;
 
@@ -691,6 +693,49 @@ TEST_F(RAGAnalyzerTest, test_truncated_utf8_tail_does_not_crash) {
 //
 // The analyzer only builds the trie when rag/huqie.trie is absent, so the
 // temporary directory holds just huqie.txt and pos-id.def.
+// ragflow 752dc0215: a WordNet `.exc` file is optional. Deleting verb.exc must
+// leave Load() succeeding and, crucially, `Lemmatize(form, "v")` must not throw
+// `std::out_of_range` from `exceptions_.at("v")` - the fix seeds an empty map
+// for every POS before opening the file.
+//
+// The exception is reached through the public `Lemmatize(form, pos)` because
+// `Morphy` is private; the noun path is checked too, since that is what the
+// analyzer actually calls.
+TEST_F(RAGAnalyzerTest, test_missing_exception_file_does_not_throw) {
+    const fs::path dir = fs::temp_directory_path() / ("infinity_rag_missing_exc_" + std::to_string(::getpid()));
+    std::error_code ec;
+    fs::remove_all(dir, ec);
+    ASSERT_TRUE(fs::create_directories(dir, ec)) << ec.message();
+
+    const fs::path resource_root("/usr/share/infinity/resource/wordnet");
+    ASSERT_TRUE(fs::exists(resource_root / "verb.exc")) << resource_root;
+    fs::copy(resource_root, dir, fs::copy_options::recursive, ec);
+    ASSERT_FALSE(ec) << "copy wordnet: " << ec.message();
+    ASSERT_TRUE(fs::remove(dir / "verb.exc", ec)) << "remove verb.exc: " << ec.message();
+    ASSERT_FALSE(fs::exists(dir / "verb.exc"));
+
+    {
+        WordNetLemmatizer lemmatizer(dir.string());
+        const Status status = lemmatizer.Load();
+        EXPECT_TRUE(status.ok()) << "a missing verb.exc must not fail Load(): " << status.message();
+        // "running" -> "running" here (verb.exc held "running run"); the point
+        // is that the lookup returns instead of throwing.
+        EXPECT_NO_THROW({
+            const std::string verb = lemmatizer.Lemmatize("running", "v");
+            (void)verb;
+        }) << "Lemmatize(form, \"v\") threw with verb.exc absent";
+        // The noun path still works: the map is seeded, and noun.exc is intact.
+        EXPECT_EQ(lemmatizer.Lemmatize("cats", "n"), "cat");
+        // An unknown POS returns empty replacements rather than throwing.
+        EXPECT_NO_THROW({
+            const std::string other = lemmatizer.Lemmatize("running", "z");
+            (void)other;
+        }) << "an unknown POS threw";
+    }
+
+    fs::remove_all(dir, ec);
+}
+
 TEST_F(RAGAnalyzerTest, test_unknown_pos_tag_is_reported) {
     const fs::path dir = fs::temp_directory_path() / ("infinity_rag_unknown_pos_" + std::to_string(::getpid()));
     std::error_code ec;
