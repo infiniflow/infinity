@@ -3108,6 +3108,24 @@ impl Engine {
         self.ddl_commit_typed_opts(op, f, typed_builder, true).await
     }
 
+    /// [`Self::ddl_commit_typed`] with work that has to run **after** the commit
+    /// but **before** the DDL lock is released.
+    ///
+    /// `DROP DATABASE` uses this to forget its tables' registry entries. Doing
+    /// it after the call returns would run with no lock, so a database and table
+    /// re-created in that window (and a write that registered the new table)
+    /// could have their entry removed by the older statement.
+    pub(crate) async fn ddl_commit_typed_then<T>(
+        &self,
+        op: TxnOp,
+        f: impl FnOnce() -> Result<T>,
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
+        after_commit: impl FnOnce(&T),
+    ) -> Result<T> {
+        self.ddl_commit_typed_full(op, f, typed_builder, true, Some(after_commit))
+            .await
+    }
+
     pub(crate) async fn ddl_commit_typed_opts<T>(
         &self,
         op: TxnOp,
@@ -3115,6 +3133,21 @@ impl Engine {
         typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
         check_noop: bool,
     ) -> Result<T> {
+        self.ddl_commit_typed_full(op, f, typed_builder, check_noop, None::<fn(&T)>)
+            .await
+    }
+
+    async fn ddl_commit_typed_full<T, A>(
+        &self,
+        op: TxnOp,
+        f: impl FnOnce() -> Result<T>,
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
+        check_noop: bool,
+        after_commit: Option<A>,
+    ) -> Result<T>
+    where
+        A: FnOnce(&T),
+    {
         // Lock order: per-table `table_ddl_lock` (if any) -> global `ddl_lock`.
         // Same-table DDL holds `table_ddl_lock` across `commit_at`
         // so same-table index mutations cannot conflict on `CheckConflictTxnStore`.
@@ -3194,6 +3227,11 @@ impl Engine {
             self.storage.catalog.invalidate_tables();
         }
         committed?;
+        // Still under `ddl_guard` (a `DropDatabase` never releases it early):
+        // the post-commit work runs while no other DDL can interleave.
+        if let Some(after) = after_commit {
+            after(&out);
+        }
         // The catalog records this DDL wrote are made durable by the commit
         // (`apply_split` flushes the store the moment it takes a batch without
         // RocksDB's log). A directory with `checkpoint_interval = "0s"` keeps
