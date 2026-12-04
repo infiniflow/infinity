@@ -128,9 +128,23 @@ if [ -z "$target_triple" ]; then
   # form matters here; a triple in any other shape is still found by the
   # two-level glob below, which is why the repair looks in **both** layouts
   # rather than trusting this value.
+  #
+  # The key is read only from the `[build]` table. A bare
+  # `sed -n 's/^target = .../p'` would also match `target` under `[env]` (a
+  # legitimate variable name there), and Cargo does not treat that as a build
+  # triple - the build would then print a path under `target/production/`.
   for cfg in "$root/.cargo/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config.toml"; do
     [ -f "$cfg" ] || continue
-    triple="$(sed -n 's/^[[:space:]]*target[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$cfg" | head -1)"
+    triple="$(awk '
+      /^[[:space:]]*\[/ { in_build = ($0 ~ /^[[:space:]]*\[build\][[:space:]]*$/); next }
+      in_build && /^[[:space:]]*target[[:space:]]*=/ {
+        line = $0
+        sub(/^[^"\047]*["\047]/, "", line)
+        sub(/["\047].*$/, "", line)
+        print line
+        exit
+      }
+    ' "$cfg")"
     if [ -n "$triple" ]; then
       target_triple="$triple"
       break
