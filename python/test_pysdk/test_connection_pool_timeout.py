@@ -214,9 +214,7 @@ def test_socket_timeout_reaches_the_tsocket(monkeypatch):
         client_module.InfinityService, "Client", lambda protocol: _FakeServiceClient()
     )
 
-    client_module.ThriftInfinityClient(
-        _ADDR, timeout=1.5
-    )
+    client_module.ThriftInfinityClient(_ADDR, timeout=1.5)
     assert recorded["timeout_ms"] == pytest.approx(1500.0)
     assert recorded["opened"] is True
 
@@ -298,9 +296,7 @@ def test_failed_connect_closes_the_transport(monkeypatch):
     )
 
     with pytest.raises(RuntimeError, match="handshake timed out"):
-        client_module.ThriftInfinityClient(
-            _ADDR, timeout=0.1
-        )
+        client_module.ThriftInfinityClient(_ADDR, timeout=0.1)
     assert recorded.get("opened") is True
     assert recorded.get("closed") is True, "a failed Connect leaked the socket"
 
