@@ -48,13 +48,6 @@ Status POSTable::Load() {
     return Status::OK();
 }
 
-const char *POSTable::GetPOS(i32 index) const {
-    if (index < 0 || index >= table_size_)
-        return "";
-
-    return pos_vec_[index].c_str();
-}
-
 i32 POSTable::GetPOSIndex(const std::string &tag) const {
     std::map<std::string, i32>::const_iterator it = pos_map_.find(tag);
     if (it != pos_map_.end())
