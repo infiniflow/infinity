@@ -8913,6 +8913,31 @@ impl Engine {
                 storage::chunk_store::remove_tree(&manifests);
             }
         };
+        // A full-text index **built after its table was dropped** falls back to
+        // the name-based `fulltext/<db>.<table>.<column>` directory, because
+        // `fulltext_index_root_of` answers `None` once the catalog record is
+        // gone. Those files belong to the dropped table and nothing else
+        // removes them, so the sweep takes every directory whose name is
+        // `<db>.<table>.<column>` for this table.
+        let remove_named_fulltext = |table: &str| {
+            let fulltext = self.dir.join("fulltext");
+            let Ok(entries) = std::fs::read_dir(&fulltext) else {
+                return;
+            };
+            // `<db>.<table>.` - the table component must match exactly, so `t`
+            // does not take `t2`'s directories.
+            let suffix = format!(".{table}.");
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                if !name.contains(&suffix) {
+                    continue;
+                }
+                storage::chunk_store::remove_tree(entry.path().to_string_lossy().as_ref());
+            }
+        };
 
         // **Only what nothing can still be reading.**
         //
@@ -9019,6 +9044,7 @@ impl Engine {
             );
             delete_all(keys)?;
             remove_entity(format!("db_{db_id}/tbl_{table_id}"));
+            remove_named_fulltext(name);
         }
 
         // `drop|idx|{db_id}/{table_id}/{name}/{create_ts}/{index_id}`
