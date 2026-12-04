@@ -1454,8 +1454,12 @@ impl Catalog {
         // **this DDL's** commit ts (`AddColumnsV2` -> the record is created
         // in that transaction), which a whole-layout rewrite would replace
         // with the table's create ts.
-        let db_name = name.split('.').next().unwrap_or(name);
-        let db_id = self.database_id_of_name(db_name)?.unwrap_or(1);
+        //
+        // The database is the one the **resolved record** names (`meta.name`),
+        // not one recomputed from the argument: a bare `t` may have resolved to
+        // a table in another database, and reading `name.split('.')` off it
+        // wrote the records into database 1 - where they were invisible to the
+        // table, and the `next_column_id` tag could overwrite another table's.
         let batch = crate::layout::stage_added_columns(db_id, &meta, first)?;
         self.stage(&batch)?;
         Ok(meta)
@@ -3261,6 +3265,44 @@ mod tests {
             .expect("the index was declared on default_db.t");
         assert_eq!(index.table, "default_db.t");
         assert!(!c.has_database_record("t").unwrap());
+    }
+
+    /// A bare `ADD COLUMN` stages into the database its table actually lives in.
+    ///
+    /// The lookup resolves a bare name through every database, but the staging
+    /// call recomputed the database from the argument and fell back to `1` when
+    /// no database had that name. The new column record and the
+    /// `next_column_id` tag then landed in database 1, so the table never saw
+    /// the column.
+    #[test]
+    fn a_bare_add_column_stages_into_the_tables_database() {
+        let dir = tempdir().unwrap();
+        let c = Catalog::open(dir.path()).unwrap();
+        c.create_database("db2", false).unwrap();
+        c.create_table("db2.t", &cols(&["a"])).unwrap();
+        // No database named `t`: the bare lookup still finds `db2.t` because
+        // `default_db` has no `t`.
+        let added = c
+            .add_columns_typed(
+                "t",
+                &["b".to_string()],
+                &[None],
+                &[false],
+                &["INT".to_string()],
+                &[None],
+            )
+            .unwrap();
+        assert_eq!(added.name, "db2.t");
+        assert_eq!(added.columns, cols(&["a", "b"]));
+        // Reopening reads the same schema back - the record went to `db2`, not
+        // to database 1 where the table cannot see it.
+        c.flush().unwrap();
+        // The store takes an OS lock, so the first handle has to go before the
+        // second opens the same directory.
+        drop(c);
+        let reopened = Catalog::open(dir.path()).unwrap();
+        let meta = reopened.get_table_by_name("db2.t").unwrap().unwrap();
+        assert_eq!(meta.columns, cols(&["a", "b"]));
     }
 
     /// A bare `CREATE TABLE t` belongs to `default_db` even when a database

@@ -223,13 +223,42 @@ mod dump_signal {
                 return;
             }
             let (read_fd, write_fd) = (fds[0], fds[1]);
-            PIPE_W.store(write_fd, Ordering::Release);
-            std::thread::Builder::new()
+            // A `pipe()` is **blocking**, and a signal handler that blocks in
+            // `write` is a deadlock: the drain thread may be inside a dump when
+            // SIGUSR2 interrupts it, so it cannot consume the byte that would
+            // let the handler return. A full pipe is not an error here - the
+            // request coalesces - so `EAGAIN` is discarded like any other.
+            // SAFETY: `write_fd` is a live descriptor we own and are not
+            // closing; `F_SETFL` with `O_NONBLOCK` is the documented use.
+            let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+            if flags < 0
+                || unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+            {
+                // Without the flag the handler could block, so do not publish a
+                // pipe we cannot use safely.
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                return;
+            }
+            let started = std::thread::Builder::new()
                 .name("jemalloc-prof-dump".into())
-                .spawn(move || reader_loop(read_fd))
-                // A thread that cannot start leaves the handler a pipe nobody
-                // drains; the write still succeeds and the byte is dropped.
-                .ok();
+                .spawn(move || reader_loop(read_fd));
+            if started.is_err() {
+                // No reader: publishing the write end would leave the handler
+                // filling a pipe nobody drains, and `START` would never retry.
+                // Close both ends and leave `PIPE_W` at `-1`, so a snapshot is
+                // refused rather than silently queued for ever.
+                unsafe {
+                    libc::close(read_fd);
+                    libc::close(write_fd);
+                }
+                return;
+            }
+            // Only now is the pipeline usable: the thread exists, and the
+            // handler must not see a write end before that.
+            PIPE_W.store(write_fd, Ordering::Release);
         });
         PIPE_W.load(Ordering::Acquire)
     }
@@ -241,8 +270,11 @@ mod dump_signal {
             return;
         }
         let byte = 1u8;
-        // SAFETY: `fd` is the pipe's write end. A 1-byte write to a pipe is
-        // atomic, and a full pipe is not an error here - the signal coalesces.
+        // SAFETY: `fd` is the pipe's write end, created `O_NONBLOCK` above. A
+        // 1-byte write to a pipe is atomic, and `EAGAIN` (the pipe is full) is
+        // not an error: the earlier request is the one that will be served, so
+        // the signals coalesce - which is exactly what a burst of them wants.
+        // An error is deliberately discarded; the handler cannot report it.
         unsafe {
             libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
         }
