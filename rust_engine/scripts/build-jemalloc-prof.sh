@@ -2,18 +2,38 @@
 # Build the engine with jemalloc as the allocator, so a run can take a heap
 # profile and say which allocation path is holding memory.
 #
-# `tikv-jemalloc-sys` runs jemalloc's `configure` with `--prefix=$OUT_DIR`, and
-# this toolchain installs the library into `$OUT_DIR/lib64` while the crate's
-# link directive names `$OUT_DIR/lib`. The build then fails with
+# `tikv-jemalloc-sys` runs jemalloc's `configure` with `--prefix=$OUT_DIR`, then
+# links against `$OUT_DIR/lib` (its `build.rs` prints exactly that search path,
+# with the comment "cargo hardcodes $OUT_DIR/lib"). On a **bi-arch** distro
+# that library can end up in `$OUT_DIR/lib64` instead, and the build fails with
 #
 #     could not find native static library `jemalloc_pic`
 #
-# There is no environment variable or feature to change the libdir, and the
-# crate's own build script cannot be reached from ours (cargo compiles a
-# dependency's lib before a dependent's build script runs, so by the time we
-# could add a link search it has already failed). A symlink is the fix, and it
-# has to exist before the link step - hence this script, which creates it and
-# then builds.
+# The distro is what moves it. openSUSE (and SUSE, and anything else installing
+# a `site-config` package) ships an autoconf site script - here
+# `/usr/share/site/x86_64-pc-linux-gnu` - that every `configure` sources. It
+# rewrites `libdir` to `${exec_prefix}/lib64` for a 64-bit host, with one
+# exception:
+#
+#     case "$OUT_DIR" in
+#     # rust cargo hardcodes $OUT_DIR/lib
+#     *cargo* ) ;;                                  # keep lib
+#     * ) libdir='${exec_prefix}/lib64' ;;
+#     esac
+#
+# The exception only fires when `OUT_DIR` itself contains the string `cargo`.
+# This workspace's target directory is `rust_engine/target/<profile>/build/...`,
+# which does not, so the rewrite applies and the two halves disagree. A target
+# dir under `~/.cargo` would happen to hit the exception; a distro without the
+# site script (Debian, Ubuntu, the usual CI images) never rewrites `libdir` at
+# all. That is why an upstream project such as databend builds without a helper
+# and this checkout needs one.
+#
+# Neither jemalloc nor the crate offers a switch for the libdir, and the
+# dependency's build script runs before ours could add a link search, so the
+# repair has to happen between the two cargo invocations. `ln -s lib64 lib` is
+# that repair; it is idempotent, and a tree that already agrees reports
+# `linked 0`.
 #
 # Usage:
 #   scripts/build-jemalloc-prof.sh [--release | --profile <name>] [extra cargo args]
@@ -61,8 +81,9 @@ if [ -z "$profile_flag" ]; then
 fi
 
 # Build once with the flag `--keep-going` off: the first attempt is expected to
-# fail at the link, and all it has to do is make cargo unpack and configure
-# jemalloc so `out/lib64` exists.
+# fail at the link, and all it has to do is make cargo unpack jemalloc's source,
+# run `configure` and `make install_lib_static` - i.e. create the `out/<libdir>`
+# the repair below looks at.
 echo "== preparing tikv-jemalloc-sys (first pass may fail at the link)"
 set +e
 cargo build -p cli --bin infinity --no-default-features --features jemalloc-prof \
@@ -121,10 +142,14 @@ if [ -n "$target_triple" ]; then
   build_root="$target_dir/$target_triple"
 fi
 
-# `<build_root>/<profile>/build/tikv-jemalloc-sys/<hash>/out/lib64` is what the
-# crate installs into; the link directive looks in `out/lib`. Link every one of
-# them: a hash directory per feature/version combination, and more than one may
-# exist, so the hash level is globbed rather than assumed.
+# The sys crate's `out/` directory is where `make install_lib_static` put the
+# archives. Its `lib` (or `lib64`, when the distro's site script moved it - see
+# the header) is what the crate tells rustc to search, and only one of the two
+# exists. Link the missing name to the present one.
+#
+# Every hash directory is visited, not just the current one: a
+# feature/version combination leaves its own `tikv-jemalloc-sys-<hash>/out`
+# behind, and a stale one can be the tree that is still on a link path.
 #
 # **Both layouts are scanned** (`<target>/<profile>/build/...` and
 # `<target>/<triple>/<profile>/build/...`), not only `build_root`: the triple
