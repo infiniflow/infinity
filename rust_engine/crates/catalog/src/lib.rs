@@ -2211,8 +2211,15 @@ impl Catalog {
         // column and segment record with this DDL's ts (measured: the
         // column records moved from their create ts to the index's) and
         // swept records the layout does not emit.
-        let db_name = table.split('.').next().unwrap_or(table);
+        // A **bare** table name means `default_db.<name>`, not `<name>.<name>`:
+        // the database part must come from resolving the record, the same way
+        // `table_record_cached` does. Reading it off the string made
+        // `create_index("i", "t", …)` look for a database called `t`.
         let bare = table.rsplit('.').next().unwrap_or(table);
+        let db_name = match table.split_once('.') {
+            Some((db, _)) => db,
+            None => "default_db",
+        };
         let has_pending_table_writes = self.capture.read().unwrap().as_ref().is_some_and(|c| {
             c.view
                 .keys()
@@ -2514,6 +2521,12 @@ impl Catalog {
 
     /// Drops `table`'s index named `name`. Two tables may own an index with the
     /// same name, so callers that know the table must use this form.
+    ///
+    /// **Atomic only under [`Self::capture`].** The marker and the layout
+    /// rewrite are two `stage` calls, so a caller outside a capture commits the
+    /// marker and then starts a second batch - a failed rewrite would leave the
+    /// marker written. Every DDL path goes through `Engine::ddl_commit`, which
+    /// wraps the call in a capture, and that is the form to use.
     pub fn drop_index_on(&self, table: &str, name: &str) -> Result<bool> {
         let _ddl = self.begin_ddl();
         let short = table.split('.').next_back().unwrap_or(table);
@@ -3153,6 +3166,28 @@ mod tests {
         // Both tables' records go in one commit.
         assert_eq!(counts.get("batches"), 1);
         assert!(c.list_indexes().unwrap().is_empty());
+    }
+
+    /// A **bare** table name resolves to `default_db`, not to a database of
+    /// that name.
+    ///
+    /// `create_index("i", "t", …)` read the database part off the string, so it
+    /// looked for a database called `t` and failed on a cold catalog.
+    #[test]
+    fn a_bare_table_name_resolves_to_default_db() {
+        let dir = tempdir().unwrap();
+        let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
+        let c = Catalog::with_store(store);
+        c.create_table("default_db.t", &cols(&["doc"])).unwrap();
+        // No database named `t` exists; the bare form must still work.
+        c.create_index_typed("i", "t", "doc", "FULLTEXT", &[])
+            .unwrap();
+        let index = c
+            .index_by_name("default_db.t", "i")
+            .unwrap()
+            .expect("the index was declared on default_db.t");
+        assert_eq!(index.table, "default_db.t");
+        assert!(!c.has_database_record("t").unwrap());
     }
 
     /// The table-qualified drop, used by `DROP TABLE` and `ALTER`, is a commit
