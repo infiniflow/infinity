@@ -142,8 +142,9 @@ below are root-relative (`./scripts/ymake.sh`); from a subdirectory use
   inside the container with the same arguments (see §3.1), pointing `-B` at the
   build directory you want (`cmake-build-debug`, `cmake-build-reldeb`,
   `cmake-build-release`) and `-DCMAKE_BUILD_TYPE` at its matching type
-  (`Debug`, `RelWithDebInfo`, `Release`) — a Debug invocation against a Release
-  directory only rewrites the Debug one.
+  (`Debug`, `RelWithDebInfo`, `Release`). `-B` selects the directory and `-D`
+  updates its cache: CMake always rewrites the directory `-B` names, even when
+  its name does not match the `CMAKE_BUILD_TYPE` you pass.
 - A configure on a fresh container resolves every vcpkg port from the image's
   binary cache; there is no compile step. If it starts building ports, the
   triplet or the cache mount is wrong — see §3.1.

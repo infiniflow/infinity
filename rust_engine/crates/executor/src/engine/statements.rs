@@ -9088,6 +9088,18 @@ impl Engine {
                 continue;
             }
             let (db_id, name, create_ts, table_id) = (parts[0], parts[1], parts[2], parts[3]);
+            // The marker carries `db_id`; the directory's name uses the
+            // database's **name**, so resolve it back first. `list_databases()`
+            // hides a database a `drop|db|` marker deprecated, and this sweep
+            // runs precisely then - `database_name_of_id` reads the record
+            // itself. It also runs **before** anything is deleted: a failed
+            // lookup surfaces as `?` and leaves the marker, so the next
+            // `Cleanup` retries instead of leaving the directory for ever.
+            let db_name = self
+                .storage
+                .catalog
+                .database_name_of_id(db_id.parse().unwrap_or(0))?
+                .unwrap_or_else(|| "default_db".to_string());
             self.purge_table_records(&store, db_id, table_id)?;
             let mut keys = prefix_keys(&format!("drop|idx|{db_id}/{table_id}/"))?;
             keys.push(key);
@@ -9101,15 +9113,6 @@ impl Engine {
             );
             delete_all(keys)?;
             remove_entity(format!("db_{db_id}/tbl_{table_id}"));
-            // The marker carries `db_id`; the directory's name uses the
-            // database's **name**, so resolve it back. `list_databases()` hides
-            // a database a `drop|db|` marker deprecated, and this sweep runs
-            // precisely then - `database_name_of_id` reads the record itself.
-            let db_name = self
-                .storage
-                .catalog
-                .database_name_of_id(db_id.parse().unwrap_or(0))?
-                .unwrap_or_else(|| "default_db".to_string());
             remove_named_fulltext(&db_name, name);
         }
 
