@@ -6,7 +6,12 @@ It is structured to follow GitHub Copilot's [customization guidelines](https://d
 ## 1. Project Overview
 Infinity is an AI-native database built for LLM applications, providing incredibly fast hybrid search of dense embedding, sparse embedding, tensor, and full-text.
 
-- **Core**: C++23 (requires Clang 20+)
+- **Engine**: two implementations of the same storage format and SQL surface:
+  - `src/` — the C++23 reference engine (requires Clang 20+). This is the
+    behavior oracle: its output is the truth other implementations are checked
+    against.
+  - `rust_engine/` — the Rust port. Same on-disk format, verified against `src/`
+    by the byte/behavior gates under `python/restart_test/test_cross_engine_*`.
 - **SDK**: Python 3.13+
 
 - **Architecture**: Single-binary.
@@ -15,29 +20,127 @@ Infinity is an AI-native database built for LLM applications, providing incredib
   - `src/network`: Communication.
 
 ## 2. Directory Structure
-- `src/`: Core database engine source code.
+- `src/`: Core database engine source code (C++).
   - `parser/`, `planner/`, `executor/`: Query processing pipeline.
   - `storage/`: Storage engine (buffer manager, wal, etc.).
   - `network/`: Server-client communication.
+  - `common/analyzer/`: Tokenizers and analyzers. The RAG tokenizer here is the
+    reference the Rust `rust_engine/crates/analyzer` is checked against, and
+    both are ported from the C++ RAG tokenizer in RAGFlow. See
+    `docs/RAGFLOW_TOKENIZER_PR_LEDGER.md` before changing tokenizer behavior.
+- `rust_engine/`: the Rust port. `crates/parser`, `crates/planner`,
+  `crates/executor`, `crates/storage`, `crates/analyzer`, `crates/server`,
+  `crates/cli` (binary named `infinity`), plus `crates/embedded-ffi` and
+  `crates/analyzer-ffi` for embedding.
 - `python/`: Python SDK (`infinity_sdk`) and Python-based tests.
 - `test/`:
   - `sql/`: SQL Logic Tests (`.slt` files) for functional verification.
   - `data/`: Test datasets.
 - `benchmark/`: Performance benchmarking tools.
-- `cmake/`: CMake modules and dependency finders.
-- `scripts/`: CI/CD and build helper scripts.
+- `cmake/`: CMake modules, dependency finders, and the vcpkg **triplets** and
+  **toolchains** (`cmake/triplets/`, `cmake/toolchains/`) the builder images and
+  CI use.
+- `scripts/`: CI/CD and build helper scripts, including the Dockerfiles that
+  build the builder images (`scripts/Dockerfile_infinity_builder_ubuntu22`,
+  `scripts/build_builder.sh`).
 
 ## 3. Build Instructions
-The project uses **CMake** with **Ninja** generator and requires **Clang 20+**.
 
-### Core Engine (C++)
-- **Standard Build**:
-  ```bash
-  cmake -G Ninja -DCMAKE_BUILD_TYPE=Debug -S . -B cmake-build-debug
-  cmake --build cmake-build-debug --target infinity
-  ```
-- **Developer Shortcut** (if `ymake` is available):
-  - `ymake 1 d infinity`: Build infinity target in debug mode.
+The C++ engine uses **CMake** with the **Ninja** generator (a hard requirement —
+`CMakeLists.txt` errors out on any other generator) and requires **Clang 20+**.
+Dependencies come from **vcpkg**.
+
+### 3.1 Building C++: use the builder image
+
+A configure on the host picks up whatever vcpkg, sysroot and compiler happen to
+be installed, and usually fails or silently builds against the wrong ABI. The
+supported way — and the only one CI uses — is to build inside a builder image:
+
+| Image | Triplet | Arch | Used by |
+|---|---|---|---|
+| `infiniflow/infinity-x64-x64-v2-builder:latest` | `x64-linux-v2` | x86-64 (AVX2) | `tests.yml` (PR/push tests) |
+| `infiniflow/infinity-x64-x64-v3-builder:latest` | `x64-linux-v3` | x86-64-v3 | `release.yml` (release packaging) |
+| `infiniflow/infinity-x64-arm64-builder:latest` | `arm64-linux` | aarch64 | cross-compile |
+
+Each image ships `vcpkg_installed` **and a vcpkg binary cache** for exactly one
+triplet. Three things follow, and getting any of them wrong turns a 2-minute
+configure into an hour of compiling ~222 vcpkg ports from source:
+
+1. **Pass the matching `-DVCPKG_TARGET_TRIPLET`.** The default triplet is
+   `x64-linux`, which these images do not pre-install.
+2. **Do not bind-mount a host `~/.cache/vcpkg` over the image's.** The image's
+   own cache is what makes the install a cache hit; a host cache from another
+   compiler or flag set only replaces it with archives that miss.
+3. **Pass the overlay triplet and the chainload toolchain**, because the
+   triplet definition lives in this repository, not in the image's vcpkg tree.
+
+The `ymake` wrapper does all of this (see §3.2). The raw commands it runs, for
+reference:
+
+```bash
+docker run -d --privileged --name infinity_build_x64_v3 \
+    -v $HOME:$HOME -v /boot:/boot -v /var/infinity:/var/infinity \
+    --network host infiniflow/infinity-x64-x64-v3-builder:latest
+
+# Once per container: libstdc++'s C++23 module metadata is not in the image.
+docker exec infinity_build_x64_v3 bash -c \
+  "cp $PWD/.github/workflows/x64-x64-libstdc++.modules.json \
+      /x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json"
+
+docker exec infinity_build_x64_v3 bash -c "
+  cd $PWD &&
+  SYS_ROOT=/x86_64-linux-gnu/x86_64-linux-gnu/sysroot/ GCC_TOOLCHAIN=/x86_64-linux-gnu \
+  cmake -G Ninja \
+    -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 \
+    -DCMAKE_TOOLCHAIN_FILE=\$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake \
+    -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=$PWD/cmake/toolchains/x86_64-linux-v3.cmake \
+    -DVCPKG_OVERLAY_TRIPLETS=$PWD/cmake/triplets \
+    -DVCPKG_TARGET_TRIPLET=x64-linux-v3 \
+    -DCMAKE_CXX_STDLIB_MODULES_JSON=/x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json \
+    -DCMAKE_BUILD_TYPE=Debug -S $PWD -B $PWD/cmake-build-debug"
+```
+
+`SYS_ROOT` and `GCC_TOOLCHAIN` are consumed by
+`cmake/triplets/x64-linux-v3.cmake`, which expands them into the per-port build
+commands. Without them the vcpkg ports fail to compile.
+
+### 3.2 `ymake` — the build shortcut
+
+Run it **from anywhere inside this checkout** (its root or any directory below);
+it locates the root with `git rev-parse --show-toplevel` and stops with an error
+if the current directory is not an Infinity checkout.
+
+```bash
+ymake                      # start (or restart) the builder container and stop
+ymake d                    # Debug: configure on first use, then build everything
+ymake d infinity           # Debug: build just the `infinity` target
+ymake d test_main          # Debug: build the unit-test binary
+ymake rd infinity test_main
+ymake r all
+```
+
+- **Modes**: `d` = Debug, `rd` = RelWithDebInfo, `r` = Release. These map to the
+  `cmake-build-*` directory names and are created inside the checkout.
+- **Targets**: any cmake target (`infinity`, `test_main`, a benchmark, …), plus
+  the pseudo-targets `init` (wipe and reconfigure — implicit when the build
+  directory has no `CMakeCache.txt`), `all`, `cpack`, `sdk`.
+- `init` wipes the build directory, so it costs a full rebuild of Infinity.
+  Reconfiguring without wiping is `ymake d init` on a directory you want redone,
+  or just `cmake` by hand inside the container.
+- A configure on a fresh container resolves every vcpkg port from the image's
+  binary cache; there is no compile step. If it starts building ports, the
+  triplet or the cache mount is wrong — see §3.1.
+
+`ymake` deliberately does **not** set `-DCMAKE_C_COMPILER_LAUNCHER=sccache`.
+CI does, because CI mounts a prepared `/sccache-cache`; a local build starts
+with an empty cache and would gain nothing.
+
+### 3.3 Building C++ without the container
+
+Not supported for development. It requires, by hand, a Clang 20 toolchain, the
+same vcpkg triplet, the sysroot (`/x86_64-linux-gnu/x86_64-linux-gnu/sysroot/`)
+and the `libstdc++.modules.json` copied into place. Expect `cmake` to fail at
+`project()` while `vcpkg install` rebuilds every port. Use `ymake`.
 
 ### Rust Engine (rust_engine/)
 **`sccache` is required.** Every Rust workspace here (`rust_engine/`,
@@ -52,8 +155,7 @@ sccache --start-server       # or run it as a service (see below)
 
 The cache is keyed by compiler version, crate source, features and target
 triple, so a rebuild after `cargo clean`, or a second checkout of this repo,
-reuses the results instead of recompiling (`rust_engine/target` reaches ~143 GB
-and a full rebuild takes ~5 minutes). To build without it for one command,
+reuses the results instead of recompiling. To build without it for one command,
 cancel the wrapper with an empty variable:
 
 ```bash
@@ -114,8 +216,18 @@ Do not place start/stop scripts in `.scratch/` — they are one-shot and nobody
 else can reproduce them. Only the run's *output* belongs there.
 
 ### Unit Tests (C++)
-- **Build**: `ymake 1 d test_main` or `cmake --build cmake-build-debug --target test_main`
+- **Build**: `ymake d test_main` (see §3.2; the build happens inside the
+  builder container, so the binary appears at `cmake-build-debug/src/test_main`
+  in the checkout).
 - **Run**: `./cmake-build-debug/src/test_main`
+- Run a subset with `--gtest_filter`, e.g. the analyzer suite:
+  ```bash
+  ./cmake-build-debug/src/test_main --gtest_filter='RAGAnalyzerTest.*'
+  ```
+- Some analyzer tests shell out to `uv run python/infinity_sdk/infinity/rag_tokenizer.py`
+  for a Python oracle. They need `uv` and the SDK dependencies available in the
+  checkout, and they are skipped (not silently passing) when the resource
+  directory `/usr/share/infinity/resource` is missing.
 
 ### Python SDK Tests
 Located in `python/`. Use `uv` to manage the environment.
@@ -154,7 +266,11 @@ Located in `python/`. Use `uv` to manage the environment.
 ## 5. Coding Standards & Guidelines
 - **C++ Standard**: C++23. Use modern features but ensure compatibility with Clang 20.
 - **C++ Formatting**: **MUST** use `clang-format-20` and follow `.clang-format` configuration.
-- **Dependencies**: Managed via `vcpkg` (integrated in CMake).
+- **Dependencies**: Managed via `vcpkg`, integrated through CMake. `ports/`
+  holds overlay ports for patches not yet upstream. Build with the matching
+  builder image and triplet (§3.1); adding a dependency means adding it to
+  `vcpkg.json`, which then needs a builder image rebuilt by
+  `scripts/build_builder.sh`.
 - **Python**: **ALWAYS** use `uv` instead of `pip` for installing Python packages. **ALWAYS** use the python interpreter and pytest from the virtual environment created by `uv` at the project root (e.g. `uv run python`, `uv run pytest`), NOT the system ones.
 
 ## 6. Shell Command Execution Guidelines
