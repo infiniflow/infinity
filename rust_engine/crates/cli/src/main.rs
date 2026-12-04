@@ -87,25 +87,44 @@ async fn open_txn(dir: PathBuf) -> common::Result<(TxnManager, Arc<dyn MetaStore
 const SUBCOMMANDS: &[&str] = &[
     "serve",
     "query",
-    "create-table",
-    "list-tables",
     "put",
     "get",
     "recover",
     "dump-catalog",
-    "smoke",
     "import-csv",
     "bench",
     "write-bench",
     "knn-bench",
     "fulltext-bench",
     "conformance",
+    "create-table",
+    "list-tables",
+    "smoke",
 ];
 
+/// The three commands that exist to poke at a directory **without** starting a
+/// server: create a table, list what a catalog holds, and run the end-to-end
+/// self check.
+///
+/// They are this port's own, with no counterpart in the C++ tree, so they are
+/// listed apart from the engine's surface rather than presented as features.
+/// They touch nothing the engine does not: `create-table` and `list-tables`
+/// open the same `Catalog`, and `smoke` drives `TxnManager` exactly as a host
+/// does - which is what makes them useful when a table "exists but cannot be
+/// read" and starting a server to ask would be the slow way round.
+const DEBUG_SUBCOMMANDS: &[&str] = &["create-table", "list-tables", "smoke"];
+
 fn usage_text() -> String {
+    let engine = SUBCOMMANDS
+        .iter()
+        .filter(|c| !DEBUG_SUBCOMMANDS.contains(c))
+        .copied()
+        .collect::<Vec<_>>()
+        .join("|");
     format!(
-        "usage: infinity [-f <config>] [-m]\n       infinity <{}> <dir> [args...]",
-        SUBCOMMANDS.join("|")
+        "usage: infinity [-f <config>] [-m]\n       infinity <{engine}> <dir> [args...]\n\
+         \n       debug, no server: infinity <{}> <dir> [args...]",
+        DEBUG_SUBCOMMANDS.join("|")
     )
 }
 
@@ -1123,6 +1142,13 @@ fn print_result(r: &QueryResult) {
     }
 }
 
+/// One pass over the whole write path without starting a server: create a
+/// table, commit rows through the txn pipeline, reopen, and replay the WAL into
+/// a fresh store.
+///
+/// Every step goes through the same objects a host uses (`Catalog`,
+/// `TxnManager::recover`), so a failure here is a failure an embedded caller
+/// would hit - and it says which step, which a server log does not.
 async fn run_smoke(dir: &Path) -> common::Result<()> {
     // 1. create tables
     {
@@ -1339,6 +1365,29 @@ fn run_conformance_blocking(slt_dir: &str) -> common::Result<()> {
 #[cfg(test)]
 mod config_parse_tests {
     use super::*;
+
+    /// The usage text keeps the debug commands in their own line.
+    ///
+    /// They are this port's own, so presenting them beside `serve` and
+    /// `conformance` would read as if the reference had them; a reader who
+    /// deletes one group by mistake has this test to tell them.
+    #[test]
+    fn usage_lists_the_debug_commands_separately() {
+        let text = usage_text();
+        let (engine, debug) = text
+            .split_once("debug, no server:")
+            .unwrap_or_else(|| panic!("no debug section in:\n{text}"));
+        for name in DEBUG_SUBCOMMANDS {
+            assert!(debug.contains(name), "{name} is not under the debug line");
+            assert!(
+                !engine.contains(name),
+                "{name} is listed as an engine command"
+            );
+        }
+        // A real engine command stays out of the debug line.
+        assert!(engine.contains("serve"));
+        assert!(!debug.contains("serve"));
+    }
 
     /// A positive value a whole-second interval cannot express is refused, not
     /// turned into `0` (which is the explicit off switch). An operator who
