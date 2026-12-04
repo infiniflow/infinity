@@ -1575,17 +1575,6 @@ impl Engine {
                     let _ = storage::s3::sync_tree(&client, &root, "data");
                 })
                 .await;
-        } // Mirror the catalog into the C++ key space / value encoding, in the
-          // catalog store at `<dir>/catalog` (the path the C++ engine uses). A
-          // C++-only catalog already rewrites on every DDL, so nothing is left to
-          // mirror there. Best effort: a column type the C++ encoding does not
-          // cover yet leaves the previous layout in place rather than failing the
-          // flush.
-        if !self.storage.catalog.is_catalog_only() {
-            let _ = self
-                .storage
-                .catalog
-                .rewrite_layout(self.storage.catalog.store().as_ref());
         }
         mirror?;
         mark("catalog_rewrite");

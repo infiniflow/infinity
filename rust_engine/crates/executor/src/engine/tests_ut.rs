@@ -5999,7 +5999,7 @@ mod tests {
             .await
             .unwrap();
         seed(&e).await;
-        // The C++ keys the C++ engine reads sit beside the native catalog in
+        // The C++ keys the C++ engine reads are the whole catalog, in
         // the same `<dir>/catalog` store.
         let cpp = catalog::layout::read_layout(e.catalog().store().as_ref()).unwrap();
         assert_eq!(cpp.len(), 1, "expected one C++ table record");
@@ -6022,7 +6022,8 @@ mod tests {
     #[tokio::test]
     async fn opens_a_directory_written_by_the_cpp_engine() {
         // A C++ engine's schema, dropped into an otherwise empty directory's
-        // catalog store with no native catalog: opening it must import it.
+        // catalog store: the engine reads that key space directly, so opening
+        // the directory must see the table.
         let src = tempdir().unwrap();
         let cat = Catalog::open(src.path()).unwrap();
         cat.create_table_typed(

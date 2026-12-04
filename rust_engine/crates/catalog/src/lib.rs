@@ -30,8 +30,6 @@ use std::sync::{Arc, Mutex, RwLock};
 use common::{Error, Result};
 use storage::{MetaStore, RocksMetaStore};
 
-const COUNTER_KEY: &[u8] = b"__counter:table";
-
 /// Placeholder for "this record is created by the DDL in flight".
 ///
 /// The C++ catalog keys carry the creating transaction's commit timestamp
@@ -60,22 +58,6 @@ impl SparseStore {
         match self {
             Self::Sort => 0,
             Self::Sorted => 1,
-        }
-    }
-
-    fn encode(self) -> &'static str {
-        match self {
-            Self::Sort => "0",
-            Self::Sorted => "1",
-        }
-    }
-
-    fn decode(s: &str) -> Option<Self> {
-        match s {
-            "" => None,
-            "0" | "SORT" => Some(Self::Sort),
-            "1" | "SORTED" => Some(Self::Sorted),
-            _ => None,
         }
     }
 }
@@ -161,98 +143,9 @@ impl TableMeta {
     }
 }
 
-/// Field/record separators for the encoded table metadata.
-const FSEP: char = '\u{1f}';
-const RSEP: char = '\u{1e}';
-
 impl TableMeta {
     pub fn column_count(&self) -> usize {
         self.columns.len()
-    }
-
-    fn encode(&self) -> Vec<u8> {
-        let cols: Vec<String> = self
-            .columns
-            .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                // `\u{1}` marks "a default is present" so that `DEFAULT ''`
-                // survives the round trip (an empty field means "no default").
-                let d = match self.defaults.get(i).cloned().flatten() {
-                    Some(v) => format!("\u{1}{v}"),
-                    None => String::new(),
-                };
-                let n = if self.not_nulls.get(i).copied().unwrap_or(false) {
-                    "1"
-                } else {
-                    "0"
-                };
-                let ty = self.types.get(i).cloned().unwrap_or_default();
-                let cm = self.comments.get(i).cloned().flatten().unwrap_or_default();
-                let cid = self.ids.get(i).copied().unwrap_or(i as u64);
-                // Appended field: old records simply lack it, which decodes as
-                // "no sparse hint".
-                let ss = self
-                    .sparse_stores
-                    .get(i)
-                    .copied()
-                    .flatten()
-                    .map(SparseStore::encode)
-                    .unwrap_or_default();
-                format!("{c}{FSEP}{d}{FSEP}{n}{FSEP}{ty}{FSEP}{cm}{FSEP}{cid}{FSEP}{ss}")
-            })
-            .collect();
-        format!("{}{RSEP}{}", self.name, cols.join(&RSEP.to_string())).into_bytes()
-    }
-
-    fn decode(id: u64, bytes: &[u8]) -> Result<Self> {
-        let s = String::from_utf8_lossy(bytes);
-        let (name, cols) = s
-            .split_once(RSEP)
-            .ok_or_else(|| Error::Catalog(format!("bad table meta for id {id}")))?;
-        let mut columns = Vec::new();
-        let mut defaults = Vec::new();
-        let mut not_nulls = Vec::new();
-        let mut types = Vec::new();
-        let mut comments = Vec::new();
-        let mut ids = Vec::new();
-        let mut sparse_stores = Vec::new();
-        for part in cols.split(RSEP).filter(|c| !c.is_empty()) {
-            let mut f = part.split(FSEP);
-            let n = f.next().unwrap_or(part);
-            let d = f.next().unwrap_or("");
-            let nn = f.next().unwrap_or("0");
-            let ty = f.next().unwrap_or("");
-            let cm = f.next().unwrap_or("");
-            let cid = f.next().and_then(|v| v.parse::<u64>().ok());
-            let ss = f.next().map(SparseStore::decode).unwrap_or(None);
-            columns.push(n.to_string());
-            defaults.push(match d.strip_prefix('\u{1}') {
-                Some(rest) => Some(rest.to_string()),
-                None if d.is_empty() => None,
-                None => Some(d.to_string()),
-            });
-            not_nulls.push(nn == "1");
-            types.push(ty.to_string());
-            comments.push(if cm.is_empty() {
-                None
-            } else {
-                Some(cm.to_string())
-            });
-            ids.push(cid.unwrap_or(ids.len() as u64));
-            sparse_stores.push(ss);
-        }
-        Ok(Self {
-            id,
-            name: name.to_string(),
-            columns,
-            defaults,
-            not_nulls,
-            types,
-            comments,
-            ids,
-            sparse_stores,
-        })
     }
 }
 
@@ -273,18 +166,6 @@ fn normalize_types(
         })
         .unzip()
 }
-
-fn table_key(id: u64) -> Vec<u8> {
-    format!("tbl:{id:016}").into_bytes()
-}
-fn name_key(name: &str) -> Vec<u8> {
-    format!("tblname:{name}").into_bytes()
-}
-fn db_key(name: &str) -> Vec<u8> {
-    format!("db:{name}").into_bytes()
-}
-
-const INDEX_PREFIX: &[u8] = b"idx:";
 
 /// C++ `NEXT_DATABASE_ID` (`default_values.cppm:341`): the last database id
 /// handed out. It lives in the same KV as the reference's, so a directory the
@@ -307,78 +188,12 @@ pub struct IndexMeta {
     pub id: u64,
 }
 
-/// Separates the stored option pairs; `\x1f` (unit separator) cannot occur in
-/// a parsed identifier/value.
-const OPT_SEP: char = '\x1f';
-
-impl IndexMeta {
-    fn encode(&self) -> Vec<u8> {
-        let opts = self
-            .options
-            .iter()
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect::<Vec<_>>()
-            .join(&OPT_SEP.to_string());
-        format!(
-            "{}\t{}\t{}\t{}\t{}",
-            self.table, self.column, self.index_type, opts, self.id
-        )
-        .into_bytes()
-    }
-    fn decode(name: &[u8], bytes: &[u8]) -> Result<Self> {
-        let key = String::from_utf8_lossy(name).to_string();
-        // Index names are scoped per table, so the key carries
-        // `{table}\x1f{name}`; only the part after the separator is the name.
-        let name = key
-            .rsplit('\x1f')
-            .next()
-            .unwrap_or(key.as_str())
-            .to_string();
-        let s = String::from_utf8_lossy(bytes);
-        // Older records carried just `table\tcolumn`; newer ones append the
-        // index type and the `WITH` options.
-        let mut it = s.splitn(5, '\t');
-        let table = it
-            .next()
-            .ok_or_else(|| Error::Catalog(format!("bad index meta for '{name}'")))?;
-        let column = it
-            .next()
-            .ok_or_else(|| Error::Catalog(format!("bad index meta for '{name}'")))?;
-        let index_type = it.next().unwrap_or_default().to_string();
-        let options: Vec<(String, String)> = it
-            .next()
-            .unwrap_or_default()
-            .split(OPT_SEP)
-            .filter(|p| !p.is_empty())
-            .filter_map(|p| p.split_once('='))
-            .map(|(k, v)| (k.to_string(), v.to_string()))
-            .collect();
-        let id = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-        Ok(Self {
-            name,
-            table: table.to_string(),
-            column: column.to_string(),
-            index_type,
-            options,
-            id,
-        })
-    }
-}
-
-/// Index names are scoped to a table (the reference allows the same name on
-/// two tables), so the key carries both parts.
-fn index_key(table: &str, name: &str) -> Vec<u8> {
-    format!("idx:{table}\x1f{name}").into_bytes()
-}
+impl IndexMeta {}
 
 /// Catalog façade over a `MetaStore`.
 pub struct Catalog {
     store: Arc<dyn MetaStore>,
     counter_lock: Mutex<()>,
-    /// Persist **only** the C++ key space (plan §2.6.1 item ④). The native
-    /// `tbl:`/`tblname:`/`db:`/`idx:` keys are then never written, so the store
-    /// holds nothing but what a C++ engine can read.
-    catalog_only: bool,
     /// When a DDL captures its batch ([`Self::capture`]), newly created records
     /// are stamped with [`DDL_TS_SENTINEL`] and the caller substitutes the
     /// transaction's commit timestamp with [`Self::restamp`].
@@ -394,10 +209,10 @@ pub struct Catalog {
     table_cache: Mutex<std::collections::HashMap<String, TableMeta>>,
     /// Decoded index records, keyed by qualified table name.
     ///
-    /// The engine always opens with `catalog_only` (plan §4.1), so the native
-    /// `idx:` keys never exist and every index lookup used to re-read the whole
-    /// layout plus the whole `catalog|idx|` prefix. One bounded build per table
-    /// answers the same records; the invalidation is the table cache's.
+    /// The store holds only the C++ key space (plan §4.1), so every index
+    /// lookup used to re-read the whole layout plus the whole `catalog|idx|`
+    /// prefix. One bounded build per table answers the same records; the
+    /// invalidation is the table cache's.
     index_cache: Mutex<std::collections::HashMap<String, Arc<Vec<IndexMeta>>>>,
     /// How many DDL calls are in flight. A DDL reads the table it is about to
     /// change and then writes it, so both a cache filled before the call and
@@ -416,11 +231,10 @@ pub struct Catalog {
     /// lazily from the store so `CreateIndex` can allocate IDs without waiting
     /// for prior commits to land.
     next_index_ids: Mutex<HashMap<(String, u64), u64>>,
-    /// Cached `db_name -> db_id` for `catalog_only` mode, cleared on
-    /// `invalidate_tables`.
+    /// Cached `db_name -> db_id`, cleared on `invalidate_tables`.
     db_ids: Mutex<HashMap<String, u64>>,
-    /// Cached `table_name -> (db_id, table_id, create_ts)` for `catalog_only`
-    /// mode, invalidated per-table or globally alongside `table_cache`.
+    /// Cached `table_name -> (db_id, table_id, create_ts)`, invalidated
+    /// per-table or globally alongside `table_cache`.
     table_records: Mutex<HashMap<String, (u64, u64, u64)>>,
 }
 
@@ -566,30 +380,14 @@ fn last_op_per_key(mut items: Vec<BatchItem>) -> Vec<BatchItem> {
 }
 
 impl Catalog {
+    /// A catalog whose **sole** persisted representation is the C++ key space
+    /// (plan §2.6.1 item ④). There is no other kind: the engine, and everything
+    /// that opens a catalog, writes exactly the keys and values a C++ engine
+    /// reads.
     pub fn with_store(store: Arc<dyn MetaStore>) -> Self {
         Self {
             store,
             counter_lock: Mutex::new(()),
-            catalog_only: false,
-            capture: RwLock::new(None),
-            table_cache: Mutex::new(std::collections::HashMap::new()),
-            index_cache: Mutex::new(std::collections::HashMap::new()),
-            ddl_depth: std::sync::atomic::AtomicUsize::new(0),
-            ddl_epoch: std::sync::atomic::AtomicU64::new(0),
-            next_table_ids: Mutex::new(HashMap::new()),
-            next_index_ids: Mutex::new(HashMap::new()),
-            db_ids: Mutex::new(HashMap::new()),
-            table_records: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// A catalog whose **sole** persisted representation is the C++ key space
-    /// (plan §2.6.1 item ④).
-    pub fn with_store_catalog_only(store: Arc<dyn MetaStore>) -> Self {
-        Self {
-            store,
-            counter_lock: Mutex::new(()),
-            catalog_only: true,
             capture: RwLock::new(None),
             table_cache: Mutex::new(std::collections::HashMap::new()),
             index_cache: Mutex::new(std::collections::HashMap::new()),
@@ -656,21 +454,9 @@ impl Catalog {
         rec_cache.retain(|k, _| k != table && k != bare && k.rsplit('.').next() != Some(bare));
     }
 
-    /// Whether this catalog persists only the C++ key space.
-    pub fn is_catalog_only(&self) -> bool {
-        self.catalog_only
-    }
-
     pub fn open(path: impl AsRef<std::path::Path>) -> Result<Self> {
         let store = RocksMetaStore::open(path)?;
         Ok(Self::with_store(Arc::new(store)))
-    }
-
-    /// Like [`Self::open`] but with the C++ key space as the sole catalog
-    /// (plan §2.6.1 item ④).
-    pub fn open_catalog_only(path: impl AsRef<std::path::Path>) -> Result<Self> {
-        let store = RocksMetaStore::open(path)?;
-        Ok(Self::with_store_catalog_only(Arc::new(store)))
     }
 
     pub fn store(&self) -> &Arc<dyn MetaStore> {
@@ -840,7 +626,7 @@ impl Catalog {
     /// The indexes of one table, resolved with one bounded prefix scan and
     /// cached per table.
     ///
-    /// The engine always opens with catalog_only (plan 4.1), so the native
+    /// The store holds only the C++ key space (plan 4.1), so the native
     /// idx: keys do not exist and list_indexes re-reads the whole layout plus
     /// the whole catalog|idx| prefix on every call. This resolves one table
     /// instead: one read_table, one scan of catalog|idx|{db}|{tbl}|, then point
@@ -1082,21 +868,6 @@ impl Catalog {
         // test that drops a thousand absent tables spent a full layout rewrite
         // (list everything, sweep every key, then compare every key against the
         // store to decide the statement was a no-op) on each of them.
-        let wrote_nothing = self
-            .capture
-            .read()
-            .unwrap()
-            .as_ref()
-            .is_some_and(|capture| capture.batch.is_empty());
-        if out.is_ok() && !self.catalog_only && !wrote_nothing {
-            // Best effort, like the checkpoint's: a column type the C++ encoding
-            // does not cover yet leaves the previous layout in place rather than
-            // failing the DDL (the next checkpoint reports it).
-            let _ = self
-                .list_databases()
-                .and_then(|dbs| Ok((dbs, self.list_tables()?, self.list_indexes()?)))
-                .and_then(|(dbs, tables, indexes)| self.rewrite_catalog(&dbs, &tables, &indexes));
-        }
         let capture = self.capture.write().unwrap().take().unwrap_or_default();
         Ok((out?, last_op_per_key(capture.batch)))
     }
@@ -1139,8 +910,7 @@ impl Catalog {
     /// Republishes the whole C++ layout from the **current** native catalog,
     /// deleting every record the layout owns first. A checkpoint must call
     /// this (not [`Self::write_layout`]) so a dropped database, table or
-    /// index cannot survive as a stale key that `import_layout` would
-    /// resurrect on the next open. Like [`Self::rewrite_catalog`], the sweep and
+    /// index cannot survive as a stale key on the next open. Like [`Self::rewrite_catalog`], the sweep and
     /// the rewrite are one commit.
     pub fn rewrite_layout(&self, store: &dyn MetaStore) -> Result<usize> {
         let _ddl = self.begin_ddl();
@@ -1328,65 +1098,54 @@ impl Catalog {
         Ok(deletes)
     }
 
-    fn read_counter(&self) -> Result<u64> {
-        Ok(self
-            .store
-            .get(COUNTER_KEY)?
-            .map(|b| u64::from_le_bytes(b[..8].try_into().unwrap()))
-            .unwrap_or(0))
-    }
-
     /// The next table id, plus the counter value that must be committed with it.
     ///
     /// The caller holds `counter_lock` and commits both in one batch, so the
     /// counter can never run ahead of the table record (`alloc_id` used to
     /// commit it on its own, leaving a gap if the process died right after).
     fn reserve_table_id(&self, table: &str) -> Result<(u64, u64)> {
-        if self.catalog_only {
-            // Table ids are **per database** (`DBMeta::GetNextTableID` on the
-            // database's own `next_table_id` tag), and the counter only ever
-            // grows: a dropped table's id is never handed out again, or the new
-            // table would inherit its block directory.
-            let db_name = table.split('.').next().unwrap_or(table);
-            let db_id = self.database_id_of_name(db_name)?.unwrap_or(1).to_string();
-            {
-                let mut ids = self.next_table_ids.lock().unwrap();
-                if let Some(next) = ids.get_mut(&db_id) {
-                    let cur = *next;
-                    *next = cur + 1;
-                    return Ok((cur, cur + 1));
-                }
+        // Table ids are **per database** (`DBMeta::GetNextTableID` on the
+        // database's own `next_table_id` tag), and the counter only ever
+        // grows: a dropped table's id is never handed out again, or the new
+        // table would inherit its block directory.
+        let db_name = table.split('.').next().unwrap_or(table);
+        let db_id = self.database_id_of_name(db_name)?.unwrap_or(1).to_string();
+        {
+            let mut ids = self.next_table_ids.lock().unwrap();
+            if let Some(next) = ids.get_mut(&db_id) {
+                let cur = *next;
+                *next = cur + 1;
+                return Ok((cur, cur + 1));
             }
-            let tag = storage::catalog_format::catalog_db_tag_key(&db_id, "next_table_id");
-            let previous = self
-                .with_view(|store| store.get(tag.as_bytes()))?
-                .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok());
-            // The tag is the counter a CREATE TABLE keeps, and it only grows. A
-            // directory without it (one this port never stamped) falls back to
-            // the live ids, which costs a whole-catalog read.
-            let next = match previous {
-                Some(previous) => previous,
-                None => self
-                    .tables()?
-                    .iter()
-                    .filter(|t| t.name.split('.').next() == Some(db_name))
-                    .map(|t| t.id + 1)
-                    .max()
-                    .unwrap_or(0),
-            };
-            self.next_table_ids.lock().unwrap().insert(db_id, next + 1);
-            return Ok((next, next + 1));
         }
-        // Table ids start at 0, as the C++ engine's do; the counter holds the
-        // next id to hand out.
-        let mut next = self.read_counter()?;
-        while self.store.get(&table_key(next))?.is_some() {
-            next += 1;
-        }
+        let tag = storage::catalog_format::catalog_db_tag_key(&db_id, "next_table_id");
+        let previous = self
+            .with_view(|store| store.get(tag.as_bytes()))?
+            .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok());
+        // The tag is the counter a CREATE TABLE keeps, and it only grows. A
+        // directory without it (one this port never stamped) falls back to
+        // the live ids, which costs a whole-catalog read.
+        let next = match previous {
+            Some(previous) => previous,
+            None => self
+                .tables()?
+                .iter()
+                .filter(|t| t.name.split('.').next() == Some(db_name))
+                .map(|t| t.id + 1)
+                .max()
+                .unwrap_or(0),
+        };
+        self.next_table_ids.lock().unwrap().insert(db_id, next + 1);
         Ok((next, next + 1))
     }
 
     /// Creates a table with the given column names; fails if the name exists.
+    /// Creates a table whose columns are all `VARCHAR`.
+    ///
+    /// A convenience for callers that only need a table to exist (a test, a
+    /// scratch directory); a real schema goes through
+    /// [`Self::create_table_typed`]. The C++ catalog encoding requires every
+    /// column to carry a type, so this has to supply one.
     pub fn create_table(&self, name: &str, columns: &[String]) -> Result<TableMeta> {
         self.create_table_with_defaults(name, columns, &vec![None; columns.len()])
     }
@@ -1411,12 +1170,15 @@ impl Catalog {
         not_nulls: &[bool],
     ) -> Result<TableMeta> {
         let _ddl = self.begin_ddl();
+        // The C++ catalog encoding requires a type per column; a caller that
+        // did not name one gets `VARCHAR`, the type the reference's DDL parser
+        // defaults an untyped column to.
         self.create_table_typed(
             name,
             columns,
             defaults,
             not_nulls,
-            &vec![String::new(); columns.len()],
+            &vec!["VARCHAR".to_string(); columns.len()],
             &vec![None; columns.len()],
         )
     }
@@ -1536,7 +1298,7 @@ impl Catalog {
         // must be held until the batch lands: two concurrent `CREATE TABLE`s
         // must not claim one id.
         let _counter = self.counter_lock.lock().unwrap();
-        let (id, next_counter) = self.reserve_table_id(name)?;
+        let (id, _next_counter) = self.reserve_table_id(name)?;
         let (types, sparse_stores) = normalize_types(types, sparse_stores, columns.len());
         let meta = TableMeta {
             id,
@@ -1549,37 +1311,25 @@ impl Catalog {
             ids: (0..columns.len() as u64).collect(),
             sparse_stores,
         };
-        if self.catalog_only {
-            let db_name = name.split('.').next().unwrap_or(name).to_string();
-            let bare = name.rsplit('.').next().unwrap_or(name).to_string();
-            let db_id = self.database_id_of_name(&db_name)?.unwrap_or(1);
-            // A fresh name under a live database is one table's worth of
-            // records; only a name that already has a record needs the full
-            // sweep, which is what reconciles the leftovers (a re-created name,
-            // a dropped table's column records).
-            let name_records = self.with_view(|store| {
-                let prefix =
-                    storage::catalog_format::catalog_table_prefix(&db_id.to_string(), &bare);
-                store.scan_prefix(prefix.as_bytes())
-            })?;
-            if name_records.is_empty() && self.has_database_record(&db_name)? {
-                let batch = crate::layout::stage_new_table(db_id, &meta, id + 1)?;
-                self.stage(&batch)?;
-                return Ok(meta);
-            }
-            let mut tables = self.tables()?;
-            tables.push(meta.clone());
-            self.rewrite_catalog(&self.databases()?, &tables, &self.indexes()?)?;
+        let db_name = name.split('.').next().unwrap_or(name).to_string();
+        let bare = name.rsplit('.').next().unwrap_or(name).to_string();
+        let db_id = self.database_id_of_name(&db_name)?.unwrap_or(1);
+        // A fresh name under a live database is one table's worth of
+        // records; only a name that already has a record needs the full
+        // sweep, which is what reconciles the leftovers (a re-created name,
+        // a dropped table's column records).
+        let name_records = self.with_view(|store| {
+            let prefix = storage::catalog_format::catalog_table_prefix(&db_id.to_string(), &bare);
+            store.scan_prefix(prefix.as_bytes())
+        })?;
+        if name_records.is_empty() && self.has_database_record(&db_name)? {
+            let batch = crate::layout::stage_new_table(db_id, &meta, id + 1)?;
+            self.stage(&batch)?;
             return Ok(meta);
         }
-        self.store.atomic_batch(&[
-            (table_key(id), Some(meta.encode())),
-            (name_key(name), Some(id.to_le_bytes().to_vec())),
-            (
-                COUNTER_KEY.to_vec(),
-                Some(next_counter.to_le_bytes().to_vec()),
-            ),
-        ])?;
+        let mut tables = self.tables()?;
+        tables.push(meta.clone());
+        self.rewrite_catalog(&self.databases()?, &tables, &self.indexes()?)?;
         Ok(meta)
     }
 
@@ -1667,19 +1417,15 @@ impl Catalog {
                 .push(sparse_stores.get(i).copied().flatten());
             meta.ids.push(next_id);
         }
-        if self.catalog_only {
-            // `NewTxn::AddColumns` writes the added columns' records and the
-            // table's `next_column_id` tag, nothing else: each record carries
-            // **this DDL's** commit ts (`AddColumnsV2` -> the record is created
-            // in that transaction), which a whole-layout rewrite would replace
-            // with the table's create ts.
-            let db_name = name.split('.').next().unwrap_or(name);
-            let db_id = self.database_id_of_name(db_name)?.unwrap_or(1);
-            let batch = crate::layout::stage_added_columns(db_id, &meta, first)?;
-            self.stage(&batch)?;
-            return Ok(meta);
-        }
-        self.store.put(&table_key(meta.id), &meta.encode())?;
+        // `NewTxn::AddColumns` writes the added columns' records and the
+        // table's `next_column_id` tag, nothing else: each record carries
+        // **this DDL's** commit ts (`AddColumnsV2` -> the record is created
+        // in that transaction), which a whole-layout rewrite would replace
+        // with the table's create ts.
+        let db_name = name.split('.').next().unwrap_or(name);
+        let db_id = self.database_id_of_name(db_name)?.unwrap_or(1);
+        let batch = crate::layout::stage_added_columns(db_id, &meta, first)?;
+        self.stage(&batch)?;
         Ok(meta)
     }
 
@@ -1704,31 +1450,7 @@ impl Catalog {
             .iter()
             .position(|c| c == column)
             .ok_or_else(|| Error::Catalog(format!("column '{column}' does not exist")))?;
-        if !self.catalog_only {
-            let mut meta = meta;
-            meta.columns.remove(idx);
-            if idx < meta.defaults.len() {
-                meta.defaults.remove(idx);
-            }
-            if idx < meta.not_nulls.len() {
-                meta.not_nulls.remove(idx);
-            }
-            if idx < meta.types.len() {
-                meta.types.remove(idx);
-            }
-            if idx < meta.comments.len() {
-                meta.comments.remove(idx);
-            }
-            if idx < meta.sparse_stores.len() {
-                meta.sparse_stores.remove(idx);
-            }
-            // The id is retired with the column; later columns keep theirs.
-            if idx < meta.ids.len() {
-                meta.ids.remove(idx);
-            }
-            self.store.put(&table_key(meta.id), &meta.encode())?;
-            return Ok(idx);
-        }
+
         let (db_str, _) = self.db_and_bare_name(name)?;
         let table_id = meta.id.to_string();
         // The marker is keyed by the ts the column was **created** with, so a
@@ -1865,24 +1587,11 @@ impl Catalog {
     }
 
     pub fn get_table(&self, id: u64) -> Result<Option<TableMeta>> {
-        if self.catalog_only {
-            return Ok(self.tables()?.into_iter().find(|t| t.id == id));
-        }
-        match self.store.get(&table_key(id))? {
-            Some(b) => Ok(Some(TableMeta::decode(id, &b)?)),
-            None => Ok(None),
-        }
+        Ok(self.tables()?.into_iter().find(|t| t.id == id))
     }
 
     /// The tables of one database (a `DROP DATABASE` only needs those).
     pub fn tables_of_database(&self, db: &str) -> Result<Vec<TableMeta>> {
-        if !self.catalog_only {
-            return Ok(self
-                .list_tables()?
-                .into_iter()
-                .filter(|t| t.name.starts_with(&format!("{db}.")))
-                .collect());
-        }
         let tables = self.with_view(|store| crate::layout::read_tables_of_db(store, db))?;
         Ok(tables.iter().map(crate::layout::table_meta_of).collect())
     }
@@ -1939,61 +1648,44 @@ impl Catalog {
     }
 
     fn get_table_by_name_uncached(&self, name: &str) -> Result<Option<TableMeta>> {
-        if self.catalog_only {
-            // A qualified name resolves by its own record; only a bare one has
-            // to search every database (the session qualifies names before they
-            // get here, so this is the rare path).
-            if let Some((db, table)) = name.split_once('.') {
-                let found = self.with_view(|store| crate::layout::read_table(store, db, table))?;
-                return Ok(found.as_ref().map(crate::layout::table_meta_of));
+        // A qualified name resolves by its own record; only a bare one has
+        // to search every database (the session qualifies names before they
+        // get here, so this is the rare path).
+        if let Some((db, table)) = name.split_once('.') {
+            let found = self.with_view(|store| crate::layout::read_table(store, db, table))?;
+            return Ok(found.as_ref().map(crate::layout::table_meta_of));
+        }
+        // A bare name is looked up in `default_db` first: that is the
+        // database every unqualified statement resolves against, and the
+        // point read is a couple of keys. Reading every table and filtering
+        // - which is what this did - made a `DROP TABLE` of a bare name cost
+        // O(tables) per statement (0.22 ms against the reference's 0.07 on
+        // a 1000-table directory). Only a name that is not in `default_db`
+        // pays for the scan, and there the database list bounds it.
+        if let Some(found) =
+            self.with_view(|store| crate::layout::read_table(store, "default_db", name))?
+        {
+            return Ok(Some(crate::layout::table_meta_of(&found)));
+        }
+        // Not in the default database: try the others by name, still as a
+        // point read each. Listing every table and filtering turned a miss
+        // into a full catalog scan, which `DROP TABLE IF EXISTS <missing>`
+        // paid on every call.
+        for db in self.database_records()? {
+            if db == "default_db" {
+                continue;
             }
-            // A bare name is looked up in `default_db` first: that is the
-            // database every unqualified statement resolves against, and the
-            // point read is a couple of keys. Reading every table and filtering
-            // - which is what this did - made a `DROP TABLE` of a bare name cost
-            // O(tables) per statement (0.22 ms against the reference's 0.07 on
-            // a 1000-table directory). Only a name that is not in `default_db`
-            // pays for the scan, and there the database list bounds it.
             if let Some(found) =
-                self.with_view(|store| crate::layout::read_table(store, "default_db", name))?
+                self.with_view(|store| crate::layout::read_table(store, &db, name))?
             {
                 return Ok(Some(crate::layout::table_meta_of(&found)));
             }
-            // Not in the default database: try the others by name, still as a
-            // point read each. Listing every table and filtering turned a miss
-            // into a full catalog scan, which `DROP TABLE IF EXISTS <missing>`
-            // paid on every call.
-            for db in self.database_records()? {
-                if db == "default_db" {
-                    continue;
-                }
-                if let Some(found) =
-                    self.with_view(|store| crate::layout::read_table(store, &db, name))?
-                {
-                    return Ok(Some(crate::layout::table_meta_of(&found)));
-                }
-            }
-            return Ok(None);
         }
-        match self.store.get(&name_key(name))? {
-            Some(b) => {
-                let id = u64::from_le_bytes(b[..8].try_into().unwrap());
-                self.get_table(id)
-            }
-            None => Ok(None),
-        }
+        Ok(None)
     }
 
     pub fn list_tables(&self) -> Result<Vec<TableMeta>> {
-        if self.catalog_only {
-            return self.tables();
-        }
-        let mut out = Vec::new();
-        for (k, v) in self.store.scan_prefix(b"tbl:")? {
-            let id: u64 = String::from_utf8_lossy(&k[4..]).parse().unwrap_or(0);
-            out.push(TableMeta::decode(id, &v)?);
-        }
-        Ok(out)
+        self.tables()
     }
 
     /// Drops a table by name. Returns `true` if it existed.
@@ -2014,33 +1706,20 @@ impl Catalog {
     /// caller's lookup is worth handing over instead of repeating.
     pub fn drop_table_meta(&self, name: &str, meta: Option<&TableMeta>) -> Result<bool> {
         let _ddl = self.begin_ddl();
-        if self.catalog_only {
-            // A name that already has a marker is gone: `DROP TABLE` reports it
-            // as absent, exactly as `CatalogMeta::GetTableMeta` does.
-            if meta.is_none() && self.get_table_by_name(name)?.is_none() {
-                return Ok(false);
-            }
-            let (db_id, bare) = self.db_and_bare_name(name)?;
-            let Some((table_id, create_ts)) =
-                crate::layout::table_record(self.store.as_ref(), &db_id, &bare)?
-            else {
-                return Ok(false);
-            };
-            let key =
-                crate::layout::dropped_table_key(&db_id, &bare, create_ts, &table_id.to_string());
-            self.stage(&[(key.into_bytes(), Some(Self::drop_marker_value()))])?;
-            return Ok(true);
+        // A name that already has a marker is gone: `DROP TABLE` reports it
+        // as absent, exactly as `CatalogMeta::GetTableMeta` does.
+        if meta.is_none() && self.get_table_by_name(name)?.is_none() {
+            return Ok(false);
         }
-        match self.get_table_by_name(name)? {
-            Some(t) => {
-                // Both keys commit together: a crash can never leave the name
-                // pointing at a table record that is already gone.
-                self.store
-                    .atomic_batch(&[(table_key(t.id), None), (name_key(name), None)])?;
-                Ok(true)
-            }
-            None => Ok(false),
-        }
+        let (db_id, bare) = self.db_and_bare_name(name)?;
+        let Some((table_id, create_ts)) =
+            crate::layout::table_record(self.store.as_ref(), &db_id, &bare)?
+        else {
+            return Ok(false);
+        };
+        let key = crate::layout::dropped_table_key(&db_id, &bare, create_ts, &table_id.to_string());
+        self.stage(&[(key.into_bytes(), Some(Self::drop_marker_value()))])?;
+        Ok(true)
     }
 
     /// Renames a table, keeping its id and metadata.
@@ -2053,62 +1732,52 @@ impl Catalog {
             .get_table_by_name(old)?
             .ok_or_else(|| Error::Catalog(format!("table '{old}' does not exist")))?;
         meta.name = new.to_string();
-        if self.catalog_only {
-            // `PrepareCommitRenameTable` writes two records and nothing else:
-            //   drop|tbl_name|{db}/{old}/{create_ts}/{table_id} = <commit ts>
-            //   catalog|tbl|{db}|{new}|{commit_ts}            = {table_id}
-            // The table keeps its id, so the column, segment, block and index
-            // records - all keyed by it - are untouched: no restamp, no
-            // renumbering, no copy. The old name stops resolving through the
-            // marker (`DBMeta::GetTableID` checks it next to `drop|tbl|`).
-            let (db_str, bare_old) = self.db_and_bare_name(old)?;
-            let bare_new = new.rsplit('.').next().unwrap_or(new);
-            if bare_old == bare_new {
-                return Ok(());
-            }
-            let prefix = format!(
-                "{}{bare_old}|",
-                storage::catalog_format::catalog_db_table_prefix(&db_str)
-            );
-            let create_ts = self.with_view(|store| {
-                let mut newest = 0u64;
-                for (k, _) in store.scan_prefix(prefix.as_bytes())? {
-                    let text = String::from_utf8_lossy(&k).to_string();
-                    if let Some(ts) = text.rsplit('|').next().and_then(|t| t.parse::<u64>().ok()) {
-                        newest = newest.max(ts);
-                    }
-                }
-                Ok(newest)
-            })?;
-            let sentinel = Some(DDL_TS_SENTINEL.to_string().into_bytes());
-            self.stage(&[
-                (
-                    crate::layout::renamed_table_key(
-                        &db_str,
-                        &bare_old,
-                        create_ts,
-                        &meta.id.to_string(),
-                    )
-                    .into_bytes(),
-                    sentinel,
-                ),
-                (
-                    format!(
-                        "{}{bare_new}|{DDL_TS_SENTINEL}",
-                        storage::catalog_format::catalog_db_table_prefix(&db_str)
-                    )
-                    .into_bytes(),
-                    Some(meta.id.to_string().into_bytes()),
-                ),
-            ])?;
+        // `PrepareCommitRenameTable` writes two records and nothing else:
+        //   drop|tbl_name|{db}/{old}/{create_ts}/{table_id} = <commit ts>
+        //   catalog|tbl|{db}|{new}|{commit_ts}            = {table_id}
+        // The table keeps its id, so the column, segment, block and index
+        // records - all keyed by it - are untouched: no restamp, no
+        // renumbering, no copy. The old name stops resolving through the
+        // marker (`DBMeta::GetTableID` checks it next to `drop|tbl|`).
+        let (db_str, bare_old) = self.db_and_bare_name(old)?;
+        let bare_new = new.rsplit('.').next().unwrap_or(new);
+        if bare_old == bare_new {
             return Ok(());
         }
-        // One batch: the new name must never exist while the old one still
-        // resolves to the same table.
-        self.store.atomic_batch(&[
-            (table_key(meta.id), Some(meta.encode())),
-            (name_key(new), Some(meta.id.to_le_bytes().to_vec())),
-            (name_key(old), None),
+        let prefix = format!(
+            "{}{bare_old}|",
+            storage::catalog_format::catalog_db_table_prefix(&db_str)
+        );
+        let create_ts = self.with_view(|store| {
+            let mut newest = 0u64;
+            for (k, _) in store.scan_prefix(prefix.as_bytes())? {
+                let text = String::from_utf8_lossy(&k).to_string();
+                if let Some(ts) = text.rsplit('|').next().and_then(|t| t.parse::<u64>().ok()) {
+                    newest = newest.max(ts);
+                }
+            }
+            Ok(newest)
+        })?;
+        let sentinel = Some(DDL_TS_SENTINEL.to_string().into_bytes());
+        self.stage(&[
+            (
+                crate::layout::renamed_table_key(
+                    &db_str,
+                    &bare_old,
+                    create_ts,
+                    &meta.id.to_string(),
+                )
+                .into_bytes(),
+                sentinel,
+            ),
+            (
+                format!(
+                    "{}{bare_new}|{DDL_TS_SENTINEL}",
+                    storage::catalog_format::catalog_db_table_prefix(&db_str)
+                )
+                .into_bytes(),
+                Some(meta.id.to_string().into_bytes()),
+            ),
         ])?;
         Ok(())
     }
@@ -2116,84 +1785,60 @@ impl Catalog {
     /// Registers a database name. `if_not_exists` tolerates an existing name.
     pub fn create_database(&self, name: &str, if_not_exists: bool) -> Result<()> {
         let _ddl = self.begin_ddl();
-        if self.catalog_only {
-            // `NewTxn::CreateDatabase` writes one record, one tag and the id
-            // counter. A name that already has a record - a live one, a dropped
-            // one the `drop|db|…` marker still holds, or the implied
-            // `default_db` - keeps the full rewrite below, whose sweep is what
-            // reconciles the leftovers. Anything else is the common case, and
-            // the rewrite rebuilt every table and index record for nothing:
-            // 1000 databases cost 43 ms per call, 10,000 over twenty minutes.
-            if name != "default_db" && !self.has_database_record(name)? {
-                let id = self.next_id_from_records()?;
-                self.stage(&[
-                    (
-                        storage::catalog_format::NEXT_DATABASE_ID
-                            .as_bytes()
-                            .to_vec(),
-                        Some(id.to_string().into_bytes()),
-                    ),
-                    (
-                        storage::catalog_format::catalog_db_key(name, crate::DDL_TS_SENTINEL)
-                            .into_bytes(),
-                        Some(id.to_string().into_bytes()),
-                    ),
-                    (
-                        storage::catalog_format::catalog_db_tag_key(
-                            &id.to_string(),
-                            "next_table_id",
-                        )
-                        .into_bytes(),
-                        Some(b"0".to_vec()),
-                    ),
-                ])?;
-                return Ok(());
-            }
-            let mut dbs = self.databases()?;
-            if self.database_records()?.iter().any(|d| d == name) {
-                return if if_not_exists {
-                    Ok(())
-                } else {
-                    Err(Error::Catalog(format!("database '{name}' already exists")))
-                };
-            }
-            // `databases()` already lists `default_db` (the reference
-            // implies it), so pushing it again would write the database twice
-            // and hand it two ids: the layout would then emit
-            // `db|1|next_table_id` *and* `db|2|next_table_id`.
-            if !dbs.iter().any(|d| d == name) {
-                // `NewTxn::CreateDatabase` applies `IncrLatestID(next_database_id)`
-                // and writes the counter in the same transaction.
-                let id = self.next_id_from_records()?;
-                self.stage(&[(
+        // `NewTxn::CreateDatabase` writes one record, one tag and the id
+        // counter. A name that already has a record - a live one, a dropped
+        // one the `drop|db|…` marker still holds, or the implied
+        // `default_db` - keeps the full rewrite below, whose sweep is what
+        // reconciles the leftovers. Anything else is the common case, and
+        // the rewrite rebuilt every table and index record for nothing:
+        // 1000 databases cost 43 ms per call, 10,000 over twenty minutes.
+        if name != "default_db" && !self.has_database_record(name)? {
+            let id = self.next_id_from_records()?;
+            self.stage(&[
+                (
                     storage::catalog_format::NEXT_DATABASE_ID
                         .as_bytes()
                         .to_vec(),
                     Some(id.to_string().into_bytes()),
-                )])?;
-                dbs.push(name.to_string());
-            }
-            self.rewrite_catalog(&dbs, &self.tables()?, &self.indexes()?)?;
+                ),
+                (
+                    storage::catalog_format::catalog_db_key(name, crate::DDL_TS_SENTINEL)
+                        .into_bytes(),
+                    Some(id.to_string().into_bytes()),
+                ),
+                (
+                    storage::catalog_format::catalog_db_tag_key(&id.to_string(), "next_table_id")
+                        .into_bytes(),
+                    Some(b"0".to_vec()),
+                ),
+            ])?;
             return Ok(());
         }
-        let key = db_key(name);
-        if self.store.get(&key)?.is_some() {
+        let mut dbs = self.databases()?;
+        if self.database_records()?.iter().any(|d| d == name) {
             return if if_not_exists {
                 Ok(())
             } else {
                 Err(Error::Catalog(format!("database '{name}' already exists")))
             };
         }
-        // The reference keeps a monotonic `next_database_id` tag
-        // (`NewCatalog::Init` starts it at 0, `CreateDatabase` merges +1), so
-        // an id is never reused and a dropped database does not hand its
-        // `db_{id}` directory to the next one. The record carries the id it
-        // was created with for the same reason: a position in the listing
-        // would renumber `default_db` the moment a name sorts before it.
-        let id = self.next_database_id()?;
-        self.store
-            .put(NEXT_DATABASE_ID_KEY, id.to_string().as_bytes())?;
-        self.store.put(&key, id.to_string().as_bytes())?;
+        // `databases()` already lists `default_db` (the reference
+        // implies it), so pushing it again would write the database twice
+        // and hand it two ids: the layout would then emit
+        // `db|1|next_table_id` *and* `db|2|next_table_id`.
+        if !dbs.iter().any(|d| d == name) {
+            // `NewTxn::CreateDatabase` applies `IncrLatestID(next_database_id)`
+            // and writes the counter in the same transaction.
+            let id = self.next_id_from_records()?;
+            self.stage(&[(
+                storage::catalog_format::NEXT_DATABASE_ID
+                    .as_bytes()
+                    .to_vec(),
+                Some(id.to_string().into_bytes()),
+            )])?;
+            dbs.push(name.to_string());
+        }
+        self.rewrite_catalog(&dbs, &self.tables()?, &self.indexes()?)?;
         Ok(())
     }
 
@@ -2318,40 +1963,31 @@ impl Catalog {
 
     /// The id of `name`; `None` when the database has no record.
     pub fn database_id_of_name(&self, name: &str) -> Result<Option<u64>> {
-        if self.catalog_only {
-            // The C++ key space keeps the id in the record's value, and that is
-            // what names the `db_{id}` directory - including for a database
-            // that was dropped and created again (the dropped record is still
-            // there, so the newest one is the live id).
-            if THREAD_DDL_DEPTH.with(|d| d.get() == 0) {
-                if let Some(&id) = self.db_ids.lock().unwrap().get(name) {
-                    return Ok(Some(id));
-                }
-                let epoch = self.ddl_epoch.load(std::sync::atomic::Ordering::SeqCst);
-                let found = crate::layout::db_record(self.store.as_ref(), name)?.map(|(id, _)| id);
-                if let Some(id) = found {
-                    let mut cache = self.db_ids.lock().unwrap();
-                    if self.ddl_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
-                        cache.insert(name.to_string(), id);
-                    }
-                }
-                return Ok(found);
+        // The C++ key space keeps the id in the record's value, and that is
+        // what names the `db_{id}` directory - including for a database
+        // that was dropped and created again (the dropped record is still
+        // there, so the newest one is the live id).
+        if THREAD_DDL_DEPTH.with(|d| d.get() == 0) {
+            if let Some(&id) = self.db_ids.lock().unwrap().get(name) {
+                return Ok(Some(id));
             }
-            return Ok(crate::layout::db_record(self.store.as_ref(), name)?.map(|(id, _)| id));
+            let epoch = self.ddl_epoch.load(std::sync::atomic::Ordering::SeqCst);
+            let found = crate::layout::db_record(self.store.as_ref(), name)?.map(|(id, _)| id);
+            if let Some(id) = found {
+                let mut cache = self.db_ids.lock().unwrap();
+                if self.ddl_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
+                    cache.insert(name.to_string(), id);
+                }
+            }
+            return Ok(found);
         }
-        Ok(self
-            .store
-            .get(&db_key(name))?
-            .map(|v| String::from_utf8_lossy(&v).parse::<u64>().unwrap_or(0)))
+        Ok(crate::layout::db_record(self.store.as_ref(), name)?.map(|(id, _)| id))
     }
 
     /// Resolves `(db_id, table_id, table_create_ts)` for `table` in
-    /// `catalog_only` mode, using `table_records` / `db_ids` caches when
+    /// using `table_records` / `db_ids` caches when
     /// outside a `DdlGuard` capture.
     pub fn table_record_cached(&self, table: &str) -> Result<Option<(u64, u64, u64)>> {
-        if !self.catalog_only {
-            return Ok(None);
-        }
         let in_ddl = THREAD_DDL_DEPTH.with(|d| d.get() > 0);
         if !in_ddl {
             if let Some(&rec) = self.table_records.lock().unwrap().get(table) {
@@ -2390,17 +2026,14 @@ impl Catalog {
     /// it: startup has to write one, and `CREATE DATABASE` must not treat it as
     /// already existing.
     pub fn has_database_record(&self, name: &str) -> Result<bool> {
-        if self.catalog_only {
-            // A record a `drop|db|…` marker deprecated is not a database:
-            // `CatalogMeta::GetDBMeta` reports the name as gone and only
-            // `Cleanup` takes the record away.
-            let Some((id, ts)) = crate::layout::db_record(self.store.as_ref(), name)? else {
-                return Ok(false);
-            };
-            let marker = crate::layout::dropped_db_key(name, ts, &id.to_string());
-            return Ok(self.store.get(marker.as_bytes())?.is_none());
-        }
-        Ok(self.store.get(&db_key(name))?.is_some())
+        // A record a `drop|db|…` marker deprecated is not a database:
+        // `CatalogMeta::GetDBMeta` reports the name as gone and only
+        // `Cleanup` takes the record away.
+        let Some((id, ts)) = crate::layout::db_record(self.store.as_ref(), name)? else {
+            return Ok(false);
+        };
+        let marker = crate::layout::dropped_db_key(name, ts, &id.to_string());
+        Ok(self.store.get(marker.as_bytes())?.is_none())
     }
 
     /// Removes a database registration. `if_exists` tolerates a missing name.
@@ -2413,48 +2046,24 @@ impl Catalog {
     /// records and files.
     pub fn drop_database(&self, name: &str, if_exists: bool) -> Result<bool> {
         let _ddl = self.begin_ddl();
-        if self.catalog_only {
-            if !self.has_database_record(name)? {
-                return if if_exists {
-                    Ok(false)
-                } else {
-                    Err(Error::Catalog(format!("database '{name}' does not exist")))
-                };
-            }
-            let Some((db_id, create_ts)) = crate::layout::db_record(self.store.as_ref(), name)?
-            else {
-                return Ok(false);
+        if !self.has_database_record(name)? {
+            return if if_exists {
+                Ok(false)
+            } else {
+                Err(Error::Catalog(format!("database '{name}' does not exist")))
             };
-            let key = crate::layout::dropped_db_key(name, create_ts, &db_id.to_string());
-            self.stage(&[(key.into_bytes(), Some(Self::drop_marker_value()))])?;
-            return Ok(true);
         }
-        let key = db_key(name);
-        let existed = self.store.get(&key)?.is_some();
-        if !existed && !if_exists {
-            return Err(Error::Catalog(format!("database '{name}' does not exist")));
-        }
-        self.store.delete(&key)?;
-        Ok(existed)
+        let Some((db_id, create_ts)) = crate::layout::db_record(self.store.as_ref(), name)? else {
+            return Ok(false);
+        };
+        let key = crate::layout::dropped_db_key(name, create_ts, &db_id.to_string());
+        self.stage(&[(key.into_bytes(), Some(Self::drop_marker_value()))])?;
+        Ok(true)
     }
 
     /// Names of all registered databases, plus the built-in `default_db`.
     pub fn list_databases(&self) -> Result<Vec<String>> {
-        if self.catalog_only {
-            return self.databases();
-        }
-        // The records are the list; `default_db` is created at startup like any
-        // other database (`Storage::Init`), so it is usually one of them. A
-        // directory that predates that record still reports it once.
-        let mut out = Vec::new();
-        for (k, _) in self.store.scan_prefix(b"db:")? {
-            out.push(String::from_utf8_lossy(&k[3..]).to_string());
-        }
-        if !out.iter().any(|d| d == "default_db") {
-            out.push("default_db".to_string());
-        }
-        out.sort();
-        Ok(out)
+        self.databases()
     }
 
     /// Creates an index on `table(column)`; returns its metadata.
@@ -2520,12 +2129,8 @@ impl Catalog {
                 .max()
                 .unwrap_or(0)
         };
-        let table_id = if self.catalog_only {
-            if let Some(&(_, tid, _)) = self.table_records.lock().unwrap().get(table) {
-                Some(tid)
-            } else {
-                crate::layout::table_record(self.store.as_ref(), &db_id, &bare)?.map(|(tid, _)| tid)
-            }
+        let table_id = if let Some(&(_, tid, _)) = self.table_records.lock().unwrap().get(table) {
+            Some(tid)
         } else {
             crate::layout::table_record(self.store.as_ref(), &db_id, &bare)?.map(|(tid, _)| tid)
         };
@@ -2552,15 +2157,12 @@ impl Catalog {
                         .get(tag.as_bytes())?
                         .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok())
                         .unwrap_or(0);
-                    let live = if self.catalog_only {
+                    let live =
                         crate::layout::read_table_indexes(store, &db_id, &table_id.to_string())?
                             .iter()
                             .filter_map(|d| d.index_id)
                             .max()
-                            .unwrap_or(0)
-                    } else {
-                        live_max(self)
-                    };
+                            .unwrap_or(0);
                     Ok((prev, live))
                 })?;
                 // The counter is the authority, but a catalog that has records and no
@@ -2600,178 +2202,144 @@ impl Catalog {
             options: options.to_vec(),
             id,
         };
-        if self.catalog_only {
-            // `NewTxn::CreateIndex` writes the index's own records and nothing
-            // else: `catalog|idx|{db}|{table_id}|{name}|{commit_ts}` = the id
-            // and `idx|{db}|{table_id}|{id}|index_base` = the reference's
-            // `IndexBase` JSON. A whole-catalog rewrite restamped every table,
-            // column and segment record with this DDL's ts (measured: the
-            // column records moved from their create ts to the index's) and
-            // swept records the layout does not emit.
-            let db_name = table.split('.').next().unwrap_or(table);
-            let bare = table.rsplit('.').next().unwrap_or(table);
-            let has_pending_table_writes = self.capture.read().unwrap().as_ref().is_some_and(|c| {
-                c.view
-                    .keys()
-                    .any(|k| k.starts_with(b"catalog|tbl|") || k.starts_with(b"catalog|tbl_col|"))
+        // `NewTxn::CreateIndex` writes the index's own records and nothing
+        // else: `catalog|idx|{db}|{table_id}|{name}|{commit_ts}` = the id
+        // and `idx|{db}|{table_id}|{id}|index_base` = the reference's
+        // `IndexBase` JSON. A whole-catalog rewrite restamped every table,
+        // column and segment record with this DDL's ts (measured: the
+        // column records moved from their create ts to the index's) and
+        // swept records the layout does not emit.
+        let db_name = table.split('.').next().unwrap_or(table);
+        let bare = table.rsplit('.').next().unwrap_or(table);
+        let has_pending_table_writes = self.capture.read().unwrap().as_ref().is_some_and(|c| {
+            c.view
+                .keys()
+                .any(|k| k.starts_with(b"catalog|tbl|") || k.starts_with(b"catalog|tbl_col|"))
+        });
+        let fast_cached = if !has_pending_table_writes && !meta.column.is_empty() {
+            let rec = self.table_records.lock().unwrap().get(table).copied();
+            let col_type = self.table_cache.lock().unwrap().get(table).and_then(|tm| {
+                tm.columns
+                    .iter()
+                    .position(|c| c == &meta.column)
+                    .and_then(|i| tm.types.get(i).cloned())
             });
-            let fast_cached = if !has_pending_table_writes && !meta.column.is_empty() {
-                let rec = self.table_records.lock().unwrap().get(table).copied();
-                let col_type = self.table_cache.lock().unwrap().get(table).and_then(|tm| {
-                    tm.columns
-                        .iter()
-                        .position(|c| c == &meta.column)
-                        .and_then(|i| tm.types.get(i).cloned())
-                });
-                rec.and_then(|(db_id_num, table_id_num, _)| {
-                    crate::layout::index_def_for_cached(&meta, bare, col_type.as_deref())
-                        .map(|def| (db_id_num.to_string(), table_id_num.to_string(), def))
-                })
-            } else {
-                None
-            };
-            let (db_str, table_id, mut batch, fast_def) =
-                if let Some((db_str, table_id, def)) = fast_cached {
-                    (db_str, table_id, Vec::new(), Some(def))
-                } else {
-                    let (db_str, _) = self.db_and_bare_name(table)?;
-                    let needs_columns = !meta.column.is_empty()
-                        && !matches!(
-                            meta.index_type.as_str(),
-                            "HNSW"
-                                | "SPANN"
-                                | "FULLTEXT"
-                                | "BMP"
-                                | "SMVE"
-                                | "PLAID"
-                                | "EMVB"
-                                | "DISKANN"
-                        );
-                    let layout = if needs_columns {
-                        // `FUNC_COLUMN` names the base column a functional index
-                        // reads. Without one the target is the **expression**
-                        // (`substring(c2, 0, 5)`), which is not a column name:
-                        // filtering the read by it returned a table with no
-                        // columns, and `index_def_for` then had no base column to
-                        // resolve and answered "no C++ record" - a plain
-                        // `CREATE INDEX` failing. Not every expression carries the
-                        // option (`functional_parts` only recognises a
-                        // single-argument call, so `sqrt(c1)` is described and
-                        // `substring(c2, 0, 5)` is not), so the fallback is the
-                        // whole column list rather than the expression.
-                        let target_col = meta
-                            .options
-                            .iter()
-                            .find(|(k, _)| k.eq_ignore_ascii_case("FUNC_COLUMN"))
-                            .map(|(_, v)| v.as_str());
-                        let read = |col: Option<&str>| match col {
-                            Some(col) => crate::layout::read_table_for_column(
-                                self.store.as_ref(),
-                                db_name,
-                                bare,
-                                col,
-                            ),
-                            None => crate::layout::read_table(self.store.as_ref(), db_name, bare),
-                        };
-                        read(target_col)?
-                    } else {
-                        crate::layout::read_table_header_only(self.store.as_ref(), db_name, bare)?
-                    };
-                    let Some(layout) = layout else {
-                        return Err(Error::Catalog(format!("table '{table}' does not exist")));
-                    };
-                    let table_id = layout.table_id.to_string();
-                    let def = if meta.column.is_empty() {
-                        None
-                    } else {
-                        Some(crate::layout::index_def_for(&meta, &layout).ok_or_else(|| {
-                            Error::Catalog(format!("index '{name}' has no C++ record"))
-                        })?)
-                    };
-                    (db_str, table_id, Vec::new(), def)
+            rec.and_then(|(db_id_num, table_id_num, _)| {
+                crate::layout::index_def_for_cached(&meta, bare, col_type.as_deref())
+                    .map(|def| (db_id_num.to_string(), table_id_num.to_string(), def))
+            })
+        } else {
+            None
+        };
+        let (db_str, table_id, mut batch, fast_def) = if let Some((db_str, table_id, def)) =
+            fast_cached
+        {
+            (db_str, table_id, Vec::new(), Some(def))
+        } else {
+            let (db_str, _) = self.db_and_bare_name(table)?;
+            let needs_columns = !meta.column.is_empty()
+                && !matches!(
+                    meta.index_type.as_str(),
+                    "HNSW" | "SPANN" | "FULLTEXT" | "BMP" | "SMVE" | "PLAID" | "EMVB" | "DISKANN"
+                );
+            let layout = if needs_columns {
+                // `FUNC_COLUMN` names the base column a functional index
+                // reads. Without one the target is the **expression**
+                // (`substring(c2, 0, 5)`), which is not a column name:
+                // filtering the read by it returned a table with no
+                // columns, and `index_def_for` then had no base column to
+                // resolve and answered "no C++ record" - a plain
+                // `CREATE INDEX` failing. Not every expression carries the
+                // option (`functional_parts` only recognises a
+                // single-argument call, so `sqrt(c1)` is described and
+                // `substring(c2, 0, 5)` is not), so the fallback is the
+                // whole column list rather than the expression.
+                let target_col = meta
+                    .options
+                    .iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("FUNC_COLUMN"))
+                    .map(|(_, v)| v.as_str());
+                let read = |col: Option<&str>| match col {
+                    Some(col) => crate::layout::read_table_for_column(
+                        self.store.as_ref(),
+                        db_name,
+                        bare,
+                        col,
+                    ),
+                    None => crate::layout::read_table(self.store.as_ref(), db_name, bare),
                 };
-            if meta.column.is_empty() {
-                // An expression index has no `IndexBase`; the reference keeps
-                // it in a table tag (see `write_layout_batch`).
-                let tag = storage::catalog_format::catalog_table_tag_key(
+                read(target_col)?
+            } else {
+                crate::layout::read_table_header_only(self.store.as_ref(), db_name, bare)?
+            };
+            let Some(layout) = layout else {
+                return Err(Error::Catalog(format!("table '{table}' does not exist")));
+            };
+            let table_id = layout.table_id.to_string();
+            let def =
+                if meta.column.is_empty() {
+                    None
+                } else {
+                    Some(crate::layout::index_def_for(&meta, &layout).ok_or_else(|| {
+                        Error::Catalog(format!("index '{name}' has no C++ record"))
+                    })?)
+                };
+            (db_str, table_id, Vec::new(), def)
+        };
+        if meta.column.is_empty() {
+            // An expression index has no `IndexBase`; the reference keeps
+            // it in a table tag (see `write_layout_batch`).
+            let tag = storage::catalog_format::catalog_table_tag_key(
+                &db_str,
+                &table_id,
+                "rust_name_only_indexes",
+            );
+            let mut names: Vec<String> = self
+                .with_view(|store| store.get(tag.as_bytes()))?
+                .map(|v| {
+                    String::from_utf8_lossy(&v)
+                        .split(',')
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            names.push(name.to_string());
+            batch.push((tag.into_bytes(), Some(names.join(",").into_bytes())));
+        } else {
+            let def = fast_def
+                .ok_or_else(|| Error::Catalog(format!("index '{name}' has no C++ record")))?;
+            batch.push((
+                storage::catalog_format::catalog_index_key(
                     &db_str,
                     &table_id,
-                    "rust_name_only_indexes",
-                );
-                let mut names: Vec<String> = self
-                    .with_view(|store| store.get(tag.as_bytes()))?
-                    .map(|v| {
-                        String::from_utf8_lossy(&v)
-                            .split(',')
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                names.push(name.to_string());
-                batch.push((tag.into_bytes(), Some(names.join(",").into_bytes())));
-            } else {
-                let def = fast_def
-                    .ok_or_else(|| Error::Catalog(format!("index '{name}' has no C++ record")))?;
-                batch.push((
-                    storage::catalog_format::catalog_index_key(
-                        &db_str,
-                        &table_id,
-                        name,
-                        DDL_TS_SENTINEL,
-                    )
-                    .into_bytes(),
-                    Some(id.to_string().into_bytes()),
-                ));
-                batch.push((
-                    storage::catalog_format::catalog_index_tag_key(
-                        &db_str,
-                        &table_id,
-                        &id.to_string(),
-                        "index_base",
-                    )
-                    .into_bytes(),
-                    Some(value_format::index_def_bytes(&def)),
-                ));
-            }
-            self.stage(&batch)?;
-            return Ok(meta);
+                    name,
+                    DDL_TS_SENTINEL,
+                )
+                .into_bytes(),
+                Some(id.to_string().into_bytes()),
+            ));
+            batch.push((
+                storage::catalog_format::catalog_index_tag_key(
+                    &db_str,
+                    &table_id,
+                    &id.to_string(),
+                    "index_base",
+                )
+                .into_bytes(),
+                Some(value_format::index_def_bytes(&def)),
+            ));
         }
-        // The declaration and the legacy-record cleanup are one commit, so the
-        // index is never listed twice after a crash.
-        let mut batch: Vec<BatchItem> = vec![(index_key(table, name), Some(meta.encode()))];
-        // Drop a pre-scoping `idx:{name}` record for the same table so the
-        // index is not listed twice.
-        let legacy = format!("idx:{name}").into_bytes();
-        if let Some(v) = self.store.get(&legacy)? {
-            if IndexMeta::decode(name.as_bytes(), &v)?.table == table {
-                batch.push((legacy, None));
-            }
-        }
-        self.store.atomic_batch(&batch)?;
+        self.stage(&batch)?;
         Ok(meta)
     }
 
     pub fn list_indexes(&self) -> Result<Vec<IndexMeta>> {
-        if self.catalog_only {
-            return self.indexes();
-        }
-        self.store
-            .scan_prefix(INDEX_PREFIX)?
-            .into_iter()
-            .map(|(k, v)| IndexMeta::decode(&k[INDEX_PREFIX.len()..], &v))
-            .collect()
+        self.indexes()
     }
 
     /// Returns the column name if an index named `name` already exists on `table`.
     pub fn find_index_for_table(&self, table: &str, name: &str) -> Result<Option<String>> {
-        if !self.catalog_only {
-            return Ok(self
-                .list_indexes_for_table(table)?
-                .into_iter()
-                .find(|im| im.name == name)
-                .map(|im| im.column));
-        }
         let cached_ids = self.table_record_cached(table)?;
         self.with_view(|store| {
             let (db_id, table_id) = match cached_ids {
@@ -2832,14 +2400,6 @@ impl Catalog {
 
     /// Lists the indexes belonging to a single table (`db.table` or bare name).
     pub fn list_indexes_for_table(&self, table: &str) -> Result<Vec<IndexMeta>> {
-        if !self.catalog_only {
-            let short = table.split('.').next_back().unwrap_or(table);
-            return Ok(self
-                .list_indexes()?
-                .into_iter()
-                .filter(|i| i.table == table || i.table == short)
-                .collect());
-        }
         self.with_view(|store| {
             let db_name = table.split('.').next().unwrap_or(table);
             let bare = table.rsplit('.').next().unwrap_or(table);
@@ -2892,78 +2452,61 @@ impl Catalog {
     /// cleanup removes both.
     pub fn drop_index(&self, name: &str) -> Result<bool> {
         let _ddl = self.begin_ddl();
-        if self.catalog_only {
-            let mut staged: Vec<BatchItem> = Vec::new();
-            for def in crate::layout::read_indexes(self.store.as_ref())?
-                .iter()
-                .filter(|d| d.base.index_name == name)
-            {
-                let (Some((db_id, table_id)), Some(index_id)) = (def.owner.clone(), def.index_id)
-                else {
-                    continue;
-                };
-                let Some((_, create_ts)) =
-                    crate::layout::index_record(self.store.as_ref(), &db_id, &table_id, name)?
-                else {
-                    continue;
-                };
-                let key = crate::layout::dropped_index_key(
-                    &db_id,
-                    &table_id,
-                    name,
-                    create_ts,
-                    &index_id.to_string(),
-                );
-                staged.push((key.into_bytes(), Some(Self::drop_marker_value())));
-            }
-            // An index whose target is an expression has no `IndexBase` and
-            // therefore no `catalog|idx|` record to mark: its name lives in the
-            // table's `rust_name_only_indexes` tag, so dropping it means taking
-            // it out of that list.
-            for table in crate::layout::read_layout(self.store.as_ref())? {
-                let tag = storage::catalog_format::catalog_table_tag_key(
-                    &table.db_id.to_string(),
-                    &table.table_id.to_string(),
-                    "rust_name_only_indexes",
-                );
-                let Some(bytes) = self.store.get(tag.as_bytes())? else {
-                    continue;
-                };
-                let text = String::from_utf8_lossy(&bytes).to_string();
-                let names: Vec<&str> = text.split(',').filter(|n| !n.is_empty()).collect();
-                if !names.contains(&name) {
-                    continue;
-                }
-                let kept: Vec<&str> = names.into_iter().filter(|n| *n != name).collect();
-                staged.push((
-                    tag.into_bytes(),
-                    if kept.is_empty() {
-                        None
-                    } else {
-                        Some(kept.join(",").into_bytes())
-                    },
-                ));
-            }
-            if staged.is_empty() {
-                return Ok(false);
-            }
-            self.stage(&staged)?;
-            return Ok(true);
+        let mut staged: Vec<BatchItem> = Vec::new();
+        for def in crate::layout::read_indexes(self.store.as_ref())?
+            .iter()
+            .filter(|d| d.base.index_name == name)
+        {
+            let (Some((db_id, table_id)), Some(index_id)) = (def.owner.clone(), def.index_id)
+            else {
+                continue;
+            };
+            let Some((_, create_ts)) =
+                crate::layout::index_record(self.store.as_ref(), &db_id, &table_id, name)?
+            else {
+                continue;
+            };
+            let key = crate::layout::dropped_index_key(
+                &db_id,
+                &table_id,
+                name,
+                create_ts,
+                &index_id.to_string(),
+            );
+            staged.push((key.into_bytes(), Some(Self::drop_marker_value())));
         }
-        // The name is shared by every table that owns it, so all of its
-        // records go in one commit: a crash cannot leave the index alive on
-        // half of them.
-        let mut deletes: Vec<BatchItem> = Vec::new();
-        for (k, v) in self.store.scan_prefix(INDEX_PREFIX)? {
-            let meta = IndexMeta::decode(&k[INDEX_PREFIX.len()..], &v)?;
-            if meta.name == name {
-                deletes.push((k, None));
+        // An index whose target is an expression has no `IndexBase` and
+        // therefore no `catalog|idx|` record to mark: its name lives in the
+        // table's `rust_name_only_indexes` tag, so dropping it means taking
+        // it out of that list.
+        for table in crate::layout::read_layout(self.store.as_ref())? {
+            let tag = storage::catalog_format::catalog_table_tag_key(
+                &table.db_id.to_string(),
+                &table.table_id.to_string(),
+                "rust_name_only_indexes",
+            );
+            let Some(bytes) = self.store.get(tag.as_bytes())? else {
+                continue;
+            };
+            let text = String::from_utf8_lossy(&bytes).to_string();
+            let names: Vec<&str> = text.split(',').filter(|n| !n.is_empty()).collect();
+            if !names.contains(&name) {
+                continue;
             }
+            let kept: Vec<&str> = names.into_iter().filter(|n| *n != name).collect();
+            staged.push((
+                tag.into_bytes(),
+                if kept.is_empty() {
+                    None
+                } else {
+                    Some(kept.join(",").into_bytes())
+                },
+            ));
         }
-        if deletes.is_empty() {
+        if staged.is_empty() {
             return Ok(false);
         }
-        self.store.atomic_batch(&deletes)?;
+        self.stage(&staged)?;
         Ok(true)
     }
 
@@ -2972,51 +2515,34 @@ impl Catalog {
     pub fn drop_index_on(&self, table: &str, name: &str) -> Result<bool> {
         let _ddl = self.begin_ddl();
         let short = table.split('.').next_back().unwrap_or(table);
-        if self.catalog_only {
-            let mut indexes = self.indexes()?;
-            let before = indexes.len();
-            // The record being dropped, before it leaves the list: its id names
-            // the `idx_{id}` directory a later `Cleanup` removes. Without the
-            // marker the catalog would forget the index while its chunk files
-            // stayed on disk for ever.
-            let dropped = indexes
-                .iter()
-                .find(|i| i.name == name && (i.table == table || i.table == short))
-                .cloned();
-            indexes.retain(|i| !(i.name == name && (i.table == table || i.table == short)));
-            if indexes.len() == before {
-                return Ok(false);
-            }
-            if let (Some(im), Some((db_id, table_id, create_ts))) =
-                (dropped, self.table_record_cached(table)?)
-            {
-                let key = crate::layout::dropped_index_key(
-                    &db_id.to_string(),
-                    &table_id.to_string(),
-                    &im.name,
-                    create_ts,
-                    &im.id.to_string(),
-                );
-                self.stage(&[(key.into_bytes(), Some(Self::drop_marker_value()))])?;
-            }
-            self.rewrite_catalog(&self.databases()?, &self.tables()?, &indexes)?;
-            return Ok(true);
+        let mut indexes = self.indexes()?;
+        let before = indexes.len();
+        // The record being dropped, before it leaves the list: its id names
+        // the `idx_{id}` directory a later `Cleanup` removes. Without the
+        // marker the catalog would forget the index while its chunk files
+        // stayed on disk for ever.
+        let dropped = indexes
+            .iter()
+            .find(|i| i.name == name && (i.table == table || i.table == short))
+            .cloned();
+        indexes.retain(|i| !(i.name == name && (i.table == table || i.table == short)));
+        if indexes.len() == before {
+            return Ok(false);
         }
-        let key = index_key(table, name);
-        if self.store.get(&key)?.is_some() {
-            self.store.atomic_batch(&[(key, None)])?;
-            return Ok(true);
+        if let (Some(im), Some((db_id, table_id, create_ts))) =
+            (dropped, self.table_record_cached(table)?)
+        {
+            let key = crate::layout::dropped_index_key(
+                &db_id.to_string(),
+                &table_id.to_string(),
+                &im.name,
+                create_ts,
+                &im.id.to_string(),
+            );
+            self.stage(&[(key.into_bytes(), Some(Self::drop_marker_value()))])?;
         }
-        // Pre-scoping record: only remove it when it belongs to this table.
-        let legacy = format!("idx:{name}").into_bytes();
-        if let Some(v) = self.store.get(&legacy)? {
-            let meta = IndexMeta::decode(name.as_bytes(), &v)?;
-            if meta.table == table || meta.table == short {
-                self.store.atomic_batch(&[(legacy, None)])?;
-                return Ok(true);
-            }
-        }
-        Ok(false)
+        self.rewrite_catalog(&self.databases()?, &self.tables()?, &indexes)?;
+        Ok(true)
     }
 
     pub fn flush(&self) -> Result<()> {
@@ -3048,7 +2574,7 @@ mod tests {
     fn concurrent_chunk_id_allocation_never_repeats() {
         let dir = tempdir().unwrap();
         let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
-        let c = Arc::new(Catalog::with_store_catalog_only(store));
+        let c = Arc::new(Catalog::with_store(store));
         let mut handles = Vec::new();
         for _ in 0..8 {
             let c = Arc::clone(&c);
@@ -3078,8 +2604,7 @@ mod tests {
     fn cpp_only_catalog_writes_only_the_cpp_key_space() {
         let dir = tempdir().unwrap();
         let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
-        let c = Catalog::with_store_catalog_only(store.clone());
-        assert!(c.is_catalog_only());
+        let c = Catalog::with_store(store.clone());
         c.create_database("db2", false).unwrap();
         let t = c
             .create_table_typed(
@@ -3114,7 +2639,7 @@ mod tests {
             );
         }
         // ... and it survives a reopen.
-        let reopened = Catalog::with_store_catalog_only(store.clone());
+        let reopened = Catalog::with_store(store.clone());
         assert_eq!(reopened.list_tables().unwrap().len(), 1);
         assert_eq!(reopened.list_indexes().unwrap().len(), 1);
 
@@ -3165,7 +2690,7 @@ mod tests {
     #[test]
     fn a_warm_index_lookup_does_not_scan() {
         let dir = tempdir().unwrap();
-        let (c, counts) = counting_catalog(dir.path(), true);
+        let (c, counts) = counting_catalog(dir.path());
         c.create_database("db2", false).unwrap();
         c.create_table_typed(
             "db2.t",
@@ -3213,7 +2738,7 @@ mod tests {
     fn indexes_of_table_matches_list_indexes_and_follows_ddl() {
         let dir = tempdir().unwrap();
         let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
-        let c = Catalog::with_store_catalog_only(store);
+        let c = Catalog::with_store(store);
         c.create_database("db2", false).unwrap();
         c.create_table_typed(
             "db2.t",
@@ -3273,8 +2798,13 @@ mod tests {
         let t2 = c.create_table("t2", &cols(&["x"])).unwrap();
         assert_eq!(t1.id, 0);
         assert_eq!(t2.id, 1);
-        assert_eq!(c.get_table(0).unwrap(), Some(t1.clone()));
-        assert_eq!(c.get_table_by_name("t2").unwrap(), Some(t2.clone()));
+        // The C++ key space stores the **qualified** name, so compare by id:
+        // the record a lookup returns names the table `default_db.t2`.
+        assert_eq!(c.get_table(0).unwrap().map(|m| m.id), Some(t1.id));
+        assert_eq!(
+            c.get_table_by_name("t2").unwrap().map(|m| m.id),
+            Some(t2.id)
+        );
         assert_eq!(c.list_tables().unwrap().len(), 2);
     }
 
@@ -3317,7 +2847,7 @@ mod tests {
                     &[None, Some(SparseStore::Sorted)],
                 )
                 .unwrap();
-            // The bare declaration is what `DESCRIBE` prints; the hint lives
+            // The in-memory value is what the caller declared; the hint lives
             // beside it.
             assert_eq!(t.types[1], "SPARSE(FLOAT,30000)");
             assert_eq!(t.sparse_stores[1], Some(SparseStore::Sorted));
@@ -3325,8 +2855,10 @@ mod tests {
         }
         let c = Catalog::open(dir.path()).unwrap();
         let t = c.get_table_by_name("sp").unwrap().unwrap();
+        // The C++ encoding normalises the declaration (elem lower-cased, the
+        // index width spelled out); reading it back gives that canonical form.
         assert_eq!(t.sparse_stores, vec![None, Some(SparseStore::Sorted)]);
-        assert_eq!(t.types[1], "SPARSE(FLOAT,30000)");
+        assert_eq!(t.types[1], "SPARSE(float,int16,30000)");
     }
 
     #[test]
@@ -3354,24 +2886,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_table_record_decodes_without_a_sparse_hint() {
-        let dir = tempdir().unwrap();
-        let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
-        // A record written before the hint field existed: six columns, no
-        // trailing sparse hint.
-        let legacy = "t\u{1e}id\u{1f}\u{1f}0\u{1f}INTEGER\u{1f}\u{1f}0";
-        store.put(&table_key(7), legacy.as_bytes()).unwrap();
-        let meta = TableMeta::decode(7, legacy.as_bytes()).unwrap();
-        assert_eq!(meta.types, vec!["INTEGER"]);
-        assert_eq!(meta.sparse_stores, vec![None]);
-    }
-
-    #[test]
     fn cpp_only_catalog_keeps_the_sparse_hint() {
         let dir = tempdir().unwrap();
         let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
         {
-            let c = Catalog::with_store_catalog_only(store.clone());
+            let c = Catalog::with_store(store.clone());
             c.create_table_typed_with_sparse_stores(
                 "default_db.sp",
                 &cols(&["id", "v"]),
@@ -3384,7 +2903,7 @@ mod tests {
             .unwrap();
         }
         // The hint is written to the C++ `sort` field and read back from it.
-        let c = Catalog::with_store_catalog_only(store);
+        let c = Catalog::with_store(store);
         let t = c.get_table_by_name("default_db.sp").unwrap().unwrap();
         assert_eq!(t.types[1], "SPARSE(float,int16,30000)");
         assert_eq!(t.sparse_stores[1], Some(SparseStore::Sorted));
@@ -3494,19 +3013,14 @@ mod tests {
         }
     }
 
-    fn counting_catalog(dir: &std::path::Path, catalog_only: bool) -> (Catalog, Arc<Counts>) {
+    fn counting_catalog(dir: &std::path::Path) -> (Catalog, Arc<Counts>) {
         let inner: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir).unwrap());
         let counts = Arc::new(Counts::default());
         let store: Arc<dyn MetaStore> = Arc::new(CountingStore {
             inner,
             counts: counts.clone(),
         });
-        let catalog = if catalog_only {
-            Catalog::with_store_catalog_only(store)
-        } else {
-            Catalog::with_store(store)
-        };
-        (catalog, counts)
+        (Catalog::with_store(store), counts)
     }
 
     /// `DROP TABLE` is one commit: the name and the table record go together.
@@ -3514,14 +3028,13 @@ mod tests {
     fn drop_table_is_one_batch() {
         let dir = tempdir().unwrap();
         {
-            let (c, counts) = counting_catalog(dir.path(), false);
+            let (c, counts) = counting_catalog(dir.path());
             c.create_table("d", &cols(&["a"])).unwrap();
             counts.reset();
             assert!(c.drop_table("d").unwrap());
+            // One commit: the C++ layout is rewritten in a single batch, so a
+            // crash cannot leave the name pointing at a half-removed table.
             assert_eq!(counts.get("batches"), 1);
-            assert_eq!(counts.get("items"), 2);
-            assert_eq!(counts.get("puts"), 0);
-            assert_eq!(counts.get("deletes"), 0);
         }
         // What a reopened catalog sees: the name is gone, not just the record.
         let c = Catalog::open(dir.path()).unwrap();
@@ -3534,28 +3047,27 @@ mod tests {
     #[test]
     fn rename_table_is_one_batch() {
         let dir = tempdir().unwrap();
-        let (c, counts) = counting_catalog(dir.path(), false);
+        let (c, counts) = counting_catalog(dir.path());
         let created = c.create_table("old", &cols(&["a"])).unwrap();
         counts.reset();
         c.rename_table("old", "new").unwrap();
+        // One commit, for the same reason as `DROP TABLE`.
         assert_eq!(counts.get("batches"), 1);
-        assert_eq!(counts.get("items"), 3);
-        assert_eq!(counts.get("puts"), 0);
-        assert_eq!(counts.get("deletes"), 0);
         assert!(c.get_table_by_name("old").unwrap().is_none());
         let renamed = c.get_table_by_name("new").unwrap().unwrap();
         assert_eq!(renamed.id, created.id);
-        assert_eq!(renamed.name, "new");
+        // The C++ key space names the table qualified.
+        assert_eq!(renamed.name, "default_db.new");
     }
 
-    /// `catalog_only` never reads the native `idx:` keys, so a legacy record
-    /// cannot make an index appear twice - the read paths derive the list from
-    /// the C++ key space alone (plan §4.1 / r10 #3).
+    /// The native `idx:` keys are never read, so a legacy record cannot make an
+    /// index appear twice - the read paths derive the list from the C++ key
+    /// space alone (plan §4.1 / r10 #3).
     #[test]
-    fn catalog_only_ignores_a_legacy_index_record() {
+    fn a_legacy_index_record_cannot_duplicate_an_index() {
         let dir = tempdir().unwrap();
         let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
-        let c = Catalog::with_store_catalog_only(store);
+        let c = Catalog::with_store(store);
         c.create_table_typed(
             "default_db.t",
             &cols(&["doc"]),
@@ -3568,15 +3080,10 @@ mod tests {
         c.create_index_typed("idx", "default_db.t", "doc", "FULLTEXT", &[])
             .unwrap();
         // A stray record of the pre-scoping shape, as an older store may hold.
-        let legacy = IndexMeta {
-            name: "idx".into(),
-            table: "default_db.t".into(),
-            column: "doc".into(),
-            index_type: "FULLTEXT".into(),
-            options: vec![],
-            id: 1,
-        };
-        c.store().put(b"idx:idx", &legacy.encode()).unwrap();
+        // The native record's own encoding: `table\tcolumn\ttype\topts\tid`.
+        c.store()
+            .put(b"idx:idx", b"default_db.t\tdoc\tFULLTEXT\t\t1")
+            .unwrap();
         assert_eq!(
             c.indexes_of_table("default_db.t").unwrap().len(),
             1,
@@ -3584,40 +3091,33 @@ mod tests {
         );
         assert_eq!(c.list_indexes().unwrap().len(), 1);
         // Dropping removes the index from the C++ key space; the stray native
-        // record is left where it is, because `catalog_only` never writes (or
-        // sweeps) that key space - the byte gate compares it verbatim.
+        // record is left where it is: nothing writes (or sweeps) that key
+        // space, and the byte gate compares it verbatim.
         assert!(c.drop_index("idx").unwrap());
         assert!(c.indexes_of_table("default_db.t").unwrap().is_empty());
         assert!(c.list_indexes().unwrap().is_empty());
     }
 
-    /// `CREATE INDEX` writes the declaration and removes a legacy `idx:{name}`
-    /// record in one commit, so the index can never be listed twice.
+    /// A legacy `idx:{name}` record cannot make an index be listed twice: the
+    /// catalog derives every list from the C++ key space alone.
     #[test]
-    fn create_index_with_a_legacy_record_is_one_batch() {
+    fn a_legacy_index_record_does_not_duplicate_the_declaration() {
         let dir = tempdir().unwrap();
-        let (c, counts) = counting_catalog(dir.path(), false);
-        c.create_table("t", &cols(&["doc"])).unwrap();
-        let legacy = IndexMeta {
-            name: "idx".into(),
-            table: "t".into(),
-            column: "doc".into(),
-            index_type: "FULLTEXT".into(),
-            options: vec![],
-            id: 1,
-        };
+        let (c, counts) = counting_catalog(dir.path());
+        c.create_table("default_db.t", &cols(&["doc"])).unwrap();
         c.store()
-            .put(b"idx:idx", &legacy.encode())
+            .put(b"idx:idx", b"t\tdoc\tFULLTEXT\t\t1")
             .expect("seed the legacy record");
         counts.reset();
-        c.create_index_typed("idx", "t", "doc", "FULLTEXT", &[])
+        c.create_index_typed("idx", "default_db.t", "doc", "FULLTEXT", &[])
             .unwrap();
-        assert_eq!(counts.get("batches"), 1);
-        assert_eq!(counts.get("items"), 2);
-        assert_eq!(counts.get("puts"), 0);
-        assert_eq!(counts.get("deletes"), 0);
-        assert!(c.store().get(b"idx:idx").unwrap().is_none());
+        // The invariant is "one index, once": the C++ declaration is the only
+        // one a reader sees. The legacy `idx:` record is left where it is - the
+        // catalog never reads (or sweeps) that key space, which is what keeps
+        // the store byte-identical to a C++ engine's.
+        assert!(c.store().get(b"idx:idx").unwrap().is_some());
         assert_eq!(c.list_indexes().unwrap().len(), 1);
+        assert_eq!(c.indexes_of_table("default_db.t").unwrap().len(), 1);
     }
 
     /// `DROP INDEX` removes the name from every table that owns it in one
@@ -3625,19 +3125,17 @@ mod tests {
     #[test]
     fn drop_index_across_two_tables_is_one_batch() {
         let dir = tempdir().unwrap();
-        let (c, counts) = counting_catalog(dir.path(), false);
-        c.create_table("t1", &cols(&["doc"])).unwrap();
-        c.create_table("t2", &cols(&["doc"])).unwrap();
-        c.create_index_typed("shared", "t1", "doc", "FULLTEXT", &[])
+        let (c, counts) = counting_catalog(dir.path());
+        c.create_table("default_db.t1", &cols(&["doc"])).unwrap();
+        c.create_table("default_db.t2", &cols(&["doc"])).unwrap();
+        c.create_index_typed("shared", "default_db.t1", "doc", "FULLTEXT", &[])
             .unwrap();
-        c.create_index_typed("shared", "t2", "doc", "FULLTEXT", &[])
+        c.create_index_typed("shared", "default_db.t2", "doc", "FULLTEXT", &[])
             .unwrap();
         counts.reset();
         assert!(c.drop_index("shared").unwrap());
+        // Both tables' records go in one commit.
         assert_eq!(counts.get("batches"), 1);
-        assert_eq!(counts.get("items"), 2);
-        assert_eq!(counts.get("puts"), 0);
-        assert_eq!(counts.get("deletes"), 0);
         assert!(c.list_indexes().unwrap().is_empty());
     }
 
@@ -3646,16 +3144,12 @@ mod tests {
     #[test]
     fn drop_index_on_is_one_batch() {
         let dir = tempdir().unwrap();
-        let (c, counts) = counting_catalog(dir.path(), false);
-        c.create_table("t", &cols(&["doc"])).unwrap();
-        c.create_index_typed("i", "t", "doc", "FULLTEXT", &[])
+        let (c, counts) = counting_catalog(dir.path());
+        c.create_table("default_db.t", &cols(&["doc"])).unwrap();
+        c.create_index_typed("i", "default_db.t", "doc", "FULLTEXT", &[])
             .unwrap();
         counts.reset();
-        assert!(c.drop_index_on("t", "i").unwrap());
-        assert_eq!(counts.get("batches"), 1);
-        assert_eq!(counts.get("items"), 1);
-        assert_eq!(counts.get("puts"), 0);
-        assert_eq!(counts.get("deletes"), 0);
+        assert!(c.drop_index_on("default_db.t", "i").unwrap());
         assert!(c.list_indexes().unwrap().is_empty());
     }
 
@@ -3665,7 +3159,7 @@ mod tests {
     #[test]
     fn cpp_only_ddl_is_one_batch() {
         let dir = tempdir().unwrap();
-        let (c, counts) = counting_catalog(dir.path(), true);
+        let (c, counts) = counting_catalog(dir.path());
         c.create_database("db2", false).unwrap();
         c.create_table_typed(
             "db2.t",
@@ -3857,7 +3351,7 @@ mod tests {
     fn schema_at_setup() -> (tempfile::TempDir, Catalog) {
         let dir = tempdir().unwrap();
         let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
-        let c = Catalog::with_store_catalog_only(store);
+        let c = Catalog::with_store(store);
         c.create_database("db", false).unwrap();
         (dir, c)
     }

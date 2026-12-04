@@ -358,7 +358,37 @@ M/100 跑完整 teardown（P8 逐表 `DROP TABLE`）：
 
 需要注意：结果里 0 不是"DROP 时立刻删的"，而是**关停时 clean**——`crates/cli/src/main.rs:336` 在停止路径上调用了 `Engine::cleanup()`。这与参考版把 Cleanup 作为最终清理一致，也正是延迟语义想要的。进程内"DROP 后文件仍在"由单元测试覆盖。
 
-## 2.8 与参考版的剩余差异
+## 2.8 删除 native 目录模式
+
+`Catalog` 曾有两种持久化形态：native（`tbl:`/`tblname:`/`db:`/`idx:` 自有键）与 `catalog_only`（只写 C++ 键空间）。引擎只用后者（`catalog_only`），前者是端口早期的遗留。
+
+**参考版没有 native 模式**：全仓库（C++ 源码）搜索 `create-table` / `list-tables` / `smoke` 均无命中，这三个 CLI 子命令是端口自创的调试脚手架。因此 native 模式整体删除。
+
+| 删除项 | 说明 |
+|---|---|
+| `catalog_only` 字段与 `is_catalog_only()` | 只有一种模式，判定无意义 |
+| `with_store_catalog_only` / `open_catalog_only` | 合并为唯一的 `with_store` / `open` |
+| 30 处 `if self.catalog_only` 分支 | 保留 C++ 侧，删除 native 侧 |
+| `read_counter` / `COUNTER_KEY` / `next_database_id` / `db_key` / `name_key` / `table_key` / `index_key` / `INDEX_PREFIX` / `FSEP` / `RSEP` / `OPT_SEP` | 仅 native 分支使用的私有 helper，删分支后成为死代码 |
+| `TableMeta::{encode,decode}` / `IndexMeta::{encode,decode}` | native 记录的编解码，同样只为 native 服务 |
+| `Catalog::import_layout` | 把 C++ 布局"导入 native catalog"；现在 catalog 本身就是 C++ 布局，无意义 |
+| `Engine::remove_index_files` / `ChunkManifest::dir_for_index` | 目录删除已全部交给 Cleanup（§2.4），这两个不再是任何路径的依赖 |
+| `SparseIndex::dir` 字段 | 只为在 DDL 里删目录而存在 |
+
+executor 的五个 `is_catalog_only()` 站点随之简化：`drop_table_all` 的 native 尾部、`drop_index_storage` 的 `if !` 块、`admin.rs` 的布局镜像、`statements.rs` 的 C++ 目录导入、`query.rs` 的 `DROP DATABASE` 分支都删除；`DROP DATABASE` 现在只写标记 + 清内存注册表。
+
+### 测试
+
+- 11 个断言 native 表示的测试改写或删除：`create_and_lookup` 改比 id（C++ 布局存限定名）；`*_is_one_batch` 系列放弃 native 的 "2 个条目" 断言，只保留"一次提交"；`legacy_table_record_decodes_without_a_sparse_hint`、`import_cpp_layout_rebuilds_a_native_catalog` 删除（主题随模式消失）。
+- `sparse_store_hint_survives_reopen` 的期望改为 C++ 规范化后的写法（`SPARSE(float,int16,30000)`）。
+- `unsupported_column_type_is_reported` 的错误位置前移到 `create_table_typed`——`catalog_only` 在 DDL 内就写 C++ 布局，错误更早暴露。
+- `create_table`（无类型）现在给每列 `VARCHAR`：C++ 编码要求列有类型，而 CLI 的 `create-table` 与若干测试依赖这个简化入口。
+
+### 结果
+
+`cargo test --workspace` 全部通过；`cargo clippy --workspace --all-targets` 干净；M/100 实测 P1 3029 rows/s、P2b 354 索引全部 seal、查询 0 错误、磁盘无残留。
+
+## 2.9 与参考版的剩余差异
 
 | | C++ | 端口（本轮之后） |
 |---|---|---|

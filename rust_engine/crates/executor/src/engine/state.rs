@@ -5002,7 +5002,6 @@ pub(crate) struct SparseIndex {
     pub(crate) store: CatalogSparseStore,
     /// This index's chunk root, `idx_{index_id}`, when the catalog knows one.
     pub(crate) chunk_root: Option<PathBuf>,
-    pub(crate) dir: PathBuf,
     /// The term space declared by the column type (`SPARSE(elem,index,bound)`),
     /// or 0 when the column declares no bound. The reference sizes the BMP
     /// inverted table by the declared bound (`BMPAlg` is constructed with the
@@ -5098,7 +5097,6 @@ pub(crate) fn parse_bmp_search_options(
 
 impl SparseIndex {
     pub(crate) fn new(
-        dir: PathBuf,
         width: storage::bmp::IdxWidth,
         store: CatalogSparseStore,
         block_size: usize,
@@ -5110,7 +5108,6 @@ impl SparseIndex {
             block_size,
             store,
             chunk_root: None,
-            dir,
             terms: 0,
             tail: Default::default(),
             sealed: Vec::new(),

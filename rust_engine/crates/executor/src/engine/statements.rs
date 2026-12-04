@@ -712,7 +712,7 @@ impl Engine {
         // The catalog **is** the reference's key space: every DDL writes the
         // C++ layout directly, and no native record exists beside it, so the
         // store holds exactly the keys a C++ engine would have written.
-        let catalog = Catalog::with_store_catalog_only(catalog_store);
+        let catalog = Catalog::with_store(catalog_store);
         catalog.init_key_space()?;
         // The reference keeps its data files in objects and describes them in
         // `pm|object|`; open the `data/` tree before anything reads a block.
@@ -856,22 +856,6 @@ impl Engine {
             #[cfg(feature = "testing")]
             armed_panic: std::sync::atomic::AtomicBool::new(false),
         };
-        // If this directory was written by the C++ engine (its catalog keys are
-        // in the catalog store, but the native catalog is empty), take over its
-        // schema so the engine can open a C++-produced directory (§2.6.1).
-        //
-        // The import has to happen *before* the block recovery: the recovery
-        // walks the native tables, so with the schema still missing it would
-        // find no table to recover the rows of, and the directory would open
-        // with the right schema and no rows.
-        if engine.storage.catalog.list_tables()?.is_empty()
-            && !engine.storage.catalog.is_catalog_only()
-        {
-            let _ = engine
-                .storage
-                .catalog
-                .import_layout(engine.storage.catalog.store().as_ref());
-        }
         // The catalog records first: the reference keeps its catalog store
         // log-less and recovers every committed DDL and every segment/chunk
         // record by replaying the typed WAL command, so a directory that was
@@ -7827,7 +7811,7 @@ impl Engine {
             .find(|im| im.id == index_id)
             .map(|im| index_block_size(&im))
             .unwrap_or(index::sparse::BMP_BLOCK_SIZE);
-        let mut index = SparseIndex::new(dir, width, store, block_size);
+        let mut index = SparseIndex::new(width, store, block_size);
         self.attach_sparse_chunk_root(table, index_id, &mut index);
         // The column type carries the declared bound (`SPARSE(float,int8,8)`);
         // the reference uses it as the index's term space.

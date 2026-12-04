@@ -1716,28 +1716,14 @@ impl Engine {
                     .into_iter()
                     .map(|t| t.name)
                     .collect();
-                let catalog_only = self.storage.catalog.is_catalog_only();
                 let dropped = self
                     .ddl_commit_typed(
                         TxnOp::DropDatabase { db: name.clone() },
-                        || {
-                            let existed = self.storage.catalog.drop_database(name, *if_exists)?;
-                            if existed || *if_exists {
-                                for t in &held {
-                                    if catalog_only {
-                                        // `DROP DATABASE` is a marker; its
-                                        // tables go with it in `Cleanup`
-                                        // (`NewCatalog::CleanDB`), so the
-                                        // in-memory registry is all this
-                                        // branch has to forget - and that
-                                        // happens after the commit, below.
-                                    } else {
-                                        self.drop_table_all(t)?;
-                                    }
-                                }
-                            }
-                            Ok(existed)
-                        },
+                        // `DROP DATABASE` is a marker; its tables go with it in
+                        // `Cleanup` (`NewCatalog::CleanDB`), so the catalog write
+                        // is all this branch has to make - the in-memory registry
+                        // is forgotten after the commit, below.
+                        || self.storage.catalog.drop_database(name, *if_exists),
                         |_batch| drop_db_cmd,
                     )
                     .await?;
@@ -1745,7 +1731,7 @@ impl Engine {
                 // here: the capture callback above is synchronous and runs on a
                 // runtime worker, where neither `.await` nor `blocking_lock()`
                 // is available.
-                if catalog_only && dropped {
+                if dropped {
                     let keys: Vec<String> = held.iter().map(|t| self.table_key(t)).collect();
                     let mut tables = self.tables.lock().unwrap();
                     for key in keys {

@@ -62,24 +62,6 @@ impl Engine {
         Ok(meta)
     }
 
-    /// Removes one index's chunk files **and its publish markers**.
-    ///
-    /// The markers are this port's own bookkeeping and do not live beside the
-    /// chunk: `ChunkManifest::path_in` puts them under a sibling
-    /// `fulltext/manifests/…` tree, so a sweep of the index's `data/` directory
-    /// never reaches them. A drop that removes only the chunk files leaves one
-    /// `.ok` per sealed chunk behind for ever.
-    pub(crate) fn remove_index_files(index_dir: &str) {
-        storage::chunk_store::remove_tree(index_dir);
-        if let Some(manifests) =
-            storage::invertedindex::chunk_manifest::ChunkManifest::dir_for_index(index_dir)
-        {
-            if manifests.is_dir() {
-                storage::chunk_store::remove_tree(&manifests);
-            }
-        }
-    }
-
     /// Drops a table and purges its stored rows, tombstones, secondary-index
     /// entries and index declarations, so a later CREATE TABLE with the same
     /// name starts empty.
@@ -98,15 +80,7 @@ impl Engine {
         let meta = self.storage.catalog.get_table_by_name(name)?;
         let table_id = meta.as_ref().map(|m| m.id);
         let key = self.table_key(name);
-        // Full-text chunks live in `<dir>/fulltext/<db>.<table>.<column>`, keyed by
-        // name rather than by table id: a table recreated under the same name
-        // would otherwise reopen the dropped one's chunks and score those
-        // documents a second time.
         let meta_ref = meta;
-        let fulltext_columns = meta_ref
-            .as_ref()
-            .map(|m| m.columns.clone())
-            .unwrap_or_default();
         // Take this table's charge out of the engine-wide total instead of
         // walking every table: a run of `DROP TABLE`s is otherwise quadratic.
         let released = self
@@ -145,33 +119,6 @@ impl Engine {
         // (the `<db>.<table>.<column>` full-text name, the `db_N/tbl_N` block
         // tree, the `fulltext/manifests` tree keyed by id), and a drop that
         // missed one leaked it: the M scenario's teardown left 28857 markers.
-        if self.storage.catalog.is_catalog_only() {
-            return Ok(existed);
-        }
-        // The native catalog keeps its records in the same store and writes no
-        // marker, so this path still owns the removal. The directory is named
-        // by the ids the catalog recorded (`db_{id}/tbl_{id}`), so it is
-        // resolved rather than searched for.
-        if let Some(id) = table_id {
-            let db_id = self.database_id_of(&key);
-            let dir = self.blocks_root().join(format!("db_{db_id}/tbl_{id}"));
-            if dir.is_dir() {
-                Self::remove_index_files(dir.to_string_lossy().as_ref());
-            }
-        }
-        for column in &fulltext_columns {
-            let dir = self
-                .dir
-                .join("fulltext")
-                .join(format!("{}.{column}", key.replace('/', "_")));
-            if dir.is_dir() {
-                Self::remove_index_files(dir.to_string_lossy().as_ref());
-            }
-        }
-        // The table entry (index registries included) was removed above.
-        for im in self.storage.catalog.indexes_of_table(name)? {
-            let _ = self.storage.catalog.drop_index_on(&im.table, &im.name);
-        }
         Ok(existed)
     }
 
@@ -412,11 +359,10 @@ impl Engine {
             }
         }
 
-        // The `Arc`s leave the maps under `tables`; their read guards are taken
-        // after it is unlocked. A scan holds one of those guards while it waits
-        // for `tables` (see `Engine::text_index_for`), so locking an index under
-        // `tables` closes a cycle whenever a writer is pending.
-        let (texts, sparse_indexes, multi_indexes) = {
+        // The registries are cleared under `tables`; the directories they
+        // named belong to `Cleanup` (the `drop|idx|` marker), so nothing here
+        // has to take an index lock.
+        {
             let mut tables = self.tables.lock().unwrap();
             let Some(entry) = tables.get_mut(&tkey) else {
                 return;
@@ -435,10 +381,9 @@ impl Engine {
                 entry.secondary.declared_types.remove(id);
             }
             let sparse_ids = pick(&sparse, entry.sparse.keys().copied().collect());
-            let sparse_indexes: Vec<Arc<std::sync::RwLock<SparseIndex>>> = sparse_ids
-                .iter()
-                .filter_map(|id| entry.sparse.remove(id))
-                .collect();
+            for id in &sparse_ids {
+                entry.sparse.remove(id);
+            }
             let text_ids = pick(&text, entry.text.keys().copied().collect());
             // A build that is running right now may target an index being
             // dropped; the bump keeps it from publishing after the fact.
@@ -451,15 +396,13 @@ impl Engine {
                 // it cannot stand once one of them is gone.
                 entry.built_up_to = 0;
             }
-            let texts: Vec<SharedTextIndex> = text_ids
-                .iter()
-                .filter_map(|id| entry.text.remove(id))
-                .collect();
+            for id in &text_ids {
+                entry.text.remove(id);
+            }
             let multi_ids = pick(&multi, entry.mv.keys().copied().collect());
-            let multi_indexes: Vec<Arc<std::sync::RwLock<MultiVectorIndex>>> = multi_ids
-                .iter()
-                .filter_map(|id| entry.mv.remove(id))
-                .collect();
+            for id in &multi_ids {
+                entry.mv.remove(id);
+            }
             // The remaining maps hold no handle to close and no lock to take,
             // so the same id can be removed from all of them: an index id is
             // unique within the table, which is what makes the type-free call
@@ -489,40 +432,6 @@ impl Engine {
             // flag; a graph just went away, so the next write probes again.
             if any_hnsw {
                 entry.hnsw_topup = true;
-            }
-            (texts, sparse_indexes, multi_indexes)
-        };
-
-        // **No directory removal here in `catalog_only` mode**, for the same
-        // reason as `drop_table_all`: the catalog records a `drop|idx|…` marker
-        // and `Cleanup` removes `idx_{id}` - and, for a `DROP TABLE`, the whole
-        // `tbl_{id}` directory covers every index under it. Only the in-memory
-        // registries are this function's job, and they are cleared above.
-        //
-        // The tricky layout stays out of the DDL path entirely: a full-text
-        // index owns a `<db>.<table>.<column>` chunk directory *and* a
-        // `fulltext/manifests/db_N/tbl_N/idx_N` marker tree, and the three
-        // registries below used to have to remove both.
-        if !self.storage.catalog.is_catalog_only() {
-            for index in texts {
-                // `try_read`: this is the synchronous drop path, and a chunk
-                // that is locked right now belongs to a write still in flight.
-                if let Ok(g) = index.try_read() {
-                    Self::remove_index_files(&g.dir);
-                }
-            }
-            for index in sparse_indexes {
-                if let Ok(dir) = index.read().map(|g| g.dir.clone()) {
-                    Self::remove_index_files(dir.to_string_lossy().as_ref());
-                }
-            }
-            for index in multi_indexes {
-                if let Ok(dir) = index.read().map(|g| g.dir.clone()) {
-                    // Nothing writes under it any more (a multi-vector chunk is
-                    // a row-id list); the tree may still hold `seg_*.mvec` files
-                    // from before that change.
-                    Self::remove_index_files(dir.to_string_lossy().as_ref());
-                }
             }
         }
         self.recompute_memindex_total();
