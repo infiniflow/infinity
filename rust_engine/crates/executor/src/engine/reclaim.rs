@@ -621,12 +621,15 @@ impl Engine {
         // on the blocking pool: the whole call is `.await`-shaped, so an
         // unbounded fan-out over tables (see `dump_in_parallel`) costs futures
         // rather than workers.
-        match self.engine_handle() {
-            Some(engine) => {
-                let _ = engine
-                    .write_blocks_bounded_locked_async(key, bound_ts)
-                    .await;
-            }
+        // A failed block write is **not** progress, even when every index is
+        // already empty: `drained` would otherwise report success, reset the
+        // failure counter and bypass the backoff for a table whose rows are
+        // still buffered.
+        let wrote = match self.engine_handle() {
+            Some(engine) => engine
+                .write_blocks_bounded_locked_async(key, bound_ts)
+                .await
+                .is_ok(),
             // No self-handle (an engine not held in an `Arc`): no pool to hand
             // it to, and no way to build a `'static` job, so the write runs
             // here. It still needs the table's bottom gate - the contract of
@@ -635,9 +638,9 @@ impl Engine {
             None => {
                 let gate = self.bottom_gate(key);
                 let _turn = gate.lock().await;
-                let _ = self.write_blocks_bounded_locked(key, bound_ts);
+                self.write_blocks_bounded_locked(key, bound_ts).is_ok()
             }
-        }
+        };
         // Phase 2: seal every index tail, with no gate held.
         self.dump_every_table_index(Some(key)).await;
         // Only this table's charge, not a full reconciliation: a round of many
@@ -684,7 +687,7 @@ impl Engine {
         // `checkpoint` each call `trim_allocator_async` once, after their dumps).
 
         let after = self.unsealed_live_of(key);
-        let released = after < before || drained;
+        let released = after < before || (drained && wrote);
         // What this one table's dump actually did, in the same terms the plan
         // used: its own ledgers and the process's resident split. A dump that
         // reports `released` but leaves RSS unchanged is either the allocator
