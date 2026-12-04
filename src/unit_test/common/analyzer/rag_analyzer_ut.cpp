@@ -585,6 +585,36 @@ TEST_F(RAGAnalyzerTest, test_large_token_tokenize) {
     EXPECT_EQ(PythonTokenize(mixed, "--fine-grained"), expected);
 }
 
+// ragflow #21255's third case: input ending in a truncated UTF-8 sequence.
+// The 3-byte lead 0xE4 at the very end is the shape that reads one byte past
+// the buffer in StrQ2B (P2); the 2-byte 0xC3 tail is the shape the lowercase
+// path sees. Neither may crash: this test is only meaningful under ASan, and
+// asserts nothing about the output because the input is not valid UTF-8.
+TEST_F(RAGAnalyzerTest, test_truncated_utf8_tail_does_not_crash) {
+    if (!analyzer_) {
+        FAIL() << "RAGAnalyzer not loaded, skipping test";
+    }
+    const std::string tails[] = {
+        std::string("pôdorys ") + '\xC3',     // 2-byte lead, nothing after
+        std::string("pôdorys ") + "\xE4\xB8", // 3-byte lead, one byte short
+        std::string("pôdorys ") + '\xE4',     // 3-byte lead alone
+        std::string(64, 'a') + '\xE4',        // long run then a 3-byte lead
+        std::string(13000, 'a') + '\xE4',     // past the 12 KB buffer
+        std::string("x") + "\xF0\x9F",        // 4-byte lead, truncated
+    };
+    for (const std::string &input : tails) {
+        // Tokenize must not crash and must terminate. The exact tokens are
+        // undefined because the input is malformed - a truncated lead byte is
+        // not a word character, so an all-invalid tail legitimately tokenizes
+        // to nothing. Only "does not abort and does not read out of bounds"
+        // is asserted here; under ASan that is the whole point.
+        const std::string tokens = analyzer_->Tokenize(input);
+        (void)tokens;
+        auto [terms, positions] = analyzer_->TokenizeWithPosition(input);
+        EXPECT_EQ(terms.size(), positions.size());
+    }
+}
+
 // A huqie.txt tag missing from pos-id.def must produce a readable error that
 // names the tag, not the Darts "negative value" abort. This is the C++ half of
 // the pair (bd7a3bb87); the Rust half is `build_trie_reports_an_unknown_pos_tag`.
