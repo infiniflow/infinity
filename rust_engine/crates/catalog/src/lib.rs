@@ -1588,8 +1588,25 @@ impl Catalog {
         })
     }
 
+    /// The table with `id`, or `None` when no table has it.
+    ///
+    /// **Ambiguous by construction**: table ids are per database - the first
+    /// table of `default_db` and the first table of `db2` both get `0` - so an
+    /// id alone cannot name a table once more than one database has one. This
+    /// returns the table when exactly one matches and an error when several do,
+    /// rather than silently answering with the first. A caller that knows the
+    /// database should use [`Self::get_table_by_name`] with a qualified name.
     pub fn get_table(&self, id: u64) -> Result<Option<TableMeta>> {
-        Ok(self.tables()?.into_iter().find(|t| t.id == id))
+        let mut matches = self.tables()?.into_iter().filter(|t| t.id == id);
+        let first = matches.next();
+        match (first, matches.next()) {
+            (None, _) => Ok(None),
+            (Some(table), None) => Ok(Some(table)),
+            (Some(table), Some(other)) => Err(Error::Catalog(format!(
+                "table id {id} is ambiguous: '{}' and '{}' (ids are per database)",
+                table.name, other.name
+            ))),
+        }
     }
 
     /// The tables of one database (a `DROP DATABASE` only needs those).
@@ -3166,6 +3183,32 @@ mod tests {
         // Both tables' records go in one commit.
         assert_eq!(counts.get("batches"), 1);
         assert!(c.list_indexes().unwrap().is_empty());
+    }
+
+    /// A table id is per database, so `get_table` refuses an ambiguous one.
+    ///
+    /// The first table of `default_db` and the first table of `db2` both get id
+    /// `0`; answering with "the first match" silently returns the wrong table to
+    /// a caller that created the other one.
+    #[test]
+    fn a_table_id_shared_by_two_databases_is_reported() {
+        let dir = tempdir().unwrap();
+        let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
+        let c = Catalog::with_store(store);
+        let a = c.create_table("default_db.a", &cols(&["x"])).unwrap();
+        c.create_database("db2", true).unwrap();
+        let b = c.create_table("db2.b", &cols(&["x"])).unwrap();
+        assert_eq!(a.id, b.id, "both are the first table of their database");
+
+        let err = c.get_table(a.id).unwrap_err().to_string();
+        assert!(err.contains("ambiguous"), "{err}");
+        assert!(
+            err.contains("default_db.a") && err.contains("db2.b"),
+            "{err}"
+        );
+
+        // A qualified name still names exactly one table.
+        assert_eq!(c.get_table_by_name("db2.b").unwrap().unwrap().id, b.id);
     }
 
     /// A **bare** table name resolves to `default_db`, not to a database of

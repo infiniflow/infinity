@@ -174,25 +174,91 @@ fn register() {
     storage::set_allocator_stats(STATS);
 }
 
-/// SIGUSR2 takes a snapshot.
+/// SIGUSR2 takes a snapshot, **without dumping from the handler**.
 ///
-/// Installed only in this crate, so the shipped build's signal set is unchanged.
-/// The handler does the minimum a signal handler may do safely - a `mallctl`
-/// call that takes no lock the engine holds - and jemalloc writes the file
-/// itself.
-#[ctor::ctor]
-fn install_dump_signal() {
-    #[cfg(unix)]
-    {
-        extern "C" fn on_usr2(_: i32) {
-            dump_profile();
+/// `prof.dump` is not async-signal-safe: it takes jemalloc's per-thread data
+/// lock, and SIGUSR2 can interrupt a sampled allocation while that same thread
+/// holds it. The interrupted allocation cannot finish until the handler
+/// returns, so the dump waits on a lock its own thread owns - a deadlock that
+/// hangs the profiling server and loses the snapshot.
+///
+/// The handler therefore writes **one byte** to a pipe (the only kind of work
+/// POSIX allows there) and a dedicated thread does the dump. The thread is
+/// started lazily on the first signal, so a build that never takes a profile
+/// pays nothing.
+#[cfg(unix)]
+mod dump_signal {
+    use std::os::unix::io::RawFd;
+    use std::sync::atomic::{AtomicI32, Ordering};
+    use std::sync::OnceLock;
+
+    /// Write end of the self-pipe, or `-1` before it is created.
+    static PIPE_W: AtomicI32 = AtomicI32::new(-1);
+
+    fn reader_loop(fd: RawFd) {
+        loop {
+            let mut byte = 0u8;
+            // SAFETY: `fd` is the pipe's read end and stays open for the life of
+            // the process; a 1-byte buffer is what the handler writes.
+            let n = unsafe { libc::read(fd, &mut byte as *mut u8 as *mut libc::c_void, 1) };
+            if n != 1 {
+                // `EINTR` (another signal) or a closed pipe: either way there is
+                // nothing to dump.
+                continue;
+            }
+            super::dump_profile();
         }
-        // SAFETY: `signal` with a function pointer to a handler that only calls
-        // into jemalloc. Installing it replaces the previous disposition, which
-        // for SIGUSR2 is the default (terminate) - nothing else in the engine
-        // handles this signal.
+    }
+
+    /// Starts the drain thread once, and returns the write end.
+    fn write_end() -> RawFd {
+        static START: OnceLock<()> = OnceLock::new();
+        START.get_or_init(|| {
+            let mut fds = [0 as RawFd; 2];
+            // SAFETY: `fds` is a two-element array, which is what `pipe` fills.
+            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+                return;
+            }
+            let (read_fd, write_fd) = (fds[0], fds[1]);
+            PIPE_W.store(write_fd, Ordering::Release);
+            std::thread::Builder::new()
+                .name("jemalloc-prof-dump".into())
+                .spawn(move || reader_loop(read_fd))
+                // A thread that cannot start leaves the handler a pipe nobody
+                // drains; the write still succeeds and the byte is dropped.
+                .ok();
+        });
+        PIPE_W.load(Ordering::Acquire)
+    }
+
+    /// The signal handler: one non-blocking `write`, nothing else.
+    pub(super) extern "C" fn on_usr2(_: i32) {
+        let fd = PIPE_W.load(Ordering::Acquire);
+        if fd < 0 {
+            return;
+        }
+        let byte = 1u8;
+        // SAFETY: `fd` is the pipe's write end. A 1-byte write to a pipe is
+        // atomic, and a full pipe is not an error here - the signal coalesces.
+        unsafe {
+            libc::write(fd, &byte as *const u8 as *const libc::c_void, 1);
+        }
+    }
+
+    /// Installs the handler and creates the pipe.
+    pub(super) fn install() {
+        let _ = write_end();
+        // SAFETY: `on_usr2` only touches the pipe; installing it replaces the
+        // default disposition (terminate), and nothing else in the engine
+        // handles SIGUSR2.
         unsafe {
             libc::signal(libc::SIGUSR2, on_usr2 as *const () as libc::sighandler_t);
         }
     }
+}
+
+#[ctor::ctor]
+fn install_dump_signal() {
+    #[cfg(unix)]
+    dump_signal::install();
 }
