@@ -135,13 +135,25 @@ if [ -z "$target_triple" ]; then
   # triple - the build would then print a path under `target/production/`.
   for cfg in "$root/.cargo/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config.toml"; do
     [ -f "$cfg" ] || continue
+    # POSIX awk only: `\047`/`\x27` are gawk extensions, so the quote is
+    # built with `sprintf("%c", 39)` instead.
     triple="$(awk '
+      BEGIN { dq = sprintf("%c", 34); sq = sprintf("%c", 39) }
       /^[[:space:]]*\[/ { in_build = ($0 ~ /^[[:space:]]*\[build\][[:space:]]*$/); next }
       in_build && /^[[:space:]]*target[[:space:]]*=/ {
-        line = $0
-        sub(/^[^"\047]*["\047]/, "", line)
-        sub(/["\047].*$/, "", line)
-        print line
+        eq = index($0, "=")
+        v = substr($0, eq + 1)
+        sub(/^[[:space:]]+/, "", v)
+        first = substr(v, 1, 1)
+        if (first == dq || first == sq) {
+          rest = substr(v, 2)
+          at = index(rest, first)
+          if (at == 0) next
+          v = substr(rest, 1, at - 1)
+        } else {
+          sub(/[[:space:]].*$/, "", v)
+        }
+        print v
         exit
       }
     ' "$cfg")"
