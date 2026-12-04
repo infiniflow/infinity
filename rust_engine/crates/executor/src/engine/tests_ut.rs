@@ -12678,6 +12678,48 @@ mod tests {
         );
     }
 
+    /// An unreadable checkpoint frame must **skip** the reclaim, not read as
+    /// "no bound".
+    ///
+    /// `cleanup` used `applied_ts().await.unwrap_or(0)`, and `0` means "nothing
+    /// is old enough to keep" - so one failed WAL read released every pending
+    /// drop's files, including a drop a reopen was still going to undo. The
+    /// test corrupts the WAL with a header that claims a large record but whose
+    /// tail does not match, which `decode_entries` reports as damage.
+    #[tokio::test]
+    async fn an_unreadable_checkpoint_frame_skips_the_drop_reclaim() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let data_dirs = dir.path().join("data");
+        e.execute("CREATE TABLE cu (id INT);").await.unwrap();
+        e.execute("INSERT INTO cu VALUES (1);").await.unwrap();
+        e.checkpoint().await.unwrap();
+        let before = files_under(&data_dirs).len();
+        assert!(before > 0, "the table wrote no block file");
+        e.execute("DROP TABLE cu;").await.unwrap();
+
+        // Corrupt the active WAL: 24-byte header, a size that fits, but a tail
+        // word that does not repeat it, so the record cannot decode.
+        let wal = e.txn.wal_path().clone();
+        let mut bytes = std::fs::read(&wal).unwrap();
+        let fake = 4096i32.to_le_bytes();
+        let mut damaged = fake.to_vec();
+        damaged.extend_from_slice(&[0u8; 20]);
+        bytes.extend_from_slice(&damaged);
+        // The declared size reaches past the buffer, so append filler too.
+        bytes.extend(std::iter::repeat_n(0u8, 4096));
+        std::fs::write(&wal, bytes).unwrap();
+
+        e.cleanup().await.unwrap();
+        assert_eq!(
+            files_under(&data_dirs).len(),
+            before,
+            "a checkpoint read failure must not release a drop's files"
+        );
+    }
+
     /// `DROP INDEX` takes the markers of the index it drops and leaves a
     /// sibling index's markers alone; dropping each in turn clears them all.
     #[tokio::test]

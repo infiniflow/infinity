@@ -193,7 +193,6 @@ fn register() {
 mod dump_signal {
     use std::os::unix::io::RawFd;
     use std::sync::atomic::{AtomicI32, Ordering};
-    use std::sync::OnceLock;
 
     /// Write end of the self-pipe, or `-1` before it is created.
     static PIPE_W: AtomicI32 = AtomicI32::new(-1);
@@ -214,53 +213,69 @@ mod dump_signal {
     }
 
     /// Starts the drain thread once, and returns the write end.
+    ///
+    /// `-1` means the pipeline could not be built. A failed attempt is **not**
+    /// cached: `OnceLock` would record it and the process could never ask for a
+    /// snapshot again, so a transient failure (a thread limit reached during
+    /// start-up) would disable snapshots for the life of the process. The
+    /// success flag is what makes the retry safe - a second caller that wins
+    /// the race must not create a second pipe and a second thread.
     fn write_end() -> RawFd {
-        static START: OnceLock<()> = OnceLock::new();
-        START.get_or_init(|| {
-            let mut fds = [0 as RawFd; 2];
-            // SAFETY: `fds` is a two-element array, which is what `pipe` fills.
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                return;
+        static STARTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+        static ATTEMPT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        if STARTED.load(Ordering::Acquire) {
+            return PIPE_W.load(Ordering::Acquire);
+        }
+        // One attempt at a time. `Mutex` poisoning is irrelevant here: the
+        // guarded code touches no shared state that a panic could corrupt.
+        let _turn = ATTEMPT.lock().unwrap_or_else(|e| e.into_inner());
+        if STARTED.load(Ordering::Acquire) {
+            return PIPE_W.load(Ordering::Acquire);
+        }
+        let mut fds = [0 as RawFd; 2];
+        // SAFETY: `fds` is a two-element array, which is what `pipe` fills.
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return -1;
+        }
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+        // A `pipe()` is **blocking**, and a signal handler that blocks in
+        // `write` is a deadlock: the drain thread may be inside a dump when
+        // SIGUSR2 interrupts it, so it cannot consume the byte that would let
+        // the handler return. A full pipe is not an error here - the request
+        // coalesces - so `EAGAIN` is discarded like any other.
+        // SAFETY: `write_fd` is a live descriptor we own and are not closing;
+        // `F_SETFL` with `O_NONBLOCK` is the documented use.
+        let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
+        if flags < 0
+            || unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
+        {
+            // Without the flag the handler could block, so do not publish a
+            // pipe we cannot use safely.
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
             }
-            let (read_fd, write_fd) = (fds[0], fds[1]);
-            // A `pipe()` is **blocking**, and a signal handler that blocks in
-            // `write` is a deadlock: the drain thread may be inside a dump when
-            // SIGUSR2 interrupts it, so it cannot consume the byte that would
-            // let the handler return. A full pipe is not an error here - the
-            // request coalesces - so `EAGAIN` is discarded like any other.
-            // SAFETY: `write_fd` is a live descriptor we own and are not
-            // closing; `F_SETFL` with `O_NONBLOCK` is the documented use.
-            let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFL) };
-            if flags < 0
-                || unsafe { libc::fcntl(write_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
-            {
-                // Without the flag the handler could block, so do not publish a
-                // pipe we cannot use safely.
-                unsafe {
-                    libc::close(read_fd);
-                    libc::close(write_fd);
-                }
-                return;
+            return -1;
+        }
+        let started = std::thread::Builder::new()
+            .name("jemalloc-prof-dump".into())
+            .spawn(move || reader_loop(read_fd));
+        if started.is_err() {
+            // No reader: publishing the write end would leave the handler
+            // filling a pipe nobody drains. Close both ends, leave `PIPE_W` at
+            // `-1` (so `install` does not install a handler), and leave
+            // `STARTED` false so a later attempt can retry.
+            unsafe {
+                libc::close(read_fd);
+                libc::close(write_fd);
             }
-            let started = std::thread::Builder::new()
-                .name("jemalloc-prof-dump".into())
-                .spawn(move || reader_loop(read_fd));
-            if started.is_err() {
-                // No reader: publishing the write end would leave the handler
-                // filling a pipe nobody drains, and `START` would never retry.
-                // Close both ends and leave `PIPE_W` at `-1`, so a snapshot is
-                // refused rather than silently queued for ever.
-                unsafe {
-                    libc::close(read_fd);
-                    libc::close(write_fd);
-                }
-                return;
-            }
-            // Only now is the pipeline usable: the thread exists, and the
-            // handler must not see a write end before that.
-            PIPE_W.store(write_fd, Ordering::Release);
-        });
-        PIPE_W.load(Ordering::Acquire)
+            return -1;
+        }
+        // Only now is the pipeline usable: the thread exists, and the handler
+        // must not see a write end before that.
+        PIPE_W.store(write_fd, Ordering::Release);
+        STARTED.store(true, Ordering::Release);
+        write_fd
     }
 
     /// The signal handler: one non-blocking `write`, nothing else.
@@ -280,9 +295,15 @@ mod dump_signal {
         }
     }
 
-    /// Installs the handler and creates the pipe.
+    /// Installs the handler, if the pipeline could be built.
+    ///
+    /// No reader means no useful handler: installing one would replace the
+    /// default disposition (terminate) with a no-op, so SIGUSR2 would silently
+    /// do nothing instead of the operator seeing that snapshots are off.
     pub(super) fn install() {
-        let _ = write_end();
+        if write_end() < 0 {
+            return;
+        }
         // SAFETY: `on_usr2` only touches the pipe; installing it replaces the
         // default disposition (terminate), and nothing else in the engine
         // handles SIGUSR2.

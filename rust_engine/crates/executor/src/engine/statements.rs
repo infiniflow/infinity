@@ -14399,15 +14399,37 @@ impl Engine {
         // The newest `Checkpoint { max_commit_ts }` in the WAL: how far a reopen
         // can trust the store, and therefore the only bound under which a
         // dropped entity's files may go.
-        // `0` means the WAL holds **no** checkpoint frame: a reopen replays
-        // from the beginning, so no drop can be undone and every drop is
-        // reclaimable. (An absent bound read as "nothing is old enough" would
-        // stop `Cleanup` from ever removing anything on a fresh directory.)
-        let checkpoint = self.txn.applied_ts().await.unwrap_or(0);
+        //
+        // **A read failure must not become "no bound".** `unwrap_or(0)` read a
+        // transient WAL error as a checkpoint of 0, and `0` means "nothing is
+        // old enough to keep" - so one failed read released every pending
+        // drop's files, including a drop the reopen was still going to undo.
+        // A failed read instead skips the whole reclaim pass: leaving garbage
+        // for the next tick is cheap, and deleting a table a crash can restore
+        // is not.
+        //
+        // `0` from a **successful** read is different and does mean no bound:
+        // the WAL holds no checkpoint frame, so a reopen replays from the
+        // beginning, no drop can be undone, and every drop is reclaimable. (An
+        // absent bound read as "nothing is old enough" would stop `Cleanup`
+        // from ever removing anything on a fresh directory.)
+        let Ok(checkpoint) = self.txn.applied_ts().await else {
+            common::log_warn!(
+                "cleanup: the checkpoint frame could not be read; skipping the drop reclaim this round"
+            );
+            return self.finish_cleanup().await;
+        };
         self.reclaim_deprecated_segments(checkpoint)?;
         // The column files an `ALTER TABLE … DROP COLUMN` left behind: the
         // drop writes a marker per block and `Cleanup` removes the file, the
         // way the reference does (its marker stays).
+        self.finish_cleanup().await
+    }
+
+    /// The half of [`Self::cleanup`] that does not depend on the checkpoint
+    /// bound: column drop files, index chunks, the trigger's timestamp and the
+    /// `CLEANUP` frame.
+    async fn finish_cleanup(&self) -> Result<()> {
         let _ = self.reclaim_dropped_block_columns();
         let cleaned = self.cleanup_index_chunks().await;
         // `BGTaskProcessor` records the cleanup timestamp so the trigger can
