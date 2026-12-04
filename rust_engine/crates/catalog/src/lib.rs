@@ -2580,6 +2580,33 @@ impl Catalog {
     /// wraps the call in a capture, and that is the form to use.
     pub fn drop_index_on(&self, table: &str, name: &str) -> Result<bool> {
         let _ddl = self.begin_ddl();
+        // One commit: the `drop|idx|` marker and the layout rewrite that removes
+        // the `catalog|idx|` records have to land together. Staged on its own
+        // (which is what `stage` does outside a capture) the marker committed
+        // first, so a failure in the rewrite left the index deprecated by the
+        // marker and still declared by the catalog.
+        //
+        // A caller already inside a capture - `ALTER TABLE … DROP COLUMN` drops
+        // the column's index in the same statement, and `capture` refuses to
+        // nest - already gets one commit for the whole statement, so the
+        // marker and the rewrite go into that capture.
+        //
+        let in_capture = self
+            .capture
+            .read()
+            .map(|slot| slot.is_some())
+            .unwrap_or(false);
+        if in_capture {
+            return self.drop_index_on_staged(table, name);
+        }
+        let (out, batch) = self.capture(|| self.drop_index_on_staged(table, name))?;
+        if !batch.is_empty() {
+            self.store.atomic_batch(&batch)?;
+        }
+        Ok(out)
+    }
+
+    fn drop_index_on_staged(&self, table: &str, name: &str) -> Result<bool> {
         let short = table.split('.').next_back().unwrap_or(table);
         let mut indexes = self.indexes()?;
         let before = indexes.len();
@@ -3351,6 +3378,11 @@ mod tests {
         counts.reset();
         assert!(c.drop_index_on("default_db.t", "i").unwrap());
         assert!(c.list_indexes().unwrap().is_empty());
+        // The `drop|idx|` marker and the layout rewrite that removes the
+        // `catalog|idx|` records are **one** commit. Staging the marker on its
+        // own committed it first, so a failure in the rewrite left the index
+        // deprecated by the marker and still declared by the catalog.
+        assert_eq!(counts.get("batches"), 1);
     }
 
     /// In C++-only mode every DDL republishes the whole layout; the prefix
