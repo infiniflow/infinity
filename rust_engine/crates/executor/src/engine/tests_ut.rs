@@ -23104,13 +23104,18 @@ mod tests {
         assert_eq!(rows(&e, "SELECT id FROM ck ORDER BY id;").await.len(), 2);
     }
 
-    /// The round dumps its tables **concurrently**, with no cap on how many.
+    /// The round dumps its tables **concurrently**, bounded at two per worker.
     ///
     /// The probe is the peak number of dumps that were inside `dump_table` at
     /// once, measured on a shared counter. A serial implementation can only ever
     /// reach 1, so this fails if the fan-out is ever bounded back to a single
     /// worker.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    ///
+    /// **The table count has to exceed the cap**, or the bound half is vacuous:
+    /// eight tables against four or more workers makes `cap >= 8`, so an
+    /// unbounded fan-out would also pass. The fixture is sized from `cap`
+    /// instead (`cap + 4` tables), so both claims hold on any worker count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn dumps_run_in_parallel() {
         let dir = tempdir().unwrap();
         let e = std::sync::Arc::new(
@@ -23127,9 +23132,10 @@ mod tests {
         let peak = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         e.set_dump_probe(live.clone(), peak.clone());
 
-        // Eight tables, each with a full-text tail to seal.
+        let cap = 2 * crate::scheduler::scheduler().workers();
+        let tables = cap + 4;
         let mut keys = Vec::new();
-        for i in 0..8 {
+        for i in 0..tables {
             let name = format!("par{i}");
             e.execute(&format!("CREATE TABLE {name} (id INT, body VARCHAR);"))
                 .await
@@ -23148,17 +23154,20 @@ mod tests {
             }
             keys.push(e.table_key(&format!("default_db.{name}")));
         }
-        assert_eq!(e.dump_unsealed_all().await, 8, "every table is dumped");
+        assert_eq!(e.dump_unsealed_all().await, tables, "every table is dumped");
 
         let peak = peak.load(std::sync::atomic::Ordering::SeqCst);
         assert!(peak > 1, "the dumps must overlap, but the peak was {peak}");
         // Bounded at two dumps per worker: past that, an extra dump can only
-        // queue (see `dump_in_parallel`). Eight tables against a machine with
-        // at least two workers exercises both halves of the bound.
-        let cap = 2 * crate::scheduler::scheduler().workers();
+        // queue (see `dump_in_parallel`). `tables > cap`, so an unbounded
+        // fan-out would have to exceed this bound on every worker count.
         assert!(
             peak <= cap,
             "the fan-out is capped at two dumps per worker: peak {peak} > {cap}"
+        );
+        assert!(
+            tables > cap,
+            "the fixture ({tables}) must exceed the cap ({cap}) to test it"
         );
         for key in &keys {
             assert!(!e.table_has_unsealed(key), "{key} was drained");

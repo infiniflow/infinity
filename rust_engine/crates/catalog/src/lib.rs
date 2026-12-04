@@ -1139,16 +1139,38 @@ impl Catalog {
             .and_then(|v| String::from_utf8_lossy(&v).parse::<u64>().ok());
         // The tag is the counter a CREATE TABLE keeps, and it only grows. A
         // directory without it (one this port never stamped) falls back to
-        // the live ids, which costs a whole-catalog read.
+        // the ids the catalog still holds, which costs a whole-catalog read.
+        //
+        // **The retained dropped ids are part of that.** A `drop|tbl|…` marker
+        // deprecates a table's name but keeps its records and its block
+        // directory until `Cleanup`; `tables()` hides it at once, so a
+        // live-only maximum would hand the dropped table's id to the next
+        // `CREATE TABLE` and that table would inherit its blocks. Marker key:
+        // `drop|tbl|{db_id}/{name}/{create_ts}/{table_id}`.
         let next = match previous {
             Some(previous) => previous,
-            None => self
-                .tables()?
-                .iter()
-                .filter(|t| t.name.split('.').next() == Some(db_name))
-                .map(|t| t.id + 1)
-                .max()
-                .unwrap_or(0),
+            None => {
+                let live = self
+                    .tables()?
+                    .into_iter()
+                    .filter(|t| t.name.split('.').next() == Some(db_name))
+                    .map(|t| t.id + 1)
+                    .max();
+                let prefix = format!("drop|tbl|{db_id}/");
+                let dropped = self.with_view(|store| {
+                    store.scan_prefix(prefix.as_bytes()).map(|entries| {
+                        entries
+                            .iter()
+                            .filter_map(|(k, _)| {
+                                let key = String::from_utf8_lossy(k);
+                                let table_id = key.rsplit('/').next()?.parse::<u64>().ok()?;
+                                Some(table_id + 1)
+                            })
+                            .max()
+                    })
+                })?;
+                live.into_iter().chain(dropped).max().unwrap_or(0)
+            }
         };
         self.next_table_ids.lock().unwrap().insert(db_id, next + 1);
         Ok((next, next + 1))
@@ -2607,7 +2629,18 @@ impl Catalog {
     }
 
     fn drop_index_on_staged(&self, table: &str, name: &str) -> Result<bool> {
-        let short = table.split('.').next_back().unwrap_or(table);
+        // The index records name their table **qualified**, so the argument
+        // has to be resolved the way every other lookup resolves it. A bare
+        // `t` compared against `default_db.t` matched nothing, and the call
+        // answered `false` with the index still declared.
+        //
+        // The qualified form is what the filter matches. Keeping the `short`
+        // alternative would let a bare `t` take a `db2.t` index that happens
+        // to share the name, which is exactly what the qualification avoids.
+        let table = &self
+            .get_table_by_name(table)?
+            .map(|meta| meta.name)
+            .unwrap_or_else(|| table.to_string());
         let mut indexes = self.indexes()?;
         let before = indexes.len();
         // The record being dropped, before it leaves the list: its id names
@@ -2616,9 +2649,9 @@ impl Catalog {
         // stayed on disk for ever.
         let dropped = indexes
             .iter()
-            .find(|i| i.name == name && (i.table == table || i.table == short))
+            .find(|i| i.name == name && i.table == *table)
             .cloned();
-        indexes.retain(|i| !(i.name == name && (i.table == table || i.table == short)));
+        indexes.retain(|i| !(i.name == name && i.table == *table));
         if indexes.len() == before {
             return Ok(false);
         }
@@ -3149,6 +3182,42 @@ mod tests {
         assert!(c.list_tables().unwrap().is_empty());
     }
 
+    /// A catalog with no `next_table_id` tag must not reuse a **dropped**
+    /// table's id.
+    ///
+    /// A `drop|tbl|…` marker keeps the table's records and its `tbl_N`
+    /// directory until `Cleanup`, while `tables()` hides it at once. Recovering
+    /// the counter from the live tables alone therefore handed the dropped id
+    /// to the next `CREATE TABLE`, which then inherited its blocks.
+    #[test]
+    fn a_dropped_table_id_is_not_handed_out_again_without_a_counter_tag() {
+        let dir = tempdir().unwrap();
+        {
+            let c = Catalog::open(dir.path()).unwrap();
+            let first = c.create_table("keep", &cols(&["a"])).unwrap();
+            let second = c.create_table("gone", &cols(&["a"])).unwrap();
+            assert_eq!((first.id, second.id), (0, 1));
+            assert!(c.drop_table("gone").unwrap());
+            assert_eq!(c.list_tables().unwrap().len(), 1, "the drop hides it");
+            // The marker still holds id 1.
+            assert!(!c.store.scan_prefix(b"drop|tbl|").unwrap().is_empty());
+        }
+        // Remove the tag the counter lives in, so the fallback is exercised.
+        {
+            let store = RocksMetaStore::open(dir.path()).unwrap();
+            let tag = storage::catalog_format::catalog_db_tag_key("1", "next_table_id");
+            store.delete(tag.as_bytes()).unwrap();
+            store.flush().unwrap();
+        }
+        let c = Catalog::open(dir.path()).unwrap();
+        let fresh = c.create_table("fresh", &cols(&["a"])).unwrap();
+        assert!(
+            fresh.id > 1,
+            "id {} was reused while the dropped table still owns its directory",
+            fresh.id
+        );
+    }
+
     /// `RENAME TABLE` is one commit: the table, the new name and the removal of
     /// the old name land together.
     #[test]
@@ -3364,6 +3433,31 @@ mod tests {
 
         // Creating the same bare name again is a duplicate, not a new table.
         assert!(c.create_table("t", &cols(&["doc"])).is_err());
+    }
+
+    /// A **bare** table name drops the index it names, and only that one.
+    ///
+    /// The index records store the table qualified, so a bare `t` compared
+    /// against `default_db.t` matched nothing: the call answered `false` and
+    /// the index stayed declared.
+    #[test]
+    fn drop_index_on_resolves_a_bare_table_name() {
+        let dir = tempdir().unwrap();
+        let c = Catalog::open(dir.path()).unwrap();
+        c.create_database("db2", false).unwrap();
+        c.create_table("default_db.t", &cols(&["doc"])).unwrap();
+        c.create_table("db2.t", &cols(&["doc"])).unwrap();
+        c.create_index_typed("i", "default_db.t", "doc", "FULLTEXT", &[])
+            .unwrap();
+        // The same index name on the other database's table.
+        c.create_index_typed("i", "db2.t", "doc", "FULLTEXT", &[])
+            .unwrap();
+
+        assert!(c.drop_index_on("t", "i").unwrap(), "the bare name resolved");
+        // The table that was named lost its index...
+        assert!(c.index_by_name("default_db.t", "i").unwrap().is_none());
+        // ...and the other database's same-named index is untouched.
+        assert!(c.index_by_name("db2.t", "i").unwrap().is_some());
     }
 
     /// The table-qualified drop, used by `DROP TABLE` and `ALTER`, is a commit

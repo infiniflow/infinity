@@ -8962,20 +8962,24 @@ impl Engine {
         // gone. Those files belong to the dropped table and nothing else
         // removes them, so the sweep takes every directory whose name is
         // `<db>.<table>.<column>` for this table.
-        let remove_named_fulltext = |table: &str| {
+        let remove_named_fulltext = |db_name: &str, table: &str| {
             let fulltext = self.dir.join("fulltext");
             let Ok(entries) = std::fs::read_dir(&fulltext) else {
                 return;
             };
-            // `<db>.<table>.` - the table component must match exactly, so `t`
-            // does not take `t2`'s directories.
-            let suffix = format!(".{table}.");
+            // The directory is `<db>.<table>.<column>` (`statements.rs`'s
+            // fallback in `fulltext_index_root_of` builds it from the key
+            // `key.replace('/', "_")`). Matching only `.<table>.` let
+            // `db2.t`'s sweep delete `default_db.t`'s directory - and that
+            // other table may merely be dropped, still inside its own
+            // reclamation horizon with its files needed by a reopen.
+            let prefix = format!("{db_name}.{table}.");
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else {
                     continue;
                 };
-                if !name.contains(&suffix) {
+                if !name.starts_with(&prefix) {
                     continue;
                 }
                 storage::chunk_store::remove_tree(entry.path().to_string_lossy().as_ref());
@@ -9087,7 +9091,24 @@ impl Engine {
             );
             delete_all(keys)?;
             remove_entity(format!("db_{db_id}/tbl_{table_id}"));
-            remove_named_fulltext(name);
+            // The marker carries `db_id`; the directory's name uses the
+            // database's **name**, so resolve it back.
+            let db_name = self
+                .storage
+                .catalog
+                .list_databases()?
+                .into_iter()
+                .find(|d| {
+                    self.storage
+                        .catalog
+                        .database_id_of_name(d)
+                        .ok()
+                        .flatten()
+                        .map(|id| id.to_string())
+                        == Some(db_id.to_string())
+                })
+                .unwrap_or_else(|| "default_db".to_string());
+            remove_named_fulltext(&db_name, name);
         }
 
         // `drop|idx|{db_id}/{table_id}/{name}/{create_ts}/{index_id}`

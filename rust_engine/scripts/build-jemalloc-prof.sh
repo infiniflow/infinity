@@ -88,14 +88,52 @@ if [ -z "$target_dir" ]; then
 fi
 [ -n "$target_dir" ] || target_dir="target"
 
-# `<target_dir>/<profile>/build/tikv-jemalloc-sys-<hash>/out/lib64` is what the
+# An explicit `--target <triple>` (or `build.target` / `CARGO_BUILD_TARGET`)
+# puts everything one level deeper, in `<target_dir>/<triple>/<profile>/`, even
+# when the triple is the host's. Both the repair and the binary path follow it.
+target_triple=""
+for ((i = 0; i < ${#cargo_extra[@]}; i++)); do
+  case "${cargo_extra[$i]}" in
+    --target) target_triple="${cargo_extra[$((i + 1))]}" ;;
+    --target=*) target_triple="${cargo_extra[$i]#--target=}" ;;
+  esac
+done
+if [ -z "$target_triple" ]; then
+  target_triple="${CARGO_BUILD_TARGET:-}"
+fi
+if [ -z "$target_triple" ]; then
+  # `cargo metadata` does not report `build.target`, and `cargo config get` is
+  # nightly-only, so read the file directly. Only the simple `target = "..."`
+  # form matters here; a triple in any other shape is still found by the
+  # two-level glob below, which is why the repair looks in **both** layouts
+  # rather than trusting this value.
+  for cfg in "$root/.cargo/config.toml" "${CARGO_HOME:-$HOME/.cargo}/config.toml"; do
+    [ -f "$cfg" ] || continue
+    triple="$(sed -n 's/^[[:space:]]*target[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' "$cfg" | head -1)"
+    if [ -n "$triple" ]; then
+      target_triple="$triple"
+      break
+    fi
+  done
+fi
+build_root="$target_dir"
+if [ -n "$target_triple" ]; then
+  build_root="$target_dir/$target_triple"
+fi
+
+# `<build_root>/<profile>/build/tikv-jemalloc-sys/<hash>/out/lib64` is what the
 # crate installs into; the link directive looks in `out/lib`. Link every one of
 # them: a hash directory per feature/version combination, and more than one may
-# exist.
+# exist, so the hash level is globbed rather than assumed.
+#
+# **Both layouts are scanned** (`<target>/<profile>/build/...` and
+# `<target>/<triple>/<profile>/build/...`), not only `build_root`: the triple
+# may come from a config shape this script did not parse, and a repair that
+# misses the directory leaves the second build failing exactly as the first
+# did.
 linked=0
-# Cargo nests the hash one level below the crate name, so the glob has to as
-# well.
-for dep_out in "$target_dir"/*/build/tikv-jemalloc-sys/*/out; do
+for dep_out in "$target_dir"/*/build/tikv-jemalloc-sys/*/out \
+  "$target_dir"/*/*/build/tikv-jemalloc-sys/*/out; do
   [ -d "$dep_out/lib64" ] || continue
   if [ ! -e "$dep_out/lib" ]; then
     ln -s lib64 "$dep_out/lib"
@@ -108,6 +146,6 @@ echo "== building"
 cargo build -p cli --bin infinity --no-default-features --features jemalloc-prof \
   $profile_flag "${cargo_extra[@]}"
 
-bin="$target_dir/$profile_name/infinity"
+bin="$build_root/$profile_name/infinity"
 echo "== built $bin"
 echo "   run it with: _RJEM_MALLOC_CONF=\"prof:true,prof_active:true,prof_prefix:$PWD/.scratch/heap,lg_prof_sample:19\" $bin -f conf/infinity_conf.toml"
