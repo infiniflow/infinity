@@ -1416,9 +1416,12 @@ mod config_parse_tests {
         let _ = std::fs::remove_dir_all(&dir);
         let c = Catalog::open(&dir).unwrap();
 
-        // A bare argument: the raw value is not what a later read returns.
+        // A bare argument: the returned record already names it the way a later
+        // read will. `create_table` qualifies a bare name to `default_db`
+        // before it allocates the id, so the echo and the stored record are the
+        // same string and cannot disagree.
         let t = c.create_table("t1", &["a".to_string()]).unwrap();
-        assert_eq!(t.name, "t1", "create_table echoes the argument");
+        assert_eq!(t.name, "default_db.t1");
         assert_eq!(stored_table_name(&c, "t1", &t.name), "default_db.t1");
 
         // A qualified argument stays as given.

@@ -62,6 +62,21 @@ impl SparseStore {
     }
 }
 
+/// The name a `CREATE TABLE` is recorded under: a bare name belongs to
+/// `default_db`.
+///
+/// A dot is what makes a name qualified - never the database list. Reading
+/// `t` as `<db>.<table>` because a database `t` happens to exist makes the same
+/// statement create `t.t` on one directory and `default_db.t` on another, and
+/// a reader that resolves `t` in `default_db` first then sees the wrong table.
+pub fn qualify_new_table_name(name: &str) -> String {
+    if name.contains('.') || name.is_empty() {
+        name.to_string()
+    } else {
+        format!("default_db.{name}")
+    }
+}
+
 /// Splits a trailing `WITH (SORT|SORTED)` hint off a declared type text, so a
 /// type stream can carry the sparse storage hint without a side channel.
 ///
@@ -1224,11 +1239,18 @@ impl Catalog {
         comments: &[Option<String>],
         sparse_stores: &[Option<SparseStore>],
     ) -> Result<TableMeta> {
-        let existing = self.get_table_by_name(name)?;
+        // A bare name means `default_db.<name>`: `t` is the table, never the
+        // database that happens to share its spelling. Qualifying before the
+        // lookup keeps this probe and the write below asking about the same
+        // identity - a bare `get_table_by_name` searches every database after
+        // `default_db`, so with a database `t` holding a table `t` it would
+        // answer about `t.t` and reject a perfectly free `default_db.t`.
+        let qualified = qualify_new_table_name(name);
+        let existing = self.get_table_by_name(&qualified)?;
         self.create_table_typed_resolved(
-            name,
+            &qualified,
             existing.as_ref(),
-            false,
+            true,
             columns,
             defaults,
             not_nulls,
@@ -1291,6 +1313,14 @@ impl Catalog {
         // `build_bloom_filter_`, so the catalog it writes reads back as
         // all-false. The flag survives only in the WAL's `CreateTableV2`.
 
+        // Both entries qualify first, but a caller of this resolved form may
+        // still hand in a bare name (a test, or `create_table_typed_existing`'s
+        // caller): resolve it here too, so the id, the record and the name the
+        // caller gets back all name **one** table. `split('.').next()` used to
+        // read the table's own name as the database, staging `t.t` whenever a
+        // database `t` existed.
+        let qualified = qualify_new_table_name(name);
+        let name = qualified.as_str();
         if existing.is_some() || (!resolved && self.get_table_by_name(name)?.is_some()) {
             return Err(Error::Catalog(format!("table '{name}' already exists")));
         }
@@ -3231,6 +3261,40 @@ mod tests {
             .expect("the index was declared on default_db.t");
         assert_eq!(index.table, "default_db.t");
         assert!(!c.has_database_record("t").unwrap());
+    }
+
+    /// A bare `CREATE TABLE t` belongs to `default_db` even when a database
+    /// **named** `t` exists.
+    ///
+    /// `t` was read as `<db>.<table>`, so the same statement created `t.t` on a
+    /// directory with a database `t` and `default_db.t` elsewhere. A reader
+    /// resolves the bare name in `default_db` first, so the table it found was
+    /// not the one `CREATE` reported - and `default_db.t` was still free to be
+    /// created, shadowing the first.
+    #[test]
+    fn a_bare_table_name_creates_in_default_db_even_when_a_database_shares_it() {
+        let dir = tempdir().unwrap();
+        let c = Catalog::open(dir.path()).unwrap();
+        c.create_database("t", false).unwrap();
+        // A table inside database `t` exists, so a bare lookup that falls
+        // through to other databases would answer about it.
+        c.create_table("t.t", &cols(&["other"])).unwrap();
+
+        let created = c.create_table("t", &cols(&["doc"])).unwrap();
+        assert_eq!(
+            created.name, "default_db.t",
+            "a bare name is not qualified by a database's name"
+        );
+        // The row really is under `default_db`: the qualified lookup finds it,
+        // and it is distinct from the table inside database `t`.
+        let by_name = c.get_table_by_name("default_db.t").unwrap().unwrap();
+        assert_eq!(by_name.id, created.id);
+        assert_eq!(by_name.columns, cols(&["doc"]));
+        let inside_t = c.get_table_by_name("t.t").unwrap().unwrap();
+        assert_ne!(inside_t.name, created.name, "the two are distinct tables");
+
+        // Creating the same bare name again is a duplicate, not a new table.
+        assert!(c.create_table("t", &cols(&["doc"])).is_err());
     }
 
     /// The table-qualified drop, used by `DROP TABLE` and `ALTER`, is a commit
