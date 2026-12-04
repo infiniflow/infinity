@@ -12268,6 +12268,96 @@ mod tests {
         );
     }
 
+    /// A drop removes the full-text **publish markers**, not only the chunks.
+    ///
+    /// The `.ok` marker is this port's own bookkeeping and lives in a sibling
+    /// `fulltext/manifests/` tree (see `ChunkManifest::path_in`), so a sweep of
+    /// the index's `data/` directory never reaches it. Left behind, they
+    /// accumulate for ever: the M scenario's teardown dropped every table and
+    /// still left 22422 markers, 90 MB.
+    #[tokio::test]
+    async fn a_drop_removes_the_fulltext_publish_markers() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let manifests = dir.path().join("fulltext").join("manifests");
+
+        e.execute("CREATE TABLE dm (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dm VALUES (1,'alpha beta'),(2,'alpha gamma');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX dm_i ON dm(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        assert!(
+            files_under(&manifests)
+                .iter()
+                .any(|p| p.extension().is_some_and(|x| x == "ok")),
+            "the dump must have written a marker to remove"
+        );
+
+        e.execute("DROP TABLE dm;").await.unwrap();
+        assert!(
+            files_under(&manifests).is_empty(),
+            "DROP TABLE left the publish markers behind"
+        );
+    }
+
+    /// `DROP INDEX` takes the markers of the index it drops and leaves a
+    /// sibling index's markers alone; dropping each in turn clears them all.
+    #[tokio::test]
+    async fn dropping_an_index_removes_only_its_own_markers() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let manifests = dir.path().join("fulltext").join("manifests");
+
+        e.execute("CREATE TABLE dx (id INT, a VARCHAR, b VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO dx VALUES (1,'alpha','one'),(2,'beta','two');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX dx_a ON dx(a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX dx_b ON dx(b) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        let before = files_under(&manifests).len();
+        assert!(before >= 2, "expected a marker per index, got {before}");
+
+        e.execute("DROP INDEX dx_a;").await.unwrap();
+        let after = files_under(&manifests).len();
+        assert!(
+            after < before,
+            "DROP INDEX left its marker behind ({before} -> {after})"
+        );
+        assert!(
+            after > 0,
+            "DROP INDEX removed the surviving index's marker too"
+        );
+
+        // A column may only be dropped once no index uses it, so the surviving
+        // index goes first; its marker must go with it.
+        e.execute("DROP INDEX dx_b;").await.unwrap();
+        assert!(
+            files_under(&manifests).is_empty(),
+            "DROP INDEX left the publish markers behind"
+        );
+        e.execute("ALTER TABLE dx DROP COLUMN b;").await.unwrap();
+        assert!(
+            files_under(&manifests).is_empty(),
+            "DROP COLUMN left the publish markers behind"
+        );
+    }
+
     #[tokio::test]
     async fn a_phrase_match_answers_from_the_index() {
         let dir = tempdir().unwrap();

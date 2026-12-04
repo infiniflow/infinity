@@ -62,6 +62,24 @@ impl Engine {
         Ok(meta)
     }
 
+    /// Removes one index's chunk files **and its publish markers**.
+    ///
+    /// The markers are this port's own bookkeeping and do not live beside the
+    /// chunk: `ChunkManifest::path_in` puts them under a sibling
+    /// `fulltext/manifests/…` tree, so a sweep of the index's `data/` directory
+    /// never reaches them. A drop that removes only the chunk files leaves one
+    /// `.ok` per sealed chunk behind for ever.
+    pub(crate) fn remove_index_files(index_dir: &str) {
+        storage::chunk_store::remove_tree(index_dir);
+        if let Some(manifests) =
+            storage::invertedindex::chunk_manifest::ChunkManifest::dir_for_index(index_dir)
+        {
+            if manifests.is_dir() {
+                storage::chunk_store::remove_tree(&manifests);
+            }
+        }
+    }
+
     /// Drops a table and purges its stored rows, tombstones, secondary-index
     /// entries and index declarations, so a later CREATE TABLE with the same
     /// name starts empty.
@@ -117,7 +135,23 @@ impl Engine {
                 .join("fulltext")
                 .join(format!("{}.{column}", key.replace('/', "_")));
             if dir.is_dir() {
-                storage::chunk_store::remove_tree(dir);
+                Self::remove_index_files(dir.to_string_lossy().as_ref());
+            }
+        }
+        // The publish markers of this table's full-text chunks, under
+        // `fulltext/manifests/db_{db}/tbl_{id}/…`. They are keyed by **id**, not
+        // by the `<db>.<table>.<column>` name the loop above removes, so that
+        // sweep cannot reach them and they would outlive the table for ever.
+        // A teardown that dropped 600 tables left 22422 of them, 90 MB.
+        if let Some(id) = table_id {
+            let manifests = self
+                .dir
+                .join("fulltext")
+                .join("manifests")
+                .join(format!("db_{}", self.database_id_of(&key)))
+                .join(format!("tbl_{id}"));
+            if manifests.is_dir() {
+                storage::chunk_store::remove_tree(manifests.to_string_lossy().into_owned());
             }
         }
         if self.storage.catalog.is_catalog_only() {
@@ -134,7 +168,7 @@ impl Engine {
             let db_id = self.database_id_of(&key);
             let dir = self.blocks_root().join(format!("db_{db_id}/tbl_{id}"));
             if dir.is_dir() {
-                storage::chunk_store::remove_tree(dir);
+                Self::remove_index_files(dir.to_string_lossy().as_ref());
             }
         }
         // The table entry (index registries included) was removed above.
@@ -467,12 +501,12 @@ impl Engine {
             // locked right now belongs to a write still in flight - its tree is
             // removed by the next cleanup.
             if let Ok(g) = index.try_read() {
-                storage::chunk_store::remove_tree(g.dir.clone());
+                Self::remove_index_files(&g.dir);
             }
         }
         for index in sparse_indexes {
             if let Ok(dir) = index.read().map(|g| g.dir.clone()) {
-                storage::chunk_store::remove_tree(dir);
+                Self::remove_index_files(dir.to_string_lossy().as_ref());
             }
         }
         for index in multi_indexes {
@@ -480,7 +514,7 @@ impl Engine {
                 // Nothing writes under it any more (a multi-vector chunk is a
                 // row-id list); the tree may still hold `seg_*.mvec` files from
                 // before that change.
-                storage::chunk_store::remove_tree(dir);
+                Self::remove_index_files(dir.to_string_lossy().as_ref());
             }
         }
         self.recompute_memindex_total();

@@ -308,17 +308,52 @@ if let Some(id) = table_id {
 
 **建议先做 A 止血，B 单独排期。** 理由：A 是几十行、风险低、当场消除磁盘泄漏；B 涉及事务可见性与后台任务的时序，需要独立设计，不该和本轮的 mark 修复混在一次改动里。
 
+**（A 已实现，见 §2.6。）**
+
 ## 2.5 与第一部分的关系
 
 **互不影响，可独立进行。** 孤儿 `.ok` 每个 52 字节，90 MB **磁盘**，不进 RSS——不干扰 M 场景的内存测量。第一部分的验证不需要等第二部分。
 
-## 2.6 测试（方案 A）
+## 2.6 实现（方案 A，已完成）
 
-- 新增单元测试：`CREATE TABLE` + `CREATE INDEX ... USING FULLTEXT` + 插行 + dump（产生 manifest）→ `DROP TABLE` → 断言 `fulltext/manifests/db_N/tbl_N` 目录不存在。
-- 断言 `data/` 下的 chunk 文件（`.dic` / `.pos` / `.len`）也一并消失（现有行为，防回归）。
-- 重启后 `list_tables` 不含该表、`MATCH` 不返回其行（确认孤儿不会复活数据）。
+改动三处，统一走一个辅助函数：
 
-## 2.7 待确认
+| 位置 | 改动 |
+|---|---|
+| `storage::invertedindex::chunk_manifest::ChunkManifest::dir_for_index` | 新增：由某个索引目录推出其 manifest 目录（`data/` 之外的兄弟树），不在 `data/` 下时返回 `None` |
+| `Engine::remove_index_files`（`ddl.rs`） | 新增：删索引目录 + 其 manifest 目录，供 `drop_index_storage` 的三个分支（text / sparse / multi-vector）复用 |
+| `drop_table_all` | 按 **id** 删 `fulltext/manifests/db_{db}/tbl_{id}` 整棵子树 |
 
-- `DROP INDEX` 与 `DROP COLUMN` 留下的 manifest 是否也要按 A 补（需要在 `drop_index_storage`，`ddl.rs:367` 附近）。若 A 只修 `DROP TABLE`，这两条仍是泄漏。
-- 参考版的 `visible_ts` 里 `oldest_txn_begin_ts` 在端口对应哪个读数，是 B 方案的前置调研。
+最后一条是必需的：`drop_table_all` 原来的 fulltext 清理按 `<db>.<table>.<column>` **名字**拼路径，而 manifest 按 **id** 组织，名字那条路走不到它。
+
+## 2.6.1 测试
+
+新增两个单元测试，且**已实测在缺失修复时失败**（回退 `ddl.rs` 后两个都 FAILED）：
+
+| 测试 | 保护的不变量 |
+|---|---|
+| `a_drop_removes_the_fulltext_publish_markers` | dump 产生 `.ok` → `DROP TABLE` → `fulltext/manifests` 下再无任何文件 |
+| `dropping_an_index_removes_only_its_own_markers` | `DROP INDEX` 只删自己那份、保留兄弟索引的；逐个删完则清空 |
+
+`cargo test -p executor --lib` **1044 passed, 0 failed**；`cargo clippy --workspace --all-targets` 干净。
+
+## 2.6.2 M 场景实测
+
+用 M/100 跑完整 teardown（6 张表，P8 会 `DROP TABLE` 每张）：
+
+| | marker 数 | 表目录数 |
+|---|---|---|
+| 修复前（`data-m2`，600 表全量） | **28857** | 600 |
+| 修复后（`data-m-drop`，M/100） | **0** | 0 |
+
+修复前那些是 m2 的 600 表 teardown 留下的（每表约 48 个 `.ok`，90 MB）；修复后连 `tbl_N` 目录本身都不再存在。
+
+## 2.7 未做：方案 B（cleanup 延迟删除）
+
+参考版把删除放在 `NewTxn::Cleanup()`，并等 `visible_ts = min(oldest_txn_begin_ts, last_checkpoint_ts)`。端口仍是**立即删除**，因此：
+
+- 与参考版的删除时机不同构（`drop_table_all` 的文档注释已说明这点，并指向 `reclaim_dropped_entities`）；
+- "一个长事务正读着被 DROP 的表"这类的可见性问题没有验证过，需要单独调研 `oldest_txn_begin_ts` 在端口的对应读数。
+
+方案 A 只解决磁盘泄漏，不动删除时机。B 仍建议单独排期。
+

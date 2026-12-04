@@ -167,6 +167,26 @@ impl ChunkManifest {
         Self::path_in(Path::new(index_dir), base_name)
     }
 
+    /// The directory holding every marker of one index directory, or `None`
+    /// when the directory is not under `data/` (a unit test's temp dir, whose
+    /// markers stay beside their chunks).
+    ///
+    /// `DROP TABLE` / `DROP INDEX` / `DROP COLUMN` remove the chunk files by
+    /// sweeping the index's own directory, which is under `data/`; the markers
+    /// live in a **sibling** tree (`fulltext/manifests/…`), so that sweep never
+    /// reaches them. Measured on the M scenario: 22422 `.ok` files, 90 MB, all
+    /// left behind by a teardown that had dropped every table.
+    pub fn dir_for_index(index_dir: &str) -> Option<PathBuf> {
+        let index_dir = Path::new(index_dir);
+        let parts: Vec<_> = index_dir.components().collect();
+        let at = parts
+            .iter()
+            .rposition(|c| c.as_os_str() == std::ffi::OsStr::new("data"))?;
+        let prefix: PathBuf = parts[..at].iter().collect();
+        let rest: PathBuf = parts[at + 1..].iter().collect();
+        Some(prefix.join("fulltext").join("manifests").join(rest))
+    }
+
     /// Writes the marker atomically (temp file + fsync + rename).
     ///
     /// It has to be the **last** file of the set: a chunk is only complete once
