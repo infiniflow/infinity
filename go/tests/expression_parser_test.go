@@ -1026,3 +1026,27 @@ func TestParseExprLoneQuoteIsAnError(t *testing.T) {
 		})
 	}
 }
+
+// TestParsedExprToStringReEscapesStringConstants checks that a decoded string
+// constant is printed back as a literal that reads the same. parseConstant
+// folds the doubled-quote escape, so printing has to restore it. With a plain
+// wrap, an IN list whose first value ends with a quote printed as
+// `name IN ('it's', 'other')`, which reads back as a single argument.
+func TestParsedExprToStringReEscapesStringConstants(t *testing.T) {
+	for _, tt := range []struct{ expr, want string }{
+		{"name = 'it''s'", "=(name, 'it''s')"},
+		{"name = 'a''''b'", "=(name, 'a''''b')"},
+		{"name IN ('it''s', 'other')", "name IN ('it''s', 'other')"},
+		{`name = "it's"`, "=(name, 'it''s')"},
+		{"name = 'plain'", "=(name, 'plain')"},
+		{"name = ''", "=(name, '')"},
+	} {
+		parsed, err := infinity.ParseExpr(tt.expr)
+		if err != nil {
+			t.Fatalf("Failed to parse expression '%s': %v", tt.expr, err)
+		}
+		if got := infinity.ParsedExprToString(parsed); got != tt.want {
+			t.Errorf("ParsedExprToString(ParseExpr('%s')) = %s, want %s", tt.expr, got, tt.want)
+		}
+	}
+}

@@ -1569,7 +1569,7 @@ func constantExprToString(expr *thriftapi.ConstantExpr) string {
 		}
 	case thriftapi.LiteralType_String:
 		if expr.StrValue != nil {
-			return fmt.Sprintf("'%s'", *expr.StrValue)
+			return QuoteStringLiteral(*expr.StrValue)
 		}
 	case thriftapi.LiteralType_Null:
 		return "NULL"
