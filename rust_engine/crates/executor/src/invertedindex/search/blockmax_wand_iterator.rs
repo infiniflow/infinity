@@ -527,8 +527,12 @@ impl<'a> Cursor<'a> {
     }
 }
 
-/// BlockMaxWandIterator over the merged per-field streams. Terms are single-unit
-/// OR terms (no phrase / require-all).
+/// BlockMaxWandIterator over the merged per-field streams. Each `WandUnit` is
+/// one cursor, a term or a phrase. With `min_should > 1`, a row counts the
+/// distinct indexes in `WandField::units` it matches, so the index names a unit
+/// in every field: callers give a unit the same index in every field, and `new`
+/// drops an empty stream without renumbering the units after it.
+/// `WandMode::Boolean` and `with_field_clauses` count matched cursors instead.
 pub(crate) struct BlockMaxWandIterator<'a> {
     fields: usize,
     dead: &'a common::RowBitmap,

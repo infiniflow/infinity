@@ -10073,10 +10073,20 @@ impl Engine {
         // whitespace — see `whitespace_analyzer_impl.cpp`); a column indexed
         // with a real analyzer (`ik`, `rag-chinese`, `ngram`, …) tokenises with
         // that analyzer; anything else uses the standard tokenizer.
+        //
+        // The `stemmer` is a third setting to look for. `standard-<language>`
+        // keeps the default delimiters and analyzer (so `delims` and `analyzer`
+        // both stay `None`) and differs from plain `standard` solely by that
+        // field. A tokeniser chosen on the first two alone therefore stayed on
+        // the default English stemmer while the query-tree path analysed the
+        // same word with the column's language (`analyzer_of_index`), so one
+        // query had two spellings: under `standard-french` a bare `manger`
+        // searched the English stem and missed the rows `mangé`/`mangeais` that
+        // the parenthesized form found through the French stem.
         let tokenizer: TextTokenizer = match_columns(&m.column)
             .iter()
             .map(|c| self.index_tokenizer(table, c))
-            .find(|tok| tok.delims.is_some() || tok.analyzer.is_some())
+            .find(|tok| tok.delims.is_some() || tok.analyzer.is_some() || tok.stemmer.is_some())
             .unwrap_or_default();
         // One unit per quoted phrase / bare word. The analyzer decides what a
         // `"a b"` group tokenises to, so quotes are stripped first.
@@ -10177,6 +10187,9 @@ impl Engine {
                     let ratio = ((n - df) + 0.5) / (df + 0.5);
                     (1.0f64 + f64::from(ratio)).ln() as f32
                 };
+                // One cursor per token of a bare word, so this is a lower bound:
+                // the same word may contribute more than one. It only sizes the
+                // allocation.
                 let mut wand_units: Vec<WandUnit<'_>> = Vec::with_capacity(units.len());
                 // The field boost, rounded once: the reference pushes every
                 // factor down as a `float` and multiplies `float *= float`
@@ -10235,17 +10248,22 @@ impl Engine {
                         });
                         continue;
                     }
-                    let term = toks[0].clone();
-                    let cursor = text.term_stream(&term);
-                    if cursor.df() == 0 {
-                        continue;
+                    // One cursor per token: a bare word the analyzer splits
+                    // (`e-mail`) is an `OR` of its tokens in the reference
+                    // (`SearchDriver::AnalyzeAndBuildQueryNode`). A token this
+                    // column lacks still gets its cursor: `BlockMaxWandIterator`
+                    // drops the empty stream but keeps its position, and the
+                    // position is what names the token in every column when
+                    // `operator=and` counts the matched tokens.
+                    for term in toks {
+                        let cursor = text.term_stream(term);
+                        wand_units.push(WandUnit {
+                            stream: WandStream::Term(cursor),
+                            weight,
+                            idf: idf_of(term),
+                            delta: None,
+                        });
                     }
-                    wand_units.push(WandUnit {
-                        stream: WandStream::Term(cursor),
-                        weight,
-                        idf: idf_of(&term),
-                        delta: None,
-                    });
                 }
                 fields.push(WandField {
                     n_docs: text.total_docs(),
@@ -10258,12 +10276,39 @@ impl Engine {
             } else {
                 wand::WandMode::Bm25
             };
+            // Under `operator=and` the reference ANDs every analysed term, so
+            // each token cursor of a bare word is a required clause. A quoted
+            // phrase is one cursor here, so it counts once; `similarity=boolean`
+            // gives a phrase one cursor per token, so there each token counts.
+            //
+            // The count comes from `units`, not from the cursors pushed above,
+            // and that is deliberate. The boolean branch drops a token whose
+            // `df` is zero; counting only what it pushed would lower the bar and
+            // let a query with an absent token match, where the reference's
+            // `PhraseQueryNode`/`AndQueryNode` return a null iterator (no rows)
+            // when any child term has no postings. Deriving the clause from the
+            // word's token count keeps that "a missing token requires the whole
+            // clause" behaviour, so it must not be re-based on `cursors.len()`.
+            let wand_min_should = if require_all {
+                units
+                    .iter()
+                    .map(|(phrase, toks, _, _)| {
+                        if *phrase && toks.len() > 1 && !boolean {
+                            1
+                        } else {
+                            toks.len()
+                        }
+                    })
+                    .sum()
+            } else {
+                min_should
+            };
             let mut iterator = wand::BlockMaxWandIterator::new(
                 fields,
                 topn.max(1),
                 &dead,
                 delta_term as f32,
-                min_should,
+                wand_min_should,
                 mode,
             );
             if let Some(filter) = filter.as_ref() {
