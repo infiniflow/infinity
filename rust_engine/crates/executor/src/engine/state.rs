@@ -5385,6 +5385,23 @@ pub struct Storage {
     /// (measured: 260 rows became 320 documents). One table covers both: an
     /// index id names one index, so it is only ever one of the two kinds.
     pub(crate) derived_dump_locks: DerivedDumpGates,
+    /// The `(table id, index id)` pairs a `DumpMemIndex` transaction is in
+    /// flight for.
+    ///
+    /// A **second** `DumpMemIndex` on one index is a `NoRetry` conflict in the
+    /// matrix (the reference calls it `UnrecoverableError("There should be no
+    /// concurrent dump txns.")`), so a background sweep overlapping a client's
+    /// `DumpIndex` fails the client's statement. `claim_seal` keeps the two from
+    /// taking the same rows, but it does not order the transactions.
+    ///
+    /// A plain set rather than another `tokio::sync::Mutex`, because a dump must
+    /// not *wait*: a blocking acquire closes the cycle `dump_gate` ->
+    /// `flush_lock` -> bottom gate, against a capacity dump's bottom gate ->
+    /// `dump_gate` (that attempt deadlocked and was reverted). Membership is
+    /// tested and inserted under one short `std::sync::Mutex` that is never held
+    /// across an await, and a dump that finds the pair taken skips: its rows
+    /// stay in memory, readers merge the tail, and the next round writes them.
+    pub(crate) dumps_in_flight: Mutex<std::collections::HashSet<(u64, u64)>>,
     /// The lifecycle mode (`Storage::current_storage_mode_`).
     pub(crate) mode: Mutex<StorageMode>,
 }

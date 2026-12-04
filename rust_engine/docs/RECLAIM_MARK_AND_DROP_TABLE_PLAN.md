@@ -121,11 +121,13 @@ if all_sealed || sealed.is_none() { e.index_pending_bytes.insert(index_id, 0); }
 
 `tables_with_unsealed`（`reclaim.rs:347`）走 `unsealed_table_stats`，判据不变。mark 能正常清零后，该集合自然只剩真正有变化的表。实测评测：checkpoint 轮 no-op 从 5356 降到 3618（**-32%**），但没有归零——见 1.6 的噪声讨论，mark 棘轮只是部分原因。
 
-## 1.4 不在本次范围
+## 1.4 `refresh_memindex_charge` 的过减（已修）
 
-**`refresh_memindex_charge` 的过减。** `memindex_bytes_of`（`index_build.rs:3567`）对 HNSW / 文本 / 稀疏 / 多向量用 `try_lock` / `try_read`，拿不到就贡献 0；`refresh_memindex_charge`（`:3668`）把这个 0 当新值，`now < prev` 走 `fetch_sub`（`:3681`），**永久少算**。
+`memindex_bytes_of` 对 HNSW / 文本 / 稀疏 / 多向量用 `try_lock` / `try_read`（它不能阻塞：扫描正持有这些 guard 等 `tables`）。探针拿不到锁时**曾经贡献 0**，而 0 不是"空"而是"未知"——`refresh_memindex_charge` 把它写进表的 charge 并把整个差额从 `memindex_total` 里减掉，于是一次锁竞争就让 `index_tails` **永久偏低**。
 
-影响：`reclaim plan` 里 `unsealed_bytes` 与 `row_buffer + index_tails` 仍对不上（M 实测平均差 -3856 MiB）。验证阶段读日志要按"全局 `index_tails` 偏低、不可直接与账本相加"解读，**不要当成回归**。下一轮改为 `Option<usize>` + 遇 `None` 跳过差分。
+修法：新增 `memindex_bytes_probe -> Option<usize>`，任一探针失败即 `None`；`refresh_memindex_charge` 遇 `None` **直接返回**（保留旧值），`recompute_memindex_total` 遇 `None` 保留该表上一次的 charge。`memindex_bytes_of` 保留原签名，内部是 `probe().unwrap_or(0)`，因为它的调用者要的是"没有就是 0"。
+
+测试 `a_contended_index_lock_does_not_shrink_the_memindex_total` 直接验证：占住 HNSW 图锁后 `memindex_bytes_probe` 返回 `None`，且 `memindex_bytes()` 不变（去掉修复后它从 240 掉到 0）。
 
 ## 1.5 测试
 
@@ -186,7 +188,7 @@ P2b dump ragflow_lt_00xxx.ft_xxx: transaction conflict, not retryable:
 
 `m1` 未触发只是运气（同一份代码）。**不在本部分范围。**
 
-### P2b 竞态的根因（已查清，未修）
+### P2b 竞态的根因
 
 参考版把这件事故意当作不可能：
 
@@ -208,27 +210,35 @@ case TransactionType::kDumpMemIndex: {
 
 `claim_seal` 只保证两个 dump 不取到**同一批行**，不保证两个 `DumpMemIndex` **事务**不并存。M 场景里 P2b 正在逐个 dump 35400 个索引时，回收 tick 还在 drain 同一批表，于是撞车。
 
-### 尝试过的修法与为什么放弃
+### 修法：一个不等待的"在飞"登记
 
-目标是让 `dump_index_transaction` 也取 `derived_dump_locks`，按 `(table id, index id)` 串行化同一索引的两次 dump。
+前两次尝试都失败在"用锁排队"上（见下），所以最终改的是**语义**而不是锁：
+
+`Storage::dumps_in_flight` 是一个 `(table id, index id)` 集合。`dump_index_transaction` 进入时
+`insert`，已被占用就**直接 `Ok(())` 返回**；离开时由 `DumpSlotGuard` 的 `Drop` 移除，所以提前返回或
+失败都不会让一个索引永久无法再 dump。
+
+为什么是集合而不是 `tokio::sync::Mutex`：
+
+- 集合只在**持有一个短的 `std::sync::Mutex`** 时测试并插入，从不跨 `await`，因此不参与任何锁序；
+- dump **不能等**。一等等就构成 `dump_gate → flush_lock → bottom gate` 对容量 dump 的
+  `bottom gate → dump_gate` 的环；
+- 跳过是安全的：tail 留在内存，读路径会合并它，持有者或下一轮写同样的行。
+
+实测 M/100：P2b 354 个索引全部 seal，`Failed to dump index` / `not retryable` **0 次**。
+
+### 两次失败的尝试（保留记录）
+
+目标是让 `dump_index_transaction` 取 `derived_dump_locks`，按 `(table id, index id)` 串行化：
 
 | 方案 | 结果 |
 |---|---|
 | 在 `dump_index_transaction` 里**阻塞** `lock().await` | 锁序成环：本函数是 `dump_gate → flush_lock → bottom gate`，而写入的容量 dump 是 `bottom gate → dump_gate`，checkpoint 是 `flush_lock → bottom gate` |
-| 在 `dump_index_transaction` 里 `try_lock_owned`，拿不到就跳过 | 不再成环，但 `seal_index_tail` 的 HNSW/PLAID 分支会**再次**取同一把锁（`write_hnsw_chunk` / `write_plaid_index` 自己取锁），`tokio::sync::Mutex` 不可重入 → **任务永久 park** |
-| 上一条 + 给 `seal_index_tail` 加 `gate_held`，让这两个分支走 `_locked` 变体 | 仍然挂死：`multivector_index_is_built_at_write_time`（`CREATE INDEX ... USING PLAID`）超时。说明还有未被 `_locked` 覆盖的取锁路径，或 `CREATE INDEX` 自身的 dump 与外层 guard 交互 |
+| 改 `try_lock_owned`，拿不到就跳过 | 不再成环，但 `seal_index_tail` 的 HNSW/PLAID 分支会**再次**取同一把锁（`write_hnsw_chunk` / `write_plaid_index` 自己取锁），`tokio::sync::Mutex` 不可重入 → **任务永久 park** |
+| 上一条 + 给 `seal_index_tail` 加 `gate_held`，走 `_locked` 变体 | 仍然挂死：`multivector_index_is_built_at_write_time` 超时，说明还有未被覆盖的取锁路径 |
 
-验证方式：`cargo test -p executor --lib -- multivector_index_is_built_at_write_time` 在基线 **0.07s 通过**，带改动**挂死超过 60s**，用 gdb 抓栈确认所有 tokio worker 已 park、无业务帧（典型 task 等待永不满足的锁）。已全部回退。
-
-### 下一步建议
-
-不要再用"给 `dump_index_transaction` 加锁"的思路，它与三条既有锁序互斥。两个方向：
-
-1. **从源头消除并发**：`CREATE INDEX` / import 的 dump 与后台 sweep 之间本来就有先后关系，可以在 `dump_every_table_index` 层面按**表**排他（该层已经持有表的 bottom gate），而不是按索引加第二把锁。
-2. **让冲突可重试**：参考版认为这是编程错误，所以没有重试语义；如果端口无法保证不并发，就应把 `DumpMemIndex` vs `DumpMemIndex` 从 `NoRetry` 改成 `Retry`，让调用方重跑。代价是偏离参考版的冲突矩阵（`conflict.rs` 有逐条对照表，需要显式注明这处偏离）。
-
-方向 2 更小、更诚实；方向 1 更接近参考版的"不该发生"。两者都需要先补一个能稳定复现的单测（P2b 的失败依赖时序，单元测试要人为制造两个并发 `DumpIndex`）。
-
+验证方式：该测试在基线 **0.07s 通过**，带改动**挂死超过 60s**，gdb 抓栈确认所有 tokio worker 已 park。
+教训：**同一个索引的 dump 不该用锁互斥，该用"跳过"**——锁会把不同层级的锁序缠在一起。
 
 ### 遗留
 

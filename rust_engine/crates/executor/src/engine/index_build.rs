@@ -2107,6 +2107,23 @@ impl Engine {
     /// entry. Otherwise the tail is sealed **inside** the transaction, so the
     /// chunk it writes carries this statement's ts, exactly like the
     /// reference's `DumpMemIndexTxnStore`.
+    /// Claims the right to open a `DumpMemIndex` transaction for one index.
+    ///
+    /// `None` when another dump already holds it. The claim is released when the
+    /// guard drops, so an early return or a failure cannot leave an index
+    /// permanently un-dumpable.
+    pub(crate) fn claim_dump_slot(&self, version: &DumpVersion) -> Option<DumpSlotGuard<'_>> {
+        let key = (version.table.id, version.index.id);
+        let mut inflight = self.storage.dumps_in_flight.lock().unwrap();
+        if !inflight.insert(key) {
+            return None;
+        }
+        Some(DumpSlotGuard {
+            storage: &self.storage,
+            key,
+        })
+    }
+
     pub async fn dump_index_transaction(&self, table: &str, index: &str) -> Result<()> {
         let version = self.dump_version(table, index)?;
         let table = self.qualified_table(table);
@@ -2126,6 +2143,22 @@ impl Engine {
         if self.has_staging_import(&table) {
             return Ok(());
         }
+        // **One `DumpMemIndex` per index at a time.**
+        //
+        // A second one is a `NoRetry` conflict in the matrix - the reference
+        // calls the pair `UnrecoverableError("There should be no concurrent dump
+        // txns.")` - so a background sweep that overlaps a client's `DumpIndex`
+        // fails the client's statement. The registration is a claim, not a wait:
+        // waiting would close the `dump_gate -> flush_lock -> bottom gate` cycle
+        // against a capacity dump's `bottom gate -> dump_gate`, which is why this
+        // is a set and not another mutex.
+        //
+        // A skipped dump costs nothing: the tail stays in memory, readers merge
+        // it, and the holder (or the next round) writes the same rows.
+        let _inflight = match self.claim_dump_slot(&version) {
+            Some(guard) => guard,
+            None => return Ok(()),
+        };
         // The reference skips a dump when the memory index has nothing new
         // ("skipped dumping MemIndex … since it doesn't exist"). Three states
         // count as "something new": a non-empty memory tail; a chunk file the
@@ -3584,7 +3617,31 @@ impl Engine {
     /// deliberately not counted (they are whole-column objects whose `seal`
     /// only clears `tail`, so counting them would keep the engine over the
     /// limit forever).
+    /// [`Self::memindex_bytes_of`], or `None` when an index lock is held by
+    /// someone else and the figure would be an under-count.
+    ///
+    /// The probes below are `try_lock` / `try_read` (they must not block: a scan
+    /// holds one of these guards while it waits for `tables`). A failed probe
+    /// used to contribute **0**, which is not "empty" but "unknown" - and
+    /// `refresh_memindex_charge` wrote that 0 into the table's charge and
+    /// subtracted the whole difference from the engine-wide total, so a single
+    /// contended read under-counted `index_tails` permanently.
+    pub(crate) fn memindex_bytes_probe(&self, tkey: &str) -> Option<usize> {
+        self.memindex_bytes_inner(tkey, false)
+    }
+
+    /// Bytes one table's in-memory index forms hold right now, with an
+    /// unreadable index counted as zero.
+    ///
+    /// Use [`Self::memindex_bytes_probe`] when the figure feeds a running total:
+    /// this one cannot tell "no rows" from "could not look".
     pub(crate) fn memindex_bytes_of(&self, tkey: &str) -> usize {
+        self.memindex_bytes_inner(tkey, true).unwrap_or(0)
+    }
+
+    /// `strict == false` returns `None` as soon as a probe cannot look;
+    /// `strict == true` counts it as zero.
+    fn memindex_bytes_inner(&self, tkey: &str, tolerant: bool) -> Option<usize> {
         // The `Arc`s are cloned out of `tables` before any index is locked: a
         // scan holds one of these read guards while it fetches rows, and that
         // fetch needs `tables`, so locking an index under `tables` closes the
@@ -3592,7 +3649,7 @@ impl Engine {
         let (text, sparse, mv, hnsw, charged) = {
             let tables = self.tables.lock().unwrap();
             let Some(e) = tables.get(tkey) else {
-                return 0;
+                return Some(0);
             };
             // The graphs are locked *after* `tables` is dropped: a scan holds one of
             // them while it waits for `tables` (`Engine::text_index_for`).
@@ -3661,25 +3718,35 @@ impl Engine {
             // graph's own size. Neither is complete - a `CREATE INDEX` build charges
             // nothing, and a seal shrinks the graph without the charge following - so
             // the larger is the honest figure. Adding them double counts.
-            let size = graph.try_lock().map(|g| g.mem_usage()).unwrap_or(0);
+            let size = match graph.try_lock() {
+                Ok(g) => g.mem_usage(),
+                Err(_) if tolerant => 0,
+                Err(_) => return None,
+            };
             total += charge.max(size);
         }
         for idx in text {
-            if let Ok(g) = idx.try_read() {
-                total += g.mem.mem_used();
+            match idx.try_read() {
+                Ok(g) => total += g.mem.mem_used(),
+                Err(_) if tolerant => {}
+                Err(_) => return None,
             }
         }
         for idx in sparse {
-            if let Ok(g) = idx.read() {
-                total += g.tail_bytes;
+            match idx.read() {
+                Ok(g) => total += g.tail_bytes,
+                Err(_) if tolerant => {}
+                Err(_) => return None,
             }
         }
         for idx in mv {
-            if let Ok(g) = idx.read() {
-                total += g.tail_bytes;
+            match idx.read() {
+                Ok(g) => total += g.tail_bytes,
+                Err(_) if tolerant => {}
+                Err(_) => return None,
             }
         }
-        total + charged
+        Some(total + charged)
     }
 
     /// Moves the process-wide total by `table`'s change and remembers the new
@@ -3687,7 +3754,13 @@ impl Engine {
     /// table's memory indexes.
     pub(crate) fn refresh_memindex_charge(&self, table: &str) {
         let tkey = self.table_key(table);
-        let now = self.memindex_bytes_of(&tkey);
+        // A probe that could not look returns `None`, and this must **not** fold
+        // that into the total: it used to arrive as 0, which subtracted the
+        // table's whole charge and left `index_tails` under-counted for the rest
+        // of the process. The cached charge stays until a probe can read it.
+        let Some(now) = self.memindex_bytes_probe(&tkey) else {
+            return;
+        };
         let prev = {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey).or_default();
@@ -3715,13 +3788,27 @@ impl Engine {
         let keys: Vec<String> = self.tables.lock().unwrap().keys().cloned().collect();
         let mut total = 0usize;
         for key in keys {
-            let now = self.memindex_bytes_of(&key);
-            {
-                let mut tables = self.tables.lock().unwrap();
-                if let Some(entry) = tables.get_mut(&key) {
-                    entry.memindex_bytes = now;
+            // Probe **before** taking `tables`: the probe locks it itself, and a
+            // `std::sync::Mutex` is not re-entrant.
+            //
+            // A table whose index is locked right now keeps its previous charge
+            // rather than a zero: the sweep must not read "busy" as "empty".
+            let now = match self.memindex_bytes_probe(&key) {
+                Some(now) => {
+                    let mut tables = self.tables.lock().unwrap();
+                    if let Some(entry) = tables.get_mut(&key) {
+                        entry.memindex_bytes = now;
+                    }
+                    now
                 }
-            }
+                None => self
+                    .tables
+                    .lock()
+                    .unwrap()
+                    .get(&key)
+                    .map(|e| e.memindex_bytes)
+                    .unwrap_or(0),
+            };
             total += now;
         }
         self.context
@@ -6679,5 +6766,21 @@ fn analyzer_family(name: &str) -> Option<String> {
         | Ok(analyzer::AnalyzerName::Whitespace { .. })
         | Err(_) => None,
         Ok(_) => Some(name.to_string()),
+    }
+}
+
+/// Releases a `dumps_in_flight` claim when the dump ends, however it ends.
+pub(crate) struct DumpSlotGuard<'a> {
+    storage: &'a crate::engine::state::Storage,
+    key: (u64, u64),
+}
+
+impl Drop for DumpSlotGuard<'_> {
+    fn drop(&mut self) {
+        self.storage
+            .dumps_in_flight
+            .lock()
+            .unwrap()
+            .remove(&self.key);
     }
 }

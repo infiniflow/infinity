@@ -12369,6 +12369,133 @@ mod tests {
         );
     }
 
+    /// A contended index lock must not shrink the engine-wide charge.
+    ///
+    /// `memindex_bytes_of` probes with `try_lock` because it must not block, and
+    /// a failed probe used to read as **0**. `refresh_memindex_charge` then wrote
+    /// that 0 into the table's charge and subtracted the whole difference from
+    /// `memindex_total`, so one contended read left `index_tails` under-counted
+    /// for the rest of the process - and the reclaim plan reported a figure the
+    /// per-table ledger could not explain.
+    #[tokio::test]
+    async fn a_contended_index_lock_does_not_shrink_the_memindex_total() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cl (id INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX cl_v ON cl (v) USING HNSW WITH (metric='l2');")
+            .await
+            .unwrap();
+        let key = e.table_key("cl");
+        let index_id = e.test_index_id("cl", "v", "HNSW");
+        // A graph that holds rows: the charge must be non-zero before the probe.
+        e.execute("INSERT INTO cl VALUES (1, [0.1,0.2,0.3,0.4]);")
+            .await
+            .unwrap();
+        e.refresh_memindex_charge("cl");
+        let before = e.memindex_bytes_of(&key);
+        assert!(
+            before > 0,
+            "the index holds rows, so its charge is not zero"
+        );
+        let total_before = e.memindex_bytes();
+
+        // A reader holds the graph, so `try_lock` cannot look.
+        let graphs: Vec<_> = {
+            let tables = e.tables.lock().unwrap();
+            tables[&key]
+                .hnsw_mem
+                .iter()
+                .filter(|((id, _), _)| *id == index_id)
+                .map(|(_, g)| std::sync::Arc::clone(g))
+                .collect()
+        };
+        assert!(!graphs.is_empty(), "the graph was never materialised");
+        let held = graphs[0].lock().await;
+
+        // The probe cannot look, so it reports that rather than zero...
+        assert_eq!(e.memindex_bytes_probe(&key), None);
+        // ...and the refresh leaves the total alone instead of subtracting.
+        e.refresh_memindex_charge("cl");
+        assert_eq!(
+            e.memindex_bytes(),
+            total_before,
+            "a contended probe shrank the engine-wide charge"
+        );
+        drop(held);
+
+        // With the lock free the figure is readable again.
+        assert!(e.memindex_bytes_probe(&key).is_some());
+    }
+
+    /// A second dump of one index is skipped, not failed.
+    ///
+    /// Two `DumpMemIndex` transactions on one index are a `NoRetry` conflict
+    /// (the reference calls them `UnrecoverableError`), so a background sweep
+    /// that overlaps a client's `DumpIndex` used to fail the client's statement.
+    /// The claim makes the second one return `Ok` **without sealing anything** -
+    /// which the chunk set proves: a skipped dump writes no chunk.
+    #[tokio::test]
+    async fn a_concurrent_dump_of_one_index_is_skipped_not_refused() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cs (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        // The index first, then a row: `CREATE INDEX` seals its build, so a
+        // row inserted before it leaves no tail for a dump to find.
+        e.execute("CREATE INDEX cs_i ON cs(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO cs VALUES (1,'alpha beta');")
+            .await
+            .unwrap();
+
+        let chunks = |e: &Engine| e.index_files("cs", "cs_i").len();
+        let before = chunks(&e);
+
+        let version = e.dump_version("cs", "cs_i").unwrap();
+        // Another dump holds this index.
+        let held = e.claim_dump_slot(&version).expect("the slot was free");
+
+        // It must not touch the transaction manager (no conflict) and must not
+        // seal (no chunk).
+        let second = tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            e.dump_index_transaction("cs", "cs_i"),
+        )
+        .await
+        .expect("a skipped dump must not wait");
+        assert!(
+            second.is_ok(),
+            "a concurrent dump reported an error: {second:?}"
+        );
+        assert_eq!(chunks(&e), before, "the skipped dump sealed a chunk anyway");
+        let meta = e
+            .storage
+            .catalog
+            .indexes_of_table(&e.qualified_table("cs"))
+            .unwrap()
+            .into_iter()
+            .find(|im| im.name == "cs_i")
+            .unwrap();
+        assert_eq!(
+            e.index_has_memory_tail(&e.qualified_table("cs"), &meta),
+            crate::engine::index_build::TailState::HasRows,
+            "the skipped dump must leave the tail in memory"
+        );
+
+        // Releasing the claim lets the next dump run for real.
+        drop(held);
+        assert!(e.dump_index_transaction("cs", "cs_i").await.is_ok());
+        assert!(chunks(&e) > before, "the real dump must seal a chunk");
+    }
+
     /// `DROP INDEX` takes the markers of the index it drops and leaves a
     /// sibling index's markers alone; dropping each in turn clears them all.
     #[tokio::test]

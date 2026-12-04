@@ -774,6 +774,7 @@ impl Engine {
                 flush_lock: tokio::sync::RwLock::new(()),
                 checkpoint_lock: tokio::sync::Mutex::new(()),
                 derived_dump_locks: Default::default(),
+                dumps_in_flight: Default::default(),
                 // The subsystems are built above, so the storage is writable
                 // the moment it exists: the reference's standalone/leader
                 // startup path reaches `kWritable` in `AdminToWriter` before
