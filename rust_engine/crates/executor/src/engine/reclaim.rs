@@ -265,17 +265,43 @@ impl Engine {
         // the loop only subtracts the tables it takes, so a skipped table's bytes
         // stay counted and the round keeps selecting healthy ones. That is the
         // direction to err in - it dumps more, not less.
-        let mut remaining: u64 = self.memory_usage();
+        Self::select_under_low(&stats, self.memory_usage(), low)
+    }
 
+    /// The selection loop of [`Self::choose_under_low`], over an explicit
+    /// starting figure.
+    ///
+    /// Split out so the watermark boundary can be tested directly: the engine
+    /// entry starts from `memory_usage()`, which is never zero in a live
+    /// process, so a `low == 0` case cannot arise there and a guard on it could
+    /// not be observed through the public path.
+    fn select_under_low(stats: &[TableStat], remaining: u64, low: u64) -> Vec<String> {
+        let mut remaining = remaining;
         let mut chosen = Vec::new();
         for stat in stats {
-            if remaining <= low {
+            // `low == 0` must not stop the loop. `remaining` is a `u64` and
+            // `saturating_sub` floors it at 0, so a candidate larger than what
+            // is left drives it to 0 - and `0 <= 0` would then end the round
+            // with eligible tables still unvisited, the opposite of what "fit
+            // under zero" means. The bound is only meaningful above zero.
+            if low != 0 && remaining <= low {
                 break;
             }
             remaining = remaining.saturating_sub(stat.unsealed_bytes);
-            chosen.push(stat.key);
+            chosen.push(stat.key.clone());
         }
         chosen
+    }
+
+    /// [`Self::select_under_low`] for a test that drives the loop with an
+    /// explicit starting figure.
+    #[cfg(test)]
+    pub(crate) fn select_under_low_for_test(
+        stats: &[TableStat],
+        remaining: u64,
+        low: u64,
+    ) -> Vec<String> {
+        Self::select_under_low(stats, remaining, low)
     }
 
     /// [`Self::choose_under_low`], for a test that asserts the selection directly

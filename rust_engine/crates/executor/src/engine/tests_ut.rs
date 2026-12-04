@@ -22389,6 +22389,46 @@ mod tests {
         );
     }
 
+    /// A zero watermark selects **every** eligible table, even after a single
+    /// candidate has already consumed what was left.
+    ///
+    /// `remaining` is a `u64` and `saturating_sub` floors it at 0, so one table
+    /// larger than the process figure drives it to 0. With `low == 0` the stop
+    /// condition `remaining <= low` then fired at the *second* candidate and the
+    /// rest were never visited - contradicting the documented "fit under zero
+    /// selects every eligible table". The loop is driven here with an explicit
+    /// `remaining`, because the engine entry starts from `memory_usage()` and no
+    /// live process reaches zero that way.
+    #[test]
+    fn a_zero_watermark_selects_every_eligible_table() {
+        let stats: Vec<crate::engine::reclaim::TableStat> = ["a", "b", "c"]
+            .into_iter()
+            .map(|name| crate::engine::reclaim::TableStat {
+                key: format!("default_db.{name}"),
+                unsealed_bytes: 10,
+                mapped_resident: 0,
+                mapped_extent: 0,
+                dump_failures: 0,
+                last_attempt_ts: 0,
+            })
+            .collect();
+        // 10 bytes left, a 10-byte candidate, and no bound: all three selected.
+        let chosen = crate::Engine::select_under_low_for_test(&stats, 10, 0);
+        assert_eq!(
+            chosen.len(),
+            3,
+            "every eligible table is selected: {chosen:?}"
+        );
+        // A real bound still stops the round: 10 left, a 10-byte table, then
+        // nothing left for the rest.
+        let bounded = crate::Engine::select_under_low_for_test(&stats, 10, 5);
+        assert_eq!(
+            bounded.len(),
+            1,
+            "the bound still ends the round: {bounded:?}"
+        );
+    }
+
     /// The watermark is the **unsealed segment's** end, recorded by the walk
     /// that fills the chunk gap, and it gates a writer's batch.
     ///
