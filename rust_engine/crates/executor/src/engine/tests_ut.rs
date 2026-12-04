@@ -12503,6 +12503,46 @@ mod tests {
         assert!(chunks(&e) > before, "the real dump must seal a chunk");
     }
 
+    /// A dump of one database's index must not block an unrelated index that
+    /// happens to share the same ids.
+    ///
+    /// Table ids are allocated per database and index ids per table, so the
+    /// first table and first index of `default_db` and of `db2` both produce
+    /// `(0, 1)` - keying the claim by ids would make one database's dump look
+    /// like a duplicate of the other's.
+    #[tokio::test]
+    async fn a_dump_claim_is_scoped_to_the_database() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for db in ["default_db", "db2"] {
+            e.execute(&format!("CREATE DATABASE {db};")).await.ok();
+            e.execute(&format!("CREATE TABLE {db}.t (id INT, body VARCHAR);"))
+                .await
+                .unwrap();
+        }
+        e.execute("CREATE INDEX i ON default_db.t(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX i ON db2.t(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+
+        let a = e.dump_version("default_db.t", "i").unwrap();
+        let b = e.dump_version("db2.t", "i").unwrap();
+        assert_eq!(a.table.id, b.table.id, "the tables share an id");
+        assert_eq!(a.index.id, b.index.id, "the indexes share an id");
+
+        let held = e.claim_dump_slot(&a).expect("first claim");
+        // The other database's index is a different index and must be free.
+        let other = e
+            .claim_dump_slot(&b)
+            .expect("a second database's index is not the same dump");
+        drop(other);
+        drop(held);
+    }
+
     /// A table-scoped `DROP INDEX` writes a marker the reader actually matches.
     ///
     /// The marker's ts must be the **index's** create ts (what

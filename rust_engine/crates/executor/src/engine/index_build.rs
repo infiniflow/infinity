@@ -2113,9 +2113,12 @@ impl Engine {
     /// guard drops, so an early return or a failure cannot leave an index
     /// permanently un-dumpable.
     pub(crate) fn claim_dump_slot(&self, version: &DumpVersion) -> Option<DumpSlotGuard<'_>> {
-        let key = (version.table.id, version.index.id);
+        // Keyed by the **qualified name**: table ids are per database, so an id
+        // pair shared by `default_db.t` and `db2.t` would make one database's
+        // dump block the other's.
+        let key = (version.table.name.clone(), version.index.id);
         let mut inflight = self.storage.dumps_in_flight.lock().unwrap();
-        if !inflight.insert(key) {
+        if !inflight.insert(key.clone()) {
             return None;
         }
         Some(DumpSlotGuard {
@@ -6772,7 +6775,7 @@ fn analyzer_family(name: &str) -> Option<String> {
 /// Releases a `dumps_in_flight` claim when the dump ends, however it ends.
 pub(crate) struct DumpSlotGuard<'a> {
     storage: &'a crate::engine::state::Storage,
-    key: (u64, u64),
+    key: (String, u64),
 }
 
 impl Drop for DumpSlotGuard<'_> {

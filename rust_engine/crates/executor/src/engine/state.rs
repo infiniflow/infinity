@@ -5385,8 +5385,13 @@ pub struct Storage {
     /// (measured: 260 rows became 320 documents). One table covers both: an
     /// index id names one index, so it is only ever one of the two kinds.
     pub(crate) derived_dump_locks: DerivedDumpGates,
-    /// The `(table id, index id)` pairs a `DumpMemIndex` transaction is in
-    /// flight for.
+    /// The `(qualified table name, index id)` pairs a `DumpMemIndex`
+    /// transaction is in flight for.
+    ///
+    /// The **name**, not the table id: ids are allocated per database, so the
+    /// first table of `default_db` and of `db2` share id `0`, and an id pair
+    /// would let a dump of one database's index block an unrelated index in the
+    /// other.
     ///
     /// A **second** `DumpMemIndex` on one index is a `NoRetry` conflict in the
     /// matrix (the reference calls it `UnrecoverableError("There should be no
@@ -5401,7 +5406,7 @@ pub struct Storage {
     /// tested and inserted under one short `std::sync::Mutex` that is never held
     /// across an await, and a dump that finds the pair taken skips: its rows
     /// stay in memory, readers merge the tail, and the next round writes them.
-    pub(crate) dumps_in_flight: Mutex<std::collections::HashSet<(u64, u64)>>,
+    pub(crate) dumps_in_flight: Mutex<std::collections::HashSet<(String, u64)>>,
     /// The lifecycle mode (`Storage::current_storage_mode_`).
     pub(crate) mode: Mutex<StorageMode>,
 }
