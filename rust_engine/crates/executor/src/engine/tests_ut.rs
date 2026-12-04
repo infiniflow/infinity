@@ -12329,6 +12329,53 @@ mod tests {
         );
     }
 
+    /// A drop reclaims the **name-based** full-text directory a build falls back
+    /// to when its table has no catalog record.
+    ///
+    /// The fallback directory is named from `mem_index_key(table, index_id)` =
+    /// `<table>#<index_id>`, not `<db>.<table>.<column>`, and `<table>` is the
+    /// caller's spelling - bare from a query, database-qualified from the write
+    /// paths. Both spellings must be swept, and a table whose name merely
+    /// starts the same way (`dt2`) must keep its own.
+    #[tokio::test]
+    async fn a_drop_reclaims_the_name_based_fulltext_directory() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let fulltext = dir.path().join("fulltext");
+
+        e.execute("CREATE TABLE dt (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        // The two spellings a build can produce, plus two neighbours that must
+        // survive: a longer table name and another database's same-named table.
+        let owned = [fulltext.join("dt#7"), fulltext.join("default_db.dt#9")];
+        let kept = [
+            fulltext.join("dt2#7"),
+            fulltext.join("default_db.dt2#9"),
+            fulltext.join("other_db.dt#7"),
+        ];
+        for path in owned.iter().chain(kept.iter()) {
+            std::fs::create_dir_all(path).unwrap();
+            std::fs::write(path.join("ft_0000000000000001"), b"chunk").unwrap();
+        }
+
+        e.execute("DROP TABLE dt;").await.unwrap();
+        // Deferred like the block tree: nothing is removed before the drop is
+        // covered by a checkpoint.
+        assert!(owned.iter().all(|p| p.is_dir()));
+        e.flush().await.unwrap();
+        e.cleanup().await.unwrap();
+
+        for path in &owned {
+            assert!(!path.exists(), "Cleanup left {} behind", path.display());
+        }
+        for path in &kept {
+            assert!(path.is_dir(), "Cleanup removed {}", path.display());
+        }
+    }
+
     /// Cleanup leaves a dropped table's files alone while an older transaction
     /// is still open.
     ///

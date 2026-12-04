@@ -8956,30 +8956,32 @@ impl Engine {
                 storage::chunk_store::remove_tree(&manifests);
             }
         };
-        // A full-text index **built after its table was dropped** falls back to
-        // the name-based `fulltext/<db>.<table>.<column>` directory, because
-        // `fulltext_index_root_of` answers `None` once the catalog record is
-        // gone. Those files belong to the dropped table and nothing else
-        // removes them, so the sweep takes every directory whose name is
-        // `<db>.<table>.<column>` for this table.
+        // A full-text index **built while its table had no catalog record**
+        // falls back to the name-based directory `fulltext/<key>`, where `key`
+        // is `mem_index_key(table, index_id)` = `<table>#<index_id>`
+        // (`fulltext_index_root_of` answers `None` once the record is gone).
+        // `<table>` is whatever spelling the caller passed - bare for a query,
+        // database-qualified for the write paths that call `qualified_table`
+        // first - so both `<db>.<table>#` and `<table>#` name this table's
+        // directories. Those files belong to the dropped table and nothing else
+        // removes them.
+        //
+        // Both prefixes are anchored at the start of the name, so `t#1` and
+        // `db2.t#1` are not taken by `db.t`'s sweep, and a table merely dropped
+        // inside its own reclamation horizon keeps its files.
         let remove_named_fulltext = |db_name: &str, table: &str| {
             let fulltext = self.dir.join("fulltext");
             let Ok(entries) = std::fs::read_dir(&fulltext) else {
                 return;
             };
-            // The directory is `<db>.<table>.<column>` (`statements.rs`'s
-            // fallback in `fulltext_index_root_of` builds it from the key
-            // `key.replace('/', "_")`). Matching only `.<table>.` let
-            // `db2.t`'s sweep delete `default_db.t`'s directory - and that
-            // other table may merely be dropped, still inside its own
-            // reclamation horizon with its files needed by a reopen.
-            let prefix = format!("{db_name}.{table}.");
+            let qualified = format!("{db_name}.{table}#");
+            let bare = format!("{table}#");
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let Some(name) = name.to_str() else {
                     continue;
                 };
-                if !name.starts_with(&prefix) {
+                if !name.starts_with(&qualified) && !name.starts_with(&bare) {
                     continue;
                 }
                 storage::chunk_store::remove_tree(entry.path().to_string_lossy().as_ref());
