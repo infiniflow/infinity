@@ -2531,17 +2531,31 @@ impl Catalog {
         if indexes.len() == before {
             return Ok(false);
         }
-        if let (Some(im), Some((db_id, table_id, create_ts))) =
-            (dropped, self.table_record_cached(table)?)
+        if let (Some(im), Some((db_id, table_id, _))) = (dropped, self.table_record_cached(table)?)
         {
-            let key = crate::layout::dropped_index_key(
+            // The marker's timestamp is the **index's** create ts, not the
+            // table's: readers match `drop|idx|…` against
+            // `crate::layout::index_record`, which returns the ts from the
+            // index's own `catalog|idx|…` key. Using the table's here wrote a
+            // marker no reader would ever match, so the index looked present
+            // and its chunk directory was never reclaimed.
+            let index_ts = crate::layout::index_record(
+                self.store.as_ref(),
                 &db_id.to_string(),
                 &table_id.to_string(),
                 &im.name,
-                create_ts,
-                &im.id.to_string(),
-            );
-            self.stage(&[(key.into_bytes(), Some(Self::drop_marker_value()))])?;
+            )?
+            .map(|(_, ts)| ts);
+            if let Some(index_ts) = index_ts {
+                let key = crate::layout::dropped_index_key(
+                    &db_id.to_string(),
+                    &table_id.to_string(),
+                    &im.name,
+                    index_ts,
+                    &im.id.to_string(),
+                );
+                self.stage(&[(key.into_bytes(), Some(Self::drop_marker_value()))])?;
+            }
         }
         self.rewrite_catalog(&self.databases()?, &self.tables()?, &indexes)?;
         Ok(true)

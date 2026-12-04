@@ -12503,6 +12503,75 @@ mod tests {
         assert!(chunks(&e) > before, "the real dump must seal a chunk");
     }
 
+    /// A table-scoped `DROP INDEX` writes a marker the reader actually matches.
+    ///
+    /// The marker's ts must be the **index's** create ts (what
+    /// `layout::index_record` returns), not the table's. With the table's ts
+    /// the marker is never matched, the index still looks present, and its
+    /// chunk directory is never reclaimed - a leak that only shows after the
+    /// table and the index were created at different timestamps.
+    #[tokio::test]
+    async fn a_dropped_index_marker_uses_the_index_create_ts() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mk (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        // A later statement advances the clock, so the index's create ts is not
+        // the table's.
+        e.execute("CREATE TABLE mk2 (id INT);").await.unwrap();
+        e.execute("CREATE INDEX mk_i ON mk(body) USING FULLTEXT;")
+            .await
+            .unwrap();
+
+        let table = e.qualified_table("mk");
+        let (db_id, table_id, table_ts) = e
+            .storage
+            .catalog
+            .table_record_cached(&table)
+            .unwrap()
+            .unwrap();
+        let (index_id, index_ts) = catalog::layout::index_record(
+            e.storage.catalog.store().as_ref(),
+            &db_id.to_string(),
+            &table_id.to_string(),
+            "mk_i",
+        )
+        .unwrap()
+        .expect("the index record");
+        assert_ne!(
+            table_ts, index_ts,
+            "the case needs differing timestamps: table={table_ts} index={index_ts}"
+        );
+
+        // The table-scoped drop is what `ALTER TABLE … DROP COLUMN` reaches
+        // (`DROP INDEX` goes through `drop_index`, which already uses the
+        // index's ts).
+        assert!(e.storage.catalog.drop_index_on(&table, "mk_i").unwrap());
+        let expected = catalog::layout::dropped_index_key(
+            &db_id.to_string(),
+            &table_id.to_string(),
+            "mk_i",
+            index_ts,
+            &index_id.to_string(),
+        );
+        let keys: Vec<String> = e
+            .storage
+            .catalog
+            .store()
+            .scan_prefix(b"drop|idx|")
+            .unwrap()
+            .into_iter()
+            .map(|(k, _)| String::from_utf8_lossy(&k).to_string())
+            .collect();
+        assert!(
+            keys.contains(&expected),
+            "no marker matches the index record; wrote {keys:?}, wanted {expected}"
+        );
+    }
+
     /// A drop that no checkpoint covers keeps its files.
     ///
     /// `Cleanup`'s bound is `min(oldest_txn_begin_ts, last_checkpoint_ts)`, and
