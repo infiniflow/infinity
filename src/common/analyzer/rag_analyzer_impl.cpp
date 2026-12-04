@@ -969,14 +969,19 @@ std::string RAGAnalyzer::StrQ2B(const std::string &input) {
         unsigned char c = input[i];
 
         uint32_t codepoint = 0;
+        // A truncated sequence at the end of the input must not read past it.
+        // `input[i + 1]` at i + 1 == size() is the string's NUL and legal, but
+        // the three-byte branch would touch input[i + 2] one past that, which
+        // is out of bounds (found by test_truncated_utf8_tail_does_not_crash).
+        // Both checks fall through to the byte-for-byte copy below.
         if (c < 0x80) {
             codepoint = c;
             i += 1;
-        } else if ((c & 0xE0) == 0xC0) {
+        } else if ((c & 0xE0) == 0xC0 && i + 1 < input.size()) {
             codepoint = (c & 0x1F) << 6;
             codepoint |= (input[i + 1] & 0x3F);
             i += 2;
-        } else if ((c & 0xF0) == 0xE0) {
+        } else if ((c & 0xF0) == 0xE0 && i + 2 < input.size()) {
             codepoint = (c & 0x0F) << 12;
             codepoint |= (input[i + 1] & 0x3F) << 6;
             codepoint |= (input[i + 2] & 0x3F);
