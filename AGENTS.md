@@ -78,6 +78,8 @@ The `ymake` wrapper does all of this (see §3.2). The raw commands it runs, for
 reference:
 
 ```bash
+# $HOME is mounted at the same path, so a checkout under it is visible inside
+# the container at $PWD. A checkout elsewhere needs `-v "$PWD:$PWD"` as well.
 docker run -d --privileged --name infinity_build_x64_v3 \
     -v $HOME:$HOME -v /boot:/boot -v /var/infinity:/var/infinity \
     --network host infiniflow/infinity-x64-x64-v3-builder:latest
@@ -106,27 +108,36 @@ commands. Without them the vcpkg ports fail to compile.
 
 ### 3.2 `ymake` — the build shortcut
 
-Run it **from anywhere inside this checkout** (its root or any directory below);
-it locates the root with `git rev-parse --show-toplevel` and stops with an error
-if the current directory is not an Infinity checkout.
+The wrapper is `scripts/ymake.sh` in this repository — there is nothing to
+install:
 
 ```bash
-ymake                      # start (or restart) the builder container and stop
-ymake d                    # Debug: configure on first use, then build everything
-ymake d infinity           # Debug: build just the `infinity` target
-ymake d test_main          # Debug: build the unit-test binary
-ymake rd infinity test_main
-ymake r all
+scripts/ymake.sh d            # or symlink it as `ymake` somewhere on PATH
+```
+
+Run it **from anywhere inside this checkout** (its root or any directory below);
+it locates the root with `git rev-parse --show-toplevel` and stops with an error
+if the current directory is not an Infinity checkout. Its container mounts the
+checkout at the same path, so a checkout outside `$HOME` works too.
+
+```bash
+scripts/ymake.sh              # start (or restart) the builder container and stop
+scripts/ymake.sh d            # Debug: configure on first use, then build everything
+scripts/ymake.sh d infinity   # Debug: build just the `infinity` target
+scripts/ymake.sh d test_main  # Debug: build the unit-test binary
+scripts/ymake.sh rd infinity test_main
+scripts/ymake.sh r all
 ```
 
 - **Modes**: `d` = Debug, `rd` = RelWithDebInfo, `r` = Release. These map to the
   `cmake-build-*` directory names and are created inside the checkout.
 - **Targets**: any cmake target (`infinity`, `test_main`, a benchmark, …), plus
-  the pseudo-targets `init` (wipe and reconfigure — implicit when the build
-  directory has no `CMakeCache.txt`), `all`, `cpack`, `sdk`.
-- `init` wipes the build directory, so it costs a full rebuild of Infinity.
-  Reconfiguring without wiping is `ymake d init` on a directory you want redone,
-  or just `cmake` by hand inside the container.
+  the pseudo-targets `all`, `cpack`, `sdk` and `init`.
+- `init` wipes the build directory and reconfigures, so it costs a full rebuild
+  of Infinity. It is applied implicitly when the build directory has no
+  `CMakeCache.txt`. To reconfigure **without** wiping, run `cmake` by hand
+  inside the container with the same arguments (see §3.1), or delete only the
+  cached entries you want recomputed.
 - A configure on a fresh container resolves every vcpkg port from the image's
   binary cache; there is no compile step. If it starts building ports, the
   triplet or the cache mount is wrong — see §3.1.
@@ -140,7 +151,7 @@ with an empty cache and would gain nothing.
 Not supported for development. It requires, by hand, a Clang 20 toolchain, the
 same vcpkg triplet, the sysroot (`/x86_64-linux-gnu/x86_64-linux-gnu/sysroot/`)
 and the `libstdc++.modules.json` copied into place. Expect `cmake` to fail at
-`project()` while `vcpkg install` rebuilds every port. Use `ymake`.
+`project()` while `vcpkg install` rebuilds every port. Use `scripts/ymake.sh`.
 
 ### Rust Engine (rust_engine/)
 **`sccache` is required.** Every Rust workspace here (`rust_engine/`,
@@ -216,7 +227,7 @@ Do not place start/stop scripts in `.scratch/` — they are one-shot and nobody
 else can reproduce them. Only the run's *output* belongs there.
 
 ### Unit Tests (C++)
-- **Build**: `ymake d test_main` (see §3.2; the build happens inside the
+- **Build**: `scripts/ymake.sh d test_main` (see §3.2; the build happens inside the
   builder container, so the binary appears at `cmake-build-debug/src/test_main`
   in the checkout).
 - **Run**: `./cmake-build-debug/src/test_main`
