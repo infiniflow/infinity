@@ -917,6 +917,10 @@ func TestCondition(t *testing.T) {
 // argument. ParsedExprToString prints the broken tree back as the original
 // text, so the round-trip tests above cannot see it: the argument list itself
 // has to be checked.
+//
+// The last three rows pin the edges of the fix: the double-quote branch (丢 is
+// U+4E22, its low byte is the double-quote byte) and a value that ends with an
+// escaped quote, where the closing quote follows the pair directly.
 func TestParseExprInKeepsArgumentsWhoseRunesEndInAQuoteByte(t *testing.T) {
 	tests := []struct {
 		name     string
@@ -927,6 +931,9 @@ func TestParseExprInKeepsArgumentsWhoseRunesEndInAQuoteByte(t *testing.T) {
 		{"cjk in the middle", "name IN ('a', '性', 'b')", []string{"a", "性", "b"}},
 		{"not in", "name NOT IN ('氧', 'b')", []string{"氧", "b"}},
 		{"ascii unchanged", "name IN ('a', 'b')", []string{"a", "b"}},
+		{"double-quoted", `name IN ("丢.pdf_para_1", "丢.pdf_para_2")`, []string{"丢.pdf_para_1", "丢.pdf_para_2"}},
+		{"value ends with a quote", `name IN ('a''', 'b')`, []string{"a'", "b"}},
+		{"value ends with a quote, last", `name IN ('b', 'a''')`, []string{"b", "a'"}},
 	}
 
 	for _, tt := range tests {
@@ -990,5 +997,32 @@ func TestParseExprStringLiteralKeepsEscapedQuote(t *testing.T) {
 	fn := reParsed.Type.FunctionExpr
 	if fn == nil || len(fn.Arguments) != 2 || *fn.Arguments[1].Type.ConstantExpr.StrValue != "(?i)it's a match" {
 		t.Fatalf("RegexFilter with an escaped quote parsed to %s", infinity.ParsedExprToString(reParsed))
+	}
+}
+
+// TestParseExprLoneQuoteIsAnError checks that a lone quote character is
+// rejected as an ordinary parse error instead of panicking. parseConstant
+// strips both ends off anything that starts and ends with a quote, so
+// `name = '` used to slice out of range and take the caller down; the
+// len(expr) >= 2 guard exists for this case and nothing else asserted it.
+func TestParseExprLoneQuoteIsAnError(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		expr string
+	}{
+		{"single quote", "name = '"},
+		{"double quote", `name = "`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("ParseExpr(%q) panicked: %v", tt.expr, r)
+				}
+			}()
+			parsed, err := infinity.ParseExpr(tt.expr)
+			if err == nil {
+				t.Fatalf("ParseExpr(%q) = %s, want an error", tt.expr, infinity.ParsedExprToString(parsed))
+			}
+		})
 	}
 }

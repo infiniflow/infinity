@@ -831,17 +831,22 @@ func parseConstant(expr string) (*thriftapi.ConstantExpr, error) {
 	return nil, fmt.Errorf("unable to parse constant: %s", expr)
 }
 
-// splitByOperator splits an expression by an operator, respecting parentheses and string literals
 // unescapeStringLiteral returns the text of a quoted literal with the doubled
 // quote characters folded back into one. QuoteStringLiteral escapes a quote by
 // doubling it and splitByOperator steps over the pair, but parseConstant used to
 // hand the pair on untouched, so a value with a quote in it never compared
 // equal to anything.
+//
+// quoted must be a complete literal: at least two characters long and opened
+// and closed by the same quote character. Both ends are sliced off unchecked,
+// so an empty string or a lone quote would panic; parseConstant checks for
+// that before calling.
 func unescapeStringLiteral(quoted string) string {
 	pair := string([]byte{quoted[0], quoted[0]})
 	return strings.ReplaceAll(quoted[1:len(quoted)-1], pair, string(quoted[0]))
 }
 
+// splitByOperator splits an expression by an operator, respecting parentheses and string literals
 func splitByOperator(expr, op string) (*Expression, *Expression, bool) {
 	expr = strings.TrimSpace(expr)
 	opLen := len(op)
