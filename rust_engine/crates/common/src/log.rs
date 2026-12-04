@@ -176,7 +176,29 @@ macro_rules! int_field {
         }
     )*};
 }
-int_field!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize, f32, f64);
+int_field!(u8, u16, u32, u64, usize, i8, i16, i32, i64, isize);
+
+/// A float field, as **valid JSON**.
+///
+/// `f64::NAN` and the infinities have no JSON spelling; `Display` writes
+/// `NaN`/`inf`, which is not a number a JSON parser accepts, so one such field
+/// made the whole record unreadable. They are emitted as `null`, the value JSON
+/// uses for "no number here". A finite value keeps the shortest round-tripping
+/// digits.
+macro_rules! float_field {
+    ($($t:ty),*) => {$(
+        impl<'a> IntoFieldValue<'a> for $t {
+            fn into_field_value(self) -> FieldValue<'a> {
+                if self.is_finite() {
+                    FieldValue::number(self)
+                } else {
+                    FieldValue::raw("null")
+                }
+            }
+        }
+    )*};
+}
+float_field!(f32, f64);
 
 impl<'a> IntoFieldValue<'a> for bool {
     fn into_field_value(self) -> FieldValue<'a> {
@@ -688,7 +710,15 @@ impl RotatingFile {
             let target = rotated_name(&self.path, index);
             // A missing older file is normal on the first rotations; an
             // existing target is replaced, which `rename` does on Unix.
-            let _ = std::fs::rename(&source, &target);
+            //
+            // **A failed rename of the live file aborts the rotation.** The
+            // `File::create` below truncates, so carrying on would delete the
+            // records this rename was meant to move aside.
+            if index == 1 {
+                std::fs::rename(&source, &target)?;
+            } else {
+                let _ = std::fs::rename(&source, &target);
+            }
         }
         self.file = File::create(&self.path)?;
         self.size = 0;
@@ -738,6 +768,58 @@ mod tests {
         assert!(Level::Warning < Level::Error);
         assert!(Level::Error < Level::Critical);
         assert_eq!(Level::Warning.as_str(), "warning");
+    }
+
+    /// A non-finite float has no JSON spelling and must not break the record.
+    ///
+    /// `f64::NAN` formats as `NaN` and the infinities as `inf`/`-inf`; a JSON
+    /// parser rejects all three, so one such field used to make the whole log
+    /// line unreadable.
+    #[test]
+    fn a_nonfinite_float_field_is_null() {
+        assert_eq!(f64::NAN.into_field_value().text, "null");
+        assert_eq!(f64::INFINITY.into_field_value().text, "null");
+        assert_eq!(f32::NEG_INFINITY.into_field_value().text, "null");
+        // A finite value keeps its digits.
+        assert_eq!(1.5f64.into_field_value().text, "1.5");
+    }
+
+    /// A rotation that cannot move the live file must not truncate it.
+    ///
+    /// `rotate` renames `infinity.log` to `infinity.1.log` and then creates the
+    /// live file anew - which truncates. Ignoring a failed rename therefore
+    /// deleted the very records the rotation was moving aside.
+    #[test]
+    fn a_failed_live_rename_keeps_the_log() {
+        let dir = std::env::temp_dir().join(format!("inflog-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("infinity.log");
+        std::fs::write(&path, b"the only record\n").unwrap();
+        // `infinity.1.log` exists as a **directory**, so the rename fails.
+        std::fs::create_dir(dir.join("infinity.1.log")).unwrap();
+
+        let settings = FileSettings {
+            path: path.clone(),
+            max_size: 1024,
+            // One slot: `infinity.1.log` is the final target, so the loop never
+            // moves it aside and the rename below is the one that must fail.
+            rotate_count: 1,
+        };
+        let mut writer = RotatingFile::open(&settings).unwrap();
+        assert!(writer.size > 0, "the existing record was measured");
+        // Past the limit, so this write rotates first.
+        let err = writer.write_record(&vec![b'x'; 2048]);
+        assert!(
+            err.is_err(),
+            "the rotation should have reported the failure"
+        );
+        let kept = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            kept.contains("the only record"),
+            "the live log was truncated: {kept:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
