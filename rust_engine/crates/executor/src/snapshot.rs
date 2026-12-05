@@ -838,8 +838,9 @@ impl Engine {
             }
             let kind = json_str(base, "index_type");
             // The record carries the options too (analyzer, metric,
-            // cardinality, ...); without them the index came back with its
-            // kind's defaults.
+            // cardinality, ...): pass the ones reopening a directory reads
+            // back from it. Passing none gave every index its kind's
+            // defaults.
             let options = value_format::index_def_from_json(base)
                 .map(|def| catalog::layout::index_options_of(&def))
                 .unwrap_or_default();

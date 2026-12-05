@@ -141,10 +141,59 @@ async fn a_restored_index_keeps_its_options() {
 // `families`, rows 2 and 3 `maison` and `maisons`. So in each case the two
 // indexes of the column answer one of the queries with different rows.
 
+/// What `t` answers.
+#[derive(Debug)]
+struct Answers {
+    /// Each `MATCH TEXT` query's `(id, score)` rows.
+    hits: Vec<Vec<(i64, f64)>>,
+    /// The ids each `regex()` pattern keeps.
+    kept: Vec<Vec<i64>>,
+}
+
+async fn answers(
+    engine: &Engine,
+    queries: &[(&str, &str, Vec<i64>)],
+    patterns: &[(&str, Vec<i64>)],
+) -> Answers {
+    let mut hits = Vec::new();
+    for (target, query, _) in queries {
+        hits.push(search(engine, target, query).await);
+    }
+    let mut kept = Vec::new();
+    for (pattern, _) in patterns {
+        let sql = format!("SELECT id FROM t WHERE regex(doc, '{pattern}');");
+        match &engine.execute(&sql).await.unwrap()[0] {
+            QueryResult::Rows { rows, .. } => {
+                let mut ids: Vec<i64> = rows
+                    .iter()
+                    .map(|row| row[0].to_slt_string().parse().unwrap())
+                    .collect();
+                ids.sort_unstable();
+                kept.push(ids);
+            }
+            other => panic!("{sql}: expected rows, got {other:?}"),
+        }
+    }
+    Answers { hits, kept }
+}
+
+fn assert_same_answers(got: &Answers, want: &Answers, what: &str) {
+    let same = got.hits.len() == want.hits.len()
+        && got
+            .hits
+            .iter()
+            .zip(&want.hits)
+            .all(|(a, b)| same_hits(a, b))
+        && got.kept == want.kept;
+    assert!(same, "{what}: {got:?} vs {want:?}");
+}
+
 #[tokio::test]
 async fn each_fulltext_index_of_a_column_answers_after_a_restore_as_before() {
+    let patterns = [("amil", vec![1]), ("aison", vec![2, 3])];
     // Rows written before the indexes are created, and after; and a
-    // sparse-gram index whose name sorts before the regular one's.
+    // sparse-gram index whose name sorts before the regular one's. `doc`
+    // alone reads the index a plain `MATCH` resolves to.
     for (setup, queries) in [
         (
             [ROWS, FRENCH_ON_DOC, ENGLISH_ON_DOC],
@@ -152,6 +201,7 @@ async fn each_fulltext_index_of_a_column_answers_after_a_restore_as_before() {
                 ("doc@ft_a", "(famil)", vec![1]),
                 ("doc@ft_b", "(famili)", vec![1]),
                 ("doc@ft_b", "(famil)", vec![]),
+                ("doc", "(famil)", vec![1]),
             ],
         ),
         (
@@ -160,6 +210,7 @@ async fn each_fulltext_index_of_a_column_answers_after_a_restore_as_before() {
                 ("doc@ft_a", "(famil)", vec![1]),
                 ("doc@ft_b", "(famili)", vec![1]),
                 ("doc@ft_b", "(famil)", vec![]),
+                ("doc", "(famil)", vec![1]),
             ],
         ),
         (
@@ -168,6 +219,7 @@ async fn each_fulltext_index_of_a_column_answers_after_a_restore_as_before() {
                 ("doc@ft_b", "(famil)", vec![]),
                 ("doc@ft_s", "(famil)", vec![1]),
                 ("doc@ft_s", "(maison)", vec![2, 3]),
+                ("doc", "(famili)", vec![1]),
             ],
         ),
         (
@@ -176,36 +228,42 @@ async fn each_fulltext_index_of_a_column_answers_after_a_restore_as_before() {
                 ("doc@ft_b", "(famil)", vec![]),
                 ("doc@ft_0", "(famil)", vec![1]),
                 ("doc@ft_0", "(maison)", vec![2, 3]),
+                ("doc", "(famili)", vec![1]),
             ],
         ),
     ] {
         let dir = scratch_dir().await;
-        let mut before = Vec::new();
-        {
+        let before = {
             let engine = open(&dir).await;
             run(&engine, &[CREATE_TABLE]).await;
             run(&engine, &setup).await;
-            for (target, query, want) in &queries {
-                let hits = search(&engine, target, query).await;
-                assert_eq!(sorted_ids(&hits), *want, "{setup:?}: {target} {query}");
-                before.push(hits);
+            let before = answers(&engine, &queries, &patterns).await;
+            for ((target, query, want), hits) in queries.iter().zip(&before.hits) {
+                assert_eq!(sorted_ids(hits), *want, "{setup:?}: {target} {query}");
+            }
+            for ((pattern, want), kept) in patterns.iter().zip(&before.kept) {
+                assert_eq!(kept, want, "{setup:?}: regex(doc, '{pattern}')");
             }
             snapshot_drop_restore(&engine).await;
-            for ((target, query, _), before) in queries.iter().zip(&before) {
-                let after = search(&engine, target, query).await;
-                assert!(
-                    same_hits(&after, before),
-                    "{setup:?}: {target} {query} after the restore: {after:?} vs {before:?}"
-                );
-            }
+            let after = answers(&engine, &queries, &patterns).await;
+            assert_same_answers(&after, &before, &format!("{setup:?}: after the restore"));
+            before
+        };
+        // The first restart replays the restore from the WAL; the second one,
+        // after a checkpoint, reopens the restored table from its catalog
+        // records.
+        {
+            let engine = open(&dir).await;
+            let after = answers(&engine, &queries, &patterns).await;
+            assert_same_answers(&after, &before, &format!("{setup:?}: after a restart"));
+            run(&engine, &["FLUSH DATA;"]).await;
         }
         let engine = open(&dir).await;
-        for ((target, query, _), before) in queries.iter().zip(&before) {
-            let after = search(&engine, target, query).await;
-            assert!(
-                same_hits(&after, before),
-                "{setup:?}: {target} {query} after a restart: {after:?} vs {before:?}"
-            );
-        }
+        let after = answers(&engine, &queries, &patterns).await;
+        assert_same_answers(
+            &after,
+            &before,
+            &format!("{setup:?}: after a checkpoint and a restart"),
+        );
     }
 }
