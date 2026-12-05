@@ -445,7 +445,22 @@ impl PlaidIndex {
                 "PlaidIndex::Train: embedding buffer too short".into(),
             ));
         }
-        let max_sample_size = centroids_num as u64 * 256;
+        // `256 * K` vectors per anchor is the K-means convention, which PLAID
+        // inherits. ColBERT-SaR's objective is quadratic in the sample - three
+        // `batch x batch x dim` products per batch - and the paper only asks for
+        // "a sample of the document token embeddings", so the bound is a knob
+        // here: 32 vectors an anchor train the same coarse anchor matrix for an
+        // eighth of the arithmetic, and `INF_SAR_SAMPLES_PER_ANCHOR` exists to
+        // measure that trade instead of asserting it.
+        let per_anchor = if self.colbertsar_mode {
+            std::env::var("INF_SAR_SAMPLES_PER_ANCHOR")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(256)
+        } else {
+            256
+        };
+        let max_sample_size = (centroids_num as u64) * per_anchor;
         // The reference only warns when the corpus is below this bound;
         // training still proceeds (with reduced quality).
         let _ = self.expect_least_training_data_num();
