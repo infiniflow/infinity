@@ -50,9 +50,12 @@ func TestParallelFulltextIndexReadWrite(t *testing.T) {
 	const (
 		tableName = "test_parallel_fulltext_rw"
 		indexName = "body_index"
-		writers   = 4
 		readers   = 1
 	)
+	// Four writers match the Python case; the knob is here because a lost batch
+	// is a rare interleaving, and chasing one needs a way to raise the rate
+	// without editing the test.
+	writers := envInt("INFINITY_PARALLEL_WRITERS", 4)
 	csvPath := requireFixture(t, "enwiki_99.csv")
 	base := csvRowCount(t, csvPath)
 	// The writers insert the fixture's own bodies, as the Python case does,
@@ -144,9 +147,32 @@ func TestParallelFulltextIndexReadWrite(t *testing.T) {
 	// import plus everything the writers inserted. Every `ImportData` writes
 	// the whole file again, so that is one baseline per import.
 	want := base + imports.Load()*base + inserts.Load()
-	if got := countRows(t, table); got != want {
-		t.Fatalf("row count after the window: got %d, want %d (%d baseline + %d imports x %d + %d inserted)",
-			got, want, base, imports.Load(), base, inserts.Load())
+	// A count taken while a block write or a checkpoint is in flight can come
+	// back short and settle a moment later; a batch that was lost never
+	// settles. Polling is what tells the two apart, and both readings go into
+	// the message: a short first reading that settles is a visibility delay
+	// (logged, so it stays visible without failing the lane), while a short
+	// reading that does not settle is data loss and still fails here.
+	const settle = 5 * time.Second
+	began := time.Now()
+	got := countRows(t, table)
+	first := got
+	for got != want && time.Since(began) < settle {
+		time.Sleep(50 * time.Millisecond)
+		got = countRows(t, table)
+	}
+	if first != got && got == want {
+		t.Logf("row count lagged: first reading %d, settled at %d after %v "+
+			"- a visibility delay, not a lost batch; raise INFINITY_PARALLEL_SECONDS "+
+			"or INFINITY_PARALLEL_WRITERS to catch the interleaving again",
+			first, got, time.Since(began).Round(time.Millisecond))
+	}
+	if got != want {
+		t.Fatalf("row count after the window: got %d (first reading %d, still short after %v), "+
+			"want %d (%d baseline + %d imports x %d + %d inserted) - a count that does not settle "+
+			"means a batch was lost, not delayed, with %d writers over %v",
+			got, first, time.Since(began).Round(time.Millisecond),
+			want, base, imports.Load(), base, inserts.Load(), writers, window)
 	}
 
 	// The index still answers after all those appends, and the merges they

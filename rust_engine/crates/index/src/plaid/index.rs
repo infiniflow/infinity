@@ -24,6 +24,8 @@
 //! loaded through `LoadFromPtr`; this port always owns the data (the executor's
 //! chunk loader decodes owned buffers, and mmap is an exempt primitive).
 
+use std::simd::f32x8;
+use std::simd::num::SimdFloat;
 use std::sync::Arc;
 
 use common::{Error, Result};
@@ -443,7 +445,22 @@ impl PlaidIndex {
                 "PlaidIndex::Train: embedding buffer too short".into(),
             ));
         }
-        let max_sample_size = centroids_num as u64 * 256;
+        // `256 * K` vectors per anchor is the K-means convention, which PLAID
+        // inherits. ColBERT-SaR's objective is quadratic in the sample - three
+        // `batch x batch x dim` products per batch - and the paper only asks for
+        // "a sample of the document token embeddings", so the bound is a knob
+        // here: 32 vectors an anchor train the same coarse anchor matrix for an
+        // eighth of the arithmetic, and `INF_SAR_SAMPLES_PER_ANCHOR` exists to
+        // measure that trade instead of asserting it.
+        let per_anchor = if self.colbertsar_mode {
+            std::env::var("INF_SAR_SAMPLES_PER_ANCHOR")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .unwrap_or(256)
+        } else {
+            256
+        };
+        let max_sample_size = (centroids_num as u64) * per_anchor;
         // The reference only warns when the corpus is below this bound;
         // training still proceeds (with reduced quality).
         let _ = self.expect_least_training_data_num();
@@ -465,6 +482,13 @@ impl PlaidIndex {
         };
 
         if self.colbertsar_mode {
+            // The reference's `batch = 2048, epochs = 50` costs
+            // `2 * N * batch * dim` per epoch once the two Gram matrices are the
+            // one residual Gram (§`train_query_aware_centroids`): 69 G MAC per
+            // epoch on a 262 k-vector sample, 3.4 T MAC over 50 epochs. Kept as
+            // the reference has it - the batch is the paper's in-batch pseudo
+            // query set, so shrinking it changes what the objective sees, not
+            // just how long it takes.
             self.train_query_aware_centroids(
                 centroids_num,
                 &training,
@@ -613,6 +637,17 @@ impl PlaidIndex {
     }
 
     /// C++: `PlaidIndex::TrainQueryAwareCentroids` (ColBERTSaR mode).
+    ///
+    /// Every batch row contributes two similarities - to the centroid its row was
+    /// assigned (`qc`) and to the exact row (`qd`) - so one batch costs three
+    /// `batch x batch x dim` products: the two Gram matrices and the gradient.
+    /// The reference takes the two Gram matrices from
+    /// `matrixA_multiply_transpose_matrixB_output_to_C`; this port ran all three
+    /// as scalar double loops, which at the measured scalar rate (2.2 G MAC/s) is
+    /// 0.73 s per batch - 93 s per epoch, 78 minutes for the 50 epochs a build
+    /// asks for, against the 30 s plain k-means spends on the same corpus. The
+    /// kernels below are those products through [`crate::simd::ip`], split over
+    /// batch rows across threads the way `kmeans_l2` splits its own.
     #[allow(clippy::too_many_arguments)]
     fn train_query_aware_centroids(
         &mut self,
@@ -652,8 +687,28 @@ impl PlaidIndex {
         }
         self.compute_centroid_norms();
 
+        let threads = std::env::var("INF_KMEANS_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            });
+        let batch_size = batch_size.max(1) as usize;
+        // Working copies: the kernels read plain slices instead of going through
+        // `MappedSlice` per element, and one batch's buffers are reused by every
+        // batch instead of being allocated 128 times per epoch.
+        let mut centroids = self.centroids_data.to_vec();
+        let mut batch_buf = vec![0f32; batch_size * dim];
+        let mut residual = vec![0f32; batch_size * dim];
+        let mut diff = vec![0f32; batch_size * batch_size];
+        let mut diff_t = vec![0f32; batch_size * batch_size];
+        let mut assignments = vec![0u32; batch_size];
+        let mut grad = vec![0f32; k * dim];
+        let mut per_thread: Vec<Vec<f32>> = vec![vec![0f32; k * dim]; threads];
         let mut indices: Vec<usize> = (0..embedding_num).collect();
-        let batch_size = batch_size.max(1);
+
         for _ in 0..n_epochs {
             // Fisher-Yates shuffle with the same deterministic RNG.
             for i in (1..embedding_num).rev() {
@@ -663,53 +718,90 @@ impl PlaidIndex {
                 let j = (rng % (i as u64 + 1)) as usize;
                 indices.swap(i, j);
             }
-            let mut grad = vec![0f32; k * dim];
-            for offset in (0..embedding_num).step_by(batch_size as usize) {
-                let cur = (batch_size as usize).min(embedding_num - offset);
-                grad.fill(0.0);
-                let batch: Vec<&[f32]> = (0..cur)
-                    .map(|j| {
-                        let at = indices[offset + j] * dim;
-                        &embedding_data[at..at + dim]
-                    })
-                    .collect();
-                // sims[j, k] = batch[j] · centroid[k]
-                let mut assignments = vec![0u32; cur];
-                for (j, b) in batch.iter().enumerate() {
-                    let mut best = 0usize;
-                    let mut best_val = f32::MIN;
-                    for c in 0..k {
-                        let cent = &self.centroids_data[c * dim..(c + 1) * dim];
-                        let val: f32 = b.iter().zip(cent).map(|(x, y)| x * y).sum();
-                        if val > best_val {
-                            best_val = val;
-                            best = c;
+            for offset in (0..embedding_num).step_by(batch_size) {
+                let cur = batch_size.min(embedding_num - offset);
+                // The batch is gathered once: the kernels below index rows of a
+                // contiguous buffer rather than following the shuffle.
+                for (j, &id) in indices[offset..offset + cur].iter().enumerate() {
+                    batch_buf[j * dim..(j + 1) * dim]
+                        .copy_from_slice(&embedding_data[id * dim..(id + 1) * dim]);
+                }
+                let batch = &batch_buf[..cur * dim];
+                let chunks = row_chunks(cur, threads);
+
+                // 1. The nearest centroid of every batch row, which is the argmax
+                //    of `qc` and assigns the row to a centroid.
+                {
+                    let mut rest: &mut [u32] = &mut assignments[..cur];
+                    std::thread::scope(|scope| {
+                        for &(start, end) in &chunks {
+                            let (mine, tail) = rest.split_at_mut(end - start);
+                            rest = tail;
+                            let centroids = centroids.as_slice();
+                            scope.spawn(move || {
+                                for (r, slot) in mine.iter_mut().enumerate() {
+                                    let row = &batch[(start + r) * dim..(start + r + 1) * dim];
+                                    let mut best = 0usize;
+                                    let mut best_val = f32::MIN;
+                                    for (c, cent) in centroids.chunks_exact(dim).enumerate() {
+                                        let val = crate::simd::ip(row, cent);
+                                        if val > best_val {
+                                            best_val = val;
+                                            best = c;
+                                        }
+                                    }
+                                    *slot = best as u32;
+                                }
+                            });
                         }
-                    }
-                    assignments[j] = best as u32;
+                    });
                 }
-                // qc[i][j] = batch[i] · centroid[assign[j]]
-                let mut qc = vec![0f32; cur * cur];
-                for i in 0..cur {
-                    for j in 0..cur {
-                        let cent = &self.centroids_data
-                            [assignments[j] as usize * dim..(assignments[j] as usize + 1) * dim];
-                        qc[i * cur + j] = batch[i].iter().zip(cent).map(|(x, y)| x * y).sum();
+
+                // 2. The residual of every row against the centroid it was
+                //    assigned: `r_j = c_{a(j)} - x_j`. The paper's approximation
+                //    error (§3.2, Eq. 7) is `Σ_i q_i · r_{m(i)}`, so the quantity
+                //    the objective needs is `diff[i][j] = x_i · r_j` - **one**
+                //    product, `X · Rᵀ`.
+                //
+                //    The reference builds `qc = X · Aᵀ` and `qd = X · Xᵀ` and
+                //    subtracts them, which is the same matrix at half again the
+                //    arithmetic and with the low bits of the difference gone
+                //    exactly when the residuals are small - i.e. when the anchors
+                //    are good, which is the regime the optimiser is driving
+                //    toward. Folding the two into the residual Gram is both
+                //    cheaper and better conditioned.
+                for j in 0..cur {
+                    let at = assignments[j] as usize * dim;
+                    for d in 0..dim {
+                        residual[j * dim + d] = centroids[at + d] - batch[j * dim + d];
                     }
                 }
-                // qd[i][j] = batch[i] · batch[j]
-                let mut qd = vec![0f32; cur * cur];
-                for i in 0..cur {
-                    for j in 0..cur {
-                        qd[i * cur + j] = batch[i].iter().zip(batch[j]).map(|(x, y)| x * y).sum();
-                    }
+                let residual = &residual[..cur * dim];
+                {
+                    let mut rest: &mut [f32] = &mut diff[..cur * cur];
+                    std::thread::scope(|scope| {
+                        for &(start, end) in &chunks {
+                            let (mine, tail) = rest.split_at_mut((end - start) * cur);
+                            rest = tail;
+                            scope.spawn(move || {
+                                for (r, out) in mine.chunks_exact_mut(cur).enumerate() {
+                                    let row = &batch[(start + r) * dim..(start + r + 1) * dim];
+                                    for (j, slot) in out.iter_mut().enumerate() {
+                                        *slot =
+                                            crate::simd::ip(row, &residual[j * dim..(j + 1) * dim]);
+                                    }
+                                }
+                            });
+                        }
+                    });
                 }
-                // diff_T[j][i] = (qc - qd)[i][j] / ||diff[i]||
-                let mut diff_t = vec![0f32; cur * cur];
+
+                // 3. `diff` transposed and normalised by its row norm, the form
+                //    the gradient below consumes.
                 for i in 0..cur {
                     let mut norm_sq = 0.0f32;
                     for j in 0..cur {
-                        let d = qc[i * cur + j] - qd[i * cur + j];
+                        let d = diff[i * cur + j];
                         diff_t[j * cur + i] = d;
                         norm_sq += d * d;
                     }
@@ -719,25 +811,65 @@ impl PlaidIndex {
                         diff_t[j * cur + i] *= inv;
                     }
                 }
-                // grad_contrib[j, d] = sum_i diff_T[j][i] * batch[i][d]
+
+                // 5. One `diffᵀ[j] · batch` per batch row, into a buffer of the
+                //    thread's own: two rows assigned to the same centroid would
+                //    otherwise race on the same gradient slots.
                 let scale = 1.0f32 / cur as f32;
-                for j in 0..cur {
-                    let cid = assignments[j] as usize;
-                    for d in 0..dim {
-                        let mut g = 0.0f32;
-                        for i in 0..cur {
-                            g += diff_t[j * cur + i] * batch[i][d];
+                for buffer in per_thread.iter_mut() {
+                    buffer.fill(0.0);
+                }
+                {
+                    let diff_t = &diff_t[..cur * cur];
+                    let assignments = &assignments[..cur];
+                    std::thread::scope(|scope| {
+                        for (buffer, &(start, end)) in per_thread.iter_mut().zip(&chunks) {
+                            let g = buffer.as_mut_slice();
+                            scope.spawn(move || {
+                                for j in start..end {
+                                    let at = assignments[j] as usize * dim;
+                                    let row = &diff_t[j * cur..(j + 1) * cur];
+                                    let mut d0 = 0usize;
+                                    while d0 + 8 <= dim {
+                                        let mut acc = f32x8::splat(0.0);
+                                        for (i, &coef) in row.iter().enumerate() {
+                                            acc += f32x8::splat(coef)
+                                                * f32x8::from_slice(&batch[i * dim + d0..]);
+                                        }
+                                        let stepped = f32x8::from_slice(&g[at + d0..])
+                                            + f32x8::splat(scale) * acc;
+                                        g[at + d0..at + d0 + 8]
+                                            .copy_from_slice(&stepped.to_array());
+                                        d0 += 8;
+                                    }
+                                    for d in d0..dim {
+                                        let mut sum = 0.0f32;
+                                        for (i, &coef) in row.iter().enumerate() {
+                                            sum += coef * batch[i * dim + d];
+                                        }
+                                        g[at + d] += scale * sum;
+                                    }
+                                }
+                            });
                         }
-                        grad[cid * dim + d] += scale * g;
+                    });
+                }
+
+                // 6. Sum the per-thread gradients and step the centroids.
+                grad.copy_from_slice(&per_thread[0]);
+                for buffer in &per_thread[1..] {
+                    for (slot, add) in grad.iter_mut().zip(buffer.iter()) {
+                        *slot += *add;
                     }
                 }
-                for c in 0..k {
+                for (c, delta) in grad.chunks_exact(dim).enumerate() {
+                    let at = c * dim;
                     for d in 0..dim {
-                        self.centroids_data.to_mut()[c * dim + d] -=
-                            learning_rate * grad[c * dim + d];
+                        centroids[at + d] -= learning_rate * delta[d];
                     }
                 }
             }
+            self.centroids_data.to_mut().copy_from_slice(&centroids);
             self.compute_centroid_norms();
         }
         Ok(())
@@ -1054,85 +1186,152 @@ impl PlaidIndex {
         scores
     }
 
-    /// C++: `PlaidIndex::ApproximateScore`.
+    /// C++: `PlaidIndex::ApproximateScore` and `ApproximateScoreSparse`.
+    ///
+    /// `scores` is centroid-major - one query token's score for every centroid
+    /// of the probe sits in a `stride`-long row, padding `f32::MIN` - so a
+    /// document token's whole score vector is contiguous and the maxima are
+    /// lane-wise vector maxima. `map` translates a centroid id to its row when
+    /// the table holds only the probed centroids.
+    ///
+    /// The sum of the per-query-token maxima is what the token-major walk
+    /// computed; a query token whose centroid was never scored stays at
+    /// `f32::MIN` and is left out, exactly as before.
     fn approximate_score(
-        &self,
         doc_centroid_ids: &[u32],
-        query_centroid_scores: &[f32],
+        scores: &[f32],
         n_query_tokens: usize,
+        stride: usize,
+        map: Option<&[u32]>,
     ) -> f32 {
-        let k = self.n_centroids as usize;
-        let mut max_scores = vec![f32::MIN; n_query_tokens];
-        for &cid in doc_centroid_ids {
-            for (q, slot) in max_scores.iter_mut().enumerate() {
-                *slot = slot.max(query_centroid_scores[q * k + cid as usize]);
-            }
-        }
-        max_scores.iter().filter(|s| **s > f32::MIN).sum()
-    }
-
-    /// C++: `PlaidIndex::ApproximateScoreSparse`.
-    fn approximate_score_sparse(
-        &self,
-        doc_centroid_ids: &[u32],
-        sparse_scores: &[f32],
-        sparse_centroid_id_map: &[u32],
-        n_query_tokens: usize,
-    ) -> f32 {
-        let mut max_scores = vec![f32::MIN; n_query_tokens];
-        for &cid in doc_centroid_ids {
-            let Some(&sparse_idx) = sparse_centroid_id_map.get(cid as usize) else {
-                continue;
-            };
-            if sparse_idx == u32::MAX {
-                continue;
-            }
-            let row = &sparse_scores
-                [sparse_idx as usize * n_query_tokens..(sparse_idx as usize + 1) * n_query_tokens];
+        // Up to `MAX_LANES * 8` query tokens stay in registers; a wider query
+        // falls back to the scalar walk over the same rows.
+        const MAX_LANES: usize = 8;
+        let lanes = stride / 8;
+        if lanes > MAX_LANES {
+            let mut total = 0f32;
             for q in 0..n_query_tokens {
-                max_scores[q] = max_scores[q].max(row[q]);
+                let mut best = f32::MIN;
+                for &cid in doc_centroid_ids {
+                    let at = match map {
+                        Some(map) => match map.get(cid as usize) {
+                            Some(&i) if i != u32::MAX => i as usize,
+                            _ => continue,
+                        },
+                        None => cid as usize,
+                    };
+                    best = best.max(scores[at * stride + q]);
+                }
+                if best > f32::MIN {
+                    total += best;
+                }
+            }
+            return total;
+        }
+        let mut acc = [f32x8::splat(f32::MIN); MAX_LANES];
+        for &cid in doc_centroid_ids {
+            let at = match map {
+                Some(map) => match map.get(cid as usize) {
+                    Some(&i) if i != u32::MAX => i as usize,
+                    _ => continue,
+                },
+                None => cid as usize,
+            };
+            let row = &scores[at * stride..(at + 1) * stride];
+            for (lane, chunk) in acc.iter_mut().zip(row.as_chunks::<8>().0) {
+                *lane = lane.simd_max(f32x8::from_slice(chunk));
             }
         }
-        max_scores.iter().filter(|s| **s > f32::MIN).sum()
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn exact_score_one(
-        &self,
-        _query: &[f32],
-        n_query_tokens: usize,
-        doc_id: u32,
-        c_scores: &[f32],
-        doc_start_in_c_scores: usize,
-        total_tokens_in_c_scores: usize,
-        luts: &[f32],
-    ) -> f32 {
-        let doc_len = self.doc_lens[doc_id as usize] as usize;
-        let packed_dim = self.packed_dim() as usize;
-        let quantizer = self.quantizer.as_ref().expect("PLAID mode has a quantizer");
         let mut total = 0f32;
-        for q in 0..n_query_tokens {
-            let lut = &luts[q * packed_dim * 256..(q + 1) * packed_dim * 256];
-            let mut max_score = f32::MIN;
-            for d in 0..doc_len {
-                let emb = self.doc_offsets[doc_id as usize] as usize + d;
-                let r = quantizer.single_ip_distance_from_lut(emb, lut, self.packed());
-                let centroid_part =
-                    c_scores[q * total_tokens_in_c_scores + doc_start_in_c_scores + d];
-                // No `1/‖recon‖` factor: this port's scores are the
-                // un-normalized MaxSim, the same scale `batched_ivf_probe`
-                // builds its centroid cut on (`q·c - ½‖c‖²`). Dividing by the
-                // reconstruction's norm ranked a short-norm token above the
-                // exact winner. The quantization error such a division was
-                // meant to absorb is removed by re-scoring from the column
-                // instead (`ExactScorer` in the executor).
-                max_score = max_score.max(centroid_part + r);
-            }
-            if max_score > f32::MIN {
-                total += max_score;
+        for (lane, acc) in acc.iter().enumerate().take(lanes) {
+            for (i, &value) in acc.to_array().iter().enumerate() {
+                if lane * 8 + i < n_query_tokens && value > f32::MIN {
+                    total += value;
+                }
             }
         }
         total
+    }
+
+    /// One f32 row per candidate token: `centroid[centroid_ids[t]] +
+    /// bucket_weight[code[t]]`.
+    ///
+    /// Every exact score is `max over the document's tokens of q·(centroid +
+    /// residual)`, so the row is what the score is taken from. Reconstructing it
+    /// once and taking one dot product per (query token, doc token) pair costs
+    /// `dim/8` vector operations; the LUT path this replaces scanned a 256-entry
+    /// table once per pair and built `n_query_tokens` of those tables per query,
+    /// re-reading the same code byte for every query token. This is MARS §4.2's
+    /// "unpack each compressed document token only once for all query tokens".
+    ///
+    /// The rounding differs in the last bits - the LUT summed the buckets of a
+    /// byte before multiplying - but the score is the same sum in another order,
+    /// the same trade [`crate::simd`] makes for the reference's intrinsics.
+    ///
+    /// No `1/‖recon‖` factor: this port's scores are the un-normalized MaxSim,
+    /// the same scale `batched_ivf_probe` builds its centroid cut on (`q·c -
+    /// ½‖c‖²`). Dividing by the reconstruction's norm ranked a short-norm token
+    /// above the exact winner. The quantization error such a division was meant
+    /// to absorb is removed by re-scoring from the column instead
+    /// (`ExactScorer` in the executor).
+    fn reconstruct_rows(
+        &self,
+        doc_ids: &[u32],
+        doc_starts: &[usize],
+        total_tokens: usize,
+    ) -> Vec<f32> {
+        let dim = self.embedding_dimension as usize;
+        let packed_dim = self.packed_dim() as usize;
+        let centroids = self.centroids_data();
+        let packed = self.packed();
+        let quantizer = self.quantizer.as_ref().expect("PLAID mode has a quantizer");
+        let mut rows = vec![0f32; total_tokens * dim];
+        for (i, &did) in doc_ids.iter().enumerate() {
+            let doc_start = self.doc_offsets[did as usize] as usize;
+            for d in 0..self.doc_lens[did as usize] as usize {
+                let emb = doc_start + d;
+                let cid = self.centroid_ids[emb] as usize;
+                let at = doc_starts[i] + d;
+                quantizer.unpack_row_add_centroid(
+                    &packed[emb * packed_dim..(emb + 1) * packed_dim],
+                    &centroids[cid * dim..(cid + 1) * dim],
+                    &mut rows[at * dim..(at + 1) * dim],
+                );
+            }
+        }
+        rows
+    }
+
+    /// MaxSim of every candidate against `rows`, one documents after another.
+    fn maxsim_rows(
+        &self,
+        query: &[f32],
+        n_query_tokens: usize,
+        doc_ids: &[u32],
+        doc_starts: &[usize],
+        rows: &[f32],
+        dim: usize,
+    ) -> Vec<f32> {
+        doc_ids
+            .iter()
+            .enumerate()
+            .map(|(i, &did)| {
+                let doc_len = self.doc_lens[did as usize] as usize;
+                let start = doc_starts[i];
+                let mut total = 0f32;
+                for token in query.chunks_exact(dim).take(n_query_tokens) {
+                    let mut max_score = f32::MIN;
+                    for d in 0..doc_len {
+                        let row = &rows[(start + d) * dim..(start + d + 1) * dim];
+                        max_score = max_score.max(crate::simd::ip(token, row));
+                    }
+                    if max_score > f32::MIN {
+                        total += max_score;
+                    }
+                }
+                total
+            })
+            .collect()
     }
 
     /// C++: `PlaidIndex::ExactScore`.
@@ -1142,39 +1341,8 @@ impl PlaidIndex {
         if doc_len == 0 {
             return 0.0;
         }
-        let doc_start = self.doc_offsets[doc_id as usize] as usize;
-        let centroids = self.centroids_data();
-        // c_scores[q, d] = query[q] · centroid[centroid_ids[doc_start + d]]
-        let mut c_scores = vec![0f32; n_query_tokens * doc_len];
-        for d in 0..doc_len {
-            let cid = self.centroid_ids[doc_start + d] as usize;
-            let cent = &centroids[cid * dim..(cid + 1) * dim];
-            for q in 0..n_query_tokens {
-                let token = &query[q * dim..(q + 1) * dim];
-                c_scores[q * doc_len + d] = token.iter().zip(cent).map(|(a, b)| a * b).sum();
-            }
-        }
-        let luts = self.position_luts(query, n_query_tokens);
-        self.exact_score_one(query, n_query_tokens, doc_id, &c_scores, 0, doc_len, &luts)
-    }
-
-    fn position_luts(&self, query: &[f32], n_query_tokens: usize) -> Vec<f32> {
-        let dim = self.embedding_dimension as usize;
-        let packed_dim = self.packed_dim() as usize;
-        let quantizer = self.quantizer.as_ref().expect("PLAID mode has a quantizer");
-        let mut all = vec![0f32; n_query_tokens * packed_dim * 256];
-        for q in 0..n_query_tokens {
-            let table = quantizer
-                .ip_distance_table(&query[q * dim..(q + 1) * dim])
-                .expect("query token has the embedding dimension");
-            quantizer
-                .build_position_lut(
-                    &table,
-                    &mut all[q * packed_dim * 256..(q + 1) * packed_dim * 256],
-                )
-                .expect("LUT buffer has the packed dimension");
-        }
-        all
+        let rows = self.reconstruct_rows(&[doc_id], &[0], doc_len);
+        self.maxsim_rows(query, n_query_tokens, &[doc_id], &[0], &rows, dim)[0]
     }
 
     /// C++: `PlaidIndex::ExactScoreBatch`.
@@ -1188,8 +1356,6 @@ impl PlaidIndex {
             return Vec::new();
         }
         let dim = self.embedding_dimension as usize;
-        let centroids = self.centroids_data();
-        let packed_dim = self.packed_dim() as usize;
         let mut doc_starts = Vec::with_capacity(candidates.len());
         let mut total_tokens = 0usize;
         for &did in candidates {
@@ -1199,46 +1365,8 @@ impl PlaidIndex {
         if total_tokens == 0 {
             return vec![0.0; candidates.len()];
         }
-        let mut gathered = Vec::with_capacity(total_tokens * dim);
-        for &did in candidates {
-            let doc_start = self.doc_offsets[did as usize] as usize;
-            for d in 0..self.doc_lens[did as usize] as usize {
-                let cid = self.centroid_ids[doc_start + d] as usize;
-                gathered.extend_from_slice(&centroids[cid * dim..(cid + 1) * dim]);
-            }
-        }
-        let mut c_scores = vec![0f32; n_query_tokens * total_tokens];
-        for q in 0..n_query_tokens {
-            let token = &query[q * dim..(q + 1) * dim];
-            for t in 0..total_tokens {
-                let g = &gathered[t * dim..(t + 1) * dim];
-                c_scores[q * total_tokens + t] = token.iter().zip(g).map(|(a, b)| a * b).sum();
-            }
-        }
-        let luts = self.position_luts(query, n_query_tokens);
-        let quantizer = self.quantizer.as_ref().expect("PLAID mode has a quantizer");
-        candidates
-            .iter()
-            .zip(&doc_starts)
-            .map(|(&did, &start)| {
-                let doc_len = self.doc_lens[did as usize] as usize;
-                let doc_offset = self.doc_offsets[did as usize] as usize;
-                let mut total = 0f32;
-                for q in 0..n_query_tokens {
-                    let lut = &luts[q * packed_dim * 256..(q + 1) * packed_dim * 256];
-                    let mut max_score = f32::MIN;
-                    for d in 0..doc_len {
-                        let emb = doc_offset + d;
-                        let r = quantizer.single_ip_distance_from_lut(emb, lut, self.packed());
-                        max_score = max_score.max(c_scores[q * total_tokens + start + d] + r);
-                    }
-                    if max_score > f32::MIN {
-                        total += max_score;
-                    }
-                }
-                total
-            })
-            .collect()
+        let rows = self.reconstruct_rows(candidates, &doc_starts, total_tokens);
+        self.maxsim_rows(query, n_query_tokens, candidates, &doc_starts, &rows, dim)
     }
 
     /// C++: `PlaidIndex::BatchedIVFProbe`.
@@ -1250,9 +1378,10 @@ impl PlaidIndex {
         n_ivf_probe: usize,
         centroid_score_threshold: f32,
         batch_size: u32,
-    ) -> (Vec<u32>, Vec<f32>, Vec<u32>) {
+    ) -> (Vec<u32>, Vec<f32>, Option<Vec<u32>>) {
         let dim = self.embedding_dimension as usize;
         let k = self.n_centroids as usize;
+        let nq_pad = n_query_tokens.next_multiple_of(8);
         let batch_size = if batch_size == 0 {
             Self::DEFAULT_CENTROID_BATCH_SIZE
         } else {
@@ -1260,6 +1389,18 @@ impl PlaidIndex {
         } as usize;
         let centroids = self.centroids_data();
         let norms = self.centroid_norms_neg_half();
+        // When the whole query x anchor matrix fits in this budget, keep it: the
+        // reference's stage-2 slices `S` - the full matrix - by the anchors a
+        // candidate carries, and holding it here costs one write per product the
+        // router already takes. Above the budget the sparse table bounds the
+        // memory, and `search_batched` scores the shortlist's own anchors.
+        const DENSE_FLOATS: usize = 2 << 20; // 8 MB
+        let dense = k * nq_pad <= DENSE_FLOATS;
+        let mut scores_rm = if dense {
+            vec![0f32; n_query_tokens * k]
+        } else {
+            Vec::new()
+        };
         // Per-token top-k: (score, centroid id), sorted descending.
         let mut heaps: Vec<Vec<(f32, u32)>> = vec![Vec::new(); n_query_tokens];
         let mut centroid_max_score = vec![f32::MIN; k];
@@ -1269,24 +1410,18 @@ impl PlaidIndex {
                 let token = &query[q * dim..(q + 1) * dim];
                 for c in start..end {
                     let cent = &centroids[c * dim..(c + 1) * dim];
-                    let mut score: f32 = token.iter().zip(cent).map(|(a, b)| a * b).sum();
+                    let mut score = crate::simd::ip(token, cent);
                     if !self.colbertsar_mode {
                         score += norms[c];
                     }
+                    if dense {
+                        scores_rm[q * k + c] = score;
+                    }
                     centroid_max_score[c] = centroid_max_score[c].max(score);
-                    let heap = &mut heaps[q];
                     if n_ivf_probe == 0 {
                         continue;
                     }
-                    if heap.len() < n_ivf_probe {
-                        heap.push((score, c as u32));
-                        heap.sort_by(|a, b| b.0.total_cmp(&a.0));
-                    } else if score > heap.last().unwrap().0 {
-                        heap.pop();
-                        heap.push((score, c as u32));
-                        let at = heap.iter().position(|x| x.0 < score).unwrap_or(heap.len());
-                        heap.insert(at, (score, c as u32));
-                    }
+                    push_top(&mut heaps[q], n_ivf_probe, score, c as u32);
                 }
             }
         }
@@ -1322,22 +1457,31 @@ impl PlaidIndex {
                 probed = nearest;
             }
         }
-        // Sparse scores, layout [n_sparse, n_query_tokens].
-        let mut sparse = vec![0f32; probed.len() * n_query_tokens];
+        if dense {
+            return (
+                probed,
+                transpose_centroid_major(&scores_rm, k, n_query_tokens, nq_pad),
+                None,
+            );
+        }
+        // Sparse scores, layout [n_sparse, nq_pad] so a row is a whole number of
+        // lanes and the padding - `f32::MIN`, never a maximum - lets the
+        // candidate approximation take lane-wise maxima.
+        let mut sparse = vec![f32::MIN; probed.len() * nq_pad];
         let mut id_map = vec![u32::MAX; k];
         for (i, &cid) in probed.iter().enumerate() {
             id_map[cid as usize] = i as u32;
             let cent = &centroids[cid as usize * dim..(cid as usize + 1) * dim];
             for q in 0..n_query_tokens {
                 let token = &query[q * dim..(q + 1) * dim];
-                let mut score: f32 = token.iter().zip(cent).map(|(a, b)| a * b).sum();
+                let mut score = crate::simd::ip(token, cent);
                 if !self.colbertsar_mode {
                     score += norms[cid as usize];
                 }
-                sparse[i * n_query_tokens + q] = score;
+                sparse[i * nq_pad + q] = score;
             }
         }
-        (probed, sparse, id_map)
+        (probed, sparse, Some(id_map))
     }
 
     /// C++: `PlaidIndex::SearchWithBitmask`.
@@ -1381,24 +1525,24 @@ impl PlaidIndex {
         // The nearest centroid of each query token, kept aside: see the comment
         // on the threshold below.
         let mut nearest = Vec::new();
+        // Only the top `n_ivf_probe` matter, and `k` is the whole centroid
+        // table: ranking `k` entries to read 8 of them allocated `k` tuples per
+        // query token and wrote the whole row out. The bound is `n_ivf_probe`
+        // wide, so the scan keeps that many and drops the rest on one compare.
+        let take = n_ivf_probe.min(k);
+        let mut top: Vec<(f32, u32)> = Vec::with_capacity(take);
         for q in 0..n_query_tokens {
-            let mut ranked: Vec<(f32, u32)> =
-                (0..k).map(|c| (scores[q * k + c], c as u32)).collect();
-            // Only the top `n_ivf_probe` matter, and `k` is the whole centroid
-            // table: a full sort ranked 2048 entries to read 8 of them, on every
-            // query token.
-            let take = n_ivf_probe.min(ranked.len());
-            if take > 0 && take < ranked.len() {
-                ranked.select_nth_unstable_by(take - 1, |a, b| b.0.total_cmp(&a.0));
-                ranked.truncate(take);
+            top.clear();
+            let row = &scores[q * k..(q + 1) * k];
+            for (c, &score) in row.iter().enumerate() {
+                push_top(&mut top, take, score, c as u32);
             }
-            ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
-            if let Some(&(_, cid)) = ranked.first() {
+            if let Some(&(_, cid)) = top.first() {
                 if !nearest.contains(&cid) {
                     nearest.push(cid);
                 }
             }
-            for &(_, cid) in ranked.iter().take(n_ivf_probe) {
+            for &(_, cid) in &top {
                 if !selected[cid as usize] {
                     selected[cid as usize] = true;
                     probed.push(cid);
@@ -1441,13 +1585,21 @@ impl PlaidIndex {
         if candidates.is_empty() {
             return PlaidQueryResult::default();
         }
+        // The scores are what makes the approximation cheap to read; the copy
+        // that lays them out centroid-major is paid for by the candidates below,
+        // so it waits until their count is known.
+        let nq_pad = n_query_tokens.next_multiple_of(8);
+        let scores_cm = transpose_centroid_major(&scores, k, n_query_tokens, nq_pad);
         let mut doc_scores: Vec<(f32, u32)> = candidates
             .iter()
             .map(|&doc_id| {
                 let start = self.doc_offsets[doc_id as usize] as usize;
                 let len = self.doc_lens[doc_id as usize] as usize;
                 let ids = &self.centroid_ids[start..start + len];
-                (self.approximate_score(ids, &scores, n_query_tokens), doc_id)
+                (
+                    Self::approximate_score(ids, &scores_cm, n_query_tokens, nq_pad, None),
+                    doc_id,
+                )
             })
             .collect();
 
@@ -1487,6 +1639,7 @@ impl PlaidIndex {
             centroid_score_threshold,
             self.centroid_batch_size,
         );
+        let mut sparse = sparse;
         if probed.is_empty() {
             return PlaidQueryResult::default();
         }
@@ -1506,6 +1659,55 @@ impl PlaidIndex {
         if candidates.is_empty() {
             return PlaidQueryResult::default();
         }
+        // Stage-2 scores every anchor the shortlist carries, not only the ones
+        // the probe visited. A document enters through one probed list but keeps
+        // tokens in many others; the reference's `S` is the full query x anchor
+        // matrix and `nprobe` only decides which documents become candidates, so
+        // a term whose best anchor sits outside the probe still contributes.
+        // Without the terms it does not hold, the sum loses score mass by an
+        // amount that grows with `K` - exactly the regime this path exists for.
+        //
+        // When the whole matrix was affordable, `batched_ivf_probe` returned it
+        // and no anchor is missing. Otherwise the sparse table holds the probed
+        // anchors and the shortlist's own anchors are scored here, bounded by how
+        // many distinct anchors those documents carry rather than by `K`.
+        let nq_pad = n_query_tokens.next_multiple_of(8);
+        let mut id_map = id_map;
+        if let Some(map) = id_map.as_mut() {
+            let k = self.n_centroids as usize;
+            let dim = self.embedding_dimension as usize;
+            let mut missing = Vec::new();
+            let mut seen = vec![false; k];
+            for &doc_id in &candidates {
+                let start = self.doc_offsets[doc_id as usize] as usize;
+                let len = self.doc_lens[doc_id as usize] as usize;
+                for &cid in &self.centroid_ids[start..start + len] {
+                    let cid = cid as usize;
+                    if map[cid] == u32::MAX && !seen[cid] {
+                        seen[cid] = true;
+                        missing.push(cid as u32);
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let centroids = self.centroids_data();
+                let norms = self.centroid_norms_neg_half();
+                let base = sparse.len() / nq_pad;
+                sparse.resize((base + missing.len()) * nq_pad, f32::MIN);
+                for (i, &cid) in missing.iter().enumerate() {
+                    let row = base + i;
+                    map[cid as usize] = row as u32;
+                    let cent = &centroids[cid as usize * dim..(cid as usize + 1) * dim];
+                    for (q, token) in query.chunks_exact(dim).take(n_query_tokens).enumerate() {
+                        let mut score = crate::simd::ip(token, cent);
+                        if !self.colbertsar_mode {
+                            score += norms[cid as usize];
+                        }
+                        sparse[row * nq_pad + q] = score;
+                    }
+                }
+            }
+        }
         let mut doc_scores: Vec<(f32, u32)> = candidates
             .iter()
             .map(|&doc_id| {
@@ -1513,7 +1715,13 @@ impl PlaidIndex {
                 let len = self.doc_lens[doc_id as usize] as usize;
                 let ids = &self.centroid_ids[start..start + len];
                 (
-                    self.approximate_score_sparse(ids, &sparse, &id_map, n_query_tokens),
+                    Self::approximate_score(
+                        ids,
+                        &sparse,
+                        n_query_tokens,
+                        nq_pad,
+                        id_map.as_deref(),
+                    ),
                     doc_id,
                 )
             })
@@ -2107,6 +2315,72 @@ fn sort_desc(scores: &mut [(f32, u32)]) {
     scores.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
 }
 
+/// `[n_query_tokens][k]` → centroid-major `[k][nq_pad]`, padding `f32::MIN`.
+///
+/// The probe's threshold check and the candidate approximation both read one
+/// centroid's scores for every query token, which the router's row-major product
+/// makes a stride-`k` walk: one cache line per (document token, query token)
+/// pair, and 9x the work of the lane-wise maxima the centroid-major table
+/// allows. Tiling 32x32 keeps both sides of the copy in cache, and the copy is
+/// an eighth of the strided reads it replaces.
+fn transpose_centroid_major(
+    scores: &[f32],
+    k: usize,
+    n_query_tokens: usize,
+    nq_pad: usize,
+) -> Vec<f32> {
+    const T: usize = 32;
+    let mut out = vec![f32::MIN; k * nq_pad];
+    for c0 in (0..k).step_by(T) {
+        let c_end = (c0 + T).min(k);
+        for q0 in (0..n_query_tokens).step_by(T) {
+            let q_end = (q0 + T).min(n_query_tokens);
+            for q in q0..q_end {
+                let src = &scores[q * k + c0..q * k + c_end];
+                for (c, &value) in (c0..c_end).zip(src) {
+                    out[c * nq_pad + q] = value;
+                }
+            }
+        }
+    }
+    out
+}
+
+/// `(start, end)` row ranges covering `rows` in `threads` contiguous chunks.
+fn row_chunks(rows: usize, threads: usize) -> Vec<(usize, usize)> {
+    let threads = threads.max(1);
+    let chunk = rows.div_ceil(threads).max(1);
+    (0..threads)
+        .map(|t| (t * chunk, ((t + 1) * chunk).min(rows)))
+        .filter(|(start, end)| start < end)
+        .collect()
+}
+
+/// Keeps `top` the `take` highest `(score, id)` pairs seen, descending by score.
+///
+/// The probe of each query token only ever reads `n_ivf_probe` centroids, so the
+/// scan keeps that many instead of ranking the whole `k`-wide table. A later id
+/// does not displace an equal score, which is the tie order the stable sort over
+/// the id-ascending scan produced; `select_nth_unstable_by` was free to return
+/// either, so this is also the first deterministic version.
+#[inline]
+fn push_top(top: &mut Vec<(f32, u32)>, take: usize, score: f32, id: u32) {
+    if take == 0 {
+        return;
+    }
+    if top.len() < take {
+        let at = top.iter().position(|x| x.0 < score).unwrap_or(top.len());
+        top.insert(at, (score, id));
+    } else if score > top[take - 1].0 {
+        let at = top[..take - 1]
+            .iter()
+            .position(|x| x.0 < score)
+            .unwrap_or(take - 1);
+        top.pop();
+        top.insert(at, (score, id));
+    }
+}
+
 /// Keeps the best `keep` entries of `scores`, in the `sort_desc` order.
 ///
 /// The candidate list of a probe is a large fraction of the table (every
@@ -2315,6 +2589,52 @@ mod tests {
             assert_eq!(result.ids.len(), 1);
             assert_eq!(result.ids[0], doc as u32, "query {doc}");
         }
+    }
+
+    /// The reconstruct-and-dot kernel against the position-LUT one it replaced.
+    ///
+    /// Both compute `Σ_i max_j q_i·(centroid_j + bucket_weight(code_j))`; the LUT
+    /// adds the buckets of a byte before multiplying and the reconstruct path
+    /// multiplies first, so the two can differ in the last bits and nothing
+    /// else. A score that moved further would change which documents the
+    /// shortlist keeps, which is what recall depends on.
+    #[test]
+    fn the_reconstruct_path_scores_what_the_lut_scored() {
+        let (index, docs) = trained_index();
+        let quantizer = index.quantizer.as_ref().unwrap();
+        let dim = index.embedding_dimension as usize;
+        let packed_dim = index.packed_dim() as usize;
+        let doc_id = 2u32;
+        let n_q = 4usize;
+        let query = &docs[doc_id as usize][..n_q * dim];
+        let offsets = index.doc_offsets();
+        let start = offsets[doc_id as usize] as usize;
+        let len = index.doc_lens()[doc_id as usize] as usize;
+
+        let mut lut_total = 0.0f32;
+        for q in 0..n_q {
+            let token = &query[q * dim..(q + 1) * dim];
+            let table = quantizer.ip_distance_table(token).unwrap();
+            let mut lut = vec![0f32; packed_dim * 256];
+            quantizer.build_position_lut(&table, &mut lut).unwrap();
+            let mut best = f32::MIN;
+            for d in 0..len {
+                let emb = start + d;
+                let cid = index.centroid_ids()[emb] as usize;
+                let centroid = &index.centroids_data()[cid * dim..(cid + 1) * dim];
+                let residual = quantizer.single_ip_distance_from_lut(emb, &lut, index.packed());
+                best = best.max(crate::simd::ip(token, centroid) + residual);
+            }
+            if best > f32::MIN {
+                lut_total += best;
+            }
+        }
+
+        let got = index.exact_score(query, n_q, doc_id);
+        assert!(
+            (got - lut_total).abs() <= 1e-5 * lut_total.abs().max(1.0),
+            "reconstruct path {got} vs position LUT {lut_total}"
+        );
     }
 
     #[test]

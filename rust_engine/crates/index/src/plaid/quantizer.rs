@@ -465,6 +465,31 @@ impl PlaidQuantizer {
         result
     }
 
+    /// `centroid + bucket_weight` for one token, without the L2 normalization
+    /// [`Self::dequantize`] applies.
+    ///
+    /// The exact-score stage scores a shortlist by reconstructing each token once
+    /// and taking a MaxSim over the rows: one dot product per (query token, doc
+    /// token) pair, against the LUT path's table scan per pair. Same sum, other
+    /// order, so the last bits of a score can differ.
+    pub(crate) fn unpack_row_add_centroid(&self, packed: &[u8], centroid: &[f32], out: &mut [f32]) {
+        let dim = self.embedding_dim as usize;
+        let keys_per_byte = (8 / self.nbits) as usize;
+        let mut residual_idx = 0usize;
+        for &byte_val in packed {
+            let reversed = self.byte_reversed_bits_map[byte_val as usize];
+            let indices = &self.bucket_weight_indices_lookup[reversed as usize * keys_per_byte
+                ..reversed as usize * keys_per_byte + keys_per_byte];
+            for &bucket in indices {
+                if residual_idx >= dim {
+                    break;
+                }
+                out[residual_idx] = centroid[residual_idx] + self.bucket_weights[bucket as usize];
+                residual_idx += 1;
+            }
+        }
+    }
+
     /// C++: `PlaidQuantizer::GetSingleIPDistance`.
     pub fn single_ip_distance(
         &self,
