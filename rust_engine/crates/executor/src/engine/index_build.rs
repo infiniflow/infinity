@@ -732,7 +732,9 @@ impl Engine {
             //
             // `text_index_with_tokenizer_of_id` maps the sealed chunks and
             // re-indexes only from the first row they do not cover, so this
-            // costs the gap and not the table.
+            // costs the gap and not the table. For a record with no sealed
+            // chunk, such as an index created on an empty table and not
+            // dumped since, the gap is the whole table.
             if kind.eq_ignore_ascii_case("FULLTEXT") {
                 // By the record's id: a column may carry several `FULLTEXT`
                 // indexes, and resolving by column loaded, for each of them,

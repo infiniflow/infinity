@@ -12,9 +12,10 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Each regular `FULLTEXT` index of a column answers `MATCH TEXT` after a
-//! restart with the rows it answered before, and a sparse-gram index next to
-//! one leaves the column answering.
+//! Each `FULLTEXT` index of a column, a sparse-gram one included, answers
+//! `MATCH TEXT` after a restart with the rows it answered before.
+
+use std::collections::{BTreeMap, BTreeSet};
 
 use executor::{Engine, QueryResult};
 
@@ -95,12 +96,67 @@ fn assert_same_hits(got: &[(i64, f64)], want: &[(i64, f64)], what: &str) {
     }
 }
 
-/// Asks each index to dump its in-memory part into a chunk. A dump may be
-/// skipped, and the tests do not check that a chunk was written.
-async fn dump(engine: &Engine, indexes: &[&str]) {
+fn same_hits(a: &[(i64, f64)], b: &[(i64, f64)]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((x, s), (y, t))| x == y && (s - t).abs() < 1e-5)
+}
+
+/// Asks each index to dump its in-memory part into a chunk, and checks that
+/// as many index directories gained a chunk file as indexes were dumped.
+/// `Engine::open_async` starts no background task, so no other dump or
+/// checkpoint makes one of these calls skip.
+async fn dump(engine: &Engine, dir: &tempfile::TempDir, indexes: &[&str]) {
+    let before = chunk_files(dir).await;
     for index in indexes {
         engine.dump_index_transaction("t", index).await.unwrap();
     }
+    let after = chunk_files(dir).await;
+    let grown = after
+        .iter()
+        .filter(|(index, files)| before.get(*index).is_none_or(|old| !files.is_subset(old)))
+        .count();
+    assert_eq!(
+        grown,
+        indexes.len(),
+        "dumping {indexes:?}: {before:?} -> {after:?}"
+    );
+}
+
+/// The full-text chunk files on disk (`ft_*.dic` under an `idx_*` directory
+/// in `data/`), by that index directory.
+async fn chunk_files(dir: &tempfile::TempDir) -> BTreeMap<String, BTreeSet<String>> {
+    let mut chunks: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let data = dir.path().join("data");
+    // No chunk has been written yet.
+    if !tokio::fs::try_exists(&data).await.unwrap() {
+        return chunks;
+    }
+    let mut pending = vec![data.clone()];
+    while let Some(path) = pending.pop() {
+        let mut entries = tokio::fs::read_dir(&path).await.unwrap();
+        while let Some(entry) = entries.next_entry().await.unwrap() {
+            let path = entry.path();
+            if entry.file_type().await.unwrap().is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let index = path
+                .strip_prefix(&data)
+                .unwrap()
+                .ancestors()
+                .filter_map(|dir| dir.file_name())
+                .map(|dir| dir.to_string_lossy().into_owned())
+                .find(|dir| dir.starts_with("idx_"));
+            if let Some(index) = index.filter(|_| name.starts_with("ft_") && name.ends_with(".dic"))
+            {
+                chunks.entry(index).or_default().insert(name);
+            }
+        }
+    }
+    chunks
 }
 
 // The French stem of `families` is `famil` and the English one `famili`;
@@ -135,7 +191,7 @@ async fn every_fulltext_index_of_a_column_is_loaded_at_open() {
                 before.push(search(&engine, target, query).await);
             }
             if dumped {
-                dump(&engine, &["ft_a", "ft_b"]).await;
+                dump(&engine, &dir, &["ft_a", "ft_b"]).await;
             }
         }
         let engine = open(&dir).await;
@@ -165,7 +221,7 @@ async fn every_fulltext_index_of_a_column_is_loaded_at_open() {
             hits_after_write.push(hits);
         }
         if dumped {
-            dump(&engine, &["ft_a", "ft_b"]).await;
+            dump(&engine, &dir, &["ft_a", "ft_b"]).await;
         }
         drop(engine);
         let engine = open(&dir).await;
@@ -180,39 +236,57 @@ async fn every_fulltext_index_of_a_column_is_loaded_at_open() {
     }
 }
 
-/// With a sparse-gram index next to a regular one, the regular index and
-/// `regex()` must answer after a restart as before it. This does not check
-/// that the sparse-gram index itself is loaded: `regex()` returns the same
-/// rows without it.
+/// A sparse-gram index next to a regular one answers after a restart as
+/// before it, and so do the regular index and `regex()`. A query in
+/// parentheses goes through the query tree, which reads the index it names by
+/// id (a bare term on this column reads the regular index instead), and the
+/// regular index answers it with other scores.
 #[tokio::test]
-async fn a_sparsegram_index_leaves_its_column_answering_after_a_restart() {
+async fn a_sparsegram_index_next_to_another_is_loaded_at_open() {
     let regex = "SELECT id FROM t WHERE regex(doc, 'maison');";
     // Rows written before the indexes and after, and a sparse-gram index
     // whose name sorts before the regular one's.
-    for setup in [
-        [ENGLISH_ON_DOC, SPARSEGRAM_ON_DOC, ROWS],
-        [ROWS, ENGLISH_ON_DOC, SPARSEGRAM_ON_DOC],
-        [ENGLISH_ON_DOC, SPARSEGRAM_FIRST_ON_DOC, ROWS],
+    for (setup, sparse) in [
+        ([ENGLISH_ON_DOC, SPARSEGRAM_ON_DOC, ROWS], "doc@ft_s"),
+        ([ROWS, ENGLISH_ON_DOC, SPARSEGRAM_ON_DOC], "doc@ft_s"),
+        ([ENGLISH_ON_DOC, SPARSEGRAM_FIRST_ON_DOC, ROWS], "doc@ft_0"),
     ] {
+        let queries = [
+            ("doc@ft_b", "(famili)", vec![1]),
+            (sparse, "(maison)", vec![2, 3]),
+        ];
         let dir = scratch_dir().await;
         let (before, regex_before) = {
             let engine = open(&dir).await;
             run(&engine, &[CREATE_TABLE]).await;
             run(&engine, &setup).await;
-            (
-                search(&engine, "doc@ft_b", "(famili)").await,
-                select_ids(&engine, regex).await,
-            )
+            let mut before = Vec::new();
+            for (target, query, want) in &queries {
+                let hits = search(&engine, target, query).await;
+                assert_eq!(
+                    sorted_ids(&hits),
+                    *want,
+                    "{setup:?}: {target} {query}: {hits:?}"
+                );
+                before.push(hits);
+            }
+            let regular = search(&engine, "doc@ft_b", "(maison)").await;
+            assert!(
+                !same_hits(&before[1], &regular),
+                "{setup:?}: {sparse} answered as doc@ft_b does: {regular:?}"
+            );
+            (before, select_ids(&engine, regex).await)
         };
-        assert_eq!(sorted_ids(&before), vec![1], "{setup:?}");
         assert_eq!(regex_before, vec![2, 3], "{setup:?}");
         let engine = open(&dir).await;
-        let after = search(&engine, "doc@ft_b", "(famili)").await;
-        assert_same_hits(
-            &after,
-            &before,
-            &format!("{setup:?}: doc@ft_b after a restart"),
-        );
+        for ((target, query, _), before) in queries.iter().zip(&before) {
+            let after = search(&engine, target, query).await;
+            assert_same_hits(
+                &after,
+                before,
+                &format!("{setup:?}: {target} {query} after a restart"),
+            );
+        }
         assert_eq!(
             select_ids(&engine, regex).await,
             regex_before,
