@@ -43,7 +43,7 @@
 #![feature(portable_simd)]
 
 use std::simd::f32x8;
-use std::simd::num::SimdFloat;
+use std::simd::num::{SimdFloat, SimdInt};
 use std::time::Instant;
 
 use index::plaid::{Bitmask, PlaidIndex, PlaidQuantizer};
@@ -631,6 +631,117 @@ fn main() {
         sink
     });
     println!("    transpose + centroid-major: {together:.3} ms");
+
+    // ── Anchor training kernels: the residual Gram and the gradient ───────
+    // `train_query_aware_centroids` takes two `batch x batch x dim` products per
+    // batch. `simd::ip` does one pair at a time - one broadcast, two loads, one
+    // fma. A 4x8 register block loads eight lanes of the second matrix once and
+    // folds them into four rows, i.e. four fma per load instead of one.
+    let b = 2048usize;
+    let xa = synth(b * dim, 1, 0x1234_5678_9ABC_DEF0);
+    let xr = synth(b * dim, 1, 0xFEDC_BA98_7654_3210);
+    let mut rt = vec![0f32; dim * b];
+    for i in 0..b {
+        for d in 0..dim {
+            rt[d * b + i] = xr[i * dim + d];
+        }
+    }
+    let mut g = vec![0f32; b * b];
+    let pairs = b * b;
+    let ip_gram = time(3, || {
+        let mut sink = 0.0f32;
+        for i in 0..b {
+            let row = &xa[i * dim..(i + 1) * dim];
+            for j in 0..b {
+                let v = ip(row, &xr[j * dim..(j + 1) * dim]);
+                g[i * b + j] = v;
+                sink += v;
+            }
+        }
+        sink
+    });
+    let blk_gram = time(3, || {
+        let mut sink = 0.0f32;
+        let mut i = 0;
+        while i < b {
+            let rows = (b - i).min(4);
+            let mut j = 0;
+            while j < b {
+                let mut acc = [f32x8::splat(0.0); 4];
+                let mut d = 0;
+                while d < dim {
+                    let bv = f32x8::from_slice(&rt[d * b + j..]);
+                    for (k, a) in acc.iter_mut().enumerate().take(rows) {
+                        *a += f32x8::splat(xa[(i + k) * dim + d]) * bv;
+                    }
+                    d += 1;
+                }
+                for (k, acc) in acc.iter().enumerate().take(rows) {
+                    let v = acc.to_array();
+                    sink += v[0];
+                    g[(i + k) * b + j..(i + k) * b + j + 8].copy_from_slice(&v);
+                }
+                j += 8;
+            }
+            i += 4;
+        }
+        sink
+    });
+    let mac = (pairs * dim) as f64;
+    println!(
+        "  anchor-training gram ({b}x{b}x{dim} = {:.1} G MAC): ip {ip_gram:.3} ms ({:.1} G MAC/s), \
+         4x8 block {blk_gram:.3} ms ({:.1} G MAC/s)",
+        mac / 1e9,
+        mac / ip_gram / 1e6,
+        mac / blk_gram / 1e6
+    );
+
+    // ── Is lower precision worth a format change? ─────────────────────────
+    // The router and the rerank are both dot-product bound after the rerank was
+    // rewritten (12.6 G MAC/s for `simd::ip`; a 4x8 block only reaches 15.9, so
+    // the kernel is already near the f32 SIMD peak). The only way left is fewer
+    // bits: an `i8` dot widens to `i16` products and accumulates in `i32`, which
+    // runs two 16-lane products per f32 vector operation.
+    // Cache-resident on purpose: the question is the kernel's throughput, not
+    // how many bytes it streams. At 64 k pairs the f32 side is bandwidth-bound
+    // (4.1 G MAC/s) and the ratio then flatters int8.
+    let n = 1 << 12;
+    let qa: Vec<i8> = (0..n * dim).map(|i| ((i * 37) % 251) as i8).collect();
+    let qb: Vec<i8> = (0..n * dim).map(|i| ((i * 53 + 11) % 241) as i8).collect();
+    let fa = synth(n * dim, 1, 0xAAAA_5555_AAAA_5555);
+    let fb = synth(n * dim, 1, 0x5555_AAAA_5555_AAAA);
+    let mut acc = vec![0f32; n];
+    let f32_ms = time(3, || {
+        let mut sink = 0.0f32;
+        for i in 0..n {
+            let v = ip(&fa[i * dim..(i + 1) * dim], &fb[i * dim..(i + 1) * dim]);
+            acc[i] = v;
+            sink += v;
+        }
+        sink
+    });
+    let i8_ms = time(3, || {
+        let mut sink = 0.0f32;
+        for i in 0..n {
+            let mut accv = std::simd::i32x16::splat(0);
+            for d in (0..dim).step_by(16) {
+                let av = std::simd::i8x16::from_slice(&qa[i * dim + d..]).cast::<i16>();
+                let bv = std::simd::i8x16::from_slice(&qb[i * dim + d..]).cast::<i16>();
+                accv += (av * bv).cast::<i32>();
+            }
+            let v = accv.reduce_sum() as f32;
+            acc[i] = v;
+            sink += v;
+        }
+        sink
+    });
+    let macs = (n * dim) as f64;
+    println!(
+        "  dot precision ({n} pairs x {dim} dims): f32 {f32_ms:.3} ms ({:.1} G MAC/s), \
+         i8 {i8_ms:.3} ms ({:.1} G MAC/s)",
+        macs / f32_ms / 1e6,
+        macs / i8_ms / 1e6
+    );
 
     // ── Recall against an exhaustive MaxSim ───────────────────────────────
     // `recall` as the second argument. Every setting here runs with the

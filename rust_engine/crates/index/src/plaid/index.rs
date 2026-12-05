@@ -1378,9 +1378,10 @@ impl PlaidIndex {
         n_ivf_probe: usize,
         centroid_score_threshold: f32,
         batch_size: u32,
-    ) -> (Vec<u32>, Vec<f32>, Vec<u32>) {
+    ) -> (Vec<u32>, Vec<f32>, Option<Vec<u32>>) {
         let dim = self.embedding_dimension as usize;
         let k = self.n_centroids as usize;
+        let nq_pad = n_query_tokens.next_multiple_of(8);
         let batch_size = if batch_size == 0 {
             Self::DEFAULT_CENTROID_BATCH_SIZE
         } else {
@@ -1388,6 +1389,18 @@ impl PlaidIndex {
         } as usize;
         let centroids = self.centroids_data();
         let norms = self.centroid_norms_neg_half();
+        // When the whole query x anchor matrix fits in this budget, keep it: the
+        // reference's stage-2 slices `S` - the full matrix - by the anchors a
+        // candidate carries, and holding it here costs one write per product the
+        // router already takes. Above the budget the sparse table bounds the
+        // memory, and `search_batched` scores the shortlist's own anchors.
+        const DENSE_FLOATS: usize = 2 << 20; // 8 MB
+        let dense = k * nq_pad <= DENSE_FLOATS;
+        let mut scores_rm = if dense {
+            vec![0f32; n_query_tokens * k]
+        } else {
+            Vec::new()
+        };
         // Per-token top-k: (score, centroid id), sorted descending.
         let mut heaps: Vec<Vec<(f32, u32)>> = vec![Vec::new(); n_query_tokens];
         let mut centroid_max_score = vec![f32::MIN; k];
@@ -1400,6 +1413,9 @@ impl PlaidIndex {
                     let mut score = crate::simd::ip(token, cent);
                     if !self.colbertsar_mode {
                         score += norms[c];
+                    }
+                    if dense {
+                        scores_rm[q * k + c] = score;
                     }
                     centroid_max_score[c] = centroid_max_score[c].max(score);
                     if n_ivf_probe == 0 {
@@ -1441,10 +1457,16 @@ impl PlaidIndex {
                 probed = nearest;
             }
         }
+        if dense {
+            return (
+                probed,
+                transpose_centroid_major(&scores_rm, k, n_query_tokens, nq_pad),
+                None,
+            );
+        }
         // Sparse scores, layout [n_sparse, nq_pad] so a row is a whole number of
         // lanes and the padding - `f32::MIN`, never a maximum - lets the
         // candidate approximation take lane-wise maxima.
-        let nq_pad = n_query_tokens.next_multiple_of(8);
         let mut sparse = vec![f32::MIN; probed.len() * nq_pad];
         let mut id_map = vec![u32::MAX; k];
         for (i, &cid) in probed.iter().enumerate() {
@@ -1459,7 +1481,7 @@ impl PlaidIndex {
                 sparse[i * nq_pad + q] = score;
             }
         }
-        (probed, sparse, id_map)
+        (probed, sparse, Some(id_map))
     }
 
     /// C++: `PlaidIndex::SearchWithBitmask`.
@@ -1617,6 +1639,7 @@ impl PlaidIndex {
             centroid_score_threshold,
             self.centroid_batch_size,
         );
+        let mut sparse = sparse;
         if probed.is_empty() {
             return PlaidQueryResult::default();
         }
@@ -1636,6 +1659,55 @@ impl PlaidIndex {
         if candidates.is_empty() {
             return PlaidQueryResult::default();
         }
+        // Stage-2 scores every anchor the shortlist carries, not only the ones
+        // the probe visited. A document enters through one probed list but keeps
+        // tokens in many others; the reference's `S` is the full query x anchor
+        // matrix and `nprobe` only decides which documents become candidates, so
+        // a term whose best anchor sits outside the probe still contributes.
+        // Without the terms it does not hold, the sum loses score mass by an
+        // amount that grows with `K` - exactly the regime this path exists for.
+        //
+        // When the whole matrix was affordable, `batched_ivf_probe` returned it
+        // and no anchor is missing. Otherwise the sparse table holds the probed
+        // anchors and the shortlist's own anchors are scored here, bounded by how
+        // many distinct anchors those documents carry rather than by `K`.
+        let nq_pad = n_query_tokens.next_multiple_of(8);
+        let mut id_map = id_map;
+        if let Some(map) = id_map.as_mut() {
+            let k = self.n_centroids as usize;
+            let dim = self.embedding_dimension as usize;
+            let mut missing = Vec::new();
+            let mut seen = vec![false; k];
+            for &doc_id in &candidates {
+                let start = self.doc_offsets[doc_id as usize] as usize;
+                let len = self.doc_lens[doc_id as usize] as usize;
+                for &cid in &self.centroid_ids[start..start + len] {
+                    let cid = cid as usize;
+                    if map[cid] == u32::MAX && !seen[cid] {
+                        seen[cid] = true;
+                        missing.push(cid as u32);
+                    }
+                }
+            }
+            if !missing.is_empty() {
+                let centroids = self.centroids_data();
+                let norms = self.centroid_norms_neg_half();
+                let base = sparse.len() / nq_pad;
+                sparse.resize((base + missing.len()) * nq_pad, f32::MIN);
+                for (i, &cid) in missing.iter().enumerate() {
+                    let row = base + i;
+                    map[cid as usize] = row as u32;
+                    let cent = &centroids[cid as usize * dim..(cid as usize + 1) * dim];
+                    for (q, token) in query.chunks_exact(dim).take(n_query_tokens).enumerate() {
+                        let mut score = crate::simd::ip(token, cent);
+                        if !self.colbertsar_mode {
+                            score += norms[cid as usize];
+                        }
+                        sparse[row * nq_pad + q] = score;
+                    }
+                }
+            }
+        }
         let mut doc_scores: Vec<(f32, u32)> = candidates
             .iter()
             .map(|&doc_id| {
@@ -1647,8 +1719,8 @@ impl PlaidIndex {
                         ids,
                         &sparse,
                         n_query_tokens,
-                        n_query_tokens.next_multiple_of(8),
-                        Some(&id_map),
+                        nq_pad,
+                        id_map.as_deref(),
                     ),
                     doc_id,
                 )
