@@ -43,7 +43,10 @@
 #   cpack  package the build directory
 #   sdk    build the Python wheel
 
-container="infinity_build_x64_v3"
+# The container name carries a hash of the checkout root, one container per
+# checkout: two checkouts (say /mnt/infinity-a and /mnt/infinity-b) each get
+# their own, so starting a build in one never `docker rm -f`s the other's.
+container_base="infinity_build_x64_v3"
 image="infiniflow/infinity-x64-x64-v3-builder:latest"
 
 # The v3 image's pre-installed vcpkg arm and the sysroot it was built against.
@@ -151,9 +154,8 @@ function fix_stdlib_modules() {
 }
 
 # A running container is only reusable if **this** checkout is visible inside
-# it. The container name is fixed, so a container created for another checkout
-# (one outside $HOME, mounted at its own path) would pass a name check while
-# `$root` does not exist there; the cmake step would then fail at `cd`.
+# it. The name is already per checkout, and this second check catches a stale
+# container whose mount was removed.
 function container_is_usable() {
     docker ps --format '{{.Names}}' | grep -qw "^$container$" || return 1
     docker exec "$container" test -f "$root/CMakeLists.txt" 2>/dev/null
@@ -174,6 +176,11 @@ function restore_ownership() {
 
 function ymake() {
     root=$(find_checkout_root) || exit 1
+    # One container per checkout root: a short digest keeps the name readable
+    # and Docker-legal, and makes two checkouts independent.
+    suffix=$(printf '%s' "$root" | md5sum 2>/dev/null | cut -c1-8)
+    [ -n "$suffix" ] || suffix=$(printf '%s' "$root" | cksum | cut -d' ' -f1)
+    container="${container_base}_${suffix}"
 
     if [ $# -eq 0 ]; then
         if container_is_usable; then
