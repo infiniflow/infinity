@@ -467,6 +467,13 @@ impl PlaidIndex {
         };
 
         if self.colbertsar_mode {
+            // The reference's `batch = 2048, epochs = 50` costs
+            // `2 * N * batch * dim` per epoch once the two Gram matrices are the
+            // one residual Gram (§`train_query_aware_centroids`): 69 G MAC per
+            // epoch on a 262 k-vector sample, 3.4 T MAC over 50 epochs. Kept as
+            // the reference has it - the batch is the paper's in-batch pseudo
+            // query set, so shrinking it changes what the objective sees, not
+            // just how long it takes.
             self.train_query_aware_centroids(
                 centroids_num,
                 &training,
@@ -615,6 +622,17 @@ impl PlaidIndex {
     }
 
     /// C++: `PlaidIndex::TrainQueryAwareCentroids` (ColBERTSaR mode).
+    ///
+    /// Every batch row contributes two similarities - to the centroid its row was
+    /// assigned (`qc`) and to the exact row (`qd`) - so one batch costs three
+    /// `batch x batch x dim` products: the two Gram matrices and the gradient.
+    /// The reference takes the two Gram matrices from
+    /// `matrixA_multiply_transpose_matrixB_output_to_C`; this port ran all three
+    /// as scalar double loops, which at the measured scalar rate (2.2 G MAC/s) is
+    /// 0.73 s per batch - 93 s per epoch, 78 minutes for the 50 epochs a build
+    /// asks for, against the 30 s plain k-means spends on the same corpus. The
+    /// kernels below are those products through [`crate::simd::ip`], split over
+    /// batch rows across threads the way `kmeans_l2` splits its own.
     #[allow(clippy::too_many_arguments)]
     fn train_query_aware_centroids(
         &mut self,
@@ -654,8 +672,28 @@ impl PlaidIndex {
         }
         self.compute_centroid_norms();
 
+        let threads = std::env::var("INF_KMEANS_THREADS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or_else(|| {
+                std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(1)
+            });
+        let batch_size = batch_size.max(1) as usize;
+        // Working copies: the kernels read plain slices instead of going through
+        // `MappedSlice` per element, and one batch's buffers are reused by every
+        // batch instead of being allocated 128 times per epoch.
+        let mut centroids = self.centroids_data.to_vec();
+        let mut batch_buf = vec![0f32; batch_size * dim];
+        let mut residual = vec![0f32; batch_size * dim];
+        let mut diff = vec![0f32; batch_size * batch_size];
+        let mut diff_t = vec![0f32; batch_size * batch_size];
+        let mut assignments = vec![0u32; batch_size];
+        let mut grad = vec![0f32; k * dim];
+        let mut per_thread: Vec<Vec<f32>> = vec![vec![0f32; k * dim]; threads];
         let mut indices: Vec<usize> = (0..embedding_num).collect();
-        let batch_size = batch_size.max(1);
+
         for _ in 0..n_epochs {
             // Fisher-Yates shuffle with the same deterministic RNG.
             for i in (1..embedding_num).rev() {
@@ -665,53 +703,90 @@ impl PlaidIndex {
                 let j = (rng % (i as u64 + 1)) as usize;
                 indices.swap(i, j);
             }
-            let mut grad = vec![0f32; k * dim];
-            for offset in (0..embedding_num).step_by(batch_size as usize) {
-                let cur = (batch_size as usize).min(embedding_num - offset);
-                grad.fill(0.0);
-                let batch: Vec<&[f32]> = (0..cur)
-                    .map(|j| {
-                        let at = indices[offset + j] * dim;
-                        &embedding_data[at..at + dim]
-                    })
-                    .collect();
-                // sims[j, k] = batch[j] · centroid[k]
-                let mut assignments = vec![0u32; cur];
-                for (j, b) in batch.iter().enumerate() {
-                    let mut best = 0usize;
-                    let mut best_val = f32::MIN;
-                    for c in 0..k {
-                        let cent = &self.centroids_data[c * dim..(c + 1) * dim];
-                        let val: f32 = b.iter().zip(cent).map(|(x, y)| x * y).sum();
-                        if val > best_val {
-                            best_val = val;
-                            best = c;
+            for offset in (0..embedding_num).step_by(batch_size) {
+                let cur = batch_size.min(embedding_num - offset);
+                // The batch is gathered once: the kernels below index rows of a
+                // contiguous buffer rather than following the shuffle.
+                for (j, &id) in indices[offset..offset + cur].iter().enumerate() {
+                    batch_buf[j * dim..(j + 1) * dim]
+                        .copy_from_slice(&embedding_data[id * dim..(id + 1) * dim]);
+                }
+                let batch = &batch_buf[..cur * dim];
+                let chunks = row_chunks(cur, threads);
+
+                // 1. The nearest centroid of every batch row, which is the argmax
+                //    of `qc` and assigns the row to a centroid.
+                {
+                    let mut rest: &mut [u32] = &mut assignments[..cur];
+                    std::thread::scope(|scope| {
+                        for &(start, end) in &chunks {
+                            let (mine, tail) = rest.split_at_mut(end - start);
+                            rest = tail;
+                            let centroids = centroids.as_slice();
+                            scope.spawn(move || {
+                                for (r, slot) in mine.iter_mut().enumerate() {
+                                    let row = &batch[(start + r) * dim..(start + r + 1) * dim];
+                                    let mut best = 0usize;
+                                    let mut best_val = f32::MIN;
+                                    for (c, cent) in centroids.chunks_exact(dim).enumerate() {
+                                        let val = crate::simd::ip(row, cent);
+                                        if val > best_val {
+                                            best_val = val;
+                                            best = c;
+                                        }
+                                    }
+                                    *slot = best as u32;
+                                }
+                            });
                         }
-                    }
-                    assignments[j] = best as u32;
+                    });
                 }
-                // qc[i][j] = batch[i] · centroid[assign[j]]
-                let mut qc = vec![0f32; cur * cur];
-                for i in 0..cur {
-                    for j in 0..cur {
-                        let cent = &self.centroids_data
-                            [assignments[j] as usize * dim..(assignments[j] as usize + 1) * dim];
-                        qc[i * cur + j] = batch[i].iter().zip(cent).map(|(x, y)| x * y).sum();
+
+                // 2. The residual of every row against the centroid it was
+                //    assigned: `r_j = c_{a(j)} - x_j`. The paper's approximation
+                //    error (§3.2, Eq. 7) is `Σ_i q_i · r_{m(i)}`, so the quantity
+                //    the objective needs is `diff[i][j] = x_i · r_j` - **one**
+                //    product, `X · Rᵀ`.
+                //
+                //    The reference builds `qc = X · Aᵀ` and `qd = X · Xᵀ` and
+                //    subtracts them, which is the same matrix at half again the
+                //    arithmetic and with the low bits of the difference gone
+                //    exactly when the residuals are small - i.e. when the anchors
+                //    are good, which is the regime the optimiser is driving
+                //    toward. Folding the two into the residual Gram is both
+                //    cheaper and better conditioned.
+                for j in 0..cur {
+                    let at = assignments[j] as usize * dim;
+                    for d in 0..dim {
+                        residual[j * dim + d] = centroids[at + d] - batch[j * dim + d];
                     }
                 }
-                // qd[i][j] = batch[i] · batch[j]
-                let mut qd = vec![0f32; cur * cur];
-                for i in 0..cur {
-                    for j in 0..cur {
-                        qd[i * cur + j] = batch[i].iter().zip(batch[j]).map(|(x, y)| x * y).sum();
-                    }
+                let residual = &residual[..cur * dim];
+                {
+                    let mut rest: &mut [f32] = &mut diff[..cur * cur];
+                    std::thread::scope(|scope| {
+                        for &(start, end) in &chunks {
+                            let (mine, tail) = rest.split_at_mut((end - start) * cur);
+                            rest = tail;
+                            scope.spawn(move || {
+                                for (r, out) in mine.chunks_exact_mut(cur).enumerate() {
+                                    let row = &batch[(start + r) * dim..(start + r + 1) * dim];
+                                    for (j, slot) in out.iter_mut().enumerate() {
+                                        *slot =
+                                            crate::simd::ip(row, &residual[j * dim..(j + 1) * dim]);
+                                    }
+                                }
+                            });
+                        }
+                    });
                 }
-                // diff_T[j][i] = (qc - qd)[i][j] / ||diff[i]||
-                let mut diff_t = vec![0f32; cur * cur];
+
+                // 3. `diff` transposed and normalised by its row norm, the form
+                //    the gradient below consumes.
                 for i in 0..cur {
                     let mut norm_sq = 0.0f32;
                     for j in 0..cur {
-                        let d = qc[i * cur + j] - qd[i * cur + j];
+                        let d = diff[i * cur + j];
                         diff_t[j * cur + i] = d;
                         norm_sq += d * d;
                     }
@@ -721,25 +796,65 @@ impl PlaidIndex {
                         diff_t[j * cur + i] *= inv;
                     }
                 }
-                // grad_contrib[j, d] = sum_i diff_T[j][i] * batch[i][d]
+
+                // 5. One `diffᵀ[j] · batch` per batch row, into a buffer of the
+                //    thread's own: two rows assigned to the same centroid would
+                //    otherwise race on the same gradient slots.
                 let scale = 1.0f32 / cur as f32;
-                for j in 0..cur {
-                    let cid = assignments[j] as usize;
-                    for d in 0..dim {
-                        let mut g = 0.0f32;
-                        for i in 0..cur {
-                            g += diff_t[j * cur + i] * batch[i][d];
+                for buffer in per_thread.iter_mut() {
+                    buffer.fill(0.0);
+                }
+                {
+                    let diff_t = &diff_t[..cur * cur];
+                    let assignments = &assignments[..cur];
+                    std::thread::scope(|scope| {
+                        for (buffer, &(start, end)) in per_thread.iter_mut().zip(&chunks) {
+                            let g = buffer.as_mut_slice();
+                            scope.spawn(move || {
+                                for j in start..end {
+                                    let at = assignments[j] as usize * dim;
+                                    let row = &diff_t[j * cur..(j + 1) * cur];
+                                    let mut d0 = 0usize;
+                                    while d0 + 8 <= dim {
+                                        let mut acc = f32x8::splat(0.0);
+                                        for (i, &coef) in row.iter().enumerate() {
+                                            acc += f32x8::splat(coef)
+                                                * f32x8::from_slice(&batch[i * dim + d0..]);
+                                        }
+                                        let stepped = f32x8::from_slice(&g[at + d0..])
+                                            + f32x8::splat(scale) * acc;
+                                        g[at + d0..at + d0 + 8]
+                                            .copy_from_slice(&stepped.to_array());
+                                        d0 += 8;
+                                    }
+                                    for d in d0..dim {
+                                        let mut sum = 0.0f32;
+                                        for (i, &coef) in row.iter().enumerate() {
+                                            sum += coef * batch[i * dim + d];
+                                        }
+                                        g[at + d] += scale * sum;
+                                    }
+                                }
+                            });
                         }
-                        grad[cid * dim + d] += scale * g;
+                    });
+                }
+
+                // 6. Sum the per-thread gradients and step the centroids.
+                grad.copy_from_slice(&per_thread[0]);
+                for buffer in &per_thread[1..] {
+                    for (slot, add) in grad.iter_mut().zip(buffer.iter()) {
+                        *slot += *add;
                     }
                 }
-                for c in 0..k {
+                for (c, delta) in grad.chunks_exact(dim).enumerate() {
+                    let at = c * dim;
                     for d in 0..dim {
-                        self.centroids_data.to_mut()[c * dim + d] -=
-                            learning_rate * grad[c * dim + d];
+                        centroids[at + d] -= learning_rate * delta[d];
                     }
                 }
             }
+            self.centroids_data.to_mut().copy_from_slice(&centroids);
             self.compute_centroid_norms();
         }
         Ok(())
@@ -2142,6 +2257,16 @@ fn transpose_centroid_major(
         }
     }
     out
+}
+
+/// `(start, end)` row ranges covering `rows` in `threads` contiguous chunks.
+fn row_chunks(rows: usize, threads: usize) -> Vec<(usize, usize)> {
+    let threads = threads.max(1);
+    let chunk = rows.div_ceil(threads).max(1);
+    (0..threads)
+        .map(|t| (t * chunk, ((t + 1) * chunk).min(rows)))
+        .filter(|(start, end)| start < end)
+        .collect()
 }
 
 /// Keeps `top` the `take` highest `(score, id)` pairs seen, descending by score.
