@@ -730,12 +730,19 @@ impl Engine {
             // never reach a chunk (measured: 210 rows in the table, the only
             // chunk still the 100 rows the first process dumped).
             //
-            // `text_index_for` maps the sealed chunks and re-indexes only from
-            // the first row they do not cover, so this costs the gap and not
-            // the table.
+            // `text_index_with_tokenizer_of_id` maps the sealed chunks and
+            // re-indexes only from the first row they do not cover, so this
+            // costs the gap and not the table. For a record with no sealed
+            // chunk, such as an index created on an empty table and not
+            // dumped since, the gap is the whole table.
             if kind.eq_ignore_ascii_case("FULLTEXT") {
+                // By the record's id: a column may carry several `FULLTEXT`
+                // indexes, and resolving by column loaded, for each of them,
+                // the one a plain `MATCH` resolves to (the first by name that
+                // is not sparse-gram), so the others failed as "not loaded".
                 let tokenizer = self.index_tokenizer(&table, &meta.column);
-                self.text_index_for(&table, &meta.column, tokenizer).await?;
+                self.text_index_with_tokenizer_of_id(&table, meta.id, &meta.column, tokenizer)
+                    .await?;
                 mounted += 1;
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
