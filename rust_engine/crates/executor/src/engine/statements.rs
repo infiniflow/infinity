@@ -1908,10 +1908,20 @@ impl Engine {
             else {
                 continue;
             };
+            // This column's index with that analyzer: `analyzers_by_index`
+            // spans every column, and another column's sparse-gram index of
+            // the same analyzer is not one `fulltext_filter_record` reads for
+            // this one.
             let index_name = entry
-                .analyzers_by_index
-                .iter()
-                .find(|(_, a)| *a == analyzer)
+                .column_index_analyzers
+                .get(column)
+                .and_then(|by_index| by_index.iter().find(|(_, a)| *a == analyzer))
+                .or_else(|| {
+                    entry
+                        .analyzers_by_index
+                        .iter()
+                        .find(|(_, a)| *a == analyzer)
+                })
                 .map(|(name, _)| name.clone())
                 .unwrap_or_else(|| format!("{column}_ft_index"));
             catalog = catalog.with_column(i, index_name, min_n, max_n, fold);
@@ -7368,8 +7378,30 @@ impl Engine {
         // The analyzed form of the query, as the indexed scan builds it: the
         // evaluator's query tree must hold the terms the index itself stores,
         // not the words as written.
+        //
+        // An `index=<name>` option names the record to read, and its terms are
+        // that record's: `fulltext_query_terms` analyzes with the column's
+        // tokenizer, which the scan pairs with the column's index.
+        // A text the named record makes no term of, such as one shorter than
+        // a sparse-gram index's grams, is answered from the column's index, as
+        // before; the `regex()` rewrite never sends one.
+        let named = crate::engine::state::fulltext_options(filter)
+            .and_then(|options| self.fulltext_filter_record(table, &column, options))
+            .filter(|(_, tokenizer)| match filter {
+                Expr::FullText(_, text, _) => {
+                    !crate::engine::state::tokenize_text(text, tokenizer).is_empty()
+                }
+                _ => false,
+            });
         let mut catalog = self.index_catalog(table, &columns);
         catalog.fulltext_terms = self.fulltext_query_terms(table, &columns, filter);
+        if let (Some((_, tokenizer)), Expr::FullText(_, text, _)) = (&named, filter) {
+            for terms in &mut catalog.fulltext_terms {
+                if terms.column == column && &terms.text == text {
+                    terms.terms = crate::engine::state::tokenize_text(text, tokenizer);
+                }
+            }
+        }
         let pushed = planner::index_scan::FilterExpressionPushDown::push_down_to_index_scan(
             filter, &catalog,
         )?;
@@ -7408,10 +7440,20 @@ impl Engine {
         // statement when the column has none (`IndexSource`); it never falls back
         // to reading the text column row by row. Doing that here made a missing
         // index look like a slow query instead of the schema mistake it is.
-        let tokenizer = self.index_tokenizer(table, &column);
-        let (index, tokenizer) = self
-            .text_index_with_tokenizer(table, &column, tokenizer)
-            .await?;
+        //
+        // The record an `index=<name>` option names (above); the column alone
+        // resolves to the one a plain `MATCH` reads.
+        let (index, tokenizer) = match named {
+            Some((id, tokenizer)) => {
+                self.text_index_with_tokenizer_of_id(table, id, &column, tokenizer)
+                    .await?
+            }
+            None => {
+                let tokenizer = self.index_tokenizer(table, &column);
+                self.text_index_with_tokenizer(table, &column, tokenizer)
+                    .await?
+            }
+        };
         // A writer holding the column invalidates this whole answer, and the
         // `FulltextIndex` trait cannot report it: `postings` returns positions
         // only. `RowFulltextProvider` falls back to `local_hit` on a busy index,

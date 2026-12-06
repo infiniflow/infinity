@@ -5822,6 +5822,43 @@ impl Engine {
         analyzer_family(&name)
     }
 
+    /// The `FULLTEXT` record of `column` that a `filter_fulltext` names with
+    /// `index=<name>` in `options`: its catalog id and the tokenizer it was
+    /// created with. `None` when the options name no index, or one that is
+    /// not a `FULLTEXT` index of `column`.
+    ///
+    /// The `regex()` rewrite names the sparse-gram index this way
+    /// (`RegexIndexRewrite`). Resolving the column instead gave the record a
+    /// plain `MATCH` reads, the regular one when the column has both, which
+    /// holds no n-grams, so the filter admitted no row.
+    pub(crate) fn fulltext_filter_record(
+        &self,
+        table: &str,
+        column: &str,
+        options: &str,
+    ) -> Option<(u64, TextTokenizer)> {
+        let name = options.split(';').find_map(|part| {
+            let (key, value) = part.split_once('=')?;
+            key.trim()
+                .eq_ignore_ascii_case("index")
+                .then(|| value.trim())
+        })?;
+        let record = self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))
+            .ok()?
+            .into_iter()
+            .find(|im| {
+                im.name == name
+                    && im.column == column
+                    && im.index_type.eq_ignore_ascii_case("FULLTEXT")
+            })?;
+        let tokenizer =
+            self.index_tokenizer_of_name(table, name, self.index_tokenizer(table, column));
+        Some((record.id, tokenizer))
+    }
+
     /// The tokeniser **one catalog record** was created with.
     ///
     /// All three settings - analyzer family, delimiters, stemmer - come from
