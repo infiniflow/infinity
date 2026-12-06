@@ -168,6 +168,19 @@ pub(crate) fn set_analyzer_fill_hook(hook: AnalyzerFillHook) {
     ANALYZER_FILL_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Makes the next catalog read of [`Engine::try_hydrate_analyzers`] on this
+    /// thread fail, as a storage error would.
+    static ANALYZER_READ_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Fails the next analyzer fill's catalog read on this thread.
+#[cfg(test)]
+pub(crate) fn fail_next_analyzer_read() {
+    ANALYZER_READ_FAILS.with(|fails| fails.set(true));
+}
+
 impl Engine {
     /// Rebuilds all declared indexes from stored rows (called on open).
     pub(crate) fn rebuild_indexes(&self) -> Result<()> {
@@ -5729,21 +5742,37 @@ impl Engine {
     /// analyzer instead of the `standard` its record names, and a dropped
     /// index's analyzer stayed the column's, so `regex()` was rewritten
     /// against a sparse-gram index that was gone.
+    ///
+    /// A catalog read that fails leaves the maps as they were and not marked
+    /// filled, so the next reader tries again; [`Self::try_hydrate_analyzers`]
+    /// reports the failure to a caller that must not go on without them.
     pub(crate) fn hydrate_analyzers(&self, table: &str) {
+        let _ = self.try_hydrate_analyzers(table);
+    }
+
+    /// [`Self::hydrate_analyzers`], reporting a failed catalog read.
+    ///
+    /// Reading it as no records cleared maps that were right and marked them
+    /// filled, so every reader after it went on without the table's analyzers
+    /// until the next DDL.
+    pub(crate) fn try_hydrate_analyzers(&self, table: &str) -> Result<()> {
         let key = self.table_key(table);
         let epoch = {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(key.clone()).or_default();
             if entry.analyzers_loaded {
-                return;
+                return Ok(());
             }
             entry.analyzers_epoch
         };
+        #[cfg(test)]
+        if ANALYZER_READ_FAILS.with(|fails| fails.replace(false)) {
+            return Err(Error::Invalid("injected catalog read failure".to_string()));
+        }
         let metas = self
             .storage
             .catalog
-            .indexes_of_table(&self.qualified_table(table))
-            .unwrap_or_default();
+            .indexes_of_table(&self.qualified_table(table))?;
         #[cfg(test)]
         if let Some(hook) = ANALYZER_FILL_HOOK.with(|slot| slot.borrow_mut().take()) {
             hook(self);
@@ -5751,7 +5780,7 @@ impl Engine {
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(key).or_default();
         if entry.analyzers_loaded {
-            return;
+            return Ok(());
         }
         // Replaced, not merged: an index dropped since the last fill must not
         // stay in them.
@@ -5788,6 +5817,7 @@ impl Engine {
         // A DDL that committed after the catalog was read leaves the flag
         // clear, so the next reader fills the maps again with it.
         entry.analyzers_loaded = entry.analyzers_epoch == epoch;
+        Ok(())
     }
 
     /// Makes the next reader rebuild the table's analyzer maps from the

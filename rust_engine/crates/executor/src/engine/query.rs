@@ -2334,6 +2334,10 @@ impl Engine {
                 // moved the cost into the first query and produced an index that
                 // did not exist on disk until somebody searched.
                 if has_rows && index_type.eq_ignore_ascii_case("FULLTEXT") {
+                    // The build tokenises with the analyzer the new record
+                    // names. A failed read of it is reported rather than
+                    // building the index with another one.
+                    self.try_hydrate_analyzers(table)?;
                     let tokenizer = self.index_tokenizer(table, column);
                     if let Some(index_id) = created_index_id {
                         self.text_index_with_tokenizer_of_id(table, index_id, column, tokenizer)

@@ -12178,6 +12178,73 @@ mod tests {
         );
     }
 
+    /// A catalog read that fails while the analyzer maps are filled leaves
+    /// them as they were and not marked filled, and the next reader fills them.
+    ///
+    /// Read as no records, it cleared maps that were right and marked them
+    /// filled, so the table's queries went on without their analyzers until
+    /// the next DDL.
+    #[tokio::test]
+    async fn a_failed_analyzer_read_keeps_the_maps_and_is_tried_again() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE ar (id INT, doc VARCHAR);",
+            "CREATE INDEX ar_kw ON ar (doc) USING FULLTEXT WITH (analyzer='keyword');",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        e.hydrate_analyzers("ar");
+        let maps = |e: &Engine| {
+            let tables = e.tables.lock().unwrap();
+            let entry = tables.get(&e.table_key("ar")).unwrap();
+            (
+                entry.analyzers_by_index.get("ar_kw").cloned(),
+                entry.analyzers_loaded,
+            )
+        };
+        assert_eq!(maps(&e), (Some("keyword".to_string()), true));
+        e.reload_analyzers("ar");
+        crate::engine::index_build::fail_next_analyzer_read();
+        assert!(e.try_hydrate_analyzers("ar").is_err());
+        assert_eq!(maps(&e), (Some("keyword".to_string()), false));
+        e.hydrate_analyzers("ar");
+        assert_eq!(maps(&e), (Some("keyword".to_string()), true));
+    }
+
+    /// `CREATE INDEX` of a `FULLTEXT` index reports a failed read of the
+    /// analyzer its record names, instead of building the index with another:
+    /// the index answers "not loaded" until a write or a restart builds it.
+    #[tokio::test]
+    async fn create_index_reports_a_failed_analyzer_read() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE ac (id INT, doc VARCHAR);",
+            "INSERT INTO ac VALUES (1, 'Running Families');",
+            "CREATE INDEX ac_std ON ac (doc) USING FULLTEXT WITH (analyzer='standard');",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        e.hydrate_analyzers("ac");
+        crate::engine::index_build::fail_next_analyzer_read();
+        assert!(e
+            .execute("CREATE INDEX ac_kw ON ac (doc) USING FULLTEXT WITH (analyzer='keyword');")
+            .await
+            .is_err());
+        let unbuilt = e
+            .execute("SELECT id FROM ac SEARCH MATCH TEXT ('doc@ac_kw', 'Running', 'topn=10');")
+            .await;
+        assert!(
+            matches!(&unbuilt, Err(error) if error.to_string().contains("not loaded")),
+            "{unbuilt:?}"
+        );
+    }
+
     /// A reopened directory must keep the analyzer each full-text record was
     /// created with.
     ///
