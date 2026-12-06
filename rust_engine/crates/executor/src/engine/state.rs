@@ -5619,6 +5619,7 @@ impl Default for TableEntry {
             imports: None,
             analyzers_by_index: Default::default(),
             analyzers_loaded: false,
+            analyzers_epoch: 0,
             column_index_analyzers: Default::default(),
             comments: Default::default(),
             hnsw_mem: Default::default(),
@@ -6064,7 +6065,8 @@ pub(crate) struct TableEntry {
     pub(crate) delete_ts: Option<Vec<u64>>,
     /// Segments allocated by the row-id allocator, by id.
     pub(crate) segments: std::collections::BTreeMap<u32, SegmentEntry>,
-    /// Full-text analyzer per column (`CREATE INDEX … WITH (analyzer=…)`).
+    /// Full-text analyzer per column: that of its first `FULLTEXT` record by
+    /// name (`CREATE INDEX … WITH (analyzer=…)`).
     pub(crate) analyzers: HashMap<String, String>,
     /// Import extent per sealed segment `(segment, rows, first create ts)`,
     /// rebuilt from the block `version` records and the segment's prefilter.
@@ -6073,10 +6075,15 @@ pub(crate) struct TableEntry {
     pub(crate) analyzers_by_index: HashMap<String, String>,
     /// Whether the three analyzer maps above were reconciled with the catalog.
     ///
-    /// `CREATE INDEX` is their only writer, so a reopened process has them empty
-    /// until the first `CREATE INDEX`; [`Self::hydrate_analyzers`] fills them once
-    /// per table from the index records' `options`.
+    /// [`Self::hydrate_analyzers`] is their only writer: it fills them from the
+    /// index records' `options`, and a DDL that creates or drops an index
+    /// clears this flag so the next reader fills them again, as a restart does.
     pub(crate) analyzers_loaded: bool,
+    /// Bumped by every DDL that clears [`Self::analyzers_loaded`].
+    ///
+    /// A reader that read the catalog before such a DDL committed must not
+    /// mark its maps loaded, or they would miss that DDL until the next one.
+    pub(crate) analyzers_epoch: u64,
     /// Every full-text index of a column, index name → analyzer, sorted by
     /// index name (`SearchDriver::GetAnalyzerName` walks exactly this shape).
     pub(crate) column_index_analyzers: HashMap<String, std::collections::BTreeMap<String, String>>,

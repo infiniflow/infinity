@@ -388,7 +388,17 @@ impl Engine {
             // A build that is running right now may target an index being
             // dropped; the bump keeps it from publishing after the fact.
             if !text_ids.is_empty() {
-                entry.text_epoch = entry.text_epoch.wrapping_add(1);
+                let current = entry.text_epoch;
+                entry.text_epoch = current.wrapping_add(1);
+                // The caches left index rows a drop does not move, so the ones
+                // current before it stay current, as a compaction re-stamps the
+                // ones it keeps. Left on the old epoch, `DROP INDEX` of one
+                // `FULLTEXT` index made every other one answer "not loaded".
+                for built in entry.text_built.values_mut() {
+                    if built.0 == current {
+                        built.0 = entry.text_epoch;
+                    }
+                }
             }
             for id in &text_ids {
                 entry.text_built.remove(id);
@@ -434,6 +444,9 @@ impl Engine {
                 entry.hnsw_topup = true;
             }
         }
+        // The analyzer maps still name the dropped records, so a query could be
+        // analyzed with a dropped index's analyzer until a restart.
+        self.reload_analyzers(table);
         self.recompute_memindex_total();
     }
 

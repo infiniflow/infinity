@@ -1891,6 +1891,13 @@ impl Engine {
         columns: &[String],
     ) -> planner::regex_rewrite::RegexIndexCatalog {
         use planner::regex_rewrite::RegexIndexCatalog;
+        // The maps as the catalog has them now: left as they were before a
+        // `DROP INDEX`, they still named a dropped sparse-gram index, and the
+        // rewrite then read an index that is gone and admitted no row. When
+        // they cannot be read, no rewrite: `regex()` stays an exact filter.
+        if self.try_hydrate_analyzers(table).is_err() {
+            return RegexIndexCatalog::new();
+        }
         let key = self.table_key(table);
         let mut catalog = RegexIndexCatalog::new();
         let tables = self.tables.lock().unwrap();
@@ -11180,25 +11187,28 @@ impl Engine {
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
         let schema = self.table_schema(table)?;
         // `column2analyzer`: the driver only needs the column's analyzer name.
-        let field2analyzer: HashMap<String, HashMap<String, String>> = {
+        // It is the one a plain `MATCH` on the column resolves to, as each
+        // leaf is scored against that index with that tokenizer below. The
+        // column's entry in `analyzers` is its first index by name, which may
+        // be a sparse-gram one a plain `MATCH` skips: `doc:famili` was then
+        // analyzed into n-grams the scored index does not hold and matched no
+        // row.
+        self.hydrate_analyzers(table);
+        let analyzed_columns: Vec<String> = {
             let key = self.table_key(table);
             let guard = self.tables.lock().unwrap();
             guard
                 .get(&key)
-                .map(|entry| {
-                    entry
-                        .analyzers
-                        .iter()
-                        .map(|(column, analyzer)| {
-                            (
-                                column.clone(),
-                                HashMap::from([(String::new(), analyzer.clone())]),
-                            )
-                        })
-                        .collect()
-                })
+                .map(|entry| entry.analyzers.keys().cloned().collect())
                 .unwrap_or_default()
         };
+        let field2analyzer: HashMap<String, HashMap<String, String>> = analyzed_columns
+            .into_iter()
+            .filter_map(|column| {
+                let analyzer = self.column_analyzer_name(table, &column)?;
+                Some((column, HashMap::from([(String::new(), analyzer)])))
+            })
+            .collect();
         let default_field = params
             .split(';')
             .filter_map(|p| p.split_once('='))
