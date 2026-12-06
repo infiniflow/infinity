@@ -12139,6 +12139,45 @@ mod tests {
         assert!((pick(&sealed, "2") - pick(&ranked, "2")).abs() < 1e-4);
     }
 
+    /// An index created while a reader fills the analyzer maps from the
+    /// catalog is in the maps the next reader sees.
+    ///
+    /// The fill read the catalog before the record existed and filled the maps
+    /// after the `CREATE INDEX` had asked for a refill. Marking them filled
+    /// anyway left the index without its analyzer until the next DDL or a
+    /// restart, so it was built and queried with another one.
+    #[tokio::test]
+    async fn an_index_created_during_an_analyzer_fill_is_seen_by_the_next_reader() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE af (id INT, doc VARCHAR);")
+            .await
+            .unwrap();
+        crate::engine::index_build::set_analyzer_fill_hook(Box::new(|engine: &Engine| {
+            // A concurrent `CREATE INDEX`: its record commits, then it asks
+            // for a refill.
+            engine
+                .storage
+                .catalog
+                .create_index_typed(
+                    "af_kw",
+                    "af",
+                    "doc",
+                    "FULLTEXT",
+                    &[("ANALYZER".to_string(), "keyword".to_string())],
+                )
+                .unwrap();
+            engine.reload_analyzers("af");
+        }));
+        e.hydrate_analyzers("af");
+        assert_eq!(
+            e.analyzer_recorded_for_index("af", "af_kw").as_deref(),
+            Some("keyword")
+        );
+    }
+
     /// A reopened directory must keep the analyzer each full-text record was
     /// created with.
     ///

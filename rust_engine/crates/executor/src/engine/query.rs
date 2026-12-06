@@ -2281,29 +2281,10 @@ impl Engine {
                 // in-memory registry (the reference keys `MemIndex` by
                 // `(index_id, segment)`); a column may carry several indexes.
                 let created_index_id = Some(created_meta.id);
-                // remember the analyzer so fulltext matching can tokenise compatibly
-                // The option name is `ANALYZER` in SQL but `analyzer` over the
-                // API (the reference lower-cases every `InitParameter` there),
-                // so match it case-insensitively.
-                if let Some((_, a)) = opts
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case("ANALYZER"))
-                {
-                    // C++ keeps `InitParameter::param_value_` verbatim: the
-                    // name is case sensitive and its suffix carries parameters
-                    // (`whitespace-<delims>`, `ngram-<n>`, `rag-fine-<lang>`).
-                    let a = a.trim().trim_matches(|c| c == '\'' || c == '"').to_string();
-                    let key = self.table_key(table);
-                    let mut tables = self.tables.lock().unwrap();
-                    let entry = tables.entry(key).or_default();
-                    entry.analyzers.insert(column.clone(), a.clone());
-                    entry
-                        .column_index_analyzers
-                        .entry(column.clone())
-                        .or_default()
-                        .insert(name.clone(), a.clone());
-                    entry.analyzers_by_index.insert(name.clone(), a);
-                }
+                // The new record's analyzer is read back from the catalog, as a
+                // restart reads it, before the build below tokenises with it:
+                // a record declared without one names `standard` there.
+                self.reload_analyzers(table);
                 // A functional index is materialised from its base column; the
                 // expression itself is not a column of the table.
                 let has_rows = self

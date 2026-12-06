@@ -150,6 +150,24 @@ impl TailState {
     }
 }
 
+#[cfg(test)]
+type AnalyzerFillHook = Box<dyn FnOnce(&Engine)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs inside [`Engine::hydrate_analyzers`] after it read the catalog and
+    /// before it fills the maps. The tests use it to land a DDL in exactly that
+    /// window, which is otherwise a race.
+    static ANALYZER_FILL_HOOK: std::cell::RefCell<Option<AnalyzerFillHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs [`ANALYZER_FILL_HOOK`] for this thread; it runs once.
+#[cfg(test)]
+pub(crate) fn set_analyzer_fill_hook(hook: AnalyzerFillHook) {
+    ANALYZER_FILL_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+}
+
 impl Engine {
     /// Rebuilds all declared indexes from stored rows (called on open).
     pub(crate) fn rebuild_indexes(&self) -> Result<()> {
@@ -5695,36 +5713,51 @@ impl Engine {
 
     /// Fills a table's analyzer maps from the catalog's index records.
     ///
-    /// `CREATE INDEX … WITH (analyzer=…)` is the only writer of `analyzers`,
-    /// `analyzers_by_index` and `column_index_analyzers`, so a reopened process
-    /// starts with all three empty: `index_tokenizer` then fell back to the
+    /// A reopened process starts with `analyzers`, `analyzers_by_index` and
+    /// `column_index_analyzers` empty: `index_tokenizer` then fell back to the
     /// default analyzer, and an index rebuilt from the persisted rows
     /// re-tokenised every row with it. That silently changed the answer of a
     /// `ngram`/`ik`/`rag-chinese` column and dropped the doc payload of a
     /// `rankfeatures` one. Each `FULLTEXT` record keeps its analyzer in its
-    /// catalog `options`, so the maps are rebuilt from there once per table.
+    /// catalog `options`, so the maps are rebuilt from there.
+    ///
+    /// This is also how a running process sees its own `CREATE INDEX` and
+    /// `DROP INDEX` ([`Self::reload_analyzers`]), so it holds what a restart
+    /// would. Those statements used to patch the maps themselves, each with
+    /// its own rule: an index declared without an analyzer was recorded
+    /// nowhere, so it was built and queried with the column's other index's
+    /// analyzer instead of the `standard` its record names, and a dropped
+    /// index's analyzer stayed the column's, so `regex()` was rewritten
+    /// against a sparse-gram index that was gone.
     pub(crate) fn hydrate_analyzers(&self, table: &str) {
         let key = self.table_key(table);
-        let loaded = self
-            .tables
-            .lock()
-            .unwrap()
-            .get(&key)
-            .is_some_and(|entry| entry.analyzers_loaded);
-        if loaded {
-            return;
-        }
+        let epoch = {
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(key.clone()).or_default();
+            if entry.analyzers_loaded {
+                return;
+            }
+            entry.analyzers_epoch
+        };
         let metas = self
             .storage
             .catalog
             .indexes_of_table(&self.qualified_table(table))
             .unwrap_or_default();
+        #[cfg(test)]
+        if let Some(hook) = ANALYZER_FILL_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook(self);
+        }
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(key).or_default();
         if entry.analyzers_loaded {
             return;
         }
-        entry.analyzers_loaded = true;
+        // Replaced, not merged: an index dropped since the last fill must not
+        // stay in them.
+        entry.analyzers_by_index.clear();
+        entry.column_index_analyzers.clear();
+        entry.analyzers.clear();
         for meta in metas {
             if !meta.index_type.eq_ignore_ascii_case("FULLTEXT") {
                 continue;
@@ -5751,6 +5784,24 @@ impl Engine {
                 .analyzers
                 .entry(meta.column.clone())
                 .or_insert_with(|| analyzer_name);
+        }
+        // A DDL that committed after the catalog was read leaves the flag
+        // clear, so the next reader fills the maps again with it.
+        entry.analyzers_loaded = entry.analyzers_epoch == epoch;
+    }
+
+    /// Makes the next reader rebuild the table's analyzer maps from the
+    /// catalog ([`Self::hydrate_analyzers`]): called after a DDL that adds or
+    /// removes a `FULLTEXT` record has committed.
+    ///
+    /// A table with no entry has no maps to rebuild, and any fill in flight
+    /// created the entry before it read the catalog, so nothing is missed by
+    /// not creating one here (a dropped table's entry stays gone).
+    pub(crate) fn reload_analyzers(&self, table: &str) {
+        let key = self.table_key(table);
+        if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
+            entry.analyzers_loaded = false;
+            entry.analyzers_epoch = entry.analyzers_epoch.wrapping_add(1);
         }
     }
 
