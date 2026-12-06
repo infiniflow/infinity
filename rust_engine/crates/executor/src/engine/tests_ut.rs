@@ -12214,11 +12214,13 @@ mod tests {
         assert_eq!(maps(&e), (Some("keyword".to_string()), true));
     }
 
-    /// `CREATE INDEX` of a `FULLTEXT` index reports a failed read of the
-    /// analyzer its record names, instead of building the index with another:
-    /// the index answers "not loaded" until a write or a restart builds it.
+    /// `CREATE INDEX` builds a `FULLTEXT` index with the analyzer its own
+    /// record names, even when a read of the table's analyzer maps fails.
+    ///
+    /// The build took its analyzer from the maps, so a failed fill left the
+    /// new index out of them and it was built with the column's other one.
     #[tokio::test]
-    async fn create_index_reports_a_failed_analyzer_read() {
+    async fn create_index_builds_with_its_own_analyzer_when_an_analyzer_read_fails() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
@@ -12232,17 +12234,118 @@ mod tests {
         }
         e.hydrate_analyzers("ac");
         crate::engine::index_build::fail_next_analyzer_read();
-        assert!(e
-            .execute("CREATE INDEX ac_kw ON ac (doc) USING FULLTEXT WITH (analyzer='keyword');")
+        e.execute("CREATE INDEX ac_kw ON ac (doc) USING FULLTEXT WITH (analyzer='keyword');")
             .await
-            .is_err());
-        let unbuilt = e
-            .execute("SELECT id FROM ac SEARCH MATCH TEXT ('doc@ac_kw', 'Running', 'topn=10');")
-            .await;
-        assert!(
-            matches!(&unbuilt, Err(error) if error.to_string().contains("not loaded")),
-            "{unbuilt:?}"
+            .unwrap();
+        // Spend the failure if the statement did not, then read the maps.
+        let _ = e.try_hydrate_analyzers("ac");
+        e.hydrate_analyzers("ac");
+        // `keyword` keeps `Running` as written; `standard` would hold `run`.
+        for (word, want) in [("Running", vec!["1"]), ("run", vec![])] {
+            let sql =
+                format!("SELECT id FROM ac SEARCH MATCH TEXT ('doc@ac_kw', '{word}', 'topn=10');");
+            assert_eq!(query_column(&e, &sql).await, want, "{sql}");
+        }
+    }
+
+    /// `CREATE INDEX` builds with the analyzer name as the catalog stores it,
+    /// trimmed of spaces and quotes, so the index answers the same before and
+    /// after a restart.
+    #[tokio::test]
+    async fn create_index_builds_with_the_analyzer_as_the_catalog_stores_it() {
+        async fn answers(e: &Engine) -> Vec<Vec<String>> {
+            let mut out = Vec::new();
+            for word in ["families,run", "families", "running"] {
+                let sql =
+                    format!("SELECT id FROM ak SEARCH MATCH TEXT ('doc', '{word}', 'topn=10');");
+                out.push(query_column(e, &sql).await);
+            }
+            out
+        }
+        for analyzer in ["' keyword '", "'\"keyword\"'"] {
+            let dir = tempdir().unwrap();
+            let live = {
+                let e = Engine::open_async(dir.path(), Default::default())
+                    .await
+                    .unwrap();
+                for statement in [
+                    "CREATE TABLE ak (id INT, doc VARCHAR);".to_string(),
+                    "INSERT INTO ak VALUES (1, 'Running Families,run');".to_string(),
+                    format!(
+                        "CREATE INDEX ak_kw ON ak (doc) USING FULLTEXT WITH (analyzer={analyzer});"
+                    ),
+                ] {
+                    e.execute(&statement).await.unwrap();
+                }
+                answers(&e).await
+            };
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            assert_eq!(live, answers(&e).await, "analyzer={analyzer}");
+        }
+    }
+
+    /// `CREATE INDEX` builds an index declared without an analyzer with
+    /// `standard`, as its record stores it and a restart builds it, next to an
+    /// index of another analyzer.
+    #[tokio::test]
+    async fn create_index_without_an_analyzer_builds_with_standard() {
+        let dir = tempdir().unwrap();
+        // `unn` is a gram of `running`, not a `standard` term.
+        let filter = "filter_fulltext('doc', 'unn', 'index=an_b')";
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            for statement in [
+                "CREATE TABLE an (id INT, doc VARCHAR);",
+                "INSERT INTO an VALUES (1, 'Running Families');",
+                "CREATE INDEX an_a ON an (doc) USING FULLTEXT WITH (analyzer='ngram-3');",
+                "CREATE INDEX an_b ON an (doc) USING FULLTEXT;",
+            ] {
+                e.execute(statement).await.unwrap();
+            }
+            assert_eq!(
+                ids_of(&e, "an", filter).await,
+                Vec::<i64>::new(),
+                "in-process"
+            );
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_of(&e, "an", filter).await,
+            Vec::<i64>::new(),
+            "after a restart"
         );
+    }
+
+    /// `regex()` stays an exact row filter when the analyzer maps cannot be
+    /// read after `DROP INDEX` of the column's sparse-gram index.
+    ///
+    /// The rewrite read the maps as they were before the drop, so it named
+    /// the dropped index, read the column's regular one instead, and admitted
+    /// no row for a pattern inside a word.
+    #[tokio::test]
+    async fn regex_stays_exact_when_an_analyzer_read_fails() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE rf (id INT, doc VARCHAR);",
+            "INSERT INTO rf VALUES (1, 'running families'), (2, 'la maison bleue');",
+            "CREATE INDEX rf_std ON rf (doc) USING FULLTEXT WITH (analyzer='standard');",
+            "CREATE INDEX rf_sg ON rf (doc) USING FULLTEXT WITH (analyzer='sparsegram-3-12');",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(ids_of(&e, "rf", "regex(doc, 'amil')").await, vec![1]);
+        e.execute("DROP INDEX rf_sg ON rf;").await.unwrap();
+        crate::engine::index_build::fail_next_analyzer_read();
+        assert_eq!(ids_of(&e, "rf", "regex(doc, 'amil')").await, vec![1]);
     }
 
     /// A reopened directory must keep the analyzer each full-text record was

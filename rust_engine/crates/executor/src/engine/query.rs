@@ -2334,14 +2334,28 @@ impl Engine {
                 // moved the cost into the first query and produced an index that
                 // did not exist on disk until somebody searched.
                 if has_rows && index_type.eq_ignore_ascii_case("FULLTEXT") {
-                    // The build tokenises with the analyzer the new record
-                    // names. A failed read of it is reported rather than
-                    // building the index with another one.
-                    self.try_hydrate_analyzers(table)?;
-                    let tokenizer = self.index_tokenizer(table, column);
+                    // Built with the analyzer of the record just created, taken
+                    // from the record rather than from the table's analyzer
+                    // maps: a fill of those can fail or overlap another DDL,
+                    // and the index would then hold another analyzer's
+                    // postings. The name as the catalog stores it, so a
+                    // restart builds the index the same way: trimmed of spaces
+                    // and quotes, and `standard` for a record declared without.
+                    let analyzer = created_meta
+                        .options
+                        .iter()
+                        .find(|(key, _)| key.eq_ignore_ascii_case("ANALYZER"))
+                        .map_or("standard", |(_, value)| {
+                            value.trim().trim_matches(|c| c == '\'' || c == '"')
+                        });
                     if let Some(index_id) = created_index_id {
-                        self.text_index_with_tokenizer_of_id(table, index_id, column, tokenizer)
-                            .await?;
+                        self.text_index_for_id(
+                            table,
+                            index_id,
+                            column,
+                            TextTokenizer::from_analyzer_name(analyzer),
+                        )
+                        .await?;
                     }
                 }
                 if index_type.eq_ignore_ascii_case("HNSW") {

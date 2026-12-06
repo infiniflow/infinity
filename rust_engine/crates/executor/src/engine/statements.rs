@@ -1893,8 +1893,11 @@ impl Engine {
         use planner::regex_rewrite::RegexIndexCatalog;
         // The maps as the catalog has them now: left as they were before a
         // `DROP INDEX`, they still named a dropped sparse-gram index, and the
-        // rewrite then read an index that is gone and admitted no row.
-        self.hydrate_analyzers(table);
+        // rewrite then read an index that is gone and admitted no row. When
+        // they cannot be read, no rewrite: `regex()` stays an exact filter.
+        if self.try_hydrate_analyzers(table).is_err() {
+            return RegexIndexCatalog::new();
+        }
         let key = self.table_key(table);
         let mut catalog = RegexIndexCatalog::new();
         let tables = self.tables.lock().unwrap();
