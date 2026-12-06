@@ -12249,8 +12249,8 @@ mod tests {
     }
 
     /// `CREATE INDEX` builds with the analyzer name as the catalog stores it,
-    /// trimmed of spaces and quotes, so the index answers the same before and
-    /// after a restart.
+    /// trimmed of spaces and quotes: a padded or quoted `keyword` answers as
+    /// `keyword` itself, before and after a restart.
     #[tokio::test]
     async fn create_index_builds_with_the_analyzer_as_the_catalog_stores_it() {
         async fn answers(e: &Engine) -> Vec<Vec<String>> {
@@ -12262,7 +12262,7 @@ mod tests {
             }
             out
         }
-        for analyzer in ["' keyword '", "'\"keyword\"'"] {
+        async fn live_and_restart(analyzer: &str) -> [Vec<Vec<String>>; 2] {
             let dir = tempdir().unwrap();
             let live = {
                 let e = Engine::open_async(dir.path(), Default::default())
@@ -12270,7 +12270,8 @@ mod tests {
                     .unwrap();
                 for statement in [
                     "CREATE TABLE ak (id INT, doc VARCHAR);".to_string(),
-                    "INSERT INTO ak VALUES (1, 'Running Families,run');".to_string(),
+                    "INSERT INTO ak VALUES (1, 'Running Families,run'), (2, 'running families');"
+                        .to_string(),
                     format!(
                         "CREATE INDEX ak_kw ON ak (doc) USING FULLTEXT WITH (analyzer={analyzer});"
                     ),
@@ -12282,7 +12283,22 @@ mod tests {
             let e = Engine::open_async(dir.path(), Default::default())
                 .await
                 .unwrap();
-            assert_eq!(live, answers(&e).await, "analyzer={analyzer}");
+            [live, answers(&e).await]
+        }
+        let keyword = live_and_restart("'keyword'").await;
+        // `keyword` splits on spaces only; `standard` would split the comma.
+        let expected = vec![
+            vec!["1".to_string()],
+            vec!["2".to_string()],
+            vec!["1".to_string(), "2".to_string()],
+        ];
+        assert_eq!(keyword, [expected.clone(), expected]);
+        for analyzer in ["' keyword '", "'\"keyword\"'"] {
+            assert_eq!(
+                live_and_restart(analyzer).await,
+                keyword,
+                "analyzer={analyzer}"
+            );
         }
     }
 
