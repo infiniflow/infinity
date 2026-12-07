@@ -2538,8 +2538,7 @@ impl Engine {
                 let owners: Vec<(String, u64)> = self
                     .storage
                     .catalog
-                    .list_indexes()
-                    .unwrap_or_default()
+                    .list_indexes()?
                     .into_iter()
                     .filter(|im| im.name == *name && table.as_ref().is_none_or(|t| im.table == *t))
                     .map(|im| (im.table, im.id))
