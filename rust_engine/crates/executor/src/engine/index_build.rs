@@ -425,6 +425,14 @@ impl Engine {
         let Ok(rows) = self.fetch_rows_with_ids_projected_all(table, ci) else {
             return;
         };
+        let declared = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(&tkey)
+                .and_then(|entry| entry.secondary.declared_types.get(&index_id).cloned())
+                .unwrap_or_default()
+        };
+        let tail_keys = TailKeys::new(&declared);
         for (seq, row) in rows {
             let segment = (seq as u64 >> 32) as u32;
             let offset = seq as u64 & 0xffff_ffff;
@@ -449,14 +457,8 @@ impl Engine {
                 continue;
             };
             let index = Arc::clone(index);
-            let declared = entry
-                .secondary
-                .declared_types
-                .get(&index_id)
-                .cloned()
-                .unwrap_or_default();
             drop(tables);
-            for key in value_to_tail_keys(&declared, value) {
+            for key in tail_keys.of(value) {
                 index.insert(&key, seq as u64);
             }
         }

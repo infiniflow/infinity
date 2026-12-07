@@ -8786,30 +8786,53 @@ pub(crate) fn text_to_key(declared: &str, text: &str) -> Option<Key> {
     }
 }
 
-/// A stored cell as the **memory tail's keys**.
+/// How a stored cell of one column becomes the **memory tail's keys**.
 ///
 /// Every column contributes one key - the order-preserving encoding of its
 /// value - except a JSON document, which the reference expands into one term
 /// per path/scalar and writes into a low-cardinality chunk. Those terms are the
 /// tail keys here, so a dump can hand them straight to the term array.
+///
+/// The column's key domain is worked out once: a reopen keys every row the
+/// chunks do not hold, and asking it per row cost that walk 5%.
+pub(crate) struct TailKeys<'a> {
+    declared: &'a str,
+    float: bool,
+}
+
+impl<'a> TailKeys<'a> {
+    pub(crate) fn new(declared: &'a str) -> Self {
+        Self {
+            declared,
+            float: key_domain(declared) == KeyDomain::Float,
+        }
+    }
+
+    pub(crate) fn of(&self, value: &Value) -> Vec<Vec<u8>> {
+        // `SecondaryIndexInMemT::InsertInner` skips a row whose null bit is set
+        // (`secondary_index_in_mem_impl.cpp:181-184`): a NULL is not a key, so a
+        // predicate that admits it can only come from the row set, never the
+        // index.
+        if matches!(value, Value::Null) {
+            return Vec::new();
+        }
+        if self.float {
+            return float_secondary_key(self.declared, value)
+                .map(Key::ordered_bytes)
+                .into_iter()
+                .collect();
+        }
+        let text = match value {
+            Value::Str(text) => text.clone(),
+            other => other.to_slt_string(),
+        };
+        text_to_tail_keys(self.declared, &text)
+    }
+}
+
+/// The memory tail's keys of one cell ([`TailKeys`]).
 pub(crate) fn value_to_tail_keys(declared: &str, value: &Value) -> Vec<Vec<u8>> {
-    // `SecondaryIndexInMemT::InsertInner` skips a row whose null bit is set
-    // (`secondary_index_in_mem_impl.cpp:181-184`): a NULL is not a key, so a
-    // predicate that admits it can only come from the row set, never the index.
-    if matches!(value, Value::Null) {
-        return Vec::new();
-    }
-    if key_domain(declared) == KeyDomain::Float {
-        return float_secondary_key(declared, value)
-            .map(Key::ordered_bytes)
-            .into_iter()
-            .collect();
-    }
-    let text = match value {
-        Value::Str(text) => text.clone(),
-        other => other.to_slt_string(),
-    };
-    text_to_tail_keys(declared, &text)
+    TailKeys::new(declared).of(value)
 }
 
 /// A `FLOAT`/`DOUBLE` index's key for one value: the value itself at the
