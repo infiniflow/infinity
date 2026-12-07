@@ -179,6 +179,12 @@ pub struct Txn {
 }
 
 impl Txn {
+    /// The highest commit ts whose WAL record had been appended when this
+    /// transaction began. The conflict check counts every commit at or below
+    /// it as history, whether or not its bottom half has published it yet.
+    pub fn last_appended_commit_ts(&self) -> TxnTimeStamp {
+        self.last_appended_commit_ts
+    }
     pub fn put(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.writes.push((key.into(), value.into()));
     }
