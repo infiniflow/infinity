@@ -170,15 +170,15 @@ pub(crate) fn set_analyzer_fill_hook(hook: AnalyzerFillHook) {
 
 #[cfg(test)]
 thread_local! {
-    /// Makes the next catalog read of [`Engine::try_hydrate_analyzers`] on this
-    /// thread fail, as a storage error would.
-    static ANALYZER_READ_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// How many of the next catalog reads of [`Engine::try_hydrate_analyzers`]
+    /// on this thread fail, as a storage error would.
+    static ANALYZER_READ_FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
 }
 
-/// Fails the next analyzer fill's catalog read on this thread.
+/// Fails the next `count` analyzer fills' catalog reads on this thread.
 #[cfg(test)]
-pub(crate) fn fail_next_analyzer_read() {
-    ANALYZER_READ_FAILS.with(|fails| fails.set(true));
+pub(crate) fn fail_analyzer_reads(count: u32) {
+    ANALYZER_READ_FAILS.with(|fails| fails.set(count));
 }
 
 impl Engine {
@@ -5258,7 +5258,7 @@ impl Engine {
         table: &str,
         columns: &[String],
         predicate: &expression::Expr,
-    ) -> Vec<planner::index_scan::FulltextTerms> {
+    ) -> Result<Vec<planner::index_scan::FulltextTerms>> {
         let mut out = Vec::new();
         let mut pending = vec![predicate];
         while let Some(expr) = pending.pop() {
@@ -5280,6 +5280,10 @@ impl Engine {
                             im.column == name && im.index_type.eq_ignore_ascii_case("FULLTEXT")
                         });
                     if indexed {
+                        // The analyzer maps, read fallibly: a failed read left
+                        // them unfilled, and the text was analyzed with the
+                        // default analyzer.
+                        self.try_hydrate_analyzers(table)?;
                         let tokenizer = self.index_tokenizer(table, &name);
                         out.push(planner::index_scan::FulltextTerms {
                             column: name,
@@ -5296,7 +5300,7 @@ impl Engine {
                 _ => {}
             }
         }
-        out
+        Ok(out)
     }
 
     pub(crate) fn index_name_pairs(&self, table: &str) -> Result<Vec<(String, String)>> {
@@ -5766,7 +5770,11 @@ impl Engine {
             entry.analyzers_epoch
         };
         #[cfg(test)]
-        if ANALYZER_READ_FAILS.with(|fails| fails.replace(false)) {
+        if ANALYZER_READ_FAILS.with(|fails| {
+            let left = fails.get();
+            fails.set(left.saturating_sub(1));
+            left > 0
+        }) {
             return Err(Error::Invalid("injected catalog read failure".to_string()));
         }
         let metas = self
@@ -5935,37 +5943,32 @@ impl Engine {
                     && im.column == column
                     && im.index_type.eq_ignore_ascii_case("FULLTEXT")
             })?;
-        let tokenizer =
-            self.index_tokenizer_of_name(table, name, self.index_tokenizer(table, column));
+        let tokenizer = TextTokenizer::of_record(&record, self.index_tokenizer(table, column));
         Some((record.id, tokenizer))
     }
+}
 
-    /// The tokeniser **one catalog record** was created with.
+impl TextTokenizer {
+    /// The tokeniser **one catalog record** was created with, read from the
+    /// record itself; `fallback` when the record names no analyzer.
     ///
     /// All three settings - analyzer family, delimiters, stemmer - come from
     /// the same record, so a column with two `FULLTEXT` indexes tokenises each
     /// one the way it was declared. Deriving the delimiters or the stemmer from
     /// the column instead (`index_delims` / `index_stemmer`) gave a second
     /// record with a different analyzer the *first* record's settings, so its
-    /// postings did not follow its own declaration.
-    ///
-    /// `fallback` is only used when the record names no analyzer.
-    pub(crate) fn index_tokenizer_of_name(
-        &self,
-        table: &str,
-        index_name: &str,
-        fallback: TextTokenizer,
-    ) -> TextTokenizer {
-        // The record's **own** analyzer: the column-level fallback would give a
-        // record that declares nothing the other index's delimiters.
-        let Some(name) = self.analyzer_recorded_for_index(table, index_name) else {
-            return fallback;
-        };
-        TextTokenizer::from_analyzer_name(&name)
+    /// postings did not follow its own declaration. Reading it through the
+    /// table's analyzer maps instead tied an index build to a fill of those
+    /// maps: a fill that failed left them empty, and the index was built with
+    /// the default analyzer.
+    pub(crate) fn of_record(record: &IndexMeta, fallback: TextTokenizer) -> Self {
+        record
+            .options
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("analyzer"))
+            .map_or(fallback, |(_, name)| Self::from_analyzer_name(name))
     }
-}
 
-impl TextTokenizer {
     pub(crate) fn from_analyzer_name(name: &str) -> Self {
         let mut tokenizer = Self::default();
         match analyzer::parse_analyzer_name(name) {

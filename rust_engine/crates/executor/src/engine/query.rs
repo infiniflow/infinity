@@ -2281,9 +2281,9 @@ impl Engine {
                 // in-memory registry (the reference keys `MemIndex` by
                 // `(index_id, segment)`); a column may carry several indexes.
                 let created_index_id = Some(created_meta.id);
-                // The new record's analyzer is read back from the catalog, as a
-                // restart reads it, before the build below tokenises with it:
-                // a record declared without one names `standard` there.
+                // The next query reads the new record's analyzer back from the
+                // catalog, as a restart reads it: a record declared without one
+                // names `standard` there.
                 self.reload_analyzers(table);
                 // A functional index is materialised from its base column; the
                 // expression itself is not a column of the table.
