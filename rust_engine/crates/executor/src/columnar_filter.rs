@@ -22,18 +22,17 @@
 //! This module evaluates the same predicate over a whole [`Batch`] and returns
 //! one mask. It covers the shapes a `WHERE` actually takes - `col <op> literal`,
 //! `AND`/`OR`/`NOT`, `IS [NOT] NULL`, and a boolean column used as the predicate
-//! itself - and returns `None` for everything else, which sends the caller back
-//! to the row path. Coverage can therefore grow one shape at a time without a
-//! call site changing.
+//! itself. SELECT scans also support literal-substring `LIKE`. Other shapes
+//! return `None` so the caller can use the row path.
 //!
 //! The mask is three-valued (`None` = unknown) so `NOT (c = 1)` keeps a NULL `c`
 //! out, exactly as `Expr::eval` does; a plain `Vec<bool>` cannot express that.
 //! [`matches`] is the projection onto "the row is kept".
 
-use expression::{Expr, Value};
+use expression::{like_contains_literal, Expr, Value};
 use parser::CmpOp;
 
-use crate::columnar::Batch;
+use crate::columnar::{Batch, ColumnData};
 
 /// The mask `expr` produces over `batch`, or `None` when this module does not
 /// evaluate that shape.
@@ -44,22 +43,66 @@ pub(crate) fn predicate_mask(
     batch: &Batch,
     column: &dyn Fn(usize) -> Option<usize>,
 ) -> Option<Vec<Option<bool>>> {
+    evaluate_mask(expr, batch, column, false)
+}
+
+/// SELECT scans can evaluate literal LIKE without enabling index candidate
+/// masks for searches that previously used an exact scan.
+pub(crate) fn select_predicate_mask(
+    expr: &Expr,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+) -> Option<Vec<Option<bool>>> {
+    evaluate_mask(expr, batch, column, true)
+}
+
+fn evaluate_mask(
+    expr: &Expr,
+    batch: &Batch,
+    column: &dyn Fn(usize) -> Option<usize>,
+    allow_literal_like: bool,
+) -> Option<Vec<Option<bool>>> {
     match expr {
         Expr::Cmp(a, op, b) => {
             let (pos, op, value) = column_const(a, *op, b)?;
             batch.data[column(pos)?].cmp_mask(op, value)
         }
+        Expr::Like(value, pattern, escape, negated) if allow_literal_like => {
+            let (Expr::Column(pos), Expr::Literal(Value::Str(pattern))) =
+                (value.as_ref(), pattern.as_ref())
+            else {
+                return None;
+            };
+            let literal = like_contains_literal(pattern, escape.unwrap_or('\\'))?;
+            let ColumnData::Utf8 { text, valid } = &batch.data[column(*pos)?] else {
+                return None;
+            };
+            Some(
+                (0..text.len())
+                    .map(|row| {
+                        valid
+                            .get(row)
+                            .then(|| text.get(row).contains(literal) != *negated)
+                    })
+                    .collect(),
+            )
+        }
         Expr::And(a, b) => {
-            let left = predicate_mask(a, batch, column)?;
-            let right = predicate_mask(b, batch, column)?;
+            let left = evaluate_mask(a, batch, column, allow_literal_like)?;
+            let right = evaluate_mask(b, batch, column, allow_literal_like)?;
             Some(and_mask(&left, &right))
         }
         Expr::Or(a, b) => {
-            let left = predicate_mask(a, batch, column)?;
-            let right = predicate_mask(b, batch, column)?;
+            let left = evaluate_mask(a, batch, column, allow_literal_like)?;
+            let right = evaluate_mask(b, batch, column, allow_literal_like)?;
             Some(or_mask(&left, &right))
         }
-        Expr::Not(a) => Some(not_mask(&predicate_mask(a, batch, column)?)),
+        Expr::Not(a) => Some(not_mask(&evaluate_mask(
+            a,
+            batch,
+            column,
+            allow_literal_like,
+        )?)),
         Expr::IsNull(a, neg) => {
             let Expr::Column(pos) = **a else {
                 return None;
@@ -324,6 +367,27 @@ mod tests {
         assert!(!matches(&mask)[0], "the row must stay out");
     }
 
+    #[test]
+    fn literal_like_preserves_nulls_and_negation_only_in_select_masks() {
+        let batch = Batch::from_rows(vec![
+            vec![Value::Str("查找 Café".into())],
+            vec![Value::Str("查找 café".into())],
+            vec![Value::Null],
+        ]);
+        let expr = Expr::Like(
+            col(Expr::Column(0)),
+            col(Expr::Literal(Value::Str("%Café%".into()))),
+            None,
+            true,
+        );
+        let expr = Expr::And(col(expr), col(Expr::Literal(Value::Bool(true))));
+        assert_eq!(
+            select_predicate_mask(&expr, &batch, &Some),
+            Some(vec![Some(false), Some(true), None])
+        );
+        assert!(predicate_mask(&expr, &batch, &Some).is_none());
+    }
+
     /// A shape the module does not evaluate hands the caller the row path.
     #[test]
     fn an_unhandled_shape_returns_none() {
@@ -335,7 +399,7 @@ mod tests {
             None,
             false,
         );
-        assert!(predicate_mask(&like, &batch, &column).is_none());
+        assert!(select_predicate_mask(&like, &batch, &column).is_none());
         // A column the batch does not carry is not guessed at either.
         let cmp = Expr::Cmp(
             col(Expr::Column(9)),

@@ -849,8 +849,23 @@ fn fulltext_match(text: &str, query: &str, opts: &str) -> bool {
     })
 }
 
+/// A SQL LIKE pattern that can be evaluated as a literal substring search.
+pub fn like_contains_literal(pattern: &str, escape: char) -> Option<&str> {
+    if escape == '%' {
+        return None;
+    }
+    let literal = pattern.strip_prefix('%')?.strip_suffix('%')?;
+    if literal.contains(['%', '_', escape, '\u{1}']) {
+        return None;
+    }
+    Some(literal)
+}
+
 /// SQL `LIKE`: `%` matches any run of characters, `_` a single character.
 fn like_match(text: &str, pattern: &str, escape: char) -> bool {
+    if let Some(literal) = like_contains_literal(pattern, escape) {
+        return text.contains(literal);
+    }
     let t: Vec<char> = text.chars().collect();
     // collapse `\c` escapes into a marker so they compare literally
     let mut p: Vec<char> = Vec::new();
