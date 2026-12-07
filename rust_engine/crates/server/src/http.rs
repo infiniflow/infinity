@@ -5102,4 +5102,156 @@ mod tests {
         assert!(resp.starts_with("HTTP/1.1 200"), "{resp}");
         assert!(resp.contains("[\"42\"]"), "{resp}");
     }
+
+    /// `/databases*` and `/databases/:db/tables*`
+    /// (`CreateDatabaseHandler`, `ListDatabaseHandler`, `DropDatabaseHandler`,
+    /// `CreateTableHandler`, `ListTableHandler`, `ShowTableHandler`,
+    /// `DropTableHandler` in `src/network/http_server_impl.cpp`).
+    ///
+    /// These arms had no test: the suite covered `/query`, `/configs`,
+    /// `/snapshots`, `/instance`, `/variables` and `/admin`, so a change to the
+    /// catalog path or to an error code would only show up in the SDK suite.
+    #[tokio::test]
+    async fn http_database_and_table_routes() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let peer = leader();
+
+        let (s, b) = (route(&engine, &peer, "GET", "/databases", "")).await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"default_db\""), "{b}");
+
+        let (s, b) = (route(&engine, &peer, "POST", "/databases/mydb", "{}")).await;
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = (route(&engine, &peer, "GET", "/databases/mydb", "")).await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"mydb\""), "{b}");
+
+        // A name that is not an identifier never reaches the engine: the route
+        // answers 404 with an empty body, like every other unroutable path.
+        let (s, b) = (route(&engine, &peer, "POST", "/databases/1bad", "{}")).await;
+        assert_eq!(s, 404, "{b}");
+        assert!(b.is_empty(), "{b}");
+
+        let (s, b) = route(
+            &engine,
+            &peer,
+            "POST",
+            "/databases/default_db/tables/t",
+            r#"{"fields":[{"name":"id","type":"int"},{"name":"name","type":"varchar"}]}"#,
+        )
+        .await;
+        assert_eq!(s, 200, "{b}");
+
+        let (s, b) = (route(&engine, &peer, "GET", "/databases/default_db/tables", "")).await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"t\""), "{b}");
+        let (s, b) = (route(&engine, &peer, "GET", "/databases/default_db/tables/t", "")).await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"table_name\":\"t\""), "{b}");
+        assert!(b.contains("\"column_count\":2"), "{b}");
+
+        // `explain_type` defaults to PHYSICAL.
+        let (s, b) = route(
+            &engine,
+            &peer,
+            "GET",
+            "/databases/default_db/tables/t/meta",
+            "{}",
+        )
+        .await;
+        assert_eq!(s, 200, "{b}");
+
+        let (s, b) = (route(
+            &engine,
+            &peer,
+            "POST",
+            "/databases/default_db/tables/t",
+            "{}",
+        ))
+        .await;
+        assert_ne!(s, 200, "{b}");
+        assert!(b.contains("\"error_code\":3048"), "{b}");
+
+        let (s, _) = route(
+            &engine,
+            &peer,
+            "DELETE",
+            "/databases/default_db/tables/t",
+            "",
+        )
+        .await;
+        assert_eq!(s, 200);
+        let (s, b) = (route(&engine, &peer, "DELETE", "/databases/mydb", "")).await;
+        assert_eq!(s, 200, "{b}");
+    }
+
+    /// `/databases/:db/tables/:t/docs` with GET / POST / PUT / DELETE: the REST
+    /// shape of Select, Insert, Update and Delete.
+    #[tokio::test]
+    async fn http_document_routes() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let peer = leader();
+        let base = "/databases/default_db/tables/t/docs";
+        let (s, b) = route(
+            &engine,
+            &peer,
+            "POST",
+            "/databases/default_db/tables/t",
+            r#"{"fields":[{"name":"id","type":"int"},{"name":"name","type":"varchar"}]}"#,
+        )
+        .await;
+        assert_eq!(s, 200, "{b}");
+
+        // A batch is an array of objects; one object is one row.
+        let (s, b) = route(
+            &engine,
+            &peer,
+            "POST",
+            base,
+            r#"[{"id":1,"name":"a"},{"id":2,"name":"b"}]"#,
+        )
+        .await;
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = (route(&engine, &peer, "POST", base, r#"{"id":3,"name":"c"}"#)).await;
+        assert_eq!(s, 200, "{b}");
+
+        let (s, b) = (route(&engine, &peer, "GET", base, "{}")).await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"a\"") && b.contains("\"c\""), "{b}");
+
+        // The filter is SQL text and reaches the planner as one predicate.
+        let (s, b) = route(
+            &engine,
+            &peer,
+            "PUT",
+            base,
+            r#"{"filter":"id = 2","update":{"name":"z"}}"#,
+        )
+        .await;
+        assert_eq!(s, 200, "{b}");
+        let (_, b) = (route(&engine, &peer, "GET", base, r#"{"offset":0,"limit":10}"#)).await;
+        assert!(b.contains("\"z\""), "{b}");
+
+        let (s, b) = (route(&engine, &peer, "DELETE", base, r#"{"filter":"id = 1"}"#)).await;
+        assert_eq!(s, 200, "{b}");
+        let (_, b) = (route(&engine, &peer, "GET", base, "{}")).await;
+        assert!(!b.contains("\"a\""), "{b}");
+
+        // Errors keep their engine codes on this path too.
+        let (s, b) = (route(&engine, &peer, "PUT", base, r#"{"filter":"id = 2"}"#)).await;
+        assert_ne!(s, 200, "{b}");
+        assert!(b.contains("\"error_code\":3013"), "{b}");
+        let (s, _) = (route(&engine, &peer, "POST", "/nope", "")).await;
+        assert_eq!(s, 404);
+    }
 }
