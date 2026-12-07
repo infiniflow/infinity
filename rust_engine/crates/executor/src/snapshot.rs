@@ -823,6 +823,11 @@ impl Engine {
         // The rows ride in the copied block columns; the journal is rebuilt
         // from them (the same path a restart takes, `restore_blocks`).
         self.restore_blocks(&name)?;
+        // `AddNewTableCache` + `ApplySegmentIDs` at the restore's commit: the
+        // allocator maps the restored segments before anything allocates. Left
+        // empty, the map held only the segment of the first `INSERT` or
+        // compaction claim, and that segment alone was the table's layout.
+        self.restore_table_cache(&name, true);
         // The index declarations come back too; the chunks are rebuilt, which
         // is what the reference does when a snapshot's index files are missing.
         for index in json_arr(table, "table_indexes") {

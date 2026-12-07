@@ -1029,31 +1029,8 @@ impl Engine {
         // directories of the segments it did not produce - which is how a
         // replayed import lost the rows of every earlier segment.
         for meta in engine.storage.catalog.list_tables().unwrap_or_default() {
-            let key = engine.table_key(&meta.name);
-            let counts = engine.block_segment_row_counts(&key);
-            // The rows the replay put back sit **above** the rows the files
-            // hold, and the map has to cover them: it is what the mirror sizes
-            // each block's window from, so a map that stops at the on-disk
-            // extent left every replayed row in the append buffer while the
-            // checkpoint still raised the floor `CLEANUP` prunes the WAL by -
-            // and the next restart found only the rows the files had.
-            let buffered = engine.buffered_segment_extents(&meta.name);
-            let next = engine.next_row_seq(&key).unwrap_or(0);
-            let mut tables = engine.tables.lock().unwrap();
-            let entry = tables.entry(key).or_default();
-            for (id, rows) in counts.into_iter().chain(buffered) {
-                let segment = entry
-                    .segments
-                    .entry(id)
-                    .or_insert(SegmentEntry { id, rows: 0 });
-                segment.rows = segment.rows.max(rows.min(u32::MAX as u64) as u32);
-            }
-            if next > 0 {
-                entry.row_counter = Some(((next >> 32) as u32, (next & 0xffff_ffff) as u32, false));
-            }
-            entry.write_batches = entry.segments.len();
             mapped_tables += 1;
-            mapped_segments += entry.segments.len();
+            mapped_segments += engine.restore_table_cache(&meta.name, false);
         }
         mark("segment_map");
         engine.rebuild_indexes()?;
@@ -1131,6 +1108,51 @@ impl Engine {
             registration.disarm();
         }
         Ok(engine)
+    }
+
+    /// `MetaTableObject::RestoreTableCache`: maps `table`'s segments, and the
+    /// row id to continue from, into the allocator. They come from the
+    /// catalog's segment/block layer and the blocks' `version` files
+    /// (`GetSegmentRowCount` / `GetCurrentSegmentRowCount`). Returns how many
+    /// segments the map holds.
+    ///
+    /// Once the map holds a segment it is the table's layout, so a table whose
+    /// rows reached the directory without the allocator - a restart, a
+    /// snapshot restore - is mapped before anything allocates. Otherwise the
+    /// first allocation leaves a map of its own segment alone: the next
+    /// checkpoint mirrors only that segment and deletes the directories of the
+    /// others (a replayed import lost the rows of every earlier segment), and a
+    /// compaction reads none of its sources.
+    ///
+    /// `sealed` says whether the last segment is closed to `INSERT`s. A restart
+    /// leaves it open; a snapshot restore closes every segment it brings back
+    /// (`AddNewTableCache` with no unsealed segment, then `ApplySegmentIDs`
+    /// past the last one), so the next `INSERT` opens a segment of its own.
+    pub(crate) fn restore_table_cache(&self, table: &str, sealed: bool) -> usize {
+        let key = self.table_key(table);
+        let counts = self.block_segment_row_counts(&key);
+        // The rows the replay put back sit **above** the rows the files hold,
+        // and the map has to cover them: it is what the mirror sizes each
+        // block's window from, so a map that stops at the on-disk extent left
+        // every replayed row in the append buffer while the checkpoint still
+        // raised the floor `CLEANUP` prunes the WAL by - and the next restart
+        // found only the rows the files had.
+        let buffered = self.buffered_segment_extents(table);
+        let next = self.next_row_seq(&key).unwrap_or(0);
+        let mut tables = self.tables.lock().unwrap();
+        let entry = tables.entry(key).or_default();
+        for (id, rows) in counts.into_iter().chain(buffered) {
+            let segment = entry
+                .segments
+                .entry(id)
+                .or_insert(SegmentEntry { id, rows: 0 });
+            segment.rows = segment.rows.max(rows.min(u32::MAX as u64) as u32);
+        }
+        if next > 0 {
+            entry.row_counter = Some(((next >> 32) as u32, (next & 0xffff_ffff) as u32, sealed));
+        }
+        entry.write_batches = entry.segments.len();
+        entry.segments.len()
     }
 
     /// Best-effort database id for a (possibly qualified) table name.
@@ -2737,8 +2759,15 @@ impl Engine {
     /// segment: both wrote `next_seg << 32 | 0..`, and one batch of rows was
     /// lost. Listed here, the segment is taken, and every later allocation
     /// opens one after it.
-    pub(crate) async fn claim_compaction_segment(&self, table: &str) -> Result<SegmentClaim<'_>> {
-        let range = self.reserve_rows_from(table, 0, true, true, None).await?;
+    ///
+    /// Allocated in place, like the reference's `ApplySegmentIDs` call, not
+    /// through the allocator queue: the claim and the guard that releases it
+    /// are one step. A compaction dropped while its job waited in the queue
+    /// left the job to list the segment with no guard to release it, and the
+    /// job resolved a bare name outside the caller's session, where the
+    /// guard's key did not.
+    pub(crate) fn claim_compaction_segment(&self, table: &str) -> Result<SegmentClaim<'_>> {
+        let range = self.reserve_rows_inline(table, 0, true, true, None)?;
         Ok(SegmentClaim {
             engine: self,
             key: self.table_key(table),
@@ -8817,7 +8846,7 @@ impl Engine {
             if self.compaction_candidates(&target).is_empty() {
                 continue;
             }
-            if self.compact_table_once(&target).await.is_ok() {
+            if let Ok(true) = self.compact_table_once(&target).await {
                 compacted += 1;
             }
         }
@@ -8854,7 +8883,10 @@ impl Engine {
             .map(|(segment, _, _)| segment);
         let mut layers: std::collections::BTreeMap<i32, Vec<(u32, u64)>> = Default::default();
         for (segment, rows) in self.segment_row_counts(table) {
-            if Some(segment) == unsealed {
+            // A segment without a row is a claim its statement - an import, a
+            // compaction - has not written yet. The reference lists a segment
+            // only once that statement commits, so it never merges one.
+            if Some(segment) == unsealed || rows == 0 {
                 continue;
             }
             // `DBTConfig::CalculateLayer`: `log(row_cnt / s_) / log(c)` with
