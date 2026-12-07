@@ -167,3 +167,7 @@ vcpkg_installed/
 # test/data); the C++ CI copies it the same way.
 python/test/data/
 .scratch/
+
+# Snapshots written by the crapper/dryer/mutator quality tools
+# (ub-mode), at any depth: <root>/.metrics/crap.edn, dry.edn, mutate/.
+.metrics/
