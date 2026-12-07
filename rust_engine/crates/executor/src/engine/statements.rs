@@ -137,6 +137,46 @@ pub(crate) fn run_compaction_window_hook(table: &str, at: &str) {
     }
 }
 
+/// What a [`CompactionParkHook`] hands back for a compaction it parks: the
+/// compaction awaits it, and an `Err` fails the compaction at that point.
+#[cfg(test)]
+pub(crate) type ParkedCompaction =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
+/// Parks a compaction at one of the named points outside its commit: the
+/// arguments are the table and the point, and `None` lets it run on.
+#[cfg(test)]
+pub(crate) type CompactionParkHook = Box<dyn Fn(&str, &str) -> Option<ParkedCompaction> + Send>;
+
+/// [`COMPACTION_WINDOW_HOOK`] for a test that has to run **statements** while
+/// a compaction waits: the parked compaction awaits a future instead of
+/// sleeping on its worker, so the statements it waits for can run on any
+/// worker. Global for the same reason as the window hook.
+#[cfg(test)]
+static COMPACTION_PARK_HOOK: std::sync::Mutex<Option<CompactionParkHook>> =
+    std::sync::Mutex::new(None);
+
+/// Installs [`COMPACTION_PARK_HOOK`]; `None` removes it.
+#[cfg(test)]
+pub(crate) fn set_compaction_park_hook(hook: Option<CompactionParkHook>) {
+    *COMPACTION_PARK_HOOK.lock().unwrap() = hook;
+}
+
+#[cfg(test)]
+pub(crate) async fn park_compaction(table: &str, at: &str) -> Result<()> {
+    // Taken out of the lock before it is awaited: the guard may not cross an
+    // `.await`.
+    let parked = COMPACTION_PARK_HOOK
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|hook| hook(table, at));
+    match parked {
+        Some(parked) => parked.await,
+        None => Ok(()),
+    }
+}
+
 /// What [`Engine::publish_text_index`] did with a freshly built index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextPublish {
@@ -2095,6 +2135,16 @@ impl Engine {
     /// and no other definition can be right: a positional "the last n records"
     /// form cannot tell a row count from a record count.
     pub(crate) fn settle_append_at(&self, table: &str, index: usize, ts: u64) {
+        // A record `reserve_rows_at` made is found by its ts: a compaction that
+        // committed since may have moved it, or merged it away (`usize::MAX`).
+        let index = {
+            let key = self.table_key(table);
+            let mut tables = self.tables.lock().unwrap();
+            tables
+                .get_mut(&key)
+                .and_then(|entry| entry.open_appends.remove(&ts))
+                .unwrap_or(index)
+        };
         if index == usize::MAX {
             return;
         }
@@ -2118,11 +2168,16 @@ impl Engine {
     /// merged segments' rows and appends the new segment's, so every boundary
     /// after a removed segment shifts down by the rows removed before it, the
     /// boundaries *inside* a removed segment disappear, and the new segment's
-    /// single append goes last. A merge of every segment therefore leaves one
-    /// entry, and a partial merge keeps the untouched segments' `version`
-    /// batches exactly as they were.
+    /// single append follows the segments `layout` lists. A merge of every
+    /// segment therefore leaves one entry, and a partial merge keeps the
+    /// untouched segments' `version` batches exactly as they were.
     ///
-    /// Returns `(totals, ts, copy)` in the shape the three logs are stored in.
+    /// `layout` is every segment below the merged one. The appends past its end
+    /// were made while the compaction ran, into segments opened after its claim
+    /// (`claim_compaction_segment`): they stay, after the merged append, with
+    /// their batches unchanged. Dropping them left the log short of rows the
+    /// table holds - a checkpoint then never wrote those rows, and a restart
+    /// lost them.
     pub(crate) fn rebase_appends(
         &self,
         table: &str,
@@ -2130,11 +2185,22 @@ impl Engine {
         sources: &std::collections::HashSet<u32>,
         new_rows: u64,
         new_ts: u64,
-    ) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    ) -> RebasedAppends {
         let old_totals = self.append_totals(table);
         let old_ts = self.append_ts(table);
         let old_copy = self.append_copy(table);
-        let mut out = (Vec::new(), Vec::new(), Vec::new());
+        let mut out = RebasedAppends {
+            totals: Vec::new(),
+            ts: Vec::new(),
+            copy: Vec::new(),
+            moved: vec![usize::MAX; old_totals.len()],
+        };
+        let keep = |out: &mut RebasedAppends, i: usize, total: u64| {
+            out.moved[i] = out.totals.len();
+            out.totals.push(total);
+            out.ts.push(old_ts.get(i).copied().unwrap_or(0));
+            out.copy.push(old_copy.get(i).copied().unwrap_or(0));
+        };
         // Walk the old boundaries next to the layout that produced them, so a
         // boundary is dropped exactly when its segment was merged away.
         let mut segment_start = 0u64;
@@ -2147,10 +2213,8 @@ impl Engine {
                 let total = old_totals[i];
                 if !merged && total > segment_start {
                     let shifted = total - removed;
-                    if out.0.last().is_none_or(|last| *last < shifted) {
-                        out.0.push(shifted);
-                        out.1.push(old_ts.get(i).copied().unwrap_or(0));
-                        out.2.push(old_copy.get(i).copied().unwrap_or(0));
+                    if out.totals.last().is_none_or(|last| *last < shifted) {
+                        keep(&mut out, i, shifted);
                     }
                 }
                 i += 1;
@@ -2160,10 +2224,14 @@ impl Engine {
             }
             segment_start = segment_end;
         }
-        let base = out.0.last().copied().unwrap_or(0);
-        out.0.push(base + new_rows);
-        out.1.push(new_ts);
-        out.2.push(1);
+        let base = out.totals.last().copied().unwrap_or(0) + new_rows;
+        out.totals.push(base);
+        out.ts.push(new_ts);
+        out.copy.push(1);
+        let walked = i.checked_sub(1).map_or(0, |last| old_totals[last]);
+        for (j, total) in old_totals.iter().enumerate().skip(i) {
+            keep(&mut out, j, base + total.saturating_sub(walked));
+        }
         out
     }
 
@@ -2382,8 +2450,22 @@ impl Engine {
         // `committed_rows` count rows that are still in flight. The caller
         // settles it with `settle_append_at` once they are published, which is
         // where the reference's block keeps `created_` and its data together.
-        let _ = ts;
-        self.reserve_rows_inline(table, n, new_segment, new_segment, None)
+        let range = self.reserve_rows_inline(table, n, new_segment, new_segment, None)?;
+        // `ts` names the record until then: the bottom half may wait behind a
+        // compaction that moves the record (see `TableEntry::open_appends`).
+        // Both run inside a commit callback, so no compaction commits between
+        // the record's creation and this line.
+        if range.append != usize::MAX {
+            let key = self.table_key(table);
+            self.tables
+                .lock()
+                .unwrap()
+                .entry(key)
+                .or_default()
+                .open_appends
+                .insert(ts, range.append);
+        }
+        Ok(range)
     }
 
     /// [`Self::reserve_rows`] with the append's provenance stated separately:
@@ -2593,6 +2675,27 @@ impl Engine {
             segment: (range.base >> 32) as u32,
             offset: 0,
             batches: Vec::new(),
+        })
+    }
+
+    /// The segment a compaction merges into, claimed **before** it reads a
+    /// source row (`SystemCache::ApplySegmentIDs`, the same zero-row claim
+    /// [`Self::begin_import`] makes).
+    ///
+    /// An `INSERT` allocates inside its own commit and only then waits for the
+    /// table's batch gate, so it can take ids while a compaction holds that
+    /// gate. Computing the merged segment's id on the side, and listing it
+    /// only in the compaction's commit, let such an `INSERT` open the very same
+    /// segment: both wrote `next_seg << 32 | 0..`, and one batch of rows was
+    /// lost. Listed here, the segment is taken, and every later allocation
+    /// opens one after it.
+    pub(crate) async fn claim_compaction_segment(&self, table: &str) -> Result<SegmentClaim<'_>> {
+        let range = self.reserve_rows_from(table, 0, true, true, None).await?;
+        Ok(SegmentClaim {
+            engine: self,
+            key: self.table_key(table),
+            segment: (range.base >> 32) as u32,
+            committed: std::sync::atomic::AtomicBool::new(false),
         })
     }
 

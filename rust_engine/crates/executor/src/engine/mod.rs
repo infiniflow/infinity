@@ -58,6 +58,8 @@ pub(crate) use crate::{
 };
 
 pub(crate) mod admin;
+#[cfg(test)]
+mod compaction_claim_ut;
 pub(crate) mod ddl;
 pub(crate) mod dml;
 #[cfg(test)]

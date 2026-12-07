@@ -5611,6 +5611,7 @@ impl Default for TableEntry {
             append_totals: None,
             append_ts: None,
             append_copy: None,
+            open_appends: Default::default(),
             deleted_ids: None,
             deleted_set: None,
             delete_ts: None,
@@ -6026,6 +6027,16 @@ pub(crate) struct TableEntry {
     /// `append_totals` entry (`append_copy:{table}`). It decides the null
     /// bitmap's coverage of the block the append opened.
     pub(crate) append_copy: Option<Vec<u64>>,
+    /// The append records whose rows are not published yet, by the commit ts
+    /// of the statement that made them (`reserve_rows_at`), mapped to where
+    /// the record sits in the log now.
+    ///
+    /// A bottom half stamps its record by index, but a compaction that commits
+    /// first rewrites the log (`rebase_appends`): the merged segments' records
+    /// go and the merged one comes in, so an index taken before it names
+    /// another append - or none. The compaction moves these entries along with
+    /// the log, and the stamp looks its record up here first.
+    pub(crate) open_appends: HashMap<u64, usize>,
     /// Row ids deleted since the table was created (`dellog:{table}`), loaded
     /// on first use.
     pub(crate) deleted_ids: Option<Vec<u64>>,
@@ -8534,6 +8545,67 @@ pub(crate) struct ImportCursor {
     /// written **inside the commit** (`PrepareCommitImport` records each block
     /// in the transaction), so a statement that never commits leaves none.
     pub(crate) batches: Vec<usize>,
+}
+
+/// The append log after a compaction ([`Engine::rebase_appends`]): the three
+/// logs in the shape they are stored in, and where each old record went.
+pub(crate) struct RebasedAppends {
+    pub(crate) totals: Vec<u64>,
+    pub(crate) ts: Vec<u64>,
+    pub(crate) copy: Vec<u64>,
+    /// The new index of every old record; `usize::MAX` for one the merge took.
+    pub(crate) moved: Vec<usize>,
+}
+
+/// A compaction's claim on its merged segment
+/// ([`Engine::claim_compaction_segment`]).
+///
+/// A compaction that stops before its commit took the segment over - an error,
+/// or its future dropped part-way - releases the claim here: the segment is
+/// still empty, and is no longer listed. The allocator's counter keeps the
+/// claim's seal, which is the state a compaction that merged no row leaves on
+/// `main` too (`(segment, 0, sealed)`, segment not listed): the next `INSERT`
+/// opens a segment after it and the next `COPY` may take it, so the id is
+/// either reused once or left as a gap - never handed out twice.
+pub(crate) struct SegmentClaim<'a> {
+    pub(crate) engine: &'a Engine,
+    pub(crate) key: String,
+    pub(crate) segment: u32,
+    /// Set by the compaction's commit, under the table lock, when it records
+    /// the merged rows in the claimed segment: from then on the segment is the
+    /// commit's, and a release would un-list another writer's claim of an id
+    /// that commit freed (a merge of no row lists nothing).
+    pub(crate) committed: std::sync::atomic::AtomicBool,
+}
+
+impl SegmentClaim<'_> {
+    /// Hands the segment to the commit; the caller holds the table lock.
+    pub(crate) fn commit(&self) {
+        self.committed
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl Drop for SegmentClaim<'_> {
+    fn drop(&mut self) {
+        if self.committed.load(std::sync::atomic::Ordering::Relaxed) {
+            return;
+        }
+        // Never panic in a drop: a poisoned lock leaves the claim listed, and a
+        // listed empty segment only costs an id.
+        let Ok(mut tables) = self.engine.tables.lock() else {
+            return;
+        };
+        if let Some(entry) = tables.get_mut(&self.key) {
+            if entry
+                .segments
+                .get(&self.segment)
+                .is_some_and(|segment| segment.rows == 0)
+            {
+                entry.segments.remove(&self.segment);
+            }
+        }
+    }
 }
 
 /// The append record a bottom half has to stamp with its commit ts, as the
