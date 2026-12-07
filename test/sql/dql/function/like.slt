@@ -90,6 +90,37 @@ statement error
 SELECT c1 FROM test_like WHERE c1 LIKE 'test%' ESCAPE 'ab';
 
 statement ok
+INSERT INTO test_like VALUES ('CAT'), (NULL);
+
+query T
+SELECT c1 FROM test_like WHERE c1 LIKE '%at%' ORDER BY c1;
+----
+cat
+cat%
+
+query T
+SELECT c1 FROM test_like WHERE c1 NOT LIKE '%at%' ORDER BY c1;
+----
+CAT
+hello world
+hello_world
+
+query I
+SELECT COUNT(*) FROM test_like WHERE c1 LIKE '%%';
+----
+5
+
+query T
+SELECT c1 FROM test_like WHERE c1 LIKE '%cat#%%' ESCAPE '#';
+----
+cat%
+
+query T
+SELECT c1 FROM test_like WHERE c1 LIKE '%hello#_world%' ESCAPE '#';
+----
+hello_world
+
+statement ok
 DROP TABLE test_like;
 
 statement ok

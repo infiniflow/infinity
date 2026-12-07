@@ -901,13 +901,12 @@ impl Engine {
         };
 
         if let Some(pred) = &predicate {
-            // Column-at-a-time first: `col <op> constant`, `AND`/`OR`/`NOT`,
-            // `IS [NOT] NULL` and a boolean column are answered straight off the
-            // decoded buffers (`crate::columnar_filter`). Everything else - LIKE,
-            // `IN`, functions, a comparison of two columns - stays on the row
-            // path, which is where `eval_predicate` is defined.
+            // Column-at-a-time first, including LIKE with a simple literal
+            // pattern. Other LIKE patterns, IN, functions, and comparisons of
+            // two columns fall back to the row path.
             let column_of = |pos: usize| needed.iter().position(|p| *p == pos);
-            let mask = match crate::columnar_filter::predicate_mask(pred, &batch, &column_of) {
+            let mask = match crate::columnar_filter::select_predicate_mask(pred, &batch, &column_of)
+            {
                 Some(mask) => crate::columnar_filter::matches(&mask),
                 None => {
                     let mut mask = Vec::with_capacity(batch.row_count);

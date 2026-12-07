@@ -16007,6 +16007,38 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn select_columnar_literal_like_matches_substrings() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE words (id INTEGER, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO words VALUES (1, 'a Café here'), (2, 'café'), (3, NULL);")
+            .await
+            .unwrap();
+
+        let batch = e
+            .select_columns("SELECT id FROM words WHERE body LIKE '%Café%' AND id > 0;")
+            .unwrap()
+            .expect("a columnar SELECT");
+        assert_eq!(batch.text_rows(), vec![vec!["1".to_string()]]);
+
+        let predicate = Expr::Like(
+            Box::new(Expr::Column(1)),
+            Box::new(Expr::Literal(Value::Str("%Café%".into()))),
+            None,
+            false,
+        );
+        assert!(e
+            .columnar_mask_rows("words", &[&predicate])
+            .await
+            .unwrap()
+            .is_none());
+    }
+
     /// C++: `function/scalar/{reverse,substr,like,pow,truncate}_*_ut.cpp`.
     #[tokio::test]
     async fn string_and_power_functions_match_the_reference() {
