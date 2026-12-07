@@ -1530,6 +1530,54 @@ mod tests {
         assert!(!opts.contains_key("LSG_CONFIG"));
     }
 
+    /// A drop replayed again (a crash after the replay, before the checkpoint
+    /// that moves the floor past it) still drops only the table it names, here
+    /// under a new id after a restore: each replay takes `t2`'s re-created
+    /// index and leaves `t1`'s.
+    #[tokio::test]
+    async fn an_index_drop_replayed_again_drops_from_its_table_only() {
+        use crate::engine::{Engine, EngineOptions};
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open_async(dir.path(), EngineOptions::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE t1 (id INTEGER, doc VARCHAR);",
+            "CREATE TABLE t2 (id INTEGER, doc VARCHAR);",
+            "CREATE INDEX ft ON t1 (doc) USING FULLTEXT;",
+            "CREATE INDEX ft ON t2 (doc) USING FULLTEXT;",
+            "DROP INDEX ft ON t2;",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        let marker = engine.catalog().store().scan_prefix(b"drop|idx|").unwrap();
+        let [(key, ts)] = marker.as_slice() else {
+            panic!("one index drop marker: {marker:?}");
+        };
+        let commit_ts: u64 = String::from_utf8_lossy(ts).parse().unwrap();
+        let cmd =
+            Engine::drop_index_command("default_db.t2", "ft", &[(key.clone(), Some(ts.clone()))])
+                .unwrap();
+        for sql in [
+            "CREATE SNAPSHOT s ON TABLE default_db.t2;",
+            "DROP TABLE t2;",
+            "RESTORE TABLE SNAPSHOT s;",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        for replay in 1..=2 {
+            // What the replayed `CREATE INDEX` does before each replayed drop.
+            engine
+                .execute("CREATE INDEX ft ON t2 (doc) USING FULLTEXT;")
+                .await
+                .unwrap();
+            replay_async(&engine, &cmd, commit_ts).await.unwrap();
+            let index = |table: &str| engine.catalog().index_by_name(table, "ft").unwrap();
+            assert!(index("default_db.t2").is_none(), "t2.ft, replay {replay}");
+            assert!(index("default_db.t1").is_some(), "t1.ft, replay {replay}");
+        }
+    }
+
     /// `ALTER INDEX … WITH (compress_to_rabitq)` rewrites the record's
     /// `encode_type`; that is what makes a re-optimised index come back
     /// compressed after a restart.

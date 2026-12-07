@@ -112,6 +112,30 @@ async fn drop_index_on_a_table_survives_a_restart() {
     assert_only_t2_dropped(&engine, "after a restart").await;
 }
 
+/// A restore gives `t2` a new id, and the restart replays the `DROP TABLE`,
+/// the restore and the drops by name: the drops still leave `t1` alone.
+#[tokio::test]
+async fn drop_index_after_a_restore_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = open(&dir).await;
+        run(&engine, SETUP).await;
+        run(
+            &engine,
+            &[
+                "CREATE SNAPSHOT s ON TABLE default_db.t2;",
+                "DROP TABLE t2;",
+                "RESTORE TABLE SNAPSHOT s;",
+            ],
+        )
+        .await;
+        assert_untouched(&engine, "after the restore").await;
+        drop_from_t2(&engine).await;
+    }
+    let engine = open(&dir).await;
+    assert_only_t2_dropped(&engine, "after a restart").await;
+}
+
 /// The WAL entry names the table's own database: replaying the drop of
 /// `db2.t2`'s index must not take `default_db.t2`'s.
 #[tokio::test]
@@ -193,6 +217,42 @@ async fn a_logged_drop_naming_default_db_replays_in_the_database_of_its_id() {
     );
     assert!(has_index(&engine, "t", "ft"), "default_db.t.ft");
     assert_eq!(apple_ids(&engine, "t").await, Ok(vec![1]));
+}
+
+/// `t1`'s second `ft` is an expression index: it has no `catalog|idx|`
+/// record, only a name in the table's tag, while the first `ft` left a dropped
+/// record behind. Its drop stays dropped after a restart, and `t2`'s `ft` stays.
+#[tokio::test]
+async fn dropping_an_expression_index_over_a_dropped_record_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = open(&dir).await;
+        run(
+            &engine,
+            &[
+                "CREATE TABLE t1 (id INTEGER, doc VARCHAR);",
+                "CREATE TABLE t2 (id INTEGER, doc VARCHAR);",
+                "INSERT INTO t1 VALUES (1, 'red apple');",
+                "INSERT INTO t2 VALUES (2, 'green apple');",
+                "CREATE INDEX ft ON t2 (doc) USING FULLTEXT;",
+                "CREATE INDEX ft ON t1 (doc) USING FULLTEXT;",
+                "DROP INDEX ft ON t1;",
+                "CREATE INDEX ft ON t1 (id + 5);",
+                "DROP INDEX ft ON t1;",
+            ],
+        )
+        .await;
+    }
+    let engine = open(&dir).await;
+    let indexes = engine.catalog().list_indexes().unwrap();
+    assert!(
+        !indexes
+            .iter()
+            .any(|im| im.table == "default_db.t1" && im.name == "ft"),
+        "t1.ft"
+    );
+    assert!(has_index(&engine, "t2", "ft"), "t2.ft");
+    assert_eq!(apple_ids(&engine, "t2").await, Ok(vec![2]));
 }
 
 /// A checkpoint persists the catalog the drops left; the restart reads it

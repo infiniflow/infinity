@@ -204,30 +204,29 @@ impl Engine {
         Ok(None)
     }
 
-    /// Builds the reference's `WalCmdDropIndexV2` for `table`'s index from its
-    /// catalog record (`catalog|idx|{db_id}|{table_id}|{index_name}|{ts}` →
-    /// index id). The replay drops from the table the entry names, so it has
-    /// to be this table's record and its real database name.
+    /// Builds the reference's `WalCmdDropIndexV2` for `table`'s index from the
+    /// `drop|idx|{db_id}/{table_id}/{index_name}/{create_ts}/{index_id}`
+    /// marker the drop staged in `batch`, so the entry names the record this
+    /// very commit dropped. A drop that staged no such marker (an index on an
+    /// expression has no `catalog|idx|` record) is logged as its key-value
+    /// batch instead.
     pub(crate) fn drop_index_command(
-        &self,
         table: &str,
         index_name: &str,
-    ) -> Result<Option<storage::WalCmd>> {
-        let Some((db_id, table_id, _)) = self.storage.catalog.table_record_cached(table)? else {
-            return Ok(None);
-        };
+        batch: &[(Vec<u8>, Option<Vec<u8>>)],
+    ) -> Option<storage::WalCmd> {
+        let marker = batch.iter().find_map(|(key, _)| {
+            let key = std::str::from_utf8(key).ok()?;
+            key.strip_prefix("drop|idx|").map(str::to_string)
+        })?;
+        let mut ids = marker.splitn(3, '/');
+        let (db_id, table_id, rest) = (ids.next()?, ids.next()?, ids.next()?);
+        // The index name may itself hold a `/`; the two fields after it do not.
+        let mut tail = rest.rsplitn(3, '/');
+        let (index_id, create_ts) = (tail.next()?, tail.next()?.parse::<u64>().ok()?);
         let (db_id, table_id) = (db_id.to_string(), table_id.to_string());
-        let Some((index_id, create_ts)) = catalog::layout::index_record(
-            self.storage.catalog.store().as_ref(),
-            &db_id,
-            &table_id,
-            index_name,
-        )?
-        else {
-            return Ok(None);
-        };
         let (db_name, table_name) = split_table_name(table);
-        Ok(Some(storage::WalCmd::DropIndex {
+        Some(storage::WalCmd::DropIndex {
             index_key: storage::catalog_format::catalog_index_key(
                 &db_id, &table_id, index_name, create_ts,
             ),
@@ -238,7 +237,7 @@ impl Engine {
             index_name: index_name.to_string(),
             index_id: index_id.to_string(),
             create_ts,
-        }))
+        })
     }
 
     /// Builds the reference's `WalCmdDropDatabaseV2` from the database's

@@ -2561,7 +2561,6 @@ impl Engine {
                         tables.join(", ")
                     )));
                 }
-                let drop_idx_cmd = self.drop_index_command(&table, name)?;
                 let existed = self
                     .ddl_commit_typed(
                         TxnOp::DropIndex {
@@ -2569,7 +2568,7 @@ impl Engine {
                             index: name.clone(),
                         },
                         || self.storage.catalog.drop_index(&table, name),
-                        |_batch| drop_idx_cmd,
+                        |batch| Self::drop_index_command(&table, name, batch),
                     )
                     .await?;
                 if existed {
