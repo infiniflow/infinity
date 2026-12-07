@@ -1065,6 +1065,9 @@ impl Engine {
             | Statement::Describe { table }
             | Statement::Copy { table, .. }
             | Statement::CreateIndex { table, .. }
+            | Statement::DropIndex {
+                table: Some(table), ..
+            }
             | Statement::CreateSnapshot { table, .. } => *table = q(table),
             Statement::InsertSelect { table, query, .. } => {
                 *table = q(table);
@@ -2524,40 +2527,57 @@ impl Engine {
             Statement::DropTable { name, if_exists } => {
                 self.drop_table_direct(name, *if_exists).await
             }
-            Statement::DropIndex { name, if_exists } => {
-                let target = self
+            Statement::DropIndex {
+                name,
+                table,
+                if_exists,
+            } => {
+                // `ON <table>` names the one index to drop. Without it (the
+                // reference does not accept that spelling) the name must be
+                // unique: two tables may each have an index of this name.
+                let owners: Vec<(String, u64)> = self
                     .storage
                     .catalog
                     .list_indexes()
                     .unwrap_or_default()
                     .into_iter()
-                    .find(|im| im.name == *name)
-                    .map(|im| (im.table, im.id));
-                if target.is_none() && !*if_exists {
+                    .filter(|im| im.name == *name && table.as_ref().is_none_or(|t| im.table == *t))
+                    .map(|im| (im.table, im.id))
+                    .collect();
+                let Some((table, index_id)) = owners.first().cloned() else {
+                    if *if_exists {
+                        return Ok(QueryResult::DroppedIndex {
+                            name: name.clone(),
+                            existed: false,
+                        });
+                    }
                     return Err(Error::Invalid(format!("index '{name}' does not exist")));
+                };
+                if owners.iter().any(|(t, _)| *t != table) {
+                    let tables: Vec<&str> = owners.iter().map(|(t, _)| t.as_str()).collect();
+                    return Err(Error::Invalid(format!(
+                        "index '{name}' exists on more than one table ({}); \
+                         use DROP INDEX {name} ON <table>",
+                        tables.join(", ")
+                    )));
                 }
-                let drop_idx_cmd = self.drop_index_command(name)?;
+                let drop_idx_cmd = self.drop_index_command(&table, name)?;
                 let existed = self
                     .ddl_commit_typed(
                         TxnOp::DropIndex {
-                            table: target
-                                .as_ref()
-                                .map(|(table, _)| table.clone())
-                                .unwrap_or_default(),
+                            table: table.clone(),
                             index: name.clone(),
                         },
-                        || self.storage.catalog.drop_index(name),
+                        || self.storage.catalog.drop_index(&table, name),
                         |_batch| drop_idx_cmd,
                     )
                     .await?;
                 if existed {
-                    if let Some((table, index_id)) = target {
-                        // The dropped record's registry only: an index id is
-                        // unique within the table, so the other indexes on the
-                        // column (of this kind or any other) keep their graphs,
-                        // tails and readers.
-                        self.drop_index_storage(&table, DropScope::Record(index_id));
-                    }
+                    // The dropped record's registry only: an index id is
+                    // unique within the table, so the other indexes on the
+                    // column (of this kind or any other) keep their graphs,
+                    // tails and readers.
+                    self.drop_index_storage(&table, DropScope::Record(index_id));
                 }
                 Ok(QueryResult::DroppedIndex {
                     name: name.clone(),

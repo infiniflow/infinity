@@ -2265,9 +2265,9 @@ pub async fn route(
                 Ok(v) => v,
                 Err(e) => return e,
             };
-            let _ = (db, table);
             let stmt = Statement::DropIndex {
                 name: index.clone(),
+                table: Some(format!("{db}.{table}")),
                 if_exists: drop_ignore,
             };
             match run_ast(engine, stmt, "").await {
@@ -4100,6 +4100,41 @@ mod tests {
         );
         assert_eq!((route(&engine, &peer, "POST", "/query", "{}")).await.0, 400);
         assert_eq!((route(&engine, &peer, "GET", "/nope", "")).await.0, 404);
+    }
+
+    /// `DELETE …/tables/t2/indexes/ft_a` drops `t2`'s index only: `t1`'s
+    /// index of the same name keeps answering `MATCH TEXT`.
+    #[tokio::test]
+    async fn drop_index_drops_from_the_table_in_the_path() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let peer = leader();
+        for sql in [
+            "CREATE TABLE t1 (id INTEGER, doc VARCHAR);",
+            "CREATE TABLE t2 (id INTEGER, doc VARCHAR);",
+            "INSERT INTO t1 VALUES (1, 'red apple');",
+            "CREATE INDEX ft_a ON t1 (doc) USING FULLTEXT;",
+            "CREATE INDEX ft_a ON t2 (doc) USING FULLTEXT;",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        let path = "/databases/default_db/tables/t2/indexes/ft_a";
+        let (s, b) = route(&engine, &peer, "DELETE", path, "{}").await;
+        assert_eq!(s, 200, "{b}");
+        assert!(engine.show_index_info("default_db.t1", "ft_a").is_some());
+        assert!(engine.show_index_info("default_db.t2", "ft_a").is_none());
+        engine
+            .execute("SELECT id FROM t1 SEARCH MATCH TEXT ('doc', 'apple', 'topn=10');")
+            .await
+            .expect("t1 keeps its fulltext index");
+        // The same request again: `t2` has no `ft_a`, whatever `t1` has.
+        let (s, b) = route(&engine, &peer, "DELETE", path, "{}").await;
+        assert_ne!(s, 200, "{b}");
+        assert!(engine.show_index_info("default_db.t1", "ft_a").is_some());
     }
 
     /// A panicking statement answers as an error envelope for that request, and

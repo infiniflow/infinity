@@ -1166,6 +1166,7 @@ async fn dispatch_arm(
                     run_drop_index(
                         engine.as_ref(),
                         &name3.to_ascii_lowercase(),
+                        (!name2.is_empty()).then(|| qualify(&name2)),
                         conflict == Some(0),
                         sid,
                     )
@@ -8018,10 +8019,12 @@ async fn run_statement(
     }
 }
 
-/// `DROP INDEX`, with the index name treated as a name rather than text.
+/// `DROP INDEX … ON <table>`, with the index name treated as a name rather
+/// than text.
 async fn run_drop_index(
     engine: Option<&Arc<Engine>>,
     name: &str,
+    table: Option<String>,
     if_exists: bool,
     session_id: i64,
 ) -> CommonResponse {
@@ -8029,6 +8032,7 @@ async fn run_drop_index(
         engine,
         Statement::DropIndex {
             name: name.to_string(),
+            table,
             if_exists,
         },
         session_id,
@@ -10483,5 +10487,77 @@ mod tests {
         );
         // A second Disconnect for the same id must not fail or panic.
         release_session(&sessions, Some(&engine), sid);
+    }
+
+    /// The `DropIndex` RPC drops the index of the table its request names
+    /// (`DropIndexRequest.table_name`, which the SDK's `table.drop_index`
+    /// fills): `t1`'s index of the same name stays.
+    #[test]
+    fn thrift_drop_index_drops_from_the_named_table() {
+        with_server_stack(thrift_drop_index_drops_from_the_named_table_async);
+    }
+
+    async fn thrift_drop_index_drops_from_the_named_table_async() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        for sql in [
+            "CREATE TABLE t1 (id INTEGER, doc VARCHAR);",
+            "CREATE TABLE t2 (id INTEGER, doc VARCHAR);",
+            "CREATE INDEX ft_a ON t1 (doc) USING FULLTEXT;",
+            "CREATE INDEX ft_a ON t2 (doc) USING FULLTEXT;",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        // `DropIndex_args { 1: DropIndexRequest { db_name, table_name, index_name } }`
+        let mut buf = Vec::new();
+        {
+            let mut o = TBinaryOutputProtocol::new(&mut buf, true);
+            o.write_struct_begin(&TStructIdentifier::new("DropIndex_args"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))
+                .unwrap();
+            o.write_struct_begin(&TStructIdentifier::new("DropIndexRequest"))
+                .unwrap();
+            for (field, id, value) in [
+                ("db_name", 1i16, "default_db"),
+                ("table_name", 2, "t2"),
+                ("index_name", 3, "ft_a"),
+            ] {
+                o.write_field_begin(&TFieldIdentifier::new(field, TType::String, id))
+                    .unwrap();
+                o.write_string(value).unwrap();
+                o.write_field_end().unwrap();
+            }
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.flush().unwrap();
+        }
+        let sessions = RwLock::new(HashMap::new());
+        let next_session = AtomicI64::new(1);
+        let peer = PeerManager::new("leader", "127.0.0.1", 0);
+        let response = dispatch_arm(
+            "DropIndex",
+            &buf,
+            Some(engine.clone()),
+            &sessions,
+            &next_session,
+            &peer,
+            0,
+        )
+        .await
+        .unwrap();
+        let ArmResponse::Common(response) = response else {
+            panic!("DropIndex answers with a CommonResponse");
+        };
+        assert_eq!(response.error_code, OK, "{}", response.error_msg);
+        assert!(engine.show_index_info("default_db.t1", "ft_a").is_some());
+        assert!(engine.show_index_info("default_db.t2", "ft_a").is_none());
     }
 }

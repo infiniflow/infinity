@@ -2594,22 +2594,25 @@ impl Catalog {
         })
     }
 
-    /// Drops every index named `name` (the plain `DROP INDEX name` statement
-    /// has no table qualifier).
+    /// Drops `table`'s index named `name`; another table's index of the same
+    /// name stays (`NewTxn::DropIndexByName(db_name, table_name, index_name)`).
     ///
     /// A marker, like the other drops: `NewTxn::DropIndexByName` leaves
     /// `catalog|idx|…` and the index's chunk records alone and writes
     /// `drop|idx|{db}/{table}/{name}/{create_ts}/{index_id}`; the reference's
     /// cleanup removes both.
-    pub fn drop_index(&self, name: &str) -> Result<bool> {
+    pub fn drop_index(&self, table: &str, name: &str) -> Result<bool> {
         let _ddl = self.begin_ddl();
+        let Some((db_id, table_id, _)) = self.table_record_cached(table)? else {
+            return Ok(false);
+        };
+        let (db_id, table_id) = (db_id.to_string(), table_id.to_string());
         let mut staged: Vec<BatchItem> = Vec::new();
-        for def in crate::layout::read_indexes(self.store.as_ref())?
+        for def in crate::layout::read_table_indexes(self.store.as_ref(), &db_id, &table_id)?
             .iter()
             .filter(|d| d.base.index_name == name)
         {
-            let (Some((db_id, table_id)), Some(index_id)) = (def.owner.clone(), def.index_id)
-            else {
+            let Some(index_id) = def.index_id else {
                 continue;
             };
             let Some((_, create_ts)) =
@@ -2630,29 +2633,25 @@ impl Catalog {
         // therefore no `catalog|idx|` record to mark: its name lives in the
         // table's `rust_name_only_indexes` tag, so dropping it means taking
         // it out of that list.
-        for table in crate::layout::read_layout(self.store.as_ref())? {
-            let tag = storage::catalog_format::catalog_table_tag_key(
-                &table.db_id.to_string(),
-                &table.table_id.to_string(),
-                "rust_name_only_indexes",
-            );
-            let Some(bytes) = self.store.get(tag.as_bytes())? else {
-                continue;
-            };
+        let tag = storage::catalog_format::catalog_table_tag_key(
+            &db_id,
+            &table_id,
+            "rust_name_only_indexes",
+        );
+        if let Some(bytes) = self.store.get(tag.as_bytes())? {
             let text = String::from_utf8_lossy(&bytes).to_string();
             let names: Vec<&str> = text.split(',').filter(|n| !n.is_empty()).collect();
-            if !names.contains(&name) {
-                continue;
+            if names.contains(&name) {
+                let kept: Vec<&str> = names.into_iter().filter(|n| *n != name).collect();
+                staged.push((
+                    tag.into_bytes(),
+                    if kept.is_empty() {
+                        None
+                    } else {
+                        Some(kept.join(",").into_bytes())
+                    },
+                ));
             }
-            let kept: Vec<&str> = names.into_iter().filter(|n| *n != name).collect();
-            staged.push((
-                tag.into_bytes(),
-                if kept.is_empty() {
-                    None
-                } else {
-                    Some(kept.join(",").into_bytes())
-                },
-            ));
         }
         if staged.is_empty() {
             return Ok(false);
@@ -2964,8 +2963,8 @@ mod tests {
 
         // A drop is a marker, exactly as in the reference: the name stops
         // resolving, and the records it deprecated stay until `Cleanup`.
-        assert!(reopened.drop_index("i1").unwrap());
-        assert!(!reopened.drop_index("i1").unwrap());
+        assert!(reopened.drop_index("db2.t", "i1").unwrap());
+        assert!(!reopened.drop_index("db2.t", "i1").unwrap());
         assert!(reopened.drop_table("db2.t").unwrap());
         assert!(!reopened.drop_table("db2.t").unwrap());
         assert!(reopened.drop_database("db2", false).unwrap());
@@ -3486,7 +3485,7 @@ mod tests {
         // Dropping removes the index from the C++ key space; the stray native
         // record is left where it is: nothing writes (or sweeps) that key
         // space, and the byte gate compares it verbatim.
-        assert!(c.drop_index("idx").unwrap());
+        assert!(c.drop_index("default_db.t", "idx").unwrap());
         assert!(c.indexes_of_table("default_db.t").unwrap().is_empty());
         assert!(c.list_indexes().unwrap().is_empty());
     }
@@ -3513,10 +3512,10 @@ mod tests {
         assert_eq!(c.indexes_of_table("default_db.t").unwrap().len(), 1);
     }
 
-    /// `DROP INDEX` removes the name from every table that owns it in one
-    /// commit.
+    /// `DROP INDEX … ON t2` drops `t2`'s index only, in one commit: `t1`'s
+    /// index of the same name stays declared.
     #[test]
-    fn drop_index_across_two_tables_is_one_batch() {
+    fn drop_index_takes_only_the_named_tables_index() {
         let dir = tempdir().unwrap();
         let (c, counts) = counting_catalog(dir.path());
         c.create_table("default_db.t1", &cols(&["doc"])).unwrap();
@@ -3526,10 +3525,24 @@ mod tests {
         c.create_index_typed("shared", "default_db.t2", "doc", "FULLTEXT", &[])
             .unwrap();
         counts.reset();
-        assert!(c.drop_index("shared").unwrap());
-        // Both tables' records go in one commit.
+        assert!(c.drop_index("default_db.t2", "shared").unwrap());
         assert_eq!(counts.get("batches"), 1);
-        assert!(c.list_indexes().unwrap().is_empty());
+        let left: Vec<String> = c
+            .list_indexes()
+            .unwrap()
+            .into_iter()
+            .map(|im| im.table)
+            .collect();
+        assert_eq!(left, ["default_db.t1"]);
+        assert!(!c.drop_index("default_db.t2", "shared").unwrap());
+
+        // An index without a column (an expression target) lives in its
+        // table's name-only tag; the drop edits that table's tag only.
+        c.create_index("expr", "default_db.t1", "").unwrap();
+        c.create_index("expr", "default_db.t2", "").unwrap();
+        assert!(c.drop_index("default_db.t2", "expr").unwrap());
+        assert!(c.index_by_name("default_db.t1", "expr").unwrap().is_some());
+        assert!(c.index_by_name("default_db.t2", "expr").unwrap().is_none());
     }
 
     /// A table id is per database, so `get_table` refuses an ambiguous one.

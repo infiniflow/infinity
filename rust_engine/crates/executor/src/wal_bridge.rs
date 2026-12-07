@@ -1135,13 +1135,20 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
                             catalog.drop_column(&full, column, &blocks)?;
                         }
                     }
-                    WalCmd::DropIndex { index_name, .. } => {
+                    WalCmd::DropIndex {
+                        db_name,
+                        table_name,
+                        index_name,
+                        ..
+                    } => {
                         // The same call the statement makes: a marker, not a
                         // delete. Dropping the record outright left the
                         // index directory with nothing for Cleanup to find it
                         // by after a crash (the marker had not reached an
-                        // SST), so the files stayed for ever.
-                        let _ = catalog.drop_index(index_name)?;
+                        // SST), so the files stayed for ever. Only the
+                        // entry's table: another table's index of the same
+                        // name was not part of the statement.
+                        let _ = catalog.drop_index(&qualified(db_name, table_name), index_name)?;
                     }
                     WalCmd::CreateIndex {
                         db_name,
