@@ -490,885 +490,161 @@ impl Parser {
             _ => return self.err("expected statement"),
         };
         match kw.as_str() {
-            "CREATE" => {
-                self.advance();
-                if self.eat_kw("SNAPSHOT") {
-                    let name = self.expect_name()?;
-                    self.expect_kw("ON")?;
-                    if self.eat_kw("TABLE") {
-                        let table = self.expect_table_name()?;
-                        return Ok(Statement::CreateSnapshot { name, table });
-                    }
-                    if self.eat_kw("DATABASE") {
-                        let database = self.expect_ident()?;
-                        return Ok(Statement::CreateDatabaseSnapshot { name, database });
-                    }
-                    self.expect_kw("SYSTEM")?;
-                    return Ok(Statement::CreateSystemSnapshot { name });
-                }
-                if self.eat_kw("COLLECTION") {
-                    let ine = self.eat_kw("IF");
-                    let _ = self.eat_kw("NOT");
-                    let _ = self.eat_kw("EXISTS");
-                    let name = self.expect_table_name()?;
-                    return Ok(Statement::CreateCollection {
-                        name,
-                        if_not_exists: ine,
-                    });
-                }
-                if self.eat_kw("VIEW") {
-                    let name = self.expect_table_name()?;
-                    let mut columns = Vec::new();
-                    if self.peek() == &Token::LParen {
-                        self.advance();
-                        while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                            if let Token::Ident(c) = self.peek().clone() {
-                                columns.push(c);
-                            }
-                            self.advance();
-                            if self.peek() == &Token::Comma {
-                                self.advance();
-                            }
-                        }
-                        self.expect(Token::RParen)?;
-                    }
-                    self.expect_kw("AS")?;
-                    let sql_start = self.pos;
-                    let query = self.statement()?;
-                    let sql_end = self.pos;
-                    let query_sql = render_tokens_as_sql(&self.toks[sql_start..sql_end]);
-                    return Ok(Statement::CreateView {
-                        name,
-                        columns,
-                        query: Box::new(query),
-                        query_sql,
-                    });
-                }
-                if self.eat_kw("DATABASE") {
-                    // CREATE DATABASE [IF NOT EXISTS] name
-                    let ine = self.eat_kw("IF");
-                    let _ = self.eat_kw("NOT");
-                    let _ = self.eat_kw("EXISTS");
-                    let name = self.expect_ident()?;
-                    Ok(Statement::CreateDatabase {
-                        name,
-                        if_not_exists: ine,
-                    })
-                } else if self.eat_kw("INDEX") {
-                    let ine = self.eat_kw("IF");
-                    let _ = self.eat_kw("NOT");
-                    let _ = self.eat_kw("EXISTS");
-                    let name = self.expect_ident()?;
-                    self.expect_kw("ON")?;
-                    let table = self.expect_table_name()?;
-                    self.expect(Token::LParen)?;
-                    // a plain column, or a functional-index expression
-                    let mut toks: Vec<Token> = Vec::new();
-                    let mut depth = 0i32;
-                    while !matches!(self.peek(), Token::Eof) {
-                        match self.peek().clone() {
-                            Token::RParen if depth == 0 => break,
-                            Token::LParen => {
-                                depth += 1;
-                                toks.push(self.advance());
-                            }
-                            Token::RParen => {
-                                depth -= 1;
-                                toks.push(self.advance());
-                            }
-                            Token::Comma if depth == 0 => break,
-                            _ => {
-                                toks.push(self.advance());
-                            }
-                        }
-                    }
-                    let column = index_column_from(&toks)?;
-                    // tolerate additional index columns
-                    while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                        self.advance();
-                    }
-                    self.expect(Token::RParen)?;
-                    // trailing `USING <kind>` / `WITH (k = v, …)`
-                    let mut index_type = String::new();
-                    let mut opts: Vec<(String, String)> = Vec::new();
-                    while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                        if self.eat_kw("USING") {
-                            index_type = self.expect_ident()?;
-                            continue;
-                        }
-                        if self.eat_kw("WITH") {
-                            self.expect(Token::LParen)?;
-                            while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                                // `"lvq"` is a quoted *name* to the lexer, and
-                                // an index option may legitimately be either a
-                                // name or a string; both spell the same text.
-                                let k = match self.advance() {
-                                    Token::Ident(k) | Token::QuotedIdent(k) | Token::Str(k) => k,
-                                    _ => continue,
-                                };
-                                if self.peek() == &Token::Op("=".into()) {
-                                    self.advance();
-                                }
-                                let v = match self.advance() {
-                                    Token::Ident(v) | Token::QuotedIdent(v) => v,
-                                    Token::Int(i) => i.to_string(),
-                                    Token::Float(f) => f.to_string(),
-                                    Token::Str(v) => v,
-                                    _ => String::new(),
-                                };
-                                opts.push((k.to_ascii_uppercase(), v));
-                                if self.peek() == &Token::Comma {
-                                    self.advance();
-                                } else {
-                                    break;
-                                }
-                            }
-                            self.expect(Token::RParen)?;
-                            continue;
-                        }
-                        self.advance();
-                    }
-                    Ok(Statement::CreateIndex {
-                        name,
-                        table,
-                        column,
-                        index_type,
-                        opts,
-                        if_not_exists: ine,
-                    })
-                } else {
-                    self.expect_kw("TABLE")?;
-                    // `CREATE TABLE IF NOT EXISTS <name>`: the `IF` belongs
-                    // after `TABLE`. It used to be eaten before it, so the
-                    // standard spelling failed to parse and the flag was always
-                    // false.
-                    let ine = self.eat_kw("IF");
-                    if ine {
-                        self.expect_kw("NOT")?;
-                        self.expect_kw("EXISTS")?;
-                    }
-                    let name = self.expect_table_name()?;
-                    if self.eat_kw("AS") {
-                        let query = self.statement()?;
-                        return Ok(Statement::CreateTableAs {
-                            name,
-                            columns: Vec::new(),
-                            query: Box::new(query),
-                        });
-                    }
-                    self.expect(Token::LParen)?;
-                    let columns = self.column_defs()?;
-                    self.expect(Token::RParen)?;
-                    // `CREATE TABLE t (a INT) AS SELECT …` is a syntax error
-                    // in the reference ("unexpected AS, expecting end of
-                    // file"): its grammar has no `CREATE TABLE … AS` form, so
-                    // the port refuses it here rather than silently dropping
-                    // the `AS <query>` tail.
-                    if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("AS")) {
-                        return self.err("syntax error, unexpected AS, expecting end of file");
-                    }
-                    // `WITH (k = v, …)`: the reference reads the table's
-                    // properties from here (`bloom_filter_columns`). Anything
-                    // else trailing the column list is tolerated and dropped,
-                    // as the reference's grammar allows a bare `PROPERTIES`
-                    // list it does not interpret either.
-                    let mut opts: Vec<(String, String)> = Vec::new();
-                    while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                        if self.eat_kw("WITH") || self.eat_kw("PROPERTIES") {
-                            opts.extend(self.option_list()?);
-                            continue;
-                        }
-                        if self.peek() == &Token::LParen {
-                            let mut depth = 0i32;
-                            loop {
-                                match self.advance() {
-                                    Token::LParen => depth += 1,
-                                    Token::RParen => {
-                                        depth -= 1;
-                                        if depth == 0 {
-                                            break;
-                                        }
-                                    }
-                                    Token::Eof | Token::Semicolon => break,
-                                    _ => {}
-                                }
-                            }
-                        } else {
-                            self.advance();
-                        }
-                    }
-                    Ok(Statement::CreateTable {
-                        name,
-                        columns,
-                        opts,
-                        if_not_exists: ine,
-                    })
-                }
+            "CREATE" => self.parse_create_stmt(),
+            "DROP" => self.parse_drop_stmt(),
+            "SET" if matches!(self.toks.get(self.pos + 1), Some(Token::Ident(k)) if k.eq_ignore_ascii_case("CONFIG")) => {
+                self.parse_set_config_stmt()
             }
-            "DROP" => {
-                self.advance();
-                if self.eat_kw("DATABASE") {
-                    let if_exists = self.eat_if_exists();
-                    let name = self.expect_ident()?;
-                    Ok(Statement::DropDatabase { name, if_exists })
-                } else if self.eat_kw("COLLECTION") {
-                    let if_exists = self.eat_if_exists();
-                    let name = self.expect_table_name()?;
-                    Ok(Statement::DropCollection { name, if_exists })
-                } else if self.eat_kw("SNAPSHOT") {
-                    self.eat_if_exists();
-                    let name = self.expect_name()?;
-                    Ok(Statement::DropSnapshot { name })
-                } else if self.eat_kw("INDEX") {
-                    let if_exists = self.eat_if_exists();
-                    let name = self.expect_ident()?;
-                    // `DROP INDEX if_exists IDENTIFIER ON table_name`
-                    // (`parser.y`): the table is the one index to drop, since
-                    // two tables may each have an index of this name.
-                    let table = if self.eat_kw("ON") {
-                        Some(self.expect_table_name()?)
-                    } else {
-                        None
-                    };
-                    Ok(Statement::DropIndex {
-                        name,
-                        table,
-                        if_exists,
-                    })
-                } else if self.eat_kw("VIEW") {
-                    let if_exists = self.eat_if_exists();
-                    let name = self.expect_table_name()?;
-                    Ok(Statement::DropView { name, if_exists })
-                } else {
-                    self.expect_kw("TABLE")?;
-                    let if_exists = self.eat_if_exists();
-                    let name = self.expect_table_name()?;
-                    Ok(Statement::DropTable { name, if_exists })
-                }
-            }
-            "SET" if matches!(self.toks.get(self.pos + 1), Some(Token::Ident(k)) if k.eq_ignore_ascii_case("CONFIG")) =>
-            {
-                self.advance(); // SET
-                self.advance(); // CONFIG
-                let key = self.expect_ident()?;
-                let value = match self.advance() {
-                    Token::Ident(v) => v,
-                    Token::QuotedIdent(v) => v,
-                    Token::Int(i) => i.to_string(),
-                    Token::Float(f) => f.to_string(),
-                    Token::Str(v) => v,
-                    _ => String::new(),
-                };
-                while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                    self.advance();
-                }
-                Ok(Statement::SetConfig { key, value })
-            }
-            "RESTORE" => {
-                self.advance();
-                if self.eat_kw("DATABASE") {
-                    self.expect_kw("SNAPSHOT")?;
-                    let name = self.expect_name()?;
-                    return Ok(Statement::RestoreDatabaseSnapshot { name });
-                }
-                if self.eat_kw("SYSTEM") {
-                    self.expect_kw("SNAPSHOT")?;
-                    let name = self.expect_name()?;
-                    return Ok(Statement::RestoreSystemSnapshot { name });
-                }
-                self.expect_kw("TABLE")?;
-                self.expect_kw("SNAPSHOT")?;
-                let name = self.expect_name()?;
-                Ok(Statement::RestoreSnapshot { name })
-            }
-            "USE" => {
-                self.advance();
-                let name = self.expect_ident()?;
-                Ok(Statement::Use { name })
-            }
-            "DESCRIBE" | "DESC" => {
-                self.advance();
-                let table = self.expect_table_name()?;
-                Ok(Statement::Describe { table })
-            }
+            "RESTORE" => self.parse_restore_stmt(),
+            "USE" => self.parse_use_stmt(),
+            "DESCRIBE" | "DESC" => self.parse_describe_stmt(),
             // `FLUSH DATA|CATALOG|LOG|BUFFER` (C++ `FlushStatement`). An
             // unknown target keeps the old tolerated `Utility` shape.
-            "FLUSH" => {
-                self.advance();
-                let kind = match self.peek() {
-                    Token::Ident(s) if s.eq_ignore_ascii_case("DATA") => Some(FlushKind::Data),
-                    Token::Ident(s) if s.eq_ignore_ascii_case("CATALOG") => {
-                        Some(FlushKind::Catalog)
-                    }
-                    Token::Ident(s) if s.eq_ignore_ascii_case("LOG") => Some(FlushKind::Log),
-                    Token::Ident(s) if s.eq_ignore_ascii_case("BUFFER") => Some(FlushKind::Buffer),
-                    _ => None,
-                };
-                if let Some(kind) = kind {
-                    self.advance();
-                    while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                        self.advance();
-                    }
-                    return Ok(Statement::Flush { kind });
-                }
-                let parts = self.rest_words();
-                Ok(Statement::Utility {
-                    text: parts.join(" "),
-                })
-            }
+            "FLUSH" => self.parse_flush_stmt(),
             "SET" | "SNAPSHOT" | "DUMP" | "PRAGMA" | "COMPACT" | "OPTIMIZE" | "CHECK" => {
-                self.advance();
-                let parts = self.rest_words();
-                Ok(Statement::Utility {
-                    text: parts.join(" "),
-                })
+                self.parse_utility_stmt()
             }
-            "INSERT" => {
-                self.advance();
-                self.expect_kw("INTO")?;
+            "INSERT" => self.parse_insert_stmt(),
+            "ALTER" => self.parse_alter_stmt(),
+            "WITH" => self.parse_with_stmt(),
+            "SELECT" => self.parse_select_stmt(),
+            "DELETE" => self.parse_delete_stmt(),
+            "UPDATE" => self.parse_update_stmt(),
+            "SHOW" => self.parse_show_stmt(),
+            "EXPLAIN" => self.parse_explain_stmt(),
+            "COPY" => self.parse_copy_stmt(),
+            _ => self.err("unsupported statement"),
+        }
+    }
+
+    /// The `"CREATE"` arm of [`Self::statement`].
+    fn parse_create_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        if self.eat_kw("SNAPSHOT") {
+            let name = self.expect_name()?;
+            self.expect_kw("ON")?;
+            if self.eat_kw("TABLE") {
                 let table = self.expect_table_name()?;
-                // an explicit column list: INSERT INTO t (a, b) VALUES …
-                let columns = if self.peek() == &Token::LParen {
+                return Ok(Statement::CreateSnapshot { name, table });
+            }
+            if self.eat_kw("DATABASE") {
+                let database = self.expect_ident()?;
+                return Ok(Statement::CreateDatabaseSnapshot { name, database });
+            }
+            self.expect_kw("SYSTEM")?;
+            return Ok(Statement::CreateSystemSnapshot { name });
+        }
+        if self.eat_kw("COLLECTION") {
+            let ine = self.eat_kw("IF");
+            let _ = self.eat_kw("NOT");
+            let _ = self.eat_kw("EXISTS");
+            let name = self.expect_table_name()?;
+            return Ok(Statement::CreateCollection {
+                name,
+                if_not_exists: ine,
+            });
+        }
+        if self.eat_kw("VIEW") {
+            let name = self.expect_table_name()?;
+            let mut columns = Vec::new();
+            if self.peek() == &Token::LParen {
+                self.advance();
+                while !matches!(self.peek(), Token::RParen | Token::Eof) {
+                    if let Token::Ident(c) = self.peek().clone() {
+                        columns.push(c);
+                    }
                     self.advance();
-                    let mut names = Vec::new();
-                    while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                        if let Token::Ident(n) = self.peek().clone() {
-                            names.push(n);
-                        }
-                        self.advance();
-                        if self.peek() == &Token::Comma {
-                            self.advance();
-                        }
-                    }
-                    self.expect(Token::RParen)?;
-                    Some(names)
-                } else {
-                    None
-                };
-                if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("SELECT"))
-                    || self.is_subquery_start()
-                {
-                    let query = self.statement()?;
-                    return Ok(Statement::InsertSelect {
-                        table,
-                        columns,
-                        query: Box::new(query),
-                    });
-                }
-                self.expect_kw("VALUES")?;
-                let mut rows = Vec::new();
-                loop {
-                    self.expect(Token::LParen)?;
-                    rows.push(self.literals()?);
-                    self.expect(Token::RParen)?;
                     if self.peek() == &Token::Comma {
                         self.advance();
-                    } else {
-                        break;
                     }
                 }
-                Ok(Statement::Insert {
-                    table,
-                    columns,
-                    rows,
-                })
+                self.expect(Token::RParen)?;
             }
-            "ALTER" => {
-                self.advance();
-                if self.eat_kw("TABLE") {
-                    let table = self.expect_table_name()?;
-                    // tolerate `ADD COLUMN (...)`; other ALTER forms are no-ops.
-                    if self.eat_kw("ADD") {
-                        let _ = self.eat_kw("COLUMN");
-                        let mut columns = Vec::new();
-                        if self.peek() == &Token::LParen {
-                            self.advance();
-                            columns = self.column_defs()?;
-                            self.expect(Token::RParen)?;
-                        } else if matches!(self.peek(), Token::Ident(_)) {
-                            columns = self.column_defs()?;
-                        }
-                        Ok(Statement::AlterTableAdd { table, columns })
-                    } else if self.eat_kw("RENAME") {
-                        // `RENAME [COLUMN …] TO <new name>`
-                        while !matches!(self.peek(), Token::Semicolon | Token::Eof)
-                            && !matches!(self.peek(), Token::Ident(v) if v.eq_ignore_ascii_case("TO"))
-                        {
-                            self.advance();
-                        }
-                        let _ = self.eat_kw("TO");
-                        let new_name = self.expect_table_name()?;
-                        Ok(Statement::RenameTable { table, new_name })
-                    } else if self.eat_kw("DROP") {
-                        let _ = self.eat_kw("COLUMN");
-                        let column = if self.peek() == &Token::LParen {
-                            self.advance();
-                            let c = self.expect_ident()?;
-                            while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                                self.advance();
-                            }
-                            self.expect(Token::RParen)?;
-                            c
-                        } else {
-                            self.expect_ident()?
-                        };
-                        Ok(Statement::AlterTableDropColumn { table, column })
-                    } else {
-                        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                            self.advance();
-                        }
-                        Ok(Statement::Utility {
-                            text: format!("ALTER TABLE {table}"),
-                        })
+            self.expect_kw("AS")?;
+            let sql_start = self.pos;
+            let query = self.statement()?;
+            let sql_end = self.pos;
+            let query_sql = render_tokens_as_sql(&self.toks[sql_start..sql_end]);
+            return Ok(Statement::CreateView {
+                name,
+                columns,
+                query: Box::new(query),
+                query_sql,
+            });
+        }
+        if self.eat_kw("DATABASE") {
+            // CREATE DATABASE [IF NOT EXISTS] name
+            let ine = self.eat_kw("IF");
+            let _ = self.eat_kw("NOT");
+            let _ = self.eat_kw("EXISTS");
+            let name = self.expect_ident()?;
+            Ok(Statement::CreateDatabase {
+                name,
+                if_not_exists: ine,
+            })
+        } else if self.eat_kw("INDEX") {
+            let ine = self.eat_kw("IF");
+            let _ = self.eat_kw("NOT");
+            let _ = self.eat_kw("EXISTS");
+            let name = self.expect_ident()?;
+            self.expect_kw("ON")?;
+            let table = self.expect_table_name()?;
+            self.expect(Token::LParen)?;
+            // a plain column, or a functional-index expression
+            let mut toks: Vec<Token> = Vec::new();
+            let mut depth = 0i32;
+            while !matches!(self.peek(), Token::Eof) {
+                match self.peek().clone() {
+                    Token::RParen if depth == 0 => break,
+                    Token::LParen => {
+                        depth += 1;
+                        toks.push(self.advance());
                     }
-                } else {
-                    // `ALTER <index> ON <table> …` and other forms: tolerated.
-                    while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                        self.advance();
+                    Token::RParen => {
+                        depth -= 1;
+                        toks.push(self.advance());
                     }
-                    Ok(Statement::Utility {
-                        text: "ALTER".into(),
-                    })
+                    Token::Comma if depth == 0 => break,
+                    _ => {
+                        toks.push(self.advance());
+                    }
                 }
             }
-            "WITH" => {
+            let column = index_column_from(&toks)?;
+            // tolerate additional index columns
+            while !matches!(self.peek(), Token::RParen | Token::Eof) {
                 self.advance();
-                let mut ctes = Vec::new();
-                loop {
-                    let alias = self.expect_ident()?;
-                    // Optional column aliases: `WITH x (a, b) AS (…)`.
-                    let columns = if self.peek() == &Token::LParen {
-                        self.ident_list()?
-                    } else {
-                        Vec::new()
-                    };
-                    self.expect_kw("AS")?;
-                    self.expect(Token::LParen)?;
-                    let query = self.statement()?;
-                    self.expect(Token::RParen)?;
-                    ctes.push(Cte {
-                        alias,
-                        columns,
-                        query: Box::new(query),
-                    });
-                    if self.peek() == &Token::Comma {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-                let mut stmt = self.statement()?;
-                match &mut stmt {
-                    Statement::Select { ctes: slot, .. } => *slot = ctes,
-                    _ => return self.err("WITH must be followed by SELECT"),
-                }
-                Ok(stmt)
             }
-            "SELECT" => {
-                self.advance();
-                let distinct = self.eat_kw("DISTINCT");
-                let (items, aliases) = self.select_items()?;
-                // `SELECT …, body HIGHLIGHT body, doctitle FROM …`
-                let highlight = if self.eat_kw("HIGHLIGHT") {
-                    let mut cols = Vec::new();
-                    while let Token::Ident(c) = self.peek().clone() {
-                        self.advance();
-                        cols.push(c);
-                        if self.peek() == &Token::Comma {
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    cols
-                } else {
-                    Vec::new()
-                };
-                let from = if self.eat_kw("FROM") {
-                    Some(self.table_ref()?)
-                } else {
-                    None
-                };
-                // Chained joins: `FROM a JOIN b ON … JOIN c ON …`. The AST keeps
-                // the first join; the rest are parsed so the statement is valid.
-                let mut join = None;
-                loop {
-                    let save = self.pos;
-                    let kind = if self.eat_kw("INNER") {
-                        JoinKind::Inner
-                    } else if self.eat_kw("LEFT") {
-                        let _ = self.eat_kw("OUTER");
-                        JoinKind::Left
-                    } else if self.eat_kw("RIGHT") {
-                        let _ = self.eat_kw("OUTER");
-                        JoinKind::Right
-                    } else if self.eat_kw("FULL") {
-                        let _ = self.eat_kw("OUTER");
-                        JoinKind::Full
-                    } else if self.eat_kw("OUTER") {
-                        JoinKind::Full
-                    } else if self.eat_kw("NATURAL") {
-                        JoinKind::Natural
-                    } else if self.eat_kw("CROSS") {
-                        JoinKind::Cross
-                    } else {
-                        JoinKind::Inner
-                    };
-                    if !self.eat_kw("JOIN") {
-                        self.pos = save;
-                        break;
-                    }
-                    let table = self.table_ref()?;
-                    let (left, right) = if kind == JoinKind::Natural {
-                        (String::new(), String::new())
-                    } else if self.eat_kw("ON") {
-                        join_keys(&self.predicate()?)
-                    } else if self.eat_kw("USING") {
-                        let cols = self.paren_list_text()?;
-                        let mut it = cols.split(',').map(|c| c.trim().to_string());
-                        (it.next().unwrap_or_default(), it.next().unwrap_or_default())
-                    } else {
-                        return self.err("expected ON or USING after JOIN");
-                    };
-                    if join.is_none() {
-                        join = Some(JoinClause {
-                            table,
-                            left,
-                            right,
-                            kind,
-                        });
-                    }
+            self.expect(Token::RParen)?;
+            // trailing `USING <kind>` / `WITH (k = v, …)`
+            let mut index_type = String::new();
+            let mut opts: Vec<(String, String)> = Vec::new();
+            while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+                if self.eat_kw("USING") {
+                    index_type = self.expect_ident()?;
+                    continue;
                 }
-                let join = join;
-                // `FROM t1, t2, …`: a cross product expressed with commas.
-                let mut cross_tables = Vec::new();
-                while self.peek() == &Token::Comma {
-                    self.advance();
-                    cross_tables.push(self.table_ref()?);
-                }
-                let search = if self.eat_kw("SEARCH") {
-                    Some(Box::new(self.search_clause()?))
-                } else {
-                    None
-                };
-                let where_pred = if self.eat_kw("WHERE") {
-                    Some(self.predicate()?)
-                } else {
-                    None
-                };
-                let group_by = if self.eat_kw("GROUP") {
-                    self.expect_kw("BY")?;
-                    // group keys may be plain columns or arbitrary expressions
-                    let mut keys = vec![self.expr()?];
-                    while self.peek() == &Token::Comma {
-                        self.advance();
-                        keys.push(self.expr()?);
-                    }
-                    keys
-                } else {
-                    Vec::new()
-                };
-                let having = if self.eat_kw("HAVING") {
-                    // C++ `parser.y:1575`: `HAVING` without `GROUP BY` is a
-                    // syntax error ("HAVING clause should follow after GROUP BY
-                    // clause"). Accepting it made `SELECT 1 FROM t HAVING
-                    // COUNT(*) > 100` return rows, which the reference rejects.
-                    if group_by.is_empty() {
-                        return Err(Error::Invalid(
-                            "syntax error: HAVING clause should follow after GROUP BY clause"
-                                .into(),
-                        ));
-                    }
-                    Some(Box::new(self.predicate()?))
-                } else {
-                    None
-                };
-                let order_by = if self.eat_kw("ORDER") {
-                    self.expect_kw("BY")?;
-                    let mut keys: Vec<OrderKey> = Vec::new();
-                    loop {
-                        // The reference's grammar is `order_by_expr : expr
-                        // order_by_type` (`parser.y:1596-1600`), so an ORDER BY
-                        // term is an arbitrary expression: `abs(a)`, `-a`,
-                        // `(a)`, `a * 2`. Parsing only a leading identifier here
-                        // used to drop both the expression and the direction.
-                        let expr = self.expr()?;
-                        let column = match &expr {
-                            ExprAst::Column(c) => c.clone(),
-                            other => expr_text(other),
-                        };
-                        let asc = if self.eat_kw("DESC") {
-                            false
-                        } else {
-                            let _ = self.eat_kw("ASC");
-                            true
-                        };
-                        keys.push(OrderKey {
-                            column,
-                            asc,
-                            expr: Some(expr),
-                        });
-                        if self.peek() == &Token::Comma {
-                            self.advance();
-                        } else {
-                            break;
-                        }
-                    }
-                    keys
-                } else {
-                    Vec::new()
-                };
-                let mut limit = None;
-                let mut limit_expr = None;
-                let mut offset = None;
-                let mut offset_expr = None;
-                let ctes = Vec::new();
-                if self.eat_kw("LIMIT") {
-                    let (n, e) = self.limit_value()?;
-                    limit = n;
-                    limit_expr = e;
-                    if self.eat_kw("OFFSET") {
-                        let (n, e) = self.limit_value()?;
-                        offset = n;
-                        offset_expr = e;
-                    }
-                } else if self.eat_kw("OFFSET") {
-                    let (n, e) = self.limit_value()?;
-                    offset = n;
-                    offset_expr = e;
-                    if self.eat_kw("LIMIT") {
-                        let (n, e) = self.limit_value()?;
-                        limit = n;
-                        limit_expr = e;
-                    }
-                }
-                if (offset.is_some() || offset_expr.is_some())
-                    && limit.is_none()
-                    && limit_expr.is_none()
-                {
-                    return self.err("OFFSET requires LIMIT");
-                }
-                // `parser.y:1546`: only ORDER BY conflicts with SEARCH;
-                // `SEARCH … LIMIT n [OFFSET m]` is valid.
-                if search.is_some() && !order_by.is_empty() {
-                    return self.err("SEARCH cannot be combined with ORDER BY");
-                }
-                Ok(Statement::Select {
-                    items,
-                    from,
-                    join,
-                    where_pred,
-                    group_by,
-                    aliases,
-                    having,
-                    order_by,
-                    limit,
-                    offset,
-                    search,
-                    distinct,
-                    highlight,
-                    ctes,
-                    cross_tables,
-                    limit_expr,
-                    offset_expr,
-                })
-            }
-            "DELETE" => {
-                self.advance();
-                self.expect_kw("FROM")?;
-                let table = self.expect_table_name()?;
-                let where_pred = if self.eat_kw("WHERE") {
-                    Some(self.predicate()?)
-                } else {
-                    None
-                };
-                Ok(Statement::Delete { table, where_pred })
-            }
-            "UPDATE" => {
-                self.advance();
-                let table = self.expect_table_name()?;
-                self.expect_kw("SET")?;
-                let mut assignments = Vec::new();
-                loop {
-                    let col = self.expect_ident()?;
-                    self.expect(Token::Op("=".into()))?;
-                    let val = self.expr()?;
-                    assignments.push((col, val));
-                    if self.peek() == &Token::Comma {
-                        self.advance();
-                    } else {
-                        break;
-                    }
-                }
-                let where_pred = if self.eat_kw("WHERE") {
-                    Some(self.predicate()?)
-                } else {
-                    None
-                };
-                Ok(Statement::Update {
-                    table,
-                    assignments,
-                    where_pred,
-                })
-            }
-            "SHOW" => {
-                self.advance();
-                // A bare `SHOW COLUMNS` has no table to describe; the
-                // reference rejects it.
-                if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("COLUMNS")) {
-                    return self.err("SHOW COLUMNS requires a table");
-                }
-                // SHOW TABLE <t> COLUMNS
-                let is_table = self.eat_kw("TABLE");
-                if is_table && matches!(self.peek(), Token::Ident(_)) {
-                    if let Ok(t) = self.expect_table_name() {
-                        if self.eat_kw("COLUMNS") {
-                            return Ok(Statement::ShowTableColumns { table: t });
-                        }
-                        // SHOW TABLE <t> INDEX <name>
-                        {
-                            let save = self.pos;
-                            if self.eat_kw("INDEX") {
-                                if let Token::Ident(name) = self.peek().clone() {
-                                    self.advance();
-                                    // tolerate a trailing `SEGMENT n [CHUNKS]`
-                                    while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                                        self.advance();
-                                    }
-                                    return Ok(Statement::ShowTableIndex {
-                                        table: t,
-                                        index: name,
-                                    });
-                                }
-                                self.pos = save;
-                            }
-                        }
-                        // A bare `SHOW TABLE <t>`. `SHOW TABLE <t> SEGMENTS …`
-                        // (and the other detail forms) keep their text so the
-                        // executor can ignore them, as the reference does.
-                        let mut suffix: Vec<String> = Vec::new();
-                        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                            suffix.push(match self.advance() {
-                                Token::Ident(s) => s,
-                                Token::Int(i) => i.to_string(),
-                                Token::Star => "*".to_string(),
-                                _ => String::new(),
-                            });
-                        }
-                        if suffix.is_empty() {
-                            return Ok(Statement::ShowTable { table: t });
-                        }
-                        return Ok(Statement::Show {
-                            text: format!("TABLE {t} {}", suffix.join(" ")),
-                        });
-                    }
-                }
-                // SHOW GLOBAL VARIABLE <key>
-                let is_global = self.eat_kw("GLOBAL");
-                if is_global && self.eat_kw("VARIABLE") {
-                    if let Token::Ident(k) = self.peek().clone() {
-                        self.advance();
-                        return Ok(Statement::ShowVariable { key: k });
-                    }
-                }
-                let mut parts: Vec<String> = Vec::new();
-                while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
-                    parts.push(match self.advance() {
-                        Token::Ident(s) => s,
-                        Token::Int(i) => i.to_string(),
-                        Token::Float(f) => f.to_string(),
-                        Token::Str(s) => s,
-                        Token::Star => "*".to_string(),
-                        Token::Comma => ",".to_string(),
-                        Token::LParen => "(".to_string(),
-                        Token::RParen => ")".to_string(),
-                        Token::Op(o) => o,
-                        _ => String::new(),
-                    });
-                }
-                Ok(Statement::Show {
-                    text: parts.join(" "),
-                })
-            }
-            "EXPLAIN" => {
-                self.advance();
-                // `EXPLAIN [AST|UNOPTIMIZED|OPTIMIZED|LOGICAL|PHYSICAL|FRAGMENT|PIPELINE] <statement>`
-                let kind = match self.peek() {
-                    Token::Ident(s) if s.eq_ignore_ascii_case("ast") => {
-                        self.advance();
-                        ExplainKind::Ast
-                    }
-                    Token::Ident(s) if s.eq_ignore_ascii_case("unoptimized") => {
-                        self.advance();
-                        ExplainKind::UnOpt
-                    }
-                    Token::Ident(s) if s.eq_ignore_ascii_case("optimized") => {
-                        self.advance();
-                        ExplainKind::Opt
-                    }
-                    Token::Ident(s) if s.eq_ignore_ascii_case("logical") => {
-                        self.advance();
-                        ExplainKind::Logical
-                    }
-                    Token::Ident(s) if s.eq_ignore_ascii_case("physical") => {
-                        self.advance();
-                        ExplainKind::Physical
-                    }
-                    Token::Ident(s) if s.eq_ignore_ascii_case("fragment") => {
-                        self.advance();
-                        ExplainKind::Fragment
-                    }
-                    Token::Ident(s) if s.eq_ignore_ascii_case("pipeline") => {
-                        self.advance();
-                        ExplainKind::Pipeline
-                    }
-                    Token::Ident(s) if s.eq_ignore_ascii_case("analyze") => {
-                        self.advance();
-                        ExplainKind::Analyze
-                    }
-                    Token::Ident(s) if s.eq_ignore_ascii_case("raw") => {
-                        self.advance();
-                        ExplainKind::Raw
-                    }
-                    _ => ExplainKind::Physical,
-                };
-                let inner = self.statement()?;
-                Ok(Statement::Explain {
-                    kind,
-                    inner: Box::new(inner),
-                })
-            }
-            "COPY" => {
-                self.advance();
-                let table = self.expect_table_name()?;
-                let from = if self.eat_kw("FROM") {
-                    true
-                } else {
-                    self.expect_kw("TO")?;
-                    false
-                };
-                let path = match self.advance() {
-                    Token::Str(s) => s,
-                    _ => return self.err("expected string path in COPY"),
-                };
-                let mut opts = Vec::new();
                 if self.eat_kw("WITH") {
                     self.expect(Token::LParen)?;
                     while !matches!(self.peek(), Token::RParen | Token::Eof) {
-                        if let Token::Ident(k) = self.peek().clone() {
-                            self.advance();
-                            if self.peek() == &Token::Op("=".into()) {
-                                self.advance();
-                            }
-                            // A bare flag (`HEADER`) has no value.
-                            let v = match self.peek() {
-                                Token::RParen | Token::Comma => String::new(),
-                                _ => self.copy_option_value(),
-                            };
-                            opts.push((k.to_ascii_uppercase(), v));
-                        } else {
+                        // `"lvq"` is a quoted *name* to the lexer, and
+                        // an index option may legitimately be either a
+                        // name or a string; both spell the same text.
+                        let k = match self.advance() {
+                            Token::Ident(k) | Token::QuotedIdent(k) | Token::Str(k) => k,
+                            _ => continue,
+                        };
+                        if self.peek() == &Token::Op("=".into()) {
                             self.advance();
                         }
+                        let v = match self.advance() {
+                            Token::Ident(v) | Token::QuotedIdent(v) => v,
+                            Token::Int(i) => i.to_string(),
+                            Token::Float(f) => f.to_string(),
+                            Token::Str(v) => v,
+                            _ => String::new(),
+                        };
+                        opts.push((k.to_ascii_uppercase(), v));
                         if self.peek() == &Token::Comma {
                             self.advance();
                         } else {
@@ -1376,20 +652,792 @@ impl Parser {
                         }
                     }
                     self.expect(Token::RParen)?;
+                    continue;
                 }
-                // tolerate a trailing option list without WITH
+                self.advance();
+            }
+            Ok(Statement::CreateIndex {
+                name,
+                table,
+                column,
+                index_type,
+                opts,
+                if_not_exists: ine,
+            })
+        } else {
+            self.expect_kw("TABLE")?;
+            // `CREATE TABLE IF NOT EXISTS <name>`: the `IF` belongs
+            // after `TABLE`. It used to be eaten before it, so the
+            // standard spelling failed to parse and the flag was always
+            // false.
+            let ine = self.eat_kw("IF");
+            if ine {
+                self.expect_kw("NOT")?;
+                self.expect_kw("EXISTS")?;
+            }
+            let name = self.expect_table_name()?;
+            if self.eat_kw("AS") {
+                let query = self.statement()?;
+                return Ok(Statement::CreateTableAs {
+                    name,
+                    columns: Vec::new(),
+                    query: Box::new(query),
+                });
+            }
+            self.expect(Token::LParen)?;
+            let columns = self.column_defs()?;
+            self.expect(Token::RParen)?;
+            // `CREATE TABLE t (a INT) AS SELECT …` is a syntax error
+            // in the reference ("unexpected AS, expecting end of
+            // file"): its grammar has no `CREATE TABLE … AS` form, so
+            // the port refuses it here rather than silently dropping
+            // the `AS <query>` tail.
+            if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("AS")) {
+                return self.err("syntax error, unexpected AS, expecting end of file");
+            }
+            // `WITH (k = v, …)`: the reference reads the table's
+            // properties from here (`bloom_filter_columns`). Anything
+            // else trailing the column list is tolerated and dropped,
+            // as the reference's grammar allows a bare `PROPERTIES`
+            // list it does not interpret either.
+            let mut opts: Vec<(String, String)> = Vec::new();
+            while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+                if self.eat_kw("WITH") || self.eat_kw("PROPERTIES") {
+                    opts.extend(self.option_list()?);
+                    continue;
+                }
+                if self.peek() == &Token::LParen {
+                    let mut depth = 0i32;
+                    loop {
+                        match self.advance() {
+                            Token::LParen => depth += 1,
+                            Token::RParen => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            Token::Eof | Token::Semicolon => break,
+                            _ => {}
+                        }
+                    }
+                } else {
+                    self.advance();
+                }
+            }
+            Ok(Statement::CreateTable {
+                name,
+                columns,
+                opts,
+                if_not_exists: ine,
+            })
+        }
+    }
+
+    /// The `"DROP"` arm of [`Self::statement`].
+    fn parse_drop_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        if self.eat_kw("DATABASE") {
+            let if_exists = self.eat_if_exists();
+            let name = self.expect_ident()?;
+            Ok(Statement::DropDatabase { name, if_exists })
+        } else if self.eat_kw("COLLECTION") {
+            let if_exists = self.eat_if_exists();
+            let name = self.expect_table_name()?;
+            Ok(Statement::DropCollection { name, if_exists })
+        } else if self.eat_kw("SNAPSHOT") {
+            self.eat_if_exists();
+            let name = self.expect_name()?;
+            Ok(Statement::DropSnapshot { name })
+        } else if self.eat_kw("INDEX") {
+            let if_exists = self.eat_if_exists();
+            let name = self.expect_ident()?;
+            // `DROP INDEX if_exists IDENTIFIER ON table_name`
+            // (`parser.y`): the table is the one index to drop, since
+            // two tables may each have an index of this name.
+            let table = if self.eat_kw("ON") {
+                Some(self.expect_table_name()?)
+            } else {
+                None
+            };
+            Ok(Statement::DropIndex {
+                name,
+                table,
+                if_exists,
+            })
+        } else if self.eat_kw("VIEW") {
+            let if_exists = self.eat_if_exists();
+            let name = self.expect_table_name()?;
+            Ok(Statement::DropView { name, if_exists })
+        } else {
+            self.expect_kw("TABLE")?;
+            let if_exists = self.eat_if_exists();
+            let name = self.expect_table_name()?;
+            Ok(Statement::DropTable { name, if_exists })
+        }
+    }
+
+    /// The `"SET" if matches!(self.toks.get(self.pos + 1), Some(Token::Ident(k)) if k.eq_ignore_ascii_case("CONFIG"))` arm of [`Self::statement`].
+    fn parse_set_config_stmt(&mut self) -> Result<Statement> {
+        self.advance(); // SET
+        self.advance(); // CONFIG
+        let key = self.expect_ident()?;
+        let value = match self.advance() {
+            Token::Ident(v) => v,
+            Token::QuotedIdent(v) => v,
+            Token::Int(i) => i.to_string(),
+            Token::Float(f) => f.to_string(),
+            Token::Str(v) => v,
+            _ => String::new(),
+        };
+        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            self.advance();
+        }
+        Ok(Statement::SetConfig { key, value })
+    }
+
+    /// The `"RESTORE"` arm of [`Self::statement`].
+    fn parse_restore_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        if self.eat_kw("DATABASE") {
+            self.expect_kw("SNAPSHOT")?;
+            let name = self.expect_name()?;
+            return Ok(Statement::RestoreDatabaseSnapshot { name });
+        }
+        if self.eat_kw("SYSTEM") {
+            self.expect_kw("SNAPSHOT")?;
+            let name = self.expect_name()?;
+            return Ok(Statement::RestoreSystemSnapshot { name });
+        }
+        self.expect_kw("TABLE")?;
+        self.expect_kw("SNAPSHOT")?;
+        let name = self.expect_name()?;
+        Ok(Statement::RestoreSnapshot { name })
+    }
+
+    /// The `"USE"` arm of [`Self::statement`].
+    fn parse_use_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        let name = self.expect_ident()?;
+        Ok(Statement::Use { name })
+    }
+
+    /// The `"DESCRIBE" | "DESC"` arm of [`Self::statement`].
+    fn parse_describe_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        let table = self.expect_table_name()?;
+        Ok(Statement::Describe { table })
+    }
+
+    /// The `"FLUSH"` arm of [`Self::statement`].
+    fn parse_flush_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        let kind = match self.peek() {
+            Token::Ident(s) if s.eq_ignore_ascii_case("DATA") => Some(FlushKind::Data),
+            Token::Ident(s) if s.eq_ignore_ascii_case("CATALOG") => Some(FlushKind::Catalog),
+            Token::Ident(s) if s.eq_ignore_ascii_case("LOG") => Some(FlushKind::Log),
+            Token::Ident(s) if s.eq_ignore_ascii_case("BUFFER") => Some(FlushKind::Buffer),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            self.advance();
+            while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+                self.advance();
+            }
+            return Ok(Statement::Flush { kind });
+        }
+        let parts = self.rest_words();
+        Ok(Statement::Utility {
+            text: parts.join(" "),
+        })
+    }
+
+    /// The `"SET" | "SNAPSHOT" | "DUMP" | "PRAGMA" | "COMPACT" | "OPTIMIZE" | "CHECK"` arm of [`Self::statement`].
+    fn parse_utility_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        let parts = self.rest_words();
+        Ok(Statement::Utility {
+            text: parts.join(" "),
+        })
+    }
+
+    /// The `"INSERT"` arm of [`Self::statement`].
+    fn parse_insert_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        self.expect_kw("INTO")?;
+        let table = self.expect_table_name()?;
+        // an explicit column list: INSERT INTO t (a, b) VALUES …
+        let columns = if self.peek() == &Token::LParen {
+            self.advance();
+            let mut names = Vec::new();
+            while !matches!(self.peek(), Token::RParen | Token::Eof) {
+                if let Token::Ident(n) = self.peek().clone() {
+                    names.push(n);
+                }
+                self.advance();
+                if self.peek() == &Token::Comma {
+                    self.advance();
+                }
+            }
+            self.expect(Token::RParen)?;
+            Some(names)
+        } else {
+            None
+        };
+        if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("SELECT"))
+            || self.is_subquery_start()
+        {
+            let query = self.statement()?;
+            return Ok(Statement::InsertSelect {
+                table,
+                columns,
+                query: Box::new(query),
+            });
+        }
+        self.expect_kw("VALUES")?;
+        let mut rows = Vec::new();
+        loop {
+            self.expect(Token::LParen)?;
+            rows.push(self.literals()?);
+            self.expect(Token::RParen)?;
+            if self.peek() == &Token::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        Ok(Statement::Insert {
+            table,
+            columns,
+            rows,
+        })
+    }
+
+    /// The `"ALTER"` arm of [`Self::statement`].
+    fn parse_alter_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        if self.eat_kw("TABLE") {
+            let table = self.expect_table_name()?;
+            // tolerate `ADD COLUMN (...)`; other ALTER forms are no-ops.
+            if self.eat_kw("ADD") {
+                let _ = self.eat_kw("COLUMN");
+                let mut columns = Vec::new();
+                if self.peek() == &Token::LParen {
+                    self.advance();
+                    columns = self.column_defs()?;
+                    self.expect(Token::RParen)?;
+                } else if matches!(self.peek(), Token::Ident(_)) {
+                    columns = self.column_defs()?;
+                }
+                Ok(Statement::AlterTableAdd { table, columns })
+            } else if self.eat_kw("RENAME") {
+                // `RENAME [COLUMN …] TO <new name>`
+                while !matches!(self.peek(), Token::Semicolon | Token::Eof)
+                    && !matches!(self.peek(), Token::Ident(v) if v.eq_ignore_ascii_case("TO"))
+                {
+                    self.advance();
+                }
+                let _ = self.eat_kw("TO");
+                let new_name = self.expect_table_name()?;
+                Ok(Statement::RenameTable { table, new_name })
+            } else if self.eat_kw("DROP") {
+                let _ = self.eat_kw("COLUMN");
+                let column = if self.peek() == &Token::LParen {
+                    self.advance();
+                    let c = self.expect_ident()?;
+                    while !matches!(self.peek(), Token::RParen | Token::Eof) {
+                        self.advance();
+                    }
+                    self.expect(Token::RParen)?;
+                    c
+                } else {
+                    self.expect_ident()?
+                };
+                Ok(Statement::AlterTableDropColumn { table, column })
+            } else {
                 while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
                     self.advance();
                 }
-                Ok(Statement::Copy {
-                    table,
-                    from,
-                    path,
-                    opts,
+                Ok(Statement::Utility {
+                    text: format!("ALTER TABLE {table}"),
                 })
             }
-            _ => self.err("unsupported statement"),
+        } else {
+            // `ALTER <index> ON <table> …` and other forms: tolerated.
+            while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+                self.advance();
+            }
+            Ok(Statement::Utility {
+                text: "ALTER".into(),
+            })
         }
+    }
+
+    /// The `"WITH"` arm of [`Self::statement`].
+    fn parse_with_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        let mut ctes = Vec::new();
+        loop {
+            let alias = self.expect_ident()?;
+            // Optional column aliases: `WITH x (a, b) AS (…)`.
+            let columns = if self.peek() == &Token::LParen {
+                self.ident_list()?
+            } else {
+                Vec::new()
+            };
+            self.expect_kw("AS")?;
+            self.expect(Token::LParen)?;
+            let query = self.statement()?;
+            self.expect(Token::RParen)?;
+            ctes.push(Cte {
+                alias,
+                columns,
+                query: Box::new(query),
+            });
+            if self.peek() == &Token::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        let mut stmt = self.statement()?;
+        match &mut stmt {
+            Statement::Select { ctes: slot, .. } => *slot = ctes,
+            _ => return self.err("WITH must be followed by SELECT"),
+        }
+        Ok(stmt)
+    }
+
+    /// The `"SELECT"` arm of [`Self::statement`].
+    fn parse_select_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        let distinct = self.eat_kw("DISTINCT");
+        let (items, aliases) = self.select_items()?;
+        // `SELECT …, body HIGHLIGHT body, doctitle FROM …`
+        let highlight = if self.eat_kw("HIGHLIGHT") {
+            let mut cols = Vec::new();
+            while let Token::Ident(c) = self.peek().clone() {
+                self.advance();
+                cols.push(c);
+                if self.peek() == &Token::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            cols
+        } else {
+            Vec::new()
+        };
+        let from = if self.eat_kw("FROM") {
+            Some(self.table_ref()?)
+        } else {
+            None
+        };
+        // Chained joins: `FROM a JOIN b ON … JOIN c ON …`. The AST keeps
+        // the first join; the rest are parsed so the statement is valid.
+        let mut join = None;
+        loop {
+            let save = self.pos;
+            let kind = if self.eat_kw("INNER") {
+                JoinKind::Inner
+            } else if self.eat_kw("LEFT") {
+                let _ = self.eat_kw("OUTER");
+                JoinKind::Left
+            } else if self.eat_kw("RIGHT") {
+                let _ = self.eat_kw("OUTER");
+                JoinKind::Right
+            } else if self.eat_kw("FULL") {
+                let _ = self.eat_kw("OUTER");
+                JoinKind::Full
+            } else if self.eat_kw("OUTER") {
+                JoinKind::Full
+            } else if self.eat_kw("NATURAL") {
+                JoinKind::Natural
+            } else if self.eat_kw("CROSS") {
+                JoinKind::Cross
+            } else {
+                JoinKind::Inner
+            };
+            if !self.eat_kw("JOIN") {
+                self.pos = save;
+                break;
+            }
+            let table = self.table_ref()?;
+            let (left, right) = if kind == JoinKind::Natural {
+                (String::new(), String::new())
+            } else if self.eat_kw("ON") {
+                join_keys(&self.predicate()?)
+            } else if self.eat_kw("USING") {
+                let cols = self.paren_list_text()?;
+                let mut it = cols.split(',').map(|c| c.trim().to_string());
+                (it.next().unwrap_or_default(), it.next().unwrap_or_default())
+            } else {
+                return self.err("expected ON or USING after JOIN");
+            };
+            if join.is_none() {
+                join = Some(JoinClause {
+                    table,
+                    left,
+                    right,
+                    kind,
+                });
+            }
+        }
+        let join = join;
+        // `FROM t1, t2, …`: a cross product expressed with commas.
+        let mut cross_tables = Vec::new();
+        while self.peek() == &Token::Comma {
+            self.advance();
+            cross_tables.push(self.table_ref()?);
+        }
+        let search = if self.eat_kw("SEARCH") {
+            Some(Box::new(self.search_clause()?))
+        } else {
+            None
+        };
+        let where_pred = if self.eat_kw("WHERE") {
+            Some(self.predicate()?)
+        } else {
+            None
+        };
+        let group_by = if self.eat_kw("GROUP") {
+            self.expect_kw("BY")?;
+            // group keys may be plain columns or arbitrary expressions
+            let mut keys = vec![self.expr()?];
+            while self.peek() == &Token::Comma {
+                self.advance();
+                keys.push(self.expr()?);
+            }
+            keys
+        } else {
+            Vec::new()
+        };
+        let having = if self.eat_kw("HAVING") {
+            // C++ `parser.y:1575`: `HAVING` without `GROUP BY` is a
+            // syntax error ("HAVING clause should follow after GROUP BY
+            // clause"). Accepting it made `SELECT 1 FROM t HAVING
+            // COUNT(*) > 100` return rows, which the reference rejects.
+            if group_by.is_empty() {
+                return Err(Error::Invalid(
+                    "syntax error: HAVING clause should follow after GROUP BY clause".into(),
+                ));
+            }
+            Some(Box::new(self.predicate()?))
+        } else {
+            None
+        };
+        let order_by = if self.eat_kw("ORDER") {
+            self.expect_kw("BY")?;
+            let mut keys: Vec<OrderKey> = Vec::new();
+            loop {
+                // The reference's grammar is `order_by_expr : expr
+                // order_by_type` (`parser.y:1596-1600`), so an ORDER BY
+                // term is an arbitrary expression: `abs(a)`, `-a`,
+                // `(a)`, `a * 2`. Parsing only a leading identifier here
+                // used to drop both the expression and the direction.
+                let expr = self.expr()?;
+                let column = match &expr {
+                    ExprAst::Column(c) => c.clone(),
+                    other => expr_text(other),
+                };
+                let asc = if self.eat_kw("DESC") {
+                    false
+                } else {
+                    let _ = self.eat_kw("ASC");
+                    true
+                };
+                keys.push(OrderKey {
+                    column,
+                    asc,
+                    expr: Some(expr),
+                });
+                if self.peek() == &Token::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            keys
+        } else {
+            Vec::new()
+        };
+        let mut limit = None;
+        let mut limit_expr = None;
+        let mut offset = None;
+        let mut offset_expr = None;
+        let ctes = Vec::new();
+        if self.eat_kw("LIMIT") {
+            let (n, e) = self.limit_value()?;
+            limit = n;
+            limit_expr = e;
+            if self.eat_kw("OFFSET") {
+                let (n, e) = self.limit_value()?;
+                offset = n;
+                offset_expr = e;
+            }
+        } else if self.eat_kw("OFFSET") {
+            let (n, e) = self.limit_value()?;
+            offset = n;
+            offset_expr = e;
+            if self.eat_kw("LIMIT") {
+                let (n, e) = self.limit_value()?;
+                limit = n;
+                limit_expr = e;
+            }
+        }
+        if (offset.is_some() || offset_expr.is_some()) && limit.is_none() && limit_expr.is_none() {
+            return self.err("OFFSET requires LIMIT");
+        }
+        // `parser.y:1546`: only ORDER BY conflicts with SEARCH;
+        // `SEARCH … LIMIT n [OFFSET m]` is valid.
+        if search.is_some() && !order_by.is_empty() {
+            return self.err("SEARCH cannot be combined with ORDER BY");
+        }
+        Ok(Statement::Select {
+            items,
+            from,
+            join,
+            where_pred,
+            group_by,
+            aliases,
+            having,
+            order_by,
+            limit,
+            offset,
+            search,
+            distinct,
+            highlight,
+            ctes,
+            cross_tables,
+            limit_expr,
+            offset_expr,
+        })
+    }
+
+    /// The `"DELETE"` arm of [`Self::statement`].
+    fn parse_delete_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        self.expect_kw("FROM")?;
+        let table = self.expect_table_name()?;
+        let where_pred = if self.eat_kw("WHERE") {
+            Some(self.predicate()?)
+        } else {
+            None
+        };
+        Ok(Statement::Delete { table, where_pred })
+    }
+
+    /// The `"UPDATE"` arm of [`Self::statement`].
+    fn parse_update_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        let table = self.expect_table_name()?;
+        self.expect_kw("SET")?;
+        let mut assignments = Vec::new();
+        loop {
+            let col = self.expect_ident()?;
+            self.expect(Token::Op("=".into()))?;
+            let val = self.expr()?;
+            assignments.push((col, val));
+            if self.peek() == &Token::Comma {
+                self.advance();
+            } else {
+                break;
+            }
+        }
+        let where_pred = if self.eat_kw("WHERE") {
+            Some(self.predicate()?)
+        } else {
+            None
+        };
+        Ok(Statement::Update {
+            table,
+            assignments,
+            where_pred,
+        })
+    }
+
+    /// The `"SHOW"` arm of [`Self::statement`].
+    fn parse_show_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        // A bare `SHOW COLUMNS` has no table to describe; the
+        // reference rejects it.
+        if matches!(self.peek(), Token::Ident(s) if s.eq_ignore_ascii_case("COLUMNS")) {
+            return self.err("SHOW COLUMNS requires a table");
+        }
+        // SHOW TABLE <t> COLUMNS
+        let is_table = self.eat_kw("TABLE");
+        if is_table && matches!(self.peek(), Token::Ident(_)) {
+            if let Ok(t) = self.expect_table_name() {
+                if self.eat_kw("COLUMNS") {
+                    return Ok(Statement::ShowTableColumns { table: t });
+                }
+                // SHOW TABLE <t> INDEX <name>
+                {
+                    let save = self.pos;
+                    if self.eat_kw("INDEX") {
+                        if let Token::Ident(name) = self.peek().clone() {
+                            self.advance();
+                            // tolerate a trailing `SEGMENT n [CHUNKS]`
+                            while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+                                self.advance();
+                            }
+                            return Ok(Statement::ShowTableIndex {
+                                table: t,
+                                index: name,
+                            });
+                        }
+                        self.pos = save;
+                    }
+                }
+                // A bare `SHOW TABLE <t>`. `SHOW TABLE <t> SEGMENTS …`
+                // (and the other detail forms) keep their text so the
+                // executor can ignore them, as the reference does.
+                let mut suffix: Vec<String> = Vec::new();
+                while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+                    suffix.push(match self.advance() {
+                        Token::Ident(s) => s,
+                        Token::Int(i) => i.to_string(),
+                        Token::Star => "*".to_string(),
+                        _ => String::new(),
+                    });
+                }
+                if suffix.is_empty() {
+                    return Ok(Statement::ShowTable { table: t });
+                }
+                return Ok(Statement::Show {
+                    text: format!("TABLE {t} {}", suffix.join(" ")),
+                });
+            }
+        }
+        // SHOW GLOBAL VARIABLE <key>
+        let is_global = self.eat_kw("GLOBAL");
+        if is_global && self.eat_kw("VARIABLE") {
+            if let Token::Ident(k) = self.peek().clone() {
+                self.advance();
+                return Ok(Statement::ShowVariable { key: k });
+            }
+        }
+        let mut parts: Vec<String> = Vec::new();
+        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            parts.push(match self.advance() {
+                Token::Ident(s) => s,
+                Token::Int(i) => i.to_string(),
+                Token::Float(f) => f.to_string(),
+                Token::Str(s) => s,
+                Token::Star => "*".to_string(),
+                Token::Comma => ",".to_string(),
+                Token::LParen => "(".to_string(),
+                Token::RParen => ")".to_string(),
+                Token::Op(o) => o,
+                _ => String::new(),
+            });
+        }
+        Ok(Statement::Show {
+            text: parts.join(" "),
+        })
+    }
+
+    /// The `"EXPLAIN"` arm of [`Self::statement`].
+    fn parse_explain_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        // `EXPLAIN [AST|UNOPTIMIZED|OPTIMIZED|LOGICAL|PHYSICAL|FRAGMENT|PIPELINE] <statement>`
+        let kind = match self.peek() {
+            Token::Ident(s) if s.eq_ignore_ascii_case("ast") => {
+                self.advance();
+                ExplainKind::Ast
+            }
+            Token::Ident(s) if s.eq_ignore_ascii_case("unoptimized") => {
+                self.advance();
+                ExplainKind::UnOpt
+            }
+            Token::Ident(s) if s.eq_ignore_ascii_case("optimized") => {
+                self.advance();
+                ExplainKind::Opt
+            }
+            Token::Ident(s) if s.eq_ignore_ascii_case("logical") => {
+                self.advance();
+                ExplainKind::Logical
+            }
+            Token::Ident(s) if s.eq_ignore_ascii_case("physical") => {
+                self.advance();
+                ExplainKind::Physical
+            }
+            Token::Ident(s) if s.eq_ignore_ascii_case("fragment") => {
+                self.advance();
+                ExplainKind::Fragment
+            }
+            Token::Ident(s) if s.eq_ignore_ascii_case("pipeline") => {
+                self.advance();
+                ExplainKind::Pipeline
+            }
+            Token::Ident(s) if s.eq_ignore_ascii_case("analyze") => {
+                self.advance();
+                ExplainKind::Analyze
+            }
+            Token::Ident(s) if s.eq_ignore_ascii_case("raw") => {
+                self.advance();
+                ExplainKind::Raw
+            }
+            _ => ExplainKind::Physical,
+        };
+        let inner = self.statement()?;
+        Ok(Statement::Explain {
+            kind,
+            inner: Box::new(inner),
+        })
+    }
+
+    /// The `"COPY"` arm of [`Self::statement`].
+    fn parse_copy_stmt(&mut self) -> Result<Statement> {
+        self.advance();
+        let table = self.expect_table_name()?;
+        let from = if self.eat_kw("FROM") {
+            true
+        } else {
+            self.expect_kw("TO")?;
+            false
+        };
+        let path = match self.advance() {
+            Token::Str(s) => s,
+            _ => return self.err("expected string path in COPY"),
+        };
+        let mut opts = Vec::new();
+        if self.eat_kw("WITH") {
+            self.expect(Token::LParen)?;
+            while !matches!(self.peek(), Token::RParen | Token::Eof) {
+                if let Token::Ident(k) = self.peek().clone() {
+                    self.advance();
+                    if self.peek() == &Token::Op("=".into()) {
+                        self.advance();
+                    }
+                    // A bare flag (`HEADER`) has no value.
+                    let v = match self.peek() {
+                        Token::RParen | Token::Comma => String::new(),
+                        _ => self.copy_option_value(),
+                    };
+                    opts.push((k.to_ascii_uppercase(), v));
+                } else {
+                    self.advance();
+                }
+                if self.peek() == &Token::Comma {
+                    self.advance();
+                } else {
+                    break;
+                }
+            }
+            self.expect(Token::RParen)?;
+        }
+        // tolerate a trailing option list without WITH
+        while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
+            self.advance();
+        }
+        Ok(Statement::Copy {
+            table,
+            from,
+            path,
+            opts,
+        })
     }
 
     /// Parses a boolean `WHERE` predicate (`OR` > `AND` > `NOT` > comparison).

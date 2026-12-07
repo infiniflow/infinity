@@ -25,6 +25,8 @@ pub mod render;
 
 #[cfg(test)]
 mod corpora_ut;
+#[cfg(test)]
+mod slt_ut;
 
 pub use ast::{
     AggFunc, BinOp, BoolOp, CmpOp, ColumnDef, Cte, ExplainKind, ExprAst, FlushKind, JoinClause,
