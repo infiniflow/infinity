@@ -69,6 +69,8 @@ mod integer_key_order_ut;
 pub(crate) mod statements;
 #[cfg(test)]
 mod tests_ut;
+#[cfg(test)]
+mod varchar_readback_ut;
 
 pub(crate) mod export;
 pub(crate) mod import;
