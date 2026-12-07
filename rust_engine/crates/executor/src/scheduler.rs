@@ -92,7 +92,21 @@ fn p_cores_to_pin(total_cpus: usize) -> Option<Vec<usize>> {
 type Job = Box<dyn FnOnce() + Send + 'static>;
 
 pub struct TaskScheduler {
-    runtime: tokio::runtime::Runtime,
+    /// A cheap, `Send` handle to the runtime, for the hot paths (`spawn`).
+    ///
+    /// Kept separately so a spawn never takes the lock below.
+    handle: tokio::runtime::Handle,
+    /// The runtime itself, behind a lock only so [`Self::shutdown`] can take it
+    /// out and drop it.
+    ///
+    /// A `OnceLock<TaskScheduler>` lives until process exit, and a `Runtime`
+    /// dropped during static destruction is not dropped at all - its tasks are
+    /// simply abandoned mid-flight. That matters at exit: a front end's
+    /// connection task can still hold the last `Arc<Engine>`, and if it is
+    /// dropped *after* RocksDB's statics are gone, `rocksdb_close` locks a
+    /// destroyed mutex and aborts (`pthread lock: Invalid argument`). Taking the
+    /// runtime out here stops every task while statics are still intact.
+    runtime: std::sync::Mutex<Option<std::sync::Arc<tokio::runtime::Runtime>>>,
     /// How many worker threads the runtime was built with.
     ///
     /// Kept because a fan-out that waits on work needing a worker must not
@@ -169,7 +183,11 @@ impl TaskScheduler {
         // their tasks on it and never build a pool of their own, so a caller
         // outside the engine brings its own runtime and runs the call inside
         // it (`AGENTS.md` §7.5).
-        Self { runtime, workers }
+        Self {
+            handle: runtime.handle().clone(),
+            runtime: std::sync::Mutex::new(Some(std::sync::Arc::new(runtime))),
+            workers,
+        }
     }
 
     /// Runs a fragment's tasklet as an **async task**.
@@ -187,7 +205,7 @@ impl TaskScheduler {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.runtime.spawn(job());
+        self.handle.spawn(job());
     }
 
     /// Runs a long-lived **async** task on the runtime - the periodic trigger
@@ -201,7 +219,7 @@ impl TaskScheduler {
     where
         F: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.runtime.spawn(job)
+        self.handle.spawn(job)
     }
 
     /// A long-lived **blocking** consumer that owns a queue for the life of
@@ -213,7 +231,7 @@ impl TaskScheduler {
     /// deadlock. A dedicated blocking thread makes the reply independent of the
     /// runtime.
     pub fn spawn_worker(&self, job: Job) {
-        self.runtime.spawn_blocking(job);
+        self.handle.spawn_blocking(job);
     }
 
     /// Drives `future` to completion **on this runtime**, entering its context.
@@ -253,7 +271,57 @@ impl TaskScheduler {
              calling it from a task (or from another block_on_runtime) panics \
              inside tokio. Await the future instead, or keep the caller synchronous."
         );
-        self.runtime.block_on(future)
+        // The runtime itself, not the `Handle`: `Handle::block_on` is the call
+        // `clippy.toml` forbids (it parks a worker), and this is the one place
+        // that may. The lock is released before the future runs, so a
+        // concurrent `shutdown` never waits on a statement.
+        let runtime = {
+            let guard = self
+                .runtime
+                .lock()
+                .expect("the scheduler runtime lock is poisoned");
+            guard
+                .as_ref()
+                .cloned()
+                .expect("block_on_runtime after shutdown")
+        };
+        runtime.block_on(future)
+    }
+
+    /// Stops every task on the runtime and waits for them to stop.
+    ///
+    /// A process that is about to exit calls this **before** it lets its
+    /// statics be destroyed. The runtime is process-wide and lives in a
+    /// `OnceLock`, so without this it would never be dropped: its tasks would be
+    /// abandoned mid-flight and dropped one by one during static destruction -
+    /// and a task that still owns the last `Arc<Engine>` then runs
+    /// `rocksdb_close` after RocksDB's own statics are gone, which locks a
+    /// destroyed mutex and aborts (`pthread lock: Invalid argument`).
+    ///
+    /// `shutdown_timeout` rather than `shutdown`: a connection task blocked on
+    /// a socket read would otherwise keep the process from exiting, and once
+    /// the engine has been checkpointed and closed there is nothing left for it
+    /// to lose. After the deadline the remaining tasks are cancelled, which is
+    /// what the process's exit would have done anyway.
+    ///
+    /// Must be the last call into the engine: everything that spawns or awaits
+    /// on this runtime panics afterwards, by design.
+    pub fn shutdown(&self, wait: std::time::Duration) {
+        let runtime = {
+            let mut guard = self
+                .runtime
+                .lock()
+                .expect("the scheduler runtime lock is poisoned");
+            guard.take()
+        };
+        let Some(runtime) = runtime else {
+            return;
+        };
+        // A `block_on_runtime` still holds a clone: dropping ours is the honest
+        // fallback, and the runtime shuts down when that call returns.
+        if let Ok(runtime) = std::sync::Arc::try_unwrap(runtime) {
+            runtime.shutdown_timeout(wait);
+        }
     }
 
     /// Runs `f` on the **blocking pool** and awaits it.
@@ -286,7 +354,7 @@ impl TaskScheduler {
         // exist on a pool thread, and `read_ts()` would fall back to `u64::MAX`
         // there - every row would look visible, deleted ones included.
         let read_ts = crate::engine::state::read_ts();
-        self.runtime
+        self.handle
             .spawn_blocking(move || {
                 ON_A_BLOCKING_JOB.with(|flag| flag.set(true));
                 let out = crate::engine::statements::with_pool_session(session, || {

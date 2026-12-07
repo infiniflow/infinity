@@ -682,6 +682,17 @@ fn main() {
             }
         }
     });
+    // Stop the process-wide runtime **before** it would be left to static
+    // destruction, and give its tasks a bounded time to finish.
+    //
+    // The front ends spawn a task per connection on this scheduler, so a
+    // connection can still own the last `Arc<Engine>` when `serve_from_config`
+    // returns; dropping that engine during static destruction calls
+    // `rocksdb_close` after RocksDB's own statics are gone, which locks a
+    // destroyed mutex and aborts (`pthread lock: Invalid argument`). Stopping
+    // here cancels those tasks while everything they touch is still alive. The
+    // wait is short: the engine's checkpoint and cleanup already ran above.
+    executor::scheduler().shutdown(std::time::Duration::from_secs(5));
     if let Err(e) = code {
         common::log_error!("{e}");
         std::process::exit(1);
