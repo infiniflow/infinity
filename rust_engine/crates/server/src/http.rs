@@ -5254,4 +5254,171 @@ mod tests {
         let (s, _) = (route(&engine, &peer, "POST", "/nope", "")).await;
         assert_eq!(s, 404);
     }
+
+    /// `/databases/:db/tables/:t/columns` and `/…/:t/indexes*`
+    /// (`AddColumnsHandler`, `DropColumnsHandler`, `ShowColumnsHandler`,
+    /// `CreateIndexHandler`, `ShowIndexHandler`, `AlterIndexHandler`,
+    /// `DropIndexHandler`).
+    #[tokio::test]
+    async fn http_column_and_index_routes() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let peer = leader();
+        let table = "/databases/default_db/tables/t";
+        let create = r#"{"fields":[{"name":"id","type":"int"},{"name":"name","type":"varchar"}]}"#;
+        assert_eq!(route(&engine, &peer, "POST", table, create).await.0, 200);
+        let docs = format!("{table}/docs");
+        assert_eq!(
+            route(&engine, &peer, "POST", &docs, r#"[{"id":1,"name":"a"}]"#)
+                .await
+                .0,
+            200
+        );
+
+        let columns = format!("{table}/columns");
+        let (s, b) = route(&engine, &peer, "GET", &columns, "").await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"name\""), "{b}");
+
+        let add = r#"{"fields":[{"name":"extra","type":"int"}]}"#;
+        assert_eq!(
+            route(&engine, &peer, "POST", &columns, add).await.0,
+            200,
+            "add a column"
+        );
+        let (_, b) = route(&engine, &peer, "GET", &columns, "").await;
+        assert!(b.contains("\"extra\""), "{b}");
+
+        // A definition without `fields` is the reference's syntax error (3013).
+        let (s, b) = route(&engine, &peer, "POST", &columns, "{}").await;
+        assert_ne!(s, 200, "{b}");
+        assert!(b.contains("\"error_code\":3013"), "{b}");
+
+        let drop_ok = r#"{"column_names":["extra"]}"#;
+        assert_eq!(
+            route(&engine, &peer, "DELETE", &columns, drop_ok).await.0,
+            200
+        );
+        let (s, b) = route(
+            &engine,
+            &peer,
+            "DELETE",
+            &columns,
+            r#"{"column_names":["1bad"]}"#,
+        )
+        .await;
+        assert_ne!(s, 200, "{b}");
+        assert!(b.contains("\"error_code\":3003"), "{b}");
+
+        let index = format!("{table}/indexes/i");
+        let create_index = r#"{"fields":["name"],"index":{"type":"secondary"}}"#;
+        let (s, b) = route(&engine, &peer, "POST", &index, create_index).await;
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = route(&engine, &peer, "GET", &format!("{table}/indexes"), "").await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"i\""), "{b}");
+        let (s, b) = route(&engine, &peer, "GET", &index, "").await;
+        assert_eq!(s, 200, "{b}");
+
+        // `ALTER INDEX … SET` only tunes a hint; it still requires the index.
+        assert_eq!(route(&engine, &peer, "PUT", &index, "{}").await.0, 200);
+        let (s, b) = route(
+            &engine,
+            &peer,
+            "PUT",
+            &format!("{table}/indexes/nope"),
+            "{}",
+        )
+        .await;
+        assert_ne!(s, 200, "{b}");
+        assert!(b.contains("\"error_code\":3023"), "{b}");
+
+        assert_eq!(route(&engine, &peer, "DELETE", &index, "").await.0, 200);
+        let (s, b) = route(&engine, &peer, "GET", &index, "").await;
+        assert_ne!(s, 200, "{b}");
+        assert!(b.contains("\"error_code\":3023"), "{b}");
+    }
+
+    /// Search through `GET …/docs`, plus `RenameTableHandler`,
+    /// `CompactTableHandler` and `OptimizeIndexesHandler`.
+    #[tokio::test]
+    async fn http_search_and_maintenance_routes() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        let peer = leader();
+        let table = "/databases/default_db/tables/s";
+        let create = r#"{"fields":[{"name":"id","type":"int"},{"name":"name","type":"varchar"},
+                         {"name":"v","type":"vector,4,float"}]}"#;
+        let (s, b) = route(&engine, &peer, "POST", table, create).await;
+        assert_eq!(s, 200, "{b}");
+        let docs = format!("{table}/docs");
+        let rows = r#"[{"id":1,"name":"apple","v":[1.0,0.0,0.0,0.0]},
+                       {"id":2,"name":"banana","v":[0.0,1.0,0.0,0.0]}]"#;
+        let (s, b) = route(&engine, &peer, "POST", &docs, rows).await;
+        assert_eq!(s, 200, "{b}");
+
+        // `MATCH TEXT` needs the full-text index to exist first.
+        let ft = r#"{"fields":["name"],"index":{"type":"fulltext"}}"#;
+        let (s, b) = route(&engine, &peer, "POST", &format!("{table}/indexes/ft"), ft).await;
+        assert_eq!(s, 200, "{b}");
+        let text = r#"{"search":[{"match_method":"text","fields":"name",
+                       "matching_text":"apple","topn":2}]}"#;
+        let (s, b) = route(&engine, &peer, "GET", &docs, text).await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"apple\""), "{b}");
+
+        // Dense search answers through the scan when the column has no index.
+        let dense = r#"{"search":[{"match_method":"dense","fields":"v",
+                        "query_vector":[0.0,1.0,0.0,0.0],"topn":2}]}"#;
+        let (s, b) = route(&engine, &peer, "GET", &docs, dense).await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"banana\""), "{b}");
+
+        let (s, b) = route(
+            &engine,
+            &peer,
+            "POST",
+            &format!("{table}/rename"),
+            r#"{"new_table_name":"s2"}"#,
+        )
+        .await;
+        assert_eq!(s, 200, "{b}");
+        let (s, b) = route(&engine, &peer, "GET", "/databases/default_db/tables", "").await;
+        assert_eq!(s, 200, "{b}");
+        assert!(b.contains("\"s2\"") && !b.contains("\"s\""), "{b}");
+
+        let renamed = "/databases/default_db/tables/s2";
+        assert_eq!(
+            route(&engine, &peer, "PUT", &format!("{renamed}/compact"), "")
+                .await
+                .0,
+            200
+        );
+        assert_eq!(
+            route(&engine, &peer, "PUT", &format!("{renamed}/optimize"), "")
+                .await
+                .0,
+            200
+        );
+
+        // The rename target gets the identifier check the SQL path applies.
+        let (s, b) = route(
+            &engine,
+            &peer,
+            "POST",
+            &format!("{renamed}/rename"),
+            r#"{"new_table_name":"123"}"#,
+        )
+        .await;
+        assert_ne!(s, 200, "{b}");
+        assert!(b.contains("\"error_code\":3013"), "{b}");
+    }
 }
