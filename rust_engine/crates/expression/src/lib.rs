@@ -849,22 +849,52 @@ fn fulltext_match(text: &str, query: &str, opts: &str) -> bool {
     })
 }
 
-/// A SQL LIKE pattern that can be evaluated as a literal substring search.
-pub fn like_contains_literal(pattern: &str, escape: char) -> Option<&str> {
-    if escape == '%' {
-        return None;
+/// A LIKE pattern with at most one wildcard at each boundary.
+/// With an unescaped percent wildcard, `%` and `%%` both match an empty substring.
+pub enum LiteralLike<'a> {
+    Contains(&'a str),
+    Prefix(&'a str),
+    Suffix(&'a str),
+    Exact(&'a str),
+}
+
+impl<'a> LiteralLike<'a> {
+    pub fn parse(pattern: &'a str, escape: char) -> Option<Self> {
+        if escape == '%' {
+            return None;
+        }
+        if pattern == "%" {
+            return Some(Self::Contains(""));
+        }
+        let leading = pattern.strip_prefix('%');
+        let body = leading.unwrap_or(pattern);
+        let trailing = body.strip_suffix('%');
+        let literal = trailing.unwrap_or(body);
+        if literal.contains(['%', '_', escape, '\u{1}']) {
+            return None;
+        }
+        Some(match (leading.is_some(), trailing.is_some()) {
+            (true, true) => Self::Contains(literal),
+            (false, true) => Self::Prefix(literal),
+            (true, false) => Self::Suffix(literal),
+            (false, false) => Self::Exact(literal),
+        })
     }
-    let literal = pattern.strip_prefix('%')?.strip_suffix('%')?;
-    if literal.contains(['%', '_', escape, '\u{1}']) {
-        return None;
+
+    pub fn matches(&self, text: &str) -> bool {
+        match *self {
+            Self::Contains(literal) => text.contains(literal),
+            Self::Prefix(literal) => text.starts_with(literal),
+            Self::Suffix(literal) => text.ends_with(literal),
+            Self::Exact(literal) => text == literal,
+        }
     }
-    Some(literal)
 }
 
 /// SQL `LIKE`: `%` matches any run of characters, `_` a single character.
 fn like_match(text: &str, pattern: &str, escape: char) -> bool {
-    if let Some(literal) = like_contains_literal(pattern, escape) {
-        return text.contains(literal);
+    if let Some(literal) = LiteralLike::parse(pattern, escape) {
+        return literal.matches(text);
     }
     let t: Vec<char> = text.chars().collect();
     // collapse `\c` escapes into a marker so they compare literally
@@ -1520,6 +1550,30 @@ mod tests {
         );
         assert_eq!(f("LENGTH", vec![Expr::Column(1)]).eval(&row), Value::Int(2));
         assert_eq!(f("NOPE", vec![Expr::Column(0)]).eval(&row), Value::Null);
+    }
+
+    #[test]
+    fn literal_like_matches_expected_strings() {
+        for (pattern, text, expected) in [
+            ("abc%", "abcXYZ", true),
+            ("abc%", "XYZabc", false),
+            ("%abc", "XYZabc", true),
+            ("%abc", "abcXYZ", false),
+            ("%abc%", "XabcY", true),
+            ("%abc%", "XABCY", false),
+            ("abc", "abc", true),
+            ("abc", "abcXYZ", false),
+            ("", "", true),
+            ("", "abc", false),
+            ("%", "", true),
+            ("%", "abc", true),
+            ("%%", "", true),
+            ("%%", "abc", true),
+        ] {
+            let literal = LiteralLike::parse(pattern, '\\').expect(pattern);
+            assert_eq!(literal.matches(text), expected, "{text:?} LIKE {pattern:?}");
+        }
+        assert!(LiteralLike::parse("%", '%').is_none());
     }
 
     #[test]

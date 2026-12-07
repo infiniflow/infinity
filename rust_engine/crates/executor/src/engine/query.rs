@@ -901,7 +901,7 @@ impl Engine {
         };
 
         if let Some(pred) = &predicate {
-            // Column-at-a-time first, including LIKE with a literal substring
+            // Column-at-a-time first, including LIKE with a simple literal
             // pattern. Other LIKE patterns, IN, functions, and comparisons of
             // two columns fall back to the row path.
             let column_of = |pos: usize| needed.iter().position(|p| *p == pos);

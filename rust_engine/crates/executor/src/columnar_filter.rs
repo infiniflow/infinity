@@ -22,14 +22,14 @@
 //! This module evaluates the same predicate over a whole [`Batch`] and returns
 //! one mask. It covers the shapes a `WHERE` actually takes - `col <op> literal`,
 //! `AND`/`OR`/`NOT`, `IS [NOT] NULL`, and a boolean column used as the predicate
-//! itself. SELECT scans also support literal-substring `LIKE`. Other shapes
+//! itself. SELECT scans also support simple literal `LIKE`. Other shapes
 //! return `None` so the caller can use the row path.
 //!
 //! The mask is three-valued (`None` = unknown) so `NOT (c = 1)` keeps a NULL `c`
 //! out, exactly as `Expr::eval` does; a plain `Vec<bool>` cannot express that.
 //! [`matches`] is the projection onto "the row is kept".
 
-use expression::{like_contains_literal, Expr, Value};
+use expression::{Expr, LiteralLike, Value};
 use parser::CmpOp;
 
 use crate::columnar::{Batch, ColumnData};
@@ -46,8 +46,8 @@ pub(crate) fn predicate_mask(
     evaluate_mask(expr, batch, column, false)
 }
 
-/// SELECT scans can evaluate literal LIKE without enabling index candidate
-/// masks for searches that previously used an exact scan.
+/// Keep LIKE masks confined to SELECT scans: allowing them in vector search
+/// can replace exact scoring with approximate index search and change top-k.
 pub(crate) fn select_predicate_mask(
     expr: &Expr,
     batch: &Batch,
@@ -73,16 +73,17 @@ fn evaluate_mask(
             else {
                 return None;
             };
-            let literal = like_contains_literal(pattern, escape.unwrap_or('\\'))?;
+            let literal = LiteralLike::parse(pattern, escape.unwrap_or('\\'))?;
             let ColumnData::Utf8 { text, valid } = &batch.data[column(*pos)?] else {
                 return None;
             };
+            debug_assert_eq!(text.len(), batch.row_count);
             Some(
                 (0..text.len())
                     .map(|row| {
                         valid
                             .get(row)
-                            .then(|| text.get(row).contains(literal) != *negated)
+                            .then(|| literal.matches(text.get(row)) != *negated)
                     })
                     .collect(),
             )
@@ -388,14 +389,45 @@ mod tests {
         assert!(predicate_mask(&expr, &batch, &Some).is_none());
     }
 
+    #[test]
+    fn simple_like_select_masks_agree_with_row_evaluation() {
+        let rows = vec![
+            vec![Value::Str("abc".into())],
+            vec![Value::Str("prefix abc suffix".into())],
+            vec![Value::Str("ABC".into())],
+            vec![Value::Str("".into())],
+            vec![Value::Null],
+        ];
+        let batch = Batch::from_rows(rows.clone());
+        for pattern in ["%abc%", "abc%", "%abc", "abc", "%", "%%", ""] {
+            for negated in [false, true] {
+                let expr = Expr::Like(
+                    col(Expr::Column(0)),
+                    col(Expr::Literal(Value::Str(pattern.into()))),
+                    None,
+                    negated,
+                );
+                let mask = select_predicate_mask(&expr, &batch, &Some).expect(pattern);
+                for (row, bit) in rows.iter().zip(mask) {
+                    let expected = match expr.eval(row) {
+                        Value::Bool(value) => Some(value),
+                        Value::Null => None,
+                        other => panic!("unexpected LIKE result: {other:?}"),
+                    };
+                    assert_eq!(bit, expected, "pattern {pattern:?}, row {row:?}");
+                }
+            }
+        }
+    }
+
     /// A shape the module does not evaluate hands the caller the row path.
     #[test]
-    fn an_unhandled_shape_returns_none() {
+    fn complex_like_and_missing_columns_fall_back() {
         let batch = Batch::from_rows(rows());
         let column = |pos: usize| (pos < batch.data.len()).then_some(pos);
         let like = Expr::Like(
             col(Expr::Column(1)),
-            col(Expr::Literal(Value::Str("a%".into()))),
+            col(Expr::Literal(Value::Str("a_%".into()))),
             None,
             false,
         );
