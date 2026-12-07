@@ -1229,449 +1229,10 @@ impl Engine {
 
     pub(crate) async fn execute_stmt_inner(&self, stmt: &Statement) -> Result<QueryResult> {
         match stmt {
-            Statement::CreateTable {
-                name,
-                columns,
-                opts,
-                if_not_exists,
-            } => {
-                // A sparse column written as `SPARSE(elem, dim)` may declare 0
-                // (an unknown bound); a negative one is invalid.
-                for c in columns {
-                    let up = c.type_text.to_ascii_uppercase();
-                    if up.starts_with("SPARSE(") {
-                        let inner =
-                            c.type_text[c.type_text.find('(').unwrap() + 1..].trim_end_matches(')');
-                        let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
-                        // Two spellings reach us: `SPARSE(elem, dim)` (the
-                        // reference DDL) and `Sparse(elem, index_type, dim)` (the
-                        // REST physical type). The three-part form's index type
-                        // must be an integer width.
-                        let (idx_ty, dim_part) = if parts.len() >= 3 {
-                            (Some(parts[1]), parts[2])
-                        } else {
-                            (None, parts[1])
-                        };
-                        if let Some(idx_ty) = idx_ty {
-                            let t = idx_ty.to_ascii_lowercase();
-                            let int_like = [
-                                "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32",
-                                "uint64", "tinyint", "smallint", "int", "bigint",
-                            ]
-                            .contains(&t.as_str());
-                            if !int_like {
-                                return Err(Error::Invalid(format!(
-                                    "invalid sparse index type '{idx_ty}' for column '{}'",
-                                    c.name
-                                )));
-                            }
-                        }
-                        if parts.len() >= 2 {
-                            let dim: i64 = dim_part.parse().unwrap_or(0);
-                            // The reference rejects a zero bound at DDL time, but
-                            // the SDK's `sparse,0,…` column type (physical type
-                            // dimension 0) is accepted.
-                            let allow_zero = ALLOW_ZERO_SPARSE
-                                .try_with(|allowed| *allowed)
-                                .unwrap_or(false)
-                                // the REST physical-type spelling declares an
-                                // unknown bound as 0
-                                || parts.len() >= 3;
-                            if dim < 0 || (dim == 0 && !allow_zero) {
-                                return Err(Error::Invalid(format!(
-                                    "invalid sparse dimension {dim} for column '{}'",
-                                    c.name
-                                )));
-                            }
-                        }
-                    }
-                }
-                // A vector-like column's declared dimension must be positive.
-                for c in columns {
-                    if !declares_dimension(&c.type_text) {
-                        continue;
-                    }
-                    if let Some(d) = type_dim_deep(&c.type_text) {
-                        let up = c.type_text.to_ascii_uppercase();
-                        // A sparse column may declare a zero bound and fail at
-                        // search time instead.
-                        if up.starts_with("SPARSE(") {
-                            continue;
-                        }
-                        let embedding = up.contains("EMBEDDING") || up.contains("VECTOR");
-                        if d == 0 || (embedding && d > 16384) {
-                            return Err(Error::Invalid(format!(
-                                "invalid embedding dimension {d} for column '{}'",
-                                c.name
-                            )));
-                        }
-                    }
-                }
-                let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-                let defaults: Vec<Option<String>> = columns
-                    .iter()
-                    .map(|c| {
-                        c.default
-                            .as_ref()
-                            .map(|l| normalize_default(&c.type_text, &l.to_slt_string()))
-                    })
-                    .collect();
-                let not_nulls: Vec<bool> = columns.iter().map(|c| c.not_null).collect();
-                let types: Vec<String> = columns.iter().map(|c| c.type_text.clone()).collect();
-                let comments: Vec<Option<String>> =
-                    columns.iter().map(|c| c.comment.clone()).collect();
-                let sparse_stores = sparse_store_hints(columns);
-                // `WITH (bloom_filter_columns = '…')`: which columns ask for a
-                // binary-fuse prefilter (`logical_planner_impl.cpp:690`).
-                // The reference's message names the table without its schema
-                // (`*table_def_ptr->table_name()`).
-                let bloom = bloom_filter_flags(
-                    opts,
-                    &names,
-                    &types,
-                    name.rsplit('.').next().unwrap_or(name),
-                )?;
-                let t = self
-                    .ddl_commit_typed_opts(
-                        TxnOp::CreateTable {
-                            db: split_table_name(name).0,
-                            table: name.clone(),
-                        },
-                        || {
-                            self.create_table_clearing_orphans(
-                                name,
-                                &names,
-                                &defaults,
-                                &not_nulls,
-                                &types,
-                                &comments,
-                                &sparse_stores,
-                            )
-                        },
-                        // The reference puts the flag into the WAL command itself
-                        // (`TableDef::WriteAdv` -> `ColumnDef::WriteAdv`), not into
-                        // the catalog, whose `ColumnDef::ToJson` omits it.
-                        |batch| {
-                            let (db, bare) = split_table_name(name);
-                            let cmd = crate::wal_bridge::create_table_command_from_batch(
-                                batch, &db, &bare,
-                            )?;
-                            match cmd {
-                                storage::WalCmd::CreateTable {
-                                    db_name,
-                                    db_id,
-                                    table_id,
-                                    mut table_def,
-                                } => {
-                                    for (i, column) in table_def.columns.iter_mut().enumerate() {
-                                        column.build_bloom_filter =
-                                            bloom.get(i).copied().unwrap_or(false);
-                                    }
-                                    Some(storage::WalCmd::CreateTable {
-                                        db_name,
-                                        db_id,
-                                        table_id,
-                                        table_def,
-                                    })
-                                }
-                                other => Some(other),
-                            }
-                        },
-                        false,
-                    )
-                    .await;
-                // `IF NOT EXISTS` / the front ends' `Ignore` conflict option:
-                // the name already being taken is a successful no-op, decided
-                // **here**, inside the DDL lock. Both front ends used to look
-                // the name up before calling in, which raced a concurrent
-                // create: 16 parallel `Ignore` creates answered 3017 when the
-                // lookup missed a table another request was committing.
-                match t {
-                    Ok(t) => Ok(QueryResult::CreatedTable {
-                        id: t.id,
-                        name: t.name,
-                    }),
-                    Err(Error::Catalog(message))
-                        if *if_not_exists && message.ends_with("already exists") =>
-                    {
-                        Ok(QueryResult::values(vec![], Vec::new()))
-                    }
-                    Err(e) => Err(e),
-                }
-            }
-            Statement::RenameTable { table, new_name } => {
-                let meta = self
-                    .storage
-                    .catalog
-                    .get_table_by_name(table)?
-                    .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-                if self.storage.catalog.get_table_by_name(new_name)?.is_some() {
-                    return Err(Error::Invalid(format!("table '{new_name}' already exists")));
-                }
-                let _ = meta;
-                // `RenameTable` moves the catalog only: the row ids and the
-                // segment ids stay the same (the reference's
-                // `cleanup_and_rename_table` asserts the pre-rename segment id),
-                // and so does the block directory, which is keyed by table id.
-                // The block directory is keyed by table id, which a rename
-                // keeps, so the files are already the renamed table's.
-                // Move the per-table entry (allocator, registries) to the new
-                // name; the row ids it describes did not change.
-                let old_tkey = self.table_key(table);
-                let new_tkey = self.table_key(new_name);
-                let migrated = self.tables.lock().unwrap().remove(&old_tkey);
-                if let Some(entry) = migrated {
-                    self.tables.lock().unwrap().insert(new_tkey.clone(), entry);
-                }
-                // move the secondary-index declarations; the old table entry
-                // (whose registries refer to the old row ids) is dropped and
-                // rebuilt from the renamed rows below.
-                // The indexes to rebuild after the rename, each under its own
-                // catalog id: the registries are keyed by id, so the columns
-                // come from the catalog list.
-                let pairs: Vec<(String, u64)> = self
-                    .storage
-                    .catalog
-                    .indexes_of_table(table)?
-                    .into_iter()
-                    .filter(|i| is_secondary_kind(&i.index_type))
-                    .map(|i| (i.column, i.id))
-                    .collect();
-                let rename_cmd = self.rename_table_command(table, new_name)?;
-                self.ddl_commit_typed(
-                    TxnOp::RenameTable {
-                        db: split_table_name(table).0,
-                        old: table.to_string(),
-                        new: new_name.to_string(),
-                    },
-                    || {
-                        // The reference's rename writes the new name's record
-                        // and the old name's marker only: an index record is
-                        // keyed by the **table id**, which a rename keeps, so it
-                        // needs neither a drop nor a re-create (doing that
-                        // stamped it with a new ts and made the catalog differ).
-                        self.storage.catalog.rename_table(table, new_name)?;
-                        for (column, id) in &pairs {
-                            let _ = self.build_index_of(new_name, column, *id);
-                        }
-                        Ok(())
-                    },
-                    |_| rename_cmd,
-                )
-                .await?;
-                if let Some(meta) = self.storage.catalog.get_table_by_name(new_name)? {
-                    self.register_table_ids(&meta);
-                }
-                Ok(QueryResult::values(vec![], Vec::new()))
-            }
-            Statement::AlterTableDropColumn { table, column } => {
-                // Dropping a column that does not exist is `COLUMN_NOT_EXIST`.
-                let schema = self.table_schema(table)?;
-                if !schema.iter().any(|c| c == column) {
-                    return Err(Error::NotFound(format!("column '{column}'")));
-                }
-                // an index still referencing the column blocks the drop
-                if self
-                    .storage
-                    .catalog
-                    .indexes_of_table(table)?
-                    .iter()
-                    .any(|im| im.column == *column)
-                {
-                    return Err(Error::Invalid(format!(
-                        "column '{column}' is used by an index"
-                    )));
-                }
-                // The stored layout does not change at all: `DropColumnsData`
-                // writes a marker per block and leaves every `{column_id}.col`
-                // where it is (`Cleanup` removes it later), so the rows are not
-                // re-encoded and the ids do not move.
-                self.invalidate_block_mirror(table);
-                let dc_cmd = self.drop_columns_command(table, column)?;
-                // `GetBlockIDs1`: the blocks the column files live in. Read
-                // before the DDL, because the marker set is part of its batch.
-                // The column's **id** is read here too: after the DDL the
-                // schema no longer has it, and the buffer is keyed by id (the
-                // block files are named `{id}.col`), not by position.
-                let drop_id = self
-                    .storage
-                    .catalog
-                    .get_table_by_name(table)?
-                    .and_then(|m| {
-                        let at = m.columns.iter().position(|c| c == column)?;
-                        Some(m.ids[at])
-                    });
-                let blocks: Vec<(u32, u16)> = self
-                    .visible_block_ids(table)
-                    .into_iter()
-                    .map(|b| (b.segment_id, b.block_id))
-                    .collect();
-                self.ddl_commit_with_effects(
-                    TxnOp::DropColumn {
-                        table: table.to_string(),
-                        columns: vec![column.to_string()],
-                    },
-                    || {
-                        self.storage.catalog.drop_column(table, column, &blocks)?;
-                        if let Some(im) = self
-                            .storage
-                            .catalog
-                            .indexes_of_table(table)?
-                            .into_iter()
-                            .find(|i| i.column == *column)
-                        {
-                            let _ = self.storage.catalog.drop_index_on(&im.table, &im.name);
-                        }
-                        Ok(((), drop_id))
-                    },
-                    |id, commit_ts| async move {
-                        // A buffered row has no block file to leave alone. The
-                        // column is **retired by id**, not removed: its cells
-                        // stay until a checkpoint bounded at or after this
-                        // commit has written them, because a bound before the
-                        // DROP still has to write that column and the buffer is
-                        // the only copy of its unreached rows.
-                        //
-                        // The retirement is stamped with the DROP's own commit
-                        // ts, which is finite: `u64::MAX` was a value no
-                        // checkpoint bound ever reaches, so the cells stayed for
-                        // the life of the process and every later insert kept
-                        // writing a default for them.
-                        if let Some(id) = id {
-                            self.patch_buffered_drop_column(table, id, commit_ts);
-                        }
-                        Ok(())
-                    },
-                    |_| dc_cmd,
-                )
-                .await?;
-                // The dropped column's own index records went with the column;
-                // its registry entries are keyed by id, so each kind's drop
-                // resolves them against what the catalog recorded *before* the
-                // drop (it scopes itself to its own kind's records).
-                self.drop_index_storage(table, DropScope::Column(column));
-                // remaining indexes now hold stale row ids: rebuild them, one
-                // catalog record at a time (a column may carry several).
-                let remaining: Vec<(String, u64)> = self
-                    .storage
-                    .catalog
-                    .indexes_of_table(table)?
-                    .into_iter()
-                    .filter(|i| is_secondary_kind(&i.index_type))
-                    .map(|i| (i.column, i.id))
-                    .collect();
-                for (col, id) in remaining {
-                    self.build_index_of(table, &col, id)?;
-                }
-                Ok(QueryResult::CreatedTable {
-                    id: 0,
-                    name: table.clone(),
-                })
-            }
-            Statement::AlterTableAdd { table, columns } => {
-                // Rows cached before the new columns lack their defaults.
-                self.invalidate_block_mirror(table);
-                // A column may not be added twice (`DUPLICATE_COLUMN_NAME`).
-                let existing = self.table_schema(table)?;
-                let mut seen: Vec<String> = existing.clone();
-                for c in columns {
-                    if seen.iter().any(|n| n.eq_ignore_ascii_case(&c.name)) {
-                        return Err(Error::Invalid(format!("duplicate column: '{}'", c.name)));
-                    }
-                    seen.push(c.name.clone());
-                }
-                // `ADD COLUMN … NOT NULL` requires a default for existing rows.
-                for c in columns {
-                    if c.not_null && c.default.is_none() {
-                        return Err(Error::Invalid(format!(
-                            "column '{}' is NOT NULL but has no default",
-                            c.name
-                        )));
-                    }
-                }
-                let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
-                let defaults: Vec<Option<String>> = columns
-                    .iter()
-                    .map(|c| c.default.as_ref().map(|l| l.to_slt_string()))
-                    .collect();
-                let not_nulls: Vec<bool> = columns.iter().map(|c| c.not_null).collect();
-                let types: Vec<String> = columns.iter().map(|c| c.type_text.clone()).collect();
-                let sparse_stores = sparse_store_hints(columns);
-                let bare = table.rsplit('.').next().unwrap_or(table).to_string();
-                let base_index = self.table_schema(table)?.len() as u32;
-                let ac_ident = self.table_ident(table)?;
-                let ac_names = names.clone();
-                // The blocks and their bitmap coverage, read **before** the DDL:
-                // the coverage comes from the append journal, which is derived
-                // from the block files under the current schema, and the added
-                // column has no file yet.
-                let ac_blocks = self.add_column_blocks(table);
-                // The cells the new columns take in the rows that are still
-                // buffered, and the block files they need: computed here,
-                // applied only once the transaction has won its conflicts.
-                let added: Vec<Value> = (0..names.len())
-                    .map(|k| match defaults.get(k) {
-                        Some(Some(d)) => Value::from_literal(&default_literal(d)),
-                        _ => Value::Null,
-                    })
-                    .collect();
-                self.ddl_commit_with_effects(
-                    TxnOp::AddColumn {
-                        table: table.to_string(),
-                    },
-                    || {
-                        self.storage.catalog.add_columns_typed_with_sparse_stores(
-                            table,
-                            &names,
-                            &defaults,
-                            &not_nulls,
-                            &types,
-                            &vec![None; names.len()],
-                            &sparse_stores,
-                        )?;
-                        Ok(((), ac_blocks))
-                    },
-                    |blocks, _commit_ts| async move {
-                        // Rows still in the append buffer have no block file
-                        // yet (`AddColumnsData` walks the segments and would
-                        // skip them): the reference's block *buffer* gains the
-                        // column, so they get the default cell here.
-                        //
-                        // Keyed by the ids the DDL just handed out (the table's
-                        // live id list from `base_index` on), so this is one new
-                        // vector per column instead of a positional rewrite of
-                        // every buffered row.
-                        let added_ids: Vec<u64> = self
-                            .storage
-                            .catalog
-                            .get_table_by_name(table)?
-                            .map(|m| m.ids.iter().copied().skip(base_index as usize).collect())
-                            .unwrap_or_default();
-                        self.patch_buffered_add_columns(table, &added_ids, &added);
-                        // And the blocks that already exist get one file for
-                        // each new column, before the commit is visible.
-                        // `add_column_files_async` awaits the table's bottom
-                        // gate instead of bridging it with `block_on` on the
-                        // worker that is running this statement.
-                        self.add_column_files_async(table, base_index as usize, &blocks)
-                            .await
-                    },
-                    move |b| match &ac_ident {
-                        Some((db_id, table_id, table_key)) => {
-                            let (db, _) = split_table_name(table);
-                            crate::wal_bridge::add_columns_command_from_batch(
-                                b, &db, db_id, table_id, &bare, table_key, base_index, &ac_names,
-                            )
-                        }
-                        None => None,
-                    },
-                )
-                .await?;
-                Ok(QueryResult::CreatedTable {
-                    id: 0,
-                    name: table.clone(),
-                })
-            }
+            Statement::CreateTable { .. } => self.stmt_create_table(stmt).await,
+            Statement::RenameTable { .. } => self.stmt_rename_table(stmt).await,
+            Statement::AlterTableDropColumn { .. } => self.stmt_alter_table_drop_column(stmt).await,
+            Statement::AlterTableAdd { .. } => self.stmt_alter_table_add(stmt).await,
             // `USE` is handled by `execute`; reaching here is a no-op.
             Statement::Use { .. } => Ok(QueryResult::values(vec![], Vec::new())),
             Statement::CreateDatabase {
@@ -1695,121 +1256,8 @@ impl Engine {
             Statement::DropCollection { .. } => {
                 Ok(QueryResult::values(vec!["OK".to_string()], Vec::new()))
             }
-            Statement::DropDatabase { name, if_exists } => {
-                // The default database backs every session, so the C++ engine
-                // refuses to drop it (3033 DROPPING_USING_DB).
-                if name.eq_ignore_ascii_case("default_db") {
-                    // `IF EXISTS` tolerates it (a no-op); a plain drop is 3033.
-                    if *if_exists {
-                        return Ok(QueryResult::DroppedDatabase { name: name.clone() });
-                    }
-                    return Err(Error::Invalid(
-                        "dropping the current database is not allowed".into(),
-                    ));
-                }
-                let drop_db_cmd = self.drop_database_command(name)?;
-                // The tables the database holds, read **before** the drop: the
-                // marker hides the database, and with it every table it
-                // contains.
-                let held: Vec<String> = self
-                    .storage
-                    .catalog
-                    .tables_of_database(name)?
-                    .into_iter()
-                    .map(|t| t.name)
-                    .collect();
-                // The registry cleanup runs **inside** the DDL commit, under
-                // its lock, once the commit is applied: doing it after the call
-                // returned would run with no lock, so a `db2` and `db2.t`
-                // re-created in that window (plus a write that registered the
-                // new table) could have their entry removed by this statement.
-                let self_tables = &self.tables;
-                let keys: Vec<String> = held.iter().map(|t| self.table_key(t)).collect();
-                self.ddl_commit_typed_then(
-                    TxnOp::DropDatabase { db: name.clone() },
-                    // `DROP DATABASE` is a marker; its tables go with it in
-                    // `Cleanup` (`NewCatalog::CleanDB`), so the catalog write
-                    // is all this branch has to make.
-                    || self.storage.catalog.drop_database(name, *if_exists),
-                    |_batch| drop_db_cmd,
-                    move |dropped: &bool| {
-                        if !*dropped {
-                            return;
-                        }
-                        let mut tables = self_tables.lock().unwrap();
-                        for key in &keys {
-                            tables.remove(key);
-                        }
-                    },
-                )
-                .await?;
-                Ok(QueryResult::DroppedDatabase { name: name.clone() })
-            }
-            Statement::Show { text } => {
-                let mut words = text.split_ascii_whitespace();
-                match words.next().map(str::to_ascii_lowercase).as_deref() {
-                    Some("databases") => self.show_databases(),
-                    Some("tables") => {
-                        let db = match (words.next(), words.next()) {
-                            (Some(kw), Some(db)) if kw.eq_ignore_ascii_case("from") => Some(db),
-                            _ => None,
-                        };
-                        self.show_tables(db)
-                    }
-                    // `SHOW SNAPSHOTS` lists every snapshot directory
-                    // (`physical_show_list_snapshots_impl.cpp`): name, scope,
-                    // creation time, commit ts and size.
-                    Some("snapshots") => Ok(QueryResult::values(
-                        vec![
-                            "name".to_string(),
-                            "scope".to_string(),
-                            "time".to_string(),
-                            "commit".to_string(),
-                            "size".to_string(),
-                        ],
-                        text_rows(
-                            self.snapshot_briefs()?
-                                .into_iter()
-                                .map(|b| {
-                                    vec![
-                                        b.name,
-                                        b.scope,
-                                        b.create_time,
-                                        b.commit_ts.to_string(),
-                                        crate::snapshot::SnapshotBrief::format_size(b.size),
-                                    ]
-                                })
-                                .collect(),
-                        ),
-                    )),
-                    // `SHOW SNAPSHOT <name>` describes one
-                    // (`physical_show_snapshot_impl.cpp`).
-                    Some("snapshot") => {
-                        let name = words.next().unwrap_or_default();
-                        let brief = self
-                            .snapshot_briefs()?
-                            .into_iter()
-                            .find(|b| b.name == name)
-                            .ok_or_else(|| {
-                                Error::Unknown(format!("can't find snapshot: {name}"))
-                            })?;
-                        Ok(QueryResult::values(
-                            vec!["name".to_string(), "value".to_string()],
-                            text_rows(vec![
-                                vec!["snapshot_name".to_string(), brief.name],
-                                vec!["snapshot_scope".to_string(), brief.scope],
-                                vec!["create_time".to_string(), brief.create_time],
-                                vec!["commit_timestamp".to_string(), brief.commit_ts.to_string()],
-                                vec![
-                                    "snapshot_size".to_string(),
-                                    crate::snapshot::SnapshotBrief::format_size(brief.size),
-                                ],
-                            ]),
-                        ))
-                    }
-                    _ => Ok(QueryResult::values(vec![], Vec::new())),
-                }
-            }
+            Statement::DropDatabase { .. } => self.stmt_drop_database(stmt).await,
+            Statement::Show { .. } => self.stmt_show(stmt).await,
             Statement::ShowTableIndex { table, index } => {
                 if self.storage.catalog.index_by_name(table, index)?.is_none() {
                     return Err(Error::Invalid(format!(
@@ -1820,710 +1268,9 @@ impl Engine {
             }
             // EXPLAIN only describes a plan; it must not execute the statement,
             // but binding the plan surfaces a missing relation.
-            Statement::Explain { kind, inner } => {
-                let logical = matches!(
-                    kind,
-                    parser::ExplainKind::Logical
-                        | parser::ExplainKind::UnOpt
-                        | parser::ExplainKind::Opt
-                );
-                // `EXPLAIN AST` prints the parsed statement, so it has no plan
-                // to build (and must not bind the relation).
-                let text = if matches!(kind, parser::ExplainKind::Ast) {
-                    Some(vec![format!("{inner:?}")])
-                } else {
-                    match inner.as_ref() {
-                        Statement::Select {
-                            from: Some(first),
-                            cross_tables,
-                            items,
-                            join,
-                            where_pred,
-                            group_by,
-                            having,
-                            order_by,
-                            limit,
-                            offset,
-                            distinct,
-                            ..
-                        } if !cross_tables.is_empty() => {
-                            let tables = std::iter::once(first)
-                                .chain(cross_tables)
-                                .map(|name| Ok((name.clone(), self.table_schema(name)?)))
-                                .collect::<Result<Vec<_>>>()?;
-                            let plan = planner::plan_select(
-                                items,
-                                &tables,
-                                join.as_ref(),
-                                where_pred.as_ref(),
-                                group_by,
-                                having.as_deref(),
-                                order_by,
-                                *limit,
-                                *offset,
-                                *distinct,
-                            )?;
-                            let plan = if matches!(
-                                kind,
-                                parser::ExplainKind::UnOpt | parser::ExplainKind::Raw
-                            ) {
-                                plan
-                            } else {
-                                planner::optimize::Optimizer::with_default_rules().optimize(plan)?
-                            };
-                            Some(format!("{plan:#?}").lines().map(str::to_owned).collect())
-                        }
-                        Statement::Select {
-                            items,
-                            from: Some(t),
-                            join: Some(j),
-                            where_pred,
-                            search,
-                            ..
-                        } if logical && search.is_none() => {
-                            Some(crate::explain::explain_logical_join(
-                                items,
-                                t,
-                                &j.table,
-                                j,
-                                where_pred.as_ref(),
-                            ))
-                        }
-                        Statement::Select {
-                            items,
-                            from: Some(t),
-                            join,
-                            group_by,
-                            search,
-                            ..
-                        } if logical
-                            && join.is_none()
-                            && search.is_none()
-                            && crate::explain::has_aggregate(items) =>
-                        {
-                            crate::explain::explain_logical_agg(items, t, group_by)
-                        }
-                        Statement::Select {
-                            items,
-                            from: Some(t),
-                            join,
-                            group_by,
-                            where_pred,
-                            search,
-                            ..
-                        } if !logical
-                            && join.is_none()
-                            && search.is_none()
-                            && group_by.is_empty()
-                            && crate::explain::is_count_star_only(items) =>
-                        {
-                            Some(crate::explain::explain_count_star(
-                                t,
-                                where_pred.as_ref(),
-                                self.multi_segment(t),
-                            ))
-                        }
-                        Statement::Select {
-                            items,
-                            from: Some(t),
-                            join,
-                            group_by,
-                            order_by,
-                            search,
-                            ..
-                        } if join.is_none()
-                            && search.is_none()
-                            && crate::explain::is_distinct_agg_plan(items, group_by) =>
-                        {
-                            Some(crate::explain::explain_distinct_agg(
-                                &crate::explain::DistinctAggPlan {
-                                    items,
-                                    table: t,
-                                    group_by,
-                                    order_by,
-                                },
-                            ))
-                        }
-                        Statement::Select {
-                            items,
-                            from: Some(t),
-                            join,
-                            group_by,
-                            having,
-                            order_by,
-                            search,
-                            ..
-                        } if join.is_none()
-                            && search.is_none()
-                            && crate::explain::has_aggregate(items)
-                            && !group_by.is_empty()
-                            // A `DISTINCT` aggregate keeps the two stacked
-                            // aggregates (`MERGE HASH AGGREGATE` over `HASH
-                            // AGGREGATE`), which `explain_distinct_agg` prints.
-                            && !crate::explain::has_distinct_aggregate(items) =>
-                        {
-                            Some(crate::explain::explain_group_agg(
-                                &crate::explain::HashAggPlan {
-                                    items,
-                                    table: t,
-                                    group_by,
-                                    having: having.as_deref(),
-                                    order_by,
-                                },
-                            ))
-                        }
-                        Statement::Select {
-                            items,
-                            from: Some(t),
-                            join,
-                            group_by,
-                            having,
-                            order_by,
-                            search,
-                            ..
-                        } if join.is_none()
-                            && search.is_none()
-                            && crate::explain::has_aggregate(items)
-                            && crate::explain::aggregates_renderable(items) =>
-                        {
-                            Some(crate::explain::explain_hash_agg(
-                                &crate::explain::HashAggPlan {
-                                    items,
-                                    table: t,
-                                    group_by,
-                                    having: having.as_deref(),
-                                    order_by,
-                                },
-                            ))
-                        }
-                        Statement::Select {
-                            items,
-                            from: Some(t),
-                            join,
-                            search: Some(s),
-                            where_pred,
-                            limit,
-                            offset,
-                            ..
-                        } if join.is_none() => {
-                            let meta = self.table_meta(t)?;
-                            let indexed = self.indexed_columns(t)?;
-                            let plan = crate::explain_search::SearchPlan {
-                                items,
-                                table: t,
-                                search: s,
-                                limit: *limit,
-                                offset: *offset,
-                                where_pred: where_pred.as_ref(),
-                                schema: &meta.columns,
-                                types: &meta.types,
-                                indexed: &indexed,
-                                multi: self.multi_segment(t),
-                            };
-                            if matches!(kind, parser::ExplainKind::Fragment) {
-                                crate::explain_search::fragment_lines(&plan)
-                            } else {
-                                crate::explain_search::explain_search(&plan)
-                            }
-                        }
-                        Statement::Select {
-                            items,
-                            from: Some(t),
-                            join,
-                            where_pred,
-                            group_by,
-                            order_by,
-                            distinct,
-                            search,
-                            limit,
-                            ..
-                        } if join.is_none()
-                            && group_by.is_empty()
-                            && !crate::explain::has_aggregate(items)
-                            && search.is_none() =>
-                        {
-                            let meta = self.table_meta(t)?;
-                            let schema = &meta.columns;
-                            // Try to push the filter into an index scan first.
-                            let index_plan = match where_pred.as_ref() {
-                                Some(w) if !logical && !*distinct => {
-                                    let indexed = self.indexed_columns(t)?;
-                                    let index_names = self.index_name_pairs(t)?;
-                                    let sparsegram = self.sparsegram_index_params(t)?;
-                                    crate::explain::explain_index_scan(
-                                        &crate::explain::IndexScanPlan {
-                                            items,
-                                            table: t,
-                                            where_pred: w,
-                                            order_by,
-                                            limit: *limit,
-                                            schema,
-                                            types: &meta.types,
-                                            indexed: &indexed,
-                                            index_names: &index_names,
-                                            sparsegram: &sparsegram,
-                                        },
-                                    )
-                                }
-                                _ => None,
-                            };
-                            Some(index_plan.unwrap_or_else(|| {
-                                crate::explain::explain_select(&crate::explain::SelectPlan {
-                                    items,
-                                    table: t,
-                                    where_pred: where_pred.as_ref(),
-                                    order_by,
-                                    distinct: *distinct,
-                                    schema,
-                                    logical,
-                                    limit: *limit,
-                                })
-                            }))
-                        }
-                        Statement::Delete { table, where_pred } if logical => Some(
-                            crate::explain::explain_logical_delete(table, where_pred.as_ref()),
-                        ),
-                        Statement::CreateTable { name, columns, .. } => {
-                            let (db, tbl) = match name.split_once('.') {
-                                Some((d, t)) => (d.to_string(), t.to_string()),
-                                None => ("default_db".to_string(), name.clone()),
-                            };
-                            let cols: Vec<(String, String, Option<String>)> = columns
-                                .iter()
-                                .map(|c| {
-                                    (
-                                        c.name.clone(),
-                                        describe_type(&c.type_text),
-                                        c.default.as_ref().map(|l| l.to_slt_string()),
-                                    )
-                                })
-                                .collect();
-                            Some(crate::explain::explain_create_table(&db, &tbl, &cols))
-                        }
-                        _ => None,
-                    }
-                };
-                // The reference names the single output column after the
-                // plan kind (PhysicalExplain::Init,
-                // physical_explain_impl.cpp:57-90); a client reads it from the
-                // RowDescription, and PG rejects a DataRow whose field count
-                // does not match it.
-                let column = match kind {
-                    parser::ExplainKind::Ast => "Abstract Syntax Tree",
-                    parser::ExplainKind::UnOpt | parser::ExplainKind::Raw => {
-                        "Unoptimized Logical Plan"
-                    }
-                    parser::ExplainKind::Opt | parser::ExplainKind::Logical => {
-                        "Optimized Logical Plan"
-                    }
-                    parser::ExplainKind::Fragment => "Fragment",
-                    parser::ExplainKind::Pipeline | parser::ExplainKind::Analyze => "Pipeline",
-                    parser::ExplainKind::Physical => "Physical Plan",
-                };
-                match text {
-                    Some(mut lines) => {
-                        if matches!(kind, parser::ExplainKind::Fragment) {
-                            lines = fragment_text(lines);
-                        }
-                        Ok(QueryResult::values(
-                            vec![column.to_string()],
-                            lines.into_iter().map(|l| vec![Value::Str(l)]).collect(),
-                        ))
-                    }
-                    None => {
-                        if let Statement::Select { from: Some(t), .. } = inner.as_ref() {
-                            self.table_schema(t)?;
-                        }
-                        Ok(QueryResult::values(vec![column.to_string()], Vec::new()))
-                    }
-                }
-            }
-            Statement::Copy {
-                table,
-                from,
-                path,
-                opts,
-            } => {
-                if *from {
-                    let r = self.copy_from(table, path, opts).await;
-                    if r.is_ok() {
-                        self.bump_writes(table);
-                        // `NewTxn::Import` populates every index of the table
-                        // inside the import transaction (`PopulateIndex` per
-                        // segment), which the import's own bottom now does
-                        // (`Engine::populate_import_indexes`), so the chunks
-                        // exist as soon as the statement returns - that is how a
-                        // 100-row import gets a full-text and a secondary chunk
-                        // without any dump ever running.
-                    }
-                    r
-                } else {
-                    self.copy_to(table, path, opts).await
-                }
-            }
-            Statement::CreateIndex {
-                name,
-                table,
-                column,
-                index_type,
-                opts,
-                if_not_exists,
-            } => {
-                // A functional target (`lower(name)`) is the reference's
-                // `kSecondaryFunctional` (`parser.y:586`): the expression is the
-                // index's column in the catalog and its argument is the column
-                // the rows come from (`logical_planner_impl.cpp:939-985`). The
-                // key domain is the function's return type.
-                let functional = functional_parts(column);
-                let (validate_column, effective_type, returns) = match &functional {
-                    Some((func, base)) => {
-                        let base_type = self
-                            .table_schema(table)?
-                            .iter()
-                            .position(|c| c == base)
-                            .and_then(|i| self.column_types(table).ok()?.get(i).cloned())
-                            .ok_or_else(|| Error::Invalid(format!("unknown column '{base}'")))?;
-                        let returns =
-                            functional_return_type(func, &base_type).ok_or_else(|| {
-                                Error::Invalid(format!(
-                                "unsupported function '{func}' for a secondary functional index"
-                            ))
-                            })?;
-                        (
-                            base.clone(),
-                            "SECONDARYFUNCTIONAL",
-                            Some(returns.to_string()),
-                        )
-                    }
-                    None => (column.clone(), index_type.as_str(), None),
-                };
-                self.validate_index(table, &validate_column, effective_type, opts)?;
-                let existing = self.storage.catalog.find_index_for_table(table, name)?;
-                if let Some(existing_column) = existing {
-                    if !*if_not_exists {
-                        return Err(Error::Invalid(format!("index '{name}' already exists")));
-                    }
-                    // `IF NOT EXISTS` on an index that is already there is a
-                    // no-op: the record stands and nothing is materialised again.
-                    // Falling through re-created the record (a second
-                    // `idx_vec` under the same name answered every later
-                    // `SHOW INDEX` with an arbitrary one of them) and rebuilt
-                    // the index over every row, so a client that sets its
-                    // schema up on each connection - rgrep's `ensureSchema` -
-                    // paid a full build per open, and the duplicate records
-                    // multiplied it on the next one.
-                    return Ok(QueryResult::CreatedIndex {
-                        name: name.clone(),
-                        table: table.clone(),
-                        column: existing_column,
-                    });
-                }
-                // The command carries the bare table name; `table` is
-                // qualified (`default_db.wdldl`).
-                let table_name = table.rsplit('.').next().unwrap_or(table).to_string();
-                let table_key = self.table_catalog_key(table)?;
-                let mut index_opts = opts.clone();
-                if let Some((func, base)) = &functional {
-                    // `IndexSecondaryFunctional`'s record carries the function
-                    // info and the return type next to the cardinality
-                    // (`index_secondary_functional_impl.cpp:67-77`).
-                    index_opts.push(("FUNC".to_string(), func.clone()));
-                    index_opts.push(("FUNC_COLUMN".to_string(), base.clone()));
-                    index_opts.push((
-                        "FUNC_RETURN".to_string(),
-                        returns.clone().unwrap_or_default(),
-                    ));
-                }
-                // The catalog record stores the `WITH (...)` text as written,
-                // and the C++ engine reads `lsg_config` back with
-                // `LSGConfig::FromString`, which only knows the spelling it
-                // writes itself (`sample_raito`). Accepting `sample_ratio` in SQL
-                // but persisting it verbatim made such a directory abort the C++
-                // engine (`Invalid index parameter type: sample_ratio`), so the
-                // value is normalised to `LSGConfig::ToString` before it is
-                // stored. `LsgConfig::parse` takes both spellings.
-                if let Some(pos) = index_opts
-                    .iter()
-                    .position(|(k, _)| k.eq_ignore_ascii_case("lsg_config"))
-                {
-                    if let Some(config) = index::lsg::LsgConfig::parse(&index_opts[pos].1) {
-                        index_opts[pos].1 = config.to_string();
-                    }
-                }
-                let created_meta = self
-                    .ddl_commit_typed_opts(
-                        TxnOp::CreateIndex {
-                            table: table.clone(),
-                            index: name.clone(),
-                            columns: vec![column.clone()],
-                        },
-                        || {
-                            self.storage.catalog.create_index_typed(
-                                name,
-                                table,
-                                column,
-                                effective_type,
-                                &index_opts,
-                            )
-                        },
-                        |batch| {
-                            let (db, _) = split_table_name(table);
-                            crate::wal_bridge::create_index_command_from_batch(
-                                batch,
-                                &db,
-                                &table_name,
-                                &table_key,
-                                name,
-                            )
-                        },
-                        false,
-                    )
-                    .await?;
-                // The index's catalog id, which is its identity in every
-                // in-memory registry (the reference keys `MemIndex` by
-                // `(index_id, segment)`); a column may carry several indexes.
-                let created_index_id = Some(created_meta.id);
-                // The next query reads the new record's analyzer back from the
-                // catalog, as a restart reads it: a record declared without one
-                // names `standard` there.
-                self.reload_analyzers(table);
-                // A functional index is materialised from its base column; the
-                // expression itself is not a column of the table.
-                let has_rows = self
-                    .storage
-                    .catalog
-                    .with_cached_table(table, |meta| {
-                        let target = match &functional {
-                            Some((_, base)) => base.as_str(),
-                            None => column.as_str(),
-                        };
-                        meta.columns.iter().any(|c| c == target)
-                    })?
-                    .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-                if let (Some((func, base)), true) = (&functional, has_rows) {
-                    self.register_functional_index(
-                        table,
-                        column,
-                        base,
-                        func,
-                        returns.as_deref().unwrap_or_default(),
-                    );
-                }
-                if is_secondary_kind(effective_type) && has_rows {
-                    // The build measures the row id its scan stops at and
-                    // registers the tail the write hook feeds. A writer's
-                    // commit runs its hook and its block append inside this
-                    // gate, so a row that reached neither the scan nor the
-                    // hook exists only if it was allocated before the
-                    // measurement, appended after the scan and hooked while
-                    // no index was registered yet - the gate excludes exactly
-                    // that window (`create_index_covers_rows_committed_while
-                    // _it_builds`). The compaction path already builds under
-                    // the gate it holds (`populate_secondary_indexes`).
-                    let gate = self.batch_gate(table);
-                    let _held = gate.lock().await;
-                    // Only the record this statement created: a column may
-                    // already carry another secondary index, and rebuilding that
-                    // one would scan the rows again, append a second chunk set
-                    // and leave its rows covered twice.
-                    match created_index_id {
-                        Some(id) => self.build_index_of(table, column, id)?,
-                        None => self.build_index(table, column)?,
-                    }
-                }
-                // C++ `IndexBuilder`: a full-text or HNSW index is materialised
-                // by `CREATE INDEX`, not by the first query. Building lazily
-                // moved the cost into the first query and produced an index that
-                // did not exist on disk until somebody searched.
-                if has_rows && index_type.eq_ignore_ascii_case("FULLTEXT") {
-                    // Built with the analyzer of the record just created, taken
-                    // from the record rather than from the table's analyzer
-                    // maps: a fill of those can fail or overlap another DDL,
-                    // and the index would then hold another analyzer's
-                    // postings. The name as the catalog stores it, so a
-                    // restart builds the index the same way: trimmed of spaces
-                    // and quotes, and `standard` for a record declared without.
-                    let analyzer = created_meta
-                        .options
-                        .iter()
-                        .find(|(key, _)| key.eq_ignore_ascii_case("ANALYZER"))
-                        .map_or("standard", |(_, value)| {
-                            value.trim().trim_matches(|c| c == '\'' || c == '"')
-                        });
-                    if let Some(index_id) = created_index_id {
-                        self.text_index_for_id(
-                            table,
-                            index_id,
-                            column,
-                            TextTokenizer::from_analyzer_name(analyzer),
-                        )
-                        .await?;
-                    }
-                }
-                if index_type.eq_ignore_ascii_case("HNSW") {
-                    // Clear the "already looked for an HNSW index" probe before
-                    // building. It is a one-shot flag (`hnsw_probed`): a table
-                    // that saw an insert before it had any HNSW index kept it
-                    // set with an empty `hnsw_mem`, and every later insert then
-                    // took the `!hnsw_mem.is_empty()` branch and skipped the
-                    // tail - the new index silently missed every row written
-                    // after it was created. Resetting it also makes
-                    // `hnsw_mem_segments` materialise the segment here.
-                    {
-                        let key = self.table_key(table);
-                        let mut tables = self.tables.lock().unwrap();
-                        let entry = tables.entry(key).or_default();
-                        entry.hnsw_topup = true;
-                        if let Some(index_id) = created_index_id {
-                            entry.hnsw_mem.retain(|(id, _), _| *id != index_id);
-                        }
-                    }
-                    if has_rows {
-                        // Build **this** record's graph, not every HNSW graph
-                        // on the column (the reference keeps one `MemIndex`
-                        // per index id).
-                        match created_index_id {
-                            Some(id) => self.build_hnsw_index_of(table, column, Some(id)).await?,
-                            None => self.build_hnsw_index(table, column).await?,
-                        }
-                    }
-                }
-                // spann is materialised by `CREATE INDEX` (`docs/SPANN_DESIGN.md`
-                // D3/D4), but **not** by building a tree here: a chunk holds one
-                // segment's tree, so the publish below is the only build (§6.4).
-                // The rows are already in the column's blocks; publishing walks
-                // each segment's blocks once, quantizes as it goes and streams
-                // `chunk_{n}.idx` out. Building the whole table's tree first cost
-                // O(table) heap and O(table) work for a tree the publish replaced
-                // before any query could use it (2M x 1536d: 16 min and 496 MB
-                // thrown away, plus a 12.3 GB scratch of the whole column).
-                // Rows written afterwards go to the mem index and are candidates
-                // for every query (§9.2); rows the chunks do not cover yet are
-                // answered by the exact scan (§9.7).
-                if effective_type.eq_ignore_ascii_case("SPANN")
-                    && has_rows
-                    && created_index_id.is_some()
-                {
-                    // §18's open question resolved as *degrade*: below
-                    // `min_rows` (1024 by default) no tree is built. A k-means
-                    // over a few hundred rows costs more than the one-pass
-                    // exact scan it would accelerate, and the catalog entry
-                    // still makes the column's intent explicit (`SHOW INDEX`
-                    // reports `spann_degraded = flat`). A later dump over a
-                    // table that has grown builds it.
-                    let options = crate::spann_mem::options_from(opts)?;
-                    let rows = self.row_count(table)? + self.buffered_row_count(table);
-                    if rows >= options.min_rows {
-                        // A failed publish leaves the rows uncovered: queries
-                        // fall back to the exact scan, so the statement that
-                        // created the index has nothing to undo.
-                        let _ = self.dump_index_transaction(table, name).await;
-                    }
-                }
-                // A multi-vector index is materialised when it is created, so
-                // queries only read segment files; later inserts go to the
-                // memory tail and `flush()` dumps it.
-                if index_type.eq_ignore_ascii_case("EMVB")
-                    || index_type.eq_ignore_ascii_case("PLAID")
-                    || index_type.eq_ignore_ascii_case("SMVE")
-                {
-                    let dims = self
-                        .storage
-                        .catalog
-                        .with_cached_table(table, |meta| {
-                            meta.columns
-                                .iter()
-                                .position(|c| c == column)
-                                .and_then(|i| meta.types.get(i))
-                                .and_then(|ty| type_dim(ty))
-                        })
-                        .ok()
-                        .flatten()
-                        .flatten();
-                    if let (Some(dims), Some(index_id)) = (dims, created_index_id) {
-                        // The memory index belongs to **this** catalog record:
-                        // a second index on the same column (`USING SMVE` after
-                        // `USING PLAID`) is a second `MemIndex` in the
-                        // reference, so it is built under its own id and the
-                        // first one keeps its tail and chunks.
-                        let _ = self
-                            .multivector_index_by_id(table, column, index_id, dims)
-                            .await;
-                    }
-                }
-                // The sparse BMP index is materialised the same way.
-                if index_type.eq_ignore_ascii_case("BMP") {
-                    let width = self
-                        .storage
-                        .catalog
-                        .with_cached_table(table, |meta| {
-                            meta.columns
-                                .iter()
-                                .position(|c| c == column)
-                                .and_then(|i| meta.types.get(i))
-                                .map(|ty| sparse_idx_width(ty))
-                        })
-                        .ok()
-                        .flatten()
-                        .flatten();
-                    if let (Some(width), Some(index_id)) = (width, created_index_id) {
-                        let _ = self.sparse_index_by_id(table, column, index_id, width);
-                    }
-                }
-                // An IVF index materialises its **first** chunk here, exactly as
-                // HNSW and full-text fill their memory index here: the rows the
-                // table already holds become one whole-segment chunk, and every
-                // later dump only serialises the rows written since
-                // (`write_ivf_tail`). Without this a dump had to re-read the
-                // whole segment to find its rows, because nothing else had
-                // written the first chunk.
-                if index_type.eq_ignore_ascii_case("IVF") {
-                    if let Some(index_id) = created_index_id {
-                        let tkey = self.table_key(table);
-                        self.tables
-                            .lock()
-                            .unwrap()
-                            .entry(tkey)
-                            .or_default()
-                            .ivf_mem
-                            .entry(index_id)
-                            .or_default();
-                    }
-                    if has_rows {
-                        let _ = self.write_ivf_index(table, name).await;
-                    }
-                }
-                // `PrepareCommitCreateIndex` -> `PopulateIndex` over every
-                // segment the table already has: the first chunk of a
-                // `CREATE INDEX` on a populated table is built and published
-                // **inside the create-index transaction**, so its record carries
-                // that transaction's ts and the later explicit `DumpMemIndex`
-                // has nothing left to seal. The index is built above; this
-                // publishes what it produced, stamped with the DDL's ts (read
-                // back from the index's own record, whose key names it).
-                if !self
-                    .block_segment_row_counts(&self.table_key(table))
-                    .is_empty()
-                {
-                    if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(table) {
-                        let record = catalog::layout::index_record(
-                            self.storage.catalog.store().as_ref(),
-                            &self.database_id_of(table).to_string(),
-                            &meta.id.to_string(),
-                            name,
-                        );
-                        if let Ok(Some((_, create_ts))) = record {
-                            self.publish_index_chunks(table, meta.id, (name.as_str(), create_ts))
-                                .await?;
-                        }
-                    }
-                }
-                Ok(QueryResult::CreatedIndex {
-                    name: name.clone(),
-                    table: table.clone(),
-                    column: column.clone(),
-                })
-            }
+            Statement::Explain { .. } => self.stmt_explain(stmt).await,
+            Statement::Copy { .. } => self.stmt_copy(stmt).await,
+            Statement::CreateIndex { .. } => self.stmt_create_index(stmt).await,
             Statement::DropTable { name, if_exists } => {
                 self.drop_table_direct(name, *if_exists).await
             }
@@ -2812,272 +1559,1566 @@ impl Engine {
                 self.insert_literals_inner(table, columns.as_deref(), rows.clone(), false)
                     .await
             }
-            Statement::Delete { table, where_pred } => {
-                // A WHERE clause must be a predicate: `DELETE FROM t WHERE c1` on
-                // a non-boolean column is rejected by the reference.
-                if let Some(p) = where_pred.as_ref() {
-                    self.validate_where_predicate(table, p)?;
-                }
-                // A subquery in the filter is evaluated once, before the scan.
-                let where_pred = match where_pred {
-                    Some(p) => Some(self.resolve_subquery_pred(p, &HashMap::new(), &[]).await?),
-                    None => None,
+            Statement::Delete { .. } => self.stmt_delete(stmt).await,
+            Statement::Update { .. } => self.stmt_update(stmt).await,
+            Statement::Select { .. } => self.stmt_select(stmt).await,
+        }
+    }
+
+    /// `Statement::CreateTable`; split out of `execute_stmt_inner`.
+    async fn stmt_create_table(&self, stmt: &Statement) -> Result<QueryResult> {
+        let Statement::CreateTable {
+            name,
+            columns,
+            opts,
+            if_not_exists,
+        } = stmt
+        else {
+            unreachable!("stmt_create_table is only called for CreateTable");
+        };
+        // A sparse column written as `SPARSE(elem, dim)` may declare 0
+        // (an unknown bound); a negative one is invalid.
+        for c in columns {
+            let up = c.type_text.to_ascii_uppercase();
+            if up.starts_with("SPARSE(") {
+                let inner = c.type_text[c.type_text.find('(').unwrap() + 1..].trim_end_matches(')');
+                let parts: Vec<&str> = inner.split(',').map(|s| s.trim()).collect();
+                // Two spellings reach us: `SPARSE(elem, dim)` (the
+                // reference DDL) and `Sparse(elem, index_type, dim)` (the
+                // REST physical type). The three-part form's index type
+                // must be an integer width.
+                let (idx_ty, dim_part) = if parts.len() >= 3 {
+                    (Some(parts[1]), parts[2])
+                } else {
+                    (None, parts[1])
                 };
-                let schema = self.table_schema(table)?;
-                let pred = match &where_pred {
-                    Some(p) => Some(planner::predicate_expr(p, &schema)?),
-                    None => None,
-                };
-                let mut to_del = Vec::new();
-                for (seq, row) in self.rows_for_predicate(table, where_pred.as_ref()).await? {
-                    let matches = match &pred {
-                        Some(e) => e.eval_predicate(&row),
-                        None => true,
-                    };
-                    if matches {
-                        to_del.push(seq);
+                if let Some(idx_ty) = idx_ty {
+                    let t = idx_ty.to_ascii_lowercase();
+                    let int_like = [
+                        "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64",
+                        "tinyint", "smallint", "int", "bigint",
+                    ]
+                    .contains(&t.as_str());
+                    if !int_like {
+                        return Err(Error::Invalid(format!(
+                            "invalid sparse index type '{idx_ty}' for column '{}'",
+                            c.name
+                        )));
                     }
                 }
-                if !to_del.is_empty() {
-                    let t = self.txn.begin();
-                    let ts = self.commit_with_deletes(table, &to_del, &[], t).await?;
-                    // An earlier bottom half may still hold the visibility clock
-                    // below this delete. Acknowledge it only once a new reader
-                    // can see its tombstones, after releasing the bottom gate.
-                    self.txn.wait_visible(ts).await;
+                if parts.len() >= 2 {
+                    let dim: i64 = dim_part.parse().unwrap_or(0);
+                    // The reference rejects a zero bound at DDL time, but
+                    // the SDK's `sparse,0,…` column type (physical type
+                    // dimension 0) is accepted.
+                    let allow_zero = ALLOW_ZERO_SPARSE
+                        .try_with(|allowed| *allowed)
+                        .unwrap_or(false)
+                        // the REST physical-type spelling declares an
+                        // unknown bound as 0
+                        || parts.len() >= 3;
+                    if dim < 0 || (dim == 0 && !allow_zero) {
+                        return Err(Error::Invalid(format!(
+                            "invalid sparse dimension {dim} for column '{}'",
+                            c.name
+                        )));
+                    }
                 }
-                Ok(QueryResult::Deleted {
-                    count: to_del.len(),
-                })
             }
-            Statement::Update {
-                table,
-                assignments,
-                where_pred,
-            } => {
-                // The reference requires a filter on UPDATE, and it has to be a
-                // predicate (`WHERE c1` on a non-boolean column is rejected).
-                if where_pred.is_none() {
-                    return Err(Error::Invalid(
-                        "syntax: UPDATE requires a WHERE clause".into(),
-                    ));
+        }
+        // A vector-like column's declared dimension must be positive.
+        for c in columns {
+            if !declares_dimension(&c.type_text) {
+                continue;
+            }
+            if let Some(d) = type_dim_deep(&c.type_text) {
+                let up = c.type_text.to_ascii_uppercase();
+                // A sparse column may declare a zero bound and fail at
+                // search time instead.
+                if up.starts_with("SPARSE(") {
+                    continue;
                 }
-                if let Some(p) = where_pred.as_ref() {
-                    self.validate_where_predicate(table, p)?;
+                let embedding = up.contains("EMBEDDING") || up.contains("VECTOR");
+                if d == 0 || (embedding && d > 16384) {
+                    return Err(Error::Invalid(format!(
+                        "invalid embedding dimension {d} for column '{}'",
+                        c.name
+                    )));
                 }
-                let where_pred = match where_pred {
-                    Some(p) => Some(self.resolve_subquery_pred(p, &HashMap::new(), &[]).await?),
-                    None => None,
-                };
-                let schema = self.table_schema(table)?;
-                let types = self.column_types(table)?;
-                let not_nulls = self
+            }
+        }
+        let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+        let defaults: Vec<Option<String>> = columns
+            .iter()
+            .map(|c| {
+                c.default
+                    .as_ref()
+                    .map(|l| normalize_default(&c.type_text, &l.to_slt_string()))
+            })
+            .collect();
+        let not_nulls: Vec<bool> = columns.iter().map(|c| c.not_null).collect();
+        let types: Vec<String> = columns.iter().map(|c| c.type_text.clone()).collect();
+        let comments: Vec<Option<String>> = columns.iter().map(|c| c.comment.clone()).collect();
+        let sparse_stores = sparse_store_hints(columns);
+        // `WITH (bloom_filter_columns = '…')`: which columns ask for a
+        // binary-fuse prefilter (`logical_planner_impl.cpp:690`).
+        // The reference's message names the table without its schema
+        // (`*table_def_ptr->table_name()`).
+        let bloom = bloom_filter_flags(
+            opts,
+            &names,
+            &types,
+            name.rsplit('.').next().unwrap_or(name),
+        )?;
+        let t = self
+            .ddl_commit_typed_opts(
+                TxnOp::CreateTable {
+                    db: split_table_name(name).0,
+                    table: name.clone(),
+                },
+                || {
+                    self.create_table_clearing_orphans(
+                        name,
+                        &names,
+                        &defaults,
+                        &not_nulls,
+                        &types,
+                        &comments,
+                        &sparse_stores,
+                    )
+                },
+                // The reference puts the flag into the WAL command itself
+                // (`TableDef::WriteAdv` -> `ColumnDef::WriteAdv`), not into
+                // the catalog, whose `ColumnDef::ToJson` omits it.
+                |batch| {
+                    let (db, bare) = split_table_name(name);
+                    let cmd =
+                        crate::wal_bridge::create_table_command_from_batch(batch, &db, &bare)?;
+                    match cmd {
+                        storage::WalCmd::CreateTable {
+                            db_name,
+                            db_id,
+                            table_id,
+                            mut table_def,
+                        } => {
+                            for (i, column) in table_def.columns.iter_mut().enumerate() {
+                                column.build_bloom_filter = bloom.get(i).copied().unwrap_or(false);
+                            }
+                            Some(storage::WalCmd::CreateTable {
+                                db_name,
+                                db_id,
+                                table_id,
+                                table_def,
+                            })
+                        }
+                        other => Some(other),
+                    }
+                },
+                false,
+            )
+            .await;
+        // `IF NOT EXISTS` / the front ends' `Ignore` conflict option:
+        // the name already being taken is a successful no-op, decided
+        // **here**, inside the DDL lock. Both front ends used to look
+        // the name up before calling in, which raced a concurrent
+        // create: 16 parallel `Ignore` creates answered 3017 when the
+        // lookup missed a table another request was committing.
+        match t {
+            Ok(t) => Ok(QueryResult::CreatedTable {
+                id: t.id,
+                name: t.name,
+            }),
+            Err(Error::Catalog(message))
+                if *if_not_exists && message.ends_with("already exists") =>
+            {
+                Ok(QueryResult::values(vec![], Vec::new()))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    /// `Statement::RenameTable`; split out of `execute_stmt_inner`.
+    async fn stmt_rename_table(&self, stmt: &Statement) -> Result<QueryResult> {
+        let Statement::RenameTable { table, new_name } = stmt else {
+            unreachable!("stmt_rename_table is only called for RenameTable");
+        };
+        let meta = self
+            .storage
+            .catalog
+            .get_table_by_name(table)?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        if self.storage.catalog.get_table_by_name(new_name)?.is_some() {
+            return Err(Error::Invalid(format!("table '{new_name}' already exists")));
+        }
+        let _ = meta;
+        // `RenameTable` moves the catalog only: the row ids and the
+        // segment ids stay the same (the reference's
+        // `cleanup_and_rename_table` asserts the pre-rename segment id),
+        // and so does the block directory, which is keyed by table id.
+        // The block directory is keyed by table id, which a rename
+        // keeps, so the files are already the renamed table's.
+        // Move the per-table entry (allocator, registries) to the new
+        // name; the row ids it describes did not change.
+        let old_tkey = self.table_key(table);
+        let new_tkey = self.table_key(new_name);
+        let migrated = self.tables.lock().unwrap().remove(&old_tkey);
+        if let Some(entry) = migrated {
+            self.tables.lock().unwrap().insert(new_tkey.clone(), entry);
+        }
+        // move the secondary-index declarations; the old table entry
+        // (whose registries refer to the old row ids) is dropped and
+        // rebuilt from the renamed rows below.
+        // The indexes to rebuild after the rename, each under its own
+        // catalog id: the registries are keyed by id, so the columns
+        // come from the catalog list.
+        let pairs: Vec<(String, u64)> = self
+            .storage
+            .catalog
+            .indexes_of_table(table)?
+            .into_iter()
+            .filter(|i| is_secondary_kind(&i.index_type))
+            .map(|i| (i.column, i.id))
+            .collect();
+        let rename_cmd = self.rename_table_command(table, new_name)?;
+        self.ddl_commit_typed(
+            TxnOp::RenameTable {
+                db: split_table_name(table).0,
+                old: table.to_string(),
+                new: new_name.to_string(),
+            },
+            || {
+                // The reference's rename writes the new name's record
+                // and the old name's marker only: an index record is
+                // keyed by the **table id**, which a rename keeps, so it
+                // needs neither a drop nor a re-create (doing that
+                // stamped it with a new ts and made the catalog differ).
+                self.storage.catalog.rename_table(table, new_name)?;
+                for (column, id) in &pairs {
+                    let _ = self.build_index_of(new_name, column, *id);
+                }
+                Ok(())
+            },
+            |_| rename_cmd,
+        )
+        .await?;
+        if let Some(meta) = self.storage.catalog.get_table_by_name(new_name)? {
+            self.register_table_ids(&meta);
+        }
+        Ok(QueryResult::values(vec![], Vec::new()))
+    }
+
+    /// `Statement::AlterTableDropColumn`; split out of `execute_stmt_inner`.
+    async fn stmt_alter_table_drop_column(&self, stmt: &Statement) -> Result<QueryResult> {
+        let Statement::AlterTableDropColumn { table, column } = stmt else {
+            unreachable!("stmt_alter_table_drop_column is only called for AlterTableDropColumn");
+        };
+        // Dropping a column that does not exist is `COLUMN_NOT_EXIST`.
+        let schema = self.table_schema(table)?;
+        if !schema.iter().any(|c| c == column) {
+            return Err(Error::NotFound(format!("column '{column}'")));
+        }
+        // an index still referencing the column blocks the drop
+        if self
+            .storage
+            .catalog
+            .indexes_of_table(table)?
+            .iter()
+            .any(|im| im.column == *column)
+        {
+            return Err(Error::Invalid(format!(
+                "column '{column}' is used by an index"
+            )));
+        }
+        // The stored layout does not change at all: `DropColumnsData`
+        // writes a marker per block and leaves every `{column_id}.col`
+        // where it is (`Cleanup` removes it later), so the rows are not
+        // re-encoded and the ids do not move.
+        self.invalidate_block_mirror(table);
+        let dc_cmd = self.drop_columns_command(table, column)?;
+        // `GetBlockIDs1`: the blocks the column files live in. Read
+        // before the DDL, because the marker set is part of its batch.
+        // The column's **id** is read here too: after the DDL the
+        // schema no longer has it, and the buffer is keyed by id (the
+        // block files are named `{id}.col`), not by position.
+        let drop_id = self
+            .storage
+            .catalog
+            .get_table_by_name(table)?
+            .and_then(|m| {
+                let at = m.columns.iter().position(|c| c == column)?;
+                Some(m.ids[at])
+            });
+        let blocks: Vec<(u32, u16)> = self
+            .visible_block_ids(table)
+            .into_iter()
+            .map(|b| (b.segment_id, b.block_id))
+            .collect();
+        self.ddl_commit_with_effects(
+            TxnOp::DropColumn {
+                table: table.to_string(),
+                columns: vec![column.to_string()],
+            },
+            || {
+                self.storage.catalog.drop_column(table, column, &blocks)?;
+                if let Some(im) = self
+                    .storage
+                    .catalog
+                    .indexes_of_table(table)?
+                    .into_iter()
+                    .find(|i| i.column == *column)
+                {
+                    let _ = self.storage.catalog.drop_index_on(&im.table, &im.name);
+                }
+                Ok(((), drop_id))
+            },
+            |id, commit_ts| async move {
+                // A buffered row has no block file to leave alone. The
+                // column is **retired by id**, not removed: its cells
+                // stay until a checkpoint bounded at or after this
+                // commit has written them, because a bound before the
+                // DROP still has to write that column and the buffer is
+                // the only copy of its unreached rows.
+                //
+                // The retirement is stamped with the DROP's own commit
+                // ts, which is finite: `u64::MAX` was a value no
+                // checkpoint bound ever reaches, so the cells stayed for
+                // the life of the process and every later insert kept
+                // writing a default for them.
+                if let Some(id) = id {
+                    self.patch_buffered_drop_column(table, id, commit_ts);
+                }
+                Ok(())
+            },
+            |_| dc_cmd,
+        )
+        .await?;
+        // The dropped column's own index records went with the column;
+        // its registry entries are keyed by id, so each kind's drop
+        // resolves them against what the catalog recorded *before* the
+        // drop (it scopes itself to its own kind's records).
+        self.drop_index_storage(table, DropScope::Column(column));
+        // remaining indexes now hold stale row ids: rebuild them, one
+        // catalog record at a time (a column may carry several).
+        let remaining: Vec<(String, u64)> = self
+            .storage
+            .catalog
+            .indexes_of_table(table)?
+            .into_iter()
+            .filter(|i| is_secondary_kind(&i.index_type))
+            .map(|i| (i.column, i.id))
+            .collect();
+        for (col, id) in remaining {
+            self.build_index_of(table, &col, id)?;
+        }
+        Ok(QueryResult::CreatedTable {
+            id: 0,
+            name: table.clone(),
+        })
+    }
+
+    /// `Statement::AlterTableAdd`; split out of `execute_stmt_inner`.
+    async fn stmt_alter_table_add(&self, stmt: &Statement) -> Result<QueryResult> {
+        let Statement::AlterTableAdd { table, columns } = stmt else {
+            unreachable!("stmt_alter_table_add is only called for AlterTableAdd");
+        };
+        // Rows cached before the new columns lack their defaults.
+        self.invalidate_block_mirror(table);
+        // A column may not be added twice (`DUPLICATE_COLUMN_NAME`).
+        let existing = self.table_schema(table)?;
+        let mut seen: Vec<String> = existing.clone();
+        for c in columns {
+            if seen.iter().any(|n| n.eq_ignore_ascii_case(&c.name)) {
+                return Err(Error::Invalid(format!("duplicate column: '{}'", c.name)));
+            }
+            seen.push(c.name.clone());
+        }
+        // `ADD COLUMN … NOT NULL` requires a default for existing rows.
+        for c in columns {
+            if c.not_null && c.default.is_none() {
+                return Err(Error::Invalid(format!(
+                    "column '{}' is NOT NULL but has no default",
+                    c.name
+                )));
+            }
+        }
+        let names: Vec<String> = columns.iter().map(|c| c.name.clone()).collect();
+        let defaults: Vec<Option<String>> = columns
+            .iter()
+            .map(|c| c.default.as_ref().map(|l| l.to_slt_string()))
+            .collect();
+        let not_nulls: Vec<bool> = columns.iter().map(|c| c.not_null).collect();
+        let types: Vec<String> = columns.iter().map(|c| c.type_text.clone()).collect();
+        let sparse_stores = sparse_store_hints(columns);
+        let bare = table.rsplit('.').next().unwrap_or(table).to_string();
+        let base_index = self.table_schema(table)?.len() as u32;
+        let ac_ident = self.table_ident(table)?;
+        let ac_names = names.clone();
+        // The blocks and their bitmap coverage, read **before** the DDL:
+        // the coverage comes from the append journal, which is derived
+        // from the block files under the current schema, and the added
+        // column has no file yet.
+        let ac_blocks = self.add_column_blocks(table);
+        // The cells the new columns take in the rows that are still
+        // buffered, and the block files they need: computed here,
+        // applied only once the transaction has won its conflicts.
+        let added: Vec<Value> = (0..names.len())
+            .map(|k| match defaults.get(k) {
+                Some(Some(d)) => Value::from_literal(&default_literal(d)),
+                _ => Value::Null,
+            })
+            .collect();
+        self.ddl_commit_with_effects(
+            TxnOp::AddColumn {
+                table: table.to_string(),
+            },
+            || {
+                self.storage.catalog.add_columns_typed_with_sparse_stores(
+                    table,
+                    &names,
+                    &defaults,
+                    &not_nulls,
+                    &types,
+                    &vec![None; names.len()],
+                    &sparse_stores,
+                )?;
+                Ok(((), ac_blocks))
+            },
+            |blocks, _commit_ts| async move {
+                // Rows still in the append buffer have no block file
+                // yet (`AddColumnsData` walks the segments and would
+                // skip them): the reference's block *buffer* gains the
+                // column, so they get the default cell here.
+                //
+                // Keyed by the ids the DDL just handed out (the table's
+                // live id list from `base_index` on), so this is one new
+                // vector per column instead of a positional rewrite of
+                // every buffered row.
+                let added_ids: Vec<u64> = self
                     .storage
                     .catalog
                     .get_table_by_name(table)?
-                    .map(|m| m.not_nulls)
+                    .map(|m| m.ids.iter().copied().skip(base_index as usize).collect())
                     .unwrap_or_default();
-                let mut asg = Vec::new();
-                for (c, e) in assignments {
-                    let idx = planner::resolve_column(&schema, c)?;
-                    // A boolean column only takes true/false, not 1/0.
-                    let ty = types
-                        .get(idx)
-                        .map(|t| t.to_ascii_uppercase())
-                        .unwrap_or_default();
-                    if ty.starts_with("BOOLEAN") || ty.starts_with("BOOL") {
-                        if let parser::ExprAst::Literal(l) = e {
-                            use parser::Literal as L;
-                            if matches!(l, L::Int(_) | L::Float(_)) {
-                                return Err(Error::Invalid(
-                                    "parser: Boolean type should be true or false".into(),
-                                ));
-                            }
-                        }
-                    }
-                    // An array value cannot be stored in a scalar column. A
-                    // numeric vector literal is an array the same way a textual
-                    // one is: both only fit a structured column.
-                    if matches!(
-                        e,
-                        parser::ExprAst::Literal(
-                            parser::Literal::Array(_) | parser::Literal::Vector(_)
-                        )
-                    ) {
-                        let structured = ty.starts_with("ARRAY")
-                            || ty.starts_with("VECTOR")
-                            || ty.starts_with("EMBEDDING")
-                            || ty.starts_with("TENSOR")
-                            || ty.starts_with("MULTIVECTOR")
-                            || ty.starts_with("SPARSE")
-                            || ty.starts_with("JSON")
-                            || ty.starts_with("VARCHAR")
-                            || ty.starts_with("TEXT");
-                        if !structured {
-                            return Err(Error::Invalid(format!(
-                                "not supported type conversion: an array value cannot be stored in column '{c}'"
-                            )));
-                        }
-                    }
-                    if not_nulls.get(idx).copied().unwrap_or(false)
-                        && matches!(e, parser::ExprAst::Literal(parser::Literal::Null))
-                    {
-                        return Err(Error::Invalid(format!(
-                            "null value in NOT NULL column '{c}'"
-                        )));
-                    }
-                    asg.push((idx, planner::compile_expr(e, &schema)?));
+                self.patch_buffered_add_columns(table, &added_ids, &added);
+                // And the blocks that already exist get one file for
+                // each new column, before the commit is visible.
+                // `add_column_files_async` awaits the table's bottom
+                // gate instead of bridging it with `block_on` on the
+                // worker that is running this statement.
+                self.add_column_files_async(table, base_index as usize, &blocks)
+                    .await
+            },
+            move |b| match &ac_ident {
+                Some((db_id, table_id, table_key)) => {
+                    let (db, _) = split_table_name(table);
+                    crate::wal_bridge::add_columns_command_from_batch(
+                        b, &db, db_id, table_id, &bare, table_key, base_index, &ac_names,
+                    )
                 }
-                let pred = match &where_pred {
-                    Some(p) => Some(planner::predicate_expr(p, &schema)?),
-                    None => None,
-                };
-                let mut to_del = Vec::new();
-                let mut new_rows = Vec::new();
-                for (seq, row) in self.rows_for_predicate(table, where_pred.as_ref()).await? {
-                    let matches = match &pred {
-                        Some(e) => e.eval_predicate(&row),
-                        None => true,
-                    };
-                    if matches {
-                        let mut nr = row.clone();
-                        for (idx, expr) in &asg {
-                            if *idx < nr.len() {
-                                nr[*idx] = expr.eval(&row);
-                            }
-                        }
-                        to_del.push(seq);
-                        new_rows.push(nr);
-                    }
-                }
-                if !to_del.is_empty() {
-                    // The reference deletes the old row and appends the
-                    // rewritten one, so an updated row moves to the end and
-                    // gets a fresh ROW_ID (`test_update` asserts that order).
-                    // The id itself is allocated inside the commit
-                    // (`SubmitForAllocation` runs between the conflict check and
-                    // the WAL entry), so `base` only exists in `prepare`.
-                    let t = self.txn.begin();
-                    // The rewritten rows are handed to the block writer
-                    // (`AppendInBlock`), not staged as `row:` keys: an UPDATE is
-                    // the reference's delete-plus-append, and the appended rows
-                    // live in the block like any other.
-                    // The reference emits one frame holding the delete and then
-                    // the append, both typed (`NewTxn::Update` -> `DeleteRows`
-                    // then `Append`). The port's `build_commands` would order
-                    // them the other way round and encode the rewritten rows as
-                    // text, so both commands are supplied here.
-                    let literals: Vec<Vec<Literal>> = new_rows
-                        .iter()
-                        .map(|r| r.iter().map(|v| value_to_literal(v.clone())).collect())
-                        .collect();
-                    let delete_ids = to_del.clone();
-                    let types = types.clone();
-                    let block = typed_append_block(&literals, &types);
-                    let table_name = table.to_string();
-                    let table_ident = self.table_ident(table)?;
-                    let allocation = self
-                        .commit_rewritten_rows(table, &to_del, &new_rows, t, move |txn, range| {
-                            if let Some((_, table_id, _)) = table_ident {
-                                // A row the WAL encoder cannot express keeps
-                                // its `DeleteV2` only: the new cells reach the
-                                // block buffer, and no row record is kept.
-                                if let Some(block) = block {
-                                    // Both ranges: a rewrite that crosses a
-                                    // segment seam gets the next segment's ids
-                                    // for its tail, and the frame says so
-                                    // (`WalCmdAppendV2::row_ranges_`).
-                                    txn.set_typed_commands(vec![
-                                        self.delete_command(&table_name, &table_id, &delete_ids),
-                                        self.append_command(
-                                            &table_name,
-                                            &table_id,
-                                            range.ranges(),
-                                            block,
-                                        ),
-                                    ]);
-                                }
-                            }
-                            Ok(())
-                        })
-                        .await?;
-                    // A table with no index has nothing to feed: rendering every
-                    // cell to text for the hooks cost a `format!` per cell on
-                    // every rewritten row.
-                    if self.has_index_declaration(table) || self.any_in_memory_index() {
-                        let schema = self.table_schema(table).unwrap_or_default();
-                        // `PrepareCommitUpdate` commits delete + append, so every
-                        // index kind takes the rewritten rows - the secondary tail
-                        // included (`AppendIndex` dispatches over them all). Nothing
-                        // removes a posting: a delete is a mark in the block's
-                        // `version`, and a reader drops the slot
-                        // (`BlockCursor::rows` / `row`), which is the reference's
-                        // `CheckSegmentRowsVisible`.
-                        if self.table_has_memory_index(table) || self.has_index_declaration(table) {
-                            // The same **one-builder-per-table** gate an insert
-                            // takes (`Engine::apply_index_batch`): an UPDATE is a
-                            // delete plus an append, so its index work must not
-                            // run beside another write's on the same table - the
-                            // two would interleave their hunks and could both
-                            // build the same index.
-                            let gate = {
-                                let mut gates = self.context.index_builder_gates.lock().unwrap();
-                                std::sync::Arc::clone(
-                                    gates.entry(self.table_key(table)).or_default(),
-                                )
-                            };
-                            let _turn = gate.lock().await;
-                            let mut row_texts: Vec<(usize, Vec<String>)> =
-                                Vec::with_capacity(new_rows.len());
-                            for (k, nr) in new_rows.iter().enumerate() {
-                                let seq = allocation.seq_at(k);
-                                self.update_indexes_on_insert_text(table, seq, nr, &schema)?;
-                                let texts: Vec<String> =
-                                    nr.iter().map(|v| v.to_slt_string()).collect();
-                                row_texts.push((seq, texts));
-                            }
-                            let batch: Vec<(usize, &[String])> = row_texts
-                                .iter()
-                                .map(|(seq, cells)| (*seq, cells.as_slice()))
-                                .collect();
-                            self.update_text_indexes_batch_async(table, &batch, &schema, None)
-                                .await;
-                            for (seq, texts) in &row_texts {
-                                self.update_vector_caches(table, *seq, texts).await;
-                            }
-                        }
-                    }
-                }
-                Ok(QueryResult::Updated {
-                    count: to_del.len(),
-                })
+                None => None,
+            },
+        )
+        .await?;
+        Ok(QueryResult::CreatedTable {
+            id: 0,
+            name: table.clone(),
+        })
+    }
+
+    /// `Statement::DropDatabase`; split out of `execute_stmt_inner`.
+    async fn stmt_drop_database(&self, stmt: &Statement) -> Result<QueryResult> {
+        let Statement::DropDatabase { name, if_exists } = stmt else {
+            unreachable!("stmt_drop_database is only called for DropDatabase");
+        };
+        // The default database backs every session, so the C++ engine
+        // refuses to drop it (3033 DROPPING_USING_DB).
+        if name.eq_ignore_ascii_case("default_db") {
+            // `IF EXISTS` tolerates it (a no-op); a plain drop is 3033.
+            if *if_exists {
+                return Ok(QueryResult::DroppedDatabase { name: name.clone() });
             }
-            Statement::Select { .. } => {
-                // The rows stay `Value`s: rendering every cell to text here only
-                // for the protocol layer to parse it back was ~40% of a scan's
-                // server time (`docs/SELECT_CHAIN.md`).
-                //
-                // The scan itself is a blocking unit (it waits on the scan
-                // gate and drives the block fan-out), so the statement task
-                // hands it to the blocking pool rather than occupying a runtime
-                // worker - a worker that ran it would stop polling every other
-                // task, including this scan's own fan-out, for the whole query.
-                //
-                // `run_select` waits for the gate with an `await` before it
-                // reaches that point, so the pool thread only ever carries the
-                // actual scan.
-                //
-                // **Boxed**: the SELECT chain is the largest future in the
-                // engine (a 600-line recursive plan walk plus the operator
-                // chain). Inlined into `execute`, it becomes part of the
-                // generated front end's dispatch state machine - a ~1500-line
-                // match that already earns the 8 MiB worker stack - and the
-                // combination overflowed it. A box keeps the dispatch frame at
-                // one pointer.
-                let (columns, rows) = Box::pin(self.run_select(stmt)).await?;
-                Ok(QueryResult::Rows { columns, rows })
+            return Err(Error::Invalid(
+                "dropping the current database is not allowed".into(),
+            ));
+        }
+        let drop_db_cmd = self.drop_database_command(name)?;
+        // The tables the database holds, read **before** the drop: the
+        // marker hides the database, and with it every table it
+        // contains.
+        let held: Vec<String> = self
+            .storage
+            .catalog
+            .tables_of_database(name)?
+            .into_iter()
+            .map(|t| t.name)
+            .collect();
+        // The registry cleanup runs **inside** the DDL commit, under
+        // its lock, once the commit is applied: doing it after the call
+        // returned would run with no lock, so a `db2` and `db2.t`
+        // re-created in that window (plus a write that registered the
+        // new table) could have their entry removed by this statement.
+        let self_tables = &self.tables;
+        let keys: Vec<String> = held.iter().map(|t| self.table_key(t)).collect();
+        self.ddl_commit_typed_then(
+            TxnOp::DropDatabase { db: name.clone() },
+            // `DROP DATABASE` is a marker; its tables go with it in
+            // `Cleanup` (`NewCatalog::CleanDB`), so the catalog write
+            // is all this branch has to make.
+            || self.storage.catalog.drop_database(name, *if_exists),
+            |_batch| drop_db_cmd,
+            move |dropped: &bool| {
+                if !*dropped {
+                    return;
+                }
+                let mut tables = self_tables.lock().unwrap();
+                for key in &keys {
+                    tables.remove(key);
+                }
+            },
+        )
+        .await?;
+        Ok(QueryResult::DroppedDatabase { name: name.clone() })
+    }
+
+    /// `Statement::Show`; split out of `execute_stmt_inner`.
+    async fn stmt_show(&self, stmt: &Statement) -> Result<QueryResult> {
+        let Statement::Show { text } = stmt else {
+            unreachable!("stmt_show is only called for Show");
+        };
+        let mut words = text.split_ascii_whitespace();
+        match words.next().map(str::to_ascii_lowercase).as_deref() {
+            Some("databases") => self.show_databases(),
+            Some("tables") => {
+                let db = match (words.next(), words.next()) {
+                    (Some(kw), Some(db)) if kw.eq_ignore_ascii_case("from") => Some(db),
+                    _ => None,
+                };
+                self.show_tables(db)
+            }
+            // `SHOW SNAPSHOTS` lists every snapshot directory
+            // (`physical_show_list_snapshots_impl.cpp`): name, scope,
+            // creation time, commit ts and size.
+            Some("snapshots") => Ok(QueryResult::values(
+                vec![
+                    "name".to_string(),
+                    "scope".to_string(),
+                    "time".to_string(),
+                    "commit".to_string(),
+                    "size".to_string(),
+                ],
+                text_rows(
+                    self.snapshot_briefs()?
+                        .into_iter()
+                        .map(|b| {
+                            vec![
+                                b.name,
+                                b.scope,
+                                b.create_time,
+                                b.commit_ts.to_string(),
+                                crate::snapshot::SnapshotBrief::format_size(b.size),
+                            ]
+                        })
+                        .collect(),
+                ),
+            )),
+            // `SHOW SNAPSHOT <name>` describes one
+            // (`physical_show_snapshot_impl.cpp`).
+            Some("snapshot") => {
+                let name = words.next().unwrap_or_default();
+                let brief = self
+                    .snapshot_briefs()?
+                    .into_iter()
+                    .find(|b| b.name == name)
+                    .ok_or_else(|| Error::Unknown(format!("can't find snapshot: {name}")))?;
+                Ok(QueryResult::values(
+                    vec!["name".to_string(), "value".to_string()],
+                    text_rows(vec![
+                        vec!["snapshot_name".to_string(), brief.name],
+                        vec!["snapshot_scope".to_string(), brief.scope],
+                        vec!["create_time".to_string(), brief.create_time],
+                        vec!["commit_timestamp".to_string(), brief.commit_ts.to_string()],
+                        vec![
+                            "snapshot_size".to_string(),
+                            crate::snapshot::SnapshotBrief::format_size(brief.size),
+                        ],
+                    ]),
+                ))
+            }
+            _ => Ok(QueryResult::values(vec![], Vec::new())),
+        }
+    }
+
+    /// `Statement::Explain`; split out of `execute_stmt_inner`.
+    async fn stmt_explain(&self, stmt: &Statement) -> Result<QueryResult> {
+        let Statement::Explain { kind, inner } = stmt else {
+            unreachable!("stmt_explain is only called for Explain");
+        };
+        let logical = matches!(
+            kind,
+            parser::ExplainKind::Logical | parser::ExplainKind::UnOpt | parser::ExplainKind::Opt
+        );
+        // `EXPLAIN AST` prints the parsed statement, so it has no plan
+        // to build (and must not bind the relation).
+        let text = if matches!(kind, parser::ExplainKind::Ast) {
+            Some(vec![format!("{inner:?}")])
+        } else {
+            match inner.as_ref() {
+                Statement::Select {
+                    from: Some(first),
+                    cross_tables,
+                    items,
+                    join,
+                    where_pred,
+                    group_by,
+                    having,
+                    order_by,
+                    limit,
+                    offset,
+                    distinct,
+                    ..
+                } if !cross_tables.is_empty() => {
+                    let tables = std::iter::once(first)
+                        .chain(cross_tables)
+                        .map(|name| Ok((name.clone(), self.table_schema(name)?)))
+                        .collect::<Result<Vec<_>>>()?;
+                    let plan = planner::plan_select(
+                        items,
+                        &tables,
+                        join.as_ref(),
+                        where_pred.as_ref(),
+                        group_by,
+                        having.as_deref(),
+                        order_by,
+                        *limit,
+                        *offset,
+                        *distinct,
+                    )?;
+                    let plan =
+                        if matches!(kind, parser::ExplainKind::UnOpt | parser::ExplainKind::Raw) {
+                            plan
+                        } else {
+                            planner::optimize::Optimizer::with_default_rules().optimize(plan)?
+                        };
+                    Some(format!("{plan:#?}").lines().map(str::to_owned).collect())
+                }
+                Statement::Select {
+                    items,
+                    from: Some(t),
+                    join: Some(j),
+                    where_pred,
+                    search,
+                    ..
+                } if logical && search.is_none() => Some(crate::explain::explain_logical_join(
+                    items,
+                    t,
+                    &j.table,
+                    j,
+                    where_pred.as_ref(),
+                )),
+                Statement::Select {
+                    items,
+                    from: Some(t),
+                    join,
+                    group_by,
+                    search,
+                    ..
+                } if logical
+                    && join.is_none()
+                    && search.is_none()
+                    && crate::explain::has_aggregate(items) =>
+                {
+                    crate::explain::explain_logical_agg(items, t, group_by)
+                }
+                Statement::Select {
+                    items,
+                    from: Some(t),
+                    join,
+                    group_by,
+                    where_pred,
+                    search,
+                    ..
+                } if !logical
+                    && join.is_none()
+                    && search.is_none()
+                    && group_by.is_empty()
+                    && crate::explain::is_count_star_only(items) =>
+                {
+                    Some(crate::explain::explain_count_star(
+                        t,
+                        where_pred.as_ref(),
+                        self.multi_segment(t),
+                    ))
+                }
+                Statement::Select {
+                    items,
+                    from: Some(t),
+                    join,
+                    group_by,
+                    order_by,
+                    search,
+                    ..
+                } if join.is_none()
+                    && search.is_none()
+                    && crate::explain::is_distinct_agg_plan(items, group_by) =>
+                {
+                    Some(crate::explain::explain_distinct_agg(
+                        &crate::explain::DistinctAggPlan {
+                            items,
+                            table: t,
+                            group_by,
+                            order_by,
+                        },
+                    ))
+                }
+                Statement::Select {
+                    items,
+                    from: Some(t),
+                    join,
+                    group_by,
+                    having,
+                    order_by,
+                    search,
+                    ..
+                } if join.is_none()
+                    && search.is_none()
+                    && crate::explain::has_aggregate(items)
+                    && !group_by.is_empty()
+                    // A `DISTINCT` aggregate keeps the two stacked
+                    // aggregates (`MERGE HASH AGGREGATE` over `HASH
+                    // AGGREGATE`), which `explain_distinct_agg` prints.
+                    && !crate::explain::has_distinct_aggregate(items) =>
+                {
+                    Some(crate::explain::explain_group_agg(
+                        &crate::explain::HashAggPlan {
+                            items,
+                            table: t,
+                            group_by,
+                            having: having.as_deref(),
+                            order_by,
+                        },
+                    ))
+                }
+                Statement::Select {
+                    items,
+                    from: Some(t),
+                    join,
+                    group_by,
+                    having,
+                    order_by,
+                    search,
+                    ..
+                } if join.is_none()
+                    && search.is_none()
+                    && crate::explain::has_aggregate(items)
+                    && crate::explain::aggregates_renderable(items) =>
+                {
+                    Some(crate::explain::explain_hash_agg(
+                        &crate::explain::HashAggPlan {
+                            items,
+                            table: t,
+                            group_by,
+                            having: having.as_deref(),
+                            order_by,
+                        },
+                    ))
+                }
+                Statement::Select {
+                    items,
+                    from: Some(t),
+                    join,
+                    search: Some(s),
+                    where_pred,
+                    limit,
+                    offset,
+                    ..
+                } if join.is_none() => {
+                    let meta = self.table_meta(t)?;
+                    let indexed = self.indexed_columns(t)?;
+                    let plan = crate::explain_search::SearchPlan {
+                        items,
+                        table: t,
+                        search: s,
+                        limit: *limit,
+                        offset: *offset,
+                        where_pred: where_pred.as_ref(),
+                        schema: &meta.columns,
+                        types: &meta.types,
+                        indexed: &indexed,
+                        multi: self.multi_segment(t),
+                    };
+                    if matches!(kind, parser::ExplainKind::Fragment) {
+                        crate::explain_search::fragment_lines(&plan)
+                    } else {
+                        crate::explain_search::explain_search(&plan)
+                    }
+                }
+                Statement::Select {
+                    items,
+                    from: Some(t),
+                    join,
+                    where_pred,
+                    group_by,
+                    order_by,
+                    distinct,
+                    search,
+                    limit,
+                    ..
+                } if join.is_none()
+                    && group_by.is_empty()
+                    && !crate::explain::has_aggregate(items)
+                    && search.is_none() =>
+                {
+                    let meta = self.table_meta(t)?;
+                    let schema = &meta.columns;
+                    // Try to push the filter into an index scan first.
+                    let index_plan = match where_pred.as_ref() {
+                        Some(w) if !logical && !*distinct => {
+                            let indexed = self.indexed_columns(t)?;
+                            let index_names = self.index_name_pairs(t)?;
+                            let sparsegram = self.sparsegram_index_params(t)?;
+                            crate::explain::explain_index_scan(&crate::explain::IndexScanPlan {
+                                items,
+                                table: t,
+                                where_pred: w,
+                                order_by,
+                                limit: *limit,
+                                schema,
+                                types: &meta.types,
+                                indexed: &indexed,
+                                index_names: &index_names,
+                                sparsegram: &sparsegram,
+                            })
+                        }
+                        _ => None,
+                    };
+                    Some(index_plan.unwrap_or_else(|| {
+                        crate::explain::explain_select(&crate::explain::SelectPlan {
+                            items,
+                            table: t,
+                            where_pred: where_pred.as_ref(),
+                            order_by,
+                            distinct: *distinct,
+                            schema,
+                            logical,
+                            limit: *limit,
+                        })
+                    }))
+                }
+                Statement::Delete { table, where_pred } if logical => Some(
+                    crate::explain::explain_logical_delete(table, where_pred.as_ref()),
+                ),
+                Statement::CreateTable { name, columns, .. } => {
+                    let (db, tbl) = match name.split_once('.') {
+                        Some((d, t)) => (d.to_string(), t.to_string()),
+                        None => ("default_db".to_string(), name.clone()),
+                    };
+                    let cols: Vec<(String, String, Option<String>)> = columns
+                        .iter()
+                        .map(|c| {
+                            (
+                                c.name.clone(),
+                                describe_type(&c.type_text),
+                                c.default.as_ref().map(|l| l.to_slt_string()),
+                            )
+                        })
+                        .collect();
+                    Some(crate::explain::explain_create_table(&db, &tbl, &cols))
+                }
+                _ => None,
+            }
+        };
+        // The reference names the single output column after the
+        // plan kind (PhysicalExplain::Init,
+        // physical_explain_impl.cpp:57-90); a client reads it from the
+        // RowDescription, and PG rejects a DataRow whose field count
+        // does not match it.
+        let column = match kind {
+            parser::ExplainKind::Ast => "Abstract Syntax Tree",
+            parser::ExplainKind::UnOpt | parser::ExplainKind::Raw => "Unoptimized Logical Plan",
+            parser::ExplainKind::Opt | parser::ExplainKind::Logical => "Optimized Logical Plan",
+            parser::ExplainKind::Fragment => "Fragment",
+            parser::ExplainKind::Pipeline | parser::ExplainKind::Analyze => "Pipeline",
+            parser::ExplainKind::Physical => "Physical Plan",
+        };
+        match text {
+            Some(mut lines) => {
+                if matches!(kind, parser::ExplainKind::Fragment) {
+                    lines = fragment_text(lines);
+                }
+                Ok(QueryResult::values(
+                    vec![column.to_string()],
+                    lines.into_iter().map(|l| vec![Value::Str(l)]).collect(),
+                ))
+            }
+            None => {
+                if let Statement::Select { from: Some(t), .. } = inner.as_ref() {
+                    self.table_schema(t)?;
+                }
+                Ok(QueryResult::values(vec![column.to_string()], Vec::new()))
             }
         }
+    }
+
+    /// `Statement::Copy`; split out of `execute_stmt_inner`.
+    async fn stmt_copy(&self, stmt: &Statement) -> Result<QueryResult> {
+        let Statement::Copy {
+            table,
+            from,
+            path,
+            opts,
+        } = stmt
+        else {
+            unreachable!("stmt_copy is only called for Copy");
+        };
+        if *from {
+            let r = self.copy_from(table, path, opts).await;
+            if r.is_ok() {
+                self.bump_writes(table);
+                // `NewTxn::Import` populates every index of the table
+                // inside the import transaction (`PopulateIndex` per
+                // segment), which the import's own bottom now does
+                // (`Engine::populate_import_indexes`), so the chunks
+                // exist as soon as the statement returns - that is how a
+                // 100-row import gets a full-text and a secondary chunk
+                // without any dump ever running.
+            }
+            r
+        } else {
+            self.copy_to(table, path, opts).await
+        }
+    }
+
+    /// `Statement::CreateIndex`; split out of `execute_stmt_inner`.
+    async fn stmt_create_index(&self, stmt: &Statement) -> Result<QueryResult> {
+        let Statement::CreateIndex {
+            name,
+            table,
+            column,
+            index_type,
+            opts,
+            if_not_exists,
+        } = stmt
+        else {
+            unreachable!("stmt_create_index is only called for CreateIndex");
+        };
+        // A functional target (`lower(name)`) is the reference's
+        // `kSecondaryFunctional` (`parser.y:586`): the expression is the
+        // index's column in the catalog and its argument is the column
+        // the rows come from (`logical_planner_impl.cpp:939-985`). The
+        // key domain is the function's return type.
+        let functional = functional_parts(column);
+        let (validate_column, effective_type, returns) = match &functional {
+            Some((func, base)) => {
+                let base_type = self
+                    .table_schema(table)?
+                    .iter()
+                    .position(|c| c == base)
+                    .and_then(|i| self.column_types(table).ok()?.get(i).cloned())
+                    .ok_or_else(|| Error::Invalid(format!("unknown column '{base}'")))?;
+                let returns = functional_return_type(func, &base_type).ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "unsupported function '{func}' for a secondary functional index"
+                    ))
+                })?;
+                (
+                    base.clone(),
+                    "SECONDARYFUNCTIONAL",
+                    Some(returns.to_string()),
+                )
+            }
+            None => (column.clone(), index_type.as_str(), None),
+        };
+        self.validate_index(table, &validate_column, effective_type, opts)?;
+        let existing = self.storage.catalog.find_index_for_table(table, name)?;
+        if let Some(existing_column) = existing {
+            if !*if_not_exists {
+                return Err(Error::Invalid(format!("index '{name}' already exists")));
+            }
+            // `IF NOT EXISTS` on an index that is already there is a
+            // no-op: the record stands and nothing is materialised again.
+            // Falling through re-created the record (a second
+            // `idx_vec` under the same name answered every later
+            // `SHOW INDEX` with an arbitrary one of them) and rebuilt
+            // the index over every row, so a client that sets its
+            // schema up on each connection - rgrep's `ensureSchema` -
+            // paid a full build per open, and the duplicate records
+            // multiplied it on the next one.
+            return Ok(QueryResult::CreatedIndex {
+                name: name.clone(),
+                table: table.clone(),
+                column: existing_column,
+            });
+        }
+        // The command carries the bare table name; `table` is
+        // qualified (`default_db.wdldl`).
+        let table_name = table.rsplit('.').next().unwrap_or(table).to_string();
+        let table_key = self.table_catalog_key(table)?;
+        let mut index_opts = opts.clone();
+        if let Some((func, base)) = &functional {
+            // `IndexSecondaryFunctional`'s record carries the function
+            // info and the return type next to the cardinality
+            // (`index_secondary_functional_impl.cpp:67-77`).
+            index_opts.push(("FUNC".to_string(), func.clone()));
+            index_opts.push(("FUNC_COLUMN".to_string(), base.clone()));
+            index_opts.push((
+                "FUNC_RETURN".to_string(),
+                returns.clone().unwrap_or_default(),
+            ));
+        }
+        // The catalog record stores the `WITH (...)` text as written,
+        // and the C++ engine reads `lsg_config` back with
+        // `LSGConfig::FromString`, which only knows the spelling it
+        // writes itself (`sample_raito`). Accepting `sample_ratio` in SQL
+        // but persisting it verbatim made such a directory abort the C++
+        // engine (`Invalid index parameter type: sample_ratio`), so the
+        // value is normalised to `LSGConfig::ToString` before it is
+        // stored. `LsgConfig::parse` takes both spellings.
+        if let Some(pos) = index_opts
+            .iter()
+            .position(|(k, _)| k.eq_ignore_ascii_case("lsg_config"))
+        {
+            if let Some(config) = index::lsg::LsgConfig::parse(&index_opts[pos].1) {
+                index_opts[pos].1 = config.to_string();
+            }
+        }
+        let created_meta = self
+            .ddl_commit_typed_opts(
+                TxnOp::CreateIndex {
+                    table: table.clone(),
+                    index: name.clone(),
+                    columns: vec![column.clone()],
+                },
+                || {
+                    self.storage.catalog.create_index_typed(
+                        name,
+                        table,
+                        column,
+                        effective_type,
+                        &index_opts,
+                    )
+                },
+                |batch| {
+                    let (db, _) = split_table_name(table);
+                    crate::wal_bridge::create_index_command_from_batch(
+                        batch,
+                        &db,
+                        &table_name,
+                        &table_key,
+                        name,
+                    )
+                },
+                false,
+            )
+            .await?;
+        // The index's catalog id, which is its identity in every
+        // in-memory registry (the reference keys `MemIndex` by
+        // `(index_id, segment)`); a column may carry several indexes.
+        let created_index_id = Some(created_meta.id);
+        // The next query reads the new record's analyzer back from the
+        // catalog, as a restart reads it: a record declared without one
+        // names `standard` there.
+        self.reload_analyzers(table);
+        // A functional index is materialised from its base column; the
+        // expression itself is not a column of the table.
+        let has_rows = self
+            .storage
+            .catalog
+            .with_cached_table(table, |meta| {
+                let target = match &functional {
+                    Some((_, base)) => base.as_str(),
+                    None => column.as_str(),
+                };
+                meta.columns.iter().any(|c| c == target)
+            })?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        if let (Some((func, base)), true) = (&functional, has_rows) {
+            self.register_functional_index(
+                table,
+                column,
+                base,
+                func,
+                returns.as_deref().unwrap_or_default(),
+            );
+        }
+        if is_secondary_kind(effective_type) && has_rows {
+            // The build measures the row id its scan stops at and
+            // registers the tail the write hook feeds. A writer's
+            // commit runs its hook and its block append inside this
+            // gate, so a row that reached neither the scan nor the
+            // hook exists only if it was allocated before the
+            // measurement, appended after the scan and hooked while
+            // no index was registered yet - the gate excludes exactly
+            // that window (`create_index_covers_rows_committed_while
+            // _it_builds`). The compaction path already builds under
+            // the gate it holds (`populate_secondary_indexes`).
+            let gate = self.batch_gate(table);
+            let _held = gate.lock().await;
+            // Only the record this statement created: a column may
+            // already carry another secondary index, and rebuilding that
+            // one would scan the rows again, append a second chunk set
+            // and leave its rows covered twice.
+            match created_index_id {
+                Some(id) => self.build_index_of(table, column, id)?,
+                None => self.build_index(table, column)?,
+            }
+        }
+        // C++ `IndexBuilder`: a full-text or HNSW index is materialised
+        // by `CREATE INDEX`, not by the first query. Building lazily
+        // moved the cost into the first query and produced an index that
+        // did not exist on disk until somebody searched.
+        if has_rows && index_type.eq_ignore_ascii_case("FULLTEXT") {
+            // Built with the analyzer of the record just created, taken
+            // from the record rather than from the table's analyzer
+            // maps: a fill of those can fail or overlap another DDL,
+            // and the index would then hold another analyzer's
+            // postings. The name as the catalog stores it, so a
+            // restart builds the index the same way: trimmed of spaces
+            // and quotes, and `standard` for a record declared without.
+            let analyzer = created_meta
+                .options
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case("ANALYZER"))
+                .map_or("standard", |(_, value)| {
+                    value.trim().trim_matches(|c| c == '\'' || c == '"')
+                });
+            if let Some(index_id) = created_index_id {
+                self.text_index_for_id(
+                    table,
+                    index_id,
+                    column,
+                    TextTokenizer::from_analyzer_name(analyzer),
+                )
+                .await?;
+            }
+        }
+        if index_type.eq_ignore_ascii_case("HNSW") {
+            // Clear the "already looked for an HNSW index" probe before
+            // building. It is a one-shot flag (`hnsw_probed`): a table
+            // that saw an insert before it had any HNSW index kept it
+            // set with an empty `hnsw_mem`, and every later insert then
+            // took the `!hnsw_mem.is_empty()` branch and skipped the
+            // tail - the new index silently missed every row written
+            // after it was created. Resetting it also makes
+            // `hnsw_mem_segments` materialise the segment here.
+            {
+                let key = self.table_key(table);
+                let mut tables = self.tables.lock().unwrap();
+                let entry = tables.entry(key).or_default();
+                entry.hnsw_topup = true;
+                if let Some(index_id) = created_index_id {
+                    entry.hnsw_mem.retain(|(id, _), _| *id != index_id);
+                }
+            }
+            if has_rows {
+                // Build **this** record's graph, not every HNSW graph
+                // on the column (the reference keeps one `MemIndex`
+                // per index id).
+                match created_index_id {
+                    Some(id) => self.build_hnsw_index_of(table, column, Some(id)).await?,
+                    None => self.build_hnsw_index(table, column).await?,
+                }
+            }
+        }
+        // spann is materialised by `CREATE INDEX` (`docs/SPANN_DESIGN.md`
+        // D3/D4), but **not** by building a tree here: a chunk holds one
+        // segment's tree, so the publish below is the only build (§6.4).
+        // The rows are already in the column's blocks; publishing walks
+        // each segment's blocks once, quantizes as it goes and streams
+        // `chunk_{n}.idx` out. Building the whole table's tree first cost
+        // O(table) heap and O(table) work for a tree the publish replaced
+        // before any query could use it (2M x 1536d: 16 min and 496 MB
+        // thrown away, plus a 12.3 GB scratch of the whole column).
+        // Rows written afterwards go to the mem index and are candidates
+        // for every query (§9.2); rows the chunks do not cover yet are
+        // answered by the exact scan (§9.7).
+        if effective_type.eq_ignore_ascii_case("SPANN") && has_rows && created_index_id.is_some() {
+            // §18's open question resolved as *degrade*: below
+            // `min_rows` (1024 by default) no tree is built. A k-means
+            // over a few hundred rows costs more than the one-pass
+            // exact scan it would accelerate, and the catalog entry
+            // still makes the column's intent explicit (`SHOW INDEX`
+            // reports `spann_degraded = flat`). A later dump over a
+            // table that has grown builds it.
+            let options = crate::spann_mem::options_from(opts)?;
+            let rows = self.row_count(table)? + self.buffered_row_count(table);
+            if rows >= options.min_rows {
+                // A failed publish leaves the rows uncovered: queries
+                // fall back to the exact scan, so the statement that
+                // created the index has nothing to undo.
+                let _ = self.dump_index_transaction(table, name).await;
+            }
+        }
+        // A multi-vector index is materialised when it is created, so
+        // queries only read segment files; later inserts go to the
+        // memory tail and `flush()` dumps it.
+        if index_type.eq_ignore_ascii_case("EMVB")
+            || index_type.eq_ignore_ascii_case("PLAID")
+            || index_type.eq_ignore_ascii_case("SMVE")
+        {
+            let dims = self
+                .storage
+                .catalog
+                .with_cached_table(table, |meta| {
+                    meta.columns
+                        .iter()
+                        .position(|c| c == column)
+                        .and_then(|i| meta.types.get(i))
+                        .and_then(|ty| type_dim(ty))
+                })
+                .ok()
+                .flatten()
+                .flatten();
+            if let (Some(dims), Some(index_id)) = (dims, created_index_id) {
+                // The memory index belongs to **this** catalog record:
+                // a second index on the same column (`USING SMVE` after
+                // `USING PLAID`) is a second `MemIndex` in the
+                // reference, so it is built under its own id and the
+                // first one keeps its tail and chunks.
+                let _ = self
+                    .multivector_index_by_id(table, column, index_id, dims)
+                    .await;
+            }
+        }
+        // The sparse BMP index is materialised the same way.
+        if index_type.eq_ignore_ascii_case("BMP") {
+            let width = self
+                .storage
+                .catalog
+                .with_cached_table(table, |meta| {
+                    meta.columns
+                        .iter()
+                        .position(|c| c == column)
+                        .and_then(|i| meta.types.get(i))
+                        .map(|ty| sparse_idx_width(ty))
+                })
+                .ok()
+                .flatten()
+                .flatten();
+            if let (Some(width), Some(index_id)) = (width, created_index_id) {
+                let _ = self.sparse_index_by_id(table, column, index_id, width);
+            }
+        }
+        // An IVF index materialises its **first** chunk here, exactly as
+        // HNSW and full-text fill their memory index here: the rows the
+        // table already holds become one whole-segment chunk, and every
+        // later dump only serialises the rows written since
+        // (`write_ivf_tail`). Without this a dump had to re-read the
+        // whole segment to find its rows, because nothing else had
+        // written the first chunk.
+        if index_type.eq_ignore_ascii_case("IVF") {
+            if let Some(index_id) = created_index_id {
+                let tkey = self.table_key(table);
+                self.tables
+                    .lock()
+                    .unwrap()
+                    .entry(tkey)
+                    .or_default()
+                    .ivf_mem
+                    .entry(index_id)
+                    .or_default();
+            }
+            if has_rows {
+                let _ = self.write_ivf_index(table, name).await;
+            }
+        }
+        // `PrepareCommitCreateIndex` -> `PopulateIndex` over every
+        // segment the table already has: the first chunk of a
+        // `CREATE INDEX` on a populated table is built and published
+        // **inside the create-index transaction**, so its record carries
+        // that transaction's ts and the later explicit `DumpMemIndex`
+        // has nothing left to seal. The index is built above; this
+        // publishes what it produced, stamped with the DDL's ts (read
+        // back from the index's own record, whose key names it).
+        if !self
+            .block_segment_row_counts(&self.table_key(table))
+            .is_empty()
+        {
+            if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(table) {
+                let record = catalog::layout::index_record(
+                    self.storage.catalog.store().as_ref(),
+                    &self.database_id_of(table).to_string(),
+                    &meta.id.to_string(),
+                    name,
+                );
+                if let Ok(Some((_, create_ts))) = record {
+                    self.publish_index_chunks(table, meta.id, (name.as_str(), create_ts))
+                        .await?;
+                }
+            }
+        }
+        Ok(QueryResult::CreatedIndex {
+            name: name.clone(),
+            table: table.clone(),
+            column: column.clone(),
+        })
+    }
+
+    /// `Statement::Delete`; split out of `execute_stmt_inner`.
+    async fn stmt_delete(&self, stmt: &Statement) -> Result<QueryResult> {
+        let Statement::Delete { table, where_pred } = stmt else {
+            unreachable!("stmt_delete is only called for Delete");
+        };
+        // A WHERE clause must be a predicate: `DELETE FROM t WHERE c1` on
+        // a non-boolean column is rejected by the reference.
+        if let Some(p) = where_pred.as_ref() {
+            self.validate_where_predicate(table, p)?;
+        }
+        // A subquery in the filter is evaluated once, before the scan.
+        let where_pred = match where_pred {
+            Some(p) => Some(self.resolve_subquery_pred(p, &HashMap::new(), &[]).await?),
+            None => None,
+        };
+        let schema = self.table_schema(table)?;
+        let pred = match &where_pred {
+            Some(p) => Some(planner::predicate_expr(p, &schema)?),
+            None => None,
+        };
+        let mut to_del = Vec::new();
+        for (seq, row) in self.rows_for_predicate(table, where_pred.as_ref()).await? {
+            let matches = match &pred {
+                Some(e) => e.eval_predicate(&row),
+                None => true,
+            };
+            if matches {
+                to_del.push(seq);
+            }
+        }
+        if !to_del.is_empty() {
+            let t = self.txn.begin();
+            let ts = self.commit_with_deletes(table, &to_del, &[], t).await?;
+            // An earlier bottom half may still hold the visibility clock
+            // below this delete. Acknowledge it only once a new reader
+            // can see its tombstones, after releasing the bottom gate.
+            self.txn.wait_visible(ts).await;
+        }
+        Ok(QueryResult::Deleted {
+            count: to_del.len(),
+        })
+    }
+
+    /// `Statement::Update`; split out of `execute_stmt_inner`.
+    async fn stmt_update(&self, stmt: &Statement) -> Result<QueryResult> {
+        let Statement::Update {
+            table,
+            assignments,
+            where_pred,
+        } = stmt
+        else {
+            unreachable!("stmt_update is only called for Update");
+        };
+        // The reference requires a filter on UPDATE, and it has to be a
+        // predicate (`WHERE c1` on a non-boolean column is rejected).
+        if where_pred.is_none() {
+            return Err(Error::Invalid(
+                "syntax: UPDATE requires a WHERE clause".into(),
+            ));
+        }
+        if let Some(p) = where_pred.as_ref() {
+            self.validate_where_predicate(table, p)?;
+        }
+        let where_pred = match where_pred {
+            Some(p) => Some(self.resolve_subquery_pred(p, &HashMap::new(), &[]).await?),
+            None => None,
+        };
+        let schema = self.table_schema(table)?;
+        let types = self.column_types(table)?;
+        let not_nulls = self
+            .storage
+            .catalog
+            .get_table_by_name(table)?
+            .map(|m| m.not_nulls)
+            .unwrap_or_default();
+        let mut asg = Vec::new();
+        for (c, e) in assignments {
+            let idx = planner::resolve_column(&schema, c)?;
+            // A boolean column only takes true/false, not 1/0.
+            let ty = types
+                .get(idx)
+                .map(|t| t.to_ascii_uppercase())
+                .unwrap_or_default();
+            if ty.starts_with("BOOLEAN") || ty.starts_with("BOOL") {
+                if let parser::ExprAst::Literal(l) = e {
+                    use parser::Literal as L;
+                    if matches!(l, L::Int(_) | L::Float(_)) {
+                        return Err(Error::Invalid(
+                            "parser: Boolean type should be true or false".into(),
+                        ));
+                    }
+                }
+            }
+            // An array value cannot be stored in a scalar column. A
+            // numeric vector literal is an array the same way a textual
+            // one is: both only fit a structured column.
+            if matches!(
+                e,
+                parser::ExprAst::Literal(parser::Literal::Array(_) | parser::Literal::Vector(_))
+            ) {
+                let structured = ty.starts_with("ARRAY")
+                    || ty.starts_with("VECTOR")
+                    || ty.starts_with("EMBEDDING")
+                    || ty.starts_with("TENSOR")
+                    || ty.starts_with("MULTIVECTOR")
+                    || ty.starts_with("SPARSE")
+                    || ty.starts_with("JSON")
+                    || ty.starts_with("VARCHAR")
+                    || ty.starts_with("TEXT");
+                if !structured {
+                    return Err(Error::Invalid(format!(
+                        "not supported type conversion: an array value cannot be stored in column '{c}'"
+                    )));
+                }
+            }
+            if not_nulls.get(idx).copied().unwrap_or(false)
+                && matches!(e, parser::ExprAst::Literal(parser::Literal::Null))
+            {
+                return Err(Error::Invalid(format!(
+                    "null value in NOT NULL column '{c}'"
+                )));
+            }
+            asg.push((idx, planner::compile_expr(e, &schema)?));
+        }
+        let pred = match &where_pred {
+            Some(p) => Some(planner::predicate_expr(p, &schema)?),
+            None => None,
+        };
+        let mut to_del = Vec::new();
+        let mut new_rows = Vec::new();
+        for (seq, row) in self.rows_for_predicate(table, where_pred.as_ref()).await? {
+            let matches = match &pred {
+                Some(e) => e.eval_predicate(&row),
+                None => true,
+            };
+            if matches {
+                let mut nr = row.clone();
+                for (idx, expr) in &asg {
+                    if *idx < nr.len() {
+                        nr[*idx] = expr.eval(&row);
+                    }
+                }
+                to_del.push(seq);
+                new_rows.push(nr);
+            }
+        }
+        if !to_del.is_empty() {
+            // The reference deletes the old row and appends the
+            // rewritten one, so an updated row moves to the end and
+            // gets a fresh ROW_ID (`test_update` asserts that order).
+            // The id itself is allocated inside the commit
+            // (`SubmitForAllocation` runs between the conflict check and
+            // the WAL entry), so `base` only exists in `prepare`.
+            let t = self.txn.begin();
+            // The rewritten rows are handed to the block writer
+            // (`AppendInBlock`), not staged as `row:` keys: an UPDATE is
+            // the reference's delete-plus-append, and the appended rows
+            // live in the block like any other.
+            // The reference emits one frame holding the delete and then
+            // the append, both typed (`NewTxn::Update` -> `DeleteRows`
+            // then `Append`). The port's `build_commands` would order
+            // them the other way round and encode the rewritten rows as
+            // text, so both commands are supplied here.
+            let literals: Vec<Vec<Literal>> = new_rows
+                .iter()
+                .map(|r| r.iter().map(|v| value_to_literal(v.clone())).collect())
+                .collect();
+            let delete_ids = to_del.clone();
+            let types = types.clone();
+            let block = typed_append_block(&literals, &types);
+            let table_name = table.to_string();
+            let table_ident = self.table_ident(table)?;
+            let allocation = self
+                .commit_rewritten_rows(table, &to_del, &new_rows, t, move |txn, range| {
+                    if let Some((_, table_id, _)) = table_ident {
+                        // A row the WAL encoder cannot express keeps
+                        // its `DeleteV2` only: the new cells reach the
+                        // block buffer, and no row record is kept.
+                        if let Some(block) = block {
+                            // Both ranges: a rewrite that crosses a
+                            // segment seam gets the next segment's ids
+                            // for its tail, and the frame says so
+                            // (`WalCmdAppendV2::row_ranges_`).
+                            txn.set_typed_commands(vec![
+                                self.delete_command(&table_name, &table_id, &delete_ids),
+                                self.append_command(&table_name, &table_id, range.ranges(), block),
+                            ]);
+                        }
+                    }
+                    Ok(())
+                })
+                .await?;
+            // A table with no index has nothing to feed: rendering every
+            // cell to text for the hooks cost a `format!` per cell on
+            // every rewritten row.
+            if self.has_index_declaration(table) || self.any_in_memory_index() {
+                let schema = self.table_schema(table).unwrap_or_default();
+                // `PrepareCommitUpdate` commits delete + append, so every
+                // index kind takes the rewritten rows - the secondary tail
+                // included (`AppendIndex` dispatches over them all). Nothing
+                // removes a posting: a delete is a mark in the block's
+                // `version`, and a reader drops the slot
+                // (`BlockCursor::rows` / `row`), which is the reference's
+                // `CheckSegmentRowsVisible`.
+                if self.table_has_memory_index(table) || self.has_index_declaration(table) {
+                    // The same **one-builder-per-table** gate an insert
+                    // takes (`Engine::apply_index_batch`): an UPDATE is a
+                    // delete plus an append, so its index work must not
+                    // run beside another write's on the same table - the
+                    // two would interleave their hunks and could both
+                    // build the same index.
+                    let gate = {
+                        let mut gates = self.context.index_builder_gates.lock().unwrap();
+                        std::sync::Arc::clone(gates.entry(self.table_key(table)).or_default())
+                    };
+                    let _turn = gate.lock().await;
+                    let mut row_texts: Vec<(usize, Vec<String>)> =
+                        Vec::with_capacity(new_rows.len());
+                    for (k, nr) in new_rows.iter().enumerate() {
+                        let seq = allocation.seq_at(k);
+                        self.update_indexes_on_insert_text(table, seq, nr, &schema)?;
+                        let texts: Vec<String> = nr.iter().map(|v| v.to_slt_string()).collect();
+                        row_texts.push((seq, texts));
+                    }
+                    let batch: Vec<(usize, &[String])> = row_texts
+                        .iter()
+                        .map(|(seq, cells)| (*seq, cells.as_slice()))
+                        .collect();
+                    self.update_text_indexes_batch_async(table, &batch, &schema, None)
+                        .await;
+                    for (seq, texts) in &row_texts {
+                        self.update_vector_caches(table, *seq, texts).await;
+                    }
+                }
+            }
+        }
+        Ok(QueryResult::Updated {
+            count: to_del.len(),
+        })
+    }
+
+    /// `Statement::Select`; split out of `execute_stmt_inner`.
+    async fn stmt_select(&self, stmt: &Statement) -> Result<QueryResult> {
+        // The rows stay `Value`s: rendering every cell to text here only
+        // for the protocol layer to parse it back was ~40% of a scan's
+        // server time (`docs/SELECT_CHAIN.md`).
+        //
+        // The scan itself is a blocking unit (it waits on the scan
+        // gate and drives the block fan-out), so the statement task
+        // hands it to the blocking pool rather than occupying a runtime
+        // worker - a worker that ran it would stop polling every other
+        // task, including this scan's own fan-out, for the whole query.
+        //
+        // `run_select` waits for the gate with an `await` before it
+        // reaches that point, so the pool thread only ever carries the
+        // actual scan.
+        //
+        // **Boxed**: the SELECT chain is the largest future in the
+        // engine (a 600-line recursive plan walk plus the operator
+        // chain). Inlined into `execute`, it becomes part of the
+        // generated front end's dispatch state machine - a ~1500-line
+        // match that already earns the 8 MiB worker stack - and the
+        // combination overflowed it. A box keeps the dispatch frame at
+        // one pointer.
+        let (columns, rows) = Box::pin(self.run_select(stmt)).await?;
+        Ok(QueryResult::Rows { columns, rows })
     }
 
     /// Runs an optimized plan.
