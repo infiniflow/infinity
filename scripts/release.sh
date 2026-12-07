@@ -43,7 +43,12 @@
 # - DOCKERHUB_TOKEN (the hub.docker.com token shall be granted the read/write/delete permission)
 # - PYPI_API_TOKEN (the pypi api token)
 # - cargo, and the toolchain `rust_engine/rust-toolchain.toml` pins
-# - dpkg-deb and rpmbuild (Linux), only for the packages of this host's arch
+# - both dpkg-deb and rpmbuild on Linux: every run produces .deb and .rpm, so a
+#   host without one fails rather than publishing half a release
+#
+# The binary is built on this host, so the glibc it requires is this host's
+# glibc. The documented floor is glibc 2.39 (Ubuntu 24.04); building on a newer
+# host raises the floor and packaging warns when it does.
 #
 # Required CLI argument:
 # - RELEASE_TAG
@@ -255,13 +260,13 @@ function detect_host() {
 #
 # Result, measured on this tree: 57 MB -> 58 MB and no `libstdc++.so.6` in
 # `ldd`. The version requirement the package declares shrinks to glibc alone.
-# The static C++ runtime that matches the compiler actually linking.
 #
+# The archive is looked up rather than hard-coded:
 # `gcc -print-file-name=libstdc++.a` is the toolchain's own answer and is
-# preferred: a `find` over /usr/lib* can return a different GCC major version
-# than the one compiling, and linking another ABI's symbols is worse than a
-# dynamic dependency. The `find` is the fallback for a host whose driver does
-# not know the name.
+# preferred, because a `find` over /usr/lib* can return a different GCC major
+# version than the one compiling - and linking another ABI's symbols is worse
+# than a dynamic dependency. The `find` is the fallback for a host whose driver
+# does not know the name.
 #
 # `|| true` is load-bearing under `set -o pipefail`: `head -1` closes the pipe,
 # `find` dies of SIGPIPE with 141, and the pipeline status becomes that 141 -
@@ -406,19 +411,17 @@ function stage_dev() {
     # `-l`: that is what makes the link static regardless of what else is on the
     # consumer's search path.
     #
-    # The C++ runtime is pulled in the same way. RocksDB's objects need
-    # `std::__cxx11::basic_string`, and `-lstdc++` would resolve that to the
-    # consumer's shared copy - the very dependency these packages exist to
-    # avoid. `-static-libstdc++` is a GCC driver flag that a consumer building
-    # with clang does not have, so the archive is named by path, chosen from
-    # the toolchain of this host. A consumer on another distribution may need
-    # to edit the path; `LINKING` says so.
-    local cxx_static
-    cxx_static="$(static_libstdcpp || true)"
-    if [[ -z "$cxx_static" ]]; then
-        cxx_static="/usr/lib/libstdc++.a"
-        warn "no static libstdc++.a found; the .pc files name ${cxx_static}, which may not exist"
-    fi
+    # RocksDB's objects in `libinfinity_embedded.a` need the C++ runtime
+    # (`std::__cxx11::basic_string`), and a bare `-lstdc++` would resolve that to
+    # the consumer's shared copy - the very dependency these packages exist to
+    # avoid. `-Wl,-Bstatic -lstdc++ -Wl,-Bdynamic` asks the linker for the static
+    # archive and then restores the default, so the flags stay valid on any
+    # distribution; an absolute path to this host's `libstdc++.a` (what this used
+    # to write) names a file that only exists on the machine that built the
+    # package.
+    #
+    # `librag_analyzer.a` needs no C++ runtime: its only undefined C++ symbol is
+    # a weak `__cxa_thread_atexit_impl`, which glibc itself provides.
     cat > "$tree/usr/lib/pkgconfig/infinity-embedded.pc" <<EOF
 prefix=/usr
 exec_prefix=\${prefix}
@@ -428,7 +431,7 @@ includedir=\${prefix}/include/infinity
 Name: infinity-embedded
 Description: The embedded Infinity document engine (Rust, static)
 Version: ${version}
-Libs: \${libdir}/libinfinity_embedded.a ${cxx_static} -lm -lpthread -ldl
+Libs: \${libdir}/libinfinity_embedded.a -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -lm -lpthread -ldl
 Cflags: -I\${includedir}
 EOF
     cat > "$tree/usr/lib/pkgconfig/infinity-analyzer.pc" <<EOF
@@ -445,23 +448,23 @@ Cflags: -I\${includedir}
 EOF
     # A host without pkg-config reads this instead of guessing the flags.
     mkdir -p "$tree/usr/share/doc/infinity-dev"
-    cat > "$tree/usr/share/doc/infinity-dev/LINKING" <<EOF
+    cat > "$tree/usr/share/doc/infinity-dev/LINKING" <<'EOF'
 Both libraries are static archives. Link either one into your binary:
 
-  cc app.c \$(pkg-config --cflags --libs infinity-embedded)
-  cc app.c \$(pkg-config --cflags --libs infinity-analyzer)
+  cc app.c $(pkg-config --cflags --libs infinity-embedded)
+  cc app.c $(pkg-config --cflags --libs infinity-analyzer)
 
-or without pkg-config (the second path is the static C++ runtime - RocksDB
-needs it, and naming the shared -lstdc++ would reintroduce the dependency
-these packages avoid):
+or without pkg-config:
 
-  cc app.c -I/usr/include/infinity /usr/lib/libinfinity_embedded.a \\
-     ${cxx_static} -lm -lpthread -ldl
+  cc app.c -I/usr/include/infinity /usr/lib/libinfinity_embedded.a \
+     -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -lm -lpthread -ldl
 
-If ${cxx_static} does not exist on your host, use the libstdc++.a that ships
-with your compiler:
+  cc app.c -I/usr/include/infinity /usr/lib/librag_analyzer.a \
+     -lm -lpthread
 
-  gcc -print-file-name=libstdc++.a
+The embedded engine needs the C++ runtime because it contains RocksDB; naming
+`-lstdc++` without `-Wl,-Bstatic` would make your binary depend on the shared
+libstdc++ the packages are built to avoid. The analyzer needs no C++ runtime.
 
 The analyzer reads its dictionaries from /usr/share/infinity/resource, or from
 INFINITY_RESOURCE_PATH when that is set.
@@ -517,6 +520,17 @@ function binary_requirements() {
 # dpkg-deb and rpmbuild are used directly rather than CPack: there is no CMake
 # project left to drive them, and the control/metadata below is short enough to
 # read.
+#
+# Both are required on Linux, and the message names the package to install on
+# either kind of host: the release runs on hosts of both families (openSUSE for
+# rpmbuild, Debian/Ubuntu for dpkg-deb) and neither ships the other's tool.
+function require_package_tools() {
+    local missing=""
+    command -v dpkg-deb >/dev/null || missing+=" dpkg-deb"
+    command -v rpmbuild >/dev/null || missing+=" rpmbuild"
+    [[ -z "$missing" ]] && return 0
+    die "missing:${missing}. Install them before packaging: 'zypper install dpkg rpm-build' (openSUSE) or 'apt-get install dpkg-dev rpm' (Debian/Ubuntu). Both formats ship from every run; producing one silently would publish a release missing half its assets."
+}
 
 # deb <tree> <version> <package-name> <arch> <depends> <description> <out>
 function deb() {
@@ -672,6 +686,17 @@ function make_packages() {
     elif [[ "$HOST_OS" == linux ]]; then
         warn "could not read the binary's symbol versions; the runtime package declares no libc floor"
     fi
+    # Built on the host, the floor is whatever this host's libc is. The docs
+    # promise glibc 2.39+ (Ubuntu 24.04), so a build on an older host is fine
+    # and a build on a newer one quietly narrows who can install the packages.
+    # Say it while packaging; a guard, not a variable, because the floor is a
+    # property of the artifact and there is nothing to configure.
+    local supported_glibc="2.39"
+    if [[ -n "$glibc_ver" && "$glibc_ver" != "$supported_glibc" ]] \
+       && [[ "$(printf '%s\n%s\n' "$supported_glibc" "$glibc_ver" | sort -V | tail -1)" == "$glibc_ver" ]]; then
+        warn "binary needs glibc ${glibc_ver}, above the documented ${supported_glibc}+ floor:"
+        warn "  these packages will not load on a host older than that (docs/getstarted/deploy_infinity_server.mdx)"
+    fi
 
     # Two (kind, version) pairs: the nightly and the release.
     local versions=("dev:${DEV_VERSION}" "rel:${RELEASE_VERSION}")
@@ -691,15 +716,13 @@ function make_packages() {
             "$DIST_DIR/${dev_prefix}-${ver}.tar.gz"
 
         if [[ "$HOST_OS" == linux ]]; then
-            # A runner that lacks one packer still produces the rest: requiring
-            # both would let a missing rpmbuild on an arm64 runner fail a job
-            # whose deb and tarball are fine. Every release job installs both,
-            # so in practice nothing is skipped.
-            local have_deb="" have_rpm=""
-            command -v dpkg-deb >/dev/null && have_deb=1
-            command -v rpmbuild  >/dev/null && have_rpm=1
-            [[ -n "$have_deb" ]] || warn "dpkg-deb is not installed; skipping .deb for ${PACKAGE_ARCH}"
-            [[ -n "$have_rpm" ]] || warn "rpmbuild is not installed; skipping .rpm for ${PACKAGE_ARCH}"
+            # Both packers are required. A host that had only one used to skip
+            # the other with a warning, which published a release missing half
+            # its assets - the failure shows up as a user's `apt install` that
+            # cannot find the package, long after the run went green. Failing
+            # here instead names the missing package while it is still cheap to
+            # install (`dpkg` on an rpm host, `rpm-build` on a dpkg host).
+            require_package_tools
 
             local deb_dep="systemd" rpm_dep="systemd"
             if [[ -n "$glibc_ver" ]]; then
@@ -722,31 +745,23 @@ function make_packages() {
                 rpm_dep="libstdc++.so.6(GLIBCXX_${glibcxx_ver})(64bit), ${rpm_dep}"
             fi
 
-            if [[ -n "$have_deb" ]]; then
-                deb "$rt_tree" "$ver" infinity "$DEB_ARCH" "$deb_dep" \
-                    "Infinity: the AI-native database for LLM applications" \
-                    "$DIST_DIR/infinity-${PACKAGE_ARCH}-${ver}.deb"
-            fi
-            if [[ -n "$have_rpm" ]]; then
-                rpm "$rt_tree" "$ver" infinity "$RPM_ARCH" "$rpm_dep" \
-                    "Infinity: the AI-native database for LLM applications" \
-                    "$DIST_DIR/infinity-${PACKAGE_ARCH}-${ver}.rpm"
-            fi
+            deb "$rt_tree" "$ver" infinity "$DEB_ARCH" "$deb_dep" \
+                "Infinity: the AI-native database for LLM applications" \
+                "$DIST_DIR/infinity-${PACKAGE_ARCH}-${ver}.deb"
+            rpm "$rt_tree" "$ver" infinity "$RPM_ARCH" "$rpm_dep" \
+                "Infinity: the AI-native database for LLM applications" \
+                "$DIST_DIR/infinity-${PACKAGE_ARCH}-${ver}.rpm"
 
             # Dev: nothing is required at install time. The archives are
             # self-contained; a host that links one already has a C++ runtime,
             # and pinning a version here would refuse to install on a host whose
             # toolchain is older than the one that built the archive.
-            if [[ -n "$have_deb" ]]; then
-                deb "$dv_tree" "$ver" infinity-dev "$DEB_ARCH" "" \
-                    "Infinity development files: the embedded engine and the text analyzer" \
-                    "$DIST_DIR/${dev_prefix}-${ver}.deb"
-            fi
-            if [[ -n "$have_rpm" ]]; then
-                rpm "$dv_tree" "$ver" infinity-dev "$RPM_ARCH" "" \
-                    "Infinity development files: the embedded engine and the text analyzer" \
-                    "$DIST_DIR/${dev_prefix}-${ver}.rpm"
-            fi
+            deb "$dv_tree" "$ver" infinity-dev "$DEB_ARCH" "" \
+                "Infinity development files: the embedded engine and the text analyzer" \
+                "$DIST_DIR/${dev_prefix}-${ver}.deb"
+            rpm "$dv_tree" "$ver" infinity-dev "$RPM_ARCH" "" \
+                "Infinity development files: the embedded engine and the text analyzer" \
+                "$DIST_DIR/${dev_prefix}-${ver}.rpm"
         fi
     done
 
