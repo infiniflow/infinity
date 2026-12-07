@@ -1787,26 +1787,43 @@ pub async fn route(
     // worker it parked (verified by its own assertion, which the HTTP suite hit
     // as `DROP TABLE` killed the connection).
     //
-    /// Runs statements the handler built itself.
-    ///
-    /// Every route that used to `format!` a statement out of request fields
-    /// goes through here instead. The formatted text was re-tokenised by the
-    /// parser, so a request field the caller controls (a REST `filter`, a
-    /// config name) could carry `;` and run a second statement the route never
-    /// authored. Building the AST directly removes the text layer entirely.
-    async fn run_ast(
-        engine: &Engine,
-        stmt: Statement,
-        text: &str,
-    ) -> std::result::Result<Vec<QueryResult>, (u16, String)> {
-        engine
-            .execute_parsed(vec![stmt], text)
-            .await
-            .map_err(|e| engine_err(&e))
+    match parts.first().copied() {
+        Some("databases") => route_databases(engine, peer, method, parts.as_slice(), &doc).await,
+        Some("configs") => route_configs(engine, peer, method, parts.as_slice(), &doc).await,
+        Some("variables") => route_variables(engine, peer, method, parts.as_slice(), &doc).await,
+        Some("snapshots") => route_snapshots(engine, peer, method, parts.as_slice(), &doc).await,
+        Some("instance") => route_instance(engine, peer, method, parts.as_slice(), &doc).await,
+        Some("admin") => route_admin(engine, peer, method, parts.as_slice(), &doc).await,
+        _ => (404, "{\"error\":\"not found\"}".to_string()),
     }
+}
 
-    match (method, parts.as_slice()) {
-        // ---- databases ----
+/// Runs statements the handler built itself.
+///
+/// Every route that used to `format!` a statement out of request fields
+/// goes through here instead. The formatted text was re-tokenised by the
+/// parser, so a request field the caller controls (a REST `filter`, a
+/// config name) could carry `;` and run a second statement the route never
+/// authored. Building the AST directly removes the text layer entirely.
+async fn run_ast(
+    engine: &Engine,
+    stmt: Statement,
+    text: &str,
+) -> std::result::Result<Vec<QueryResult>, (u16, String)> {
+    engine
+        .execute_parsed(vec![stmt], text)
+        .await
+        .map_err(|e| engine_err(&e))
+}
+
+async fn route_databases(
+    engine: &Arc<Engine>,
+    _peer: &PeerManager,
+    method: &str,
+    parts: &[&str],
+    doc: &Json,
+) -> (u16, String) {
+    match (method, parts) {
         ("GET", ["databases"]) => {
             let names: Vec<String> = engine.catalog().list_databases().unwrap_or_default();
             let list = names
@@ -1823,7 +1840,7 @@ pub async fn route(
             let Some(db) = ident(db) else {
                 return (404, String::new());
             };
-            let (ignore, replace) = match create_option_sql(&doc) {
+            let (ignore, replace) = match create_option_sql(doc) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1851,7 +1868,7 @@ pub async fn route(
             let Some(db) = ident(db) else {
                 return (404, String::new());
             };
-            let if_exists = match drop_option_sql(&doc) {
+            let if_exists = match drop_option_sql(doc) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1923,18 +1940,20 @@ pub async fn route(
                         }
                     }
                 }
-                cols.push(match column_def(
-                    name,
-                    ty,
-                    f.get("comment").and_then(Json::as_str),
-                    f.get("default"),
-                    not_null,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => return e,
-                });
+                cols.push(
+                    match column_def(
+                        name,
+                        ty,
+                        f.get("comment").and_then(Json::as_str),
+                        f.get("default"),
+                        not_null,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return e,
+                    },
+                );
             }
-            let (ignore, replace) = match create_option_sql(&doc) {
+            let (ignore, replace) = match create_option_sql(doc) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -1969,7 +1988,7 @@ pub async fn route(
             let (Some(db), Some(table)) = (ident(db), ident(table)) else {
                 return (404, String::new());
             };
-            let if_exists = match drop_option_sql(&doc) {
+            let if_exists = match drop_option_sql(doc) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -2075,18 +2094,20 @@ pub async fn route(
                         })
                     })
                     .unwrap_or(false);
-                cols.push(match column_def(
-                    name,
-                    ty,
-                    None,
-                    // A declared default must be applied to the rows already
-                    // stored.
-                    f.get("default"),
-                    not_null,
-                ) {
-                    Ok(c) => c,
-                    Err(e) => return e,
-                });
+                cols.push(
+                    match column_def(
+                        name,
+                        ty,
+                        None,
+                        // A declared default must be applied to the rows already
+                        // stored.
+                        f.get("default"),
+                        not_null,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return e,
+                    },
+                );
             }
             let stmt = Statement::AlterTableAdd {
                 table: format!("{db}.{table}"),
@@ -2172,7 +2193,7 @@ pub async fn route(
             // canonical lower-case spelling (as the Thrift `CreateIndex` does).
             let index = index.to_ascii_lowercase();
             let full = format!("{db}.{table}");
-            let (ignore, _) = match create_option_sql(&doc) {
+            let (ignore, _) = match create_option_sql(doc) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -2261,7 +2282,7 @@ pub async fn route(
             else {
                 return (404, String::new());
             };
-            let drop_ignore = match drop_option_sql(&doc) {
+            let drop_ignore = match drop_option_sql(doc) {
                 Ok(v) => v,
                 Err(e) => return e,
             };
@@ -2522,7 +2543,8 @@ pub async fn route(
                     _ => None,
                 })
                 .unwrap_or(false);
-            let num = |key: &str| -> i64 { doc.get(key).and_then(Json::as_f64).unwrap_or(0.0) as i64 };
+            let num =
+                |key: &str| -> i64 { doc.get(key).and_then(Json::as_f64).unwrap_or(0.0) as i64 };
             let offset = num("offset");
             // The SDK sends the projection it was given as `columns`; the
             // Thrift `Export` path forwards the same list as a `COLUMNS`
@@ -2901,7 +2923,7 @@ pub async fn route(
             };
             let full = format!("{db}.{table}");
             let types = column_types(engine, &full);
-            let stmt = match docs_select(&doc, &db, &table) {
+            let stmt = match docs_select(doc, &db, &table) {
                 Ok(s) => s,
                 Err(e) => return e,
             };
@@ -2988,6 +3010,18 @@ pub async fn route(
         }
         // ---- configs (`ShowConfigsHandler` / `ShowConfigHandler` /
         //      `SetConfigHandler`, http_server_impl.cpp:2469-2900) ----
+        _ => (404, "{\"error\":\"not found\"}".to_string()),
+    }
+}
+
+async fn route_configs(
+    engine: &Arc<Engine>,
+    _peer: &PeerManager,
+    method: &str,
+    parts: &[&str],
+    doc: &Json,
+) -> (u16, String) {
+    match (method, parts) {
         ("GET", ["configs"]) => (200, configs_json(engine)),
         ("GET", ["configs", name]) => match engine.config_get(name) {
             Some(value) => (
@@ -3001,7 +3035,7 @@ pub async fn route(
             None => err_response(1008, &format!("Option: {name} doesn't exist.")),
         },
         ("POST", ["configs"]) => {
-            let Some((name, literal)) = single_field(&doc) else {
+            let Some((name, literal)) = single_field(doc) else {
                 return err_response(3076, "No config will be set");
             };
             let lower = name.to_ascii_lowercase();
@@ -3032,6 +3066,18 @@ pub async fn route(
         // The reference flattens the SHOW VARIABLES rows into the response
         // object (`json_response[config_name] = config_value`), so the body is
         // `{"error_code":0,"<name>":"<value>",…}` — not a list.
+        _ => (404, "{\"error\":\"not found\"}".to_string()),
+    }
+}
+
+async fn route_variables(
+    engine: &Arc<Engine>,
+    _peer: &PeerManager,
+    method: &str,
+    parts: &[&str],
+    doc: &Json,
+) -> (u16, String) {
+    match (method, parts) {
         ("GET", ["variables", scope]) if variables_scope(scope).is_some() => {
             let scope = variables_scope(scope).expect("checked above");
             let vars = engine.variables(scope);
@@ -3081,7 +3127,7 @@ pub async fn route(
         // 3076 "No variable will be set" for any other arity.
         ("SET", ["variables", scope]) if variables_scope(scope).is_some() => {
             let scope = variables_scope(scope).expect("checked above");
-            let Some((name, value)) = single_variable(&doc) else {
+            let Some((name, value)) = single_variable(doc) else {
                 return err_response(3076, "No variable will be set");
             };
             match engine.set_variables(scope, &[(name, value)]) {
@@ -3091,6 +3137,18 @@ pub async fn route(
         }
         // ---- snapshots (`ListSnapshotsHandler`, `ShowSnapshotHandler`,
         //      `Create*SnapshotHandler`, http_server_impl.cpp:3491-3860) ----
+        _ => (404, "{\"error\":\"not found\"}".to_string()),
+    }
+}
+
+async fn route_snapshots(
+    engine: &Arc<Engine>,
+    _peer: &PeerManager,
+    method: &str,
+    parts: &[&str],
+    doc: &Json,
+) -> (u16, String) {
+    match (method, parts) {
         ("GET", ["snapshots"]) => match engine.snapshot_names() {
             Ok(names) => {
                 let items = names
@@ -3117,7 +3175,10 @@ pub async fn route(
             Err(e) => engine_err(&e),
         },
         ("POST", ["snapshots"]) => {
-            let db = doc.get("db_name").and_then(Json::as_str).unwrap_or("default_db");
+            let db = doc
+                .get("db_name")
+                .and_then(Json::as_str)
+                .unwrap_or("default_db");
             let table = doc
                 .get("table_name")
                 .and_then(Json::as_str)
@@ -3189,7 +3250,10 @@ pub async fn route(
             }
         }
         ("POST", ["snapshots", "database"]) => {
-            let db = doc.get("db_name").and_then(Json::as_str).unwrap_or("default_db");
+            let db = doc
+                .get("db_name")
+                .and_then(Json::as_str)
+                .unwrap_or("default_db");
             let Some(snapshot) = doc.get("snapshot_name").and_then(Json::as_str) else {
                 return err_response(3037, "snapshot_name is required");
             };
@@ -3237,6 +3301,18 @@ pub async fn route(
         // PROFILES`, `SHOW MEMINDEX`, `SHOW QUERIES`, `SHOW QUERY <id>`, `SHOW
         // TRANSACTIONS`, `SHOW TRANSACTION <id>`, `SHOW OBJECTS`, `SHOW FILES`,
         // `SHOW MEMORY` (`physical_show_impl.cpp:160-240`).
+        _ => (404, "{\"error\":\"not found\"}".to_string()),
+    }
+}
+
+async fn route_instance(
+    engine: &Arc<Engine>,
+    _peer: &PeerManager,
+    method: &str,
+    parts: &[&str],
+    _doc: &Json,
+) -> (u16, String) {
+    match (method, parts) {
         ("POST", ["instance", "flush"]) => match engine.flush().await {
             Ok(()) => (200, ok_json()),
             Err(e) => engine_err(&e),
@@ -3375,6 +3451,18 @@ pub async fn route(
              GlobalResourceUsage's two totals, with no allocation records)",
         ),
         // ---- admin (`Admin*Handler`, http_server_impl.cpp:3861-4240) ----
+        _ => (404, "{\"error\":\"not found\"}".to_string()),
+    }
+}
+
+async fn route_admin(
+    engine: &Arc<Engine>,
+    peer: &PeerManager,
+    method: &str,
+    parts: &[&str],
+    doc: &Json,
+) -> (u16, String) {
+    match (method, parts) {
         ("GET", ["admin", "nodes"]) => {
             let nodes = peer
                 .list_nodes()
@@ -3385,7 +3473,10 @@ pub async fn route(
             (200, format!("{{\"error_code\":0,\"nodes\":[{nodes}]}}"))
         }
         ("GET", ["admin", "node", "current"]) => match peer.this_node() {
-            Some(node) => (200, format!("{{\"error_code\":0,\"node\":{}}}", node_json(&node))),
+            Some(node) => (
+                200,
+                format!("{{\"error_code\":0,\"node\":{}}}", node_json(&node)),
+            ),
             None => err_response(3037, "node is not initialized"),
         },
         ("POST", ["admin", "node", "current"]) => {
@@ -3406,7 +3497,10 @@ pub async fn route(
                 .into_iter()
                 .find(|n| n.node_name() == *name);
             match found {
-                Some(node) => (200, format!("{{\"error_code\":0,\"node\":{}}}", node_json(&node))),
+                Some(node) => (
+                    200,
+                    format!("{{\"error_code\":0,\"node\":{}}}", node_json(&node)),
+                ),
                 None => err_response(3037, &format!("node '{name}' does not exist")),
             }
         }
