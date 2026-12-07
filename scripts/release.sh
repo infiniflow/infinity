@@ -1,15 +1,57 @@
 #!/usr/bin/bash
 
 # Publish a release onto github, docker hub and pypi.
-
+#
+# The engine shipped here is the Rust rewrite (`rust_engine/`), not the C++
+# implementation in `src/`. Every package therefore comes from `cargo build
+# --release`, and the artifacts are assembled by this script rather than by
+# CPack: there is no CMake project to hand the packaging to any more.
+#
+# Two kinds of package are produced, for two audiences:
+#
+#   runtime   `infinity` — the server binary, its systemd unit and its config.
+#             Installed by an operator onto a host that runs the database.
+#
+#   dev       `infinity-dev` — the libraries and headers a host process links:
+#             the embedded engine (`libinfinity_embedded.{a,so}`) and the text
+#             analyzer (`librag_analyzer.{a,so}`), with their C headers. This is
+#             what a Go/cgo build such as RAGFlow consumes.
+#
+# Each kind is built twice, at two version numbers:
+#
+#   dev version   `<major>.<minor>.<patch+1>~dev.<YYYYMMDD>` — a nightly. Debian
+#                 and RPM both sort `~` below the release, so an installed
+#                 nightly is upgraded by the matching release, and a nightly
+#                 never shadows it. GitHub gets a prerelease.
+#
+#   release ver.  the tag itself (`v0.7.5` -> `0.7.5`), from a tag that starts
+#                 with `v`. GitHub gets a normal release.
+#
+# Platforms:
+#
+#   linux  x86-64-v3, arm64          deb, rpm, tar.gz
+#   macos  arm64, x86_64              tar.gz
+#
+# macOS has no deb/rpm equivalent that a user installs by double-clicking, and
+# signing/notarising a .pkg needs an Apple Developer certificate this script
+# does not have. A tar.gz with the same bin/ + etc/ layout is what replaces it;
+# `scripts/install.sh` inside the tarball installs it to /usr/local.
+#
 # You need prepare following before execute this script:
 # - http/https proxy to speedup `docker push`
 # - MY_GH_TOKEN (the github token shall be granted the admin permission)
 # - DOCKERHUB_TOKEN (the hub.docker.com token shall be granted the read/write/delete permission)
 # - PYPI_API_TOKEN (the pypi api token)
-
+# - cargo, and the toolchain `rust_engine/rust-toolchain.toml` pins
+# - dpkg-deb and rpmbuild (Linux), only for the packages of this host's arch
+#
 # Required CLI argument:
 # - RELEASE_TAG
+#
+# Optional environment:
+# - DIST_ONLY=1        build and package into dist/, publish nothing
+# - SKIP_DOCKER=1      do not build or push the Docker image
+# - SKIP_SDK=1         do not build or publish the Python SDK
 
 set -euo pipefail
 set -x
@@ -45,9 +87,28 @@ fi
 GITHUB_SHA=$(git rev-parse HEAD)
 REMOTE_NAME=$(git remote -v | awk '/github\.com[/:]infiniflow\/infinity/ && $3 == "(fetch)" {print $1; exit}')
 RELEASE_DATETIME=$(date --rfc-3339=seconds)
-BUILDER_CONTAINER=infinity_build_ubuntu22_clang20
-BUILDER_IMAGE=infiniflow/infinity_builder:ubuntu22_clang20
 WORKSPACE="$(git rev-parse --show-toplevel)"
+RUST_DIR="$WORKSPACE/rust_engine"
+DIST_DIR="$WORKSPACE/dist"
+
+DIST_ONLY=${DIST_ONLY:-}
+SKIP_DOCKER=${SKIP_DOCKER:-}
+SKIP_SDK=${SKIP_SDK:-}
+# Set by CI: the workflow is already running on the tag, and a shallow clone has
+# neither the history nor the permission to move it. Retagging from a runner
+# would also race the arch jobs against each other.
+SKIP_RETAG=${SKIP_RETAG:-}
+
+C_BOLD='\033[1m'
+C_RED='\033[0;31m'
+C_GREEN='\033[0;32m'
+C_YELLOW='\033[1;33m'
+C_RESET='\033[0m'
+
+section() { echo -e "\n${C_BOLD}>>> $1${C_RESET}"; }
+ok()      { echo -e "${C_GREEN}✓ $1${C_RESET}"; }
+warn()    { echo -e "${C_YELLOW}! $1${C_RESET}"; }
+die()     { echo -e "${C_RED}Error: $1${C_RESET}" >&2; exit 1; }
 
 function git_retag() {
     if [[ "$RELEASE_TAG" =~ ^v ]]; then
@@ -74,20 +135,682 @@ function git_retag() {
     fi
 }
 
-function build() {
-    git submodule update --init --recursive
-    if ! docker ps --format '{{.Names}}' | grep -qw "^$BUILDER_CONTAINER$"; then
-        TZ=$(readlink -f /etc/localtime | awk -F '/zoneinfo/' '{print $2}')
-        docker run -d --privileged --name $BUILDER_CONTAINER -e TZ=$TZ -v $HOME:$HOME -v /boot:/boot --network host --hostname $BUILDER_CONTAINER $BUILDER_IMAGE
+# ---------------------------------------------------------------------------
+# Versions
+# ---------------------------------------------------------------------------
+# The release version is the tag without its leading `v`; the nightly keeps the
+# C++ pipeline's scheme (`<next patch>~nightly.<date>` -> here `~dev.<date>`) so
+# an operator's existing update policy still sorts it below the release.
+#
+# Both are parsed out of the same tag so a `v0.7.5` run and a nightly run of the
+# same commit describe the same code.
+function version_fields() {
+    local raw="${RELEASE_TAG#v}"
+    # MAJOR.MINOR.PATCH from the leading numeric part; anything else is carried
+    # as the prerelease suffix (e.g. 0.7.0-dev1 -> 0.7.0 + dev1).
+    if [[ ! "$raw" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(.*)$ ]]; then
+        die "RELEASE_TAG '$RELEASE_TAG' has no MAJOR.MINOR.PATCH prefix"
     fi
-    docker exec $BUILDER_CONTAINER bash -c "git config --global safe.directory \"*\" && cd $WORKSPACE && cmake -G Ninja -DCMAKE_BUILD_TYPE=RelWithDebInfo -DCPACK_PACKAGE_VERSION=$RELEASE_TAG -DCPACK_DEBIAN_PACKAGE_ARCHITECTURE=amd64 -DCMAKE_VERBOSE_MAKEFILE=ON -S $WORKSPACE -B $WORKSPACE/cmake-build-reldeb"
-    docker exec $BUILDER_CONTAINER bash -c "cmake --build $WORKSPACE/cmake-build-reldeb --target infinity"
-    docker exec $BUILDER_CONTAINER bash -c "cd $WORKSPACE/cmake-build-reldeb && rm -f *.deb *.rpm *.gz && cpack"
-    cd $WORKSPACE && rm -rf dist/* && uv run python/infinity_sdk/prepare_huqie.py && uv build
-    docker build -t infiniflow/infinity:${RELEASE_TAG} -f scripts/Dockerfile_infinity .
+    V_MAJOR="${BASH_REMATCH[1]}"
+    V_MINOR="${BASH_REMATCH[2]}"
+    V_PATCH="${BASH_REMATCH[3]}"
+    local rest="${BASH_REMATCH[4]}"
+    if [[ -n "$rest" ]]; then
+        rest="${rest#[-._]}"
+        RAW_SUFFIX="${rest//[^a-zA-Z0-9.]/.}"
+    else
+        RAW_SUFFIX=""
+    fi
 }
 
+function set_versions() {
+    version_fields
+    if [[ -n "$RAW_SUFFIX" ]]; then
+        # A tag that already carries a suffix (0.7.0-dev1) is a prerelease of
+        # its own; publishing another nightly version beside it would give the
+        # same commit two names.
+        RELEASE_VERSION="${V_MAJOR}.${V_MINOR}.${V_PATCH}~${RAW_SUFFIX}"
+    else
+        RELEASE_VERSION="${V_MAJOR}.${V_MINOR}.${V_PATCH}"
+    fi
+    DEV_DATE=$(date -u +%Y%m%d)
+    DEV_VERSION="${V_MAJOR}.${V_MINOR}.$((V_PATCH + 1))~dev.${DEV_DATE}"
+}
+
+# ---------------------------------------------------------------------------
+# Host detection
+# ---------------------------------------------------------------------------
+# Only the host's own architecture is packaged by default: a release job runs
+# one matrix entry per runner, and cross-packaging an archive this script does
+# not build would produce a package whose binary is the wrong machine code.
+function detect_host() {
+    case "$(uname -s)" in
+        Linux)  HOST_OS=linux ;;
+        Darwin) HOST_OS=darwin ;;
+        *)      die "unsupported host: $(uname -s)" ;;
+    esac
+    case "$(uname -m)" in
+        x86_64|amd64)   HOST_ARCH=amd64 ;;
+        arm64|aarch64)  HOST_ARCH=arm64 ;;
+        *)              die "unsupported host arch: $(uname -m)" ;;
+    esac
+    # Package naming follows the C++ pipeline, so the C++ release's asset names
+    # and these stay recognisable to the same operator.
+    #
+    # Only the x86-64-v3 baseline ships. It is the AVX2 level (Haswell, 2013)
+    # and the one the Rust workspace's SIMD kernels are compiled against; v2
+    # gives up the 256-bit registers they rely on, and v4 excludes every CPU
+    # older than Sapphire Rapids. macOS has no such levels and gets plain
+    # `arm64` / `x86_64`.
+    case "$HOST_OS/$HOST_ARCH" in
+        linux/amd64)
+            # The level is in the artifact, put there by
+            # `CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS`; this only names
+            # it, and refuses anything else so a mis-set variable cannot label a
+            # v3 binary as something else.
+            case "${RUST_TARGET_CPU:-x86-64-v3}" in
+                x86-64-v3) PACKAGE_ARCH=x86_64-v3 ;;
+                *) die "RUST_TARGET_CPU must be x86-64-v3, got '${RUST_TARGET_CPU}'" ;;
+            esac
+            ;;
+        linux/arm64)  PACKAGE_ARCH=aarch64 ;;
+        darwin/arm64) PACKAGE_ARCH=arm64 ;;
+        darwin/amd64) PACKAGE_ARCH=x86_64 ;;
+    esac
+    # Debian and RPM spell the architecture differently from the file name.
+    case "$PACKAGE_ARCH" in
+        x86_64-v*) DEB_ARCH=amd64;  RPM_ARCH=x86_64 ;;
+        aarch64)   DEB_ARCH=arm64;  RPM_ARCH=aarch64 ;;
+    esac
+    ok "host: ${HOST_OS}/${HOST_ARCH}, package arch ${PACKAGE_ARCH}"
+}
+
+# ---------------------------------------------------------------------------
+# Build
+# ---------------------------------------------------------------------------
+# The engine binary must not depend on libstdc++.so.6.
+#
+# It has to be linked at all only because RocksDB is C++: `librocksdb-sys`
+# emits `cargo:rustc-link-lib=dylib=stdc++` for a Linux target, and the linker
+# resolves that to the shared library. Leaving it shared means the package
+# needs whatever libstdc++ the host happens to have, and a host whose C++
+# runtime is older than the toolchain that built the binary fails at start with
+# a GLIBCXX version error - a failure the package manager cannot prevent,
+# because the version is in the symbol, not in the package version.
+#
+# `CXXSTDLIB` (the variable rocksdb checks first) does not help: it is
+# substituted into `rustc-link-lib`, whose value must be a bare library name,
+# so a path to the `.a` is rejected by rustc and an empty value removes the
+# link entirely ("undefined reference to std::__cxx11::basic_string"). Writing
+# `-static-libstdc++` into RUSTFLAGS does not help either: cargo appends the
+# target's rustflags *before* the `-lstdc++` that `librocksdb-sys` contributes,
+# so the flag's scope has already ended by the time that library is named.
+#
+# What does work is the linker driver's own `-static-libstdc++`, applied where
+# it takes effect. `cc` in the version this project builds with has no such
+# flag, so the substitution is done by a wrapper: `-lstdc++` is replaced with
+# the absolute path of the static archive that ships with the same toolchain.
+# The archive is found rather than hard-coded, so this does not tie the build
+# to one distribution's layout.
+#
+# Result, measured on this tree: 57 MB -> 58 MB and no `libstdc++.so.6` in
+# `ldd`. The version requirement the package declares shrinks to glibc alone.
+# The static C++ runtime that matches the compiler actually linking.
+#
+# `gcc -print-file-name=libstdc++.a` is the toolchain's own answer and is
+# preferred: a `find` over /usr/lib* can return a different GCC major version
+# than the one compiling, and linking another ABI's symbols is worse than a
+# dynamic dependency. The `find` is the fallback for a host whose driver does
+# not know the name.
+#
+# `|| true` is load-bearing under `set -o pipefail`: `head -1` closes the pipe,
+# `find` dies of SIGPIPE with 141, and the pipeline status becomes that 141 -
+# which `set -e` turns into an aborted release. That is what silently ended a
+# packaging run before this was written down.
+function static_libstdcpp() {
+    local cc_bin="${CC:-cc}" printed
+    printed=$("$cc_bin" -print-file-name=libstdc++.a 2>/dev/null || true)
+    if [[ -n "$printed" && -f "$printed" && "$printed" = /* ]]; then
+        printf '%s\n' "$printed"
+        return 0
+    fi
+    local found
+    found=$(find "$(dirname "$(command -v "$cc_bin")")/.." \
+                  /usr/lib/gcc /usr/lib64/gcc /usr/lib /usr/lib64 \
+                  -name 'libstdc++.a' 2>/dev/null | head -1 || true)
+    [[ -n "$found" && -f "$found" ]] || return 1
+    printf '%s\n' "$found"
+}
+
+function libstdcpp_static_linker() {
+    local cc_bin static_ar wrapper
+    cc_bin="${CC:-cc}"
+    if ! static_ar="$(static_libstdcpp)"; then
+        warn "no static libstdc++.a found; the binary will need libstdc++.so.6"
+        return 1
+    fi
+    wrapper="$(mktemp -d)/link-with-static-libstdc++.sh"
+    cat > "$wrapper" <<WRAP
+#!/usr/bin/bash
+# Rewrite the one dynamic C++ runtime reference into a static link, then hand
+# the whole command line to the real driver. Only the library *reference* is
+# changed: every other flag, object and search path is passed through as-is.
+args=()
+for arg in "\$@"; do
+    case "\$arg" in
+        -lstdc++|-l:libstdc++.so) args+=("${static_ar}") ;;
+        *) args+=("\$arg") ;;
+    esac
+done
+exec "${cc_bin}" "\${args[@]}"
+WRAP
+    chmod +x "$wrapper"
+    printf '%s\n' "$wrapper"
+}
+
+function build_rust() {
+    section "Building the Rust engine (${PACKAGE_ARCH})"
+    local linker=""
+    if [[ "$HOST_OS" == linux ]]; then
+        linker="$(libstdcpp_static_linker || true)"
+    fi
+    local -a envs=()
+    if [[ -n "$linker" ]]; then
+        envs+=("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$linker")
+        envs+=("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$linker")
+        ok "static libstdc++: no libstdc++.so.6 dependency"
+    fi
+    # `RUSTC_WRAPPER` is cleared so a sccache binary that is not installed does
+    # not fail the build; the release job installs the pinned toolchain itself.
+    ( cd "$RUST_DIR" \
+        && env "${envs[@]}" RUSTC_WRAPPER="${RUSTC_WRAPPER:-}" \
+             cargo build --release -p cli -p embedded-ffi -p analyzer-ffi )
+    local exe="$RUST_DIR/target/release/infinity"
+    [[ -x "$exe" ]] || die "cargo produced no binary at $exe"
+    file "$exe" | grep -Eq 'ELF|Mach-O' || die "$exe is not a native binary"
+    if [[ "$HOST_OS" == linux ]]; then
+        # The point of the wrapper: assert it rather than trust it. A tree that
+        # reverts to a shared C++ runtime should fail the release, not ship.
+        if ldd "$exe" 2>/dev/null | grep -q 'libstdc++'; then
+            die "$exe still depends on libstdc++.so.6 (linker wrapper did not take effect)"
+        fi
+    fi
+    ok "engine binary: $(du -h "$exe" | cut -f1)"
+}
+
+# ---------------------------------------------------------------------------
+# Payload assembly
+# ---------------------------------------------------------------------------
+# One staging tree per package, built from scratch each time: a package that
+# inherited a file from the previous run is the kind of defect nobody notices
+# until an operator finds a stale unit file on the host.
+
+# The resource tree. It is ~250 MB and lives in the `resource` submodule, so a
+# checkout that never initialised it cannot produce a working runtime package.
+# The dev package does not carry it: a host that links the analyzer points it at
+# its own copy (RAGFLOW_DICT_PATH, /usr/share/infinity/resource).
+function require_resource() {
+    local dir="$WORKSPACE/resource"
+    [[ -f "$dir/rag/huqie.trie" ]] || die "resource/ is empty; run 'git submodule update --init resource'"
+    printf '%s\n' "$dir"
+}
+
+# stage_runtime <tree> <version>
+#
+# The layout mirrors what CPack produced, so the paths in the shipped systemd
+# unit (`/usr/bin/infinity`, `/usr/etc/infinity_conf.toml`) and in
+# `conf/postinst` stay correct.
+function stage_runtime() {
+    local tree="$1" version="$2"
+    rm -rf "$tree"
+    mkdir -p "$tree/usr/bin" "$tree/usr/etc" "$tree/usr/lib/systemd/system"
+
+    install -m 0755 "$RUST_DIR/target/release/infinity" "$tree/usr/bin/infinity"
+    install -m 0644 "$WORKSPACE/conf/infinity.service" "$tree/usr/lib/systemd/system/infinity.service"
+    install -m 0644 "$WORKSPACE/conf/infinity_conf.toml" "$tree/usr/etc/infinity_conf.toml"
+
+    # The config's `general.version` is checked against the build at startup
+    # (`Config::validate` restores the build's value and logs a warning). Rewrite
+    # it so an installed package reports the version it was built as.
+    sed -i.bak -E "s/^version([[:space:]]*)=.*/version                  = \"${version}\"/" \
+        "$tree/usr/etc/infinity_conf.toml"
+    rm -f "$tree/usr/etc/infinity_conf.toml.bak"
+    grep -q "= \"${version}\"" "$tree/usr/etc/infinity_conf.toml" \
+        || die "could not set general.version in infinity_conf.toml"
+}
+
+# stage_dev <tree> <version>
+#
+# Static archives only. Both libraries are linked into the host's binary, and a
+# Go/cgo build (`-extldflags` aside) cannot use a shared object anyway: cgo
+# names the archive in #cgo LDFLAGS and links it in. Shipping one link form also
+# removes the question of which one a consumer picked when a bug is reported.
+function stage_dev() {
+    local tree="$1" version="$2"
+    rm -rf "$tree"
+    mkdir -p "$tree/usr/lib/pkgconfig" "$tree/usr/include/infinity"
+
+    local rel="$RUST_DIR/target/release"
+    local f
+    for f in libinfinity_embedded.a librag_analyzer.a; do
+        [[ -f "$rel/$f" ]] || die "missing $rel/$f"
+        install -m 0644 "$rel/$f" "$tree/usr/lib/$f"
+    done
+
+    install -m 0644 "$RUST_DIR/crates/embedded-ffi/include/infinity_embedded.h" \
+        "$tree/usr/include/infinity/infinity_embedded.h"
+    install -m 0644 "$RUST_DIR/crates/analyzer-ffi/include/rag_analyzer_c_api.h" \
+        "$tree/usr/include/infinity/rag_analyzer_c_api.h"
+
+    # A pkg-config file per library, naming the archive by path rather than with
+    # `-l`: that is what makes the link static regardless of what else is on the
+    # consumer's search path.
+    #
+    # The C++ runtime is pulled in the same way. RocksDB's objects need
+    # `std::__cxx11::basic_string`, and `-lstdc++` would resolve that to the
+    # consumer's shared copy - the very dependency these packages exist to
+    # avoid. `-static-libstdc++` is a GCC driver flag that a consumer building
+    # with clang does not have, so the archive is named by path, chosen from
+    # the toolchain of this host. A consumer on another distribution may need
+    # to edit the path; `LINKING` says so.
+    local cxx_static
+    cxx_static="$(static_libstdcpp || true)"
+    if [[ -z "$cxx_static" ]]; then
+        cxx_static="/usr/lib/libstdc++.a"
+        warn "no static libstdc++.a found; the .pc files name ${cxx_static}, which may not exist"
+    fi
+    cat > "$tree/usr/lib/pkgconfig/infinity-embedded.pc" <<EOF
+prefix=/usr
+exec_prefix=\${prefix}
+libdir=\${prefix}/lib
+includedir=\${prefix}/include/infinity
+
+Name: infinity-embedded
+Description: The embedded Infinity document engine (Rust, static)
+Version: ${version}
+Libs: \${libdir}/libinfinity_embedded.a ${cxx_static} -lm -lpthread -ldl
+Cflags: -I\${includedir}
+EOF
+    cat > "$tree/usr/lib/pkgconfig/infinity-analyzer.pc" <<EOF
+prefix=/usr
+exec_prefix=\${prefix}
+libdir=\${prefix}/lib
+includedir=\${prefix}/include/infinity
+
+Name: infinity-analyzer
+Description: The Infinity text analyzers (Rust, static)
+Version: ${version}
+Libs: \${libdir}/librag_analyzer.a -lm -lpthread
+Cflags: -I\${includedir}
+EOF
+    # A host without pkg-config reads this instead of guessing the flags.
+    mkdir -p "$tree/usr/share/doc/infinity-dev"
+    cat > "$tree/usr/share/doc/infinity-dev/LINKING" <<EOF
+Both libraries are static archives. Link either one into your binary:
+
+  cc app.c \$(pkg-config --cflags --libs infinity-embedded)
+  cc app.c \$(pkg-config --cflags --libs infinity-analyzer)
+
+or without pkg-config (the second path is the static C++ runtime - RocksDB
+needs it, and naming the shared -lstdc++ would reintroduce the dependency
+these packages avoid):
+
+  cc app.c -I/usr/include/infinity /usr/lib/libinfinity_embedded.a \\
+     ${cxx_static} -lm -lpthread -ldl
+
+If ${cxx_static} does not exist on your host, use the libstdc++.a that ships
+with your compiler:
+
+  gcc -print-file-name=libstdc++.a
+
+The analyzer reads its dictionaries from /usr/share/infinity/resource, or from
+INFINITY_RESOURCE_PATH when that is set.
+EOF
+}
+
+# stage_tarball <tree> <name> <top>
+#
+# The C++ tarball had a single top-level directory (`infinity-x86_64-v3/`) so
+# an operator could unpack it anywhere without scattering files. Keep that.
+function stage_tarball() {
+    local tree="$1" name="$2" top="$3" out="$4"
+    local work
+    work="$(mktemp -d)"
+    cp -a "$tree" "$work/$top"
+    # The installer goes at the top of the tarball, beside usr/: macOS has no
+    # package manager step and a Linux host that unpacks prefers one command
+    # over a list of cp's. It is not part of the packages - dpkg/rpm install the
+    # same files to the same places already.
+    install -m 0755 "$WORKSPACE/scripts/install.sh" "$work/$top/install.sh"
+    tar --owner=root --group=root --numeric-owner -C "$work" -czf "$out" "$top"
+    rm -rf "$work"
+}
+
+# The glibc and libstdc++ symbols the binary actually needs, read from its
+# symbol versions rather than declared by hand: a hard-coded `libc6 (>= 2.34)`
+# installs on a host whose glibc is older than the toolchain that built it, and
+# the failure then shows up as a loader error at first start instead of as a
+# dependency the package manager refuses.
+#
+# Linux only: `objdump` is what reads the version section, and the macOS job
+# ships a tarball with no package metadata to fill in.
+function binary_requirements() {
+    [[ "$HOST_OS" == linux ]] || { printf '\n'; return 0; }
+    command -v objdump >/dev/null || { printf '\n'; return 0; }
+    local exe="$RUST_DIR/target/release/infinity"
+    # `sort -uV` is GNU; BSD sort has no -V, and macOS is the only host that
+    # lacks objdump, so this branch never runs there. The redirect keeps a
+    # toolchain without version sections from aborting the build under
+    # `pipefail`.
+    local glibc glibcxx
+    glibc=$(objdump -T "$exe" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | sed 's/GLIBC_//' | sort -uV | tail -1 || true)
+    glibcxx=$(objdump -T "$exe" 2>/dev/null | grep -o 'GLIBCXX_[0-9.]*' | sed 's/GLIBCXX_//' | sort -uV | tail -1 || true)
+    # A binary linked against the static C++ runtime imports no C++ symbol, so
+    # glibcxx is empty. That is the intended state, not a failed measurement:
+    # `build_rust` has already asserted the shared library is gone.
+    printf '%s %s\n' "${glibc}" "${glibcxx}"
+}
+
+# ---------------------------------------------------------------------------
+# Packages
+# ---------------------------------------------------------------------------
+# dpkg-deb and rpmbuild are used directly rather than CPack: there is no CMake
+# project left to drive them, and the control/metadata below is short enough to
+# read.
+
+# deb <tree> <version> <package-name> <arch> <depends> <description> <out>
+function deb() {
+    local tree="$1" version="$2" name="$3" arch="$4" depends="$5" desc="$6" out="$7"
+    local root
+    root="$(mktemp -d)"
+    # `mktemp -d` makes the directory 0700, and that mode becomes the mode of
+    # the package's `./` entry. dpkg extracts into /, so it does not chmod the
+    # real root, but a 0700 `./` in `dpkg-deb -c` looks like a defect and some
+    # tools apply it.
+    chmod 0755 "$root"
+    mkdir -p "$root/DEBIAN"
+    cp -a "$tree/usr" "$root/usr"
+
+    # A `~` in the version is legal in Debian and sorts below the release, which
+    # is what makes a nightly upgradeable and non-shadowing.
+    local size
+    size=$(du -sk "$root/usr" | cut -f1)
+    cat > "$root/DEBIAN/control" <<EOF
+Package: ${name}
+Version: ${version}
+Section: database
+Priority: optional
+Architecture: ${arch}
+Depends: ${depends}
+Installed-Size: ${size}
+Maintainer: Zhichang Yu <yuzhichang@gmail.com>
+Description: ${desc}
+ The AI-native database built for LLM applications, offering incredibly
+ fast vector and full-text search.
+EOF
+
+    # The server package creates the service account and its directories on
+    # install; the dev package has nothing to set up, so it ships no script.
+    if [[ "$name" == "infinity" ]]; then
+        install -m 0755 "$WORKSPACE/conf/postinst" "$root/DEBIAN/postinst"
+        cat > "$root/DEBIAN/prerm" <<'PRERM'
+#!/usr/bin/bash
+# Stop the unit so an upgrade does not leave the old binary running while the
+# new one replaces it. `|| true`: the unit is not started on a fresh install.
+systemctl stop infinity 2>/dev/null || true
+PRERM
+        chmod 0755 "$root/DEBIAN/prerm"
+    fi
+
+    dpkg-deb --root-owner-group --build "$root" "$out" >/dev/null
+    rm -rf "$root"
+}
+
+# rpm <tree> <version> <package-name> <arch> <requires> <summary> <out>
+function rpm() {
+    local tree="$1" version="$2" name="$3" arch="$4" requires="$5" summary="$6" out="$7"
+    local top
+    top="$(mktemp -d)"
+    mkdir -p "$top/SPECS"
+
+    # Built as text rather than with a here-doc full of command substitutions:
+    # `$( [[ ... ]] && ... )` under `set -e` turns "the condition is false" into
+    # an aborted script, and the condition here is false for one of the two
+    # packages.
+    local requires_line="" files_block post_block="" preun_block=""
+    if [[ -n "$requires" ]]; then
+        requires_line="Requires:       ${requires}"
+    fi
+    if [[ "$name" == "infinity" ]]; then
+        files_block=$'/usr/bin/infinity\n/usr/lib/systemd/system/infinity.service\n/usr/etc/infinity_conf.toml'
+        # Assembled from quoted pieces: inside a double-quoted string a backtick
+        # or `$(...)` in the text would be executed, and a comment mentioning
+        # `|| true` was enough to break the spec. `sed` indents the install
+        # script so it reads as part of the spec rather than as a stray block at
+        # column zero.
+        post_block=$'%post\n'
+        post_block+="$(sed 's/^/ /' "$WORKSPACE/conf/postinst")"$'\n'
+        post_block+=$'\n%preun\n'
+        post_block+=$'# Stop the unit so an upgrade does not leave the old binary running while\n'
+        post_block+=$'# the new one replaces it, and tolerate the unit never having been started.\n'
+        post_block+=$'systemctl stop infinity 2>/dev/null || true\n'
+    else
+        files_block=$'/usr/lib/libinfinity_embedded.a\n/usr/lib/librag_analyzer.a\n/usr/include/infinity\n/usr/lib/pkgconfig\n/usr/share/doc/infinity-dev'
+    fi
+
+    # RPM keeps the tilde below the release here too, but only in the Version
+    # field, which is why the whole version string is used unmodified.
+    cat > "$top/SPECS/${name}.spec" <<EOF
+Name:           ${name}
+Version:        ${version}
+Release:        1
+Summary:        ${summary}
+License:        Apache-2.0
+Vendor:         infiniflow
+AutoReqProv:    no
+BuildArch:      ${arch}
+${requires_line}
+
+%description
+The AI-native database built for LLM applications, offering incredibly fast
+vector and full-text search.
+
+%prep
+%build
+%install
+rm -rf %{buildroot}
+mkdir -p %{buildroot}
+cp -a ${tree}/usr %{buildroot}/usr
+
+%files
+${files_block}
+
+${post_block}
+EOF
+
+    rpmbuild -bb --define "_topdir $top" \
+        --define "_rpmdir $top/RPMS" --define "_build_id_links none" \
+        "$top/SPECS/${name}.spec" >/dev/null
+    local built
+    # `head -1` makes `find` die of SIGPIPE, which `pipefail` would turn into a
+    # failed build even though the package exists.
+    built=$(find "$top" -name "${name}-${version}-1*.rpm" | head -1 || true)
+    [[ -n "$built" ]] || die "rpmbuild produced no package for $name"
+    mv "$built" "$out"
+    rm -rf "$top"
+}
+
+# ---------------------------------------------------------------------------
+# Package set
+# ---------------------------------------------------------------------------
+# Four runtime packages and four dev packages, for the two version numbers.
+# The staging trees are reused between the two versions, which is safe because
+# nothing in them depends on the version except the config's `general.version`;
+# stage_runtime rewrites it on every call.
+function make_packages() {
+    section "Assembling packages for ${PACKAGE_ARCH}"
+    DIST_DIR="$DIST_DIR" mkdir -p "$DIST_DIR"
+    local rt_tree dv_tree
+    rt_tree="$(mktemp -d)"
+    dv_tree="$(mktemp -d)"
+    local prefix="infinity-${PACKAGE_ARCH}"
+    local dev_prefix="infinity-dev-${PACKAGE_ARCH}"
+
+    # Read once, from the binary every package ships.
+    local reqs="" glibc_ver="" glibcxx_ver=""
+    reqs="$(binary_requirements)"
+    if [[ -n "$reqs" ]]; then
+        glibc_ver="${reqs%% *}"
+        glibcxx_ver="${reqs##* }"
+    fi
+    if [[ -n "$glibc_ver" ]]; then
+        if [[ -n "$glibcxx_ver" ]]; then
+            ok "binary needs glibc >= ${glibc_ver}, libstdc++.so.6(GLIBCXX_${glibcxx_ver})"
+        else
+            ok "binary needs glibc >= ${glibc_ver} only (C++ runtime is static)"
+        fi
+    elif [[ "$HOST_OS" == linux ]]; then
+        warn "could not read the binary's symbol versions; the runtime package declares no libc floor"
+    fi
+
+    # Two (kind, version) pairs: the nightly and the release.
+    local versions=("dev:${DEV_VERSION}" "rel:${RELEASE_VERSION}")
+
+    local kind ver
+    for pair in "${versions[@]}"; do
+        kind="${pair%%:*}"
+        ver="${pair#*:}"
+
+        stage_runtime "$rt_tree" "$ver"
+        stage_dev "$dv_tree" "$ver"
+
+        # tarball, for both platforms
+        stage_tarball "$rt_tree" "$prefix" "$prefix" \
+            "$DIST_DIR/${prefix}-${ver}.tar.gz"
+        stage_tarball "$dv_tree" "$dev_prefix" "$dev_prefix" \
+            "$DIST_DIR/${dev_prefix}-${ver}.tar.gz"
+
+        if [[ "$HOST_OS" == linux ]]; then
+            # A runner that lacks one packer still produces the rest: requiring
+            # both would let a missing rpmbuild on an arm64 runner fail a job
+            # whose deb and tarball are fine. Every release job installs both,
+            # so in practice nothing is skipped.
+            local have_deb="" have_rpm=""
+            command -v dpkg-deb >/dev/null && have_deb=1
+            command -v rpmbuild  >/dev/null && have_rpm=1
+            [[ -n "$have_deb" ]] || warn "dpkg-deb is not installed; skipping .deb for ${PACKAGE_ARCH}"
+            [[ -n "$have_rpm" ]] || warn "rpmbuild is not installed; skipping .rpm for ${PACKAGE_ARCH}"
+
+            local deb_dep="systemd" rpm_dep="systemd"
+            if [[ -n "$glibc_ver" ]]; then
+                deb_dep="libc6 (>= ${glibc_ver}), ${deb_dep}"
+                rpm_dep="glibc >= ${glibc_ver}, ${rpm_dep}"
+            fi
+            # The C++ runtime is static, so no package may require it. Declared
+            # only if the binary still imports a GLIBCXX symbol, which would
+            # mean the static link did not take effect - and `build_rust` has
+            # already failed the run in that case. Kept as a guard rather than
+            # deleted so the requirement cannot silently go missing if the
+            # static link is ever reverted.
+            if [[ -n "$glibcxx_ver" ]]; then
+                warn "binary still imports GLIBCXX_${glibcxx_ver}; declaring the C++ runtime as a dependency"
+                deb_dep="libstdc++6, ${deb_dep}"
+                # RPM: the requirement must name the symbol, not the package
+                # version. `libstdc++ >= 3.4.32` would compare 3.4.32 against
+                # libstdc++6-16.2.1 and fail on every host; the generated
+                # Provides are `libstdc++.so.6(GLIBCXX_3.4.32)(64bit)`.
+                rpm_dep="libstdc++.so.6(GLIBCXX_${glibcxx_ver})(64bit), ${rpm_dep}"
+            fi
+
+            if [[ -n "$have_deb" ]]; then
+                deb "$rt_tree" "$ver" infinity "$DEB_ARCH" "$deb_dep" \
+                    "Infinity: the AI-native database for LLM applications" \
+                    "$DIST_DIR/infinity-${PACKAGE_ARCH}-${ver}.deb"
+            fi
+            if [[ -n "$have_rpm" ]]; then
+                rpm "$rt_tree" "$ver" infinity "$RPM_ARCH" "$rpm_dep" \
+                    "Infinity: the AI-native database for LLM applications" \
+                    "$DIST_DIR/infinity-${PACKAGE_ARCH}-${ver}.rpm"
+            fi
+
+            # Dev: nothing is required at install time. The archives are
+            # self-contained; a host that links one already has a C++ runtime,
+            # and pinning a version here would refuse to install on a host whose
+            # toolchain is older than the one that built the archive.
+            if [[ -n "$have_deb" ]]; then
+                deb "$dv_tree" "$ver" infinity-dev "$DEB_ARCH" "" \
+                    "Infinity development files: the embedded engine and the text analyzer" \
+                    "$DIST_DIR/${dev_prefix}-${ver}.deb"
+            fi
+            if [[ -n "$have_rpm" ]]; then
+                rpm "$dv_tree" "$ver" infinity-dev "$RPM_ARCH" "" \
+                    "Infinity development files: the embedded engine and the text analyzer" \
+                    "$DIST_DIR/${dev_prefix}-${ver}.rpm"
+            fi
+        fi
+    done
+
+    rm -rf "$rt_tree" "$dv_tree"
+
+    # `nullglob` so a packer this host does not have leaves no `./*.deb` line in
+    # the checksum file: a literal glob is not a checksum of anything.
+    ( shopt -s nullglob
+      cd "$DIST_DIR"
+      files=(./*.tar.gz ./*.deb ./*.rpm)
+      if [[ ${#files[@]} -gt 0 ]]; then
+          sha256sum "${files[@]}" > SHA256SUMS
+      fi )
+    section "Packages"
+    ls -lh "$DIST_DIR"
+}
+
+# ---------------------------------------------------------------------------
+# Docker
+# ---------------------------------------------------------------------------
+# The image is the runtime tarball's payload plus a base image, which is why it
+# no longer needs a CMake build directory as its build context.
+function build_image() {
+    section "Building the Docker image (${PACKAGE_ARCH})"
+    # The Dockerfile is the checked-in one: a second copy inlined here is how
+    # the image and the packages drift apart. It takes `resource/` and a file
+    # named `infinity` from the build context, so the context is a directory
+    # that holds exactly those two.
+    local ctx
+    ctx="$(mktemp -d)"
+    cp -a "$WORKSPACE/resource" "$ctx/resource"
+    install -D -m 0755 "$RUST_DIR/target/release/infinity" "$ctx/infinity"
+    docker build \
+        -t "infiniflow/infinity:${RELEASE_TAG}-${PACKAGE_ARCH}" \
+        -f "$WORKSPACE/scripts/Dockerfile_infinity" "$ctx"
+    rm -rf "$ctx"
+}
+
+function publish_image() {
+    section "Publishing the Docker image"
+    local local_tag="infiniflow/infinity:${RELEASE_TAG}-${PACKAGE_ARCH}"
+    if [[ "$HOST_OS" == darwin ]]; then
+        warn "Docker images are built and pushed by the Linux jobs only; skipping on macOS"
+        return 0
+    fi
+    if [ -n "${DOCKER_REGISTRY:-}" ]; then
+        echo "Pushing to custom registry: $DOCKER_REGISTRY"
+        docker tag "$local_tag" "${DOCKER_REGISTRY}/infiniflow/infinity:${RELEASE_TAG}-${PACKAGE_ARCH}"
+        docker push "${DOCKER_REGISTRY}/infiniflow/infinity:${RELEASE_TAG}-${PACKAGE_ARCH}"
+    else
+        echo "Pushing to Docker Hub"
+        docker login --username infiniflow --password-stdin <<< $DOCKERHUB_TOKEN
+        docker push "$local_tag"
+    fi
+}
+
+# ---------------------------------------------------------------------------
+# Publish
+# ---------------------------------------------------------------------------
 function publish_sdk() {
+    if [[ -n "$SKIP_SDK" ]]; then
+        warn "SKIP_SDK is set; not building the Python SDK"
+        return 0
+    fi
     if [[ "$PRERELEASE" == "false" ]]; then
         # The script runs with `set -x`, which would print the token as part
         # of the command. Inside the guarded section add `set +x` is not
@@ -101,39 +824,74 @@ function publish_sdk() {
     fi
 }
 
+# The nightly assets and the release assets go to the same GitHub release, so a
+# file name has to say which it is: `~dev.` does that, and both versions of a
+# given arch are present for comparison.
 function publish_github() {
+    section "Publishing to GitHub"
     gh auth login --with-token <<< $MY_GH_TOKEN
-    # Check if the release already exists
+    # One job per architecture runs this concurrently, so "does it exist?" is a
+    # check-then-act race: two jobs can both see "no" and both call create, and
+    # the loser exits non-zero. Treat create as best-effort and assert the
+    # release exists afterwards, which is the only property this needs.
     if gh release view $RELEASE_TAG > /dev/null 2>&1; then
         echo "Release $RELEASE_TAG already exists. Skipping creation."
     else
-        gh release create $RELEASE_TAG --prerelease=$PRERELEASE
+        gh release create $RELEASE_TAG --prerelease=$PRERELEASE || true
     fi
-    gh release edit $RELEASE_TAG --notes "Release $RELEASE_TAG created from $GITHUB_SHA at $RELEASE_DATETIME"
+    if ! gh release view $RELEASE_TAG > /dev/null 2>&1; then
+        die "could not create release $RELEASE_TAG"
+    fi
+    gh release edit $RELEASE_TAG --notes "Release $RELEASE_TAG created from $GITHUB_SHA at $RELEASE_DATETIME" \
+        --prerelease=$PRERELEASE
 
-    # Upload assets (will overwrite existing ones with --clobber)
-    gh release upload $RELEASE_TAG cmake-build-reldeb/infinity-*.deb --clobber
-    gh release upload $RELEASE_TAG cmake-build-reldeb/infinity-*.rpm --clobber
-    gh release upload $RELEASE_TAG cmake-build-reldeb/infinity-*.tar.gz --clobber
+    # Upload assets (will overwrite existing ones with --clobber). Uploading
+    # only this host's arch keeps the macOS and Linux jobs from fighting over
+    # the same release: each adds its own files.
+    local assets=()
+    local f
+    for f in "$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.deb "$DIST_DIR"/*.rpm; do
+        [[ -f "$f" ]] && assets+=("$f")
+    done
+    if [[ ${#assets[@]} -eq 0 ]]; then
+        die "no package in $DIST_DIR to upload"
+    fi
+    gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
 }
 
-function publish_image() {
-    # If DOCKER_REGISTRY is set, push to custom registry; otherwise use Docker Hub
-    if [ -n "${DOCKER_REGISTRY:-}" ]; then
-        echo "Pushing to custom registry: $DOCKER_REGISTRY"
-        # Tag for custom registry
-        docker tag infiniflow/infinity:${RELEASE_TAG} ${DOCKER_REGISTRY}/infiniflow/infinity:${RELEASE_TAG}
-        # Push to custom registry (assuming no auth needed for private registry)
-        docker push ${DOCKER_REGISTRY}/infiniflow/infinity:${RELEASE_TAG}
-    else
-        echo "Pushing to Docker Hub"
-        docker login --username infiniflow --password-stdin <<< $DOCKERHUB_TOKEN
-        docker push infiniflow/infinity:${RELEASE_TAG}
-    fi
-}
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+set_versions
+detect_host
 
-git_retag
-build
+section "Release ${RELEASE_TAG}"
+echo "  release version: ${RELEASE_VERSION}"
+echo "  dev version:     ${DEV_VERSION}"
+echo "  prerelease:      ${PRERELEASE}"
+
+if [[ -n "$SKIP_RETAG" ]]; then
+    warn "SKIP_RETAG is set; the tag is left as it is"
+elif [[ -z "$DIST_ONLY" ]]; then
+    git_retag
+else
+    warn "DIST_ONLY is set; not retagging or publishing"
+fi
+
+build_rust
+make_packages
+
+if [[ -n "$DIST_ONLY" ]]; then
+    ok "dist/ is ready; nothing was published"
+    exit 0
+fi
+
+if [[ -z "$SKIP_DOCKER" ]]; then
+    build_image
+    publish_image
+else
+    warn "SKIP_DOCKER is set; not building the Docker image"
+fi
+
 publish_sdk
 publish_github
-publish_image

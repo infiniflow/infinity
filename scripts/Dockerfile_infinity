@@ -1,14 +1,19 @@
 FROM ubuntu:22.04
 
-RUN apt update && \
-    apt --no-install-recommends install -y ca-certificates && \
-    apt update && \
-    apt install -y curl libatomic1
+# The runtime base for the engine built by `scripts/release.sh`. The C++ build
+# used to compile inside a 6 GB builder image and copy `cmake-build-reldeb/src/infinity`
+# here; the Rust binary is a single self-contained file, so the context is just
+# that file plus the dictionary tree.
 
-# https://docs.docker.com/reference/dockerfile/#copy
-# If <src> is a directory, the entire contents of the directory are copied, including filesystem metadata.
-# The directory itself isn't copied, only its contents.
+RUN apt update && \
+    apt --no-install-recommends install -y ca-certificates curl libatomic1 && \
+    rm -rf /var/lib/apt/lists/*
+
+# The analyzer dictionaries the full-text index is built and queried with.
 COPY resource /usr/share/infinity/resource
-COPY cmake-build-reldeb/src/infinity /usr/bin
+
+# Built with `cargo build --release -p cli` and staged here by release.sh.
+# It does not depend on libstdc++.so.6, so no C++ runtime is installed.
+COPY infinity /usr/bin/infinity
 
 ENTRYPOINT ["/usr/bin/infinity"]
