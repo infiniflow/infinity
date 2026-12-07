@@ -17,6 +17,8 @@
 //! (which replays the drop from the WAL) and after a checkpoint and a restart.
 
 use executor::{Engine, QueryResult};
+use storage::wal_entry::WalCmd;
+use storage::WalManager;
 
 /// Two tables, each with a `FULLTEXT` index `ft_a` and a secondary index
 /// `sec`: the same two names on both.
@@ -136,6 +138,61 @@ async fn drop_index_on_another_database_survives_a_restart() {
     assert_eq!(apple_ids(&engine, "t2").await, Ok(vec![1]));
     assert!(has_index(&engine, "t2", "ft_a"), "default_db.t2.ft_a");
     assert!(engine.show_index_info("db2.t2", "ft_a").is_none());
+}
+
+/// Older builds logged `default_db` as the database of every dropped index.
+/// The replay takes the database from the entry's id, so after a restart
+/// `db2.t`'s index stays dropped even though the replayed `CREATE INDEX` brings
+/// it back first, and `default_db.t`'s index of the same name is untouched.
+#[tokio::test]
+async fn a_logged_drop_naming_default_db_replays_in_the_database_of_its_id() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let engine = open(&dir).await;
+        run(
+            &engine,
+            &[
+                "CREATE DATABASE db2;",
+                "CREATE TABLE t (id INTEGER, doc VARCHAR);",
+                "CREATE TABLE db2.t (id INTEGER, doc VARCHAR);",
+                "INSERT INTO t VALUES (1, 'red apple');",
+                "INSERT INTO db2.t VALUES (2, 'green apple');",
+                "CREATE INDEX ft ON t (doc) USING FULLTEXT;",
+                "CREATE INDEX ft ON DB2.T (doc) USING FULLTEXT;",
+                "DROP INDEX ft ON DB2.T;",
+            ],
+        )
+        .await;
+    }
+    // The log as an older build wrote it: same entries, `default_db` in the
+    // drop's database name.
+    let wal = dir.path().join("wal").join("wal.log");
+    let mut entries = WalManager::read_all(&wal).await.unwrap();
+    let mut rewritten = 0;
+    for cmd in entries.iter_mut().flat_map(|entry| entry.cmds.iter_mut()) {
+        if let WalCmd::DropIndex { db_name, .. } = cmd {
+            assert_eq!(db_name, "db2");
+            *db_name = "default_db".to_string();
+            rewritten += 1;
+        }
+    }
+    assert_eq!(rewritten, 1, "one logged drop");
+    std::fs::remove_file(&wal).unwrap();
+    let mut log = WalManager::open(&wal).await.unwrap();
+    for entry in &entries {
+        log.append(entry).await.unwrap();
+    }
+    log.sync().await.unwrap();
+    drop(log);
+
+    let engine = open(&dir).await;
+    assert!(engine.show_index_info("db2.t", "ft").is_none(), "db2.t.ft");
+    assert!(
+        apple_ids(&engine, "db2.t").await.is_err(),
+        "db2.t has no fulltext index"
+    );
+    assert!(has_index(&engine, "t", "ft"), "default_db.t.ft");
+    assert_eq!(apple_ids(&engine, "t").await, Ok(vec![1]));
 }
 
 /// A checkpoint persists the catalog the drops left; the restart reads it

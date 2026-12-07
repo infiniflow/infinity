@@ -1137,6 +1137,7 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
                     }
                     WalCmd::DropIndex {
                         db_name,
+                        db_id,
                         table_name,
                         index_name,
                         ..
@@ -1148,7 +1149,18 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
                         // SST), so the files stayed for ever. Only the
                         // entry's table: another table's index of the same
                         // name was not part of the statement.
-                        let _ = catalog.drop_index(&qualified(db_name, table_name), index_name)?;
+                        //
+                        // The database comes from the entry's id, as in
+                        // `NewTxn::ReplayDropIndex`: older builds wrote
+                        // `default_db` as every table's database name. The
+                        // table comes from its name, as the other arms do: a
+                        // replayed restore re-creates a table under a new id.
+                        let db = match db_id.parse::<u64>() {
+                            Ok(id) => catalog.database_name_of_id(id)?,
+                            Err(_) => None,
+                        }
+                        .unwrap_or_else(|| db_name.clone());
+                        let _ = catalog.drop_index(&qualified(&db, table_name), index_name)?;
                     }
                     WalCmd::CreateIndex {
                         db_name,
