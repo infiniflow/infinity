@@ -5849,6 +5849,14 @@ impl Engine {
         }
     }
 
+    /// [`Self::reload_analyzers`] for every table the process has maps for.
+    pub(crate) fn reload_all_analyzers(&self) {
+        for entry in self.tables.lock().unwrap().values_mut() {
+            entry.analyzers_loaded = false;
+            entry.analyzers_epoch = entry.analyzers_epoch.wrapping_add(1);
+        }
+    }
+
     /// The analyzer a query written against `column` is tokenised with.
     ///
     /// C++ `SearchDriver::GetAnalyzerName`: a query that names no `@index`

@@ -267,3 +267,69 @@ async fn each_fulltext_index_of_a_column_answers_after_a_restore_as_before() {
         );
     }
 }
+
+/// `ids` per row a `filter_fulltext` on `doc` keeps.
+async fn filtered(engine: &Engine, query: &str) -> Vec<i64> {
+    let sql = format!("SELECT id FROM t WHERE filter_fulltext('doc', '{query}');");
+    match &engine.execute(&sql).await.unwrap()[0] {
+        QueryResult::Rows { rows, .. } => {
+            let mut ids: Vec<i64> = rows
+                .iter()
+                .map(|row| row[0].to_slt_string().parse().unwrap())
+                .collect();
+            ids.sort_unstable();
+            ids
+        }
+        other => panic!("{sql}: expected rows, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn an_index_ddl_after_a_restore_answers_after_the_restart_that_replays_both() {
+    // The restart replays the restore, which builds the restored indexes, and
+    // then the DDL. Dropping `ft_b` leaves the sparse-gram `ft_s` as the
+    // column's only index, so a query on `doc` is analyzed with it; creating
+    // `ft_a` makes its French analyzer the column's.
+    for (ddl, queries) in [
+        (
+            "DROP INDEX ft_b ON t;",
+            [("doc", "famili", vec![1]), ("doc", "maison", vec![2, 3])],
+        ),
+        (
+            FRENCH_ON_DOC,
+            [("doc", "famili", vec![1]), ("doc", "bleue", vec![2, 3])],
+        ),
+    ] {
+        let dir = scratch_dir().await;
+        let live = {
+            let engine = open(&dir).await;
+            run(
+                &engine,
+                &[CREATE_TABLE, ROWS, ENGLISH_ON_DOC, SPARSEGRAM_ON_DOC],
+            )
+            .await;
+            snapshot_drop_restore(&engine).await;
+            run(&engine, &[ddl]).await;
+            let mut live = Vec::new();
+            for (target, query, want) in &queries {
+                let hits = search(&engine, target, query).await;
+                assert_eq!(sorted_ids(&hits), *want, "{ddl} {target} {query}");
+                live.push((hits, filtered(&engine, query).await));
+            }
+            live
+        };
+        let engine = open(&dir).await;
+        for ((target, query, _), (hits, kept)) in queries.iter().zip(&live) {
+            let after = search(&engine, target, query).await;
+            assert!(
+                same_hits(&after, hits),
+                "{ddl} {target} {query} after a restart: {after:?} vs {hits:?}"
+            );
+            assert_eq!(
+                filtered(&engine, query).await,
+                *kept,
+                "{ddl} filter_fulltext {query} after a restart"
+            );
+        }
+    }
+}

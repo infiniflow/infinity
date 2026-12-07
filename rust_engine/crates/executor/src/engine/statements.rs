@@ -899,6 +899,13 @@ impl Engine {
                     crate::wal_bridge::replay_async(&engine, cmd, ts).await
                 })
                 .await?;
+            // A replayed restore builds the indexes it restores, which fills the
+            // table's analyzer maps from the catalog as the log stood then. A
+            // `CREATE INDEX` or `DROP INDEX` replayed after it writes only the
+            // catalog, so the maps kept the restored indexes: after the restore
+            // and a `DROP INDEX` of the column's regular index, a query was
+            // analyzed with the dropped index's analyzer.
+            engine.reload_all_analyzers();
         }
         mark("replay_commands");
         // The blocks next, then the WAL's rows on top: what the files carry is
