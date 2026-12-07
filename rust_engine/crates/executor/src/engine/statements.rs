@@ -143,34 +143,43 @@ pub(crate) fn run_compaction_window_hook(table: &str, at: &str) {
 pub(crate) type ParkedCompaction =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
 
-/// Parks a compaction at one of the named points outside its commit: the
-/// arguments are the table and the point, and `None` lets it run on.
+/// Parks a compaction at one of the named points: the argument is the point,
+/// and `None` lets it run on.
 #[cfg(test)]
-pub(crate) type CompactionParkHook = Box<dyn Fn(&str, &str) -> Option<ParkedCompaction> + Send>;
+pub(crate) type CompactionParkHook = Box<dyn Fn(&str) -> Option<ParkedCompaction> + Send>;
 
 /// [`COMPACTION_WINDOW_HOOK`] for a test that has to run **statements** while
 /// a compaction waits: the parked compaction awaits a future instead of
 /// sleeping on its worker, so the statements it waits for can run on any
-/// worker. Global for the same reason as the window hook.
+/// worker. Keyed by the table's bare name: the tests of one binary run in
+/// parallel, and one hook for all of them let a test replace another's.
 #[cfg(test)]
-static COMPACTION_PARK_HOOK: std::sync::Mutex<Option<CompactionParkHook>> =
-    std::sync::Mutex::new(None);
+static COMPACTION_PARK_HOOKS: std::sync::Mutex<
+    Option<std::collections::HashMap<String, CompactionParkHook>>,
+> = std::sync::Mutex::new(None);
 
-/// Installs [`COMPACTION_PARK_HOOK`]; `None` removes it.
+/// Installs `table`'s park hook; `None` removes it.
 #[cfg(test)]
-pub(crate) fn set_compaction_park_hook(hook: Option<CompactionParkHook>) {
-    *COMPACTION_PARK_HOOK.lock().unwrap() = hook;
+pub(crate) fn set_compaction_park_hook(table: &str, hook: Option<CompactionParkHook>) {
+    let mut hooks = COMPACTION_PARK_HOOKS.lock().unwrap();
+    let hooks = hooks.get_or_insert_with(Default::default);
+    match hook {
+        Some(hook) => hooks.insert(table.to_string(), hook),
+        None => hooks.remove(table),
+    };
 }
 
 #[cfg(test)]
 pub(crate) async fn park_compaction(table: &str, at: &str) -> Result<()> {
     // Taken out of the lock before it is awaited: the guard may not cross an
     // `.await`.
-    let parked = COMPACTION_PARK_HOOK
+    let bare = table.rsplit('.').next().unwrap_or(table);
+    let parked = COMPACTION_PARK_HOOKS
         .lock()
         .unwrap()
         .as_ref()
-        .and_then(|hook| hook(table, at));
+        .and_then(|hooks| hooks.get(bare))
+        .and_then(|hook| hook(at));
     match parked {
         Some(parked) => parked.await,
         None => Ok(()),
@@ -8808,7 +8817,7 @@ impl Engine {
             if self.compaction_candidates(&target).is_empty() {
                 continue;
             }
-            if self.compact_table(&target).await.is_ok() {
+            if self.compact_table_once(&target).await.is_ok() {
                 compacted += 1;
             }
         }

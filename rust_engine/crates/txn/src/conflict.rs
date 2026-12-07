@@ -289,10 +289,15 @@ fn rule(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
             }
             _ => None,
         },
-        // `new_txn_impl.cpp:3666-3767`.
+        // `new_txn_impl.cpp:3666-3767`. The reference does not retry a
+        // compaction that lost to another compaction of the table or to an
+        // optimize of one of its segments: run again, it would merge the same
+        // segment ids. This port's compaction picks its segments afresh on
+        // every pass (`Engine::compact_table`), so both are worth a new pass
+        // like any other write it lost to.
         TxnOp::Compact { table, segments } => match previous {
-            TxnOp::Compact { .. } if this.same_table(previous) => Some(NoRetry),
-            TxnOp::CreateIndex { .. }
+            TxnOp::Compact { .. }
+            | TxnOp::CreateIndex { .. }
             | TxnOp::DropIndex { .. }
             | TxnOp::AddColumn { .. }
             | TxnOp::DropColumn { .. }
@@ -303,11 +308,11 @@ fn rule(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
                 Some(Retry)
             }
             // `new_txn_impl.cpp:3722-3734`: the pair matches on the optimize
-            // entry's own segment, and re-running cannot help.
+            // entry's own segment.
             TxnOp::OptimizeIndex { entries } => entries
                 .iter()
                 .any(|entry| entry.table == *table && segments.contains(&entry.segment))
-                .then_some(NoRetry),
+                .then_some(Retry),
             TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
             TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
             TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => {
@@ -684,16 +689,23 @@ mod tests {
     }
 
     /// `new_txn_impl.cpp:3666-3767`: a compaction conflicts with writes on the
-    /// table, and two compactions on one table never both run.
+    /// table, and two compactions on one table never both run. The loser picks
+    /// its segments again, so it is a retry here.
     #[test]
     fn compaction_is_exclusive_per_table() {
         let compact = TxnOp::Compact {
             table: "db.t".into(),
             segments: vec![0, 1],
         };
+        assert_eq!(conflict_between(&compact, &compact), Some(Conflict::Retry));
+        let elsewhere = TxnOp::Compact {
+            table: "db.t".into(),
+            segments: vec![2, 3],
+        };
         assert_eq!(
-            conflict_between(&compact, &compact),
-            Some(Conflict::NoRetry)
+            conflict_between(&compact, &elsewhere),
+            Some(Conflict::Retry),
+            "segments the other compaction did not touch"
         );
         assert_eq!(
             conflict_between(&compact, &delete("db.t", &[1])),
@@ -773,7 +785,7 @@ mod tests {
         assert_eq!(conflict_between(&two, &compact(&[7])), None);
         assert_eq!(
             conflict_between(&compact(&[0]), &two),
-            Some(Conflict::NoRetry),
+            Some(Conflict::Retry),
             "the compaction side matches on the same entry"
         );
         assert_eq!(conflict_between(&compact(&[9]), &two), None);
