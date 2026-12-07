@@ -607,7 +607,7 @@ macro_rules! infinity_service {
             /// The RPCs `dispatch_arm` decodes, for the parity test. The three
             /// `stub` rows are absent: `dispatch_arm` rejects those names with
             /// `unknown method` too, which is exactly what the stub answers.
-            const DISPATCHABLE_RPC_NAMES: &'static [&'static str] =
+            pub(crate) const DISPATCHABLE_RPC_NAMES: &'static [&'static str] =
                 &[ $( $crpc, )* $( $rpc, )* ];
         }
     };

@@ -773,18 +773,146 @@ pub(crate) enum ArmResponse {
 /// expressions, literals) has exactly one implementation for both the async
 /// front end and the harnesses.
 #[allow(clippy::too_many_lines)]
+/// Runs one RPC against the engine.
+///
+/// `reader` is the request as the wire carries it: the caller re-encodes the
+/// struct it just decoded, so the SQL rendering below (filters, search
+/// expressions, literals) has exactly one implementation for both the async
+/// front end and the harnesses.
+///
+/// The arms live in one function per family (`dispatch_catalog`,
+/// `dispatch_write`, …) so that adding an RPC grows a family rather than this
+/// dispatcher; the name sets are disjoint, so the order does not matter.
+#[allow(clippy::too_many_arguments)]
 async fn dispatch_arm(
     name: &str,
-    mut reader: &[u8],
+    reader: &[u8],
     engine: Option<Arc<Engine>>,
     sessions: &RwLock<HashMap<i64, LiveSession>>,
     next_session: &AtomicI64,
     peer: &PeerManager,
-    // Kept for symmetry with the session-scoped call site: the scope itself is
-    // entered by the handler (`with_session_async`), which is the only place
-    // that can wrap the awaited future.
+    sid: i64,
+) -> Result<ArmResponse> {
+    // The families' name sets are disjoint, so the first match wins.
+    match name {
+        "Connect" | "Disconnect" => {
+            dispatch_session(
+                name,
+                reader,
+                engine.clone(),
+                sessions,
+                next_session,
+                peer,
+                sid,
+            )
+            .await
+        }
+        "AddColumns" | "CreateDatabase" | "CreateTable" | "DropColumns" | "DropDatabase"
+        | "DropIndex" | "DropTable" | "GetDatabase" | "GetTable" | "ListDatabase" | "ListTable"
+        | "ShowBlocks" | "ShowColumns" | "ShowCurrentNode" | "ShowDatabase" | "ShowSegments"
+        | "ShowTable" => {
+            dispatch_catalog(
+                name,
+                reader,
+                engine.clone(),
+                sessions,
+                next_session,
+                peer,
+                sid,
+            )
+            .await
+        }
+        "CreateIndex" | "ListIndex" | "ShowIndex" => {
+            dispatch_index(
+                name,
+                reader,
+                engine.clone(),
+                sessions,
+                next_session,
+                peer,
+                sid,
+            )
+            .await
+        }
+        "Delete" | "Export" | "Import" | "Insert" | "Update" => {
+            dispatch_write(
+                name,
+                reader,
+                engine.clone(),
+                sessions,
+                next_session,
+                peer,
+                sid,
+            )
+            .await
+        }
+        "Explain" | "Select" => {
+            dispatch_query(
+                name,
+                reader,
+                engine.clone(),
+                sessions,
+                next_session,
+                peer,
+                sid,
+            )
+            .await
+        }
+        "AlterIndex"
+        | "Cleanup"
+        | "Command"
+        | "Compact"
+        | "CreateTableSnapshot"
+        | "DropSnapshot"
+        | "DumpIndex"
+        | "Flush"
+        | "Optimize"
+        | "RenameTable"
+        | "SetConfig"
+        | "ShowConfig" => {
+            dispatch_maintenance(
+                name,
+                reader,
+                engine.clone(),
+                sessions,
+                next_session,
+                peer,
+                sid,
+            )
+            .await
+        }
+        "CreateDatabaseSnapshot"
+        | "CreateSystemSnapshot"
+        | "ListSnapshots"
+        | "RestoreSnapshot"
+        | "ShowSnapshot" => {
+            dispatch_snapshot(
+                name,
+                reader,
+                engine.clone(),
+                sessions,
+                next_session,
+                peer,
+                sid,
+            )
+            .await
+        }
+        other => Err(Error::Invalid(format!("unknown method: {other}"))),
+    }
+}
+
+/// Session lifecycle: `Connect` allocates, `Disconnect` releases.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_session(
+    name: &str,
+    reader: &[u8],
+    engine: Option<Arc<Engine>>,
+    sessions: &RwLock<HashMap<i64, LiveSession>>,
+    next_session: &AtomicI64,
+    _peer: &PeerManager,
     _sid: i64,
 ) -> Result<ArmResponse> {
+    let mut reader = reader;
     match name {
         "Connect" => {
             let cv = {
@@ -846,6 +974,23 @@ async fn dispatch_arm(
             };
             Ok(ArmResponse::Common(resp))
         }
+        other => Err(Error::Invalid(format!("unknown method: {other}"))),
+    }
+}
+
+/// Databases, tables and columns: DDL, meta and the list/show views.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_catalog(
+    name: &str,
+    reader: &[u8],
+    engine: Option<Arc<Engine>>,
+    _sessions: &RwLock<HashMap<i64, LiveSession>>,
+    _next_session: &AtomicI64,
+    peer: &PeerManager,
+    _sid: i64,
+) -> Result<ArmResponse> {
+    let mut reader = reader;
+    match name {
         "CreateTable" => {
             let req = {
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
@@ -871,68 +1016,6 @@ async fn dispatch_arm(
                 None => vec!["default_db".to_string()],
             };
             Ok(ArmResponse::List(names))
-        }
-        "Delete" => {
-            let req = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_delete_args(&mut ip)?
-            };
-            let (code, msg, deleted) = match &engine {
-                Some(eng) => {
-                    match eng.execute_parsed(vec![req.into_statement()], "").await {
-                        Ok(rs) => {
-                            let deleted = rs
-                                .into_iter()
-                                .map(|r| {
-                                    if let QueryResult::Deleted { count } = r {
-                                        count as i64
-                                    } else {
-                                        0
-                                    }
-                                })
-                                .sum::<i64>();
-                            (OK, "OK".to_string(), deleted.max(0))
-                        }
-                        // A missing table is a request error, not `0 rows`.
-                        Err(e) => (e.status_code(), e.to_string(), 0),
-                    }
-                }
-                None => (1, "no engine bound".to_string(), 0),
-            };
-            Ok(ArmResponse::Delete {
-                error_code: code,
-                error_msg: msg,
-                deleted_rows: deleted,
-            })
-        }
-        "Update" => {
-            let req = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_update_args(&mut ip)?
-            };
-            let resp = {
-                let sid = req.session_id;
-                match &engine {
-                    Some(eng) => match eng.execute_parsed(vec![req.into_statement()], "").await {
-                        Ok(_) => CommonResponse {
-                            error_code: OK,
-                            error_msg: "OK".into(),
-                            session_id: sid,
-                        },
-                        Err(e) => CommonResponse {
-                            error_code: e.status_code(),
-                            error_msg: e.to_string(),
-                            session_id: sid,
-                        },
-                    },
-                    None => CommonResponse {
-                        error_code: 1,
-                        error_msg: "no engine bound".into(),
-                        session_id: sid,
-                    },
-                }
-            };
-            Ok(ArmResponse::Common(resp))
         }
         "ShowTable" => {
             let (db, table, _sid) = {
@@ -985,70 +1068,6 @@ async fn dispatch_arm(
                 row_count,
             })
         }
-        "ShowIndex" => {
-            let (db, table, index_name, _sid) = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_show_index_args(&mut ip)?
-            };
-            let full = full_table_name(&db, &table);
-            // Same reason as `ListDatabase`: these are catalog reads.
-            let probe = full.clone();
-            let index_name_owned = index_name.clone();
-            let found = match engine {
-                Some(eng) => {
-                    executor::scheduler()
-                        .spawn_blocking(move || {
-                            let im = eng
-                                .catalog()
-                                .indexes_of_table(&probe)
-                                .ok()?
-                                .into_iter()
-                                .find(|im| im.name.eq_ignore_ascii_case(&index_name_owned))?;
-                            let comment = eng.index_comment(&probe, &im.name).unwrap_or_default();
-                            let info = eng.show_index_info(&probe, &im.name);
-                            Some((im, comment, info))
-                        })
-                        .await
-                }
-                None => None,
-            };
-            let (code, msg, name, kind, cols, comment, info) = match found {
-                Some((im, comment, info)) => (
-                    0i64,
-                    "OK".to_string(),
-                    im.name,
-                    im.index_type,
-                    im.column,
-                    comment,
-                    info,
-                ),
-                None => (
-                    3023i64,
-                    format!("index '{index_name}' does not exist"),
-                    index_name.clone(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    None,
-                ),
-            };
-            Ok(ArmResponse::ShowIndex {
-                db,
-                table,
-                index: name,
-                comment,
-                error_code: code,
-                error_msg: msg,
-                index_type: kind,
-                columns: cols,
-                other_parameters: info.as_ref().map(|i| i.other_parameters.clone()),
-                store_dir: info.as_ref().map(|i| i.store_dir.clone()),
-                segment_index_count: info.as_ref().map(|i| i.segment_index_count.to_string()),
-                column_id: info.as_ref().map(|i| i.column_id.clone()),
-            })
-        }
-        // Database / table / index lifecycle RPCs that return a plain
-        // `CommonResponse`.
         "GetDatabase" | "CreateDatabase" | "DropDatabase" | "GetTable" | "DropTable"
         | "DropIndex" => {
             let (sid, fields) = {
@@ -1183,6 +1202,476 @@ async fn dispatch_arm(
             };
             Ok(ArmResponse::Common(resp))
         }
+        "AddColumns" => {
+            let (db, table, cols, sid) = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_alter_add_args(&mut ip)?
+            };
+            let full = full_table_name(&db, &table);
+            let defs: Vec<parser::ColumnDef> = cols.iter().map(column_def_of_wire).collect();
+            let resp = run_statement(
+                engine.as_ref(),
+                Statement::AlterTableAdd {
+                    table: full,
+                    columns: defs,
+                },
+                sid,
+            )
+            .await;
+            Ok(ArmResponse::Common(resp))
+        }
+        "DropColumns" => {
+            let (db, table, names, sid) = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_alter_drop_args(&mut ip)?
+            };
+            let full = full_table_name(&db, &table);
+            let mut resp = CommonResponse {
+                error_code: OK,
+                error_msg: "OK".into(),
+                session_id: sid,
+            };
+            for name in names {
+                resp = run_statement(
+                    engine.as_ref(),
+                    Statement::AlterTableDropColumn {
+                        table: full.clone(),
+                        column: name.to_ascii_lowercase(),
+                    },
+                    sid,
+                )
+                .await;
+                if resp.error_code != OK {
+                    break;
+                }
+            }
+            Ok(ArmResponse::Common(resp))
+        }
+        "ShowSegments" => {
+            let (sid, db, table) = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_table_args(&mut ip)?
+            };
+            // The request names its database; the handler used to ignore it and
+            // resolve the bare table against the session's current database, so
+            // a request for another database answered that database's same-named
+            // table and still reported success.
+            let _ = sid;
+            let table = qualify(&db, &table);
+            // Same reason as `ListDatabase`: the segment layer is a catalog
+            // read.
+            let rows = match engine {
+                Some(e) => text_cells(show_segments_rows(e, table.clone()).await),
+                None => text_cells(Vec::new()),
+            };
+            let columns: Vec<String> = SHOW_SEGMENTS_COLUMNS
+                .iter()
+                .map(|c| c.to_string())
+                .collect();
+            let types: Vec<String> = SHOW_SEGMENTS_TYPES.iter().map(|t| t.to_string()).collect();
+            let resp = select_response_from_typed(&columns, &types, &rows);
+            Ok(ArmResponse::Select(resp))
+        }
+        "ShowBlocks" => {
+            let (sid, db, table, segment) = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_block_args(&mut ip)?
+            };
+            let _ = sid;
+            let table = qualify(&db, &table);
+            // Same reason as `ListDatabase`.
+            let rows = match engine {
+                Some(e) => {
+                    text_cells(show_blocks_rows(e, table.clone(), segment.max(0) as u32).await)
+                }
+                None => text_cells(Vec::new()),
+            };
+            let columns: Vec<String> = SHOW_BLOCKS_COLUMNS.iter().map(|c| c.to_string()).collect();
+            let types: Vec<String> = SHOW_BLOCKS_TYPES.iter().map(|t| t.to_string()).collect();
+            let resp = select_response_from_typed(&columns, &types, &rows);
+            Ok(ArmResponse::Select(resp))
+        }
+        "ShowColumns" => {
+            let (_sid, fields) = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_string_request(&mut ip)?
+            };
+            let db = fields.get(&1).cloned().unwrap_or_default();
+            let table = fields.get(&2).cloned().unwrap_or_default();
+            let full = full_table_name(&db, &table);
+            let resp = match &engine {
+                Some(eng) => match eng
+                    .execute_parsed(
+                        vec![Statement::ShowTableColumns {
+                            table: full.clone(),
+                        }],
+                        "",
+                    )
+                    .await
+                {
+                    Ok(rs) => {
+                        let mut rows: Vec<Vec<Value>> = Vec::new();
+                        for r in rs {
+                            if let QueryResult::Rows { rows: rw, .. } = r {
+                                rows = rw.rows();
+                            }
+                        }
+                        // The SQL renderer marks an absent comment
+                        // `(empty)`; the SDK sees an empty string.
+                        for row in rows.iter_mut() {
+                            if let Some(Value::Str(c)) = row.get_mut(3) {
+                                if c == "(empty)" {
+                                    c.clear();
+                                }
+                            }
+                        }
+                        select_response_from_typed(
+                            &[
+                                "name".to_string(),
+                                "type".to_string(),
+                                "default".to_string(),
+                                "comment".to_string(),
+                            ],
+                            &vec!["VARCHAR".to_string(); 4],
+                            &rows,
+                        )
+                    }
+                    Err(e) => SelectResponseWire {
+                        error_code: e.status_code(),
+                        error_msg: e.to_string(),
+                        column_defs: Vec::new(),
+                        column_fields: Vec::new(),
+                        extra_result: String::new(),
+                    },
+                },
+                None => SelectResponseWire {
+                    error_code: 1,
+                    error_msg: "no engine bound".into(),
+                    column_defs: Vec::new(),
+                    column_fields: Vec::new(),
+                    extra_result: String::new(),
+                },
+            };
+            Ok(ArmResponse::Select(resp))
+        }
+        "ListTable" => {
+            let (_sid, fields) = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_string_request(&mut ip)?
+            };
+            let db = fields.get(&1).cloned().unwrap_or_default();
+            let prefix = format!("{db}.");
+            // Same reason as `ListDatabase`: the catalog walk is RocksDB I/O.
+            let names: Vec<String> = match engine {
+                Some(eng) => executor::scheduler()
+                    .spawn_blocking(move || eng.catalog().list_tables())
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| db.is_empty() || t.name.starts_with(&prefix))
+                    .map(|t| {
+                        if db.is_empty() {
+                            t.name
+                        } else {
+                            t.name.trim_start_matches(&prefix).to_string()
+                        }
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
+            Ok(ArmResponse::List(names))
+        }
+        "ShowDatabase" => {
+            let (_sid, fields) = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_string_request(&mut ip)?
+            };
+            let db = fields.get(&1).cloned().unwrap_or_default();
+            let prefix = format!("{db}.");
+            // Same reason as `ListDatabase`.
+            let table_count = match engine {
+                Some(eng) => executor::scheduler()
+                    .spawn_blocking(move || eng.catalog().list_tables())
+                    .await
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|t| db.is_empty() || t.name.starts_with(&prefix))
+                    .count() as i64,
+                None => 0,
+            };
+            // Identifiers are normalised to lower case, so `SHOW DATABASE`
+            // echoes the canonical name even for `"DEFAULT_DB"`.
+            Ok(ArmResponse::ShowDatabase {
+                name: db.to_ascii_lowercase(),
+                table_count,
+                comment: String::new(),
+            })
+        }
+        "ShowCurrentNode" => {
+            {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                skip_struct(&mut ip)?;
+            }
+            let (node_role, server_status) = peer.node_state();
+            Ok(ArmResponse::ShowCurrentNode {
+                node_role,
+                server_status,
+            })
+        }
+        other => Err(Error::Invalid(format!("unknown method: {other}"))),
+    }
+}
+
+/// Secondary and full-text indexes.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_index(
+    name: &str,
+    reader: &[u8],
+    engine: Option<Arc<Engine>>,
+    _sessions: &RwLock<HashMap<i64, LiveSession>>,
+    _next_session: &AtomicI64,
+    _peer: &PeerManager,
+    _sid: i64,
+) -> Result<ArmResponse> {
+    let mut reader = reader;
+    match name {
+        "ShowIndex" => {
+            let (db, table, index_name, _sid) = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_show_index_args(&mut ip)?
+            };
+            let full = full_table_name(&db, &table);
+            // Same reason as `ListDatabase`: these are catalog reads.
+            let probe = full.clone();
+            let index_name_owned = index_name.clone();
+            let found = match engine {
+                Some(eng) => {
+                    executor::scheduler()
+                        .spawn_blocking(move || {
+                            let im = eng
+                                .catalog()
+                                .indexes_of_table(&probe)
+                                .ok()?
+                                .into_iter()
+                                .find(|im| im.name.eq_ignore_ascii_case(&index_name_owned))?;
+                            let comment = eng.index_comment(&probe, &im.name).unwrap_or_default();
+                            let info = eng.show_index_info(&probe, &im.name);
+                            Some((im, comment, info))
+                        })
+                        .await
+                }
+                None => None,
+            };
+            let (code, msg, name, kind, cols, comment, info) = match found {
+                Some((im, comment, info)) => (
+                    0i64,
+                    "OK".to_string(),
+                    im.name,
+                    im.index_type,
+                    im.column,
+                    comment,
+                    info,
+                ),
+                None => (
+                    3023i64,
+                    format!("index '{index_name}' does not exist"),
+                    index_name.clone(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    None,
+                ),
+            };
+            Ok(ArmResponse::ShowIndex {
+                db,
+                table,
+                index: name,
+                comment,
+                error_code: code,
+                error_msg: msg,
+                index_type: kind,
+                columns: cols,
+                other_parameters: info.as_ref().map(|i| i.other_parameters.clone()),
+                store_dir: info.as_ref().map(|i| i.store_dir.clone()),
+                segment_index_count: info.as_ref().map(|i| i.segment_index_count.to_string()),
+                column_id: info.as_ref().map(|i| i.column_id.clone()),
+            })
+        }
+        // Database / table / index lifecycle RPCs that return a plain
+        // `CommonResponse`.
+        "ListIndex" => {
+            let (_sid, fields) = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_string_request(&mut ip)?
+            };
+            // `ListIndexRequest { 1: db_name, 2: table_name, ... }`: the
+            // database has to name the table, or a bare name resolved against
+            // the session's database and listed another database's indexes for
+            // the same table name.
+            let db = fields.get(&1).cloned().unwrap_or_default();
+            let table = qualify(&db, &fields.get(&2).cloned().unwrap_or_default());
+            // Same reason as `ListDatabase`: both branches walk the catalog
+            // store, and an empty table walks all of it.
+            let listed = match engine {
+                Some(eng) => {
+                    let named = table.clone();
+                    executor::scheduler()
+                        .spawn_blocking(move || {
+                            // An empty table means "every index"; a named one
+                            // resolves through the per-table directory.
+                            if named.is_empty() {
+                                eng.catalog().list_indexes()
+                            } else {
+                                eng.catalog().indexes_of_table(&named)
+                            }
+                        })
+                        .await
+                        .unwrap_or_default()
+                }
+                None => Vec::new(),
+            };
+            let names: Vec<String> = listed
+                .into_iter()
+                .filter(|im| {
+                    table.is_empty()
+                        || im.table == table
+                        || im.table.ends_with(&format!(".{table}"))
+                })
+                .map(|im| im.name)
+                .collect();
+            Ok(ArmResponse::List(names))
+        }
+        "CreateIndex" => {
+            let req = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                let r = read_create_index_args(&mut ip)?;
+                if std::env::var_os("INF_DEBUG_SQL").is_some() {
+                    eprintln!("[CREATEINDEX] {r:?}");
+                }
+                r
+            };
+            let full = full_table_name(&req.db_name, &req.table_name);
+            let target = req.function.clone().unwrap_or_else(|| req.column.clone());
+            let resp = if target.is_empty() {
+                CommonResponse {
+                    error_code: OK,
+                    error_msg: "OK".into(),
+                    session_id: req.session_id,
+                }
+            } else {
+                // Identifiers are case-insensitive; the catalog keeps the
+                // canonical lower-case spelling.
+                let name = req.index_name.to_ascii_lowercase();
+                // A tree, not a statement string: `index_name`, `target`,
+                // `index_type` and every parameter come from the client. The
+                // target still gets the parser's validation (see `index_target`).
+                let column = match index_target(&target) {
+                    Ok(c) => c,
+                    Err(msg) => {
+                        return Ok(ArmResponse::Common(CommonResponse {
+                            error_code: 3013,
+                            error_msg: msg,
+                            session_id: req.session_id,
+                        }))
+                    }
+                };
+                let stmt = Statement::CreateIndex {
+                    name: name.clone(),
+                    table: full.clone(),
+                    column,
+                    index_type: req.index_type.clone(),
+                    opts: index_params(&req.params),
+                    if_not_exists: req.conflict == 0,
+                };
+                let resp = run_statement(engine.as_ref(), stmt, req.session_id).await;
+                if resp.error_code == OK {
+                    if let Some(eng) = engine.as_ref() {
+                        eng.set_index_comment(&full, &name, &req.index_comment);
+                    }
+                }
+                resp
+            };
+            Ok(ArmResponse::Common(resp))
+        }
+        other => Err(Error::Invalid(format!("unknown method: {other}"))),
+    }
+}
+
+/// Row writes and the bulk copy paths.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_write(
+    name: &str,
+    reader: &[u8],
+    engine: Option<Arc<Engine>>,
+    _sessions: &RwLock<HashMap<i64, LiveSession>>,
+    _next_session: &AtomicI64,
+    _peer: &PeerManager,
+    _sid: i64,
+) -> Result<ArmResponse> {
+    let mut reader = reader;
+    match name {
+        "Delete" => {
+            let req = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_delete_args(&mut ip)?
+            };
+            let (code, msg, deleted) = match &engine {
+                Some(eng) => {
+                    match eng.execute_parsed(vec![req.into_statement()], "").await {
+                        Ok(rs) => {
+                            let deleted = rs
+                                .into_iter()
+                                .map(|r| {
+                                    if let QueryResult::Deleted { count } = r {
+                                        count as i64
+                                    } else {
+                                        0
+                                    }
+                                })
+                                .sum::<i64>();
+                            (OK, "OK".to_string(), deleted.max(0))
+                        }
+                        // A missing table is a request error, not `0 rows`.
+                        Err(e) => (e.status_code(), e.to_string(), 0),
+                    }
+                }
+                None => (1, "no engine bound".to_string(), 0),
+            };
+            Ok(ArmResponse::Delete {
+                error_code: code,
+                error_msg: msg,
+                deleted_rows: deleted,
+            })
+        }
+        "Update" => {
+            let req = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_update_args(&mut ip)?
+            };
+            let resp = {
+                let sid = req.session_id;
+                match &engine {
+                    Some(eng) => match eng.execute_parsed(vec![req.into_statement()], "").await {
+                        Ok(_) => CommonResponse {
+                            error_code: OK,
+                            error_msg: "OK".into(),
+                            session_id: sid,
+                        },
+                        Err(e) => CommonResponse {
+                            error_code: e.status_code(),
+                            error_msg: e.to_string(),
+                            session_id: sid,
+                        },
+                    },
+                    None => CommonResponse {
+                        error_code: 1,
+                        error_msg: "no engine bound".into(),
+                        session_id: sid,
+                    },
+                }
+            };
+            Ok(ArmResponse::Common(resp))
+        }
         "Insert" => {
             let req = {
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
@@ -1277,6 +1766,180 @@ async fn dispatch_arm(
             }
             Ok(ArmResponse::Common(resp))
         }
+        "Export" => {
+            let req = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_export_args(&mut ip)?
+            };
+            let full = full_table_name(&req.db, &req.table);
+            let format = match req.file_type {
+                1 => "JSON",
+                2 => "JSONL",
+                3 => "FVECS",
+                _ => "CSV",
+            };
+            // `limit` is the total number of rows, `row_limit` the size
+            // of each part: the reference writes the first `row_limit`
+            // rows to `<file>` and the rest to `<file>.part1`, `.part2`…
+            let total = (req.limit > 0).then_some(req.limit);
+            let part = (req.row_limit > 0).then_some(req.row_limit);
+            let mut written = 0i64;
+            let mut index = 0i64;
+            let mut resp = CommonResponse {
+                error_code: OK,
+                error_msg: "OK".into(),
+                session_id: req.session_id,
+            };
+            loop {
+                let remaining = total.map(|t| t - written);
+                if remaining.is_some_and(|r| r <= 0) {
+                    break;
+                }
+                let take = match (part, remaining) {
+                    (Some(p), Some(r)) => p.min(r),
+                    (Some(p), None) => p,
+                    (None, Some(r)) => r,
+                    (None, None) => 0,
+                };
+                let path = if index == 0 {
+                    req.file.clone()
+                } else {
+                    format!("{}.part{index}", req.file)
+                };
+                // A tree, not a statement string: `path` and `delimiter` come
+                // from the client, and text would let them carry a `;`.
+                let mut opts = vec![
+                    ("DELIMITER".to_string(), req.delimiter.clone()),
+                    ("FORMAT".to_string(), format.to_string()),
+                    ("OFFSET".to_string(), (req.offset + written).to_string()),
+                ];
+                if take > 0 {
+                    opts.push(("LIMIT".to_string(), take.to_string()));
+                }
+                if !req.columns.is_empty() {
+                    opts.push(("COLUMNS".to_string(), req.columns.join(",")));
+                }
+                let Some(eng) = engine.as_ref() else {
+                    resp = CommonResponse {
+                        error_code: 1,
+                        error_msg: "no engine bound".into(),
+                        session_id: req.session_id,
+                    };
+                    break;
+                };
+                let stmt = Statement::Copy {
+                    table: full.clone(),
+                    from: false,
+                    path,
+                    opts,
+                };
+                match eng.execute_parsed(vec![stmt], "").await {
+                    Ok(rs) => {
+                        let n = rs
+                            .into_iter()
+                            .map(|r| match r {
+                                QueryResult::Inserted { count } => count as i64,
+                                _ => 0,
+                            })
+                            .max()
+                            .unwrap_or(0);
+                        resp = CommonResponse {
+                            error_code: OK,
+                            error_msg: "OK".into(),
+                            session_id: req.session_id,
+                        };
+                        written += n;
+                        if n == 0 || part.is_none() {
+                            break;
+                        }
+                        index += 1;
+                    }
+                    Err(e) => {
+                        resp = CommonResponse {
+                            error_code: e.status_code(),
+                            error_msg: e.to_string(),
+                            session_id: req.session_id,
+                        };
+                        break;
+                    }
+                }
+            }
+            Ok(ArmResponse::Common(resp))
+        }
+        "Import" => {
+            let req = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_import_args(&mut ip)?
+            };
+            let table = if req.db.is_empty() {
+                req.table.clone()
+            } else {
+                format!("{}.{}", req.db, req.table)
+            };
+            let format = match req.file_type {
+                1 => "JSON",
+                2 => "JSONL",
+                3 => "FVECS",
+                _ => "CSV",
+            };
+            // C++ takes `delimiter[0]` and zsv treats NUL as `,`; an
+            // unset SDK option serialises as a single NUL byte.
+            let delimiter = match req.delimiter.chars().next() {
+                Some(c) if c != '\0' => c.to_string(),
+                _ => ",".to_string(),
+            };
+            // A tree, not a statement string: `file` and `delimiter` come from
+            // the client. `HEADER` is carried as an option; the reference's
+            // CSV reader consumes it (it validates and drops the first line).
+            let opts = vec![
+                ("DELIMITER".to_string(), delimiter),
+                ("FORMAT".to_string(), format.to_string()),
+                ("HEADER".to_string(), req.has_header.to_string()),
+            ];
+            let stmt = Statement::Copy {
+                table,
+                from: true,
+                path: req.file.clone(),
+                opts,
+            };
+            let resp = match engine.as_ref() {
+                Some(eng) => match eng.execute_parsed(vec![stmt], "").await {
+                    Ok(_) => CommonResponse {
+                        error_code: OK,
+                        error_msg: "OK".into(),
+                        session_id: req.session_id,
+                    },
+                    Err(e) => CommonResponse {
+                        error_code: e.status_code(),
+                        error_msg: e.to_string(),
+                        session_id: req.session_id,
+                    },
+                },
+                None => CommonResponse {
+                    error_code: 1,
+                    error_msg: "no engine bound".into(),
+                    session_id: req.session_id,
+                },
+            };
+            Ok(ArmResponse::Common(resp))
+        }
+        other => Err(Error::Invalid(format!("unknown method: {other}"))),
+    }
+}
+
+/// Select and Explain.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_query(
+    name: &str,
+    reader: &[u8],
+    engine: Option<Arc<Engine>>,
+    _sessions: &RwLock<HashMap<i64, LiveSession>>,
+    _next_session: &AtomicI64,
+    _peer: &PeerManager,
+    _sid: i64,
+) -> Result<ArmResponse> {
+    let mut reader = reader;
+    match name {
         "Select" => {
             let rpc_started = std::time::Instant::now();
             let req = {
@@ -1488,6 +2151,67 @@ async fn dispatch_arm(
         // indexes into their chunk files, which is what the restart
         // harness inspects on disk. `Cleanup` removes the mirrors of
         // dropped tables/indexes, so it flushes too.
+        "Explain" => {
+            let (req, etype) = {
+                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
+                read_explain_args(&mut ip)?
+            };
+            let kind = match etype {
+                6 => parser::ExplainKind::Fragment,
+                _ => parser::ExplainKind::Physical,
+            };
+            // The inner statement is a tree, and `EXPLAIN` wraps it as one:
+            // the plan is computed from the AST, not from a rendered string.
+            let stmt = Statement::Explain {
+                kind,
+                inner: Box::new(req.clone().into_statement()),
+            };
+            let resp = match engine.as_ref() {
+                Some(eng) => match eng.execute_parsed(vec![stmt], &req.to_sql()).await {
+                    Ok(rs) => {
+                        let mut rows: Vec<Vec<Value>> = Vec::new();
+                        for r in rs {
+                            if let QueryResult::Rows { rows: rw, .. } = r {
+                                rows = rw.rows();
+                            }
+                        }
+                        select_response_from_typed(&["explain".to_string()], &[], &rows)
+                    }
+                    Err(e) => SelectResponseWire {
+                        error_code: e.status_code(),
+                        error_msg: e.to_string(),
+                        column_defs: Vec::new(),
+                        column_fields: Vec::new(),
+                        extra_result: String::new(),
+                    },
+                },
+                None => SelectResponseWire {
+                    error_code: 1,
+                    error_msg: "no engine bound".into(),
+                    column_defs: Vec::new(),
+                    column_fields: Vec::new(),
+                    extra_result: String::new(),
+                },
+            };
+            Ok(ArmResponse::Select(resp))
+        }
+        other => Err(Error::Invalid(format!("unknown method: {other}"))),
+    }
+}
+
+/// Flush, cleanup, compaction, optimize and the config knobs.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_maintenance(
+    name: &str,
+    reader: &[u8],
+    engine: Option<Arc<Engine>>,
+    _sessions: &RwLock<HashMap<i64, LiveSession>>,
+    _next_session: &AtomicI64,
+    _peer: &PeerManager,
+    _sid: i64,
+) -> Result<ArmResponse> {
+    let mut reader = reader;
+    match name {
         "Flush" | "Cleanup" => {
             let (sid, _) = {
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
@@ -1556,59 +2280,6 @@ async fn dispatch_arm(
         // Database snapshots are stored as one blob per database; a
         // `RestoreSnapshot` with `scope="database"` restores it (the
         // table scope falls through to the SQL statement).
-        "CreateDatabaseSnapshot" | "CreateSystemSnapshot" | "RestoreSnapshot" => {
-            let (sid, fields) = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_string_request(&mut ip)?
-            };
-            let get = |id: i16| fields.get(&id).cloned().unwrap_or_default();
-            let resp = match engine.as_ref() {
-                Some(eng) => {
-                    let res = if name == "CreateDatabaseSnapshot" {
-                        // `{2: db_name, 3: snapshot_name}`
-                        eng.create_database_snapshot(&get(3), &get(2)).await
-                    } else if name == "CreateSystemSnapshot" {
-                        // `{2: snapshot_name}`
-                        eng.create_system_snapshot(&get(2)).await
-                    } else if get(3).eq_ignore_ascii_case("system") {
-                        // `{2: snapshot_name, 3: scope}`: a system
-                        // snapshot nests its tables under each database,
-                        // so it has to go through the system restore - a
-                        // database restore reads the top-level
-                        // `table_snapshots`, which a system snapshot
-                        // does not have.
-                        eng.restore_system_snapshot(&get(2)).await
-                    } else if get(3).eq_ignore_ascii_case("database") {
-                        eng.restore_database_snapshot(&get(2)).await
-                    } else {
-                        eng.execute_parsed(vec![Statement::RestoreSnapshot { name: get(2) }], "")
-                            .await
-                            .map(|_| ())
-                    };
-                    match res {
-                        Ok(()) => CommonResponse {
-                            error_code: OK,
-                            error_msg: "OK".into(),
-                            session_id: sid,
-                        },
-                        Err(e) => CommonResponse {
-                            error_code: e.status_code(),
-                            error_msg: e.to_string(),
-                            session_id: sid,
-                        },
-                    }
-                }
-                None => CommonResponse {
-                    error_code: 1,
-                    error_msg: "no engine bound".into(),
-                    session_id: sid,
-                },
-            };
-            Ok(ArmResponse::Common(resp))
-        }
-        // `RenameTable` is executed for real; the rest are engine-level
-        // maintenance that the in-memory engine has nothing to do for, so
-        // they report success rather than `unknown method`.
         "Optimize"
         | "Command"
         | "AlterIndex"
@@ -1722,195 +2393,6 @@ async fn dispatch_arm(
             };
             Ok(ArmResponse::Common(resp))
         }
-        "Explain" => {
-            let (req, etype) = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_explain_args(&mut ip)?
-            };
-            let kind = match etype {
-                6 => parser::ExplainKind::Fragment,
-                _ => parser::ExplainKind::Physical,
-            };
-            // The inner statement is a tree, and `EXPLAIN` wraps it as one:
-            // the plan is computed from the AST, not from a rendered string.
-            let stmt = Statement::Explain {
-                kind,
-                inner: Box::new(req.clone().into_statement()),
-            };
-            let resp = match engine.as_ref() {
-                Some(eng) => match eng.execute_parsed(vec![stmt], &req.to_sql()).await {
-                    Ok(rs) => {
-                        let mut rows: Vec<Vec<Value>> = Vec::new();
-                        for r in rs {
-                            if let QueryResult::Rows { rows: rw, .. } = r {
-                                rows = rw.rows();
-                            }
-                        }
-                        select_response_from_typed(&["explain".to_string()], &[], &rows)
-                    }
-                    Err(e) => SelectResponseWire {
-                        error_code: e.status_code(),
-                        error_msg: e.to_string(),
-                        column_defs: Vec::new(),
-                        column_fields: Vec::new(),
-                        extra_result: String::new(),
-                    },
-                },
-                None => SelectResponseWire {
-                    error_code: 1,
-                    error_msg: "no engine bound".into(),
-                    column_defs: Vec::new(),
-                    column_fields: Vec::new(),
-                    extra_result: String::new(),
-                },
-            };
-            Ok(ArmResponse::Select(resp))
-        }
-        "AddColumns" => {
-            let (db, table, cols, sid) = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_alter_add_args(&mut ip)?
-            };
-            let full = full_table_name(&db, &table);
-            let defs: Vec<parser::ColumnDef> = cols.iter().map(column_def_of_wire).collect();
-            let resp = run_statement(
-                engine.as_ref(),
-                Statement::AlterTableAdd {
-                    table: full,
-                    columns: defs,
-                },
-                sid,
-            )
-            .await;
-            Ok(ArmResponse::Common(resp))
-        }
-        "DropColumns" => {
-            let (db, table, names, sid) = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_alter_drop_args(&mut ip)?
-            };
-            let full = full_table_name(&db, &table);
-            let mut resp = CommonResponse {
-                error_code: OK,
-                error_msg: "OK".into(),
-                session_id: sid,
-            };
-            for name in names {
-                resp = run_statement(
-                    engine.as_ref(),
-                    Statement::AlterTableDropColumn {
-                        table: full.clone(),
-                        column: name.to_ascii_lowercase(),
-                    },
-                    sid,
-                )
-                .await;
-                if resp.error_code != OK {
-                    break;
-                }
-            }
-            Ok(ArmResponse::Common(resp))
-        }
-        "Export" => {
-            let req = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_export_args(&mut ip)?
-            };
-            let full = full_table_name(&req.db, &req.table);
-            let format = match req.file_type {
-                1 => "JSON",
-                2 => "JSONL",
-                3 => "FVECS",
-                _ => "CSV",
-            };
-            // `limit` is the total number of rows, `row_limit` the size
-            // of each part: the reference writes the first `row_limit`
-            // rows to `<file>` and the rest to `<file>.part1`, `.part2`…
-            let total = (req.limit > 0).then_some(req.limit);
-            let part = (req.row_limit > 0).then_some(req.row_limit);
-            let mut written = 0i64;
-            let mut index = 0i64;
-            let mut resp = CommonResponse {
-                error_code: OK,
-                error_msg: "OK".into(),
-                session_id: req.session_id,
-            };
-            loop {
-                let remaining = total.map(|t| t - written);
-                if remaining.is_some_and(|r| r <= 0) {
-                    break;
-                }
-                let take = match (part, remaining) {
-                    (Some(p), Some(r)) => p.min(r),
-                    (Some(p), None) => p,
-                    (None, Some(r)) => r,
-                    (None, None) => 0,
-                };
-                let path = if index == 0 {
-                    req.file.clone()
-                } else {
-                    format!("{}.part{index}", req.file)
-                };
-                // A tree, not a statement string: `path` and `delimiter` come
-                // from the client, and text would let them carry a `;`.
-                let mut opts = vec![
-                    ("DELIMITER".to_string(), req.delimiter.clone()),
-                    ("FORMAT".to_string(), format.to_string()),
-                    ("OFFSET".to_string(), (req.offset + written).to_string()),
-                ];
-                if take > 0 {
-                    opts.push(("LIMIT".to_string(), take.to_string()));
-                }
-                if !req.columns.is_empty() {
-                    opts.push(("COLUMNS".to_string(), req.columns.join(",")));
-                }
-                let Some(eng) = engine.as_ref() else {
-                    resp = CommonResponse {
-                        error_code: 1,
-                        error_msg: "no engine bound".into(),
-                        session_id: req.session_id,
-                    };
-                    break;
-                };
-                let stmt = Statement::Copy {
-                    table: full.clone(),
-                    from: false,
-                    path,
-                    opts,
-                };
-                match eng.execute_parsed(vec![stmt], "").await {
-                    Ok(rs) => {
-                        let n = rs
-                            .into_iter()
-                            .map(|r| match r {
-                                QueryResult::Inserted { count } => count as i64,
-                                _ => 0,
-                            })
-                            .max()
-                            .unwrap_or(0);
-                        resp = CommonResponse {
-                            error_code: OK,
-                            error_msg: "OK".into(),
-                            session_id: req.session_id,
-                        };
-                        written += n;
-                        if n == 0 || part.is_none() {
-                            break;
-                        }
-                        index += 1;
-                    }
-                    Err(e) => {
-                        resp = CommonResponse {
-                            error_code: e.status_code(),
-                            error_msg: e.to_string(),
-                            session_id: req.session_id,
-                        };
-                        break;
-                    }
-                }
-            }
-            Ok(ArmResponse::Common(resp))
-        }
         "SetConfig" => {
             let (sid, name, value, kind) = {
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
@@ -1981,328 +2463,76 @@ async fn dispatch_arm(
                 });
             Ok(ArmResponse::ShowConfig { name, value })
         }
-        "ShowSegments" => {
-            let (sid, db, table) = {
+        other => Err(Error::Invalid(format!("unknown method: {other}"))),
+    }
+}
+
+/// Snapshot creation, restore and listing.
+#[allow(clippy::too_many_arguments)]
+async fn dispatch_snapshot(
+    name: &str,
+    reader: &[u8],
+    engine: Option<Arc<Engine>>,
+    _sessions: &RwLock<HashMap<i64, LiveSession>>,
+    _next_session: &AtomicI64,
+    _peer: &PeerManager,
+    _sid: i64,
+) -> Result<ArmResponse> {
+    let mut reader = reader;
+    match name {
+        "CreateDatabaseSnapshot" | "CreateSystemSnapshot" | "RestoreSnapshot" => {
+            let (sid, fields) = {
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_table_args(&mut ip)?
+                read_string_request(&mut ip)?
             };
-            // The request names its database; the handler used to ignore it and
-            // resolve the bare table against the session's current database, so
-            // a request for another database answered that database's same-named
-            // table and still reported success.
-            let _ = sid;
-            let table = qualify(&db, &table);
-            // Same reason as `ListDatabase`: the segment layer is a catalog
-            // read.
-            let rows = match engine {
-                Some(e) => text_cells(show_segments_rows(e, table.clone()).await),
-                None => text_cells(Vec::new()),
-            };
-            let columns: Vec<String> = SHOW_SEGMENTS_COLUMNS
-                .iter()
-                .map(|c| c.to_string())
-                .collect();
-            let types: Vec<String> = SHOW_SEGMENTS_TYPES.iter().map(|t| t.to_string()).collect();
-            let resp = select_response_from_typed(&columns, &types, &rows);
-            Ok(ArmResponse::Select(resp))
-        }
-        "ShowBlocks" => {
-            let (sid, db, table, segment) = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_block_args(&mut ip)?
-            };
-            let _ = sid;
-            let table = qualify(&db, &table);
-            // Same reason as `ListDatabase`.
-            let rows = match engine {
-                Some(e) => {
-                    text_cells(show_blocks_rows(e, table.clone(), segment.max(0) as u32).await)
-                }
-                None => text_cells(Vec::new()),
-            };
-            let columns: Vec<String> = SHOW_BLOCKS_COLUMNS.iter().map(|c| c.to_string()).collect();
-            let types: Vec<String> = SHOW_BLOCKS_TYPES.iter().map(|t| t.to_string()).collect();
-            let resp = select_response_from_typed(&columns, &types, &rows);
-            Ok(ArmResponse::Select(resp))
-        }
-        "Import" => {
-            let req = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_import_args(&mut ip)?
-            };
-            let table = if req.db.is_empty() {
-                req.table.clone()
-            } else {
-                format!("{}.{}", req.db, req.table)
-            };
-            let format = match req.file_type {
-                1 => "JSON",
-                2 => "JSONL",
-                3 => "FVECS",
-                _ => "CSV",
-            };
-            // C++ takes `delimiter[0]` and zsv treats NUL as `,`; an
-            // unset SDK option serialises as a single NUL byte.
-            let delimiter = match req.delimiter.chars().next() {
-                Some(c) if c != '\0' => c.to_string(),
-                _ => ",".to_string(),
-            };
-            // A tree, not a statement string: `file` and `delimiter` come from
-            // the client. `HEADER` is carried as an option; the reference's
-            // CSV reader consumes it (it validates and drops the first line).
-            let opts = vec![
-                ("DELIMITER".to_string(), delimiter),
-                ("FORMAT".to_string(), format.to_string()),
-                ("HEADER".to_string(), req.has_header.to_string()),
-            ];
-            let stmt = Statement::Copy {
-                table,
-                from: true,
-                path: req.file.clone(),
-                opts,
-            };
+            let get = |id: i16| fields.get(&id).cloned().unwrap_or_default();
             let resp = match engine.as_ref() {
-                Some(eng) => match eng.execute_parsed(vec![stmt], "").await {
-                    Ok(_) => CommonResponse {
-                        error_code: OK,
-                        error_msg: "OK".into(),
-                        session_id: req.session_id,
-                    },
-                    Err(e) => CommonResponse {
-                        error_code: e.status_code(),
-                        error_msg: e.to_string(),
-                        session_id: req.session_id,
-                    },
-                },
+                Some(eng) => {
+                    let res = if name == "CreateDatabaseSnapshot" {
+                        // `{2: db_name, 3: snapshot_name}`
+                        eng.create_database_snapshot(&get(3), &get(2)).await
+                    } else if name == "CreateSystemSnapshot" {
+                        // `{2: snapshot_name}`
+                        eng.create_system_snapshot(&get(2)).await
+                    } else if get(3).eq_ignore_ascii_case("system") {
+                        // `{2: snapshot_name, 3: scope}`: a system
+                        // snapshot nests its tables under each database,
+                        // so it has to go through the system restore - a
+                        // database restore reads the top-level
+                        // `table_snapshots`, which a system snapshot
+                        // does not have.
+                        eng.restore_system_snapshot(&get(2)).await
+                    } else if get(3).eq_ignore_ascii_case("database") {
+                        eng.restore_database_snapshot(&get(2)).await
+                    } else {
+                        eng.execute_parsed(vec![Statement::RestoreSnapshot { name: get(2) }], "")
+                            .await
+                            .map(|_| ())
+                    };
+                    match res {
+                        Ok(()) => CommonResponse {
+                            error_code: OK,
+                            error_msg: "OK".into(),
+                            session_id: sid,
+                        },
+                        Err(e) => CommonResponse {
+                            error_code: e.status_code(),
+                            error_msg: e.to_string(),
+                            session_id: sid,
+                        },
+                    }
+                }
                 None => CommonResponse {
                     error_code: 1,
                     error_msg: "no engine bound".into(),
-                    session_id: req.session_id,
+                    session_id: sid,
                 },
             };
             Ok(ArmResponse::Common(resp))
         }
-        "ShowColumns" => {
-            let (_sid, fields) = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_string_request(&mut ip)?
-            };
-            let db = fields.get(&1).cloned().unwrap_or_default();
-            let table = fields.get(&2).cloned().unwrap_or_default();
-            let full = full_table_name(&db, &table);
-            let resp = match &engine {
-                Some(eng) => match eng
-                    .execute_parsed(
-                        vec![Statement::ShowTableColumns {
-                            table: full.clone(),
-                        }],
-                        "",
-                    )
-                    .await
-                {
-                    Ok(rs) => {
-                        let mut rows: Vec<Vec<Value>> = Vec::new();
-                        for r in rs {
-                            if let QueryResult::Rows { rows: rw, .. } = r {
-                                rows = rw.rows();
-                            }
-                        }
-                        // The SQL renderer marks an absent comment
-                        // `(empty)`; the SDK sees an empty string.
-                        for row in rows.iter_mut() {
-                            if let Some(Value::Str(c)) = row.get_mut(3) {
-                                if c == "(empty)" {
-                                    c.clear();
-                                }
-                            }
-                        }
-                        select_response_from_typed(
-                            &[
-                                "name".to_string(),
-                                "type".to_string(),
-                                "default".to_string(),
-                                "comment".to_string(),
-                            ],
-                            &vec!["VARCHAR".to_string(); 4],
-                            &rows,
-                        )
-                    }
-                    Err(e) => SelectResponseWire {
-                        error_code: e.status_code(),
-                        error_msg: e.to_string(),
-                        column_defs: Vec::new(),
-                        column_fields: Vec::new(),
-                        extra_result: String::new(),
-                    },
-                },
-                None => SelectResponseWire {
-                    error_code: 1,
-                    error_msg: "no engine bound".into(),
-                    column_defs: Vec::new(),
-                    column_fields: Vec::new(),
-                    extra_result: String::new(),
-                },
-            };
-            Ok(ArmResponse::Select(resp))
-        }
-        "ListTable" => {
-            let (_sid, fields) = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_string_request(&mut ip)?
-            };
-            let db = fields.get(&1).cloned().unwrap_or_default();
-            let prefix = format!("{db}.");
-            // Same reason as `ListDatabase`: the catalog walk is RocksDB I/O.
-            let names: Vec<String> = match engine {
-                Some(eng) => executor::scheduler()
-                    .spawn_blocking(move || eng.catalog().list_tables())
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|t| db.is_empty() || t.name.starts_with(&prefix))
-                    .map(|t| {
-                        if db.is_empty() {
-                            t.name
-                        } else {
-                            t.name.trim_start_matches(&prefix).to_string()
-                        }
-                    })
-                    .collect(),
-                None => Vec::new(),
-            };
-            Ok(ArmResponse::List(names))
-        }
-        "ListIndex" => {
-            let (_sid, fields) = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_string_request(&mut ip)?
-            };
-            // `ListIndexRequest { 1: db_name, 2: table_name, ... }`: the
-            // database has to name the table, or a bare name resolved against
-            // the session's database and listed another database's indexes for
-            // the same table name.
-            let db = fields.get(&1).cloned().unwrap_or_default();
-            let table = qualify(&db, &fields.get(&2).cloned().unwrap_or_default());
-            // Same reason as `ListDatabase`: both branches walk the catalog
-            // store, and an empty table walks all of it.
-            let listed = match engine {
-                Some(eng) => {
-                    let named = table.clone();
-                    executor::scheduler()
-                        .spawn_blocking(move || {
-                            // An empty table means "every index"; a named one
-                            // resolves through the per-table directory.
-                            if named.is_empty() {
-                                eng.catalog().list_indexes()
-                            } else {
-                                eng.catalog().indexes_of_table(&named)
-                            }
-                        })
-                        .await
-                        .unwrap_or_default()
-                }
-                None => Vec::new(),
-            };
-            let names: Vec<String> = listed
-                .into_iter()
-                .filter(|im| {
-                    table.is_empty()
-                        || im.table == table
-                        || im.table.ends_with(&format!(".{table}"))
-                })
-                .map(|im| im.name)
-                .collect();
-            Ok(ArmResponse::List(names))
-        }
-        "ShowDatabase" => {
-            let (_sid, fields) = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                read_string_request(&mut ip)?
-            };
-            let db = fields.get(&1).cloned().unwrap_or_default();
-            let prefix = format!("{db}.");
-            // Same reason as `ListDatabase`.
-            let table_count = match engine {
-                Some(eng) => executor::scheduler()
-                    .spawn_blocking(move || eng.catalog().list_tables())
-                    .await
-                    .unwrap_or_default()
-                    .into_iter()
-                    .filter(|t| db.is_empty() || t.name.starts_with(&prefix))
-                    .count() as i64,
-                None => 0,
-            };
-            // Identifiers are normalised to lower case, so `SHOW DATABASE`
-            // echoes the canonical name even for `"DEFAULT_DB"`.
-            Ok(ArmResponse::ShowDatabase {
-                name: db.to_ascii_lowercase(),
-                table_count,
-                comment: String::new(),
-            })
-        }
-        "CreateIndex" => {
-            let req = {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                let r = read_create_index_args(&mut ip)?;
-                if std::env::var_os("INF_DEBUG_SQL").is_some() {
-                    eprintln!("[CREATEINDEX] {r:?}");
-                }
-                r
-            };
-            let full = full_table_name(&req.db_name, &req.table_name);
-            let target = req.function.clone().unwrap_or_else(|| req.column.clone());
-            let resp = if target.is_empty() {
-                CommonResponse {
-                    error_code: OK,
-                    error_msg: "OK".into(),
-                    session_id: req.session_id,
-                }
-            } else {
-                // Identifiers are case-insensitive; the catalog keeps the
-                // canonical lower-case spelling.
-                let name = req.index_name.to_ascii_lowercase();
-                // A tree, not a statement string: `index_name`, `target`,
-                // `index_type` and every parameter come from the client. The
-                // target still gets the parser's validation (see `index_target`).
-                let column = match index_target(&target) {
-                    Ok(c) => c,
-                    Err(msg) => {
-                        return Ok(ArmResponse::Common(CommonResponse {
-                            error_code: 3013,
-                            error_msg: msg,
-                            session_id: req.session_id,
-                        }))
-                    }
-                };
-                let stmt = Statement::CreateIndex {
-                    name: name.clone(),
-                    table: full.clone(),
-                    column,
-                    index_type: req.index_type.clone(),
-                    opts: index_params(&req.params),
-                    if_not_exists: req.conflict == 0,
-                };
-                let resp = run_statement(engine.as_ref(), stmt, req.session_id).await;
-                if resp.error_code == OK {
-                    if let Some(eng) = engine.as_ref() {
-                        eng.set_index_comment(&full, &name, &req.index_comment);
-                    }
-                }
-                resp
-            };
-            Ok(ArmResponse::Common(resp))
-        }
-        "ShowCurrentNode" => {
-            {
-                let mut ip = TBinaryInputProtocol::new(&mut reader, true);
-                skip_struct(&mut ip)?;
-            }
-            let (node_role, server_status) = peer.node_state();
-            Ok(ArmResponse::ShowCurrentNode {
-                node_role,
-                server_status,
-            })
-        }
+        // `RenameTable` is executed for real; the rest are engine-level
+        // maintenance that the in-memory engine has nothing to do for, so
+        // they report success rather than `unknown method`.
         "ShowSnapshot" => {
             let (sid, name) = {
                 let mut ip = TBinaryInputProtocol::new(&mut reader, true);
@@ -9139,6 +9369,96 @@ fn read_import_args(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Imp
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
+    use crate::service::Service;
+
+    /// A minimal `<Method>_args` body that `read_string_request` /
+    /// `read_common_args` accept: one `request` struct carrying only a session
+    /// id (and, when asked, a few string fields).
+    ///
+    /// `dispatch_arm` is a 270-branch match of Thrift decoders that the
+    /// connection tests exercise only for the handful of RPCs they call, so
+    /// most arms had no coverage at all. Every arm starts with the same decode
+    /// and ends in an `ArmResponse`, so a body that carries a session id and
+    /// nothing else is enough to drive the arm and observe its answer.
+    fn args_body(sid: i64, strs: &[(i16, &str)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut o = TBinaryOutputProtocol::new(&mut out, true);
+            // <Method>_args
+            o.write_struct_begin(&TStructIdentifier::new("Method_args"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))
+                .unwrap();
+            // <Method>Request
+            o.write_struct_begin(&TStructIdentifier::new("MethodRequest"))
+                .unwrap();
+            o.write_field_begin(&TFieldIdentifier::new("session_id", TType::I64, 1i16))
+                .unwrap();
+            o.write_i64(sid).unwrap();
+            o.write_field_end().unwrap();
+            for (id, text) in strs {
+                o.write_field_begin(&TFieldIdentifier::new("s", TType::String, *id))
+                    .unwrap();
+                o.write_string(text).unwrap();
+                o.write_field_end().unwrap();
+            }
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.write_field_end().unwrap();
+            o.write_field_stop().unwrap();
+            o.write_struct_end().unwrap();
+            o.flush().unwrap();
+        }
+        out
+    }
+
+    async fn call(
+        name: &str,
+        engine: Option<Arc<Engine>>,
+        peer: &PeerManager,
+        body: &[u8],
+    ) -> Result<ArmResponse> {
+        let sessions = RwLock::new(HashMap::new());
+        let next_session = AtomicI64::new(1);
+        dispatch_arm(name, body, engine, &sessions, &next_session, peer, 0).await
+    }
+
+    /// Every RPC name `dispatch_arm` serves must be recognized, including on a
+    /// server with no engine: the arm answers a `CommonResponse` carrying its
+    /// own error code, and must never fall through to `unknown method`.
+    ///
+    /// The bodies carry no real request fields, so an arm that needs one answers
+    /// an error. That is the point of the test: the name was routed, the decode
+    /// ran, and nothing panicked.
+    #[tokio::test]
+    async fn every_dispatchable_rpc_name_is_routed() {
+        let peer = PeerManager::new("leader", "127.0.0.1", 0);
+        for name in Service::DISPATCHABLE_RPC_NAMES {
+            let body = if *name == "Connect" {
+                args_body(0, &[])
+            } else {
+                args_body(1, &[])
+            };
+            let out = call(name, None, &peer, &body).await;
+            // Connect allocates a session id from the counter and has no engine
+            // requirement; every other arm either answers or reports why not.
+            assert!(
+                out.is_ok(),
+                "{name} must not fail at the dispatch layer: {:?}",
+                out.err()
+            );
+        }
+    }
+
+    /// An unknown name is the one case that must fall through.
+    #[tokio::test]
+    async fn an_unknown_rpc_name_is_rejected() {
+        let peer = PeerManager::new("leader", "127.0.0.1", 0);
+        match call("NoSuchRpc", None, &peer, &args_body(1, &[])).await {
+            Err(err) => assert!(err.to_string().contains("unknown method"), "{err}"),
+            Ok(_) => panic!("NoSuchRpc must not be routed, it answered an arm"),
+        }
+    }
 
     /// An untyped integer column is announced as the narrowest width that
     /// holds its values: `Int32` for a projection of INT columns (which is what
