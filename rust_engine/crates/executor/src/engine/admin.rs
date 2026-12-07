@@ -696,12 +696,24 @@ impl Engine {
             // so this writes them all.
             let _ = self.write_blocks_bounded_locked(table, u64::MAX);
         }
-        // The layout the row ids were allocated in, before anything moves:
-        // `next_seg` counts from every segment, and the append log is rebased
-        // against it.
-        let layout = self.segment_row_counts(table);
-        // One past every id the table has used, retired ones included.
-        let next_seg = self.next_segment_id(table);
+        // The merged segment: one past every id the table has used, retired
+        // ones included, and **claimed** in the allocator before a source row
+        // is read. An `INSERT` allocates inside its own commit, without the
+        // gates this pass holds, so one that commits while it runs opens the
+        // segment after this one instead of writing its rows at the same ids.
+        let claim = self.claim_compaction_segment(table).await?;
+        let next_seg = claim.segment;
+        #[cfg(test)]
+        crate::engine::statements::park_compaction(table, "claimed").await?;
+        // The layout the row ids were allocated in, before anything moves: the
+        // append log is rebased against it. Only the segments below the claim:
+        // every append made before the claim is in them, every later one is in
+        // a segment above it (`rebase_appends` keeps those after the merge).
+        let layout: Vec<(u32, u64)> = self
+            .segment_row_counts(table)
+            .into_iter()
+            .filter(|(segment, _)| *segment < next_seg)
+            .collect();
         // Only the picked segments' rows move, read one block at a time: a row
         // id names its segment, block and slot, so the walk never materialises
         // the table (compaction moves every row of its sources, and a table
@@ -778,13 +790,26 @@ impl Engine {
                 {
                     let mut tables = self.tables.lock().unwrap();
                     let entry = tables.entry(key).or_default();
-                    entry.row_counter = Some((next_seg, rows.len() as u32, true));
+                    claim.commit();
+                    // A writer that allocated after the claim opened a segment
+                    // past the merged one and owns the counter now; moving it back
+                    // would hand that writer's next rows a new segment for nothing.
+                    if !entry
+                        .row_counter
+                        .is_some_and(|(segment, _, _)| segment > next_seg)
+                    {
+                        entry.row_counter = Some((next_seg, rows.len() as u32, true));
+                    }
                     entry.write_batches = 1;
                     // The merged rows all live in the new segment; their source segment
                     // metas are garbage collected with the old row keys, while the
                     // segments this compaction did not pick keep theirs.
                     entry.segments.retain(|id, _| !sources.contains(id));
-                    if !rows.is_empty() {
+                    if rows.is_empty() {
+                        // Nothing to merge: the claimed segment stays empty and is
+                        // not listed, as no compaction ever wrote it.
+                        entry.segments.remove(&next_seg);
+                    } else {
                         entry.segments.insert(
                             next_seg,
                             SegmentEntry {
@@ -856,7 +881,7 @@ impl Engine {
                 // segment-id order and reads their block `version` files from the same
                 // log - and drops the merged segments' own boundaries.
                 if !rows.is_empty() {
-                    let totals = self.rebase_appends(
+                    let rebased = self.rebase_appends(
                         table,
                         &layout,
                         &sources,
@@ -867,16 +892,21 @@ impl Engine {
                     {
                         let mut tables = self.tables.lock().unwrap();
                         let entry = tables.entry(tkey.clone()).or_default();
-                        entry.append_totals = Some(totals.0.clone());
-                        entry.append_ts = Some(totals.1.clone());
+                        entry.append_totals = Some(rebased.totals.clone());
+                        entry.append_ts = Some(rebased.ts.clone());
                         // A merge writes the new segment's blocks from the merged rows
                         // in one go, like an import: the null bitmap covers exactly
                         // those rows (tail bits of the last byte stay clear).
-                        entry.append_copy = Some(totals.2.clone());
+                        entry.append_copy = Some(rebased.copy.clone());
+                        // The statements still waiting to stamp their record
+                        // (behind this pass's gates) find it where it is now.
+                        for index in entry.open_appends.values_mut() {
+                            *index = rebased.moved.get(*index).copied().unwrap_or(usize::MAX);
+                        }
                     }
-                    let _ = self.write_id_log(&appends_key(&tkey), &totals.0);
-                    let _ = self.write_id_log(&append_ts_key(&tkey), &totals.1);
-                    let _ = self.write_id_log(&append_copy_key(&tkey), &totals.2);
+                    let _ = self.write_id_log(&appends_key(&tkey), &rebased.totals);
+                    let _ = self.write_id_log(&append_ts_key(&tkey), &rebased.ts);
+                    let _ = self.write_id_log(&append_copy_key(&tkey), &rebased.copy);
                     // `PopulateIndex` runs inside the compaction transaction too, so the
                     // new segment's chunks carry its ts and cover the whole segment.
                     self.note_import_ts(table, next_seg, compact_ts);
