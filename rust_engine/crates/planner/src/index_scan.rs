@@ -461,6 +461,18 @@ impl FilterExpressionPushDownHelper {
                                 catalog,
                             );
                         }
+                        // A `BIGINT` of magnitude 2^53 or more rounds when cast
+                        // to `DOUBLE` (`2^53 + 1` casts to `2^53`), so no
+                        // integer bound selects exactly the rows whose cast
+                        // meets a bound that large. The scan evaluates it.
+                        if kind == ColumnKind::BigInt && raw.abs() >= (1u64 << 53) as f64 {
+                            return Ok(UnwindCast {
+                                column_id: 0,
+                                value: Value::Null,
+                                functional: None,
+                                compare_type: FilterCompareType::Invalid,
+                            });
+                        }
                         match integral_continue_double(raw, kind, compare_type) {
                             DoubleNarrow::Value(next_value) => Self::unwind_cast(
                                 source,

@@ -160,7 +160,7 @@ async fn check_every_stage(
     check(&e, &what("dumped"), "v", queries).await;
     e = reopen(e, dir.path()).await;
     check(&e, &what("reopened"), "v", queries).await;
-    e.optimize_all_secondary_indexes().await.unwrap();
+    optimize_merging(&e, &what("optimized")).await;
     check(&e, &what("optimized"), "v", queries).await;
     e = reopen(e, dir.path()).await;
     check(&e, &what("optimized and reopened"), "v", queries).await;
@@ -194,6 +194,16 @@ fn chunk_key_bytes(ty: &str, value: f64) -> Vec<u8> {
 
 fn holds(chunk: &[u8], key: &[u8]) -> bool {
     chunk.windows(key.len()).any(|window| window == key)
+}
+
+/// Optimizes `t`, and checks that the merge happened: the index had two or
+/// more chunks, and has one afterwards. Otherwise an optimize that merged
+/// nothing would pass, since the original chunks answer the same queries.
+async fn optimize_merging(e: &Engine, what: &str) {
+    let before = chunk_files(e).len();
+    assert!(before >= 2, "{what}: {before} chunk(s) before the optimize");
+    e.optimize_all_secondary_indexes().await.unwrap();
+    assert_eq!(chunk_files(e).len(), 1, "{what}: chunks after the optimize");
 }
 
 /// The issue's table (infiniflow/infinity#3637): `v = 2.1234567`, a range
@@ -267,11 +277,18 @@ async fn float_index_answers_like_the_scan_at_every_stage() {
                     .unwrap();
                 }
                 e.dump_index_transaction("t", "i").await.unwrap();
-                for stage in ["dumped", "optimized"] {
-                    if stage == "optimized" {
-                        e.optimize_all_secondary_indexes().await.unwrap();
-                    }
+                // A COPY into an empty table writes one chunk, so an optimize
+                // has nothing to merge there.
+                let stages: &[&str] = if write == "INSERT" {
+                    &["dumped", "optimized"]
+                } else {
+                    &["dumped"]
+                };
+                for &stage in stages {
                     let what = format!("{ty}{layout}, {write}, {stage}");
+                    if stage == "optimized" {
+                        optimize_merging(&e, &what).await;
+                    }
                     let chunks = chunk_files(&e);
                     assert!(!chunks.is_empty(), "{what}: no chunk");
                     for chunk in &chunks {
@@ -379,6 +396,80 @@ async fn float_index_takes_integer_bounds() {
     for (predicate, count) in [("v > 2 AND v < 3", 4), ("v > 2", 12), ("v = 2", 4)] {
         let got = ids(&e, &format!("SELECT id FROM t WHERE {predicate};")).await;
         assert_eq!(got.len(), count, "`{predicate}`");
+    }
+}
+
+/// `CAST(v AS DOUBLE)` on a `BIGINT` column: past 2^53 the cast rounds
+/// (`2^54 + 3` casts to `2^54 + 4`), so a bound stepped by a float ulp and
+/// mapped back to an integer drops rows whose cast meets it. Each query must
+/// return what the unindexed copy returns, at every stage.
+#[tokio::test]
+async fn bigint_cast_to_double_keeps_rows_past_2_pow_53() {
+    let values_text = [
+        "2",
+        "3",
+        "9007199254740992",
+        "9007199254740993",
+        "18014398509481984",
+        "18014398509481987",
+        "9223372036854775295",
+        "9223372036854775807",
+        "-9007199254740993",
+        "-9223372036854775807",
+    ];
+    let rows = |from: usize| {
+        values(
+            values_text
+                .iter()
+                .enumerate()
+                .map(|(i, v)| ((from + i) as i64, v.to_string())),
+        )
+    };
+    let predicates = [
+        "CAST(v AS DOUBLE) < 9223372036854775807",
+        "CAST(v AS DOUBLE) >= 9223372036854775807",
+        "CAST(v AS DOUBLE) > 18014398509481984",
+        "CAST(v AS DOUBLE) <= 9007199254740992",
+        "CAST(v AS DOUBLE) = 9007199254740992",
+        "CAST(v AS DOUBLE) < -9007199254740992",
+        "CAST(v AS DOUBLE) > 2",
+        "CAST(v AS DOUBLE) > 2 AND CAST(v AS DOUBLE) < 4",
+    ];
+    for layout in LAYOUTS {
+        let dir = tempdir().unwrap();
+        let mut e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for table in ["t", "u"] {
+            e.execute(&format!("CREATE TABLE {table} (id INT, v BIGINT);"))
+                .await
+                .unwrap();
+            e.execute(&format!("INSERT INTO {table} VALUES {};", rows(0)))
+                .await
+                .unwrap();
+        }
+        e.execute(&format!("CREATE INDEX i ON t (v){layout};"))
+            .await
+            .unwrap();
+        for stage in ["built", "inserted", "dumped", "reopened"] {
+            match stage {
+                "inserted" => {
+                    for table in ["t", "u"] {
+                        e.execute(&format!("INSERT INTO {table} VALUES {};", rows(10)))
+                            .await
+                            .unwrap();
+                    }
+                }
+                "dumped" => e.dump_index_transaction("t", "i").await.unwrap(),
+                "reopened" => e = reopen(e, dir.path()).await,
+                _ => {}
+            }
+            for predicate in predicates {
+                let want = ids(&e, &format!("SELECT id FROM u WHERE {predicate};")).await;
+                let got = ids(&e, &format!("SELECT id FROM t WHERE {predicate};")).await;
+                assert_eq!(got, want, "BIGINT{layout}, {stage}: `{predicate}`");
+            }
+        }
     }
 }
 
@@ -579,7 +670,7 @@ async fn functional_float_index_answers_like_the_scan() {
         check(&e, &what("inserted"), &column, &queries).await;
         e.dump_index_transaction("t", "i").await.unwrap();
         check(&e, &what("dumped"), &column, &queries).await;
-        e.optimize_all_secondary_indexes().await.unwrap();
+        optimize_merging(&e, &what("optimized")).await;
         check(&e, &what("optimized"), &column, &queries).await;
     }
 }
@@ -686,7 +777,7 @@ async fn float_index_reads_chunks_rounded_by_earlier_builds() {
             check(&e, &what("next to an exact chunk"), "v", &queries()).await;
             e = reopen(e, dir.path()).await;
             check(&e, &what("reopened"), "v", &queries()).await;
-            e.optimize_all_secondary_indexes().await.unwrap();
+            optimize_merging(&e, &what("merged")).await;
             check(&e, &what("merged"), "v", &queries()).await;
             e = reopen(e, dir.path()).await;
             check(&e, &what("merged and reopened"), "v", &queries()).await;
