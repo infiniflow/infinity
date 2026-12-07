@@ -1816,9 +1816,11 @@ async fn run_ast(
         .map_err(|e| engine_err(&e))
 }
 
+/// `/databases*`: the database-level routes, plus a dispatch into the
+/// router that owns the resource named by the segment after the table.
 async fn route_databases(
     engine: &Arc<Engine>,
-    _peer: &PeerManager,
+    peer: &PeerManager,
     method: &str,
     parts: &[&str],
     doc: &Json,
@@ -1907,6 +1909,40 @@ async fn route_databases(
                 ),
             )
         }
+        // Everything under `tables` belongs to one table; dispatch on the
+        // segment after its name.
+        (_, ["databases", _db, "tables", _table, "columns", ..]) => {
+            route_columns(engine, peer, method, parts, doc).await
+        }
+        (_, ["databases", _db, "tables", _table, "indexes", ..]) => {
+            route_indexes(engine, peer, method, parts, doc).await
+        }
+        (_, ["databases", _db, "tables", _table, "docs", ..]) => {
+            route_docs(engine, peer, method, parts, doc).await
+        }
+        (_, ["databases", _db, "tables", _table, "segments", ..]) => {
+            route_segments(engine, peer, method, parts, doc).await
+        }
+        // The table and everything that hangs off it: the collection
+        // (`/tables`), the table itself, the singular `table` alias, and the
+        // table-scoped verbs (`meta`, `rename`, `compact`, `optimize`).
+        (_, ["databases", _db, "tables", ..]) | (_, ["databases", _db, "table", ..]) => {
+            route_tables(engine, peer, method, parts, doc).await
+        }
+        _ => (404, "{\"error\":\"not found\"}".to_string()),
+    }
+}
+
+/// O
+#[allow(clippy::too_many_arguments)]
+async fn route_tables(
+    engine: &Arc<Engine>,
+    _peer: &PeerManager,
+    method: &str,
+    parts: &[&str],
+    doc: &Json,
+) -> (u16, String) {
+    match (method, parts) {
         // ---- tables ----
         ("POST", ["databases", db, "tables", table]) => {
             let Some(db) = ident(db) else {
@@ -2062,337 +2098,6 @@ async fn route_databases(
                     )
                 }
                 _ => err_response(3022, &format!("table '{table}' does not exist")),
-            }
-        }
-        ("POST", ["databases", db, "tables", table, "columns"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let fields = match doc.get("fields").and_then(Json::as_arr) {
-                Some(f) if !f.is_empty() => f,
-                _ => return err_response(3013, "syntax: no column definition"),
-            };
-            let mut cols = Vec::new();
-            for f in fields {
-                let name = f.get("name").and_then(Json::as_str).unwrap_or("");
-                let ty = f.get("type").and_then(Json::as_str).unwrap_or("varchar");
-                if safe_ident(name).is_none() {
-                    return err_response(3013, "syntax: invalid column name");
-                }
-                if let Some((code, msg)) = column_type_error(ty) {
-                    return err_response(code, &msg);
-                }
-                // `constraints: ["not null"]` is part of the column definition.
-                let not_null = f
-                    .get("constraints")
-                    .and_then(Json::as_arr)
-                    .map(|cs| {
-                        cs.iter().any(|c| {
-                            c.as_str()
-                                .map(|s| s.eq_ignore_ascii_case("not null") || s == "not_null")
-                                .unwrap_or(false)
-                        })
-                    })
-                    .unwrap_or(false);
-                cols.push(
-                    match column_def(
-                        name,
-                        ty,
-                        None,
-                        // A declared default must be applied to the rows already
-                        // stored.
-                        f.get("default"),
-                        not_null,
-                    ) {
-                        Ok(c) => c,
-                        Err(e) => return e,
-                    },
-                );
-            }
-            let stmt = Statement::AlterTableAdd {
-                table: format!("{db}.{table}"),
-                columns: cols,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        ("DELETE", ["databases", db, "tables", table, "columns"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let names: Vec<&str> = doc
-                .get("column_names")
-                .and_then(Json::as_arr)
-                .map(|a| a.iter().filter_map(Json::as_str).collect())
-                .unwrap_or_default();
-            let resp = ok_json();
-            for n in names {
-                if safe_ident(n).is_none() {
-                    return err_response(3003, "invalid column name");
-                }
-                let stmt = Statement::AlterTableDropColumn {
-                    table: format!("{db}.{table}"),
-                    column: n.to_ascii_lowercase(),
-                };
-                match run_ast(engine, stmt, "").await {
-                    Ok(_) => {}
-                    Err(e) => return e,
-                }
-            }
-            (200, resp)
-        }
-        ("GET", ["databases", db, "tables", table, "columns"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let stmt = Statement::ShowTableColumns {
-                table: format!("{db}.{table}"),
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(results) => {
-                    let (_, rows) = rows_of(results);
-                    let cols = rows
-                        .iter()
-                        .map(|r| {
-                            format!(
-                                "{{\"name\":\"{}\",\"type\":\"{}\",\"column_name\":\"{}\",\"column_type\":\"{}\",\"default\":{},\"comment\":{},\"constraints\":[]}}",
-                                json_escape(r.first().map(String::as_str).unwrap_or("")),
-                                json_escape(r.get(1).map(String::as_str).unwrap_or("")),
-                                json_escape(r.first().map(String::as_str).unwrap_or("")),
-                                json_escape(r.get(1).map(String::as_str).unwrap_or("")),
-                                match r.get(2).map(String::as_str).unwrap_or("") {
-                                    "" | "null" | "(empty)" => "null".to_string(),
-                                    d => format!("\"{}\"", json_escape(d)),
-                                },
-                                // SHOW renders an absent comment as "(empty)";
-                                // the SDK expects an empty string.
-                                match r.get(3).map(String::as_str).unwrap_or("") {
-                                    "" | "(empty)" => "\"\"".to_string(),
-                                    c => format!("\"{}\"", json_escape(c)),
-                                }
-                            )
-                        })
-                        .collect::<Vec<_>>()
-                        .join(",");
-                    (
-                        200,
-                        format!("{{\"error_code\":0,\"error_msg\":\"OK\",\"columns\":[{cols}]}}"),
-                    )
-                }
-                Err(e) => e,
-            }
-        }
-        // ---- index ----
-        ("POST", ["databases", db, "tables", table, "indexes", index]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            // Identifiers are case-insensitive; the catalog keeps the
-            // canonical lower-case spelling (as the Thrift `CreateIndex` does).
-            let index = index.to_ascii_lowercase();
-            let full = format!("{db}.{table}");
-            let (ignore, _) = match create_option_sql(doc) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let comment = doc
-                .get("comment")
-                .and_then(Json::as_str)
-                .unwrap_or("")
-                .to_string();
-            // The REST body is `{fields: [target], index: {type, …params}}`.
-            let column = doc
-                .get("fields")
-                .and_then(Json::as_arr)
-                .and_then(|a| a.first())
-                .and_then(Json::as_str)
-                .or_else(|| doc.get("column_name").and_then(Json::as_str))
-                .unwrap_or("");
-            let info = doc.get("index").cloned().unwrap_or(Json::Null);
-            // A functional secondary index shares the SECONDARY kind (the Thrift
-            // `IndexType` enum maps 5 onto 4 as well); the expression in
-            // `fields` is what makes it functional.
-            let kind = match info.get("type").and_then(Json::as_str).unwrap_or("") {
-                k if k.eq_ignore_ascii_case("SECONDARYFUNCTIONAL") => "SECONDARY",
-                k => k,
-            };
-            let mut raw: Vec<(String, String)> = Vec::new();
-            if let Some(map) = info.as_obj() {
-                for (k, v) in map {
-                    if k.eq_ignore_ascii_case("type") {
-                        continue;
-                    }
-                    // The reference lower-cases parameter names *and* values at
-                    // the API boundary (`Infinity::CreateIndex`), so over REST
-                    // `ANALYZER='STANDARD'` means `analyzer='standard'` too.
-                    let value = v
-                        .as_str()
-                        .map(|s| s.to_string())
-                        .unwrap_or_else(|| render_json(v))
-                        .to_lowercase();
-                    raw.push((k.to_ascii_uppercase(), value));
-                }
-            }
-            // A tree, not a statement string: `index`, `column` and every
-            // option come from the request body. The target still gets the same
-            // validation the SQL parser applied when it read `(column)`.
-            let column = match crate::index_target(column) {
-                Ok(c) => c,
-                Err(e) => return err_response(3013, &e),
-            };
-            let stmt = Statement::CreateIndex {
-                name: index.clone(),
-                table: full.clone(),
-                column,
-                index_type: kind.to_string(),
-                opts: crate::index_params(&raw),
-                if_not_exists: ignore,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => {
-                    // `SHOW INDEX` reports this back, as in the reference.
-                    engine.set_index_comment(&full, &index, &comment);
-                    (200, ok_json())
-                }
-                Err(e) => e,
-            }
-        }
-        // `ALTER INDEX … SET (topk=…)` only tunes a runtime hint; accept it
-        // (after checking the index exists) without changing the mirror.
-        ("PUT", ["databases", db, "tables", table, "indexes", index]) => {
-            let (Some(_db), Some(table), Some(index)) = (ident(db), ident(table), ident(index))
-            else {
-                return (404, String::new());
-            };
-            let full = format!("{db}.{table}");
-            let exists = engine
-                .catalog()
-                .index_by_name(&full, &index)
-                .map(|i| i.is_some())
-                .unwrap_or(false);
-            if !exists {
-                return err_response(3023, &format!("index '{index}' does not exist"));
-            }
-            (200, ok_json())
-        }
-        ("DELETE", ["databases", db, "tables", table, "indexes", index]) => {
-            let (Some(db), Some(table), Some(index)) = (ident(db), ident(table), ident(index))
-            else {
-                return (404, String::new());
-            };
-            let drop_ignore = match drop_option_sql(doc) {
-                Ok(v) => v,
-                Err(e) => return e,
-            };
-            let stmt = Statement::DropIndex {
-                name: index.clone(),
-                table: Some(format!("{db}.{table}")),
-                if_exists: drop_ignore,
-            };
-            match run_ast(engine, stmt, "").await {
-                Ok(_) => (200, ok_json()),
-                Err(e) => e,
-            }
-        }
-        // `DumpIndex` flushes the memory index into on-disk chunks; the Thrift
-        // request of the same name calls the very same entry point.
-        ("PUT", ["databases", db, "tables", table, "indexes", index, "dump"]) => {
-            let (Some(db), Some(table), Some(index)) = (ident(db), ident(table), ident(index))
-            else {
-                return (404, String::new());
-            };
-            let full = format!("{db}.{table}");
-            match engine.dump_index_transaction(&full, &index).await {
-                Ok(()) => (200, ok_json()),
-                Err(e) => engine_err(&e),
-            }
-        }
-        ("GET", ["databases", db, "tables", table, "indexes"]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let full = format!("{db}.{table}");
-            let names: Vec<String> = engine
-                .catalog()
-                .indexes_of_table(&full)
-                .unwrap_or_default()
-                .into_iter()
-                .map(|i| i.name)
-                .collect();
-            let list = names
-                .iter()
-                .map(|n| format!("\"{}\"", json_escape(n)))
-                .collect::<Vec<_>>()
-                .join(",");
-            // The reference's `ListTableIndexesHandler` fills `index_name`,
-            // `index_type` and `index_column_names`; the list route used to
-            // emit only the first, which left the GUI's Indexes page with two
-            // blank columns.
-            let metas = engine.catalog().indexes_of_table(&full).unwrap_or_default();
-            let objs = metas
-                .iter()
-                .map(|i| {
-                    format!(
-                        "{{\"index_name\":\"{}\",\"index_type\":\"{}\",\"index_column_names\":\"{}\"}}",
-                        json_escape(&i.name),
-                        json_escape(&i.index_type),
-                        json_escape(&i.column)
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            (
-                200,
-                format!(
-                    "{{\"error_code\":0,\"error_msg\":\"OK\",\"indexes\":[{objs}],\"index_names\":[{list}]}}"
-                ),
-            )
-        }
-        ("GET", ["databases", db, "tables", table, "indexes", index]) => {
-            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
-                return (404, String::new());
-            };
-            let full = format!("{db}.{table}");
-            let found = engine
-                .catalog()
-                .indexes_of_table(&full)
-                .unwrap_or_default()
-                .into_iter()
-                .find(|i| i.name.eq_ignore_ascii_case(index));
-            match found {
-                Some(i) => {
-                    // The same three fields `ShowIndex` reports over Thrift:
-                    // they are what a caller uses to confirm the encoding,
-                    // build type and LSG config an index was created with.
-                    let info = engine.show_index_info(&full, &i.name);
-                    let (other, store_dir, seg_count) = match &info {
-                        Some(info) => (
-                            json_escape(&info.other_parameters),
-                            json_escape(&info.store_dir),
-                            info.segment_index_count.to_string(),
-                        ),
-                        None => (String::new(), String::new(), String::new()),
-                    };
-                    (
-                        200,
-                        format!(
-                            "{{\"error_code\":0,\"error_msg\":\"OK\",\"database_name\":\"{}\",\"table_name\":\"{}\",\"index_name\":\"{}\",\"index_comment\":\"{}\",\"index_type\":\"{}\",\"index_column_names\":\"{}\",\"index_column_ids\":\"{}\",\"index_function_info\":\"\",\"other_parameters\":\"{}\",\"store_dir\":\"{}\",\"segment_index_count\":\"{}\"}}",
-                            json_escape(&db),
-                            json_escape(&table),
-                            json_escape(&i.name),
-                            json_escape(&engine.index_comment(&full, &i.name).unwrap_or_default()),
-                            json_escape(&i.index_type),
-                            json_escape(&i.column),
-                            json_escape(&column_id_of(engine, &full, &i.column)),
-                            other,
-                            store_dir,
-                            seg_count
-                        ),
-                    )
-                }
-                None => err_response(3023, &format!("index '{index}' does not exist")),
             }
         }
         ("GET", ["databases", db, "tables", table, "meta"]) => {
@@ -2665,82 +2370,379 @@ async fn route_databases(
                 Err(e) => engine_err(&e),
             }
         }
-        ("GET", ["databases", db, "tables", table, "segments"]) => {
+        _ => (404, "{\"error\":\"not found\"}".to_string()),
+    }
+}
+
+/// A
+#[allow(clippy::too_many_arguments)]
+async fn route_columns(
+    engine: &Arc<Engine>,
+    _peer: &PeerManager,
+    method: &str,
+    parts: &[&str],
+    doc: &Json,
+) -> (u16, String) {
+    match (method, parts) {
+        ("POST", ["databases", db, "tables", table, "columns"]) => {
             let (Some(db), Some(table)) = (ident(db), ident(table)) else {
                 return (404, String::new());
             };
-            // `ShowSegmentsListHandler`: the `SHOW SEGMENTS` rows, plus the
-            // table name.
-            let rows =
-                crate::show_segments_rows(std::sync::Arc::clone(engine), format!("{db}.{table}"))
-                    .await;
-            let items = rows
-                .iter()
-                .map(|row| {
-                    let fields: Vec<String> = row
+            let fields = match doc.get("fields").and_then(Json::as_arr) {
+                Some(f) if !f.is_empty() => f,
+                _ => return err_response(3013, "syntax: no column definition"),
+            };
+            let mut cols = Vec::new();
+            for f in fields {
+                let name = f.get("name").and_then(Json::as_str).unwrap_or("");
+                let ty = f.get("type").and_then(Json::as_str).unwrap_or("varchar");
+                if safe_ident(name).is_none() {
+                    return err_response(3013, "syntax: invalid column name");
+                }
+                if let Some((code, msg)) = column_type_error(ty) {
+                    return err_response(code, &msg);
+                }
+                // `constraints: ["not null"]` is part of the column definition.
+                let not_null = f
+                    .get("constraints")
+                    .and_then(Json::as_arr)
+                    .map(|cs| {
+                        cs.iter().any(|c| {
+                            c.as_str()
+                                .map(|s| s.eq_ignore_ascii_case("not null") || s == "not_null")
+                                .unwrap_or(false)
+                        })
+                    })
+                    .unwrap_or(false);
+                cols.push(
+                    match column_def(
+                        name,
+                        ty,
+                        None,
+                        // A declared default must be applied to the rows already
+                        // stored.
+                        f.get("default"),
+                        not_null,
+                    ) {
+                        Ok(c) => c,
+                        Err(e) => return e,
+                    },
+                );
+            }
+            let stmt = Statement::AlterTableAdd {
+                table: format!("{db}.{table}"),
+                columns: cols,
+            };
+            match run_ast(engine, stmt, "").await {
+                Ok(_) => (200, ok_json()),
+                Err(e) => e,
+            }
+        }
+        ("DELETE", ["databases", db, "tables", table, "columns"]) => {
+            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
+                return (404, String::new());
+            };
+            let names: Vec<&str> = doc
+                .get("column_names")
+                .and_then(Json::as_arr)
+                .map(|a| a.iter().filter_map(Json::as_str).collect())
+                .unwrap_or_default();
+            let resp = ok_json();
+            for n in names {
+                if safe_ident(n).is_none() {
+                    return err_response(3003, "invalid column name");
+                }
+                let stmt = Statement::AlterTableDropColumn {
+                    table: format!("{db}.{table}"),
+                    column: n.to_ascii_lowercase(),
+                };
+                match run_ast(engine, stmt, "").await {
+                    Ok(_) => {}
+                    Err(e) => return e,
+                }
+            }
+            (200, resp)
+        }
+        ("GET", ["databases", db, "tables", table, "columns"]) => {
+            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
+                return (404, String::new());
+            };
+            let stmt = Statement::ShowTableColumns {
+                table: format!("{db}.{table}"),
+            };
+            match run_ast(engine, stmt, "").await {
+                Ok(results) => {
+                    let (_, rows) = rows_of(results);
+                    let cols = rows
                         .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
+                        .map(|r| {
                             format!(
-                                "\"{}\":\"{}\"",
-                                json_escape(SHOW_SEGMENTS_COLUMNS[i]),
-                                json_escape(v)
+                                "{{\"name\":\"{}\",\"type\":\"{}\",\"column_name\":\"{}\",\"column_type\":\"{}\",\"default\":{},\"comment\":{},\"constraints\":[]}}",
+                                json_escape(r.first().map(String::as_str).unwrap_or("")),
+                                json_escape(r.get(1).map(String::as_str).unwrap_or("")),
+                                json_escape(r.first().map(String::as_str).unwrap_or("")),
+                                json_escape(r.get(1).map(String::as_str).unwrap_or("")),
+                                match r.get(2).map(String::as_str).unwrap_or("") {
+                                    "" | "null" | "(empty)" => "null".to_string(),
+                                    d => format!("\"{}\"", json_escape(d)),
+                                },
+                                // SHOW renders an absent comment as "(empty)";
+                                // the SDK expects an empty string.
+                                match r.get(3).map(String::as_str).unwrap_or("") {
+                                    "" | "(empty)" => "\"\"".to_string(),
+                                    c => format!("\"{}\"", json_escape(c)),
+                                }
                             )
                         })
-                        .collect();
-                    format!("{{{}}}", fields.join(","))
+                        .collect::<Vec<_>>()
+                        .join(",");
+                    (
+                        200,
+                        format!("{{\"error_code\":0,\"error_msg\":\"OK\",\"columns\":[{cols}]}}"),
+                    )
+                }
+                Err(e) => e,
+            }
+        }
+        _ => (404, "{\"error\":\"not found\"}".to_string()),
+    }
+}
+
+/// A
+#[allow(clippy::too_many_arguments)]
+async fn route_indexes(
+    engine: &Arc<Engine>,
+    _peer: &PeerManager,
+    method: &str,
+    parts: &[&str],
+    doc: &Json,
+) -> (u16, String) {
+    match (method, parts) {
+        // ---- index ----
+        ("POST", ["databases", db, "tables", table, "indexes", index]) => {
+            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
+                return (404, String::new());
+            };
+            // Identifiers are case-insensitive; the catalog keeps the
+            // canonical lower-case spelling (as the Thrift `CreateIndex` does).
+            let index = index.to_ascii_lowercase();
+            let full = format!("{db}.{table}");
+            let (ignore, _) = match create_option_sql(doc) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let comment = doc
+                .get("comment")
+                .and_then(Json::as_str)
+                .unwrap_or("")
+                .to_string();
+            // The REST body is `{fields: [target], index: {type, …params}}`.
+            let column = doc
+                .get("fields")
+                .and_then(Json::as_arr)
+                .and_then(|a| a.first())
+                .and_then(Json::as_str)
+                .or_else(|| doc.get("column_name").and_then(Json::as_str))
+                .unwrap_or("");
+            let info = doc.get("index").cloned().unwrap_or(Json::Null);
+            // A functional secondary index shares the SECONDARY kind (the Thrift
+            // `IndexType` enum maps 5 onto 4 as well); the expression in
+            // `fields` is what makes it functional.
+            let kind = match info.get("type").and_then(Json::as_str).unwrap_or("") {
+                k if k.eq_ignore_ascii_case("SECONDARYFUNCTIONAL") => "SECONDARY",
+                k => k,
+            };
+            let mut raw: Vec<(String, String)> = Vec::new();
+            if let Some(map) = info.as_obj() {
+                for (k, v) in map {
+                    if k.eq_ignore_ascii_case("type") {
+                        continue;
+                    }
+                    // The reference lower-cases parameter names *and* values at
+                    // the API boundary (`Infinity::CreateIndex`), so over REST
+                    // `ANALYZER='STANDARD'` means `analyzer='standard'` too.
+                    let value = v
+                        .as_str()
+                        .map(|s| s.to_string())
+                        .unwrap_or_else(|| render_json(v))
+                        .to_lowercase();
+                    raw.push((k.to_ascii_uppercase(), value));
+                }
+            }
+            // A tree, not a statement string: `index`, `column` and every
+            // option come from the request body. The target still gets the same
+            // validation the SQL parser applied when it read `(column)`.
+            let column = match crate::index_target(column) {
+                Ok(c) => c,
+                Err(e) => return err_response(3013, &e),
+            };
+            let stmt = Statement::CreateIndex {
+                name: index.clone(),
+                table: full.clone(),
+                column,
+                index_type: kind.to_string(),
+                opts: crate::index_params(&raw),
+                if_not_exists: ignore,
+            };
+            match run_ast(engine, stmt, "").await {
+                Ok(_) => {
+                    // `SHOW INDEX` reports this back, as in the reference.
+                    engine.set_index_comment(&full, &index, &comment);
+                    (200, ok_json())
+                }
+                Err(e) => e,
+            }
+        }
+        // `ALTER INDEX … SET (topk=…)` only tunes a runtime hint; accept it
+        // (after checking the index exists) without changing the mirror.
+        ("PUT", ["databases", db, "tables", table, "indexes", index]) => {
+            let (Some(_db), Some(table), Some(index)) = (ident(db), ident(table), ident(index))
+            else {
+                return (404, String::new());
+            };
+            let full = format!("{db}.{table}");
+            let exists = engine
+                .catalog()
+                .index_by_name(&full, &index)
+                .map(|i| i.is_some())
+                .unwrap_or(false);
+            if !exists {
+                return err_response(3023, &format!("index '{index}' does not exist"));
+            }
+            (200, ok_json())
+        }
+        ("DELETE", ["databases", db, "tables", table, "indexes", index]) => {
+            let (Some(db), Some(table), Some(index)) = (ident(db), ident(table), ident(index))
+            else {
+                return (404, String::new());
+            };
+            let drop_ignore = match drop_option_sql(doc) {
+                Ok(v) => v,
+                Err(e) => return e,
+            };
+            let stmt = Statement::DropIndex {
+                name: index.clone(),
+                table: Some(format!("{db}.{table}")),
+                if_exists: drop_ignore,
+            };
+            match run_ast(engine, stmt, "").await {
+                Ok(_) => (200, ok_json()),
+                Err(e) => e,
+            }
+        }
+        // `DumpIndex` flushes the memory index into on-disk chunks; the Thrift
+        // request of the same name calls the very same entry point.
+        ("PUT", ["databases", db, "tables", table, "indexes", index, "dump"]) => {
+            let (Some(db), Some(table), Some(index)) = (ident(db), ident(table), ident(index))
+            else {
+                return (404, String::new());
+            };
+            let full = format!("{db}.{table}");
+            match engine.dump_index_transaction(&full, &index).await {
+                Ok(()) => (200, ok_json()),
+                Err(e) => engine_err(&e),
+            }
+        }
+        ("GET", ["databases", db, "tables", table, "indexes"]) => {
+            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
+                return (404, String::new());
+            };
+            let full = format!("{db}.{table}");
+            let names: Vec<String> = engine
+                .catalog()
+                .indexes_of_table(&full)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|i| i.name)
+                .collect();
+            let list = names
+                .iter()
+                .map(|n| format!("\"{}\"", json_escape(n)))
+                .collect::<Vec<_>>()
+                .join(",");
+            // The reference's `ListTableIndexesHandler` fills `index_name`,
+            // `index_type` and `index_column_names`; the list route used to
+            // emit only the first, which left the GUI's Indexes page with two
+            // blank columns.
+            let metas = engine.catalog().indexes_of_table(&full).unwrap_or_default();
+            let objs = metas
+                .iter()
+                .map(|i| {
+                    format!(
+                        "{{\"index_name\":\"{}\",\"index_type\":\"{}\",\"index_column_names\":\"{}\"}}",
+                        json_escape(&i.name),
+                        json_escape(&i.index_type),
+                        json_escape(&i.column)
+                    )
                 })
                 .collect::<Vec<_>>()
                 .join(",");
             (
                 200,
                 format!(
-                    "{{\"error_code\":0,\"table_name\":\"{}\",\"segments\":[{}]}}",
-                    json_escape(&table),
-                    items
+                    "{{\"error_code\":0,\"error_msg\":\"OK\",\"indexes\":[{objs}],\"index_names\":[{list}]}}"
                 ),
             )
         }
-        ("GET", ["databases", db, "tables", table, "segments", seg, "blocks"]) => {
+        ("GET", ["databases", db, "tables", table, "indexes", index]) => {
             let (Some(db), Some(table)) = (ident(db), ident(table)) else {
                 return (404, String::new());
             };
-            let Ok(segment) = seg.parse::<u32>() else {
-                return err_response(3037, "invalid segment id");
-            };
-            // `ShowBlocksListHandler`.
-            let rows = crate::show_blocks_rows(
-                std::sync::Arc::clone(engine),
-                format!("{db}.{table}"),
-                segment,
-            )
-            .await;
-            let items = rows
-                .iter()
-                .map(|row| {
-                    let fields: Vec<String> = row
-                        .iter()
-                        .enumerate()
-                        .map(|(i, v)| {
-                            format!(
-                                "\"{}\":\"{}\"",
-                                json_escape(SHOW_BLOCKS_COLUMNS[i]),
-                                json_escape(v)
-                            )
-                        })
-                        .collect();
-                    format!("{{{}}}", fields.join(","))
-                })
-                .collect::<Vec<_>>()
-                .join(",");
-            (
-                200,
-                format!(
-                    "{{\"error_code\":0,\"segment_id\":{segment},\"blocks\":[{}]}}",
-                    items
-                ),
-            )
+            let full = format!("{db}.{table}");
+            let found = engine
+                .catalog()
+                .indexes_of_table(&full)
+                .unwrap_or_default()
+                .into_iter()
+                .find(|i| i.name.eq_ignore_ascii_case(index));
+            match found {
+                Some(i) => {
+                    // The same three fields `ShowIndex` reports over Thrift:
+                    // they are what a caller uses to confirm the encoding,
+                    // build type and LSG config an index was created with.
+                    let info = engine.show_index_info(&full, &i.name);
+                    let (other, store_dir, seg_count) = match &info {
+                        Some(info) => (
+                            json_escape(&info.other_parameters),
+                            json_escape(&info.store_dir),
+                            info.segment_index_count.to_string(),
+                        ),
+                        None => (String::new(), String::new(), String::new()),
+                    };
+                    (
+                        200,
+                        format!(
+                            "{{\"error_code\":0,\"error_msg\":\"OK\",\"database_name\":\"{}\",\"table_name\":\"{}\",\"index_name\":\"{}\",\"index_comment\":\"{}\",\"index_type\":\"{}\",\"index_column_names\":\"{}\",\"index_column_ids\":\"{}\",\"index_function_info\":\"\",\"other_parameters\":\"{}\",\"store_dir\":\"{}\",\"segment_index_count\":\"{}\"}}",
+                            json_escape(&db),
+                            json_escape(&table),
+                            json_escape(&i.name),
+                            json_escape(&engine.index_comment(&full, &i.name).unwrap_or_default()),
+                            json_escape(&i.index_type),
+                            json_escape(&i.column),
+                            json_escape(&column_id_of(engine, &full, &i.column)),
+                            other,
+                            store_dir,
+                            seg_count
+                        ),
+                    )
+                }
+                None => err_response(3023, &format!("index '{index}' does not exist")),
+            }
         }
+        _ => (404, "{\"error\":\"not found\"}".to_string()),
+    }
+}
+
+/// A
+#[allow(clippy::too_many_arguments)]
+async fn route_docs(
+    engine: &Arc<Engine>,
+    _peer: &PeerManager,
+    method: &str,
+    parts: &[&str],
+    doc: &Json,
+) -> (u16, String) {
+    match (method, parts) {
         // ---- docs: insert / delete / update / search ----
         ("POST", ["databases", db, "tables", table, "docs"]) => {
             let (Some(db), Some(table)) = (ident(db), ident(table)) else {
@@ -3008,8 +3010,96 @@ async fn route_databases(
                 Err(e) => e,
             }
         }
-        // ---- configs (`ShowConfigsHandler` / `ShowConfigHandler` /
-        //      `SetConfigHandler`, http_server_impl.cpp:2469-2900) ----
+        _ => (404, "{\"error\":\"not found\"}".to_string()),
+    }
+}
+
+/// A
+#[allow(clippy::too_many_arguments)]
+async fn route_segments(
+    engine: &Arc<Engine>,
+    _peer: &PeerManager,
+    method: &str,
+    parts: &[&str],
+    _doc: &Json,
+) -> (u16, String) {
+    match (method, parts) {
+        ("GET", ["databases", db, "tables", table, "segments"]) => {
+            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
+                return (404, String::new());
+            };
+            // `ShowSegmentsListHandler`: the `SHOW SEGMENTS` rows, plus the
+            // table name.
+            let rows =
+                crate::show_segments_rows(std::sync::Arc::clone(engine), format!("{db}.{table}"))
+                    .await;
+            let items = rows
+                .iter()
+                .map(|row| {
+                    let fields: Vec<String> = row
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            format!(
+                                "\"{}\":\"{}\"",
+                                json_escape(SHOW_SEGMENTS_COLUMNS[i]),
+                                json_escape(v)
+                            )
+                        })
+                        .collect();
+                    format!("{{{}}}", fields.join(","))
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            (
+                200,
+                format!(
+                    "{{\"error_code\":0,\"table_name\":\"{}\",\"segments\":[{}]}}",
+                    json_escape(&table),
+                    items
+                ),
+            )
+        }
+        ("GET", ["databases", db, "tables", table, "segments", seg, "blocks"]) => {
+            let (Some(db), Some(table)) = (ident(db), ident(table)) else {
+                return (404, String::new());
+            };
+            let Ok(segment) = seg.parse::<u32>() else {
+                return err_response(3037, "invalid segment id");
+            };
+            // `ShowBlocksListHandler`.
+            let rows = crate::show_blocks_rows(
+                std::sync::Arc::clone(engine),
+                format!("{db}.{table}"),
+                segment,
+            )
+            .await;
+            let items = rows
+                .iter()
+                .map(|row| {
+                    let fields: Vec<String> = row
+                        .iter()
+                        .enumerate()
+                        .map(|(i, v)| {
+                            format!(
+                                "\"{}\":\"{}\"",
+                                json_escape(SHOW_BLOCKS_COLUMNS[i]),
+                                json_escape(v)
+                            )
+                        })
+                        .collect();
+                    format!("{{{}}}", fields.join(","))
+                })
+                .collect::<Vec<_>>()
+                .join(",");
+            (
+                200,
+                format!(
+                    "{{\"error_code\":0,\"segment_id\":{segment},\"blocks\":[{}]}}",
+                    items
+                ),
+            )
+        }
         _ => (404, "{\"error\":\"not found\"}".to_string()),
     }
 }
