@@ -18,6 +18,10 @@ name: release
 #   - `ubuntu-24.04-arm` is a native arm64 runner, so arm64 needs no QEMU.
 #   - macOS is a separate job because it ships a tarball only and needs no
 #     dpkg/rpm.
+#
+# Both Linux runners are pinned to 24.04 rather than `-latest`: the binary links
+# against the runner's glibc, and 24.04 is the documented floor (glibc 2.39).
+# `-latest` would silently raise that floor when GitHub moves it.
 
 on:
   schedule:
@@ -90,10 +94,16 @@ jobs:
         # `os` is spelled out on every entry, not only on macOS: a `!matrix.os`
         # condition reading an *undefined* key is not obvious, and two rows
         # differing only in `runs-on` are what make the job name ambiguous.
+        #
+        # The amd64 runner is pinned to `ubuntu-24.04` rather than
+        # `ubuntu-latest`: the binary is linked against the build host's glibc,
+        # and the documented floor (glibc 2.39) is exactly 24.04's. `-latest`
+        # moves to the next LTS on its own schedule, which would raise the floor
+        # of the published packages without a line changing here.
         include:
           - os: linux
             arch: amd64
-            runs-on: ubuntu-latest
+            runs-on: ubuntu-24.04
             target_cpu: x86-64-v3
           - os: linux
             arch: arm64
@@ -218,7 +228,11 @@ jobs:
   # is assembled here from the same inputs the script used.
   image:
     needs: [prepare, packages]
-    runs-on: ubuntu-latest
+    # Pinned to 24.04 for the same reason the amd64 packages job is: this job
+    # rebuilds the binary, and the base image it goes into is glibc 2.39. A
+    # `-latest` that moved to a newer LTS would produce a binary the image
+    # cannot load.
+    runs-on: ubuntu-24.04
     steps:
       - name: Check out code
         uses: actions/checkout@v6
