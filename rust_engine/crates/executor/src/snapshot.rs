@@ -837,13 +837,24 @@ impl Engine {
                 continue;
             }
             let kind = json_str(base, "index_type");
+            // The record carries the options too (analyzer, metric,
+            // cardinality, ...): pass the ones reopening a directory reads
+            // back from it. Passing none gave every index its kind's
+            // defaults.
+            let options = value_format::index_def_from_json(base)
+                .map(|def| catalog::layout::index_options_of(&def))
+                .unwrap_or_default();
             if self
                 .storage
                 .catalog
-                .create_index_typed(&index_name, &name, &column, &kind, &[])
+                .create_index_typed(&index_name, &name, &column, &kind, &options)
                 .is_ok()
                 && self.table_schema(&name)?.iter().any(|c| c == &column)
             {
+                // As `CREATE INDEX` does: the analyzer maps may already have
+                // been filled from the catalog, by an index restored before
+                // this one, and would then never learn this one's analyzer.
+                self.reload_analyzers(&name);
                 // `build_index` is secondary-only; every other kind gets the
                 // same `blocks - chunks` recovery the open walk runs, so a
                 // restored table answers a query immediately. A query reads the

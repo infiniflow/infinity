@@ -554,9 +554,14 @@ impl Engine {
             return;
         }
         if kind.eq_ignore_ascii_case("FULLTEXT") {
+            // With the record's own tokenizer, as `recover_mem_index` does:
+            // the column's is the one a plain `MATCH` resolves to, which gave
+            // every other `FULLTEXT` index of the column that index's postings.
             let tokenizer = self.index_tokenizer(&table, column);
             if let Some(id) = self.index_id_named(&table, index_name) {
-                let _ = self.text_index_build(&table, id, column, tokenizer).await;
+                let _ = self
+                    .text_index_with_tokenizer_of_id(&table, id, column, tokenizer)
+                    .await;
             }
         }
     }
@@ -5839,6 +5844,14 @@ impl Engine {
     pub(crate) fn reload_analyzers(&self, table: &str) {
         let key = self.table_key(table);
         if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
+            entry.analyzers_loaded = false;
+            entry.analyzers_epoch = entry.analyzers_epoch.wrapping_add(1);
+        }
+    }
+
+    /// [`Self::reload_analyzers`] for every table the process has maps for.
+    pub(crate) fn reload_all_analyzers(&self) {
+        for entry in self.tables.lock().unwrap().values_mut() {
             entry.analyzers_loaded = false;
             entry.analyzers_epoch = entry.analyzers_epoch.wrapping_add(1);
         }

@@ -3546,6 +3546,13 @@ pub fn index_meta_of_with_map(
     Some(index_meta_with_table(def, table))
 }
 
+/// The `WITH` options an index record carries, in the form
+/// `Catalog::create_index_typed` takes: the ones reopening a directory reads
+/// back from the same record.
+pub fn index_options_of(def: &IndexDefValue) -> Vec<(String, String)> {
+    index_meta_with_table(def, String::new()).options
+}
+
 fn index_meta_with_table(def: &IndexDefValue, table: String) -> IndexMeta {
     let column = def.base.column_names.first().cloned().unwrap_or_default();
     // Carry the options the engine tracks on `IndexMeta`.
