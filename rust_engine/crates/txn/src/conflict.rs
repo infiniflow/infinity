@@ -515,6 +515,64 @@ mod tests {
         }
     }
 
+    fn update(table: &str, rows: &[u64], segments: &[u32]) -> TxnOp {
+        TxnOp::Update {
+            table: table.into(),
+            rows: rows.to_vec(),
+            segments: segments.to_vec(),
+        }
+    }
+
+    fn compact(table: &str, segments: &[u32]) -> TxnOp {
+        TxnOp::Compact {
+            table: table.into(),
+            segments: segments.to_vec(),
+        }
+    }
+
+    fn create_index(table: &str, index: &str, columns: &[&str]) -> TxnOp {
+        TxnOp::CreateIndex {
+            table: table.into(),
+            index: index.into(),
+            columns: columns.iter().map(|c| (*c).into()).collect(),
+        }
+    }
+
+    fn drop_index(table: &str, index: &str) -> TxnOp {
+        TxnOp::DropIndex {
+            table: table.into(),
+            index: index.into(),
+        }
+    }
+
+    fn dump(table: &str, index: &str, segments: &[u32]) -> TxnOp {
+        TxnOp::DumpMemIndex {
+            table: table.into(),
+            index: index.into(),
+            segments: segments.to_vec(),
+        }
+    }
+
+    fn drop_table(db: &str, table: &str) -> TxnOp {
+        TxnOp::DropTable {
+            db: db.into(),
+            table: table.into(),
+        }
+    }
+
+    fn drop_db(db: &str) -> TxnOp {
+        TxnOp::DropDatabase { db: db.into() }
+    }
+
+    /// `CreateTableSnapshot` covers one table; `CreateSystemSnapshot` covers
+    /// none, which is why the field is optional.
+    fn snapshot(name: &str, table: Option<&str>) -> TxnOp {
+        TxnOp::Snapshot {
+            name: name.into(),
+            table: table.map(Into::into),
+        }
+    }
+
     /// `new_txn_impl.cpp:3347-3424`: an append is table level - the row range
     /// does not exist yet when the check runs.
     #[test]
@@ -783,6 +841,354 @@ mod tests {
         assert_eq!(
             conflict_between(&append("db.t"), &drop_table),
             Some(Conflict::NoRetry)
+        );
+    }
+
+    /// `new_txn_impl.cpp:3426-3495`: an import carries the append rules
+    /// **without** the rename one, because the reference overload has no
+    /// `RenameTable` branch.
+    #[test]
+    fn an_import_conflicts_like_an_append_except_on_rename() {
+        let import = TxnOp::Import {
+            table: "db.t".into(),
+        };
+        assert_eq!(
+            conflict_between(&import, &create_index("db.t", "i", &["c"])),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(
+            conflict_between(
+                &import,
+                &TxnOp::AddColumn {
+                    table: "db.t".into()
+                }
+            ),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&import, &drop_table("db", "db.t")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&import, &drop_db("db")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&import, &snapshot("s", Some("db.t"))),
+            Some(Conflict::Retry)
+        );
+        // No rename rule on this overload, unlike `Append`.
+        let rename = TxnOp::RenameTable {
+            db: "db".into(),
+            old: "db.t".into(),
+            new: "t2".into(),
+        };
+        assert_eq!(conflict_between(&import, &rename), None);
+        assert_eq!(conflict_between(&import, &import), None);
+        assert_eq!(
+            conflict_between(&import, &create_index("db.u", "i", &["c"])),
+            None,
+            "another table's index is not this import's business"
+        );
+    }
+
+    /// `new_txn_impl.cpp:4135-4203`: a delete meets a compaction at table
+    /// level, a drop at table level, and a table snapshot; nothing else.
+    #[test]
+    fn a_delete_meets_compaction_drop_and_snapshot() {
+        let rows = delete("db.t", &[1]);
+        assert_eq!(
+            conflict_between(&rows, &compact("db.t", &[0])),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(conflict_between(&rows, &compact("db.u", &[0])), None);
+        assert_eq!(
+            conflict_between(&rows, &drop_table("db", "db.t")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&rows, &drop_db("db")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&rows, &snapshot("s", Some("db.t"))),
+            Some(Conflict::Retry)
+        );
+        // A system snapshot names no table, so it covers nothing.
+        assert_eq!(conflict_between(&rows, &snapshot("s", None)), None);
+    }
+
+    /// `new_txn_impl.cpp:4269-4375`: update-vs-schema and update-vs-index are
+    /// table level, update-vs-delete is row level.
+    #[test]
+    fn an_update_meets_schema_index_and_row_level_rules() {
+        let rows = update("db.t", &[1], &[0]);
+        for schema in [
+            TxnOp::AddColumn {
+                table: "db.t".into(),
+            },
+            TxnOp::DropColumn {
+                table: "db.t".into(),
+                columns: vec!["c".into()],
+            },
+        ] {
+            assert_eq!(
+                conflict_between(&rows, &schema),
+                Some(Conflict::Retry),
+                "{schema:?}"
+            );
+        }
+        assert_eq!(
+            conflict_between(&rows, &create_index("db.t", "i", &["c"])),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(
+            conflict_between(&rows, &drop_index("db.t", "i")),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(
+            conflict_between(&rows, &compact("db.t", &[5])),
+            Some(Conflict::Retry)
+        );
+        // Update-vs-delete is the only row-level rule on this side.
+        assert_eq!(
+            conflict_between(&rows, &delete("db.t", &[1, 2])),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(conflict_between(&rows, &delete("db.t", &[7])), None);
+        assert_eq!(
+            conflict_between(&rows, &drop_table("db", "db.t")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&rows, &drop_db("db")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&rows, &snapshot("s", Some("db.t"))),
+            Some(Conflict::Retry)
+        );
+    }
+
+    /// `new_txn_impl.cpp:3666-3767`: a compaction meets schema changes, index
+    /// changes and row writes on the table, plus a table snapshot.
+    #[test]
+    fn a_compaction_meets_schema_and_snapshot() {
+        let compact_one = compact("db.t", &[0, 1]);
+        assert_eq!(
+            conflict_between(&compact_one, &create_index("db.t", "i", &["c"])),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(
+            conflict_between(&compact_one, &update("db.t", &[1], &[0])),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(
+            conflict_between(&compact_one, &drop_table("db", "db.t")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&compact_one, &drop_db("db")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&compact_one, &snapshot("s", Some("db.t"))),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(
+            conflict_between(&compact_one, &compact("db.u", &[0])),
+            None,
+            "another table's compaction is a different segment set"
+        );
+    }
+
+    /// `new_txn_impl.cpp:4089-4098` and the dump overload: a dump conflicts
+    /// with a drop of its own index or its table.
+    #[test]
+    fn a_dump_meets_a_drop_of_its_own_index() {
+        let d = dump("db.t", "i", &[0]);
+        assert_eq!(
+            conflict_between(&d, &drop_index("db.t", "i")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(conflict_between(&d, &drop_index("db.t", "j")), None);
+        assert_eq!(
+            conflict_between(&d, &drop_table("db", "db.t")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&d, &drop_db("db")),
+            Some(Conflict::NoRetry)
+        );
+    }
+
+    /// `new_txn_impl.cpp:3769-3857`: creating an index conflicts with a drop
+    /// of one of its columns, with writes, and with a snapshot of the table.
+    #[test]
+    fn creating_an_index_meets_a_drop_of_its_columns() {
+        let index = create_index("db.t", "i", &["c1", "c2"]);
+        assert_eq!(
+            conflict_between(
+                &index,
+                &TxnOp::DropColumn {
+                    table: "db.t".into(),
+                    columns: vec!["c2".into(), "c3".into()],
+                }
+            ),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(
+                &index,
+                &TxnOp::DropColumn {
+                    table: "db.t".into(),
+                    columns: vec!["c3".into()],
+                }
+            ),
+            None,
+            "a disjoint column set is not this index's business"
+        );
+        assert_eq!(
+            conflict_between(&index, &create_index("db.t", "i", &["c"])),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&index, &create_index("db.t", "j", &["c"])),
+            None
+        );
+        let import = TxnOp::Import {
+            table: "db.t".into(),
+        };
+        assert_eq!(conflict_between(&index, &import), Some(Conflict::Retry));
+        assert_eq!(
+            conflict_between(&index, &drop_table("db", "db.t")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&index, &drop_db("db")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&index, &snapshot("s", Some("db.t"))),
+            Some(Conflict::Retry)
+        );
+    }
+
+    /// `new_txn_impl.cpp:3859-3907`: dropping an index meets another drop of
+    /// it, its table, its database, and a snapshot of the table.
+    #[test]
+    fn dropping_an_index_meets_its_table_and_snapshot() {
+        let d = drop_index("db.t", "i");
+        assert_eq!(
+            conflict_between(&d, &drop_index("db.t", "i")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&d, &drop_table("db", "db.t")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&d, &drop_db("db")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&d, &snapshot("s", Some("db.t"))),
+            Some(Conflict::Retry)
+        );
+    }
+
+    /// `new_txn_impl.cpp:4205-4267`: a rename meets another rename from the
+    /// same old name, a drop, and a snapshot of either name.
+    #[test]
+    fn a_rename_meets_a_snapshot_of_either_name() {
+        let rename = TxnOp::RenameTable {
+            db: "db".into(),
+            old: "db.t".into(),
+            new: "t2".into(),
+        };
+        let other = TxnOp::RenameTable {
+            db: "db".into(),
+            old: "db.t".into(),
+            new: "t3".into(),
+        };
+        assert_eq!(conflict_between(&rename, &other), Some(Conflict::NoRetry));
+        assert_eq!(
+            conflict_between(&rename, &drop_table("db", "db.t")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&rename, &drop_db("db")),
+            Some(Conflict::NoRetry)
+        );
+        // `new` is the bare name the executor stores, `old` is qualified.
+        assert_eq!(
+            conflict_between(&rename, &snapshot("s", Some("db.t"))),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(
+            conflict_between(&rename, &snapshot("s", Some("t2"))),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(conflict_between(&rename, &snapshot("s", Some("t9"))), None);
+    }
+
+    /// `new_txn_impl.cpp:4377-4534`: two snapshots with one name conflict, a
+    /// cleanup waits for any snapshot, and database drops serialise on the
+    /// name.
+    #[test]
+    fn snapshots_and_database_drops_serialise_on_the_name() {
+        assert_eq!(
+            conflict_between(&snapshot("s", None), &snapshot("s", Some("db.t"))),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&snapshot("s", None), &snapshot("t", None)),
+            None
+        );
+        assert_eq!(
+            conflict_between(&snapshot("s", None), &TxnOp::Cleanup),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(
+            conflict_between(&drop_db("db"), &drop_db("db")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(conflict_between(&drop_db("db"), &drop_db("other")), None);
+        // A database drop has no rule against a snapshot.
+        assert_eq!(conflict_between(&drop_db("db"), &snapshot("s", None)), None);
+    }
+
+    /// The schema-change side only retries an append or an import on the same
+    /// table, and matches the bare name of a qualified one.
+    #[test]
+    fn a_schema_change_retries_an_in_flight_append() {
+        let drop_column = TxnOp::DropColumn {
+            table: "db.t".into(),
+            columns: vec!["c".into()],
+        };
+        assert_eq!(
+            conflict_between(&drop_column, &append("db.t")),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(
+            conflict_between(
+                &drop_column,
+                &TxnOp::Import {
+                    table: "db.t".into()
+                }
+            ),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(conflict_between(&drop_column, &append("db.u")), None);
+        // Two schema changes are serialised by the catalog, not here.
+        assert_eq!(
+            conflict_between(
+                &drop_column,
+                &TxnOp::AddColumn {
+                    table: "db.t".into()
+                }
+            ),
+            None
         );
     }
 }
