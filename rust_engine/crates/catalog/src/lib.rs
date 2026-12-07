@@ -229,6 +229,11 @@ pub struct Catalog {
     /// prefix. One bounded build per table answers the same records; the
     /// invalidation is the table cache's.
     index_cache: Mutex<std::collections::HashMap<String, Arc<Vec<IndexMeta>>>>,
+    /// Bumped per table, by bare name, on every [`Self::invalidate_table_indexes`].
+    /// That invalidation leaves `ddl_epoch` alone, so a fill of `index_cache`
+    /// checks this too: a list read before an index DDL committed must not be
+    /// inserted after the commit's invalidation, where nothing would drop it.
+    index_generations: Mutex<std::collections::HashMap<String, u64>>,
     /// How many DDL calls are in flight. A DDL reads the table it is about to
     /// change and then writes it, so both a cache filled before the call and
     /// one filled *during* it would be stale afterwards: reads bypass the
@@ -303,6 +308,14 @@ impl Drop for IndexDdlGuard<'_> {
     fn drop(&mut self) {
         self.catalog.invalidate_table_indexes(self.table);
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once in [`Catalog::indexes_cached`] between its store scan and
+    /// its cache insert, to land a DDL in that window.
+    static AFTER_INDEX_SCAN: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// The C++ key-space prefixes this catalog owns. Sweeping them is how the
@@ -406,6 +419,7 @@ impl Catalog {
             capture: RwLock::new(None),
             table_cache: Mutex::new(std::collections::HashMap::new()),
             index_cache: Mutex::new(std::collections::HashMap::new()),
+            index_generations: Mutex::new(std::collections::HashMap::new()),
             ddl_depth: std::sync::atomic::AtomicUsize::new(0),
             ddl_epoch: std::sync::atomic::AtomicU64::new(0),
             next_table_ids: Mutex::new(HashMap::new()),
@@ -520,11 +534,30 @@ impl Catalog {
 
     /// Invalidates cached index metadata for a single table only, leaving
     /// `table_cache` and `ddl_epoch` untouched so concurrent `CreateIndex`
-    /// calls on other tables keep their `TableMeta` cache hits.
+    /// calls on other tables keep their `TableMeta` cache hits. It bumps the
+    /// table's generation instead, so a fill of that table's list in flight
+    /// does not insert what it read before.
     pub fn invalidate_table_indexes(&self, table: &str) {
         let bare = table.rsplit('.').next().unwrap_or(table);
         let mut idx_cache = self.index_cache.lock().unwrap();
+        *self
+            .index_generations
+            .lock()
+            .unwrap()
+            .entry(bare.to_string())
+            .or_default() += 1;
         idx_cache.retain(|k, _| k != table && k != bare && k.rsplit('.').next() != Some(bare));
+    }
+
+    /// The table's [`Self::index_generations`] count, by bare name.
+    fn index_generation(&self, table: &str) -> u64 {
+        let bare = table.rsplit('.').next().unwrap_or(table);
+        self.index_generations
+            .lock()
+            .unwrap()
+            .get(bare)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Runs `f` against the store as the DDL in flight sees it: either the
@@ -692,9 +725,19 @@ impl Catalog {
         if let Some(hit) = self.index_cache.lock().unwrap().get(key) {
             return Ok((**hit).clone());
         }
+        // Read before the scan: a commit the scan misses writes the store
+        // after this point, and its invalidation bumps the generation after
+        // that write.
+        let generation = self.index_generation(qualified);
         let built = Arc::new(self.indexes_of_table_uncached(qualified)?);
+        #[cfg(test)]
+        if let Some(hook) = AFTER_INDEX_SCAN.with(|slot| slot.borrow_mut().take()) {
+            hook();
+        }
         let mut cache = self.index_cache.lock().unwrap();
-        if self.ddl_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch {
+        if self.ddl_epoch.load(std::sync::atomic::Ordering::SeqCst) == epoch
+            && self.index_generation(qualified) == generation
+        {
             cache.insert(key.to_string(), built.clone());
             if key != qualified {
                 // Answer the qualified spelling from the same build.
@@ -2725,6 +2768,116 @@ mod tests {
 
     fn cols(names: &[&str]) -> Vec<String> {
         names.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// An index DDL that commits while a reader fills the index cache is in
+    /// the list the next reader gets.
+    ///
+    /// The DDL runs as a statement runs it: its catalog method returns the
+    /// batch, then the commit applies it and calls `invalidate_table_indexes`
+    /// (`statements.rs`). The commit lands between the reader's scan and its
+    /// cache insert.
+    #[test]
+    fn an_index_ddl_committed_during_an_index_cache_fill_is_seen_by_the_next_reader() {
+        let dir = tempdir().unwrap();
+        let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
+        let c = Arc::new(Catalog::with_store(store));
+        c.create_database("db2", false).unwrap();
+        c.create_table("db2.t", &cols(&["id", "doc"])).unwrap();
+        c.create_index_typed("a", "db2.t", "doc", "FULLTEXT", &[])
+            .unwrap();
+        let names = |c: &Catalog| {
+            let mut names: Vec<String> = c
+                .indexes_of_table("db2.t")
+                .unwrap()
+                .into_iter()
+                .map(|im| im.name)
+                .collect();
+            names.sort();
+            names
+        };
+        let commit_during_next_fill = |ddl: &dyn Fn(&Catalog) -> Result<()>| {
+            let ((), batch) = c.capture(|| ddl(&c)).unwrap();
+            let committer = Arc::clone(&c);
+            AFTER_INDEX_SCAN.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move || {
+                    committer.stage(&batch).unwrap();
+                    committer.invalidate_table_indexes("db2.t");
+                }))
+            });
+        };
+
+        commit_during_next_fill(&|c| {
+            c.create_index_typed("b", "db2.t", "doc", "FULLTEXT", &[])
+                .map(|_| ())
+        });
+        assert_eq!(names(&c), ["a"], "the read the commit landed in");
+        assert_eq!(names(&c), ["a", "b"], "the next reader");
+
+        commit_during_next_fill(&|c| c.drop_index_on("db2.t", "a").map(|_| ()));
+        assert_eq!(names(&c), ["a", "b"], "the read the commit landed in");
+        assert_eq!(names(&c), ["b"], "the next reader after a drop");
+    }
+
+    /// The same with real threads and no hook: readers loop while index DDLs
+    /// commit as statements do, and the list cached at the end is the store's.
+    #[test]
+    fn an_index_list_cached_while_index_ddls_commit_matches_the_store() {
+        let sorted = |mut names: Vec<String>| {
+            names.sort();
+            names
+        };
+        for _ in 0..20 {
+            let dir = tempdir().unwrap();
+            let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path()).unwrap());
+            let c = Arc::new(Catalog::with_store(store));
+            c.create_database("db2", false).unwrap();
+            c.create_table("db2.t", &cols(&["id", "doc"])).unwrap();
+            let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let readers: Vec<_> = (0..4)
+                .map(|_| {
+                    let c = Arc::clone(&c);
+                    let stop = Arc::clone(&stop);
+                    std::thread::spawn(move || {
+                        while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            c.indexes_of_table("db2.t").unwrap();
+                        }
+                    })
+                })
+                .collect();
+            let commit = |ddl: &dyn Fn() -> Result<()>| {
+                let ((), batch) = c.capture(ddl).unwrap();
+                c.stage(&batch).unwrap();
+                c.invalidate_table_indexes("db2.t");
+            };
+            for i in 0..30 {
+                let name = format!("i{i}");
+                commit(&|| {
+                    c.create_index_typed(&name, "db2.t", "doc", "FULLTEXT", &[])
+                        .map(|_| ())
+                });
+                if i % 3 == 0 {
+                    commit(&|| c.drop_index_on("db2.t", &name).map(|_| ()));
+                }
+            }
+            stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            for reader in readers {
+                reader.join().unwrap();
+            }
+            let cached: Vec<String> = c
+                .indexes_of_table("db2.t")
+                .unwrap()
+                .into_iter()
+                .map(|im| im.name)
+                .collect();
+            let stored: Vec<String> = c
+                .indexes_of_table_uncached("db2.t")
+                .unwrap()
+                .into_iter()
+                .map(|im| im.name)
+                .collect();
+            assert_eq!(sorted(cached), sorted(stored));
+        }
     }
 
     /// Two threads taking ids for one segment never get the same one.
