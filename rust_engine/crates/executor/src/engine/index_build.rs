@@ -150,6 +150,37 @@ impl TailState {
     }
 }
 
+#[cfg(test)]
+type AnalyzerFillHook = Box<dyn FnOnce(&Engine)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs inside [`Engine::hydrate_analyzers`] after it read the catalog and
+    /// before it fills the maps. The tests use it to land a DDL in exactly that
+    /// window, which is otherwise a race.
+    static ANALYZER_FILL_HOOK: std::cell::RefCell<Option<AnalyzerFillHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Installs [`ANALYZER_FILL_HOOK`] for this thread; it runs once.
+#[cfg(test)]
+pub(crate) fn set_analyzer_fill_hook(hook: AnalyzerFillHook) {
+    ANALYZER_FILL_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// How many of the next catalog reads of [`Engine::try_hydrate_analyzers`]
+    /// on this thread fail, as a storage error would.
+    static ANALYZER_READ_FAILS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// Fails the next `count` analyzer fills' catalog reads on this thread.
+#[cfg(test)]
+pub(crate) fn fail_analyzer_reads(count: u32) {
+    ANALYZER_READ_FAILS.with(|fails| fails.set(count));
+}
+
 impl Engine {
     /// Rebuilds all declared indexes from stored rows (called on open).
     pub(crate) fn rebuild_indexes(&self) -> Result<()> {
@@ -5227,7 +5258,7 @@ impl Engine {
         table: &str,
         columns: &[String],
         predicate: &expression::Expr,
-    ) -> Vec<planner::index_scan::FulltextTerms> {
+    ) -> Result<Vec<planner::index_scan::FulltextTerms>> {
         let mut out = Vec::new();
         let mut pending = vec![predicate];
         while let Some(expr) = pending.pop() {
@@ -5239,16 +5270,21 @@ impl Engine {
                     // A column with no full-text index is rejected by the
                     // executor before the evaluator runs; leaving it out keeps
                     // the words as written rather than inventing an analyzer.
+                    // A failed read is an error: read as no index, an indexed
+                    // column kept the words as written too.
                     let indexed = self
                         .storage
                         .catalog
-                        .indexes_of_table(table)
-                        .unwrap_or_default()
+                        .indexes_of_table(table)?
                         .iter()
                         .any(|im| {
                             im.column == name && im.index_type.eq_ignore_ascii_case("FULLTEXT")
                         });
                     if indexed {
+                        // The analyzer maps, read fallibly: a failed read left
+                        // them unfilled, and the text was analyzed with the
+                        // default analyzer.
+                        self.try_hydrate_analyzers(table)?;
                         let tokenizer = self.index_tokenizer(table, &name);
                         out.push(planner::index_scan::FulltextTerms {
                             column: name,
@@ -5265,7 +5301,7 @@ impl Engine {
                 _ => {}
             }
         }
-        out
+        Ok(out)
     }
 
     pub(crate) fn index_name_pairs(&self, table: &str) -> Result<Vec<(String, String)>> {
@@ -5695,36 +5731,71 @@ impl Engine {
 
     /// Fills a table's analyzer maps from the catalog's index records.
     ///
-    /// `CREATE INDEX … WITH (analyzer=…)` is the only writer of `analyzers`,
-    /// `analyzers_by_index` and `column_index_analyzers`, so a reopened process
-    /// starts with all three empty: `index_tokenizer` then fell back to the
+    /// A reopened process starts with `analyzers`, `analyzers_by_index` and
+    /// `column_index_analyzers` empty: `index_tokenizer` then fell back to the
     /// default analyzer, and an index rebuilt from the persisted rows
     /// re-tokenised every row with it. That silently changed the answer of a
     /// `ngram`/`ik`/`rag-chinese` column and dropped the doc payload of a
     /// `rankfeatures` one. Each `FULLTEXT` record keeps its analyzer in its
-    /// catalog `options`, so the maps are rebuilt from there once per table.
+    /// catalog `options`, so the maps are rebuilt from there.
+    ///
+    /// This is also how a running process sees its own `CREATE INDEX` and
+    /// `DROP INDEX` ([`Self::reload_analyzers`]), so it holds what a restart
+    /// would. Those statements used to patch the maps themselves, each with
+    /// its own rule: an index declared without an analyzer was recorded
+    /// nowhere, so it was built and queried with the column's other index's
+    /// analyzer instead of the `standard` its record names, and a dropped
+    /// index's analyzer stayed the column's, so `regex()` was rewritten
+    /// against a sparse-gram index that was gone.
+    ///
+    /// A catalog read that fails leaves the maps as they were and not marked
+    /// filled, so the next reader tries again; [`Self::try_hydrate_analyzers`]
+    /// reports the failure to a caller that must not go on without them.
     pub(crate) fn hydrate_analyzers(&self, table: &str) {
+        let _ = self.try_hydrate_analyzers(table);
+    }
+
+    /// [`Self::hydrate_analyzers`], reporting a failed catalog read.
+    ///
+    /// Reading it as no records cleared maps that were right and marked them
+    /// filled, so every reader after it went on without the table's analyzers
+    /// until the next DDL.
+    pub(crate) fn try_hydrate_analyzers(&self, table: &str) -> Result<()> {
         let key = self.table_key(table);
-        let loaded = self
-            .tables
-            .lock()
-            .unwrap()
-            .get(&key)
-            .is_some_and(|entry| entry.analyzers_loaded);
-        if loaded {
-            return;
+        let epoch = {
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(key.clone()).or_default();
+            if entry.analyzers_loaded {
+                return Ok(());
+            }
+            entry.analyzers_epoch
+        };
+        #[cfg(test)]
+        if ANALYZER_READ_FAILS.with(|fails| {
+            let left = fails.get();
+            fails.set(left.saturating_sub(1));
+            left > 0
+        }) {
+            return Err(Error::Invalid("injected catalog read failure".to_string()));
         }
         let metas = self
             .storage
             .catalog
-            .indexes_of_table(&self.qualified_table(table))
-            .unwrap_or_default();
+            .indexes_of_table(&self.qualified_table(table))?;
+        #[cfg(test)]
+        if let Some(hook) = ANALYZER_FILL_HOOK.with(|slot| slot.borrow_mut().take()) {
+            hook(self);
+        }
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(key).or_default();
         if entry.analyzers_loaded {
-            return;
+            return Ok(());
         }
-        entry.analyzers_loaded = true;
+        // Replaced, not merged: an index dropped since the last fill must not
+        // stay in them.
+        entry.analyzers_by_index.clear();
+        entry.column_index_analyzers.clear();
+        entry.analyzers.clear();
         for meta in metas {
             if !meta.index_type.eq_ignore_ascii_case("FULLTEXT") {
                 continue;
@@ -5751,6 +5822,25 @@ impl Engine {
                 .analyzers
                 .entry(meta.column.clone())
                 .or_insert_with(|| analyzer_name);
+        }
+        // A DDL that committed after the catalog was read leaves the flag
+        // clear, so the next reader fills the maps again with it.
+        entry.analyzers_loaded = entry.analyzers_epoch == epoch;
+        Ok(())
+    }
+
+    /// Makes the next reader rebuild the table's analyzer maps from the
+    /// catalog ([`Self::hydrate_analyzers`]): called after a DDL that adds or
+    /// removes a `FULLTEXT` record has committed.
+    ///
+    /// A table with no entry has no maps to rebuild, and any fill in flight
+    /// created the entry before it read the catalog, so nothing is missed by
+    /// not creating one here (a dropped table's entry stays gone).
+    pub(crate) fn reload_analyzers(&self, table: &str) {
+        let key = self.table_key(table);
+        if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
+            entry.analyzers_loaded = false;
+            entry.analyzers_epoch = entry.analyzers_epoch.wrapping_add(1);
         }
     }
 
@@ -5854,37 +5944,32 @@ impl Engine {
                     && im.column == column
                     && im.index_type.eq_ignore_ascii_case("FULLTEXT")
             })?;
-        let tokenizer =
-            self.index_tokenizer_of_name(table, name, self.index_tokenizer(table, column));
+        let tokenizer = TextTokenizer::of_record(&record, self.index_tokenizer(table, column));
         Some((record.id, tokenizer))
     }
+}
 
-    /// The tokeniser **one catalog record** was created with.
+impl TextTokenizer {
+    /// The tokeniser **one catalog record** was created with, read from the
+    /// record itself; `fallback` when the record names no analyzer.
     ///
     /// All three settings - analyzer family, delimiters, stemmer - come from
     /// the same record, so a column with two `FULLTEXT` indexes tokenises each
     /// one the way it was declared. Deriving the delimiters or the stemmer from
     /// the column instead (`index_delims` / `index_stemmer`) gave a second
     /// record with a different analyzer the *first* record's settings, so its
-    /// postings did not follow its own declaration.
-    ///
-    /// `fallback` is only used when the record names no analyzer.
-    pub(crate) fn index_tokenizer_of_name(
-        &self,
-        table: &str,
-        index_name: &str,
-        fallback: TextTokenizer,
-    ) -> TextTokenizer {
-        // The record's **own** analyzer: the column-level fallback would give a
-        // record that declares nothing the other index's delimiters.
-        let Some(name) = self.analyzer_recorded_for_index(table, index_name) else {
-            return fallback;
-        };
-        TextTokenizer::from_analyzer_name(&name)
+    /// postings did not follow its own declaration. Reading it through the
+    /// table's analyzer maps instead tied an index build to a fill of those
+    /// maps: a fill that failed left them empty, and the index was built with
+    /// the default analyzer.
+    pub(crate) fn of_record(record: &IndexMeta, fallback: TextTokenizer) -> Self {
+        record
+            .options
+            .iter()
+            .find(|(key, _)| key.eq_ignore_ascii_case("analyzer"))
+            .map_or(fallback, |(_, name)| Self::from_analyzer_name(name))
     }
-}
 
-impl TextTokenizer {
     pub(crate) fn from_analyzer_name(name: &str) -> Self {
         let mut tokenizer = Self::default();
         match analyzer::parse_analyzer_name(name) {

@@ -1891,6 +1891,13 @@ impl Engine {
         columns: &[String],
     ) -> planner::regex_rewrite::RegexIndexCatalog {
         use planner::regex_rewrite::RegexIndexCatalog;
+        // The maps as the catalog has them now: left as they were before a
+        // `DROP INDEX`, they still named a dropped sparse-gram index, and the
+        // rewrite then read an index that is gone and admitted no row. When
+        // they cannot be read, no rewrite: `regex()` stays an exact filter.
+        if self.try_hydrate_analyzers(table).is_err() {
+            return RegexIndexCatalog::new();
+        }
         let key = self.table_key(table);
         let mut catalog = RegexIndexCatalog::new();
         let tables = self.tables.lock().unwrap();
@@ -2708,27 +2715,6 @@ impl Engine {
             .unwrap()
             .get(&key)
             .and_then(|e| e.analyzers.get(&column).cloned())
-    }
-
-    /// The analyzer **recorded for the index itself**, never the column's.
-    ///
-    /// [`Self::analyzer_of_index`] falls back to the column's analyzer when the
-    /// record names none, which is right for a query written without `@index`
-    /// but wrong for a cold handle being built *for* a record: a record with
-    /// no analyzer means the default tokeniser, not a loan of the other
-    /// index's delimiters.
-    pub(crate) fn analyzer_recorded_for_index(
-        &self,
-        table: &str,
-        index_name: &str,
-    ) -> Option<String> {
-        self.hydrate_analyzers(table);
-        let key = self.table_key(table);
-        self.tables
-            .lock()
-            .unwrap()
-            .get(&key)
-            .and_then(|e| e.analyzers_by_index.get(index_name).cloned())
     }
 
     /// `(column, min_n, max_n, fold)` for every full-text index whose analyzer
@@ -4040,7 +4026,8 @@ impl Engine {
                     // (C++ builds a `SearchDriver` from the column's analyzer).
                     if let Some(pred) = where_pred.as_ref() {
                         let bound = planner::predicate_expr(pred, scan_columns)?;
-                        catalog.fulltext_terms = self.fulltext_query_terms(t, scan_columns, &bound);
+                        catalog.fulltext_terms =
+                            self.fulltext_query_terms(t, scan_columns, &bound)?;
                     }
                     scan_catalog = Some(catalog.clone());
                     unmatchable = planner::index_scan::ApplyFastRoughFilter::build(&plan, &catalog)
@@ -5400,17 +5387,16 @@ impl Engine {
         column: &str,
         tokenizer: TextTokenizer,
     ) -> Result<(SharedTextIndex, TextTokenizer)> {
-        let index_name = self
+        let record = self
             .storage
             .catalog
             .indexes_of_table(&self.qualified_table(table))
             .ok()
-            .and_then(|list| list.into_iter().find(|im| im.id == index_id))
-            .map(|im| im.name);
-        let tokenizer = index_name
-            .as_deref()
-            .and_then(|name| self.index_tokenizer_of(table, name))
-            .unwrap_or(tokenizer);
+            .and_then(|list| list.into_iter().find(|im| im.id == index_id));
+        let tokenizer = match &record {
+            Some(record) => TextTokenizer::of_record(record, tokenizer),
+            None => tokenizer,
+        };
         let index = self
             .text_index_for_id(table, index_id, column, tokenizer.clone())
             .await?;
@@ -5447,30 +5433,6 @@ impl Engine {
             })
             .or_else(|| records.first())
             .cloned()
-    }
-
-    /// The tokeniser one full-text record was created with.
-    ///
-    /// All three settings come from the **record**, not from the column: a
-    /// column may carry two `FULLTEXT` indexes with different analyzers, and
-    /// taking the delimiters or the stemmer from the column gave the second
-    /// record the first one's tokenisation.
-    fn index_tokenizer_of(&self, table: &str, index_name: &str) -> Option<TextTokenizer> {
-        // A record with no analyzer entry at all keeps the column's tokeniser,
-        // which is what the write path has always used.
-        let fallback = self.index_tokenizer(table, &self.index_column_named(table, index_name)?);
-        Some(self.index_tokenizer_of_name(table, index_name, fallback))
-    }
-
-    /// The column a full-text record named `index_name` covers.
-    fn index_column_named(&self, table: &str, index_name: &str) -> Option<String> {
-        self.storage
-            .catalog
-            .indexes_of_table(&self.qualified_table(table))
-            .ok()?
-            .into_iter()
-            .find(|im| im.name == index_name)
-            .map(|im| im.column)
     }
 
     /// The catalog id of the full-text index on `column` - the first one when
@@ -7394,7 +7356,7 @@ impl Engine {
                 _ => false,
             });
         let mut catalog = self.index_catalog(table, &columns);
-        catalog.fulltext_terms = self.fulltext_query_terms(table, &columns, filter);
+        catalog.fulltext_terms = self.fulltext_query_terms(table, &columns, filter)?;
         if let (Some((_, tokenizer)), Expr::FullText(_, text, _)) = (&named, filter) {
             for terms in &mut catalog.fulltext_terms {
                 if terms.column == column && &terms.text == text {
@@ -9888,6 +9850,11 @@ impl Engine {
                     )));
                 }
             }
+            // The analyzer maps, read here once and fallibly for every form of
+            // the search (plain, field query, boolean field query): a reader
+            // below that found them unfilled analyzed the query with the
+            // default analyzer.
+            self.try_hydrate_analyzers(table)?;
         }
         // `SEARCH MATCH TEXT (col, query [, topn] [, options])`: the reference
         // puts the row count in the third slot and the option string in the
@@ -11180,25 +11147,28 @@ impl Engine {
     ) -> Result<(Vec<Vec<Value>>, Vec<String>)> {
         let schema = self.table_schema(table)?;
         // `column2analyzer`: the driver only needs the column's analyzer name.
-        let field2analyzer: HashMap<String, HashMap<String, String>> = {
+        // It is the one a plain `MATCH` on the column resolves to, as each
+        // leaf is scored against that index with that tokenizer below. The
+        // column's entry in `analyzers` is its first index by name, which may
+        // be a sparse-gram one a plain `MATCH` skips: `doc:famili` was then
+        // analyzed into n-grams the scored index does not hold and matched no
+        // row.
+        self.hydrate_analyzers(table);
+        let analyzed_columns: Vec<String> = {
             let key = self.table_key(table);
             let guard = self.tables.lock().unwrap();
             guard
                 .get(&key)
-                .map(|entry| {
-                    entry
-                        .analyzers
-                        .iter()
-                        .map(|(column, analyzer)| {
-                            (
-                                column.clone(),
-                                HashMap::from([(String::new(), analyzer.clone())]),
-                            )
-                        })
-                        .collect()
-                })
+                .map(|entry| entry.analyzers.keys().cloned().collect())
                 .unwrap_or_default()
         };
+        let field2analyzer: HashMap<String, HashMap<String, String>> = analyzed_columns
+            .into_iter()
+            .filter_map(|column| {
+                let analyzer = self.column_analyzer_name(table, &column)?;
+                Some((column, HashMap::from([(String::new(), analyzer)])))
+            })
+            .collect();
         let default_field = params
             .split(';')
             .filter_map(|p| p.split_once('='))
@@ -12715,6 +12685,17 @@ impl Engine {
                     .chain(in_filter.as_ref())
                     .chain(search_filter.as_ref())
                     .collect();
+                // The analyzer maps, read fallibly before the mask: the error
+                // the mask would return is not one the exact scan below can
+                // answer, since it matches `filter_fulltext` on the words as
+                // written. With a vector index, a failed read then answered
+                // rows the full-text index does not hold.
+                if filters
+                    .iter()
+                    .any(|f| crate::engine::state::fulltext_column(f).is_some())
+                {
+                    self.try_hydrate_analyzers(table)?;
+                }
                 match self.columnar_mask_rows(table, &filters).await {
                     Ok(mask) => mask.map(|mask| {
                         if dead.is_empty() {
