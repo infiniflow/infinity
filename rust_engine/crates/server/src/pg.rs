@@ -832,5 +832,16 @@ mod tests {
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("42"), "response: {text:?}");
         assert!(text.contains("SELECT 1"), "response: {text:?}");
+
+        // End the session the way a client does. The connection task runs on
+        // the process-wide scheduler, so it outlives this test's runtime; if it
+        // is still holding the `Arc<Engine>` when the process tears down, its
+        // drop closes RocksDB after RocksDB's own statics are destroyed and
+        // `pthread_mutex_lock` aborts with "pthread lock: Invalid argument"
+        // (seen as a SIGABRT after "test result: ok"). A `Terminate` makes
+        // `handle_connection_async` return and release the engine here.
+        stream.write_all(&command_message(b'X', b"")).await.unwrap();
+        let mut rest = [0u8; 64];
+        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut rest)).await;
     }
 }
