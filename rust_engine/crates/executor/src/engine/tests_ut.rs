@@ -12374,47 +12374,62 @@ mod tests {
         assert_eq!(ids_of(&e, "rf", "regex(doc, 'amil')").await, vec![1]);
     }
 
-    /// While the analyzer maps cannot be read, a full-text query fails or
-    /// answers right, and never answers wrong.
+    /// While the analyzer maps cannot be read, a full-text query fails, and
+    /// answers once they can.
     ///
     /// A failed read left maps that were never filled as they were, and the
     /// query went on with them: a plain `MATCH TEXT`, the field query and
     /// `filter_fulltext` each analyzed `Running` with the default analyzer
     /// into `run`, which this `keyword` index holds for row 2 only, and
-    /// answered row 2.
+    /// answered row 2. A vector search whose `filter=` holds
+    /// `filter_fulltext` fell back to the exact scan, which matches the words
+    /// as written: `away` then admitted `run-away`, a row the index holds
+    /// as one token.
     #[tokio::test]
-    async fn a_full_text_query_never_answers_wrong_while_the_analyzer_maps_cannot_be_read() {
+    async fn a_full_text_query_fails_while_the_analyzer_maps_cannot_be_read() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
             .unwrap();
         // A table each, so every query meets maps that were never filled.
-        for (table, query) in [
-            ("fq", "SEARCH MATCH TEXT ('', 'doc:Running', 'topn=10')"),
-            ("fm", "SEARCH MATCH TEXT ('doc', 'Running', 'topn=10')"),
-            ("ff", "WHERE filter_fulltext('doc', 'Running')"),
+        for (table, query, want) in [
+            (
+                "fq",
+                "SEARCH MATCH TEXT ('', 'doc:Running', 'topn=10')",
+                "1",
+            ),
+            ("fm", "SEARCH MATCH TEXT ('doc', 'Running', 'topn=10')", "1"),
+            ("ff", "WHERE filter_fulltext('doc', 'Running')", "1"),
+            (
+                "fv",
+                "SEARCH MATCH VECTOR (v, [0.0, 1.0], 'float', 'l2', 5, \
+                 'filter=filter_fulltext(''doc'', ''away'')')",
+                "2",
+            ),
         ] {
             for sql in [
-                format!("CREATE TABLE {table} (id INT, doc VARCHAR);"),
-                format!("INSERT INTO {table} VALUES (1, 'Running Families'), (2, 'run away');"),
+                format!("CREATE TABLE {table} (id INT, doc VARCHAR, v EMBEDDING(FLOAT, 2));"),
+                format!(
+                    "INSERT INTO {table} VALUES (1, 'Running Families', [1.0, 0.0]), \
+                     (2, 'run away', [0.0, 1.0]), (3, 'run-away', [0.5, 0.5]);"
+                ),
                 format!(
                     "CREATE INDEX {table}_kw ON {table} (doc) USING FULLTEXT \
                      WITH (analyzer='keyword');"
                 ),
+                format!("CREATE INDEX {table}_v ON {table} (v) USING HNSW WITH (metric = l2);"),
             ] {
                 e.execute(&sql).await.unwrap();
             }
             let sql = format!("SELECT id FROM {table} {query};");
             crate::engine::index_build::fail_analyzer_reads(u32::MAX);
-            if let Ok(result) = e.execute(&sql).await {
-                let QueryResult::Rows { rows, .. } = &result[0] else {
-                    panic!("{sql}: {result:?}");
-                };
-                let ids: Vec<String> = rows.iter().map(|row| row[0].to_slt_string()).collect();
-                assert_eq!(ids, ["1"], "{sql} while the maps cannot be read");
-            }
+            let failed = e.execute(&sql).await;
             crate::engine::index_build::fail_analyzer_reads(0);
-            assert_eq!(query_column(&e, &sql).await, vec!["1"], "{sql}");
+            assert!(
+                failed.is_err(),
+                "{sql} answered while the maps cannot be read: {failed:?}"
+            );
+            assert_eq!(query_column(&e, &sql).await, vec![want], "{sql}");
         }
     }
 
@@ -12423,7 +12438,8 @@ mod tests {
     ///
     /// The build read the analyzer through the maps, so a failed fill at open
     /// left them empty and the index was built with the default analyzer:
-    /// a `keyword` index then held `run` for `Running`, not `running`.
+    /// a `keyword` index then held `run` for `Running`, not `running`. Row 1
+    /// is in the index when it is created; row 2 is written after it.
     #[tokio::test]
     async fn an_index_built_at_open_takes_its_own_records_analyzer() {
         let dir = tempdir().unwrap();
@@ -12435,6 +12451,8 @@ mod tests {
                 "CREATE TABLE bo (id INT, doc VARCHAR);",
                 "INSERT INTO bo VALUES (1, 'Running Families');",
                 "CREATE INDEX bo_kw ON bo (doc) USING FULLTEXT WITH (analyzer='keyword');",
+                // A row the index did not cover when it was created.
+                "INSERT INTO bo VALUES (2, 'Walking Dogs');",
             ] {
                 e.execute(sql).await.unwrap();
             }
@@ -12444,7 +12462,12 @@ mod tests {
             .await
             .unwrap();
         crate::engine::index_build::fail_analyzer_reads(0);
-        for (word, want) in [("Running", vec!["1"]), ("run", vec![])] {
+        for (word, want) in [
+            ("Running", vec!["1"]),
+            ("run", vec![]),
+            ("Walking", vec!["2"]),
+            ("walk", vec![]),
+        ] {
             let sql = format!("SELECT id FROM bo SEARCH MATCH TEXT ('doc', '{word}', 'topn=10');");
             assert_eq!(query_column(&e, &sql).await, want, "{sql}");
         }

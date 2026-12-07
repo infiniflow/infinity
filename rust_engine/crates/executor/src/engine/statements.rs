@@ -12685,6 +12685,17 @@ impl Engine {
                     .chain(in_filter.as_ref())
                     .chain(search_filter.as_ref())
                     .collect();
+                // The analyzer maps, read fallibly before the mask: the error
+                // the mask would return is not one the exact scan below can
+                // answer, since it matches `filter_fulltext` on the words as
+                // written. With a vector index, a failed read then answered
+                // rows the full-text index does not hold.
+                if filters
+                    .iter()
+                    .any(|f| crate::engine::state::fulltext_column(f).is_some())
+                {
+                    self.try_hydrate_analyzers(table)?;
+                }
                 match self.columnar_mask_rows(table, &filters).await {
                     Ok(mask) => mask.map(|mask| {
                         if dead.is_empty() {

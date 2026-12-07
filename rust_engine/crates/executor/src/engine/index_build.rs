@@ -5270,11 +5270,12 @@ impl Engine {
                     // A column with no full-text index is rejected by the
                     // executor before the evaluator runs; leaving it out keeps
                     // the words as written rather than inventing an analyzer.
+                    // A failed read is an error: read as no index, an indexed
+                    // column kept the words as written too.
                     let indexed = self
                         .storage
                         .catalog
-                        .indexes_of_table(table)
-                        .unwrap_or_default()
+                        .indexes_of_table(table)?
                         .iter()
                         .any(|im| {
                             im.column == name && im.index_type.eq_ignore_ascii_case("FULLTEXT")
