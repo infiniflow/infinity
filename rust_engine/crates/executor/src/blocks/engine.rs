@@ -8152,24 +8152,24 @@ impl Engine {
         let parts = self
             .read_hnsw_chunk_parts(&table, index_name, backing.as_ref().as_ref())
             .ok_or_else(|| Error::Invalid("bad HNSW chunk".to_string()))?;
-        let index = HnswIndex::from_chunk_parts(
-            parts.dims,
-            parts.m.max(1) as usize,
-            (parts.ef as usize).max(64),
-            parts.options.metric,
-            parts.options.encoding,
-            parts.store_meta,
-            parts.records,
-            Some(backing.clone()),
-            parts.n,
-            Vec::new(),
+        let index = HnswIndex::from_chunk_parts(index::vector::ChunkParts {
+            dims: parts.dims,
+            m: parts.m.max(1) as usize,
+            ef_search: (parts.ef as usize).max(64),
+            metric: parts.options.metric,
+            encoding: parts.options.encoding,
+            meta: parts.store_meta,
+            records: parts.records,
+            backing: Some(backing.clone()),
+            n: parts.n,
+            levels: Vec::new(),
             // Reading the vectors only; the graph is not consulted. A zeroed
             // geometry names no records, so `MappedGraph::get` returns `None`
             // for every node.
-            index::vector::MappedGraph::empty(),
-            None,
-            0,
-        )
+            graph: index::vector::MappedGraph::empty(),
+            entry: None,
+            max_level: 0,
+        })
         .ok_or_else(|| Error::Invalid("bad HNSW store".to_string()))?;
         Ok((0..parts.n)
             .zip(parts.labels.iter().copied())
@@ -8268,18 +8268,18 @@ impl Engine {
         // region. `levels` is gone, and every other byte here is page cache
         // behind the mapping rather than heap.
         let bytes = parts.records.len() + parts.labels.len() * 4 + graph_bytes;
-        let index = HnswIndex::from_chunk_parts(
-            parts.dims,
-            parts.m.max(1) as usize,
-            (parts.ef as usize).max(64),
-            parts.options.metric,
-            parts.options.encoding,
-            parts.store_meta,
-            parts.records,
-            Some(backing.clone()),
-            parts.n,
+        let index = HnswIndex::from_chunk_parts(index::vector::ChunkParts {
+            dims: parts.dims,
+            m: parts.m.max(1) as usize,
+            ef_search: (parts.ef as usize).max(64),
+            metric: parts.options.metric,
+            encoding: parts.options.encoding,
+            meta: parts.store_meta,
+            records: parts.records,
+            backing: Some(backing.clone()),
+            n: parts.n,
             levels,
-            index::vector::MappedGraph::new(
+            graph: index::vector::MappedGraph::new(
                 backing.clone(),
                 parts.graph_at,
                 parts.graph.l0_stride,
@@ -8289,8 +8289,8 @@ impl Engine {
                 parts.graph.max_layer,
             ),
             entry,
-            parts.max_layer,
-        )?;
+            max_level: parts.max_layer,
+        })?;
         Some(LoadedVectorIndex {
             index: HnswHandler::from_index(index),
             labels: {

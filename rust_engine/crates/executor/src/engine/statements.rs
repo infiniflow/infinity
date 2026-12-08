@@ -623,6 +623,30 @@ type BoxedMatch<'a> = std::pin::Pin<
 /// column's position in the schema, and the `(tag, weight)` pairs listed for it.
 type RankFeatureGroups = Vec<(usize, Vec<(String, f64)>)>;
 
+/// The arguments of [`Engine::search_text_query_tree`].
+///
+/// The call site is the only one, and it builds every value in one place; a
+/// struct keeps the long list named instead of positional.
+struct TextQueryArgs<'a> {
+    table: &'a str,
+    columns: &'a str,
+    query: &'a str,
+    topn: usize,
+    delta_term: f64,
+    delta_phrase: f64,
+    threshold: Option<f64>,
+    bm25: (f64, f64),
+    /// Rows the predicate / `filter=` / `IN (…)` admit, applied before the tree
+    /// ranks and truncates - the WAND path's rule.
+    allowed: Option<&'a crate::engine::wand::DocFilter>,
+    /// `minimum_should_match=<spec>`: a share of the parsed tree's leaf count.
+    minimum_should_match: Option<&'a str>,
+    /// `rank_features` groups, added to each hit's score from the tag payloads.
+    rank_features: &'a RankFeatureGroups,
+    operator: crate::invertedindex::search::query_builder::OperatorOption,
+    naive_scan: bool,
+}
+
 impl Engine {
     /// Opens without a WAL: catalog writes are buffered behind an undo journal
     /// and survive a reopen only if a checkpoint ran after they committed.
@@ -10100,21 +10124,21 @@ impl Engine {
                 OperatorOption::InfinitySyntax
             };
             if let Some(hits) = self
-                .search_text_query_tree(
+                .search_text_query_tree(TextQueryArgs {
                     table,
-                    &m.column,
-                    &query,
+                    columns: &m.column,
+                    query: &query,
                     topn,
                     delta_term,
                     delta_phrase,
                     threshold,
-                    (bm25_k1, bm25_b),
-                    allowed.as_ref(),
-                    msm_spec.as_deref(),
-                    &rank_features,
+                    bm25: (bm25_k1, bm25_b),
+                    allowed: allowed.as_ref(),
+                    minimum_should_match: msm_spec.as_deref(),
+                    rank_features: &rank_features,
                     operator,
                     naive_scan,
-                )
+                })
                 .await?
             {
                 let wanted: Vec<u64> = hits.iter().map(|(seq, _)| *seq).collect();
@@ -10866,29 +10890,25 @@ impl Engine {
     /// `Ok(None)` when the text does not build a tree (a `:` that is not a
     /// field qualifier, an empty analysis), in which case the caller keeps its
     /// plain-term fast path.
-    #[allow(clippy::too_many_arguments)]
     async fn search_text_query_tree(
         &self,
-        table: &str,
-        columns: &str,
-        query: &str,
-        topn: usize,
-        delta_term: f64,
-        delta_phrase: f64,
-        threshold: Option<f64>,
-        bm25: (f64, f64),
-        // Rows the predicate / `filter=` / `IN (…)` admit, applied before the
-        // tree ranks and truncates - the WAND path's rule.
-        allowed: Option<&crate::engine::wand::DocFilter>,
-        // `minimum_should_match=<spec>`: a share of the parsed tree's leaf count
-        // (`GetMinimumShouldMatchParameter`), enforced over the root's clauses.
-        minimum_should_match: Option<&str>,
-        // `rank_features` groups (`schema index, [(tag, weight)]`), added to each
-        // hit's score from the tag payloads.
-        rank_features: &[(usize, Vec<(String, f64)>)],
-        operator: crate::invertedindex::search::query_builder::OperatorOption,
-        naive_scan: bool,
+        args: TextQueryArgs<'_>,
     ) -> Result<Option<Vec<(u64, f64)>>> {
+        let TextQueryArgs {
+            table,
+            columns,
+            query,
+            topn,
+            delta_term,
+            delta_phrase,
+            threshold,
+            bm25,
+            allowed,
+            minimum_should_match,
+            rank_features,
+            operator,
+            naive_scan,
+        } = args;
         use crate::invertedindex::search::query_builder::{QueryParseError, SearchDriver};
         let qualified = self.qualified_table(table);
         let fields = match_columns(columns);

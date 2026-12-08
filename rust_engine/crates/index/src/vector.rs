@@ -1020,6 +1020,31 @@ pub struct HnswIndex {
     rng: Rng,
 }
 
+/// The parts [`HnswIndex::from_chunk_parts`] assembles an index from.
+///
+/// Grouped into a struct because the list is long and every field is a distinct
+/// concern (geometry, encoding, the mapped regions, and the graph); a caller
+/// that gets two of them in the wrong order is not caught by the type checker.
+pub struct ChunkParts<'a> {
+    pub dims: usize,
+    pub m: usize,
+    pub ef_search: usize,
+    pub metric: Metric,
+    pub encoding: HnswEncoding,
+    pub meta: &'a [u8],
+    pub records: &'a [u8],
+    /// The mapping `records` points into, when there is one. Passing it lets a
+    /// `Plain` store take the floats from it; `None` is the unit-test entry
+    /// points, which hand over owned buffers.
+    pub backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
+    pub n: usize,
+    pub levels: Vec<usize>,
+    /// The chunk's CSR adjacency, taken as decoded.
+    pub graph: MappedGraph,
+    pub entry: Option<usize>,
+    pub max_level: usize,
+}
+
 impl HnswIndex {
     pub fn new(dims: usize, m: usize, ef_construction: usize, ef_search: usize) -> Self {
         Self::with_encoding(
@@ -1786,28 +1811,22 @@ impl HnswIndex {
     }
 
     /// Rebuilds an index from the chunk's meta/records and graph parts.
-    #[allow(clippy::too_many_arguments)]
-    pub fn from_chunk_parts(
-        dims: usize,
-        m: usize,
-        ef_search: usize,
-        metric: Metric,
-        encoding: HnswEncoding,
-        meta: &[u8],
-        records: &[u8],
-        // The mapping `records` points into, when there is one. Passing it lets
-        // a `Plain` store take the floats from it; `None` is the unit-test
-        // entry points, which hand over owned buffers.
-        backing: Option<std::sync::Arc<dyn AsRef<[u8]> + Send + Sync>>,
-        n: usize,
-        levels: Vec<usize>,
-        // The chunk's CSR adjacency, taken as decoded. Routing it through
-        // `Vec<Vec<Vec<usize>>>` (what a builder produces) meant one `Vec` per
-        // vertex and two copies of every neighbour on load.
-        graph: MappedGraph,
-        entry: Option<usize>,
-        max_level: usize,
-    ) -> Option<Self> {
+    pub fn from_chunk_parts(parts: ChunkParts<'_>) -> Option<Self> {
+        let ChunkParts {
+            dims,
+            m,
+            ef_search,
+            metric,
+            encoding,
+            meta,
+            records,
+            backing,
+            n,
+            levels,
+            graph,
+            entry,
+            max_level,
+        } = parts;
         let store = match encoding {
             HnswEncoding::Plain => {
                 if records.len() < n * dims * 4 {
