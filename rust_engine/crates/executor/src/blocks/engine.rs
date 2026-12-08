@@ -2521,6 +2521,11 @@ impl Engine {
             // rows each). Measured, not assumed: a probe with two flushes over
             // one block gives `row_count` 200/200/200 for full-text, secondary
             // and BMP and 100+100 for HNSW.
+            // Secondary writers publish their physical spans directly. A staged
+            // file can belong to a failed catalog append and must remain invisible.
+            if crate::is_secondary_kind(&im.index_type) {
+                continue;
+            }
             let declared = self
                 .table_schema(table)
                 .ok()
@@ -2551,31 +2556,7 @@ impl Engine {
                 // the import transaction (`PopulateIndex`), so its chunks
                 // carry the import's ts; a later explicit dump stamps its own.
                 let chunk_ts = only.1;
-                // A plain `CREATE INDEX` leaves the type empty, which is the
-                // secondary default everywhere else (`is_secondary_kind`).
-                let chunks = if crate::is_secondary_kind(&im.index_type) {
-                    // The dump already wrote each chunk into the segment's own
-                    // directory under the id the catalog handed out, so the
-                    // records are read back from there. Deriving them from the
-                    // `secondary/` spill set instead named chunk 0 for every
-                    // dump and made the last one overwrite the others.
-                    let low = declared.trim().to_uppercase().starts_with("BOOL")
-                        || declared.trim().to_uppercase().starts_with("JSON")
-                        || im.options.iter().any(|(k, v)| {
-                            k.eq_ignore_ascii_case("CARDINALITY") && v.eq_ignore_ascii_case("low")
-                        });
-                    if low {
-                        // The writer already persisted the frozen input range, including
-                        // leading and trailing NULLs that have no bitmap entries.
-                        continue;
-                    } else {
-                        publish_secondary_chunks_from_dir(
-                            &seg_dir,
-                            crate::secondary_key_kind(&declared),
-                            *segment,
-                        )
-                    }
-                } else if im.index_type.eq_ignore_ascii_case("BMP") {
+                let chunks = if im.index_type.eq_ignore_ascii_case("BMP") {
                     // Rebuilt from the rows: the reference's chunk is the block and
                     // every dump extends it, while the port's spill files are per
                     // dump, so merging has to happen here. The id a record already

@@ -203,6 +203,34 @@ impl Clone for SecondaryIndex {
 pub struct SealedTail(Map, BTreeMap<u64, (u32, u32)>);
 
 impl SealedTail {
+    /// One independently retryable tail per segment, matching catalog publication.
+    pub fn into_segments(self) -> Vec<Self> {
+        if self.1.len() <= 1 {
+            return if self.is_empty() {
+                Vec::new()
+            } else {
+                vec![self]
+            };
+        }
+        let mut segments: BTreeMap<_, _> = self
+            .1
+            .into_iter()
+            .map(|(seg, bounds)| (seg, Self(Map::new(), BTreeMap::from([(seg, bounds)]))))
+            .collect();
+        for (key, ids) in self.0 {
+            for group in ids.chunk_by(|a, b| a >> 32 == b >> 32) {
+                segments
+                    .get_mut(&(group[0] >> 32))
+                    .expect("sealed segment bounds")
+                    .0
+                    .entry(key.clone())
+                    .or_default()
+                    .extend_from_slice(group);
+            }
+        }
+        segments.into_values().collect()
+    }
+
     /// First and last physical offsets consumed by this dump, including NULLs.
     pub fn bounds(&self) -> &BTreeMap<u64, (u32, u32)> {
         &self.1

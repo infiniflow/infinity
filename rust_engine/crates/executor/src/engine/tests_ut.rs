@@ -16168,6 +16168,40 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn retrying_a_secondary_dump_only_publishes_the_failed_segment() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        e.execute("CREATE TABLE rt (v INT); CREATE INDEX hi ON rt(v); CREATE INDEX lo ON rt(v) WITH (cardinality='low');").await.unwrap();
+        let table = "default_db.rt";
+        for name in ["hi", "lo"] {
+            let id = e.index_position(table, name).unwrap() as u64;
+            let tail = e.tables.lock().unwrap()[&e.table_key(table)]
+                .secondary
+                .indexes[&id]
+                .clone();
+            let key = storage::secondary_segment::Key::I32(7).ordered_bytes();
+            tail.insert(&key, 0);
+            tail.insert(&key, 1 << 32);
+            // A file in place of seg_1's directory makes just that writer fail.
+            let blocked = e.index_segment_dir(table, id, 1);
+            tokio::fs::create_dir_all(blocked.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(&blocked, b"").await.unwrap();
+            e.seal_secondary_indexes_of(table, id);
+            let first = e.catalog_index_files(table, id);
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].0, 0);
+            tokio::fs::remove_file(blocked).await.unwrap();
+            e.seal_secondary_indexes_of(table, id);
+            let final_files = e.catalog_index_files(table, id);
+            assert_eq!(final_files.len(), 2);
+            assert!(final_files.contains(&first[0]));
+            assert!(final_files.iter().any(|(seg, _, _)| *seg == 1));
+        }
+    }
+
     /// DDL accepts exactly the names `AnalyzerPool::GetAnalyzer` constructs:
     /// the family is case sensitive, `ngram` parses a numeric prefix, and
     /// `sparsegram` validates its window.
@@ -17953,6 +17987,62 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn overlapping_hnsw_chunks_keep_exact_search_for_uncovered_rows() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        let table = "default_db.docs";
+        e.execute("CREATE TABLE docs (id INT, vec EMBEDDING(FLOAT,2)); CREATE INDEX vi ON docs(vec) USING HNSW WITH (metric=l2); INSERT INTO docs VALUES (0,[0,0]),(1,[1,0]);").await.unwrap();
+        e.dump_index_transaction(table, "vi").await.unwrap();
+        e.execute("INSERT INTO docs VALUES (2,[2,0]),(3,[3,0]);")
+            .await
+            .unwrap();
+        e.dump_index_transaction(table, "vi").await.unwrap();
+        e.flush().await.unwrap();
+        let id = e.index_position(table, "vi").unwrap() as u64;
+        let mut files = e.catalog_index_files(table, id);
+        files.sort();
+        assert_eq!(files.len(), 2);
+        tokio::fs::copy(&files[0].2, &files[1].2).await.unwrap();
+        let set = e.index_segment_set(table);
+        let overlap: Vec<_> = files
+            .iter()
+            .map(|(_, chunk_id, _)| catalog::layout::IndexChunk {
+                chunk_id: *chunk_id as u32,
+                base_name: String::new(),
+                base_row_id: 0,
+                row_count: 2,
+                term_count: 0,
+                index_size: 0,
+                commit_ts: e.current_ts(),
+            })
+            .collect();
+        e.storage
+            .catalog
+            .replace_segment_chunks(&set, id, 0, &overlap)
+            .unwrap();
+        e.recover_mem_index().await.unwrap();
+        e.tables
+            .lock()
+            .unwrap()
+            .get_mut(&e.table_key(table))
+            .unwrap()
+            .vector
+            .remove(&id);
+        e.reload_vector_indexes();
+        assert!(e.tables.lock().unwrap()[&e.table_key(table)]
+            .invalid_hnsw_coverage
+            .contains(&id));
+        assert_eq!(
+            rows(
+                &e,
+                "SELECT id FROM docs SEARCH MATCH VECTOR (vec,[3,0],'float','l2',1);"
+            )
+            .await,
+            vec![vec!["3".to_string()]]
+        );
     }
 
     #[tokio::test]

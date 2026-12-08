@@ -2909,6 +2909,12 @@ pub fn replace_segment_chunks(
     if next > 0 {
         batch.push((next_key.into_bytes(), Some(next.to_string().into_bytes())));
     }
+    // A replacement can retain the same IDs while changing their row ranges.
+    // Invalidate the old digest in the batch that publishes the new records.
+    batch.push((
+        index_coverage_key(&set.db_id, &set.table_id, &idx_str, segment).into_bytes(),
+        None,
+    ));
     let written = batch.len();
     store.atomic_batch(&batch)?;
     Ok(written)

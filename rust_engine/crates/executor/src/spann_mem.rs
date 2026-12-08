@@ -376,15 +376,18 @@ impl SpannTail {
     pub(crate) fn retire_range(&self, range: std::ops::Range<u64>) {
         let mut tree = recover_poisoned(self.tree.write(), "tail tree");
         let mut dead = recover_poisoned(self.dead.lock(), "tail tombstones");
-        let mut remaining = false;
-        for id in tree.row_ids() {
-            if range.contains(&id) {
-                dead.insert(id);
-            } else if !dead.contains(id) {
-                remaining = true;
-            }
+        if range.is_empty() {
+            return;
         }
-        if !remaining {
+        tree.remove_range(range.start..=range.end - 1);
+        let retired: Vec<_> = dead.range(range.start, range.end).collect();
+        for id in retired {
+            dead.remove(id);
+        }
+        if tree.is_empty()
+            || (tree.len() as u64 <= dead.len()
+                && tree.row_ids().iter().all(|id| dead.contains(*id)))
+        {
             *tree =
                 IncIndex::new(self.dim, self.opts.clone()).expect("validated SPANN configuration");
             *dead = common::RowBitmap::new();
@@ -1484,7 +1487,9 @@ mod tests {
         for id in [0, 1, next_segment] {
             tail.insert(id, &[1., 0.]).unwrap();
         }
+        let before = tail.mem_usage();
         tail.retire_range(0..1);
+        assert!(tail.mem_usage() < before);
         assert_eq!(tail.row_ids(), [1, next_segment]);
         tail.retire_range(next_segment..next_segment + 1);
         assert_eq!(tail.row_ids(), [1]);

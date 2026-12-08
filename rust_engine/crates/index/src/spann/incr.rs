@@ -1525,37 +1525,48 @@ impl IncIndex {
     /// chunk store deletes via the segment bitmap instead (§9.8), so this exists
     /// for tests and for `optimize` passes.
     pub fn remove(&mut self, row_id: u64) -> bool {
-        for part in &mut self.parts {
-            if !part.is_leaf() {
-                continue;
-            }
+        self.remove_range(row_id..=row_id) != 0
+    }
+
+    /// Releases a published range in one pass over the leaves and queues merge fixups.
+    pub fn remove_range(&mut self, range: std::ops::RangeInclusive<u64>) -> usize {
+        let mut changed = Vec::new();
+        let mut removed = 0;
+        for part in self.parts.iter_mut().filter(|p| p.is_leaf()) {
             let before = part.len();
-            if let Some(raw) = part.raw.take() {
-                // The un-split root: rebuild the row buffer without this id.
-                let dim = part.dim;
-                let mut kept = Vec::with_capacity(raw.len());
-                let mut kept_ids = Vec::with_capacity(part.raw_ids.len());
+            if let Some(raw) = &mut part.raw {
+                let mut kept = 0;
                 for (at, id) in part.raw_ids.iter().enumerate() {
-                    if *id == row_id {
-                        continue;
+                    if !range.contains(id) {
+                        if at != kept {
+                            raw.copy_within(at * part.dim..(at + 1) * part.dim, kept * part.dim);
+                        }
+                        kept += 1;
                     }
-                    kept.extend_from_slice(&raw[at * dim..(at + 1) * dim]);
-                    kept_ids.push(*id);
                 }
-                part.raw = Some(kept);
-                part.raw_ids = kept_ids;
+                if kept < before {
+                    raw.truncate(kept * part.dim);
+                    raw.shrink_to_fit();
+                    part.raw_ids.retain(|id| !range.contains(id));
+                    part.raw_ids.shrink_to_fit();
+                }
+            } else {
+                part.members.retain(|m| !range.contains(&m.id));
+                part.pending.retain(|m| !range.contains(&m.id));
             }
-            part.members.retain(|m| m.id != row_id);
-            part.pending.retain(|m| m.id != row_id);
-            let removed = before - part.len();
-            if removed > 0 {
-                self.rows -= removed;
-                let key = part.key;
-                self.queue_fixup(key);
-                return true;
+            if part.len() < before {
+                removed += before - part.len();
+                part.members.shrink_to_fit();
+                part.pending.shrink_to_fit();
+                self.dirty.insert(part.key);
+                changed.push(part.key);
             }
         }
-        false
+        self.rows -= removed;
+        for key in changed {
+            self.queue_fixup(key);
+        }
+        removed
     }
 }
 

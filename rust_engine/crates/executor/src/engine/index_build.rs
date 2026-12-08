@@ -691,6 +691,15 @@ impl Engine {
             }
             let prefixes = self.recovery_prefixes(&meta, &table_meta, true)?;
             let valid = prefixes.values().all(Option::is_some);
+            if kind.eq_ignore_ascii_case("HNSW") {
+                let mut tables = self.tables.lock().unwrap();
+                let entry = tables.entry(self.table_key(&table)).or_default();
+                if valid {
+                    entry.invalid_hnsw_coverage.remove(&meta.id);
+                } else {
+                    entry.invalid_hnsw_coverage.insert(meta.id);
+                }
+            }
             let rows = match table_rows.get(&table) {
                 Some(rows) => std::sync::Arc::clone(rows),
                 None => {
@@ -3308,22 +3317,10 @@ impl Engine {
             // reclaimable), and only this loop can ever retry it - the live
             // tail below is new rows, not those. Retiring them here is what
             // makes the retry terminate.
-            let pending: Vec<Arc<index::SealedTail>> = {
-                let tables = self.tables.lock().unwrap();
-                tables
-                    .get(&tkey)
-                    .and_then(|e| e.secondary.sealing.get(&index_id).cloned())
-                    .unwrap_or_default()
-            };
-            for frozen in pending {
-                self.write_frozen_secondary_tail(
-                    &tkey, &im.table, index_id, low_card, tail_kind, &frozen,
-                );
-            }
             // `seal` empties the tail, and the chunk below only becomes visible
             // after it is written; the frozen entries stay in `sealing`, where
             // readers merge them, so the window in between loses no row.
-            let sealed = {
+            let pending = {
                 let mut tables = self.tables.lock().unwrap();
                 let Some(entry) = tables.get_mut(&tkey) else {
                     continue;
@@ -3331,21 +3328,25 @@ impl Engine {
                 let Some(index) = entry.secondary.indexes.get(&index_id) else {
                     continue;
                 };
-                let sealed = Arc::new(index.seal());
-                if sealed.is_empty() {
-                    continue;
-                }
-                entry
-                    .secondary
-                    .sealing
-                    .entry(index_id)
-                    .or_default()
-                    .push(Arc::clone(&sealed));
-                sealed
+                let pending = entry.secondary.sealing.entry(index_id).or_default();
+                pending.extend(index.seal().into_segments().into_iter().map(Arc::new));
+                pending.clone()
             };
-            self.write_frozen_secondary_tail(
-                &tkey, &im.table, index_id, low_card, tail_kind, &sealed,
-            );
+            let mut failed_segments = std::collections::HashSet::new();
+            for frozen in pending {
+                let segment = *frozen
+                    .bounds()
+                    .first_key_value()
+                    .expect("nonempty frozen segment")
+                    .0;
+                if !failed_segments.contains(&segment)
+                    && !self.write_frozen_secondary_tail(
+                        &tkey, &im.table, index_id, low_card, tail_kind, &frozen,
+                    )
+                {
+                    failed_segments.insert(segment);
+                }
+            }
         }
     }
 
@@ -3366,7 +3367,7 @@ impl Engine {
         low_card: bool,
         tail_kind: KeyKind,
         sealed: &Arc<index::SealedTail>,
-    ) {
+    ) -> bool {
         let tkey = tkey.to_string();
         {
             let tail = sealed.entries();
@@ -3513,6 +3514,7 @@ impl Engine {
                         }
                     }
                 }
+                all_written
             } else {
                 // `SecondaryIndexDataLowCardinalityT::InsertData`: one bitmap of
                 // segment offsets per unique key. A dump feeds it the tail's
@@ -3564,6 +3566,7 @@ impl Engine {
                         pending.retain(|frozen| !Arc::ptr_eq(frozen, sealed));
                     }
                 }
+                all_written
             }
         }
     }
@@ -3979,6 +3982,10 @@ impl Engine {
                 segment_id: segment as u32,
                 chunks: vec![record.clone()],
             };
+            let Ok(reader) = LowCardReader::open_with_kind(&path, kind) else {
+                all_written = false;
+                continue;
+            };
             if let Err(error) = self
                 .storage
                 .catalog
@@ -3990,14 +3997,8 @@ impl Engine {
                 all_written = false;
                 continue;
             }
-            if let Ok(reader) = LowCardReader::open_with_kind(&path, kind) {
-                meta.push((record.base_row_id, record.row_count as usize));
-                readers.push((segment << 32, Arc::new(reader)));
-            } else {
-                // Written but unreadable: no reader covers these rows, so the
-                // caller must not retire the tail.
-                all_written = false;
-            }
+            meta.push((record.base_row_id, record.row_count as usize));
+            readers.push((segment << 32, Arc::new(reader)));
         }
         (readers, meta, all_written)
     }
