@@ -17860,6 +17860,55 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reopen_recovers_only_unsealed_hnsw_rows() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE docs (id INT, vec EMBEDDING(FLOAT,2));")
+                .await
+                .unwrap();
+            e.execute("CREATE INDEX vec_idx ON docs (vec) USING HNSW WITH (metric = l2);")
+                .await
+                .unwrap();
+            // COPY seals the first segment. Later appends get their own graph.
+            let input = dir.path().join("docs.jsonl");
+            tokio::fs::write(&input, r#"{"id":1,"vec":[1,0]}"#)
+                .await
+                .unwrap();
+            e.execute(&format!(
+                "COPY docs FROM '{}' WITH (FORMAT JSONL);",
+                input.display()
+            ))
+            .await
+            .unwrap();
+            e.set_flush_dumps_mem_index(true);
+            e.flush().await.unwrap();
+            // Leave the last batch in the WAL, past the persisted HNSW chunk.
+            e.execute("INSERT INTO docs VALUES (2,[0,2]), (3,[0,3]);")
+                .await
+                .unwrap();
+        }
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let graphs = e.hnsw_mem_segments("default_db.docs", "vec").unwrap();
+        assert_eq!(graphs.len(), 2);
+        for graph in graphs {
+            let graph = graph.lock().await;
+            if graph.segment == 0 {
+                assert!(graph.is_empty(), "the imported segment was fully dumped");
+            } else {
+                assert_eq!(graph.rows(), &[1 << 32, (1 << 32) + 1]);
+            }
+        }
+    }
+
     /// A reopened table's secondary index must keep indexing.
     ///
     /// The reload maps the published chunks and fills the gap into the memory

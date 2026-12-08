@@ -855,7 +855,6 @@ impl Engine {
             }
             // Only the missing rows are read, and only this index's column:
             // the recovery needs one vector per gap row, not the rows.
-            let missing: std::collections::HashSet<usize> = gap.iter().copied().collect();
             if kind.eq_ignore_ascii_case("HNSW") {
                 // Only this record's graph: the rows this index is missing are
                 // not necessarily missing from the other HNSW index on the
@@ -863,9 +862,11 @@ impl Engine {
                 // appended in batches, so a recovery costs the missing rows
                 // and not the table.
                 let segments = self.hnsw_mem_segments_of(&table, &meta.column, Some(meta.id))?;
-                let (dim, element_type) =
-                    crate::blocks::embedding_shape(&schema[ci]).unwrap_or((0, 6));
-                if dim == 0 {
+                let shape = table_meta
+                    .types
+                    .get(ci)
+                    .and_then(|ty| crate::blocks::embedding_shape(ty));
+                let Some((dim, element_type)) = shape.filter(|(dim, _)| *dim > 0) else {
                     // The same shape as SPANN's warning: without a decodable
                     // vector there is nothing to insert, and the rows stay
                     // outside the graph where every query scans them exactly.
@@ -881,7 +882,7 @@ impl Engine {
                     // re-feed the batch for ever.
                     walked.entry(table.clone()).or_default().1 += 1;
                     continue;
-                }
+                };
                 let mut cursor = self.block_cursor(&table)?;
                 let ids: Vec<u64> = gap.iter().map(|seq| *seq as u64).collect();
                 let mut filled = 0usize;
@@ -914,10 +915,13 @@ impl Engine {
                 )?;
                 for rows in batches {
                     for mem in &segments {
-                        let dims = { mem.lock().await.dims };
+                        let (segment, dims) = {
+                            let graph = mem.lock().await;
+                            (graph.segment, graph.dims)
+                        };
                         let fit: Vec<(u64, &Vec<f32>)> = rows
                             .iter()
-                            .filter(|(_, v)| v.len() == dims)
+                            .filter(|(seq, v)| (seq >> 32) as u32 == segment && v.len() == dims)
                             .map(|(seq, v)| (*seq, v))
                             .collect();
                         if !fit.is_empty() {
@@ -971,6 +975,7 @@ impl Engine {
                 } else {
                     // A column the block layout cannot decode as a vector (a
                     // `TENSOR`) keeps the text route.
+                    let missing: std::collections::HashSet<usize> = gap.iter().copied().collect();
                     for (seq, cells) in self
                         .fetch_rows_including_deleted_from(&table, 0)?
                         .iter()
