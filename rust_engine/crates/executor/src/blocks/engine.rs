@@ -3759,53 +3759,12 @@ impl Engine {
             // gave: the live schema only supplies the defaults a row's own
             // schema could not.
             let live_defaults = self.table_defaults(&table).unwrap_or_default();
-            let live_ids = current_ids.clone();
-            // spann's mem list is fed from the rows too (`refresh_block_mirror_extra`
-            // does it on the live path), so a replayed row has to land there or
-            // the next query cannot see it: the tree only covers what the last
-            // dump built.
-            // The column's position in `live_ids` comes from the live schema by
-            // name: the frame's cells are already attributed by id, and
-            // `attributed` is keyed by id too.
-            let live_names = self.table_schema(&table).unwrap_or_default();
-            let spann_columns: Vec<(u64, u64, usize, index::spann::Options)> = self
-                .storage
-                .catalog
-                .indexes_of_table(&table)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|im| im.index_type.eq_ignore_ascii_case("SPANN"))
-                .filter_map(|im| {
-                    let position = live_names.iter().position(|c| *c == im.column)?;
-                    let dims = self.spann_dims_of(&table, &im.column);
-                    let opts = crate::spann_mem::options_from(&im.options).ok()?;
-                    Some((im.id, *live_ids.get(position)?, dims, opts))
-                })
-                .collect();
+            // recover_mem_index fills the SPANN tail after replay, once the
+            // buffered rows and the persisted chunk coverage are both known.
             {
                 let mut tables = self.tables.lock().unwrap();
                 let entry = tables.entry(self.table_key(&table)).or_default();
-                for (index_id, column_id, dims, opts) in &spann_columns {
-                    if *dims == 0 {
-                        continue;
-                    }
-                    let tail = entry.spann_mem.entry(*index_id).or_insert_with(|| {
-                        crate::spann_mem::SpannTail::new(*dims, opts.clone())
-                            .expect("a tail over a validated dimension")
-                    });
-                    let mut held = 0u64;
-                    for (seq, cells) in &attributed {
-                        let Some(value) = cells.get(column_id) else {
-                            continue;
-                        };
-                        let vector = crate::engine::state::parse_vec_f32(&mirror_cell_text(value));
-                        if !vector.is_empty() && tail.insert(*seq as u64, &vector).is_ok() {
-                            held += 1;
-                        }
-                    }
-                    entry.bump_unsealed(*index_id, held);
-                }
-                entry.buffer_attributed_rows(attributed, &live_ids, &live_defaults);
+                entry.buffer_attributed_rows(attributed, &current_ids, &live_defaults);
                 entry.note_write();
             }
             if !rows.contains_key(&table) {

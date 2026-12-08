@@ -19075,6 +19075,53 @@ mod tests {
         assert_eq!(pending, 0, "the dump released the recovered tail");
     }
 
+    #[tokio::test]
+    async fn ivf_and_spann_recover_vectors_from_blocks_and_wal() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let chunk;
+        {
+            let e = Engine::open_default_async(dir.path()).await.unwrap();
+            e.execute("CREATE TABLE docs (bits EMBEDDING(BIT,8), vec EMBEDDING(FLOAT,2));")
+                .await
+                .unwrap();
+            e.execute("CREATE INDEX bits_idx ON docs (bits) USING IVF WITH (metric=l2);")
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE INDEX vec_idx ON docs (vec) USING SPANN WITH (min_rows=1, metric=l2);",
+            )
+            .await
+            .unwrap();
+            e.execute("INSERT INTO docs VALUES ([1,0,0,0,0,0,0,0],[1,0]);")
+                .await
+                .unwrap();
+            e.flush().await.unwrap();
+            chunk = e
+                .index_files("docs", "vec_idx")
+                .into_iter()
+                .find(|path| path.extension().is_some_and(|ext| ext == "idx"))
+                .unwrap();
+            e.execute("INSERT INTO docs VALUES ([0,1,0,0,0,0,0,0],[0,1]);")
+                .await
+                .unwrap();
+        }
+        // The block survives losing its SPANN chunk. The second row is WAL-only.
+        tokio::fs::remove_file(chunk).await.unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        let tables = e.tables.lock().unwrap();
+        let entry = &tables[&e.table_key("default_db.docs")];
+        assert_eq!(entry.spann_mem.values().next().unwrap().row_ids(), [0, 1]);
+        assert_eq!(
+            entry.ivf_mem.values().next().unwrap(),
+            &[
+                (0, vec![1., 0., 0., 0., 0., 0., 0., 0.]),
+                (1, vec![0., 1., 0., 0., 0., 0., 0., 0.]),
+            ]
+        );
+    }
+
     /// A tree the process already holds is **serialised** instead of being
     /// rebuilt (`docs/checkpoint.md` §5 item 3).
     ///
@@ -20080,20 +20127,8 @@ mod tests {
         );
     }
 
-    /// A restart is a **rebuild**, not a loss (§9.2/§9.7): the mem index itself is
-    /// never persisted, and what covers the gap afterwards depends on where the
-    /// rows were when the process stopped.
-    ///
-    /// * Rows that only lived in the WAL are replayed into the append buffer, and
-    ///   the same hook that registered them at insert time
-    ///   (`refresh_block_mirror_extra`) registers their vectors again - so the mem
-    ///   index comes back for them and the query answers them as candidates.
-    /// * Rows already in a block file but never folded into a chunk (a crash
-    ///   between the block write and the chunk publish) are **not** re-buffered,
-    ///   so the mem index stays empty for them and the query has to fall back to
-    ///   `uncovered`: an exact scan of exactly those row ids, not of the table.
-    ///
-    /// Both cases must answer the row.
+    /// A restart fills the SPANN tail from the append buffer and from blocks
+    /// written after the last index dump. A later dump seals both kinds of rows.
     #[tokio::test]
     async fn a_restart_answers_the_rows_written_after_the_last_dump() {
         let vector = |i: usize| -> String {
@@ -20155,7 +20190,7 @@ mod tests {
         assert_eq!(
             pending(&reopened),
             1,
-            "replay re-registers the vectors of the rows it re-buffers"
+            "recovery indexes the row restored from the WAL"
         );
         let got = rows(
             &reopened,
@@ -20193,8 +20228,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             pending(&again),
-            0,
-            "a row replayed off disk is not re-registered, so the mem index is empty"
+            2,
+            "recovery indexes both block rows beyond the last chunk"
         );
         let got = rows(
             &again,
@@ -20204,7 +20239,7 @@ mod tests {
         assert_eq!(
             got.first().map(|r| r[0].clone()),
             Some("41".to_string()),
-            "the uncovered-row fallback must answer a row the chunk does not hold: {got:?}"
+            "the recovered tail must answer a row the chunk does not hold: {got:?}"
         );
         assert_eq!(
             covered(&again),
@@ -20212,7 +20247,7 @@ mod tests {
             "the chunk does not hold either new row"
         );
 
-        // The next dump folds both into the tree, so the fallback is temporary.
+        // The next dump folds both recovered rows into the tree.
         again.flush().await.unwrap();
         assert_eq!(covered(&again), Some(42), "the dump covers both rows");
         assert_eq!(pending(&again), 0);

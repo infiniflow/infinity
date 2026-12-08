@@ -855,6 +855,11 @@ impl Engine {
             }
             // Only the missing rows are read, and only this index's column:
             // the recovery needs one vector per gap row, not the rows.
+            let declared = table_meta
+                .types
+                .get(ci)
+                .map(String::as_str)
+                .unwrap_or_default();
             if kind.eq_ignore_ascii_case("HNSW") {
                 // Only this record's graph: the rows this index is missing are
                 // not necessarily missing from the other HNSW index on the
@@ -862,10 +867,7 @@ impl Engine {
                 // appended in batches, so a recovery costs the missing rows
                 // and not the table.
                 let segments = self.hnsw_mem_segments_of(&table, &meta.column, Some(meta.id))?;
-                let shape = table_meta
-                    .types
-                    .get(ci)
-                    .and_then(|ty| crate::blocks::embedding_shape(ty));
+                let shape = crate::blocks::embedding_shape(declared);
                 let Some((dim, element_type)) = shape.filter(|(dim, _)| *dim > 0) else {
                     // The same shape as SPANN's warning: without a decodable
                     // vector there is nothing to insert, and the rows stay
@@ -946,50 +948,7 @@ impl Engine {
                     );
                 }
             } else if kind.eq_ignore_ascii_case("IVF") {
-                let dims = self
-                    .column_types(&table)
-                    .ok()
-                    .and_then(|types| types.get(ci).and_then(|ty| type_dim(ty)))
-                    .unwrap_or(0);
-                let mut recovered: Vec<(u64, Vec<f32>)> = Vec::new();
-                if let Some((dim, element_type)) = crate::blocks::embedding_shape(&schema[ci]) {
-                    let mut cursor = self.block_cursor(&table)?;
-                    // `only_rows`: the gap, not the column - the same change the
-                    // HNSW branch above makes.
-                    let wanted: Vec<u64> = gap.iter().map(|seq| *seq as u64).collect();
-                    cursor.vectors_by_block_of_wanted(
-                        ci,
-                        dim,
-                        element_type,
-                        None,
-                        Some(&wanted),
-                        &mut |batch| {
-                            for (seq, v) in batch {
-                                if !v.is_empty() && (dims == 0 || v.len() == dims) {
-                                    recovered.push((*seq, v.clone()));
-                                }
-                            }
-                            true
-                        },
-                    )?;
-                } else {
-                    // A column the block layout cannot decode as a vector (a
-                    // `TENSOR`) keeps the text route.
-                    let missing: std::collections::HashSet<usize> = gap.iter().copied().collect();
-                    for (seq, cells) in self
-                        .fetch_rows_including_deleted_from(&table, 0)?
-                        .iter()
-                        .filter(|(seq, _)| missing.contains(seq))
-                    {
-                        let Some(value) = cells.get(ci) else { continue };
-                        let text = value.to_slt_string();
-                        let vector: Vec<f32> =
-                            parse_vec_str(&text).iter().map(|x| *x as f32).collect();
-                        if !vector.is_empty() && (dims == 0 || vector.len() == dims) {
-                            recovered.push((*seq as u64, vector));
-                        }
-                    }
-                }
+                let recovered = self.read_vector_gap(&table, ci, declared, &gap)?;
                 if !recovered.is_empty() {
                     let recovered_rows = recovered.len() as u64;
                     let mut tables = self.tables.lock().unwrap();
@@ -1026,24 +985,9 @@ impl Engine {
                     );
                 }
             } else if kind.eq_ignore_ascii_case("SPANN") {
-                // The one index whose restart rebuilt **nothing**: the chunk
-                // chain is mapped lazily by the first query and the tail is
-                // empty, so rows no chunk covers were neither in the chain nor
-                // in the tail and every query paid an exact scan for them -
-                // for the rest of the process, because the reclaim round skips
-                // an index whose tail is empty (`docs/checkpoint.md` §5.2).
-                //
-                // Feeding the gap into the segment's tail is the same shape
-                // fulltext and hnsw use: the next delta dump publishes it, and
-                // until then the tail answers. The cost is one read of the gap
-                // rows, never a rebuild - a rebuild (kmeans over the whole
-                // segment) is an order of magnitude more expensive and is what
-                // `dump_all_memory_indexes` does when nothing else will.
-                // The three ways out below all leave the gap outside the index,
-                // where every query pays an exact scan for it - so they say so.
-                // Skipping quietly is what made the original version look like it
-                // had recovered when it had not.
-                let dims = self.spann_dims_of(&table, &meta.column);
+                // The first query maps the chunk chain. Its tail must already
+                // cover the gap, including any rows just restored from the WAL.
+                let dims = type_dim(declared).unwrap_or(0);
                 if dims == 0 {
                     common::log_warn!(
                         "mem index recovery: {table}.{} (SPANN) cannot read column {} \
@@ -1073,43 +1017,7 @@ impl Engine {
                     walked.entry(table.clone()).or_default().1 += 1;
                     continue;
                 };
-                let Some((dim, element_type)) = crate::blocks::embedding_shape(&schema[ci]) else {
-                    // A column the block layout cannot decode as a vector keeps
-                    // the rebuild route; adding it to the tail would need the
-                    // text parser here, and SPANN only ever reads embeddings.
-                    common::log_warn!(
-                        "mem index recovery: {table}.{} (SPANN) column {} is not stored \
-                         as a decodable vector; the {} uncovered row(s) wait for a rebuild",
-                        meta.name,
-                        meta.column,
-                        gap.len()
-                    );
-                    // Data the index can never hold: this is its final answer, and
-                    // holding the watermark back for it would make every write
-                    // re-feed the batch for ever.
-                    walked.entry(table.clone()).or_default().1 += 1;
-                    continue;
-                };
-                let mut recovered: Vec<(u64, Vec<f32>)> = Vec::new();
-                let mut cursor = self.block_cursor(&table)?;
-                // `only_rows`: the gap, not the column. The filter that used to
-                // sit in the callback is gone with it.
-                let wanted: Vec<u64> = gap.iter().map(|seq| *seq as u64).collect();
-                cursor.vectors_by_block_of_wanted(
-                    ci,
-                    dim,
-                    element_type,
-                    None,
-                    Some(&wanted),
-                    &mut |batch| {
-                        for (seq, v) in batch {
-                            if v.len() == dims && !v.is_empty() {
-                                recovered.push((*seq, v.clone()));
-                            }
-                        }
-                        true
-                    },
-                )?;
+                let recovered = self.read_vector_gap(&table, ci, declared, &gap)?;
                 if recovered.is_empty() {
                     common::log_warn!(
                         "mem index recovery: {table}.{} (SPANN) read no vector for the \
@@ -1172,6 +1080,42 @@ impl Engine {
             }
         }
         Ok(())
+    }
+
+    /// Read the live vectors in an IVF or SPANN coverage gap, including buffered WAL rows.
+    fn read_vector_gap(
+        &self,
+        table: &str,
+        column: usize,
+        declared: &str,
+        gap: &[usize],
+    ) -> Result<Vec<(u64, Vec<f32>)>> {
+        let ids: Vec<u64> = gap.iter().map(|&seq| seq as u64).collect();
+        let mut cursor = self.block_cursor(table)?;
+        if let Some((dim, element_type)) = crate::blocks::embedding_shape(declared) {
+            if dim == 0 {
+                return Ok(Vec::new());
+            }
+            return Ok(cursor
+                .vectors(column, dim, element_type, &ids)?
+                .into_iter()
+                .map(|(seq, vector)| (seq as u64, vector))
+                .collect());
+        }
+        // Tensor columns use their text representation. Project the indexed column
+        // and keep the row IDs returned by the cursor, which skips deleted rows.
+        let dims = type_dim(declared).unwrap_or(0);
+        let mut recovered = Vec::new();
+        for (seq, cells) in cursor.rows_wanted_cols(&ids, Some(&[column]))? {
+            let Some(cell) = cells.get(column) else {
+                continue;
+            };
+            let vector = parse_vec_f32(&cell.to_slt_string());
+            if !vector.is_empty() && (dims == 0 || vector.len() == dims) {
+                recovered.push((seq as u64, vector));
+            }
+        }
+        Ok(recovered)
     }
 
     /// The chunk records whose file is actually on disk.
