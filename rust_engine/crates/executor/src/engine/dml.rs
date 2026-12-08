@@ -160,6 +160,7 @@ impl Engine {
         index_id: u64,
         kind: storage::secondary_segment::KeyKind,
         by_segment: HashMap<u64, Vec<(storage::secondary_segment::Key, u32)>>,
+        spans: &std::collections::BTreeMap<u64, (u32, u32)>,
     ) {
         use storage::secondary_segment::write_secondary_segment_typed;
         // A rebuild writes straight into the segment's own directory under the
@@ -213,13 +214,16 @@ impl Engine {
             // `ChunkIndexMetaInfo::base_row_id_` names the chunk's **first
             // row**: a segment dumped twice has two chunks, and the second
             // starts where the first ended rather than at the segment's base.
-            let first = entries.iter().map(|(_, offset)| *offset).min().unwrap_or(0);
+            let (first, last) = spans[&segment];
             let record = catalog::layout::IndexChunk {
                 chunk_id: next,
                 base_name: String::new(),
                 base_row_id: (segment << 32) | u64::from(first),
                 row_count: row_count as u64,
-                term_count: 0,
+                term_count: catalog::layout::secondary_span_hint(
+                    row_count as u64,
+                    u64::from(last) + 1 - u64::from(first),
+                ),
                 index_size: 0,
                 commit_ts: chunk_commit_ts(self),
             };
@@ -1488,10 +1492,8 @@ impl Engine {
             };
             // `SecondaryIndexInMemT::InsertInner` skips a row whose null bit is
             // set: a NULL is not a key.
-            if matches!(value, Literal::Null) {
-                continue;
-            }
             let keys = match &target.func {
+                _ if matches!(value, Literal::Null) => Vec::new(),
                 // A float literal's text has six decimals (`to_slt_string`), so
                 // a float column keys the value itself.
                 None if key_domain(&target.declared) == KeyDomain::Float => {
@@ -1507,6 +1509,9 @@ impl Engine {
                     }
                 }
             };
+            if keys.is_empty() {
+                target.index.note_unindexed(seq as u64);
+            }
             for key in keys {
                 target.index.insert(&key, seq as u64);
             }
@@ -1579,6 +1584,9 @@ impl Engine {
                         }
                     }
                 };
+                if keys.is_empty() {
+                    target.index.note_unindexed(seq);
+                }
                 for key in keys {
                     target.index.insert(&key, seq);
                 }
@@ -1714,6 +1722,9 @@ impl Engine {
                     None => Vec::new(),
                 },
             };
+            if keys.is_empty() {
+                target.index.note_unindexed(seq as u64);
+            }
             for key in keys {
                 target.index.insert(&key, seq as u64);
             }

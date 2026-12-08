@@ -3058,13 +3058,32 @@ pub struct ChunkInfo {
     pub base_row_id: u64,
     /// Data rows the chunk covers.
     pub row_count: u64,
-    /// `(term, row)` postings; only full-text chunks fill it.
+    /// Full-text term postings, or the optional physical slot count for secondary chunks.
     pub term_count: u64,
     /// Bytes the index occupies on disk.
     pub index_size: u64,
 }
 
+/// Secondary file readers size the payload by key count. Catalog and WAL
+/// records use the otherwise unused term count for a wider physical span.
+/// Zero preserves the existing encoding of dense and legacy chunks.
+pub fn secondary_span_hint(keys: u64, slots: u64) -> u64 {
+    if slots == keys {
+        0
+    } else {
+        slots
+    }
+}
+
 impl ChunkInfo {
+    pub fn secondary_span(&self) -> u64 {
+        if self.term_count == 0 {
+            self.row_count
+        } else {
+            self.term_count
+        }
+    }
+
     /// Parses the record's JSON (keys sorted, as `nlohmann::json::dump`
     /// writes them).
     pub fn parse(text: &[u8]) -> Option<ChunkInfo> {

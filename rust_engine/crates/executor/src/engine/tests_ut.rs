@@ -17967,6 +17967,97 @@ mod tests {
             .ivf_mem
             .values()
             .all(Vec::is_empty));
+
+        // A legacy writer counted the two indexed vectors as two physical slots.
+        let table = "default_db.docs";
+        let index_id = e.index_position(table, "vi").unwrap() as u64;
+        let set = e.index_segment_set(table);
+        let legacy = catalog::layout::IndexChunk {
+            chunk_id: 0,
+            base_name: String::new(),
+            base_row_id: 0,
+            row_count: 2,
+            term_count: 0,
+            index_size: 0,
+            commit_ts: e.current_ts(),
+        };
+        e.storage
+            .catalog
+            .replace_segment_chunks(&set, index_id, 0, &[legacy])
+            .unwrap();
+        e.execute("INSERT INTO docs VALUES ([1,1]);").await.unwrap();
+        e.dump_index_transaction(table, "vi").await.unwrap();
+        assert_eq!(e.catalog_index_files(table, index_id).len(), 1);
+        let tables = e.tables.lock().unwrap();
+        assert_eq!(
+            tables[&e.table_key(table)].ivf_mem[&index_id],
+            [(3, vec![1., 1.])]
+        );
+    }
+
+    #[tokio::test]
+    async fn nullable_secondary_dumps_keep_physical_slots_and_payload_counts() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        e.execute("CREATE TABLE t (i INT, b BOOL); INSERT INTO t VALUES (NULL,NULL),(7,true),(9,false),(NULL,NULL); CREATE INDEX si ON t(i); CREATE INDEX sb ON t(b); CREATE INDEX sf ON t(abs(i));").await.unwrap();
+        e.execute("INSERT INTO t VALUES (NULL,NULL),(7,true),(NULL,NULL);")
+            .await
+            .unwrap();
+        let set = e.index_segment_set("default_db.t");
+        for name in ["si", "sb", "sf"] {
+            e.dump_index_transaction("t", name).await.unwrap();
+            let id = e.index_position("t", name).unwrap();
+            let chunks = catalog::layout::read_index_chunks(
+                e.storage.catalog.store().as_ref(),
+                &set.db_id,
+                &set.table_id,
+                &id.to_string(),
+            )
+            .unwrap();
+            let spans: Vec<_> = chunks[0]
+                .1
+                .iter()
+                .map(|(_, info)| (info.base_row_id, info.row_count, info.secondary_span()))
+                .collect();
+            assert_eq!(spans, [(0, 2, 4), (4, 1, 3)], "{name}");
+        }
+        e.flush().await.unwrap();
+        e.execute("INSERT INTO t VALUES (7,true);").await.unwrap();
+        drop(e);
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        for (column, key) in [
+            ("i", Literal::Int(7)),
+            ("b", Literal::Str("true".into())),
+            ("abs(i)", Literal::Int(7)),
+        ] {
+            let mut rows = e
+                .index_lookup("t", column, &key)
+                .unwrap_or_else(|| panic!("missing index on {column}"));
+            rows.sort_unstable();
+            assert_eq!(rows, [1, 5, 7], "{column}");
+        }
+    }
+
+    #[tokio::test]
+    async fn first_key_after_an_all_null_build_covers_the_initial_slots() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        e.execute("CREATE TABLE t (i INT); INSERT INTO t VALUES (NULL), (NULL); CREATE INDEX si ON t(i); INSERT INTO t VALUES (7);").await.unwrap();
+        e.dump_index_transaction("t", "si").await.unwrap();
+        let set = e.index_segment_set("default_db.t");
+        let id = e.index_position("t", "si").unwrap();
+        let chunks = catalog::layout::read_index_chunks(
+            e.storage.catalog.store().as_ref(),
+            &set.db_id,
+            &set.table_id,
+            &id.to_string(),
+        )
+        .unwrap();
+        let chunk = &chunks[0].1[0].1;
+        assert_eq!(
+            (chunk.base_row_id, chunk.row_count, chunk.secondary_span()),
+            (0, 1, 3)
+        );
     }
 
     /// A reopened table's secondary index must keep indexing.
@@ -20704,6 +20795,38 @@ mod tests {
                 .contains("spann_compaction_backlog = 1"),
             "{}",
             info.other_parameters
+        );
+
+        // Older writers recorded the cumulative chain size on the delta.
+        // OPTIMIZE must rebuild before retiring the base it still depends on.
+        let table = "default_db.co";
+        let index_id = e.index_position(table, "co_i").unwrap() as u64;
+        let legacy = catalog::layout::IndexChunk {
+            chunk_id: *after.iter().max().unwrap() as u32,
+            base_name: String::new(),
+            base_row_id: 0,
+            row_count: 42,
+            term_count: 0,
+            index_size: 0,
+            commit_ts: e.current_ts(),
+        };
+        let layer = catalog::layout::IndexSegment {
+            index_id,
+            segment_id: 0,
+            chunks: vec![legacy.clone()],
+        };
+        e.storage
+            .catalog
+            .append_index_chunk(&e.index_segment_set(table), &layer, &legacy)
+            .unwrap();
+        Box::pin(e.optimize_spann_indexes(e.current_ts()))
+            .await
+            .unwrap();
+        let rebuilt = chunks(&e);
+        assert_eq!(rebuilt.len(), 1);
+        assert!(
+            !after.contains(&rebuilt[0]),
+            "a new full snapshot owns all rows"
         );
     }
 

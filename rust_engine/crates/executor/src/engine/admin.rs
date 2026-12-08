@@ -1275,25 +1275,7 @@ impl Engine {
             let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&im.table) else {
                 continue;
             };
-            let Ok(index_id) = self.index_position(&im.table, &im.name) else {
-                continue;
-            };
-            let db_id = self.database_id_of(&im.table);
-            let recorded: std::collections::HashMap<(u32, u64), u64> =
-                catalog::layout::read_index_chunks(
-                    self.storage.catalog.store().as_ref(),
-                    &db_id.to_string(),
-                    &meta.id.to_string(),
-                    &index_id.to_string(),
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .flat_map(|(segment, chunks)| {
-                    chunks
-                        .into_iter()
-                        .map(move |(id, info)| ((segment, id), info.row_count))
-                })
-                .collect();
+            let prefixes = self.recovery_prefixes(&im, &meta, false)?;
             let segments = self.segment_row_counts(&im.table);
             // Rows the chains still hold but the table no longer has: a
             // `DELETE` leaves tombstones and a chunk keeps the member, so the
@@ -1312,15 +1294,14 @@ impl Engine {
                 if live.len() > max_open {
                     over_cap = true;
                 }
-                let covered = live
-                    .iter()
-                    .map(|(id, _)| *id)
-                    .max()
-                    .and_then(|id| recorded.get(&(*segment, id)).copied())
-                    .unwrap_or(0);
-                covered_total += covered;
-                if covered != *rows {
-                    needs_dump = true;
+                // Legacy delta records describe cumulative membership. They cannot
+                // stand alone; OPTIMIZE replaces the chain with a full snapshot.
+                match prefixes.get(segment).copied().unwrap_or(Some(0)) {
+                    Some(end) => {
+                        covered_total += end;
+                        needs_dump |= end != *rows;
+                    }
+                    None => needs_dump = true,
                 }
             }
             // The dead-row test is table-wide: `segment_row_counts` is a high
@@ -1334,64 +1315,10 @@ impl Engine {
             if !needs_dump && !over_cap && !dead_share {
                 continue;
             }
-            if needs_dump || dead_share {
-                // Forced: the deprecation loop below drops every layer but the
-                // newest, which is only correct when the newest one is a full
-                // snapshot. A delta here would leave the chain short of rows.
-                // Failure is not fatal to the pass: the index keeps answering
-                // from its previous chunk and the uncovered rows are scored
-                // exactly (§9.7).
-                let _ = self
-                    .publish_index_chunks_forced(&im.table, meta.id, (im.name.as_str(), ts))
-                    .await;
-            }
-            // The counts as they are **after** the publication above: the chunk
-            // it wrote is in the catalog now, and the snapshot test below has to
-            // see it - the table read before the publication cannot.
-            let published_rows: std::collections::HashMap<(u32, u64), u64> =
-                catalog::layout::read_index_chunks(
-                    self.storage.catalog.store().as_ref(),
-                    &db_id.to_string(),
-                    &meta.id.to_string(),
-                    &index_id.to_string(),
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .flat_map(|(segment, chunks)| {
-                    chunks
-                        .into_iter()
-                        .map(move |(id, info)| ((segment, id), info.row_count))
-                })
-                .collect();
-            for (segment, rows) in &segments {
-                let Some(dir) = self.spann_chunk_dir(&im.table, &im.name, *segment) else {
-                    continue;
-                };
-                let live = self.live_chunk_files(&im.table, &im.name, *segment, &dir);
-                let Some(newest) = live.iter().map(|(id, _)| *id).max() else {
-                    continue;
-                };
-                // Only a newest layer that is a **full snapshot** can stand
-                // alone: dropping the older layers of a chain whose newest
-                // layer is a delta would delete the rows only they hold. The
-                // record's row count is the test (`published_index_chunks`
-                // writes a snapshot's count as the segment's row count).
-                let newest_rows = published_rows
-                    .get(&(*segment, newest))
-                    .copied()
-                    .unwrap_or(0);
-                if newest_rows != *rows {
-                    continue;
-                }
-                let old: Vec<u32> = live
-                    .iter()
-                    .filter(|(id, _)| *id != newest)
-                    .map(|(id, _)| *id as u32)
-                    .collect();
-                if !old.is_empty() {
-                    self.deprecate_chunks(&im.table, &im.name, *segment, &old, ts)?;
-                }
-            }
+            // Publish the replacement before deprecating its sources. A member
+            // count alone cannot distinguish a legacy delta from a full snapshot.
+            self.publish_index_chunks_forced(&im.table, meta.id, (im.name.as_str(), ts))
+                .await?;
         }
         Ok(())
     }

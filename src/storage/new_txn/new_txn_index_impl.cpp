@@ -91,6 +91,13 @@ import embedding_info;
 
 namespace infinity {
 
+static u32 PhysicalChunkRows(IndexType type, const ChunkIndexMetaInfo &info) {
+    if ((type == IndexType::kSecondary || type == IndexType::kSecondaryFunctional) && info.term_cnt_ != 0) {
+        return info.term_cnt_;
+    }
+    return info.row_cnt_;
+}
+
 Status NewTxn::DumpMemIndex(const std::string &db_name, const std::string &table_name, const std::string &index_name) {
 
     std::shared_ptr<DBMeta> db_meta;
@@ -373,12 +380,19 @@ Status NewTxn::OptimizeIndexInner(SegmentIndexMeta &segment_index_meta,
             if (!status.ok()) {
                 return status;
             }
-            if (last_rowid != chunk_info_ptr->base_row_id_) {
-                UnrecoverableError("OptimizeIndex: base_row_id is not continuous");
+            const u32 span = PhysicalChunkRows(index_base->index_type_, *chunk_info_ptr);
+            if (last_rowid != chunk_info_ptr->base_row_id_ || span == 0 ||
+                span > std::numeric_limits<SegmentOffset>::max() - last_rowid.segment_offset_) {
+                LOG_ERROR(fmt::format("OptimizeIndex: invalid chunk {} coverage in segment {}; skipping segment", old_chunk_id, segment_id));
+                return Status::OK();
             }
-            last_rowid.segment_offset_ += chunk_info_ptr->row_cnt_;
+            last_rowid.segment_offset_ += span;
             row_cnt += chunk_info_ptr->row_cnt_;
             row_cnts.push_back(chunk_info_ptr->row_cnt_);
+        }
+        if ((index_base->index_type_ == IndexType::kSecondary || index_base->index_type_ == IndexType::kSecondaryFunctional) &&
+            last_rowid.segment_offset_ != row_cnt) {
+            term_cnt = last_rowid.segment_offset_;
         }
         deprecate_ids = *old_chunk_ids_ptr;
     }
@@ -2805,6 +2819,10 @@ Status NewTxn::CountMemIndexGapInSegment(SegmentIndexMeta &segment_index_meta,
     if (!status.ok()) {
         return status;
     }
+    auto [index_base, index_status] = segment_index_meta.table_index_meta().GetIndexBase();
+    if (!index_status.ok()) {
+        return index_status;
+    }
     const SegmentID segment_id = segment_meta.segment_id();
     std::vector<std::pair<SegmentOffset, SegmentOffset>> covered_ranges;
     covered_ranges.reserve(chunk_ids_ptr->size());
@@ -2817,14 +2835,15 @@ Status NewTxn::CountMemIndexGapInSegment(SegmentIndexMeta &segment_index_meta,
         }
         const auto &info = *chunk_info;
         const auto begin = info.base_row_id_.segment_offset_;
-        if (info.base_row_id_.segment_id_ != segment_id || info.row_cnt_ > std::numeric_limits<SegmentOffset>::max() - begin) {
+        const auto span = PhysicalChunkRows(index_base->index_type_, info);
+        if (info.base_row_id_.segment_id_ != segment_id || span > std::numeric_limits<SegmentOffset>::max() - begin) {
             LOG_ERROR(fmt::format("RecoverMemIndex: segment {} has invalid chunk base {} and row count {}; skipping segment",
                                   segment_id,
                                   info.base_row_id_.ToUint64(),
-                                  info.row_cnt_));
+                                  span));
             return Status::OK();
         }
-        covered_ranges.emplace_back(begin, begin + info.row_cnt_);
+        covered_ranges.emplace_back(begin, begin + span);
     }
     std::vector<BlockID> *block_ids_ptr = nullptr;
     std::tie(block_ids_ptr, status) = segment_meta.GetBlockIDs1();

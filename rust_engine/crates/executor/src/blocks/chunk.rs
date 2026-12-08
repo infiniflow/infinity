@@ -98,47 +98,6 @@ pub(crate) fn publish_secondary_chunks_from_dir(
     chunks
 }
 
-/// The chunks a low-cardinality segment directory already holds.
-pub(crate) fn publish_lowcard_chunks_from_dir(
-    seg_dir: &Path,
-    segment: u32,
-    kind: storage::secondary_segment::KeyKind,
-) -> Vec<IndexChunk> {
-    use storage::secondary_lowcard::LowCardReader;
-    let Ok(entries) = std::fs::read_dir(seg_dir) else {
-        return Vec::new();
-    };
-    let mut chunks = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Some(id) = name
-            .strip_prefix("chunk_")
-            .and_then(|rest| rest.strip_suffix(".idx"))
-            .and_then(|id| id.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(reader) = LowCardReader::open_with_kind(&entry.path(), kind) else {
-            continue;
-        };
-        let offsets = reader.offsets();
-        let (Some(&first), Some(&last)) = (offsets.first(), offsets.last()) else {
-            continue;
-        };
-        chunks.push(IndexChunk {
-            chunk_id: id,
-            base_name: String::new(),
-            base_row_id: (u64::from(segment) << 32) | u64::from(first),
-            row_count: u64::from(last) + 1 - u64::from(first),
-            term_count: 0,
-            index_size: 0,
-            commit_ts: 0,
-        });
-    }
-    chunks.sort_by_key(|c| c.chunk_id);
-    chunks
-}
-
 /// Publishes the chunks one BMP dump produced, from the memory index it sealed.
 ///
 /// `pending` is the images `SparseIndex::seal` just encoded - **one per

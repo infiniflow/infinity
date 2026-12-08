@@ -371,37 +371,24 @@ impl SpannTail {
 }
 
 impl SpannTail {
-    /// Swaps in an empty tree, handing the filled one **and its tombstones** to
-    /// the checkpoint: the rows are already in the segment's column, so the
-    /// publisher owns them from here and the tail must stop answering for them.
-    ///
-    /// The tombstones travel with the tree because a delete does not un-append a
-    /// row: its codes are still in the leaf the `UPDATE`/`DELETE` marked dead.
-    /// A publisher that re-inserts the tree's row ids into a segment's published
-    /// tree has to skip them, or the delete would be undone by the checkpoint
-    /// that was supposed to make it durable.
-    pub(crate) fn take_live(&self) -> Option<(IncIndex, common::RowBitmap)> {
+    /// Retire exactly the slots that a successful dump published. Rows appended
+    /// during the dump, or belonging to another segment, remain in this tree.
+    pub(crate) fn retire_range(&self, range: std::ops::Range<u64>) {
         let mut tree = recover_poisoned(self.tree.write(), "tail tree");
-        let replacement = IncIndex::new(self.dim, self.opts.clone()).ok()?;
-        let taken = std::mem::replace(&mut *tree, replacement);
-        let dead = std::mem::take(&mut *recover_poisoned(self.dead.lock(), "tail tombstones"));
-        if taken.is_empty() {
-            None
-        } else {
-            Some((taken, dead))
+        let mut dead = recover_poisoned(self.dead.lock(), "tail tombstones");
+        let mut remaining = false;
+        for id in tree.row_ids() {
+            if range.contains(&id) {
+                dead.insert(id);
+            } else if !dead.contains(id) {
+                remaining = true;
+            }
         }
-    }
-
-    /// Puts tombstones back after a checkpoint abandoned its batch.
-    ///
-    /// [`Self::take_live`] clears them, and the rows they cover are still in the
-    /// tail (the checkpoint only removed the ones it published). Dropping them
-    /// would publish a deleted-before-publish row on the next pass.
-    pub(crate) fn restore_dead(&self, dead: common::RowBitmap) {
-        if dead.is_empty() {
-            return;
+        if !remaining {
+            *tree =
+                IncIndex::new(self.dim, self.opts.clone()).expect("validated SPANN configuration");
+            *dead = common::RowBitmap::new();
         }
-        recover_poisoned(self.dead.lock(), "tail tombstones").extend(dead.iter());
     }
 }
 
@@ -1488,6 +1475,21 @@ mod tests {
         }
         assert!(top1 >= 510, "top-1 self-query {top1}/600");
         assert_eq!(found, 600, "candidate recall {found}/600");
+    }
+
+    #[test]
+    fn publishing_a_segment_keeps_other_pending_rows() {
+        let tail = SpannTail::new(2, Options::default()).unwrap();
+        let next_segment = 1u64 << 32;
+        for id in [0, 1, next_segment] {
+            tail.insert(id, &[1., 0.]).unwrap();
+        }
+        tail.retire_range(0..1);
+        assert_eq!(tail.row_ids(), [1, next_segment]);
+        tail.retire_range(next_segment..next_segment + 1);
+        assert_eq!(tail.row_ids(), [1]);
+        tail.retire_range(1..2);
+        assert!(tail.row_ids().is_empty());
     }
 
     #[test]

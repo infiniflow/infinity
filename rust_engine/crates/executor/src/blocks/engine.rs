@@ -2447,6 +2447,7 @@ impl Engine {
         // index is the rows that chunk now covers, so it is cleared once the
         // records are appended below.
         let mut spann_ready: Vec<u64> = Vec::new();
+        let mut spann_tails = std::collections::HashMap::new();
         // `(index id, segment, the chain that now answers for it)`: a delta
         // installs the chain it built, so neither the next query nor the next
         // checkpoint has to open the layers again.
@@ -2564,11 +2565,9 @@ impl Engine {
                             k.eq_ignore_ascii_case("CARDINALITY") && v.eq_ignore_ascii_case("low")
                         });
                     if low {
-                        publish_lowcard_chunks_from_dir(
-                            &seg_dir,
-                            *segment,
-                            crate::secondary_key_kind(&declared),
-                        )
+                        // The writer already persisted the frozen input range, including
+                        // leading and trailing NULLs that have no bitmap entries.
+                        continue;
                     } else {
                         publish_secondary_chunks_from_dir(
                             &seg_dir,
@@ -3021,11 +3020,7 @@ impl Engine {
                         // descent, one leaf page each), leaves that crossed the
                         // size limit split against their **published** pages, and
                         // only the pages that changed are written.
-                        let Some((tail_tree, tail_dead)) =
-                            tail.as_ref().and_then(|tail| tail.take_live())
-                        else {
-                            continue;
-                        };
+                        let Some(tail) = &tail else { continue };
                         let Some(chain) = chain.as_ref() else {
                             continue;
                         };
@@ -3060,12 +3055,15 @@ impl Engine {
                         // until their own dump, and a deleted-before-publish row
                         // is skipped because a delete is a tombstone, not an
                         // un-append - re-inserting it would undo the delete.
-                        let ids: Vec<u64> = tail_tree
+                        let segment_base = u64::from(*segment) << 32;
+                        let suffix = segment_base + prefix..segment_base + *seg_rows;
+                        let ids: Vec<_> = tail
                             .row_ids()
                             .into_iter()
-                            .filter(|id| *id >> 32 == u64::from(*segment))
-                            .filter(|id| !tail_dead.contains(*id))
+                            .filter(|id| suffix.contains(id))
                             .collect();
+                        let Some(&last) = ids.last() else { continue };
+                        let end_offset = u64::from(last as u32) + 1;
                         // The tree is **not** materialised: the pages are read
                         // through the chain as the descent visits them and
                         // dropped again under the byte budget, so a checkpoint
@@ -3103,49 +3101,33 @@ impl Engine {
                                 .map(|(_, vector)| vector)
                         };
                         let mut moved = 0u64;
-                        let mut overflow: Option<usize> = None;
-                        'insert: for (at, batch) in ids.chunks(INSERT_BATCH).enumerate() {
-                            let rows = {
-                                let mut cursor = cursor.borrow_mut();
-                                cursor.vectors(ci, dim, element_type, batch).ok()
+                        let mut pending = ids.iter().copied().peekable();
+                        let mut refused = false;
+                        // The catalog counts physical slots. Read the entire proposed
+                        // range, including live vectors absent from the tail snapshot.
+                        'insert: for first in (prefix..end_offset).step_by(INSERT_BATCH) {
+                            let stop = (first + INSERT_BATCH as u64).min(end_offset);
+                            let batch: Vec<_> =
+                                (segment_base + first..segment_base + stop).collect();
+                            let Ok(rows) =
+                                cursor.borrow_mut().vectors(ci, dim, element_type, &batch)
+                            else {
+                                refused = true;
+                                break;
                             };
-                            let Some(rows) = rows else { continue };
-                            for (i, (seq, vector)) in rows.into_iter().enumerate() {
-                                match tree.insert(seq as u64, &vector) {
-                                    Ok(()) => moved += 1,
-                                    Err(index::spann::page_tree::PageTreeError::Full) => {
-                                        // The dirty budget is spent: this row and
-                                        // every later one stays unpublished.
-                                        overflow = Some(at * INSERT_BATCH + i);
-                                        break 'insert;
-                                    }
-                                    // A page this build cannot read keeps the row
-                                    // out of the delta; it stays `uncovered` and
-                                    // the exact scan answers it.
-                                    Err(_) => continue,
+                            for (seq, vector) in rows {
+                                let id = seq as u64;
+                                if tree.insert(id, &vector).is_err() {
+                                    refused = true;
+                                    break 'insert;
                                 }
+                                pending.next_if_eq(&id);
+                                moved += 1;
                             }
                             tree.run_fixups(Some(&lookup), 8);
                         }
-                        if overflow.is_some() || moved != ids.len() as u64 {
-                            // Hand **every** row back to the tail, not just the
-                            // refused suffix: the tree is dropped without being
-                            // published (a partial delta is not a delta), so the
-                            // rows it did accept would otherwise leave the tail
-                            // without entering a chunk - answerable by the exact
-                            // scan, never published. One at a time, not as a
-                            // batch: this path is rare and must not re-introduce
-                            // the peak it just avoided. The tombstones go back
-                            // too, or a deleted-before-publish row would be
-                            // published by the next pass.
-                            for id in ids.iter().copied() {
-                                if let (Some(tail), Some(vector)) = (tail.as_ref(), lookup(id)) {
-                                    let _ = tail.insert(id, &vector);
-                                }
-                            }
-                            if let Some(tail) = tail.as_ref() {
-                                tail.restore_dead(tail_dead);
-                            }
+                        // A refused delta leaves every pending row available for retry.
+                        if refused || pending.peek().is_some() {
                             continue;
                         }
                         // Drain the fixups the last batch queued, then take the
@@ -3218,7 +3200,7 @@ impl Engine {
                             continue;
                         }
                         installed = Some(chain_after);
-                        (prefix, *seg_rows - prefix, size)
+                        (prefix, end_offset - prefix, size)
                     };
                     // The writer invariant "no row in two leaves" costs one slot
                     // read per row, which a delta cannot pay (the comment above
@@ -3277,6 +3259,9 @@ impl Engine {
                     // that now includes it in hand - installing that one is what
                     // keeps the next checkpoint (and the next query) from opening
                     // the same layers again.
+                    if let Some(tail) = tail {
+                        spann_tails.insert((index_id as u64, *segment), tail);
+                    }
                     match installed {
                         Some(chain) => spann_install.push((index_id as u64, *segment, chain)),
                         None => spann_ready.push(index_id as u64),
@@ -3357,7 +3342,12 @@ impl Engine {
                 if existing.get(&(chunk.chunk_id as u64)) == Some(&chunk.row_count) {
                     continue;
                 }
-                let _ = self.storage.catalog.append_index_chunk(&set, index, chunk);
+                self.storage
+                    .catalog
+                    .append_index_chunk(&set, index, chunk)?;
+                if let Some(tail) = spann_tails.get(&(index.index_id, index.segment_id)) {
+                    tail.retire_range(chunk.base_row_id..chunk.base_row_id + chunk.row_count);
+                }
             }
         }
         // The replacement is in the catalog now, so the snapshots it supersedes can
@@ -3405,14 +3395,6 @@ impl Engine {
             let mut ready = spann_ready;
             ready.sort_unstable();
             ready.dedup();
-            {
-                let mut tables = self.tables.lock().unwrap();
-                if let Some(entry) = tables.get_mut(&key) {
-                    for id in &ready {
-                        entry.spann_mem.remove(id);
-                    }
-                }
-            }
             for id in ready {
                 if self.spann_lazy_load(table, id).await.is_some() {
                     continue;
@@ -8792,7 +8774,7 @@ impl Engine {
             .index_by_name(&table, index_name)?
             .ok_or_else(|| Error::NotFound(format!("index '{index_name}'")))?;
         let prefixes = if tail {
-            self.recovery_prefixes(&index, &meta, false)?
+            self.recovery_prefixes(&index, &meta, true)?
         } else {
             Default::default()
         };
@@ -8906,17 +8888,24 @@ impl Engine {
                 // A dump's chunk **extends** the segment's coverage, so it is
                 // appended like any other (`AddNewChunkIndex1`); replacing the
                 // list would drop the earlier chunk's rows.
-                self.record_chunk(
-                    &set,
-                    crate::engine::RecordedChunk {
-                        index_id: index_id as u64,
-                        chunk_id,
-                        segment,
-                        base_row_id: record.base_row_id,
-                        row_count: record.row_count,
-                        index_size: 0,
-                    },
-                );
+                let layer = catalog::layout::IndexSegment {
+                    index_id: index_id as u64,
+                    segment_id: segment,
+                    chunks: vec![record.clone()],
+                };
+                self.storage
+                    .catalog
+                    .append_index_chunk(&set, &layer, &record)?;
+                let end = record.base_row_id + record.row_count;
+                if let Some(pending) = self
+                    .tables
+                    .lock()
+                    .unwrap()
+                    .get_mut(&self.table_key(&table))
+                    .and_then(|entry| entry.ivf_mem.get_mut(&(index_id as u64)))
+                {
+                    pending.retain(|(seq, _)| !(record.base_row_id..end).contains(seq));
+                }
             } else {
                 // `PopulateIvfIndexInner`: one record per segment
                 // (`AddNewChunkIndex1` after `RemoveChunkIDs`). The chunk covers
