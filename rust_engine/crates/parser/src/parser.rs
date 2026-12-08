@@ -783,11 +783,14 @@ impl Parser {
         self.advance(); // CONFIG
         let key = self.expect_ident()?;
         let value = match self.advance() {
-            Token::Ident(v) => v,
-            Token::QuotedIdent(v) => v,
+            Token::Ident(v) | Token::QuotedIdent(v) | Token::Str(v) => v,
             Token::Int(i) => i.to_string(),
             Token::Float(f) => f.to_string(),
-            Token::Str(v) => v,
+            Token::Op(sign) if sign == "-" || sign == "+" => match self.advance() {
+                Token::Int(i) => format!("{sign}{i}"),
+                Token::Float(f) => format!("{sign}{f}"),
+                _ => return self.err("expected a number after the sign"),
+            },
             _ => String::new(),
         };
         while !matches!(self.peek(), Token::Semicolon | Token::Eof) {
@@ -3953,6 +3956,19 @@ mod tests {
         };
         assert_eq!(key, "result_cache");
         assert_eq!(value, "on");
+    }
+
+    #[test]
+    fn set_config_preserves_signed_numbers() {
+        for value in ["-8", "+8"] {
+            assert_eq!(
+                one(&format!("SET CONFIG time_zone_bias {value}")),
+                Statement::SetConfig {
+                    key: "time_zone_bias".into(),
+                    value: value.into(),
+                }
+            );
+        }
     }
 
     /// `--` and `/* … */` are comments, not operators.

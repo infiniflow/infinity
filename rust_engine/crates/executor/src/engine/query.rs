@@ -599,7 +599,10 @@ impl Engine {
             }
             // Result cache: `SELECT` results are reused verbatim when the cache
             // is active; any data-modifying statement invalidates it.
-            if matches!(qualified, Statement::Select { .. }) && self.result_cache_active() {
+            if matches!(qualified, Statement::Select { .. })
+                && self.result_cache_active()
+                && !select_reads_clock(&qualified)
+            {
                 // Key on the statement, not the whole input: a multi-statement
                 // string must not serve the first SELECT's rows for the second.
                 let key = format!("{qualified:?}");
@@ -1442,26 +1445,32 @@ impl Engine {
                         "config '{key}' is unavailable while result_cache is off"
                     )));
                 }
-                self.context
-                    .config
-                    .lock()
-                    .unwrap()
-                    .insert(key.to_ascii_lowercase(), value.clone());
-                // `SET CONFIG time_zone_bias` (and `time_zone "UTC+8"`, whose
-                // suffix is the bias) shifts `current_date`/`current_time`/
-                // `current_timestamp`; the reference updates `hour_offset_` in
-                // the same step (`physical_command_impl.cpp:320-349`).
-                if key.eq_ignore_ascii_case("time_zone_bias") {
-                    if let Ok(hours) = value.trim().parse::<i32>() {
-                        common::datetime::set_time_zone_bias_hours(hours);
-                    }
-                } else if key.eq_ignore_ascii_case("time_zone") {
-                    if let Some(hours) = common::datetime::time_zone_bias_from_str(value) {
+                let key = key.to_ascii_lowercase();
+                let bias = match key.as_str() {
+                    "time_zone_bias" => Some(value.trim().parse::<i32>().ok()),
+                    "time_zone" => Some(common::datetime::time_zone_bias_from_str(value)),
+                    _ => None,
+                };
+                let bias = bias
+                    .map(|hours| {
+                        hours.filter(|h| (-12..=12).contains(h)).ok_or_else(|| {
+                            Error::Invalid(format!(
+                                "invalid value '{value}' for {key} (expected a time zone bias from -12 to 12 hours)"
+                            ))
+                        })
+                    })
+                    .transpose()?;
+                let clear_cache = key == "result_cache" && value.eq_ignore_ascii_case("clear");
+                {
+                    let mut config = self.context.config.lock().unwrap();
+                    config.insert(key, value.clone());
+                    if let Some(hours) = bias {
+                        // Apply the same validated value while the settings lock serializes writes.
                         common::datetime::set_time_zone_bias_hours(hours);
                     }
                 }
                 // `SET CONFIG result_cache "clear"` empties the cache.
-                if key.eq_ignore_ascii_case("result_cache") && value.eq_ignore_ascii_case("clear") {
+                if clear_cache {
                     self.result_cache.lock().unwrap().clear();
                     self.plan_cache.clear();
                 }

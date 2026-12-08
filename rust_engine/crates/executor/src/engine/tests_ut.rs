@@ -1856,6 +1856,67 @@ mod tests {
         assert_eq!(e.config_get("wal_flush").as_deref(), Some("only_write"));
     }
 
+    #[test]
+    fn finds_clock_functions_in_select_expressions_and_nested_queries() {
+        for sql in [
+            "SELECT current_timestamp()",
+            "SELECT max(current_date()) FROM t",
+            "SELECT id FROM t WHERE current_time() IS NOT NULL",
+            "SELECT id FROM t ORDER BY current_timestamp()",
+            "SELECT (SELECT current_date())",
+            "SELECT * FROM (SELECT current_date() AS d) x",
+            "WITH x AS (SELECT current_date() AS d) SELECT * FROM x",
+        ] {
+            assert!(
+                select_reads_clock(&parser::parse_one(sql).unwrap()),
+                "{sql}"
+            );
+        }
+        let literal = parser::parse_one("SELECT (SELECT 'current_date()')").unwrap();
+        assert!(!select_reads_clock(&literal));
+    }
+
+    #[tokio::test]
+    async fn current_time_uses_validated_bias_and_bypasses_the_result_cache() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let original_bias = common::datetime::time_zone_bias_hours();
+
+        e.execute("SET CONFIG result_cache on; SET CONFIG time_zone_bias 0")
+            .await
+            .unwrap();
+        let sql = "SELECT current_timestamp()";
+        let utc = rows(&e, sql).await;
+        assert!(e.result_cache.lock().unwrap().is_empty());
+
+        e.execute("SET CONFIG time_zone_bias -8").await.unwrap();
+        assert_eq!(common::datetime::time_zone_bias_hours(), -8);
+        assert_ne!(rows(&e, sql).await, utc);
+        assert!(e.result_cache.lock().unwrap().is_empty());
+
+        for invalid in [
+            "SET CONFIG time_zone_bias 100",
+            "SET CONFIG time_zone_bias -13",
+            "SET CONFIG time_zone_bias bogus",
+            "SET CONFIG time_zone 'UTC+13'",
+            "SET CONFIG time_zone 'bogus'",
+        ] {
+            assert!(e.execute(invalid).await.is_err(), "{invalid}");
+            assert_eq!(common::datetime::time_zone_bias_hours(), -8);
+        }
+        assert_eq!(e.config_get("time_zone_bias").as_deref(), Some("-8"));
+        e.execute("SET CONFIG time_zone 'GMT+12'").await.unwrap();
+        assert_eq!(common::datetime::time_zone_bias_hours(), 12);
+        common::datetime::set_time_zone_bias_hours(original_bias);
+
+        rows(&e, "SELECT 'current_timestamp()'").await;
+        assert_eq!(e.result_cache.lock().unwrap().len(), 1);
+    }
+
     /// With `result_cache` on, a repeated scan is answered from the plan-node
     /// cache (`ResultCacheGetter` + `ResultCacheSetter`), and a write drops it.
     #[tokio::test]

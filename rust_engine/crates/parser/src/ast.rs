@@ -100,21 +100,27 @@ impl ExprAst {
     /// text. A planner must not treat those as ordinary functions, because an
     /// unknown function evaluates to `NULL` (i.e. silently false).
     pub fn contains_subquery(&self) -> bool {
+        self.contains_function(&is_subquery_function)
+    }
+
+    pub fn contains_function(&self, matches: &impl Fn(&str, &[ExprAst]) -> bool) -> bool {
         match self {
             ExprAst::Func { name, args } => {
-                name.eq_ignore_ascii_case("SUBQUERY")
-                    || name.eq_ignore_ascii_case("EXISTS")
-                    || args.iter().any(ExprAst::contains_subquery)
+                matches(name, args) || args.iter().any(|arg| arg.contains_function(matches))
             }
-            ExprAst::Agg { args, .. } => args.iter().any(ExprAst::contains_subquery),
+            ExprAst::Agg { args, .. } => args.iter().any(|arg| arg.contains_function(matches)),
             ExprAst::Binary(a, _, b)
             | ExprAst::Cmp(a, _, b)
             | ExprAst::And(a, b)
-            | ExprAst::Or(a, b) => a.contains_subquery() || b.contains_subquery(),
-            ExprAst::Not(a) => a.contains_subquery(),
+            | ExprAst::Or(a, b) => a.contains_function(matches) || b.contains_function(matches),
+            ExprAst::Not(a) => a.contains_function(matches),
             ExprAst::Column(_) | ExprAst::Literal(_) => false,
         }
     }
+}
+
+fn is_subquery_function(name: &str, _: &[ExprAst]) -> bool {
+    name.eq_ignore_ascii_case("SUBQUERY") || name.eq_ignore_ascii_case("EXISTS")
 }
 
 /// A boolean connective.
@@ -146,16 +152,22 @@ pub enum Predicate {
 impl Predicate {
     /// True when any leaf expression still carries an unresolved nested query.
     pub fn contains_subquery(&self) -> bool {
+        self.contains_function(&is_subquery_function)
+    }
+
+    pub fn contains_function(&self, matches: &impl Fn(&str, &[ExprAst]) -> bool) -> bool {
         match self {
             Predicate::Cmp(a, _, b) | Predicate::Like(a, b, _, _) => {
-                a.contains_subquery() || b.contains_subquery()
+                a.contains_function(matches) || b.contains_function(matches)
             }
-            Predicate::IsTrue(e) | Predicate::IsNull(e, _) => e.contains_subquery(),
+            Predicate::IsTrue(e) | Predicate::IsNull(e, _) => e.contains_function(matches),
             Predicate::In(a, values, _) => {
-                a.contains_subquery() || values.iter().any(ExprAst::contains_subquery)
+                a.contains_function(matches) || values.iter().any(|v| v.contains_function(matches))
             }
-            Predicate::Bool(a, _, b) => a.contains_subquery() || b.contains_subquery(),
-            Predicate::Not(a) => a.contains_subquery(),
+            Predicate::Bool(a, _, b) => {
+                a.contains_function(matches) || b.contains_function(matches)
+            }
+            Predicate::Not(a) => a.contains_function(matches),
         }
     }
 
@@ -352,16 +364,20 @@ impl SelectItem {
     /// True when the projected expression still carries an unresolved nested
     /// query (see [`ExprAst::contains_subquery`]).
     pub fn contains_subquery(&self) -> bool {
+        self.contains_function(&is_subquery_function)
+    }
+
+    pub fn contains_function(&self, matches: &impl Fn(&str, &[ExprAst]) -> bool) -> bool {
         match self {
             SelectItem::Func { name, args } => {
-                name.eq_ignore_ascii_case("SUBQUERY")
-                    || name.eq_ignore_ascii_case("EXISTS")
-                    || args.iter().any(ExprAst::contains_subquery)
+                matches(name, args) || args.iter().any(|arg| arg.contains_function(matches))
             }
-            SelectItem::Expr(e) => e.contains_subquery(),
-            SelectItem::Aggregate(a) => {
-                a.arg_exprs.iter().flatten().any(ExprAst::contains_subquery)
-            }
+            SelectItem::Expr(e) => e.contains_function(matches),
+            SelectItem::Aggregate(a) => a
+                .arg_exprs
+                .iter()
+                .flatten()
+                .any(|arg| arg.contains_function(matches)),
             SelectItem::Star | SelectItem::Literal(_) | SelectItem::Column(_) => false,
         }
     }
