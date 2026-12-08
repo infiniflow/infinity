@@ -127,8 +127,13 @@ serde_json = "1"
 # the parser accepts the IDL's reference fields ("&") and the protocols bound
 # container sizes before the generated decode reserves a Vec for them.
 [patch.crates-io]
-pilota = { git = "https://github.com/yuzhichang/pilota", branch = "fix/thrift-reference-field" }
-pilota-thrift-parser = { git = "https://github.com/yuzhichang/pilota", branch = "fix/thrift-reference-field" }
+# Pinned to a commit, not the branch: the fork
+# (`yuzhichang/pilota`, branch `fix/thrift-reference-field`) carries two fixes
+# the generated Thrift service needs — the parser accepting the IDL's reference
+# fields (`&`) and the protocol's length bounds — and a branch tip can move
+# under a `cargo update`. 74f14ab2 is the commit `Cargo.lock` already resolved.
+pilota = { git = "https://github.com/yuzhichang/pilota", rev = "74f14ab227d3c74f0b1f09b8a519ebdfe3ca60d7" }
+pilota-thrift-parser = { git = "https://github.com/yuzhichang/pilota", rev = "74f14ab227d3c74f0b1f09b8a519ebdfe3ca60d7" }
 
 # `crc32fast` compiles an AVX-512 path (`calculate_avx512`) behind
 # `#[target_feature(enable = "avx512f")]`, which lands in the binary whatever

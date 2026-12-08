@@ -917,7 +917,6 @@ dependencies = [
  "common",
  "expression",
  "index",
- "lz4_flex 0.13.1",
  "parquet",
  "parser",
  "planner",
@@ -2276,7 +2275,7 @@ dependencies = [
 [[package]]
 name = "pilota"
 version = "0.13.1"
-source = "git+https://github.com/yuzhichang/pilota?branch=fix%2Fthrift-reference-field#74f14ab227d3c74f0b1f09b8a519ebdfe3ca60d7"
+source = "git+https://github.com/yuzhichang/pilota?rev=74f14ab227d3c74f0b1f09b8a519ebdfe3ca60d7#74f14ab227d3c74f0b1f09b8a519ebdfe3ca60d7"
 dependencies = [
  "ahash",
  "anyhow",
@@ -2338,7 +2337,7 @@ dependencies = [
 [[package]]
 name = "pilota-thrift-parser"
 version = "0.13.7"
-source = "git+https://github.com/yuzhichang/pilota?branch=fix%2Fthrift-reference-field#74f14ab227d3c74f0b1f09b8a519ebdfe3ca60d7"
+source = "git+https://github.com/yuzhichang/pilota?rev=74f14ab227d3c74f0b1f09b8a519ebdfe3ca60d7#74f14ab227d3c74f0b1f09b8a519ebdfe3ca60d7"
 dependencies = [
  "anyhow",
  "ariadne",
