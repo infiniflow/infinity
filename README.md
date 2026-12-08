@@ -61,9 +61,9 @@ This section provides guidance on deploying the Infinity database using Docker, 
 
 ### Prerequisites
 
-- CPU: x86_64 with AVX2 support.
+- CPU: x86-64-v3 (AVX2 and BMI2; a VM that exposes AVX2 but not BMI2 will fault with an illegal instruction).
 - OS:
-  - Linux with glibc 2.39+ (Ubuntu 24.04, Debian 13, RHEL 10 or later).
+  - Linux (the image carries its own glibc; native packages need glibc 2.39+).
   - Windows 10+ with WSL/WSL2.
   - MacOS
 - Python: Python 3.11+.
