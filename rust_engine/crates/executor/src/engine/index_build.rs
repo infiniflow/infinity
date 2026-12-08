@@ -1361,12 +1361,54 @@ impl Engine {
             // A build, not a seal: there is no frozen tail to retire, so the
             // "every segment written" verdict has no caller here.
             keyed = grouped.keys().copied().collect();
-            let _ = self.write_secondary_low_chunks(table, index_id, key_kind, grouped, &spans);
+            let (written_readers, written_meta, written_registered, _) =
+                self.write_secondary_low_chunks(table, index_id, key_kind, grouped, &spans);
             // Reload the catalog's full chunk list (mirroring
             // `write_secondary_pgm_chunks`): a one-segment build writes only
             // its own segment's chunk, so replacing `secondary.low` with that
             // call's readers alone dropped every earlier segment's chunk.
-            self.reload_secondary_low_chunks(table, index_id, key_kind);
+            // Preserve newly written readable chunks if catalog registration
+            // failed, and keep both existing and newly written coverage if the
+            // catalog reload itself fails.
+            match self.load_secondary_low_chunks(table, index_id, key_kind) {
+                Some((mut readers, mut meta)) => {
+                    for ((reader, m), registered) in written_readers
+                        .into_iter()
+                        .zip(written_meta)
+                        .zip(written_registered)
+                    {
+                        if !registered {
+                            readers.push(reader);
+                            meta.push(m);
+                        }
+                    }
+                    let mut tables = self.tables.lock().unwrap();
+                    let entry = tables.entry(tkey.clone()).or_default();
+                    entry.secondary.low.insert(index_id, readers);
+                    entry.secondary.chunk_meta.insert(index_id, meta);
+                }
+                None => {
+                    let mut tables = self.tables.lock().unwrap();
+                    let entry = tables.entry(tkey.clone()).or_default();
+                    if only_segment.is_some() {
+                        entry
+                            .secondary
+                            .low
+                            .entry(index_id)
+                            .or_default()
+                            .extend(written_readers);
+                        entry
+                            .secondary
+                            .chunk_meta
+                            .entry(index_id)
+                            .or_default()
+                            .extend(written_meta);
+                    } else {
+                        entry.secondary.low.insert(index_id, written_readers);
+                        entry.secondary.chunk_meta.insert(index_id, written_meta);
+                    }
+                }
+            }
         } else if int_column {
             let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
             for (seq, row) in rows {
@@ -3554,7 +3596,7 @@ impl Engine {
                             .push((*id & 0xffff_ffff) as u32);
                     }
                 }
-                let (readers, meta, all_written) = self.write_secondary_low_chunks(
+                let (readers, meta, _, all_written) = self.write_secondary_low_chunks(
                     table,
                     index_id,
                     tail_kind,
@@ -3937,7 +3979,7 @@ impl Engine {
         kind: KeyKind,
         grouped: HashMap<u64, std::collections::BTreeMap<Vec<u8>, Vec<u32>>>,
         spans: &std::collections::BTreeMap<u64, (u32, u32)>,
-    ) -> (SecondaryLowChunks, Vec<(u64, usize)>, bool) {
+    ) -> (SecondaryLowChunks, Vec<(u64, usize)>, Vec<bool>, bool) {
         use storage::secondary_lowcard::{write_lowcard_segment_typed, LowCardKey, LowCardReader};
         // A chunk goes straight into the segment's own directory under the id
         // the catalog hands out (`GetAndSetNextChunkID`), so no directory is
@@ -3945,6 +3987,7 @@ impl Engine {
         let set = self.index_segment_set(table);
         let mut readers: SecondaryLowChunks = Vec::new();
         let mut meta: Vec<(u64, usize)> = Vec::new();
+        let mut registered: Vec<bool> = Vec::new();
         let mut all_written = !grouped.is_empty();
         for (segment, keys) in grouped.into_iter() {
             let entries: Vec<(LowCardKey, Vec<u32>)> = keys
@@ -4006,24 +4049,30 @@ impl Engine {
                 chunks: vec![record.clone()],
             };
             let Ok(reader) = LowCardReader::open_with_kind(&path, kind) else {
+                // Written but unreadable: no reader covers these rows, so the
+                // caller must not retire the tail.
                 all_written = false;
                 continue;
             };
-            if let Err(error) = self
+            let chunk_registered = match self
                 .storage
                 .catalog
                 .append_index_chunk(&set, &index, &record)
             {
-                common::log_error!(
-                    "secondary dump: {table} index {index_id} segment {segment}: {error}"
-                );
-                all_written = false;
-                continue;
-            }
+                Ok(()) => true,
+                Err(error) => {
+                    common::log_error!(
+                        "secondary dump: {table} index {index_id} segment {segment}: {error}"
+                    );
+                    all_written = false;
+                    false
+                }
+            };
             meta.push((record.base_row_id, record.row_count as usize));
             readers.push((segment << 32, Arc::new(reader)));
+            registered.push(chunk_registered);
         }
-        (readers, meta, all_written)
+        (readers, meta, registered, all_written)
     }
 
     /// The functional index an `IndexMeta` describes, from the parameters its
@@ -4515,35 +4564,51 @@ impl Engine {
         Ok(merged)
     }
 
-    /// Re-reads a low-cardinality column's chunks into the registry, from the
-    /// catalog's chunk list (`GetChunkIDs1`).
-    fn reload_secondary_low_chunks(&self, table: &str, index_id: u64, kind: KeyKind) {
+    /// Loads every live low-cardinality chunk the catalog lists for
+    /// `(table, index_id)` (`GetChunkIDs1`). Returns `None` if the table or
+    /// catalog chunk read fails, so callers do not replace existing readers
+    /// with an empty list on error.
+    fn load_secondary_low_chunks(
+        &self,
+        table: &str,
+        index_id: u64,
+        kind: KeyKind,
+    ) -> Option<(SecondaryLowChunks, Vec<(u64, usize)>)> {
         use storage::secondary_lowcard::LowCardReader;
         let qualified = self.qualified_table(table);
+        let table_meta = self.storage.catalog.get_table_by_name(&qualified).ok()??;
+        let db_id = self.database_id_of(&qualified);
+        let layers = catalog::layout::read_index_chunks(
+            self.storage.catalog.store().as_ref(),
+            &db_id.to_string(),
+            &table_meta.id.to_string(),
+            &index_id.to_string(),
+        )
+        .ok()?;
+        let root = self
+            .blocks_root()
+            .join(format!("db_{db_id}/tbl_{}/idx_{index_id}", table_meta.id));
         let mut readers: SecondaryLowChunks = Vec::new();
         let mut meta: Vec<(u64, usize)> = Vec::new();
-        if let Ok(Some(table_meta)) = self.storage.catalog.get_table_by_name(&qualified) {
-            let db_id = self.database_id_of(&qualified);
-            if let Ok(layers) = catalog::layout::read_index_chunks(
-                self.storage.catalog.store().as_ref(),
-                &db_id.to_string(),
-                &table_meta.id.to_string(),
-                &index_id.to_string(),
-            ) {
-                let root = self
-                    .blocks_root()
-                    .join(format!("db_{db_id}/tbl_{}/idx_{index_id}", table_meta.id));
-                for (segment, chunks) in layers {
-                    for (chunk_id, info) in chunks {
-                        let path = root.join(format!("seg_{segment}/chunk_{chunk_id}.idx"));
-                        if let Ok(reader) = LowCardReader::open_with_kind(&path, kind) {
-                            readers.push((u64::from(segment) << 32, Arc::new(reader)));
-                            meta.push((info.base_row_id, info.row_count as usize));
-                        }
-                    }
+        for (segment, chunks) in layers {
+            for (chunk_id, info) in chunks {
+                let path = root.join(format!("seg_{segment}/chunk_{chunk_id}.idx"));
+                if let Ok(reader) = LowCardReader::open_with_kind(&path, kind) {
+                    readers.push((u64::from(segment) << 32, Arc::new(reader)));
+                    meta.push((info.base_row_id, info.row_count as usize));
                 }
             }
         }
+        Some((readers, meta))
+    }
+
+    /// Re-reads a low-cardinality column's chunks into the registry, from the
+    /// catalog's chunk list (`GetChunkIDs1`), keeping existing readers if the
+    /// catalog read fails.
+    fn reload_secondary_low_chunks(&self, table: &str, index_id: u64, kind: KeyKind) {
+        let Some((readers, meta)) = self.load_secondary_low_chunks(table, index_id, kind) else {
+            return;
+        };
         let tkey = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
