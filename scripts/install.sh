@@ -74,7 +74,10 @@ while IFS= read -r rel; do DIRS+=("$rel"); done < <(cd "$TOP" && find usr -type 
 if [[ -n "$UNINSTALL" ]]; then
     for rel in "${FILES[@]}"; do
         # An uninstall keeps the operator's config; it is theirs to edit.
-        [[ "$rel" == "$CONFIG_REL" ]] && continue
+        if [[ "$rel" == "$CONFIG_REL" ]]; then
+            rm -f "$PREFIX/${rel#usr/}.default"
+            continue
+        fi
         rm -f "$PREFIX/${rel#usr/}"
     done
     # Reverse order: a directory is only removed once it is empty, and `|| true`
@@ -93,8 +96,8 @@ for rel in "${FILES[@]}"; do
     # Keep an operator's edited config across an upgrade; a fresh install still
     # writes the packaged default.
     if [[ "$rel" == "$CONFIG_REL" && -e "$dest" ]]; then
-        ok "kept the existing $rel"
-        continue
+        ok "keeping $dest and installing the packaged defaults in $dest.default"
+        dest="$dest.default"
     fi
     mkdir -p "$(dirname "$dest")"
     # Preserve the mode from the tarball: the engine must stay executable and
@@ -105,6 +108,10 @@ for rel in "${FILES[@]}"; do
 done
 
 ok "installed the Infinity files under $PREFIX"
+if [[ "$PLATFORM" == Linux && -f "$TOP/usr/lib/systemd/system/infinity.service" ]]; then
+    echo "Before starting the systemd service, ensure the infinity account exists"
+    echo "and owns its writable working directory /var/infinity on the target host."
+fi
 echo
 echo "The engine reads its dictionaries from /usr/share/infinity/resource."
 echo "If they live elsewhere, export INFINITY_RESOURCE_PATH before starting it, or"

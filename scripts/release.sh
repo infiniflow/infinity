@@ -58,6 +58,7 @@
 # - DIST_ONLY=1        build and package into dist/, publish nothing
 # - SKIP_DOCKER=1      do not build or push the Docker image
 # - SKIP_SDK=1         do not build or publish the Python SDK
+#                     Official releases publish the wheel and sdist built in a fresh directory.
 
 set -euo pipefail
 set -x
@@ -327,7 +328,7 @@ function build_rust() {
         linker="$(libstdcpp_static_linker || true)"
     fi
     local -a envs=()
-    if [[ "$HOST_OS/$HOST_ARCH" == linux/arm64 ]]; then
+    if [[ "$HOST_OS" == linux ]]; then
         # An inherited encoded value takes precedence over RUSTFLAGS.
         envs+=(-u CARGO_ENCODED_RUSTFLAGS)
     fi
@@ -342,7 +343,7 @@ function build_rust() {
     if [[ "$HOST_OS" == linux ]]; then
         case "$HOST_ARCH" in
             amd64)
-                envs+=("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C target-cpu=x86-64-v3")
+                envs+=("RUSTFLAGS=-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3")
                 # RocksDB's C side; `-mpclmul` because no x86-64-vN level defines
                 # `__PCLMUL__` and `crc32c.cc` needs it.
                 envs+=("CFLAGS_x86_64_unknown_linux_gnu=-march=x86-64-v3 -mpclmul")
@@ -844,19 +845,17 @@ function publish_sdk() {
         return 0
     fi
     if [[ "$PRERELEASE" == "false" ]]; then
-        # Build from this checkout first: without it `uv publish` uploads
-        # whatever wheel already sits in `dist/`, which may be another commit's.
-        # Mirrors the `infinity-sdk` job in `.github/workflows/release.yml`.
-        # The script runs with `set -x`, which would print the token as part
-        # of the command. Inside the guarded section add `set +x` is not
-        # enough (the shell echoes the `set +x` line either way), so pass the
-        # secret through the environment `uv` reads instead of argv.
-        set +x
-        cd "$WORKSPACE"
-        uv run --python 3.13 python/infinity_sdk/prepare_huqie.py
-        uv build --python 3.13
-        UV_PUBLISH_TOKEN="$PYPI_API_TOKEN" uv publish
-        set -x
+        # Publish only distributions built from this checkout. The shared dist/
+        # may contain previous SDK releases as well as the server packages.
+        (
+            set +x
+            cd "$WORKSPACE"
+            sdk_dist=$(mktemp -d)
+            trap 'rm -rf "$sdk_dist"' EXIT
+            uv run --python 3.13 python/infinity_sdk/prepare_huqie.py
+            uv build --python 3.13 --out-dir "$sdk_dist"
+            UV_PUBLISH_TOKEN="$PYPI_API_TOKEN" uv publish "$sdk_dist"/*.whl "$sdk_dist"/*.tar.gz
+        )
     else
         echo "Skipping twine upload because $RELEASE_TAG is a prerelease."
     fi

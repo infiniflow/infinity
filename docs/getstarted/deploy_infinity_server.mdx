@@ -56,6 +56,17 @@ sudo systemctl start infinity
   </TabItem>
 </Tabs>
 
+For a Linux runtime tarball, unpack the archive and run `sudo ./install.sh` from its top-level directory. Before starting the systemd unit, create the `infinity` service account if needed and give it ownership of its working directory. For a fresh host:
+
+```bash
+sudo useradd --system --create-home --home-dir /var/infinity infinity
+sudo install -d -o infinity /var/infinity
+sudo systemctl daemon-reload
+sudo systemctl start infinity
+```
+
+On upgrade, the tarball installer keeps your `infinity_conf.toml` and writes the packaged settings beside it as `infinity_conf.toml.default`.
+
 ## Install Infinity client
 
 ```
