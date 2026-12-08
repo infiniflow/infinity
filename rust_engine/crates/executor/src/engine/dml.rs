@@ -1492,6 +1492,11 @@ impl Engine {
                 continue;
             }
             let keys = match &target.func {
+                // A float literal's text has six decimals (`to_slt_string`), so
+                // a float column keys the value itself.
+                None if key_domain(&target.declared) == KeyDomain::Float => {
+                    value_to_tail_keys(&target.declared, &Value::from_literal(value))
+                }
                 None => text_to_tail_keys(&target.declared, &value.to_slt_string()),
                 Some(func) => {
                     let row = row_values

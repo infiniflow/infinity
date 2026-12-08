@@ -8775,13 +8775,7 @@ pub(crate) fn text_to_key(declared: &str, text: &str) -> Option<Key> {
             declared,
             text.trim().parse::<i64>().ok()?,
         )),
-        KeyDomain::Float => {
-            let value = text.trim().parse::<f64>().ok()?;
-            Some(match key_kind {
-                KeyKind::F32 => Key::F32(value as f32),
-                _ => Key::F64(value),
-            })
-        }
+        KeyDomain::Float => float_secondary_key(declared, &Value::Float(text.trim().parse().ok()?)),
         KeyDomain::Temporal => Some(match key_kind {
             KeyKind::I32 => Key::I32(temporal_key(declared, text)? as i32),
             _ => Key::I64(temporal_key(declared, text)?),
@@ -8792,24 +8786,122 @@ pub(crate) fn text_to_key(declared: &str, text: &str) -> Option<Key> {
     }
 }
 
-/// A stored cell as the **memory tail's keys**.
+/// How a stored cell of one column becomes the **memory tail's keys**.
 ///
 /// Every column contributes one key - the order-preserving encoding of its
 /// value - except a JSON document, which the reference expands into one term
 /// per path/scalar and writes into a low-cardinality chunk. Those terms are the
 /// tail keys here, so a dump can hand them straight to the term array.
-pub(crate) fn value_to_tail_keys(declared: &str, value: &Value) -> Vec<Vec<u8>> {
-    // `SecondaryIndexInMemT::InsertInner` skips a row whose null bit is set
-    // (`secondary_index_in_mem_impl.cpp:181-184`): a NULL is not a key, so a
-    // predicate that admits it can only come from the row set, never the index.
-    if matches!(value, Value::Null) {
-        return Vec::new();
+///
+/// The column's key domain is worked out once: a reopen keys every row the
+/// chunks do not hold, and asking it per row cost that walk 5%.
+pub(crate) struct TailKeys<'a> {
+    declared: &'a str,
+    float: bool,
+}
+
+impl<'a> TailKeys<'a> {
+    pub(crate) fn new(declared: &'a str) -> Self {
+        Self {
+            declared,
+            float: key_domain(declared) == KeyDomain::Float,
+        }
     }
-    let text = match value {
-        Value::Str(text) => text.clone(),
-        other => other.to_slt_string(),
+
+    pub(crate) fn of(&self, value: &Value) -> Vec<Vec<u8>> {
+        // `SecondaryIndexInMemT::InsertInner` skips a row whose null bit is set
+        // (`secondary_index_in_mem_impl.cpp:181-184`): a NULL is not a key, so a
+        // predicate that admits it can only come from the row set, never the
+        // index.
+        if matches!(value, Value::Null) {
+            return Vec::new();
+        }
+        if self.float {
+            return float_secondary_key(self.declared, value)
+                .map(Key::ordered_bytes)
+                .into_iter()
+                .collect();
+        }
+        let text = match value {
+            Value::Str(text) => text.clone(),
+            other => other.to_slt_string(),
+        };
+        text_to_tail_keys(self.declared, &text)
+    }
+}
+
+/// The memory tail's keys of one cell ([`TailKeys`]).
+pub(crate) fn value_to_tail_keys(declared: &str, value: &Value) -> Vec<Vec<u8>> {
+    TailKeys::new(declared).of(value)
+}
+
+/// A `FLOAT`/`DOUBLE` index's key for one value: the value itself at the
+/// column's width, `f32` or `f64`, like the reference's `KeepOrderedSelf`
+/// (`secondary_index_data.cppm:38`).
+///
+/// Every writer of such an index - the build, the memory tail, and so every
+/// chunk a dump or a merge writes - and every read ([`float_key_range`]) keys a
+/// value here. It is never keyed through its text: `to_slt_string` formats a
+/// float with six decimals, so a key read back from that text is not the
+/// value's own.
+pub(crate) fn float_secondary_key(declared: &str, value: &Value) -> Option<Key> {
+    let value = float_value(value)?;
+    Some(match secondary_key_kind(declared) {
+        KeyKind::F32 => Key::F32(value as f32),
+        _ => Key::F64(value),
+    })
+}
+
+/// The number a `FLOAT`/`DOUBLE` index keys `value` from: a cell may reach the
+/// index as an integer or as its text as well as a float.
+fn float_value(value: &Value) -> Option<f64> {
+    match value {
+        Value::Float(f) => Some(*f),
+        Value::Int(i) => Some(*i as f64),
+        Value::Str(text) => text.trim().parse().ok(),
+        Value::Bool(_) | Value::Null => None,
+    }
+}
+
+/// How far from its value an earlier build could key a `FLOAT`/`DOUBLE` row.
+///
+/// Those builds keyed the memory tail from the value's six-decimal text, which
+/// moves it by up to half a unit in the sixth decimal, and wrote that key into
+/// every chunk a dump or a merge made from the tail. Twice that leaves room for
+/// the text's own conversion back to a float.
+const ROUNDED_KEY_SLACK: f64 = 1e-6;
+
+/// The keys a `FLOAT`/`DOUBLE` index is read between for the inclusive interval
+/// `[lo, hi]` (an equality is `[v, v]`).
+///
+/// Both ends are keyed by [`float_secondary_key`], so a bound on a `FLOAT`
+/// column is rounded to `f32` the way its rows were; that rounding keeps
+/// order, so no row inside the interval falls outside it. Each end is then
+/// moved out by [`ROUNDED_KEY_SLACK`] and one more step at the column's width,
+/// so a key an earlier build rounded to six decimals is still read, and so is
+/// `-0.0` for `0`. That only adds candidates: every reader checks the rows it
+/// fetches against the predicate, and one that cannot does not take a float
+/// lookup as the answer ([`Engine::float_secondary_index`]).
+///
+/// An open end is `Value::Float(±inf)`. `i64::MIN`/`i64::MAX` are literals
+/// here like any other integer: a float column can hold them.
+pub(crate) fn float_key_range(declared: &str, lo: &Value, hi: &Value) -> Option<(Key, Key)> {
+    let end = |value: &Value, upper: bool| -> Option<Key> {
+        let value = float_value(value)?;
+        let slack = if upper {
+            ROUNDED_KEY_SLACK
+        } else {
+            -ROUNDED_KEY_SLACK
+        };
+        Some(
+            match float_secondary_key(declared, &Value::Float(value + slack))? {
+                Key::F32(v) => Key::F32(if upper { v.next_up() } else { v.next_down() }),
+                Key::F64(v) => Key::F64(if upper { v.next_up() } else { v.next_down() }),
+                other => other,
+            },
+        )
     };
-    text_to_tail_keys(declared, &text)
+    Some((end(lo, false)?, end(hi, true)?))
 }
 
 /// [`value_to_tail_keys`] for a cell that already reached the index as text.
@@ -8917,17 +9009,19 @@ pub(crate) fn functional_value(func: &str, pos: usize, row: &[Value]) -> Option<
 /// [`value_to_tail_keys`] applies, without the text round-trip (a computed
 /// `DOUBLE` would lose precision on the way through the slt rendering).
 pub(crate) fn value_to_key(declared: &str, value: &Value) -> Vec<Vec<u8>> {
-    use storage::secondary_segment::{Key, KeyKind};
     if matches!(value, Value::Null) {
         return Vec::new();
+    }
+    if key_domain(declared) == KeyDomain::Float {
+        return float_secondary_key(declared, value)
+            .map(Key::ordered_bytes)
+            .into_iter()
+            .collect();
     }
     let key = match value {
         Value::Str(text) => return text_to_tail_keys(declared, text),
         Value::Int(i) => integer_secondary_key(declared, *i),
-        Value::Float(f) => match secondary_key_kind(declared) {
-            KeyKind::F32 => Key::F32(*f as f32),
-            _ => Key::F64(*f),
-        },
+        Value::Float(f) => Key::F64(*f),
         Value::Bool(flag) => Key::Bool(*flag),
         other => return text_to_tail_keys(declared, &other.to_slt_string()),
     };
@@ -8978,9 +9072,9 @@ pub(crate) fn bound_key(
             Value::Int(i) => Some(Key::U64(ordered_i64_key(*i))),
             _ => None,
         },
-        // A float bound stays `f64`: `Key::order` widens an `F32` key, so a
-        // bound that `f32` cannot represent must not clip a boundary row.
-        KeyKind::F32 | KeyKind::F64 => value_as_f64(value).map(Key::F64),
+        // A float bound moves out toward its own end of the interval, which
+        // one bound alone does not know: [`float_key_range`] keys both ends.
+        KeyKind::F32 | KeyKind::F64 => None,
         // An integer column's bound is the literal itself.
         KeyKind::I32 if key_domain(declared) == KeyDomain::Integer => match value {
             Value::Int(i) => Some(Key::I32(
@@ -9032,24 +9126,6 @@ pub(crate) fn bound_key(
     }
 }
 
-/// A query bound as the memory tail's ordered bytes.
-///
-/// [`bound_key`] widens a float bound to `f64` so that a chunk's `f32`
-/// comparison cannot clip a boundary row; the tail stores the column's own
-/// width, so the bound is narrowed back here. Narrowing rounds monotonically, so
-/// a row that satisfies the bound still falls inside the narrowed interval —
-/// any extra candidates the rounding adds are removed by the residual filter.
-pub(crate) fn tail_bound(
-    kind: storage::secondary_segment::KeyKind,
-    key: storage::secondary_segment::Key,
-) -> Vec<u8> {
-    use storage::secondary_segment::{Key, KeyKind};
-    match (kind, key) {
-        (KeyKind::F32, Key::F64(v)) => Key::F32(v as f32).ordered_bytes(),
-        _ => key.ordered_bytes(),
-    }
-}
-
 /// A date/time bound: the planner passes the literal's text for a finite bound
 /// and `Value::Int(i64::MIN/MAX)` for an open end.
 pub(crate) fn temporal_bound(declared: &str, value: &Value) -> Option<i64> {
@@ -9063,17 +9139,6 @@ pub(crate) fn temporal_bound(declared: &str, value: &Value) -> Option<i64> {
 /// Order-preserving map of a signed integer into `u64`: `i64::MIN` -> 0.
 pub(crate) fn ordered_i64_key(value: i64) -> u64 {
     (value as u64) ^ (1u64 << 63)
-}
-
-/// A range bound as `f64`: the planner emits `Value::Float` for a float
-/// column and `Value::Int` for an integer one, and both appear in a
-/// comparison against a float chunk after a cast was unwound.
-pub(crate) fn value_as_f64(value: &Value) -> Option<f64> {
-    match value {
-        Value::Float(f) => Some(*f),
-        Value::Int(i) => Some(*i as f64),
-        _ => None,
-    }
 }
 
 /// The first base scan a (single-table) plan reads, with its pruned columns.

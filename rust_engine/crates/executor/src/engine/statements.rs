@@ -1273,6 +1273,7 @@ impl Engine {
         let Some(column) = schema.get(pos) else {
             return (None, false);
         };
+        let (open_lo, open_hi) = self.open_ends(table, column);
         // An inclusive bound is the key's own answer; an exclusive one is
         // widened to `>=`/`<=`, so the row on the bound is admitted too and the
         // predicate has to be re-evaluated.
@@ -1282,17 +1283,30 @@ impl Engine {
                 false,
             ),
             parser::CmpOp::Ge | parser::CmpOp::Gt => (
-                self.index_range_lookup(table, column, &[(value.clone(), Value::Int(i64::MAX))]),
+                self.index_range_lookup(table, column, &[(value.clone(), open_hi)]),
                 op == parser::CmpOp::Gt,
             ),
             parser::CmpOp::Le | parser::CmpOp::Lt => (
-                self.index_range_lookup(table, column, &[(Value::Int(i64::MIN), value.clone())]),
+                self.index_range_lookup(table, column, &[(open_lo, value.clone())]),
                 op == parser::CmpOp::Lt,
             ),
             _ => return (None, false),
         };
-        let complete = rows.is_some() && !exclusive;
+        // A float lookup is widened (`float_key_range`), so it is never the
+        // comparison's own answer.
+        let complete = rows.is_some() && !exclusive && !self.float_secondary_index(table, column);
         (rows, complete)
+    }
+
+    /// The open ends of a range read of `column`'s index: the infinities for a
+    /// float index, where `i64::MIN`/`i64::MAX` are values a row can hold,
+    /// and the `i64` limits otherwise.
+    fn open_ends(&self, table: &str, column: &str) -> (Value, Value) {
+        if self.float_secondary_index(table, column) {
+            (Value::Float(f64::NEG_INFINITY), Value::Float(f64::INFINITY))
+        } else {
+            (Value::Int(i64::MIN), Value::Int(i64::MAX))
+        }
     }
 
     /// `(rows, complete)` for one predicate tree.
@@ -1326,8 +1340,7 @@ impl Engine {
             {
                 if lpos == rpos {
                     if let Some(column) = schema.get(lpos) {
-                        let mut lo = Value::Int(i64::MIN);
-                        let mut hi = Value::Int(i64::MAX);
+                        let (mut lo, mut hi) = self.open_ends(table, column);
                         let mut exclusive = false;
                         for (op, value) in [(lop, lvalue), (rop, rvalue)] {
                             match op {
@@ -1349,7 +1362,9 @@ impl Engine {
                             }
                         }
                         let rows = self.index_range_lookup(table, column, &[(lo, hi)]);
-                        let complete = rows.is_some() && !exclusive;
+                        let complete = rows.is_some()
+                            && !exclusive
+                            && !self.float_secondary_index(table, column);
                         return (rows, complete);
                     }
                 }

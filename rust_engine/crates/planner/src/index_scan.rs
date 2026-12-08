@@ -278,6 +278,20 @@ fn cast_target(expr: &Expr) -> Option<&str> {
     }
 }
 
+/// The type a pushed-down comparison compares `expr` as: a column's own, a
+/// cast's target, or a functional index's return type.
+fn compared_kind(expr: &Expr, catalog: &IndexCatalog) -> Option<ColumnKind> {
+    match expr {
+        Expr::Column(i) => catalog.kind(*i),
+        _ => match cast_target(expr) {
+            Some(target) => kind_from_type_name(target),
+            None => function_key(expr)
+                .and_then(|key| catalog.functional.get(&key))
+                .map(|info| info.kind),
+        },
+    }
+}
+
 fn kind_from_type_name(name: &str) -> Option<ColumnKind> {
     Some(match name.to_ascii_lowercase().as_str() {
         "boolean" | "bool" => ColumnKind::Boolean,
@@ -356,13 +370,17 @@ impl FilterExpressionPushDownHelper {
         compare_type: FilterCompareType,
         catalog: &IndexCatalog,
     ) -> Result<UnwindCast> {
-        let mut value = right;
         // `simplify_compare_type_and_value` steps `>`/`<` by the literal's own
-        // type (integers move by one, floats by an ulp). A functional index
-        // keys on its return type, so the functional arm below redoes the
-        // stepping from `raw_value`/`raw_compare`.
-        let raw_value = value.clone();
-        let raw_compare = compare_type;
+        // type: an integer moves by one, a float by an ulp. Against a `FLOAT`
+        // or `DOUBLE` expression the reference's binder has already cast an
+        // integer literal to that type, so it is a float here too: stepped as
+        // an integer, `v > 2` became `v >= 3` and dropped every row in `(2, 3)`.
+        let mut value = match right {
+            Value::Int(i) if compared_kind(expr, catalog).is_some_and(ColumnKind::is_float) => {
+                Value::Float(i as f64)
+            }
+            other => other,
+        };
         let mut compare_type = compare_type;
         Self::simplify_compare_type_and_value(&mut value, &mut compare_type);
         if matches!(
@@ -443,6 +461,18 @@ impl FilterExpressionPushDownHelper {
                                 catalog,
                             );
                         }
+                        // A `BIGINT` of magnitude 2^53 or more rounds when cast
+                        // to `DOUBLE` (`2^53 + 1` casts to `2^53`), so no
+                        // integer bound selects exactly the rows whose cast
+                        // meets a bound that large. The scan evaluates it.
+                        if kind == ColumnKind::BigInt && raw.abs() >= (1u64 << 53) as f64 {
+                            return Ok(UnwindCast {
+                                column_id: 0,
+                                value: Value::Null,
+                                functional: None,
+                                compare_type: FilterCompareType::Invalid,
+                            });
+                        }
                         match integral_continue_double(raw, kind, compare_type) {
                             DoubleNarrow::Value(next_value) => Self::unwind_cast(
                                 source,
@@ -476,29 +506,6 @@ impl FilterExpressionPushDownHelper {
                 let column_id = find_column(expr).ok_or_else(|| {
                     Error::Invalid("functional index expression has no column argument".into())
                 })?;
-                let mut value = value;
-                let mut compare_type = compare_type;
-                // `sqrt(c1)` stores doubles, so `> 1` has to step to the double
-                // just above `1.0`; stepping by the integer literal selected
-                // `>= 2` and dropped every result in `(1.0, 2.0)`.
-                if matches!(
-                    raw_compare,
-                    FilterCompareType::Greater | FilterCompareType::Less
-                ) {
-                    if let Some(info) = function_key(expr).and_then(|k| catalog.functional.get(&k))
-                    {
-                        if matches!(info.kind, ColumnKind::Double | ColumnKind::Float) {
-                            let mut stepped = match raw_value.clone() {
-                                Value::Int(i) => Value::Float(i as f64),
-                                other => other,
-                            };
-                            let mut next = raw_compare;
-                            Self::simplify_compare_type_and_value(&mut stepped, &mut next);
-                            value = stepped;
-                            compare_type = next;
-                        }
-                    }
-                }
                 Ok(UnwindCast {
                     column_id,
                     value,
@@ -1589,7 +1596,8 @@ fn lower_bound(kind: ColumnKind) -> Value {
     match kind {
         ColumnKind::Boolean => Value::Bool(false),
         ColumnKind::Varchar | ColumnKind::Json => Value::Str(String::new()),
-        ColumnKind::Float | ColumnKind::Double => Value::Float(f64::MIN),
+        // A float column holds `-inf`, which `f64::MIN` would cut off.
+        ColumnKind::Float | ColumnKind::Double => Value::Float(f64::NEG_INFINITY),
         _ => Value::Int(i64::MIN),
     }
 }
@@ -1598,7 +1606,7 @@ fn upper_bound(kind: ColumnKind) -> Value {
     match kind {
         ColumnKind::Boolean => Value::Bool(true),
         ColumnKind::Varchar | ColumnKind::Json => Value::Str("\u{10ffff}".repeat(16)),
-        ColumnKind::Float | ColumnKind::Double => Value::Float(f64::MAX),
+        ColumnKind::Float | ColumnKind::Double => Value::Float(f64::INFINITY),
         _ => Value::Int(i64::MAX),
     }
 }

@@ -61,6 +61,8 @@ pub(crate) mod admin;
 pub(crate) mod ddl;
 pub(crate) mod dml;
 #[cfg(test)]
+mod float_secondary_ut;
+#[cfg(test)]
 mod fulltext_big_ut;
 #[cfg(test)]
 mod integer_key_order_ut;

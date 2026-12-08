@@ -425,6 +425,14 @@ impl Engine {
         let Ok(rows) = self.fetch_rows_with_ids_projected_all(table, ci) else {
             return;
         };
+        let declared = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(&tkey)
+                .and_then(|entry| entry.secondary.declared_types.get(&index_id).cloned())
+                .unwrap_or_default()
+        };
+        let tail_keys = TailKeys::new(&declared);
         for (seq, row) in rows {
             let segment = (seq as u64 >> 32) as u32;
             let offset = seq as u64 & 0xffff_ffff;
@@ -449,14 +457,8 @@ impl Engine {
                 continue;
             };
             let index = Arc::clone(index);
-            let declared = entry
-                .secondary
-                .declared_types
-                .get(&index_id)
-                .cloned()
-                .unwrap_or_default();
             drop(tables);
-            for key in value_to_tail_keys(&declared, value) {
+            for key in tail_keys.of(value) {
                 index.insert(&key, seq as u64);
             }
         }
@@ -1452,15 +1454,9 @@ impl Engine {
                 }
                 let key = match key_kind {
                     KeyKind::F32 | KeyKind::F64 => {
-                        let value = match evaluate(&row) {
-                            Some(Value::Float(f)) => f,
-                            Some(Value::Int(i)) => i as f64,
-                            _ => continue,
-                        };
-                        if key_kind == KeyKind::F32 {
-                            Key::F32(value as f32)
-                        } else {
-                            Key::F64(value)
+                        match evaluate(&row).and_then(|v| float_secondary_key(&type_upper, &v)) {
+                            Some(key) => key,
+                            None => continue,
                         }
                     }
                     _ => {
@@ -4641,8 +4637,25 @@ impl Engine {
         })
     }
 
+    /// Whether `column`'s secondary index (the first one, as a lookup reads it)
+    /// keys a `FLOAT`/`DOUBLE` value. Such an index is read through
+    /// [`float_key_range`], which widens every lookup.
+    pub(crate) fn float_secondary_index(&self, table: &str, column: &str) -> bool {
+        self.secondary_index_ids_on_column(table, column)
+            .first()
+            .is_some_and(|&id| {
+                key_domain(&self.secondary_declared_type(table, id, column)) == KeyDomain::Float
+            })
+    }
+
     /// One column's (or one functional expression's) rows whose key is `value`.
     fn index_lookup_one(&self, table: &str, column: &str, value: &Literal) -> Option<Vec<u64>> {
+        if self.float_secondary_index(table, column) {
+            // A float equality is the interval `[v, v]`, which
+            // `float_key_range` widens to the keys earlier builds rounded.
+            let point = Value::from_literal(value);
+            return self.index_range_lookup_one(table, column, &[(point.clone(), point)]);
+        }
         let tkey = self.table_key(table);
         let want = value.to_slt_string();
         // Snapshot the readers (cheap `Arc` clones) and the memory tail so the
@@ -4732,33 +4745,6 @@ impl Engine {
             if let Some(segments) = &disk {
                 for (base, reader) in segments {
                     for off in reader.lookup(ordered) {
-                        let id = base | u64::from(off);
-                        if seen.insert(id) {
-                            candidates.push(id);
-                        }
-                    }
-                }
-            }
-        } else if let Literal::Float(f) = value {
-            // FLOAT/DOUBLE chunks keep the raw key, and each reader knows its
-            // width (`SecondarySegmentReader::kind`).
-            if let Some(segments) = &disk {
-                for (base, reader) in segments {
-                    let key = match reader.kind() {
-                        KeyKind::F32 => Key::F32(*f as f32),
-                        KeyKind::F64 => Key::F64(*f),
-                        // Neither a hashed varchar nor a date/time chunk can
-                        // hold a float key; the narrow integers and the
-                        // low-cardinality kinds cannot either.
-                        KeyKind::U64
-                        | KeyKind::I32
-                        | KeyKind::I64
-                        | KeyKind::I8
-                        | KeyKind::I16
-                        | KeyKind::Bool
-                        | KeyKind::Bytes => continue,
-                    };
-                    for off in reader.lookup(key) {
                         let id = base | u64::from(off);
                         if seen.insert(id) {
                             candidates.push(id);
@@ -4983,9 +4969,11 @@ impl Engine {
         // (`index_filter_evaluators_impl.cpp:770-772`), and a `<>` range is left
         // to the residual filter.
         let hashed = kind == KeyKind::U64 && key_domain(&column_type) == KeyDomain::Hashed;
-        // Bounds: `Value::Int(i64::MIN/MAX)` for the planner's open ends,
-        // `Value::Float` for a float column and the literal's text for a
-        // date/time one. `bound_key` puts each in the chunk's own domain.
+        // Bounds: `Value::Int(i64::MIN/MAX)` for an open end of an integer
+        // range and `Value::Float(±inf)` for a float one, `Value::Float` for a
+        // float column and the literal's text for a date/time one. `bound_key` puts each in the chunk's own domain, and
+        // `float_key_range` both ends of a float interval.
+        let float = key_domain(&column_type) == KeyDomain::Float;
         let keys: Vec<(Key, Key)> = if hashed {
             let mut out = Vec::new();
             for (lo, hi) in ranges {
@@ -5001,8 +4989,14 @@ impl Engine {
             ranges
                 .iter()
                 .filter_map(|(lo, hi)| {
-                    let lo = bound_key(kind, &column_type, lo)?;
-                    let hi = bound_key(kind, &column_type, hi)?;
+                    let (lo, hi) = if float {
+                        float_key_range(&column_type, lo, hi)?
+                    } else {
+                        (
+                            bound_key(kind, &column_type, lo)?,
+                            bound_key(kind, &column_type, hi)?,
+                        )
+                    };
                     (lo.order(&hi) != std::cmp::Ordering::Greater).then_some((lo, hi))
                 })
                 .collect()
@@ -5047,8 +5041,8 @@ impl Engine {
         // applies to it directly: one ordered slice per range, with no key
         // decoded and compared.
         for (start, end) in &keys {
-            let lo = tail_bound(kind, *start);
-            let hi = tail_bound(kind, *end);
+            let lo = start.ordered_bytes();
+            let hi = end.ordered_bytes();
             if let Some(index) = &tail {
                 for (_, ids) in index.range(Some(&lo), Some(&hi)) {
                     candidates.extend_from_slice(&ids);
