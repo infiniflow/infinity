@@ -4577,6 +4577,13 @@ impl Engine {
     /// every row, and a MULTIVECTOR column is rendered float by float - three
     /// secondary indexes reopening over the full walk cost 1.4 GB of tensor
     /// text each on rgrep's 62 k-row table.
+    ///
+    /// Each cell is read back with its column's declared type
+    /// ([`decode_owned_cell`]), as a visible scan reads it, so a `VARCHAR` cell
+    /// stays the text it was stored as. Inferring the type from the text gave
+    /// every index built from these rows `'007'` as the integer 7 and `'1e3'`
+    /// as the float 1000: a secondary index keyed the hash of `7`, a full-text
+    /// index the token `7`, and neither found the row by its own text.
     pub(crate) fn fetch_rows_including_deleted_wanted(
         &self,
         table: &str,
@@ -4584,6 +4591,11 @@ impl Engine {
         wanted: Option<&[usize]>,
     ) -> Result<Vec<(usize, Vec<Value>)>> {
         let name = self.table_key(table);
+        let types = self.column_types(&name).unwrap_or_default();
+        let keeps_text: Vec<bool> = types
+            .iter()
+            .map(|t| crate::blocks::keeps_cell_text(t))
+            .collect();
         // The blocks hold every row a segment ever held, tombstoned slots
         // included - which is what the index mirrors count. The append buffer
         // adds the rows above the last checkpoint, exactly as it does for a
@@ -4591,7 +4603,16 @@ impl Engine {
         let mut rows: Vec<(usize, Vec<Value>)> = self
             .read_blocks_including_deleted_wanted(&name, first, wanted)
             .into_iter()
-            .map(|(seq, cells)| (seq, cells.iter().map(|c| parse_value(c)).collect()))
+            .map(|(seq, cells)| {
+                let row = cells
+                    .into_iter()
+                    .enumerate()
+                    .map(|(col, cell)| {
+                        decode_owned_cell(keeps_text.get(col).copied().unwrap_or(false), cell)
+                    })
+                    .collect();
+                (seq, row)
+            })
             .collect();
         let seen: std::collections::HashSet<usize> = rows.iter().map(|(seq, _)| *seq).collect();
         rows.extend(
@@ -4869,11 +4890,7 @@ impl Engine {
         }
     }
 
-    /// Decodes one stored cell of column `col`.
-    ///
-    /// A cell of a text column (`VARCHAR`/`JSON`) is returned as the text it
-    /// was stored as; only the other columns go through [`parse_value`], whose
-    /// inference would otherwise re-read `iNF` as the float `inf`.
+    /// Decodes one stored cell of column `col` ([`decode_owned_cell`]).
     pub(crate) fn decode_cell(
         &self,
         _table: &str,
@@ -4886,12 +4903,7 @@ impl Engine {
             .map(|t| crate::blocks::keeps_cell_text(t))
             .unwrap_or(false)
         {
-            // The stored form spells a NULL cell `null` and has no other way to
-            // say it, so that one spelling still decodes as NULL.
-            if cell.eq_ignore_ascii_case("null") {
-                return Ok(Value::Null);
-            }
-            return Ok(Value::Str(cell.to_string()));
+            return Ok(decode_owned_cell(true, cell.to_string()));
         }
         Ok(parse_value(cell))
     }
@@ -14645,6 +14657,23 @@ fn column_of(spec: &str) -> &str {
         .next()
         .unwrap_or(spec)
         .trim()
+}
+
+/// One stored cell as a value. A cell of a `VARCHAR` column (`keeps_text`,
+/// [`crate::blocks::keeps_cell_text`]) is the text it was stored as; every other
+/// cell goes through [`crate::blocks::parse_owned_value`], whose inference would
+/// read `'007'` as the integer 7 and `iNF` as the float `inf`.
+///
+/// The stored form spells a NULL cell `null` and has no other way to say it, so
+/// that one spelling still decodes as NULL.
+pub(crate) fn decode_owned_cell(keeps_text: bool, cell: String) -> Value {
+    if !keeps_text {
+        return crate::blocks::parse_owned_value(cell);
+    }
+    if cell.eq_ignore_ascii_case("null") {
+        return Value::Null;
+    }
+    Value::Str(cell)
 }
 
 /// The field qualifiers (`col:term`) a query string names, in order.
