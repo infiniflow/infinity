@@ -14,9 +14,10 @@
 
 //! Minimal JSON value model + parser + compact serializer.
 //!
-//! This is the storage-layer JSON representation (`Value` of
-//! `LogicalType::kJson` in the reference). The expression crate keeps its own
-//! path-extraction helpers on top of the same model shape.
+//! This is the one JSON representation in the engine: the storage-layer value
+//! of `LogicalType::kJson` in the reference, and the model the expression
+//! crate's path-extraction helpers (`json_extract*`, `json_contains`) read.
+//! There is deliberately a single parser, so a number or escape fix lands once.
 
 /// A parsed JSON value (object key order is preserved).
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -25,6 +26,12 @@ pub enum Json {
     Null,
     Bool(bool),
     Int(i64),
+    /// An unsigned integer that does not fit `i64`. JSON has one number type,
+    /// so this exists to keep a `u64` value (`nlohmann::json`'s
+    /// `number_unsigned`, e.g. a segment's
+    /// `first_delete_ts = 18446744073709551615`) exact instead of rounding it
+    /// through `f64`.
+    Uint(u64),
     Float(f64),
     Str(String),
     Arr(Vec<Json>),
@@ -36,10 +43,15 @@ impl Json {
     /// (`json_manager_impl.cpp:139`): the value wrapped in `{"data": <value>}`,
     /// keys sorted (`nlohmann::json`'s `std::map` order), integral numbers as
     /// `int32` when they fit and `int64` otherwise.
-    pub fn to_bson(&self) -> Vec<u8> {
+    ///
+    /// `None` when the value cannot be represented in BSON: nlohmann's writer
+    /// throws `out_of_range` for an integer that does not fit `int64`, and a
+    /// caller that has an error to attach (a rejected `INSERT`) does the same
+    /// here rather than storing a rounded number.
+    pub fn to_bson(&self) -> Option<Vec<u8>> {
         let mut out = Vec::new();
-        write_bson_document(&mut out, &[("data".to_string(), self.clone())]);
-        out
+        write_bson_document(&mut out, &[("data".to_string(), self.clone())])?;
+        Some(out)
     }
 
     /// The value inside a BSON document's `data` field - the inverse of
@@ -64,6 +76,7 @@ impl Json {
             Json::Null => "null".to_string(),
             Json::Bool(b) => b.to_string(),
             Json::Int(i) => i.to_string(),
+            Json::Uint(u) => u.to_string(),
             Json::Float(f) => fmt_json_float(*f),
             Json::Str(s) => format!("\"{}\"", escape(s)),
             Json::Arr(items) => {
@@ -260,6 +273,12 @@ impl Parser {
         if !text.contains(['.', 'e', 'E']) {
             if let Ok(i) = text.parse::<i64>() {
                 return Some(Json::Int(i));
+            }
+            // An integer above `i64::MAX` is `number_unsigned` in the
+            // reference, not a float: parsing it as `f64` rounds it
+            // (`18446744073709551615` -> `18446744073709552000`).
+            if let Ok(u) = text.parse::<u64>() {
+                return Some(Json::Uint(u));
             }
         }
         text.parse::<f64>().ok().map(Json::Float)
@@ -478,20 +497,21 @@ fn write_bson_cstring(out: &mut Vec<u8>, key: &str) {
 
 /// `{"a": …, "b": …}` as a BSON document. Keys are written sorted, which is
 /// what `nlohmann::json`'s `std::map` does.
-fn write_bson_document(out: &mut Vec<u8>, entries: &[(String, Json)]) {
+fn write_bson_document(out: &mut Vec<u8>, entries: &[(String, Json)]) -> Option<()> {
     let start = out.len();
     out.extend_from_slice(&[0u8; 4]);
     let mut sorted: Vec<&(String, Json)> = entries.iter().collect();
     sorted.sort_by(|a, b| a.0.cmp(&b.0));
     for (key, value) in sorted {
-        write_bson_element(out, key, value);
+        write_bson_element(out, key, value)?;
     }
     out.push(0);
     let len = (out.len() - start) as i32;
     out[start..start + 4].copy_from_slice(&len.to_le_bytes());
+    Some(())
 }
 
-fn write_bson_element(out: &mut Vec<u8>, key: &str, value: &Json) {
+fn write_bson_element(out: &mut Vec<u8>, key: &str, value: &Json) -> Option<()> {
     match value {
         Json::Null => {
             out.push(BSON_NULL);
@@ -515,6 +535,20 @@ fn write_bson_element(out: &mut Vec<u8>, key: &str, value: &Json) {
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
+        Json::Uint(v) => {
+            // `number_unsigned`: the same int32/int64 narrowing, and the same
+            // refusal past `i64::MAX` (nlohmann throws `out_of_range` there).
+            let signed = i64::try_from(*v).ok()?;
+            if i32::try_from(signed).is_ok() {
+                out.push(BSON_INT32);
+                write_bson_cstring(out, key);
+                out.extend_from_slice(&(signed as i32).to_le_bytes());
+            } else {
+                out.push(BSON_INT64);
+                write_bson_cstring(out, key);
+                out.extend_from_slice(&signed.to_le_bytes());
+            }
+        }
         Json::Float(v) => {
             out.push(BSON_DOUBLE);
             write_bson_cstring(out, key);
@@ -535,14 +569,15 @@ fn write_bson_element(out: &mut Vec<u8>, key: &str, value: &Json) {
                 .enumerate()
                 .map(|(i, v)| (i.to_string(), v.clone()))
                 .collect();
-            write_bson_document(out, &entries);
+            write_bson_document(out, &entries)?;
         }
         Json::Obj(entries) => {
             out.push(BSON_DOCUMENT);
             write_bson_cstring(out, key);
-            write_bson_document(out, entries);
+            write_bson_document(out, entries)?;
         }
     }
+    Some(())
 }
 
 fn decode_bson_document(bytes: &[u8]) -> Option<(Json, usize)> {
@@ -628,8 +663,35 @@ mod tests {
         let expected: &[u8] = b">\x00\x00\x00\x03data\x003\x00\x00\x00\x10k\x00\x00\x00\x00\x00\
 \x04n\x00\x1a\x00\x00\x00\x100\x00\x01\x00\x00\x00\x101\x00\x02\x00\x00\x00\x102\x00\x00\x00\
 \x00\x00\x00\x02s\x00\x03\x00\x00\x00v0\x00\x00\x00";
-        assert_eq!(json.to_bson(), expected);
+        assert_eq!(json.to_bson().unwrap(), expected);
         assert_eq!(Json::from_bson(expected), Some(json));
+    }
+
+    /// An integer above `i64::MAX` is kept exact rather than rounded through
+    /// `f64`, and BSON refuses it (nlohmann's `to_bson` throws there) instead
+    /// of storing a different number.
+    #[test]
+    fn unsigned_beyond_i64_is_exact_and_bson_refuses_it() {
+        let big = "18446744073709551615";
+        let json = parse(big).unwrap();
+        assert_eq!(json, Json::Uint(u64::MAX));
+        assert_eq!(json.compact(), big);
+        assert_eq!(json.to_bson(), None);
+
+        // A second value that still exceeds `i64::MAX` is refused as well.
+        assert_eq!(
+            parse("18446744073709551614").unwrap(),
+            Json::Uint(u64::MAX - 1)
+        );
+
+        // Anything that fits `i64` parses as a signed integer and round-trips
+        // through BSON (here past `i32::MAX`, so it is written as `int64`).
+        let fits = parse("4294967296").unwrap();
+        assert_eq!(fits, Json::Int(4_294_967_296));
+        assert_eq!(
+            Json::from_bson(&fits.to_bson().unwrap()),
+            Some(Json::Int(4_294_967_296))
+        );
     }
 
     #[test]

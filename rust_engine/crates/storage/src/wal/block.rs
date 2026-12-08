@@ -782,7 +782,7 @@ pub fn from_data_block_with(
                     .iter()
                     .map(|cell| match cell {
                         None => Some(None),
-                        Some(BlockValue::Json(x)) => Some(Some(x.to_bson())),
+                        Some(BlockValue::Json(x)) => Some(Some(x.to_bson()?)),
                         _ => None,
                     })
                     .collect::<Option<Vec<_>>>()?;
