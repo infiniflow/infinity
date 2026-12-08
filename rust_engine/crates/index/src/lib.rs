@@ -549,6 +549,54 @@ impl SecondaryIndex {
 }
 
 impl SecondaryIndex {
+    /// Keeps exactly the rows `keep` accepts and drops the rest from every
+    /// key's posting list, in both maps.
+    ///
+    /// Not a search-path operation: it exists for the write paths that retire
+    /// rows they have just moved elsewhere - a `COPY` that fills one segment at
+    /// a time writes that segment's rows into chunks, which makes the memory
+    /// tail's copy of them a duplicate - and for the ones that undo rows they
+    /// staged but never committed. Keys left with no row ids are removed, so a
+    /// key that only the dropped rows mentioned stops matching.
+    ///
+    /// `pending` is held across **both** maps, the order `fold` uses: a fold in
+    /// between would move entries from `pending` into `published`, and the
+    /// accounting below would then charge those entries twice.
+    pub fn retain_rows(&self, mut keep: impl FnMut(RowID) -> bool) {
+        fn prune(map: &Map, keep: &mut impl FnMut(RowID) -> bool) -> (Map, usize, usize) {
+            let mut out: Map = Map::new();
+            let mut kept_rows = 0usize;
+            let mut bytes = 0usize;
+            for (key, ids) in map {
+                let kept: Vec<RowID> = ids.iter().copied().filter(|id| keep(*id)).collect();
+                if kept.is_empty() {
+                    continue;
+                }
+                kept_rows += kept.len();
+                bytes += key.len() + 16 + 24 + kept.len() * std::mem::size_of::<RowID>();
+                out.insert(key.clone(), kept);
+            }
+            (out, kept_rows, bytes)
+        }
+        let mut pending = self.pending.lock().unwrap();
+        let (next_pending, pending_rows, pending_bytes) = prune(&pending, &mut keep);
+        *pending = next_pending;
+        let mut published = self.published.write().unwrap();
+        let (next_published, published_rows, published_bytes) = prune(&published, &mut keep);
+        let published_keys = next_published.len();
+        *published = Arc::new(next_published);
+        self.rows.store(
+            pending_rows.saturating_add(published_rows),
+            AtomicOrdering::Relaxed,
+        );
+        self.published_keys
+            .store(published_keys, AtomicOrdering::Relaxed);
+        self.bytes.store(
+            pending_bytes.saturating_add(published_bytes),
+            AtomicOrdering::Relaxed,
+        );
+    }
+
     /// Drops `row_id` from every key's posting list, in both maps.
     ///
     /// Not a search-path operation: it exists for the write paths that must
@@ -556,39 +604,7 @@ impl SecondaryIndex {
     /// first batch). Keys left with no row ids are removed, so a key that only
     /// the undone rows mentioned stops matching.
     pub fn remove_row(&self, row_id: RowID) {
-        fn prune(map: &Map, row_id: RowID) -> (Map, usize, usize) {
-            let mut out: Map = Map::new();
-            let mut removed = 0usize;
-            let mut bytes = 0usize;
-            for (key, ids) in map {
-                let before = ids.len();
-                let kept: Vec<RowID> = ids.iter().copied().filter(|id| *id != row_id).collect();
-                removed += before - kept.len();
-                if kept.is_empty() {
-                    continue;
-                }
-                bytes += key.len() + 16 + 24 + kept.len() * std::mem::size_of::<RowID>();
-                out.insert(key.clone(), kept);
-            }
-            (out, removed, bytes)
-        }
-        {
-            let mut pending = self.pending.lock().unwrap();
-            let (next, removed, _) = prune(&pending, row_id);
-            *pending = next;
-            self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
-        }
-        let mut published = self.published.write().unwrap();
-        let (next, removed, bytes) = prune(&published, row_id);
-        if removed > 0 {
-            let keys = next.len();
-            *published = Arc::new(next);
-            self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
-            self.published_keys.store(keys, AtomicOrdering::Relaxed);
-            // `bytes` is approximate by design: recomputing it exactly here
-            // means walking the pending map too, which the quota does not need.
-            let _ = bytes;
-        }
+        self.retain_rows(|id| id != row_id);
     }
 }
 
@@ -869,5 +885,39 @@ mod tests {
         copy.insert(b"a", 2);
         assert_eq!(idx.lookup(b"a"), vec![1]);
         assert_eq!(copy.lookup(b"a"), vec![1, 2]);
+    }
+
+    /// `retain_rows` drops one segment's rows and leaves every other segment's
+    /// alone, in both maps, with the row count left exact.
+    #[test]
+    fn retain_rows_drops_one_segment_and_keeps_the_rest() {
+        let idx = SecondaryIndex::new();
+        // Segment 1's rows, folded into `published` so the prune has to reach
+        // into both maps.
+        for i in 0..FOLD_MIN_KEYS as u64 {
+            idx.insert(&i.to_be_bytes(), (1u64 << 32) | i);
+        }
+        idx.fold();
+        // Segment 2's rows, still pending.
+        for i in 0..16u64 {
+            idx.insert(&i.to_be_bytes(), (2u64 << 32) | i);
+        }
+        assert_eq!(idx.row_count(), FOLD_MIN_KEYS + 16);
+
+        idx.retain_rows(|id| (id >> 32) as u32 != 1);
+
+        assert_eq!(idx.row_count(), 16);
+        assert_eq!(idx.published_keys.load(AtomicOrdering::Relaxed), 0);
+        assert!(idx.approx_bytes() > 0);
+        for i in 0..16u64 {
+            assert_eq!(idx.lookup(&i.to_be_bytes()), vec![(2u64 << 32) | i]);
+        }
+        for i in 16..FOLD_MIN_KEYS as u64 {
+            assert!(idx.lookup(&i.to_be_bytes()).is_empty());
+        }
+
+        idx.retain_rows(|id| (id >> 32) as u32 != 2);
+        assert_eq!(idx.row_count(), 0);
+        assert_eq!(idx.approx_bytes(), 0);
     }
 }

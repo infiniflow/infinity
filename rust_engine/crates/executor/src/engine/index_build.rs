@@ -1233,7 +1233,7 @@ impl Engine {
         // `row_counter`: only the `INSERT` path maintains that counter, so an
         // import leaves it behind and it would cut the scan short.
         let base = self.next_row_seq(table)? as u64;
-        {
+        let prune_tail = {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey.clone()).or_default();
             entry.secondary.disk_backed.insert(index_id);
@@ -1241,15 +1241,34 @@ impl Engine {
                 .secondary
                 .declared_types
                 .insert(index_id, type_upper.clone());
-            // The tail starts empty: a build re-reads every row the chunks are
-            // about to cover, so keeping what was there would double those
-            // entries. A row committed *while* the build runs lands in the new
-            // tail through the write hook (it is registered before the scan for
-            // exactly that reason).
-            entry
-                .secondary
-                .indexes
-                .insert(index_id, Arc::new(SecondaryIndex::new()));
+            // One segment's build only covers that segment: other segments'
+            // undumped rows live only in the memory tail, so keep the tail and
+            // drop only this segment's rows (which the chunk written below is
+            // about to cover).
+            if let Some(seg) = only_segment {
+                let tail = entry
+                    .secondary
+                    .indexes
+                    .entry(index_id)
+                    .or_insert_with(|| Arc::new(SecondaryIndex::new()))
+                    .clone();
+                Some((tail, seg))
+            } else {
+                // A full build: the tail starts empty, because the build
+                // re-reads every row the chunks are about to cover, so keeping
+                // what was there would double those entries. A row committed
+                // *while* the build runs lands in the new tail through the
+                // write hook (it is registered before the scan for exactly
+                // that reason).
+                entry
+                    .secondary
+                    .indexes
+                    .insert(index_id, Arc::new(SecondaryIndex::new()));
+                None
+            }
+        };
+        if let Some((tail, seg)) = prune_tail {
+            tail.retain_rows(|id| (id >> 32) as u32 != seg);
         }
         // One row's indexed value: the cell itself, or `func(cell)` for a
         // functional index. A NULL has no key (`InsertInner` skips it).
@@ -1260,14 +1279,18 @@ impl Engine {
             };
             (!matches!(value, Value::Null)).then_some(value)
         };
-        self.tables
-            .lock()
-            .unwrap()
-            .entry(tkey.clone())
-            .or_default()
-            .secondary
-            .disk
-            .remove(&index_id);
+        if only_segment.is_none() {
+            // A full build replaces every chunk of this index, so its readers go
+            // with them. One segment's build leaves them: it only appends to
+            // this segment's chunks, and until those are registered the old
+            // readers are what indexes the other segments - an imported segment
+            // whose rows are all NULL registers none of its own, so dropping the
+            // map here would hide every other segment's rows.
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(tkey.clone()).or_default();
+            entry.secondary.disk.remove(&index_id);
+            entry.secondary.low.remove(&index_id);
+        }
         if base == 0 {
             return Ok(());
         }
@@ -1338,12 +1361,12 @@ impl Engine {
             // A build, not a seal: there is no frozen tail to retire, so the
             // "every segment written" verdict has no caller here.
             keyed = grouped.keys().copied().collect();
-            let (readers, meta, _) =
-                self.write_secondary_low_chunks(table, index_id, key_kind, grouped, &spans);
-            let mut tables = self.tables.lock().unwrap();
-            let entry = tables.entry(tkey.clone()).or_default();
-            entry.secondary.low.insert(index_id, readers);
-            entry.secondary.chunk_meta.insert(index_id, meta);
+            let _ = self.write_secondary_low_chunks(table, index_id, key_kind, grouped, &spans);
+            // Reload the catalog's full chunk list (mirroring
+            // `write_secondary_pgm_chunks`): a one-segment build writes only
+            // its own segment's chunk, so replacing `secondary.low` with that
+            // call's readers alone dropped every earlier segment's chunk.
+            self.reload_secondary_low_chunks(table, index_id, key_kind);
         } else if int_column {
             let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
             for (seq, row) in rows {
@@ -4496,24 +4519,36 @@ impl Engine {
     /// catalog's chunk list (`GetChunkIDs1`).
     fn reload_secondary_low_chunks(&self, table: &str, index_id: u64, kind: KeyKind) {
         use storage::secondary_lowcard::LowCardReader;
+        let qualified = self.qualified_table(table);
         let mut readers: SecondaryLowChunks = Vec::new();
-        let mut meta: std::collections::BTreeMap<u64, usize> = Default::default();
-        for (segment, _, path) in self.catalog_index_files(table, index_id) {
-            if let Ok(reader) = LowCardReader::open_with_kind(&path, kind) {
-                *meta.entry(u64::from(segment)).or_default() += reader.len();
-                readers.push((u64::from(segment) << 32, Arc::new(reader)));
+        let mut meta: Vec<(u64, usize)> = Vec::new();
+        if let Ok(Some(table_meta)) = self.storage.catalog.get_table_by_name(&qualified) {
+            let db_id = self.database_id_of(&qualified);
+            if let Ok(layers) = catalog::layout::read_index_chunks(
+                self.storage.catalog.store().as_ref(),
+                &db_id.to_string(),
+                &table_meta.id.to_string(),
+                &index_id.to_string(),
+            ) {
+                let root = self
+                    .blocks_root()
+                    .join(format!("db_{db_id}/tbl_{}/idx_{index_id}", table_meta.id));
+                for (segment, chunks) in layers {
+                    for (chunk_id, info) in chunks {
+                        let path = root.join(format!("seg_{segment}/chunk_{chunk_id}.idx"));
+                        if let Ok(reader) = LowCardReader::open_with_kind(&path, kind) {
+                            readers.push((u64::from(segment) << 32, Arc::new(reader)));
+                            meta.push((info.base_row_id, info.row_count as usize));
+                        }
+                    }
+                }
             }
         }
         let tkey = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
         entry.secondary.low.insert(index_id, readers);
-        entry.secondary.chunk_meta.insert(
-            index_id,
-            meta.into_iter()
-                .map(|(segment, rows)| (segment << 32, rows))
-                .collect(),
-        );
+        entry.secondary.chunk_meta.insert(index_id, meta);
     }
 
     pub(crate) fn index_lookup(
