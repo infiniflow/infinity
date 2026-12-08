@@ -7033,7 +7033,7 @@ impl Engine {
         } else {
             segments
         };
-        let mut prefixes = if new_chunk {
+        let mut prefixes = if new_chunk || force_append {
             self.recovery_prefixes(&index_meta, &meta, false)?
         } else {
             Default::default()
@@ -7122,22 +7122,32 @@ impl Engine {
             if !new_chunk && !force_append && !chunks.is_empty() {
                 continue;
             }
-            let Some(prefix) = prefixes.get(segment).copied().unwrap_or(Some(0)) else {
+            let Some(sealed_end) = prefixes.get(segment).copied().unwrap_or(Some(0)) else {
                 continue;
             };
-            if prefix >= *rows {
+            // Optimize merges only sealed chunks. Rows past their end still
+            // belong to the memory graph and must enter top-k exactly once.
+            let (prefix, limit) = if force_append {
+                if chunks.len() < 2 {
+                    continue;
+                }
+                (0, sealed_end)
+            } else {
+                (sealed_end, *rows)
+            };
+            if prefix >= limit {
                 continue;
             }
             let (chunk, count, end) = match from_memory.remove(segment) {
                 Some(built) => built,
                 None => {
                     let Ok((count, chunk)) = self
-                        .hnsw_chunk(&table, &column, &options, *segment, prefix..*rows)
+                        .hnsw_chunk(&table, &column, &options, *segment, prefix..limit)
                         .await
                     else {
                         continue;
                     };
-                    (chunk, count, *rows)
+                    (chunk, count, limit)
                 }
             };
             let span = end - prefix;
