@@ -249,10 +249,14 @@ impl Key {
     /// slices its ordered `RcuMultiMap`, instead of decoding every key. It is
     /// **not** the chunk layout - a chunk stores the key's raw little-endian
     /// `OrderedKeyType` bits, which is what the reference writes.
+    ///
+    /// An `i64` flips only its sign bit, like the narrower integers. The float
+    /// mapping (`ordered_u64_bits`) also flips a negative value's other bits,
+    /// which reverses the order of negative integers.
     pub fn ordered_bytes(self) -> Vec<u8> {
         match self {
             Key::U64(v) => v.to_be_bytes().to_vec(),
-            Key::I64(v) => ordered_u64_bits(v as u64).to_be_bytes().to_vec(),
+            Key::I64(v) => ((v as u64) ^ (1 << 63)).to_be_bytes().to_vec(),
             Key::I32(v) => ((v as u32) ^ (1 << 31)).to_be_bytes().to_vec(),
             Key::F32(v) => ordered_u32_bits(v.to_bits()).to_be_bytes().to_vec(),
             Key::F64(v) => ordered_u64_bits(v.to_bits()).to_be_bytes().to_vec(),
@@ -267,7 +271,7 @@ impl Key {
         Some(match kind {
             KeyKind::U64 => Key::U64(u64::from_be_bytes(bytes.try_into().ok()?)),
             KeyKind::I64 => {
-                Key::I64(unordered_u64_bits(u64::from_be_bytes(bytes.try_into().ok()?)) as i64)
+                Key::I64((u64::from_be_bytes(bytes.try_into().ok()?) ^ (1 << 63)) as i64)
             }
             KeyKind::I32 => {
                 Key::I32(((u32::from_be_bytes(bytes.try_into().ok()?)) ^ (1 << 31)) as i32)
@@ -3024,5 +3028,58 @@ mod tests {
         );
         let path = dir.path().join("json.idx");
         assert!(write_secondary_segment_typed(&path, KeyKind::Bytes, &[]).is_err());
+    }
+
+    /// `ordered_bytes` is the order of the memory tail and of every bitmap
+    /// build, so two keys of one kind compare byte-wise as `Key::order`
+    /// compares them, and decode back to themselves. An `i64` once took the
+    /// float mapping, which flips a negative value's other bits: `-2` sorted
+    /// after `-1`.
+    #[test]
+    fn ordered_bytes_sort_as_keys_compare() {
+        let kinds: [Vec<Key>; 8] = [
+            [
+                i64::MIN,
+                i64::MIN + 1,
+                -(1 << 53) - 1,
+                -(1 << 53),
+                -2,
+                -1,
+                0,
+                1,
+                1 << 53,
+                i64::MAX,
+            ]
+            .map(Key::I64)
+            .to_vec(),
+            [i32::MIN, i32::MIN + 1, -2, -1, 0, 1, i32::MAX]
+                .map(Key::I32)
+                .to_vec(),
+            [i16::MIN, -2, -1, 0, 1, i16::MAX].map(Key::I16).to_vec(),
+            [i8::MIN, -2, -1, 0, 1, i8::MAX].map(Key::I8).to_vec(),
+            [0, 1, 1 << 63, u64::MAX].map(Key::U64).to_vec(),
+            [f64::MIN, -2.5, -1.0, 0.0, 1.0, f64::MAX]
+                .map(Key::F64)
+                .to_vec(),
+            [f32::MIN, -2.5, -1.0, 0.0, 1.0, f32::MAX]
+                .map(Key::F32)
+                .to_vec(),
+            [false, true].map(Key::Bool).to_vec(),
+        ];
+        for keys in kinds {
+            for a in &keys {
+                for b in &keys {
+                    assert_eq!(
+                        a.ordered_bytes().cmp(&b.ordered_bytes()),
+                        a.order(b),
+                        "{a:?} against {b:?}"
+                    );
+                }
+                assert_eq!(
+                    Key::from_ordered_bytes(a.kind(), &a.ordered_bytes()),
+                    Some(*a)
+                );
+            }
+        }
     }
 }
