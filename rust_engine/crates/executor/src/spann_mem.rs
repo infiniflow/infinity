@@ -361,6 +361,24 @@ impl SpannTail {
         }
     }
 
+    /// Drops only those ids from `ids` that are actually present in this tail's
+    /// tree so `dead.len()` stays accurate for [`Self::len`].
+    pub(crate) fn forget_present(&self, ids: &std::collections::HashSet<u64>) {
+        let tree = recover_poisoned(self.tree.read(), "tail tree");
+        let present: Vec<u64> = tree
+            .row_ids()
+            .into_iter()
+            .filter(|id| ids.contains(id))
+            .collect();
+        if present.is_empty() {
+            return;
+        }
+        let mut dead = recover_poisoned(self.dead.lock(), "tail tombstones");
+        for id in present {
+            dead.insert(id);
+        }
+    }
+
     /// Heap bytes: the codes plus the tombstone set - what the spill ledger
     /// charges for the un-dumped rows.
     pub(crate) fn mem_usage(&self) -> usize {

@@ -953,20 +953,26 @@ impl TxnManager {
     }
 
     /// C++ `NewTxnManager::CommitBottom`: mark this transaction's bottom done
-    /// and let the clock move past every finished transaction from the front.
-    /// Visibility therefore advances in commit-ts order even when the bottoms
-    /// themselves finished the other way round.
+    /// and let the clock move past every finished transaction from the front
+    /// that is strictly below every still-reserved [`WriteTurn`].
     pub fn finish_bottom(&self, commit_ts: TxnTimeStamp) {
+        let turns = self.turns.lock().unwrap();
+        let min_turn = turns.first().copied().unwrap_or(u64::MAX);
         let mut bottom = self.bottom_txns.lock().unwrap();
         if let Some(done) = bottom.get_mut(&commit_ts) {
             *done = true;
         }
-        while bottom.iter().next().is_some_and(|(_, done)| *done) {
+        while bottom
+            .iter()
+            .next()
+            .is_some_and(|(ts, done)| *done && *ts < min_turn)
+        {
             let front = *bottom.keys().next().unwrap();
             bottom.remove(&front);
             self.current_ts.fetch_max(front, Ordering::SeqCst);
         }
         drop(bottom);
+        drop(turns);
         self.bottom_notify.notify_waiters();
     }
 
@@ -1025,8 +1031,10 @@ impl TxnManager {
     /// order; holding it until the commit (or dropping it, if the statement
     /// fails first) is what keeps every later commit behind this one.
     pub fn reserve_commit_ts(&self) -> WriteTurn<'_> {
+        let mut turns = self.turns.lock().unwrap();
         let ts = self.prepare_commit_ts.fetch_add(2, Ordering::SeqCst) + 2;
-        self.turns.lock().unwrap().insert(ts);
+        turns.insert(ts);
+        drop(turns);
         WriteTurn { manager: self, ts }
     }
 
@@ -1074,8 +1082,26 @@ impl TxnManager {
     fn turn_done(&self, commit_ts: TxnTimeStamp) {
         let mut turns = self.turns.lock().unwrap();
         if turns.remove(&commit_ts) {
+            let min_turn = turns.first().copied().unwrap_or(u64::MAX);
+            let mut advanced = false;
+            {
+                let mut bottom = self.bottom_txns.lock().unwrap();
+                while bottom
+                    .iter()
+                    .next()
+                    .is_some_and(|(ts, done)| *done && *ts < min_turn)
+                {
+                    let front = *bottom.keys().next().unwrap();
+                    bottom.remove(&front);
+                    self.current_ts.fetch_max(front, Ordering::SeqCst);
+                    advanced = true;
+                }
+            }
             drop(turns);
             self.turn_notify.notify_waiters();
+            if advanced {
+                self.bottom_notify.notify_waiters();
+            }
         }
     }
 
@@ -1137,41 +1163,52 @@ impl TxnManager {
     where
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
     {
-        let ts = self
-            .commit_deferred_locked(txn, commit_ts, before_wal)
+        let (ts, sync_err) = self
+            .commit_at_deferred_or_rollback(txn, commit_ts, before_wal, || {})
             .await?;
-        // The entry is appended inside the commit-ts turn; the fsync happens
-        // here, after the turn is released, so commits that arrive together
-        // share one `Sync()` - `WalManager::NewFlush` syncs a whole batch from
-        // its own thread for the same reason. The turn orders the append, not
-        // the durability.
-        //
-        // A failed fsync (an `EMFILE` from `sync_handle`'s `try_clone`, a disk
-        // error) must not leave the entry unfinished. The commit already owns a
-        // timestamp and is registered in `bottom_txns`; `finish_bottom` only
-        // advances the clock from the *front* of that queue, so an entry left
-        // pending stalls every later commit on every table until a restart.
-        // The caller still sees the error - the row may not have survived a
-        // crash - but the barrier moves on, and the entry is on disk before the
-        // error returns in the common case (`try_clone` is what fails, not the
-        // write).
-        if let Err(err) = self.flush_after_commit(ts).await {
+        if let Some(err) = sync_err {
             self.finish_bottom(ts);
             return Err(err);
         }
         Ok(ts)
     }
 
+    /// Commits a deferred transaction, invoking `on_rollback` synchronously
+    /// under `commit_lock` if `before_wal` or `wal.append` fails.
+    ///
+    /// Returns `Ok((ts, sync_err))` once the WAL entry is appended: `finish_bottom(ts)`
+    /// stays owned by the caller even when `sync_err` is `Some`, so the caller
+    /// can finish its bottom half before publishing `ts` and propagating the error.
+    pub async fn commit_at_deferred_or_rollback<F, R>(
+        &self,
+        txn: Txn,
+        commit_ts: TxnTimeStamp,
+        before_wal: F,
+        on_rollback: R,
+    ) -> Result<(TxnTimeStamp, Option<Error>)>
+    where
+        F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: FnOnce(),
+    {
+        let ts = self
+            .commit_deferred_locked(txn, commit_ts, before_wal, on_rollback)
+            .await?;
+        let sync_err = self.flush_after_commit(ts).await.err();
+        Ok((ts, sync_err))
+    }
+
     /// The commit proper: ordered by commit ts, holding `commit_lock` and the
     /// turn until the entry is written and the catalog batch applied.
-    async fn commit_deferred_locked<F>(
+    async fn commit_deferred_locked<F, R>(
         &self,
         mut txn: Txn,
         commit_ts: TxnTimeStamp,
         before_wal: F,
+        on_rollback: R,
     ) -> Result<TxnTimeStamp>
     where
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: FnOnce(),
     {
         // `GetWriteCommitTS` -> `wait_conflict_ck_`: only the smallest commit ts
         // may write its entry, so the log (and everything the entry decides:
@@ -1210,7 +1247,10 @@ impl TxnManager {
                 });
             }
         }
-        before_wal(&mut txn).await?;
+        if let Err(err) = before_wal(&mut txn).await {
+            on_rollback();
+            return Err(err);
+        }
         let entry = WalEntry::new(
             txn.id as i64,
             commit_ts,
@@ -1226,9 +1266,14 @@ impl TxnManager {
         // the commit-ts turn, so the log stays in commit order; the fsync runs
         // in the caller, after the turn is released, so commits that arrive
         // together share one `Sync()`.
-        self.wal
+        if let Err(err) = self
+            .wal
             .run(async move |wal| wal.append(&entry).await.map(|_| ()))
-            .await?;
+            .await
+        {
+            on_rollback();
+            return Err(err);
+        }
         self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
         let mut writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = txn
             .writes
@@ -1883,12 +1928,14 @@ impl TxnManager {
             .run(async move |wal| wal.append(&entry).await.map(|_| ()))
             .await?;
         self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
-        self.sync_wal_grouped(commit_ts).await?;
         self.note_standalone(TxnOp::Cleanup, commit_ts);
         // Published in commit-ts order, like any other commit: see
-        // [`Self::write_checkpoint`].
+        // [`Self::write_checkpoint`]. Complete the timestamp even if the fsync
+        // fails so waiters in `begin_after_history` never stall indefinitely.
         self.register_bottom(commit_ts);
+        let sync = self.sync_wal_grouped(commit_ts).await;
         self.finish_bottom(commit_ts);
+        sync?;
         Ok(())
     }
 

@@ -5694,6 +5694,7 @@ impl Default for TableEntry {
             append_ts: None,
             append_copy: None,
             open_appends: Default::default(),
+            seg_appends: Default::default(),
             deleted_ids: None,
             deleted_set: None,
             delete_ts: None,
@@ -5855,6 +5856,48 @@ impl TableEntry {
                 .unwrap_or(Value::Null)
         });
         self.pending_bytes += self.pending_rows.bytes().saturating_sub(before);
+    }
+
+    pub(crate) fn record_seg_append(&mut self, seg: u32, start_off: u32, end_off: u32, ts: u64) {
+        if end_off <= start_off {
+            return;
+        }
+        let runs = self.seg_appends.entry(seg).or_default();
+        if runs.last().is_none_or(|&(_, end, _)| start_off >= end) {
+            runs.push((start_off, end_off, ts));
+        } else {
+            let pos = runs.partition_point(|&(s, _, _)| s < start_off);
+            runs.insert(pos, (start_off, end_off, ts));
+        }
+    }
+
+    /// Snapshots the append log, unsettled open appends, and segment row counts
+    /// under the caller's `self.tables` lock so a reader never observes a torn
+    /// snapshot or an unsettled future insert as `stamp == 0`.
+    pub(crate) fn append_view_locked(&self) -> crate::blocks::AppendView {
+        let totals = self.append_totals.clone().unwrap_or_default();
+        let mut stamps = self.append_ts.clone().unwrap_or_default();
+        if stamps.len() < totals.len() {
+            stamps.resize(totals.len(), 0);
+        }
+        for (&open_ts, &idx) in &self.open_appends {
+            if idx < stamps.len() && stamps[idx] == 0 {
+                stamps[idx] = open_ts;
+            }
+        }
+        let mut bases: Vec<(u32, u64)> = self
+            .segments
+            .values()
+            .filter(|s| s.rows > 0)
+            .map(|s| (s.id, u64::from(s.rows)))
+            .collect();
+        bases.sort_unstable();
+        crate::blocks::AppendView {
+            totals,
+            stamps,
+            bases,
+            by_segment: self.seg_appends.clone(),
+        }
     }
 
     /// Drops the buffered rows `keep` rejects.
@@ -6120,6 +6163,10 @@ pub(crate) struct TableEntry {
     /// another append - or none. The compaction moves these entries along with
     /// the log, and the stamp looks its record up here first.
     pub(crate) open_appends: HashMap<u64, usize>,
+    /// Per-segment `(start_off, end_off, commit_ts)` append ranges recorded by
+    /// writers in this process so MVCC `AppendView` stays accurate even when
+    /// concurrent `COPY` and `INSERT` allocate out-of-order segment ids.
+    pub(crate) seg_appends: std::collections::BTreeMap<u32, Vec<(u32, u32, u64)>>,
     /// Row ids deleted since the table was created (`dellog:{table}`), loaded
     /// on first use.
     pub(crate) deleted_ids: Option<Vec<u64>>,
@@ -6345,6 +6392,7 @@ pub(crate) struct TableEntry {
 ///
 /// C++: `SegmentMeta` (`src/storage/catalog/meta/segment_meta.cppm`); the
 /// removed `SegmentEntry` was its runtime counterpart.
+#[derive(Clone)]
 pub(crate) struct SegmentEntry {
     pub(crate) id: u32,
     /// Number of rows in the segment (`SegmentEntry::row_count`).
@@ -8581,15 +8629,6 @@ pub(crate) struct RowRange {
 }
 
 impl RowRange {
-    pub(crate) fn single(base: usize) -> Self {
-        Self {
-            base,
-            append: usize::MAX,
-            ranges: [(base, 0), (0, 0)],
-            range_count: 0,
-        }
-    }
-
     /// The rows this allocation covers, in order.
     pub(crate) fn ranges(&self) -> &[(usize, usize)] {
         &self.ranges[..self.range_count]

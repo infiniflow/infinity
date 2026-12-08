@@ -126,6 +126,7 @@ pub(crate) struct BlockCursor<'a> {
     /// journal bitmap rather than copied: `row` asks once per row, and the
     /// per-cursor copy of a `HashSet` was `O(deleted rows)` on every query.
     pub(crate) dead: std::sync::Arc<common::RowBitmap>,
+    pub(crate) appends: Option<crate::blocks::AppendView>,
 }
 
 /// Receives one block's vectors; returns whether to keep walking.
@@ -159,9 +160,9 @@ impl<'a> BlockCursor<'a> {
             .into_iter()
             .map(|id| (id.segment_id, id.block_id))
             .collect();
-        let dead = engine
-            .tombstone_set_at(&table, crate::read_ts())
-            .unwrap_or_default();
+        let read_ts = crate::read_ts();
+        let dead = engine.tombstone_set_at(&table, read_ts).unwrap_or_default();
+        let appends = engine.append_view(&table, read_ts);
         Ok(Self {
             engine,
             table,
@@ -172,6 +173,7 @@ impl<'a> BlockCursor<'a> {
             root: engine.blocks_root(),
             block: None,
             dead,
+            appends,
         })
     }
 
@@ -207,10 +209,12 @@ impl<'a> BlockCursor<'a> {
             .into_iter()
             .map(|id| (id.segment_id, id.block_id))
             .collect();
+        let read_ts = crate::read_ts();
         self.dead = self
             .engine
-            .tombstone_set_at(&self.table, crate::read_ts())
+            .tombstone_set_at(&self.table, read_ts)
             .unwrap_or_default();
+        self.appends = self.engine.append_view(&self.table, read_ts);
         self.index = Some(index);
         self.block = None;
         true
@@ -253,6 +257,7 @@ impl<'a> BlockCursor<'a> {
         wanted_cols: Option<&[usize]>,
         complete: &mut bool,
     ) -> Result<Vec<(usize, Vec<Value>)>> {
+        let read_ts = crate::read_ts();
         let mut sorted: Vec<usize> = ids.iter().map(|id| *id as usize).collect();
         sorted.sort_unstable();
         sorted.dedup();
@@ -277,10 +282,19 @@ impl<'a> BlockCursor<'a> {
                 .copied()
                 .filter(|seq| !self.dead.contains(*seq as u64))
                 .collect();
-            let mut pending = self.engine.buffered_rows_for(&self.table, &live);
+            let mut pending = self
+                .engine
+                .buffered_rows_for_at(&self.table, &live, read_ts);
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
                 if let Some(mut values) = pending.remove(seq) {
+                    if self
+                        .appends
+                        .as_ref()
+                        .is_some_and(|v| !v.covers(*seq, read_ts))
+                    {
+                        continue;
+                    }
                     if let Some(cols) = wanted_cols {
                         for (i, cell) in values.iter_mut().enumerate() {
                             if !cols.contains(&i) {
@@ -320,10 +334,10 @@ impl<'a> BlockCursor<'a> {
             }
             let (_, block) = self.block.as_ref().unwrap();
             let version = block.version();
-            // A slot the version marks deleted has no row to return.
+            let created_at = Engine::created_at(version, read_ts);
             wanted.retain(|seq| {
                 let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
-                version.deleted.stamp(slot) == 0
+                Engine::slot_visible(version, slot, created_at, read_ts)
             });
             if wanted.is_empty() {
                 continue;
@@ -421,6 +435,7 @@ impl<'a> BlockCursor<'a> {
             dim,
             element_type,
         };
+        let read_ts = crate::read_ts();
         let has_dead = !self.dead.is_empty();
         for id in blocks {
             if !self.visible.contains(&(id.segment_id, id.block_id)) {
@@ -435,10 +450,13 @@ impl<'a> BlockCursor<'a> {
             let base =
                 ((id.segment_id as usize) << 32) | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY);
 
-            let Some((body, slots)) =
-                self.engine
-                    .block_f32_body(&self.meta.ids, column, version, block.as_ref())
-            else {
+            let Some((body, slots)) = self.engine.block_f32_body(
+                &self.meta.ids,
+                column,
+                version,
+                block.as_ref(),
+                read_ts,
+            ) else {
                 break;
             };
 
@@ -464,9 +482,14 @@ impl<'a> BlockCursor<'a> {
         }
         // Rows a commit appended since the last checkpoint: text in the buffer,
         // decoded here so the caller scores them the same way.
-        for (seq, values) in self.engine.pending_rows_of(&self.table) {
+        for (seq, values) in self.engine.pending_rows_at(&self.table, read_ts) {
             {
-                if self.dead.contains(seq as u64) {
+                if self.dead.contains(seq as u64)
+                    || self
+                        .appends
+                        .as_ref()
+                        .is_some_and(|v| !v.covers(seq, read_ts))
+                {
                     continue;
                 }
                 let Some(Value::Str(text)) = values.get(col) else {
@@ -546,14 +569,21 @@ impl<'a> BlockCursor<'a> {
                 continue;
             };
             let version = block.version();
-            let Some((slots, outline, _live)) =
-                self.engine
-                    .block_tensor_body(&self.meta.ids, tensor, version, block.as_ref())
-            else {
+            let read_ts = crate::read_ts();
+            let created_at = Engine::created_at(version, read_ts);
+            let Some((slots, outline, _live)) = self.engine.block_tensor_body(
+                &self.meta.ids,
+                tensor,
+                version,
+                block.as_ref(),
+                read_ts,
+            ) else {
                 continue;
             };
             for (seq, slot) in rows {
-                if version.deleted.stamp(slot) != 0 || self.dead.contains(seq) {
+                if !Engine::slot_visible(version, slot, created_at, read_ts)
+                    || self.dead.contains(seq)
+                {
                     continue;
                 }
                 let at = slot * 8;
@@ -597,10 +627,17 @@ impl<'a> BlockCursor<'a> {
             .filter(|seq| !answered.contains(seq))
             .collect();
         if !missing.is_empty() {
+            let read_ts = crate::read_ts();
             let wanted: std::collections::HashSet<u64> = missing.into_iter().collect();
-            for (row, values) in self.engine.pending_rows_of(&self.table) {
+            for (row, values) in self.engine.pending_rows_at(&self.table, read_ts) {
                 let seq = row as u64;
-                if !wanted.contains(&seq) || self.dead.contains(seq) {
+                if !wanted.contains(&seq)
+                    || self.dead.contains(seq)
+                    || self
+                        .appends
+                        .as_ref()
+                        .is_some_and(|v| !v.covers(row, read_ts))
+                {
                     continue;
                 }
                 let Some(Value::Str(text)) = values.get(col) else {
@@ -722,7 +759,10 @@ impl<'a> BlockCursor<'a> {
             }
             // A row the append buffer holds has no block bytes; it is collected
             // for the final batch instead of being looked for in the block.
-            let pending = self.engine.buffered_rows_for(&self.table, &live);
+            let read_ts = crate::read_ts();
+            let pending = self
+                .engine
+                .buffered_rows_for_at(&self.table, &live, read_ts);
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
                 if pending.contains_key(seq) {
@@ -740,7 +780,22 @@ impl<'a> BlockCursor<'a> {
                 break;
             };
             let version = block.version();
-            let mut wanted_vec: Vec<usize> = wanted.iter().copied().collect();
+            let mut wanted_vec: Vec<usize> = if read_ts == u64::MAX {
+                wanted.iter().copied().collect()
+            } else {
+                let created_at = Engine::created_at(version, read_ts);
+                wanted
+                    .iter()
+                    .copied()
+                    .filter(|seq| {
+                        let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
+                        Engine::slot_visible(version, slot, created_at, read_ts)
+                    })
+                    .collect()
+            };
+            if wanted_vec.is_empty() {
+                continue;
+            }
             wanted_vec.sort_unstable();
             let Some(rows) = Engine::decode_vectors_of_block(
                 &self.meta.ids,
@@ -768,9 +823,12 @@ impl<'a> BlockCursor<'a> {
             }
         }
         if !buffered.is_empty() {
+            let read_ts = crate::read_ts();
             let wanted: std::collections::HashSet<usize> =
                 buffered.iter().map(|s| *s as usize).collect();
-            let pending = self.engine.buffered_rows_for(&self.table, &wanted);
+            let pending = self
+                .engine
+                .buffered_rows_for_at(&self.table, &wanted, read_ts);
             let mut batch: Vec<(u64, Vec<f32>)> = Vec::with_capacity(buffered.len());
             for seq in &buffered {
                 let Some(values) = pending.get(&(*seq as usize)) else {
@@ -821,15 +879,25 @@ impl<'a> BlockCursor<'a> {
             }
             let run = &sorted[at..end];
             at = end;
+            let read_ts = crate::read_ts();
             let live: std::collections::HashSet<usize> = run
                 .iter()
                 .copied()
                 .filter(|seq| !self.dead.contains(*seq as u64))
                 .collect();
-            let mut pending = self.engine.buffered_rows_for(&self.table, &live);
+            let mut pending = self
+                .engine
+                .buffered_rows_for_at(&self.table, &live, read_ts);
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
                 if let Some(values) = pending.remove(seq) {
+                    if self
+                        .appends
+                        .as_ref()
+                        .is_some_and(|v| !v.covers(*seq, read_ts))
+                    {
+                        continue;
+                    }
                     if let Some(Value::Str(text)) = values.get(col) {
                         // A row that is still in the append buffer is text, and a
                         // `BIT` cell's text is a bit string (`[0100…]`): the
@@ -882,9 +950,10 @@ impl<'a> BlockCursor<'a> {
             }
             let (_, block) = self.block.as_ref().unwrap();
             let version = block.version();
+            let created_at = Engine::created_at(version, read_ts);
             wanted.retain(|seq| {
                 let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
-                version.deleted.stamp(slot) == 0
+                Engine::slot_visible(version, slot, created_at, read_ts)
             });
             if wanted.is_empty() {
                 continue;
@@ -930,7 +999,15 @@ impl<'a> BlockCursor<'a> {
         if self.dead.contains(seq as u64) {
             return Ok(None);
         }
-        if let Some(values) = self.engine.pending_row(&self.table, seq) {
+        let read_ts = crate::read_ts();
+        if let Some(values) = self.engine.pending_row_at(&self.table, seq, read_ts) {
+            if self
+                .appends
+                .as_ref()
+                .is_some_and(|v| !v.covers(seq, read_ts))
+            {
+                return Ok(None);
+            }
             let literals: Vec<Literal> = values
                 .iter()
                 .map(|v| Literal::Str(mirror_cell_text(v)))
@@ -971,7 +1048,8 @@ impl<'a> BlockCursor<'a> {
         }
         let (_, block) = self.block.as_ref().unwrap();
         let version = block.version();
-        if version.deleted.stamp(slot) != 0 {
+        let created_at = Engine::created_at(version, read_ts);
+        if !Engine::slot_visible(version, slot, created_at, read_ts) {
             return Ok(None);
         }
         // Decode only the slot this call asked for. The full-block decode this

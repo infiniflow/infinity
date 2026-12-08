@@ -1332,3 +1332,32 @@ async fn the_statement_id_rides_on_the_task() {
         "a new statement must take a fresh id, not reuse the finished one"
     );
 }
+
+#[tokio::test]
+async fn append_cleanup_respects_reserved_write_turn() {
+    let dir = tempdir().unwrap();
+    let mgr = manager(dir.path()).await;
+
+    let mut t0 = mgr.begin();
+    t0.put(b"k0".to_vec(), b"v0".to_vec());
+    let ts0 = mgr.commit(t0).await.unwrap();
+    assert_eq!(mgr.current_ts(), ts0);
+
+    let turn = mgr.reserve_commit_ts();
+    let reserved_ts = turn.ts();
+    assert!(reserved_ts > ts0);
+
+    mgr.append_cleanup().await.unwrap();
+    let cleanup_ts = mgr.wal_appended_ts();
+    assert!(cleanup_ts > reserved_ts);
+    assert!(
+        mgr.current_ts() < reserved_ts,
+        "append_cleanup must not advance current_ts past a reserved WriteTurn"
+    );
+
+    drop(turn);
+    assert!(
+        mgr.current_ts() >= cleanup_ts,
+        "dropping the WriteTurn must release the buffered cleanup timestamp"
+    );
+}

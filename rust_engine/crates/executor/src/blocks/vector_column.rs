@@ -298,7 +298,7 @@ impl Engine {
         let sealed = ids.len();
         let mut buffered: Vec<Vec<f32>> = Vec::new();
         if rows != Rows::Sealed && buffered_rows > 0 {
-            for (seq, values) in self.pending_rows_of(&table) {
+            for (seq, values) in self.pending_rows_at(&table, read_ts) {
                 let seq = seq as u64;
                 if segments.is_some_and(|set| !set.contains(&((seq >> 32) as u32))) {
                     continue;

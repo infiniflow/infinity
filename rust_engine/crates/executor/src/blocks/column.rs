@@ -839,6 +839,11 @@ pub(crate) struct AppendView {
     pub(crate) totals: Vec<u64>,
     pub(crate) stamps: Vec<u64>,
     pub(crate) bases: Vec<(u32, u64)>,
+    /// Per-segment `(start_off, end_off, commit_ts)` append ranges recorded in
+    /// this process. Checked before the cumulative `totals`/`bases` fallback so
+    /// concurrent `COPY` (staging a lower segment id) and `INSERT` (allocating
+    /// a higher segment id) never misalign each other's timestamps.
+    pub(crate) by_segment: std::collections::BTreeMap<u32, Vec<(u32, u32, u64)>>,
 }
 
 impl AppendView {
@@ -850,22 +855,51 @@ impl AppendView {
     /// counts as committed, because hiding rows whose append ts was never
     /// recorded would lose them on every reopen.
     pub(crate) fn covers(&self, seq: usize, read_ts: u64) -> bool {
+        let segment = (seq >> 32) as u32;
+        let offset = seq & 0xffff_ffff;
+        if let Some(runs) = self.by_segment.get(&segment) {
+            let off = offset as u32;
+            let idx = runs.partition_point(|&(_, end, _)| end <= off);
+            if let Some(&(start, _end, stamp)) = runs.get(idx) {
+                if off >= start {
+                    return stamp == 0 || stamp <= read_ts;
+                }
+                // `off < start` means the row predates the first in-process
+                // append recorded for this segment (e.g. reopened blocks).
+                return true;
+            }
+            return false;
+        }
+        let ordinal = if !self.bases.is_empty() {
+            let mut seen = 0usize;
+            let mut found = None;
+            for (id, rows) in &self.bases {
+                if *id == segment {
+                    if offset < *rows as usize {
+                        found = Some(seen + offset);
+                    }
+                    break;
+                }
+                seen += *rows as usize;
+            }
+            let Some(ordinal) = found else {
+                return false;
+            };
+            ordinal
+        } else if self.totals.is_empty() {
+            return false;
+        } else {
+            seq
+        };
         if self.totals.is_empty() {
             return true;
-        }
-        let segment = (seq >> 32) as u32;
-        let mut ordinal = seq;
-        let mut seen = 0usize;
-        for (id, rows) in &self.bases {
-            if *id == segment {
-                ordinal = seen + (seq & 0xffff_ffff);
-                break;
-            }
-            seen += *rows as usize;
         }
         let index = self
             .totals
             .partition_point(|total| (*total as usize) <= ordinal);
+        if index >= self.totals.len() {
+            return false;
+        }
         match self.stamps.get(index).copied().unwrap_or(0) {
             0 => true,
             stamp => stamp <= read_ts,

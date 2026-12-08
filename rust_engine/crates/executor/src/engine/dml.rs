@@ -944,10 +944,7 @@ impl Engine {
         // spends one.
         let turn = self.txn.begin_write();
         let ts = turn.ts();
-        // A `std::sync::Mutex` shared with the `before_wal` callback: it only
-        // holds a `RowRange` (two integers) and is locked twice, for one
-        // assignment and one read, never across an `.await`.
-        let allocated = std::sync::Mutex::new(RowRange::single(0));
+        let allocated: std::sync::Mutex<Option<RowRange>> = std::sync::Mutex::new(None);
         let alloc_table = table.to_string();
         let alloc_table_id = meta.id.to_string();
         let alloc_rows = rows.len();
@@ -955,38 +952,47 @@ impl Engine {
         // the mutex. This future only acquires one lock.
         let mut batch_turn = std::pin::pin!(tokio::task::unconstrained(gate.lock()));
         let mut acquired = None;
-        let ts = self
+        let (ts, sync_err) = self
             .txn
-            .commit_at_deferred_with(t, ts, async |txn| {
-                // Allocated **inline**: this callback runs on a runtime worker
-                // that already holds the commit turn and `commit_lock`, so it
-                // must not park (see `reserve_rows_at`).
-                let range = self.reserve_rows_at(&alloc_table, alloc_rows, new_segment, ts)?;
-                *allocated.lock().unwrap() = range;
-                // Join the table mutex's FIFO in row-allocation order. A later
-                // WAL sync can finish first; letting that writer seal a text
-                // chunk across these rows leaves a hole after restart. Poll
-                // once to acquire or enqueue, retaining the same pinned waiter.
-                // Waiting here would hold up the global WAL commit turn.
-                acquired = tokio::select! {
-                    biased;
-                    guard = &mut batch_turn => Some(guard),
-                    () = std::future::ready(()) => None,
-                };
-                if let Some(block) = typed {
-                    txn.set_typed_commands(vec![self.append_command(
-                        &alloc_table,
-                        &alloc_table_id,
-                        range.ranges(),
-                        block,
-                    )]);
-                }
-                Ok(())
-            })
+            .commit_at_deferred_or_rollback(
+                t,
+                ts,
+                async |txn| {
+                    // Allocated **inline**: this callback runs on a runtime worker
+                    // that already holds the commit turn and `commit_lock`, so it
+                    // must not park (see `reserve_rows_at`).
+                    let range = self.reserve_rows_at(&alloc_table, alloc_rows, new_segment, ts)?;
+                    *allocated.lock().unwrap() = Some(range);
+                    // Join the table mutex's FIFO in row-allocation order. A later
+                    // WAL sync can finish first; letting that writer seal a text
+                    // chunk across these rows leaves a hole after restart. Poll
+                    // once to acquire or enqueue, retaining the same pinned waiter.
+                    // Waiting here would hold up the global WAL commit turn.
+                    acquired = tokio::select! {
+                        biased;
+                        guard = &mut batch_turn => Some(guard),
+                        () = std::future::ready(()) => None,
+                    };
+                    if let Some(block) = typed {
+                        txn.set_typed_commands(vec![self.append_command(
+                            &alloc_table,
+                            &alloc_table_id,
+                            range.ranges(),
+                            block,
+                        )]);
+                    }
+                    Ok(())
+                },
+                || {
+                    if let Some(range) = allocated.lock().unwrap().take() {
+                        self.abandon_append_at(&alloc_table, range, ts);
+                    }
+                },
+            )
             .await?;
         let committed = phase.elapsed();
         let bottom_started = std::time::Instant::now();
-        let range = *allocated.lock().unwrap();
+        let range = allocated.lock().unwrap().take().unwrap();
         let base = range.base;
         // Deferred publish: the commit becomes visible when the bottom half
         // below is done (the guard publishes, on the error path too).
@@ -1020,10 +1026,7 @@ impl Engine {
         let index_rows = rows.clone();
         // The row ids as the index hooks number them; `range` itself moves into
         // the closure below, so the mapping is copied out first.
-        let allocated_seq = {
-            let range = *allocated.lock().unwrap();
-            move |k: usize| range.seq_at(k)
-        };
+        let allocated_seq = move |k: usize| range.seq_at(k);
         // `prepared` belongs to the index pass now (it is only read there), so
         // the closure no longer captures it.
         let mut index_prepared = prepared_text.take();
@@ -1148,6 +1151,9 @@ impl Engine {
         // earlier commits finish without holding the table's publication gate.
         drop(batch);
         drop(visible);
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
         self.txn.wait_visible(ts).await;
         Ok(QueryResult::Inserted { count: row_count })
     }
@@ -1222,7 +1228,6 @@ impl Engine {
         // cached `SELECT` results too.
         self.result_cache.lock().unwrap().clear();
         self.plan_cache.clear();
-        self.note_live_rows(table, -(deletes.len() as isize));
         // The block mirror keeps its snapshot: deleted row ids are hidden by
         // the tombstones written here, and rows an UPDATE re-inserted arrive
         // with fresh ids that the journal serves. The mirror still has to mark
@@ -1238,8 +1243,14 @@ impl Engine {
             table: table.to_string(),
             rows: deletes.iter().map(|seq| *seq as u64).collect(),
         });
-        let ts = self.txn.commit_deferred(txn).await?;
-        let _visible = BottomGuard::new(&self.txn, ts);
+        let turn = self.txn.reserve_commit_ts();
+        let ts = turn.ts();
+        let (ts, sync_err) = self
+            .txn
+            .commit_at_deferred_or_rollback(txn, ts, async |_| Ok(()), || {})
+            .await?;
+        self.note_live_rows(table, -(deletes.len() as isize));
+        let visible = BottomGuard::new(&self.txn, ts);
         // `CommitBottomDelete` on the table's worker: the block's `version`
         // records the delete ts. A `DELETE` stages no append - passing a count
         // here settled record 0 (`Some(0)` means "the last zero records", i.e.
@@ -1247,6 +1258,10 @@ impl Engine {
         // `create` a previous process had written with this delete's ts.
         self.delete_bottom(table, deletes, None, extra.to_vec(), ts)
             .await?;
+        drop(visible);
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
         Ok(ts)
     }
 
@@ -1316,7 +1331,6 @@ impl Engine {
     {
         self.result_cache.lock().unwrap().clear();
         self.plan_cache.clear();
-        self.note_live_rows(table, -(deletes.len() as isize));
         let mut txn = txn;
         for seq in deletes {
             txn.delete_deferred(wal_delete_key(table, *seq));
@@ -1336,20 +1350,30 @@ impl Engine {
         let turn = self.txn.begin_write();
         let ts = turn.ts();
         let count = rows.len();
-        let allocated = std::sync::Mutex::new(RowRange::single(0));
+        let allocated: std::sync::Mutex<Option<RowRange>> = std::sync::Mutex::new(None);
         // The append record `reserve_rows_at` created, so the bottom half
         // stamps **that** one; `None` when the statement rewrote no rows.
         let record = std::sync::Mutex::new(None);
-        let ts = self
+        let (ts, sync_err) = self
             .txn
-            .commit_at_deferred_with(txn, ts, async |txn| {
-                let range = self.reserve_rows_at(table, count, false, ts)?;
-                *allocated.lock().unwrap() = range;
-                *record.lock().unwrap() = (count > 0).then_some(range.append);
-                prepare(txn, range)
-            })
+            .commit_at_deferred_or_rollback(
+                txn,
+                ts,
+                async |txn| {
+                    let range = self.reserve_rows_at(table, count, false, ts)?;
+                    *allocated.lock().unwrap() = Some(range);
+                    *record.lock().unwrap() = (count > 0).then_some(range.append);
+                    prepare(txn, range)
+                },
+                || {
+                    if let Some(range) = allocated.lock().unwrap().take() {
+                        self.abandon_append_at(table, range, ts);
+                    }
+                },
+            )
             .await?;
-        let range = *allocated.lock().unwrap();
+        self.note_live_rows(table, -(deletes.len() as isize));
+        let range = allocated.lock().unwrap().take().unwrap();
         let visible = BottomGuard::new(&self.txn, ts);
         // One copy of the rewritten rows: the block buffer takes them as
         // `Value`s, and the caller keeps its slice for the index hooks.
@@ -1371,6 +1395,9 @@ impl Engine {
         // report success. Without this wait the reply could reach the client
         // before a reader can see the rewritten rows.
         drop(visible);
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
         self.txn.wait_visible(ts).await;
         Ok(range)
     }
@@ -2181,6 +2208,12 @@ impl Engine {
         }
         for rows in entry.ivf_mem.values_mut() {
             rows.retain(|(seq, _)| !dead.contains(seq));
+        }
+        for (index_id, tail) in &entry.spann_mem {
+            tail.forget_present(&dead);
+            if let Some(mark) = entry.unsealed_marks.get(index_id) {
+                mark.store(tail.len() as u64, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -3275,9 +3308,9 @@ impl Engine {
         mut t: Txn,
         segments: &[u32],
         staged_rows: &crate::engine::import::StagedRows,
-
         batches: &[usize],
-    ) -> Result<u64> {
+        on_committed: impl FnOnce(),
+    ) -> Result<(u64, Option<Error>)> {
         let mut cmds = Vec::new();
         for segment in segments {
             cmds.push(self.import_command(table, *segment)?);
@@ -3324,25 +3357,67 @@ impl Engine {
         // checkpoint in that window sized a block from ids that held nothing
         // ("block 3.0 holds 0 of the 99 rows committed at ts 22").
         let mut records_owned: Vec<usize> = Vec::with_capacity(batches_owned.len());
-        let ts = self
+        let tkey = self.table_key(table);
+        let rollback_state = std::sync::Mutex::new(None);
+        let (ts, sync_err) = self
             .txn
-            .commit_at_deferred_with(t, ts, async |_txn| {
-                let table = table_owned.as_str();
-                for rows in &batches_owned {
-                    records_owned.push(self.note_append(table, *rows, true, None));
-                }
-                for segment in &segments_owned {
-                    // The extent is what marks the segment sealed, and a sealed
-                    // segment is the only one whose blocks (and segment) get a fast
-                    // rough filter - so it has to be recorded **before** the block
-                    // write.
-                    let rows = self.segment_rows(table, *segment as usize) as u64;
-                    self.note_import_rows(table, *segment, rows);
-                    self.note_import_ts(table, *segment, ts);
-                }
-                Ok(())
-            })
+            .commit_at_deferred_or_rollback(
+                t,
+                ts,
+                async |_txn| {
+                    let table = table_owned.as_str();
+                    let _ = self.ensure_journals(table);
+                    {
+                        let tables = self.tables.lock().unwrap();
+                        if let Some(entry) = tables.get(&tkey) {
+                            *rollback_state.lock().unwrap() = Some((
+                                entry.append_totals.clone(),
+                                entry.append_ts.clone(),
+                                entry.append_copy.clone(),
+                                entry.imports.clone(),
+                                entry.seg_appends.clone(),
+                            ));
+                        }
+                    }
+                    for rows in &batches_owned {
+                        records_owned.push(self.note_append(table, *rows, true, None));
+                    }
+                    for segment in &segments_owned {
+                        // The extent is what marks the segment sealed, and a sealed
+                        // segment is the only one whose blocks (and segment) get a fast
+                        // rough filter - so it has to be recorded **before** the block
+                        // write.
+                        let rows = self.segment_rows(table, *segment as usize) as u64;
+                        self.note_import_rows(table, *segment, rows);
+                        self.note_import_ts(table, *segment, ts);
+                        if rows > 0 {
+                            let mut tables = self.tables.lock().unwrap();
+                            tables
+                                .entry(tkey.clone())
+                                .or_default()
+                                .seg_appends
+                                .insert(*segment, vec![(0, rows as u32, ts)]);
+                        }
+                    }
+                    Ok(())
+                },
+                || {
+                    if let Some((totals, stamps, copy, imports, seg_appends)) =
+                        rollback_state.lock().unwrap().take()
+                    {
+                        let mut tables = self.tables.lock().unwrap();
+                        if let Some(entry) = tables.get_mut(&tkey) {
+                            entry.append_totals = totals;
+                            entry.append_ts = stamps;
+                            entry.append_copy = copy;
+                            entry.imports = imports;
+                            entry.seg_appends = seg_appends;
+                        }
+                    }
+                },
+            )
             .await?;
+        on_committed();
         // The published rows and the block they land in are one step: the
         // block's bitmap coverage comes from the append journal, so a
         // checkpoint between them would see a journal that already had these
@@ -3468,23 +3543,35 @@ impl Engine {
         // whether the statement reports success.
         std::mem::forget(bottom_guard);
         self.txn.finish_bottom(ts);
-        effects?;
+        let mut post_err = sync_err;
+        if let Err(err) = effects {
+            if post_err.is_none() {
+                post_err = Some(err);
+            }
+            return Ok((ts, post_err));
+        }
         let _visible = BottomGuard::new(&self.txn, ts);
         // `CommitBottomAppend` for the imported segments on the table's worker.
         let bottom_table = table.to_string();
         let shard_key = bottom_table.clone();
-        self.run_commit_bottom(&shard_key, move |engine: &Engine| {
-            Box::pin(async move {
-                engine.dump_hnsw_over_capacity(&bottom_table).await;
-                engine
-                    .dump_sparse_and_multivector_over_capacity(&bottom_table)
-                    .await;
-                engine.dump_secondary_over_capacity_blocking(&bottom_table);
-                Ok(())
+        if let Err(err) = self
+            .run_commit_bottom(&shard_key, move |engine: &Engine| {
+                Box::pin(async move {
+                    engine.dump_hnsw_over_capacity(&bottom_table).await;
+                    engine
+                        .dump_sparse_and_multivector_over_capacity(&bottom_table)
+                        .await;
+                    engine.dump_secondary_over_capacity_blocking(&bottom_table);
+                    Ok(())
+                })
             })
-        })
-        .await?;
-        Ok(ts)
+            .await
+        {
+            if post_err.is_none() {
+                post_err = Some(err);
+            }
+        }
+        Ok((ts, post_err))
     }
 
     /// Moves the storage between modes (C++ `Storage::SetStorageMode`).

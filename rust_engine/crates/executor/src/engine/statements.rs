@@ -961,6 +961,7 @@ impl Engine {
         // nowhere, so "the row count is wrong after a kill -9" could only be
         // investigated by reproducing it.
         let mut replayed_commands = 0usize;
+        let mut wal_committed: std::collections::HashSet<u64> = Default::default();
         if wal_enabled {
             // The async replay: a replayed restore awaits the DDL turn and an
             // index publish awaits its chunk write, so the loop is a future.
@@ -970,6 +971,7 @@ impl Engine {
             replayed_commands = engine
                 .txn
                 .replay_commands(applied, async |cmd: &storage::WalCmd, ts| {
+                    wal_committed.insert(ts);
                     crate::wal_bridge::replay_async(&engine, cmd, ts).await
                 })
                 .await?;
@@ -983,7 +985,7 @@ impl Engine {
         }
         mark("replay_commands");
         if wal_enabled {
-            engine.prune_uncommitted_blocks(engine.txn.current_ts())?;
+            engine.prune_uncommitted_blocks(applied, engine.txn.current_ts(), &wal_committed)?;
         }
         // The blocks next, then the WAL's rows on top: what the files carry is
         // already applied, so the replay starts above the newest timestamp they
@@ -2311,16 +2313,24 @@ impl Engine {
                 }
                 i += 1;
             }
+            if !merged && i < old_totals.len() && old_totals[i] > segment_end {
+                let shifted = segment_end - removed;
+                if out.totals.last().is_none_or(|last| *last < shifted) {
+                    keep(&mut out, i, shifted);
+                }
+            }
             if merged {
                 removed += rows;
             }
             segment_start = segment_end;
         }
         let base = out.totals.last().copied().unwrap_or(0) + new_rows;
-        out.totals.push(base);
-        out.ts.push(new_ts);
-        out.copy.push(1);
-        let walked = i.checked_sub(1).map_or(0, |last| old_totals[last]);
+        if new_rows > 0 {
+            out.totals.push(base);
+            out.ts.push(new_ts);
+            out.copy.push(1);
+        }
+        let walked = segment_start;
         for (j, total) in old_totals.iter().enumerate().skip(i) {
             keep(&mut out, j, base + total.saturating_sub(walked));
         }
@@ -2564,15 +2574,90 @@ impl Engine {
         // the record's creation and this line.
         if range.append != usize::MAX {
             let key = self.table_key(table);
-            self.tables
-                .lock()
-                .unwrap()
-                .entry(key)
-                .or_default()
-                .open_appends
-                .insert(ts, range.append);
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(key).or_default();
+            entry.open_appends.insert(ts, range.append);
+            for &(base, count) in range.ranges() {
+                if count > 0 {
+                    let seg = (base >> 32) as u32;
+                    let start = (base & 0xffff_ffff) as u32;
+                    entry.record_seg_append(seg, start, start + count as u32, ts);
+                }
+            }
         }
         Ok(range)
+    }
+
+    /// Releases a reservation from [`Self::reserve_rows_at`] when the enclosing
+    /// commit fails before the bottom half can settle it.
+    pub(crate) fn abandon_append_at(&self, table: &str, range: RowRange, ts: u64) {
+        let key = self.table_key(table);
+        let mut tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get_mut(&key) else {
+            return;
+        };
+        let Some(index) = entry.open_appends.remove(&ts) else {
+            return;
+        };
+        if index != usize::MAX {
+            if let Some(totals) = entry.append_totals.as_mut() {
+                if index < totals.len() {
+                    let prev = index
+                        .checked_sub(1)
+                        .and_then(|p| totals.get(p).copied())
+                        .unwrap_or(0);
+                    let delta = totals[index].saturating_sub(prev);
+                    totals.remove(index);
+                    for total in &mut totals[index..] {
+                        *total = total.saturating_sub(delta);
+                    }
+                    if let Some(stamps) = entry.append_ts.as_mut() {
+                        if index < stamps.len() {
+                            stamps.remove(index);
+                        }
+                    }
+                    if let Some(kinds) = entry.append_copy.as_mut() {
+                        if index < kinds.len() {
+                            kinds.remove(index);
+                        }
+                    }
+                    for open_idx in entry.open_appends.values_mut() {
+                        if *open_idx != usize::MAX && *open_idx > index {
+                            *open_idx -= 1;
+                        }
+                    }
+                }
+            }
+        }
+        for &(base, count) in range.ranges().iter().rev() {
+            if count == 0 {
+                continue;
+            }
+            let seg = (base >> 32) as u32;
+            let start_off = (base & 0xffff_ffff) as u32;
+            let end_off = start_off + count as u32;
+            if let Some(runs) = entry.seg_appends.get_mut(&seg) {
+                if let Some(pos) = runs.iter().rposition(|&r| r == (start_off, end_off, ts)) {
+                    runs.remove(pos);
+                }
+                if runs.is_empty() {
+                    entry.seg_appends.remove(&seg);
+                }
+            }
+            if entry.segments.get(&seg).is_some_and(|s| s.rows == end_off) {
+                if start_off == 0 {
+                    entry.segments.remove(&seg);
+                } else if let Some(s) = entry.segments.get_mut(&seg) {
+                    s.rows = start_off;
+                }
+                if entry
+                    .row_counter
+                    .is_some_and(|(rc_seg, rc_off, _)| rc_seg == seg && rc_off == end_off)
+                {
+                    entry.row_counter = Some((seg, start_off, false));
+                }
+            }
+        }
     }
 
     /// [`Self::reserve_rows`] with the append's provenance stated separately:
@@ -2863,6 +2948,7 @@ impl Engine {
                     id: cursor.segment,
                     rows: offset,
                 });
+            entry.seg_appends.entry(cursor.segment).or_default();
             entry.note_write();
         }
         let mut batches = cursor.batches.clone();
@@ -3061,49 +3147,24 @@ impl Engine {
         self.refresh_block_mirror_extra(table, &published)
     }
 
-    /// [`Self::publish_rows`] from the stored text form.
-    ///
-    /// An import streams its batches through one transaction, so it keeps the
-    /// encoded `(row id, text)` pairs rather than a second copy of the parsed
-    /// rows; they are decoded here, once the commit has finished with them.
-    pub(crate) fn publish_encoded_rows<T: AsRef<[u8]>>(
+    /// Decodes `(row id, stored text)` pairs into the table's append buffer
+    /// without mutating `spann_mem` / `unsealed_marks` (used by compaction's
+    /// pre-WAL phase so rollback never leaves stale SPANN vectors).
+    pub(crate) fn publish_encoded_rows_buffered_only<T: AsRef<[u8]>>(
         &self,
         table: &str,
         rows: &[(usize, T)],
     ) -> Result<()> {
-        self.publish_encoded_rows_with(table, rows, |_, _| Ok(()))
-    }
-
-    /// [`Self::publish_encoded_rows`], handing each parsed batch to `also`.
-    ///
-    /// The caller that also maintains the decoded-row cache passes a closure
-    /// here: it gets the `Vec<Value>` this parse produced instead of parsing the
-    /// same text a second time (`append_row_cache` used to).
-    pub(crate) fn publish_encoded_rows_with<T, F>(
-        &self,
-        table: &str,
-        rows: &[(usize, T)],
-        mut also: F,
-    ) -> Result<()>
-    where
-        T: AsRef<[u8]>,
-        F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
-    {
         if rows.is_empty() {
             return Ok(());
         }
         let defaults = self.table_defaults(table).unwrap_or_default();
         let types = self.column_types(table).unwrap_or_default();
-        // Batch by batch: holding the parsed values of the whole file next to
-        // its stored text doubled the peak (4.6 GB resident for a 326 MB
-        // import). Each batch is parsed, appended to the buffer and dropped.
         const CHUNK: usize = 8192;
         let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(CHUNK.min(rows.len()));
         for (seq, text) in rows {
             match self.parse_stored_row(table, &defaults, &types, text.as_ref()) {
                 Ok(values) => published.push((*seq, values)),
-                // Never drop a row because its text form would not parse: the
-                // cells are simply that text, which is what the writer stores.
                 Err(_) => {
                     let raw = String::from_utf8_lossy(text.as_ref()).into_owned();
                     let cells: Vec<Value> = common::row_text::split(&raw)
@@ -3114,14 +3175,12 @@ impl Engine {
                 }
             }
             if published.len() >= CHUNK {
-                also(table, &published)?;
-                self.refresh_block_mirror_extra(table, &published)?;
+                self.refresh_block_mirror_rows_buffered_only(table, &published)?;
                 published.clear();
             }
         }
         if !published.is_empty() {
-            also(table, &published)?;
-            self.refresh_block_mirror_extra(table, &published)?;
+            self.refresh_block_mirror_rows_buffered_only(table, &published)?;
         }
         Ok(())
     }
@@ -4744,9 +4803,10 @@ impl Engine {
         if let Some(rows) = self.try_rows(table).await? {
             return Ok(rows);
         }
-        let deleted = self.tombstone_set_at(table, crate::read_ts())?;
+        let read_ts = crate::read_ts();
+        let deleted = self.tombstone_set_at(table, read_ts)?;
         Ok(self
-            .pending_rows_of(table)
+            .pending_rows_at(table, read_ts)
             .into_iter()
             .filter(|(seq, _)| !deleted.contains(*seq as u64))
             .collect())
@@ -4820,7 +4880,7 @@ impl Engine {
             .collect();
         let seen: std::collections::HashSet<usize> = rows.iter().map(|(seq, _)| *seq).collect();
         rows.extend(
-            self.pending_rows_of(&name)
+            self.pending_rows_at(&name, crate::read_ts())
                 .into_iter()
                 .filter(|(seq, _)| *seq >= first && !seen.contains(seq)),
         );
@@ -4947,7 +5007,7 @@ impl Engine {
             // `snapshot` counts the rows the *files* hold; the append buffer
             // adds the ones the commits since the checkpoint wrote, so only a
             // short read means the mirror was rewritten under us.
-            if prune.is_empty() && rows.len() < snapshot.len() {
+            if crate::read_ts() == u64::MAX && prune.is_empty() && rows.len() < snapshot.len() {
                 return Ok(None);
             }
         }
@@ -4970,7 +5030,7 @@ impl Engine {
         // holds that the blocks do not, minus the ones deleted since.
         let have: std::collections::HashSet<usize> = out.iter().map(|(seq, _)| *seq).collect();
         out.extend(
-            self.pending_rows_of(table)
+            self.pending_rows_at(table, crate::read_ts())
                 .into_iter()
                 .filter(|(seq, _)| !hidden.contains(*seq as u64) && !have.contains(seq)),
         );
@@ -5024,7 +5084,7 @@ impl Engine {
         // buffer already holds.
         if !self.wide_text_columns(table) {
             if let Some(rows) = self.buffered_rows_values(table, Some(&wanted)) {
-                let deleted = self.tombstone_set(table)?;
+                let deleted = self.tombstone_set_at(table, crate::read_ts())?;
                 let kept: Vec<Vec<Value>> = rows
                     .into_iter()
                     .filter(|(seq, _)| !deleted.contains(*seq as u64))
@@ -5043,7 +5103,9 @@ impl Engine {
         // The files alone hold `snapshot.len()` rows; the append buffer adds
         // the ones the commits since the checkpoint wrote. Fewer than the
         // snapshot means the mirror was rewritten under us.
-        if snapshot.as_ref().is_some_and(|s| batch.row_count < s.len()) {
+        if crate::read_ts() == u64::MAX
+            && snapshot.as_ref().is_some_and(|s| batch.row_count < s.len())
+        {
             return Ok(None);
         }
         Ok(Some(batch))
@@ -5130,7 +5192,6 @@ impl Engine {
     /// for it directly instead of going through a `Vec<Value>`.
     pub(crate) fn row_texts(&self, table: &str, ids: &[u64]) -> Result<Vec<(usize, Vec<u8>)>> {
         let mut out = Vec::with_capacity(ids.len());
-        let mut __fk = 0usize;
         if let Ok(mut cursor) = self.block_cursor(table) {
             for &id in ids {
                 let seq = id as usize;
@@ -10318,7 +10379,7 @@ impl Engine {
             let rank_features = self.parse_rank_features(table, &schema, &params)?;
             // The predicate / `filter=` / `IN (…)` narrow the candidates before
             // the tree ranks and truncates, exactly like the WAND path.
-            let dead = self.tombstone_set(table)?;
+            let dead = self.tombstone_set_at(table, crate::read_ts())?;
             let allowed = self
                 .allowed_rows(table, pred, in_filter.as_ref(), opt_filter.as_ref(), &dead)
                 .await?;
@@ -10453,7 +10514,7 @@ impl Engine {
             //
             // Tombstones still feed the corpus statistics (as the reference's
             // segments do until compaction) but never rank.
-            let dead = self.tombstone_set(table)?;
+            let dead = self.tombstone_set_at(table, crate::read_ts())?;
             // A filter removes documents before ranking. Its answer is a row list
             // the iterator can seek with (`DocFilter`), which is what turns a
             // rejected candidate from "decode the block bound, score, drop" into
@@ -10721,7 +10782,7 @@ impl Engine {
         };
         // Deleted rows keep contributing to the corpus statistics (as the
         // reference's segments do until compaction) but never rank.
-        let dead = self.tombstone_set(table)?;
+        let dead = self.tombstone_set_at(table, crate::read_ts())?;
         // The filters are evaluated once, into the row list the cursors seek
         // with; only `rank_features` still needs a row per candidate.
         //
@@ -11195,7 +11256,7 @@ impl Engine {
             let index = self.cached_text_index_of_id(&qualified, id, column).await?;
             lookup.insert(field, index);
         }
-        let dead = self.tombstone_set(table)?;
+        let dead = self.tombstone_set_at(table, crate::read_ts())?;
         let schema = self.table_schema(table)?;
         let rank_scores = self
             .rank_feature_scores(table, &schema, rank_features)
@@ -11513,7 +11574,7 @@ impl Engine {
         // them are still live.
         let wanted: Option<std::collections::HashSet<u64>> =
             candidates.as_ref().map(|ids| ids.iter().copied().collect());
-        let dead = self.tombstone_set(table)?;
+        let dead = self.tombstone_set_at(table, crate::read_ts())?;
         let scan: Vec<(usize, Vec<Value>)> = self
             .fetch_rows_including_deleted(table)?
             .into_iter()
@@ -12742,7 +12803,7 @@ impl Engine {
                             })
                             .unwrap_or(false);
                         if let Some(index) = index.filter(|_| usable) {
-                            let dead = self.tombstone_set(table)?;
+                            let dead = self.tombstone_set_at(table, crate::read_ts())?;
                             let mut rank = |seqs: &[u64]| -> Vec<(u64, f32)> {
                                 self.tensor_scores(table, &column, dims, &query, seqs)
                                     .unwrap_or_default()
@@ -12836,7 +12897,7 @@ impl Engine {
                             .cloned()
                     });
                     if let Some(index) = index {
-                        let dead = self.tombstone_set(table)?;
+                        let dead = self.tombstone_set_at(table, crate::read_ts())?;
                         // The index names the candidates; their score is the
                         // column's. One batch per query, so the blocks are
                         // mapped once instead of once per candidate.

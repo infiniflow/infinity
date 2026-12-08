@@ -2334,3 +2334,1022 @@ async fn delete_and_update_subquery_and_scan_share_one_snapshot() {
         }
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_and_update_survive_concurrent_update_and_checkpoint() {
+    for (is_delete, indexed, table) in [
+        (true, false, "mvcc_cp_del_scan"),
+        (true, true, "mvcc_cp_del_idx"),
+        (false, false, "mvcc_cp_upd_scan"),
+        (false, true, "mvcc_cp_upd_idx"),
+    ] {
+        let dir = tempdir().unwrap();
+        let e = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute(&format!("CREATE TABLE {table} (id INT, v INT);"))
+            .await
+            .unwrap();
+        if indexed {
+            e.execute(&format!("CREATE INDEX idx_{table} ON {table} (id);"))
+                .await
+                .unwrap();
+        }
+        e.execute(&format!("INSERT INTO {table} VALUES (1, 10);"))
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let stops = Stops::install(table, &["subquery"]);
+        let sql = if is_delete {
+            format!("DELETE FROM {table} WHERE id = (SELECT MAX(id) FROM {table});")
+        } else {
+            format!("UPDATE {table} SET v = 99 WHERE id = (SELECT MAX(id) FROM {table});")
+        };
+        let runner = {
+            let e = Arc::clone(&e);
+            tokio::spawn(async move { e.execute(&sql).await })
+        };
+        stops.reached("subquery").await;
+        e.execute(&format!("UPDATE {table} SET id = 2 WHERE id = 1;"))
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        stops.release("subquery");
+
+        let res = runner.await.unwrap().unwrap();
+        if is_delete {
+            assert!(
+                matches!(res.as_slice(), [QueryResult::Deleted { count: 1 }]),
+                "{table}: expected Deleted(1), got {res:?}"
+            );
+            assert_eq!(
+                count(&e, &format!("SELECT COUNT(*) FROM {table};")).await,
+                0,
+                "{table}: row should be deleted"
+            );
+        } else {
+            assert!(
+                matches!(res.as_slice(), [QueryResult::Updated { count: 1 }]),
+                "{table}: expected Updated(1), got {res:?}"
+            );
+            assert_eq!(
+                count(
+                    &e,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE id = 2 AND v = 99;")
+                )
+                .await,
+                1,
+                "{table}: updated row should carry v = 99"
+            );
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_and_update_do_not_mutate_future_insert_past_snapshot() {
+    let cases = [
+        (
+            true,
+            false,
+            false,
+            "WHERE id >= (SELECT MIN(id) FROM {t}) AND v = 10",
+            "mvcc_fut_del_scan_buf",
+        ),
+        (
+            true,
+            false,
+            true,
+            "WHERE id >= (SELECT MIN(id) FROM {t}) AND v = 10",
+            "mvcc_fut_del_scan_flushed",
+        ),
+        (
+            true,
+            true,
+            false,
+            "WHERE id = (SELECT MIN(id) FROM {t})",
+            "mvcc_fut_del_idx_buf",
+        ),
+        (
+            true,
+            true,
+            true,
+            "WHERE id = (SELECT MIN(id) FROM {t})",
+            "mvcc_fut_del_idx_flushed",
+        ),
+        (
+            false,
+            false,
+            false,
+            "WHERE id >= (SELECT MIN(id) FROM {t}) AND v = 10",
+            "mvcc_fut_upd_scan_buf",
+        ),
+        (
+            false,
+            false,
+            true,
+            "WHERE id >= (SELECT MIN(id) FROM {t}) AND v = 10",
+            "mvcc_fut_upd_scan_flushed",
+        ),
+        (
+            false,
+            true,
+            false,
+            "WHERE id = (SELECT MIN(id) FROM {t})",
+            "mvcc_fut_upd_idx_buf",
+        ),
+        (
+            false,
+            true,
+            true,
+            "WHERE id = (SELECT MIN(id) FROM {t})",
+            "mvcc_fut_upd_idx_flushed",
+        ),
+    ];
+    for (is_delete, indexed, flush_future, pred_tpl, table) in cases {
+        let dir = tempdir().unwrap();
+        let e = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute(&format!("CREATE TABLE {table} (id INT, v INT);"))
+            .await
+            .unwrap();
+        if indexed {
+            e.execute(&format!("CREATE INDEX idx_{table} ON {table} (id);"))
+                .await
+                .unwrap();
+        }
+        e.execute(&format!("INSERT INTO {table} VALUES (1, 10);"))
+            .await
+            .unwrap();
+
+        let stops = Stops::install(table, &["subquery"]);
+        let pred = pred_tpl.replace("{t}", table);
+        let sql = if is_delete {
+            format!("DELETE FROM {table} {pred};")
+        } else {
+            format!("UPDATE {table} SET v = 99 {pred};")
+        };
+        let runner = {
+            let e = Arc::clone(&e);
+            tokio::spawn(async move { e.execute(&sql).await })
+        };
+        stops.reached("subquery").await;
+        // Insert a matching future row (id = 1, v = 10) for `=` and (id = 2, v = 10)
+        // for `>= AND v = 10` so any MVCC leak would actually mutate it.
+        let future_id = if indexed { 1 } else { 2 };
+        e.execute(&format!("INSERT INTO {table} VALUES ({future_id}, 10);"))
+            .await
+            .unwrap();
+        if flush_future {
+            e.flush().await.unwrap();
+        }
+        stops.release("subquery");
+
+        let res = runner.await.unwrap().unwrap();
+        if is_delete {
+            assert!(
+                matches!(res.as_slice(), [QueryResult::Deleted { count: 1 }]),
+                "{table}: expected Deleted(1), got {res:?}"
+            );
+            assert_eq!(
+                count(&e, &format!("SELECT COUNT(*) FROM {table};")).await,
+                1,
+                "{table}: future row must survive"
+            );
+        } else {
+            assert!(
+                matches!(res.as_slice(), [QueryResult::Updated { count: 1 }]),
+                "{table}: expected Updated(1), got {res:?}"
+            );
+            assert_eq!(
+                count(
+                    &e,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE id = 1 AND v = 99;")
+                )
+                .await,
+                1,
+                "{table}: snapshot row must be updated"
+            );
+        }
+        assert_eq!(
+            count(
+                &e,
+                &format!("SELECT COUNT(*) FROM {table} WHERE id = {future_id} AND v = 10;")
+            )
+            .await,
+            1,
+            "{table}: future inserted row must remain untouched"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn append_view_hides_unsettled_open_appends_and_out_of_range_rows() {
+    const TABLE: &str = "mvcc_open_append_view";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!("CREATE TABLE {TABLE} (id INT);"))
+        .await
+        .unwrap();
+
+    // Empty table snapshot must not cover a row inserted later.
+    let ts_empty = e.txn.current_ts();
+    let view_empty = e.append_view(TABLE, ts_empty).unwrap();
+    assert!(!view_empty.covers(0, ts_empty));
+
+    e.execute(&format!("INSERT INTO {TABLE} VALUES (1);"))
+        .await
+        .unwrap();
+    let ts1 = e.txn.current_ts();
+    let view_before = e.append_view(TABLE, ts1).unwrap();
+    assert!(view_before.covers(0, ts1));
+    assert!(!view_before.covers(1, ts1));
+
+    // Reserve a future append (unsettled: append_ts == 0, tracked in open_appends).
+    let future_ts = ts1 + 2;
+    let range = e.reserve_rows_at(TABLE, 1, false, future_ts).unwrap();
+    let view_unsettled = e.append_view(TABLE, ts1).unwrap();
+    assert!(view_unsettled.covers(0, ts1));
+    assert!(
+        !view_unsettled.covers(range.base, ts1),
+        "unsettled future append in open_appends must not be visible at ts1"
+    );
+    e.abandon_append_at(TABLE, range, future_ts);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rebase_appends_preserves_segment_spanning_batch_on_partial_compaction() {
+    const TABLE: &str = "claim_rebase_span";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!("CREATE TABLE {TABLE} (id INT);"))
+        .await
+        .unwrap();
+    e.note_append(TABLE, 8292, false, Some(10));
+    let layout = vec![(0u32, 8192u64), (1u32, 100u64)];
+
+    let keep_seg0 = e.rebase_appends(
+        TABLE,
+        &layout,
+        &std::collections::HashSet::from([1]),
+        100,
+        20,
+    );
+    assert_eq!(keep_seg0.totals, vec![8192, 8292]);
+    assert_eq!(keep_seg0.ts, vec![10, 20]);
+
+    let keep_seg1 = e.rebase_appends(
+        TABLE,
+        &layout,
+        &std::collections::HashSet::from([0]),
+        8192,
+        20,
+    );
+    assert_eq!(keep_seg1.totals, vec![100, 8292]);
+    assert_eq!(keep_seg1.ts, vec![10, 20]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn empty_compaction_rebases_appends_for_reservations_and_checkpoints() {
+    const TABLE: &str = "claim_empty_compact";
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    for k in 0..4 {
+        e.execute(&copy_sql(files.path(), TABLE, &format!("source{k}")))
+            .await
+            .unwrap();
+    }
+    e.execute(&format!("DELETE FROM {TABLE};")).await.unwrap();
+    e.compact_table(TABLE).await.unwrap();
+    assert!(
+        e.append_totals(TABLE).is_empty(),
+        "empty compaction must rebase and drop retired source append totals"
+    );
+
+    e.execute(&format!("INSERT INTO {TABLE} VALUES ('r1', 'b1');"))
+        .await
+        .unwrap();
+    let ts1 = e.txn.current_ts();
+    e.execute(&format!("INSERT INTO {TABLE} VALUES ('r2', 'b2');"))
+        .await
+        .unwrap();
+    let ts2 = e.txn.current_ts();
+    assert!(ts2 > ts1);
+
+    e.write_blocks_bounded_locked(TABLE, ts1).unwrap();
+    let qualified = e.qualified_table(TABLE);
+    let db_id = e.database_id_of(&qualified);
+    let table_id = e
+        .storage
+        .catalog
+        .get_table_by_name(&qualified)
+        .unwrap()
+        .unwrap()
+        .id;
+    let seg_id = e.segment_row_counts(TABLE)[0].0;
+    let version_path = dir
+        .path()
+        .join("data")
+        .join(storage::definition::format::block_dir(
+            db_id, table_id, seg_id, 0,
+        ))
+        .join(storage::definition::format::VERSION_FILE);
+    let version = storage::definition::format::BlockVersionFile::decode(
+        &std::fs::read(&version_path).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        version.created.len(),
+        1,
+        "bounded checkpoint at ts1 should write exactly one create batch"
+    );
+    assert_eq!(
+        version.created.get(0).unwrap().create_ts,
+        ts1,
+        "create_ts must equal ts1, not 0 from stale source append totals"
+    );
+    assert_eq!(
+        version.created.get(0).unwrap().cumulative_row_count,
+        1,
+        "bounded checkpoint at ts1 should only include r1"
+    );
+}
+
+async fn setup_four_segments(
+    dir: &std::path::Path,
+    object_dir: Option<std::path::PathBuf>,
+    table: &str,
+    titles: &[&str],
+) -> Arc<Engine> {
+    let files = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(
+            dir,
+            EngineOptions {
+                object_dir,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    e.execute(&format!(
+        "CREATE TABLE {table} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    for title in titles {
+        e.execute(&copy_sql(files.path(), table, title))
+            .await
+            .unwrap();
+    }
+    e.flush().await.unwrap();
+    e
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn blocks_crash_after_catalog_flush_prunes_uncommitted_state() {
+    const TABLE: &str = "claim_blocks_crash";
+    let titles = ["source0", "source1", "source2", "source3"];
+
+    for use_object_dir in [false, true] {
+        let dir = tempdir().unwrap();
+        let objects = tempdir().unwrap();
+        let crashed = tempdir().unwrap();
+        let crashed_objects = tempdir().unwrap();
+        let e = setup_four_segments(
+            dir.path(),
+            use_object_dir.then(|| objects.path().to_path_buf()),
+            TABLE,
+            &titles,
+        )
+        .await;
+
+        let stops = Stops::install(TABLE, &["blocks"]);
+        let compacting = {
+            let e = Arc::clone(&e);
+            tokio::spawn(async move { e.compact_table(TABLE).await })
+        };
+        stops.reached("blocks").await;
+        // Flush RocksDB while parked at "blocks" so uncommitted drop|seg| and
+        // catalog|seg| / catalog|blk| entries are durable in the crash copy.
+        e.storage.catalog.flush().unwrap();
+        crash_copy(dir.path(), crashed.path());
+        if use_object_dir {
+            crash_copy(objects.path(), crashed_objects.path());
+        }
+        stops.release("blocks");
+        compacting.await.unwrap().expect("live compaction");
+        drop(stops);
+
+        let reopened = Engine::open_async(
+            crashed.path(),
+            EngineOptions {
+                object_dir: use_object_dir.then(|| crashed_objects.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rows_by_title(&reopened, TABLE, &titles).await,
+            (4 * ROWS, vec![ROWS; 4]),
+            "use_object_dir={use_object_dir}: reopened crash copy must preserve all 4 source segments"
+        );
+        assert_eq!(
+            visible_per_segment(&reopened, TABLE).await,
+            vec![
+                (0, ROWS as u64),
+                (1, ROWS as u64),
+                (2, ROWS as u64),
+                (3, ROWS as u64)
+            ],
+            "use_object_dir={use_object_dir}: uncommitted merged segment must be pruned"
+        );
+        let qualified = reopened.qualified_table(TABLE);
+        let db_id = reopened.database_id_of(&qualified);
+        let table_id = reopened
+            .storage
+            .catalog
+            .get_table_by_name(&qualified)
+            .unwrap()
+            .unwrap()
+            .id;
+        let seg4_del_tag = storage::catalog::catalog_format::catalog_segment_tag_key(
+            &db_id.to_string(),
+            &table_id.to_string(),
+            4,
+            "first_delete_ts",
+        );
+        assert!(
+            reopened
+                .storage
+                .catalog
+                .store()
+                .get(seg4_del_tag.as_bytes())
+                .unwrap()
+                .is_none(),
+            "use_object_dir={use_object_dir}: uncommitted seg 4 first_delete_ts tag must be pruned"
+        );
+
+        reopened
+            .execute(&format!(
+                "INSERT INTO {TABLE} VALUES ('after_reopen', 'row');"
+            ))
+            .await
+            .unwrap();
+        reopened.flush().await.unwrap();
+        let crashed2 = tempdir().unwrap();
+        let crashed2_objects = tempdir().unwrap();
+        crash_copy(crashed.path(), crashed2.path());
+        if use_object_dir {
+            crash_copy(crashed_objects.path(), crashed2_objects.path());
+        }
+        drop(reopened);
+        let reopened2 = Engine::open_async(
+            crashed2.path(),
+            EngineOptions {
+                object_dir: use_object_dir.then(|| crashed2_objects.path().to_path_buf()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            count(&reopened2, &format!("SELECT COUNT(*) FROM {TABLE};")).await,
+            4 * ROWS + 1,
+            "use_object_dir={use_object_dir}: post-reopen insert + flush must keep all rows"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn live_compaction_rollback_restores_live_state_and_indexes() {
+    const TABLE: &str = "claim_live_rollback";
+    let titles = ["source0", "source1", "source2", "source3"];
+    let dir = tempdir().unwrap();
+    let e = setup_four_segments(dir.path(), None, TABLE, &titles).await;
+    e.execute(&format!("CREATE INDEX idx_{TABLE} ON {TABLE} (title);"))
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    let before_totals = e.append_totals(TABLE);
+    let before_segments = e.segment_row_counts(TABLE);
+    let before_idx_segs = e.storage.catalog.store().scan_prefix(b"idx_seg|").unwrap();
+
+    let err_path = dir.path().to_path_buf();
+    crate::engine::statements::set_compaction_park_hook(
+        TABLE,
+        Some(Box::new(move |point: &str| {
+            (point == "blocks").then(|| {
+                let err_path = err_path.clone();
+                Box::pin(async move {
+                    Err(Error::io(
+                        err_path,
+                        std::io::Error::other("injected pre-wal compaction failure"),
+                    ))
+                }) as crate::engine::statements::ParkedCompaction
+            })
+        })),
+    );
+    let err = e.compact_table(TABLE).await;
+    crate::engine::statements::set_compaction_park_hook(TABLE, None);
+    assert!(err.is_err(), "injected failure at blocks must return Err");
+
+    let qualified = e.qualified_table(TABLE);
+    let db_id = e.database_id_of(&qualified);
+    let table_id = e
+        .storage
+        .catalog
+        .get_table_by_name(&qualified)
+        .unwrap()
+        .unwrap()
+        .id;
+    let seg4 = dir
+        .path()
+        .join("data")
+        .join(format!("db_{db_id}/tbl_{table_id}/seg_4"));
+    assert!(
+        !seg4.exists(),
+        "live compaction rollback must remove uncommitted seg_4 directory"
+    );
+    assert!(
+        e.storage
+            .catalog
+            .store()
+            .scan_prefix(b"drop|seg|")
+            .unwrap()
+            .is_empty(),
+        "live compaction rollback must remove uncommitted drop|seg| entries"
+    );
+    assert_eq!(
+        e.storage.catalog.store().scan_prefix(b"idx_seg|").unwrap(),
+        before_idx_segs,
+        "live compaction rollback must restore deleted idx_seg| catalog entries"
+    );
+    assert_eq!(e.append_totals(TABLE), before_totals);
+    assert_eq!(e.segment_row_counts(TABLE), before_segments);
+    assert_eq!(
+        rows_by_title(&e, TABLE, &titles).await,
+        (4 * ROWS, vec![ROWS; 4]),
+        "live queries after pre-WAL compaction rollback must keep all rows and index answers"
+    );
+    e.flush().await.unwrap();
+    assert_eq!(
+        rows_by_title(&e, TABLE, &titles).await,
+        (4 * ROWS, vec![ROWS; 4]),
+        "subsequent flush after rollback must keep all rows intact"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn later_wal_commit_still_prunes_absent_uncommitted_compaction() {
+    const TABLE: &str = "claim_later_wal_prune";
+    let titles = ["source0", "source1", "source2", "source3"];
+    let dir = tempdir().unwrap();
+    let crashed = tempdir().unwrap();
+    let e = setup_four_segments(dir.path(), None, TABLE, &titles).await;
+
+    let stops = Stops::install(TABLE, &["blocks"]);
+    let compacting = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move { e.compact_table(TABLE).await })
+    };
+    stops.reached("blocks").await;
+    e.storage.catalog.flush().unwrap();
+    let later_ts = e.txn.current_ts() + 50;
+    crash_copy(dir.path(), crashed.path());
+    stops.release("blocks");
+    compacting.await.unwrap().expect("live compaction");
+    drop(stops);
+
+    // Append a higher-ts committed WAL entry (e.g. a subsequent Cleanup)
+    // directly to the crash copy's WAL so current_ts == later_ts > compact_ts
+    // while compact_ts itself is NOT present in the WAL.
+    let mut wal = storage::wal::WalManager::open(crashed.path().join("wal").join("wal.log"))
+        .await
+        .unwrap();
+    let entry = storage::WalEntry::new(
+        999,
+        later_ts,
+        vec![storage::WalCmd::Cleanup {
+            timestamp: later_ts,
+        }],
+    );
+    wal.append(&entry).await.unwrap();
+    wal.sync().await.unwrap();
+    drop(wal);
+
+    let reopened = Engine::open_async(crashed.path(), Default::default())
+        .await
+        .unwrap();
+    assert!(
+        reopened.txn.current_ts() >= later_ts,
+        "later WAL commit should advance current_ts past compact_ts"
+    );
+    assert_eq!(
+        rows_by_title(&reopened, TABLE, &titles).await,
+        (4 * ROWS, vec![ROWS; 4]),
+        "uncommitted seg_4/drop|seg| below a later WAL commit must still be pruned"
+    );
+    assert_eq!(
+        visible_per_segment(&reopened, TABLE).await,
+        vec![
+            (0, ROWS as u64),
+            (1, ROWS as u64),
+            (2, ROWS as u64),
+            (3, ROWS as u64)
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn failed_append_reservation_is_released_for_compaction() {
+    const TABLE: &str = "claim_abandon_append";
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    let titles = ["source0", "source1", "source2", "source3"];
+    for title in titles {
+        e.execute(&copy_sql(files.path(), TABLE, title))
+            .await
+            .unwrap();
+    }
+    let before_totals = e.append_totals(TABLE);
+    let before_segments = e.segment_row_counts(TABLE);
+
+    let fake_ts1 = e.txn.current_ts() + 10;
+    let range1 = e.reserve_rows_at(TABLE, 5, false, fake_ts1).unwrap();
+    e.abandon_append_at(TABLE, range1, fake_ts1);
+    let fake_ts2 = fake_ts1 + 1;
+    let range2 = e.reserve_rows_at(TABLE, 3, true, fake_ts2).unwrap();
+    e.abandon_append_at(TABLE, range2, fake_ts2);
+
+    let tkey = e.table_key(TABLE);
+    {
+        let tables = e.tables.lock().unwrap();
+        let entry = tables.get(&tkey).unwrap();
+        assert!(
+            entry.open_appends.is_empty(),
+            "abandoned reservations must not leak in open_appends"
+        );
+    }
+    assert_eq!(e.append_totals(TABLE), before_totals);
+    assert_eq!(e.segment_row_counts(TABLE), before_segments);
+    assert_eq!(
+        e.committed_rows(TABLE, u64::MAX) as u64,
+        before_totals.last().copied().unwrap_or(0)
+    );
+
+    e.compact_table(TABLE).await.unwrap();
+    assert_eq!(
+        rows_by_title(&e, TABLE, &titles).await,
+        (4 * ROWS, vec![ROWS; 4])
+    );
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prune_uncommitted_blocks_propagates_non_notfound_read_errors() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const TABLE: &str = "claim_prune_io_err";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!("CREATE TABLE {TABLE} (id INT);"))
+        .await
+        .unwrap();
+    e.execute(&format!("INSERT INTO {TABLE} VALUES (1);"))
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+
+    let qualified = e.qualified_table(TABLE);
+    let db_id = e.database_id_of(&qualified);
+    let table_id = e
+        .storage
+        .catalog
+        .get_table_by_name(&qualified)
+        .unwrap()
+        .unwrap()
+        .id;
+    let blk_dir = dir
+        .path()
+        .join("data")
+        .join(storage::definition::format::block_dir(
+            db_id, table_id, 0, 0,
+        ));
+    let version_path = blk_dir.join(storage::definition::format::VERSION_FILE);
+    assert!(version_path.exists());
+
+    let seg_dir = blk_dir.parent().unwrap();
+    let committed = std::collections::HashSet::from([e.txn.current_ts()]);
+
+    std::fs::set_permissions(&version_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let res = e.prune_uncommitted_blocks(e.txn.current_ts(), e.txn.current_ts(), &committed);
+    std::fs::set_permissions(&version_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    assert!(
+        matches!(res, Err(Error::Io { .. })),
+        "non-NotFound read error must propagate instead of deleting committed block, got {res:?}"
+    );
+    assert!(
+        blk_dir.exists() && version_path.exists(),
+        "committed block must not be deleted on unreadable version file"
+    );
+
+    std::fs::set_permissions(seg_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let dir_res = e.prune_uncommitted_blocks(e.txn.current_ts(), e.txn.current_ts(), &committed);
+    std::fs::set_permissions(seg_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        matches!(dir_res, Err(Error::Io { .. })),
+        "non-NotFound read_dir error must propagate, got {dir_res:?}"
+    );
+
+    let orig_version = std::fs::read(&version_path).unwrap();
+    std::fs::write(&version_path, b"corrupt-version").unwrap();
+    let corrupt_res =
+        e.prune_uncommitted_blocks(e.txn.current_ts(), e.txn.current_ts(), &committed);
+    std::fs::write(&version_path, orig_version).unwrap();
+    assert!(
+        matches!(corrupt_res, Err(Error::Storage(_))),
+        "corrupt block version file must error instead of deleting committed block, got {corrupt_res:?}"
+    );
+    assert!(
+        blk_dir.exists() && version_path.exists(),
+        "committed block must survive a corrupt-version decode error"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn multi_block_compaction_stamps_all_blocks_with_compact_ts_and_prunes_on_crash() {
+    const TABLE: &str = "claim_multi_blk_compact";
+    const PER_SEG: usize = 2200;
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let crashed = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    let titles = ["seg0", "seg1", "seg2", "seg3"];
+    for title in titles {
+        let path = files.path().join(format!("{title}.csv"));
+        let mut csv = String::with_capacity(PER_SEG * 20);
+        for i in 0..PER_SEG {
+            csv.push_str(&format!("{title},row-{i}\n"));
+        }
+        std::fs::write(&path, csv).unwrap();
+        e.execute(&format!(
+            "COPY {TABLE} FROM '{}' WITH (FORMAT CSV);",
+            path.display()
+        ))
+        .await
+        .unwrap();
+    }
+    e.flush().await.unwrap();
+
+    let stops = Stops::install(TABLE, &["blocks"]);
+    let compacting = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move { e.compact_table(TABLE).await })
+    };
+    stops.reached("blocks").await;
+    e.storage.catalog.flush().unwrap();
+
+    let qualified = e.qualified_table(TABLE);
+    let db_id = e.database_id_of(&qualified);
+    let table_id = e
+        .storage
+        .catalog
+        .get_table_by_name(&qualified)
+        .unwrap()
+        .unwrap()
+        .id;
+    let blk0_ver = dir
+        .path()
+        .join("data")
+        .join(storage::definition::format::block_dir(
+            db_id, table_id, 4, 0,
+        ))
+        .join(storage::definition::format::VERSION_FILE);
+    let blk1_ver = dir
+        .path()
+        .join("data")
+        .join(storage::definition::format::block_dir(
+            db_id, table_id, 4, 1,
+        ))
+        .join(storage::definition::format::VERSION_FILE);
+    let v0 =
+        storage::definition::format::BlockVersionFile::decode(&std::fs::read(&blk0_ver).unwrap())
+            .unwrap();
+    let v1 =
+        storage::definition::format::BlockVersionFile::decode(&std::fs::read(&blk1_ver).unwrap())
+            .unwrap();
+    let ts0 = v0.created.get(0).unwrap().create_ts;
+    let ts1 = v1.created.get(0).unwrap().create_ts;
+    assert!(
+        ts0 > 0,
+        "blk_0 must carry compact_ts, not CPP_MIRROR_TS (0)"
+    );
+    assert_eq!(
+        ts0, ts1,
+        "blk_0 and blk_1 of merged segment must share compact_ts"
+    );
+
+    crash_copy(dir.path(), crashed.path());
+    stops.release("blocks");
+    compacting
+        .await
+        .unwrap()
+        .expect("live multi-block compaction");
+    drop(stops);
+
+    let reopened = Engine::open_async(crashed.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        count(&reopened, &format!("SELECT COUNT(*) FROM {TABLE};")).await,
+        4 * PER_SEG,
+        "crash at blocks on >8192-row compaction must prune blk_0 and blk_1 without duplicating rows"
+    );
+    let crashed_seg4 = crashed
+        .path()
+        .join("data")
+        .join(format!("db_{db_id}/tbl_{table_id}/seg_4"));
+    assert!(
+        !crashed_seg4.exists(),
+        "uncommitted multi-block seg_4 must be pruned on reopen"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn append_view_handles_out_of_order_copy_and_insert_segments() {
+    const TABLE: &str = "mvcc_copy_insert_seg_order";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!("CREATE TABLE {TABLE} (id INT);"))
+        .await
+        .unwrap();
+    e.execute(&format!("INSERT INTO {TABLE} VALUES (1);"))
+        .await
+        .unwrap();
+    let ts0 = e.txn.current_ts();
+
+    // Stage a COPY claiming seg_1 (uncommitted) while a concurrent INSERT allocates seg_2.
+    let cursor = e.begin_import(TABLE).await.unwrap();
+    assert_eq!(cursor.segment, 1);
+    let (_copy_range, _cursor) = e.reserve_import_rows(TABLE, 99, cursor).await.unwrap();
+
+    e.execute(&format!("INSERT INTO {TABLE} VALUES (2);"))
+        .await
+        .unwrap();
+    let ts_insert = e.txn.current_ts();
+    assert!(ts_insert > ts0);
+
+    let seg2_row = 2usize << 32;
+    let seg1_row = 1usize << 32;
+    let view = e.append_view(TABLE, ts_insert).unwrap();
+    assert!(
+        view.covers(seg2_row, ts_insert),
+        "committed INSERT in seg_2 must stay visible while COPY stages seg_1"
+    );
+    assert!(
+        !view.covers(seg1_row, ts_insert),
+        "uncommitted staged COPY segment seg_1 must not be visible"
+    );
+
+    // Simulate COPY committing at a later timestamp ts_copy > ts_insert.
+    let ts_copy = ts_insert + 2;
+    {
+        let tkey = e.table_key(TABLE);
+        let mut tables = e.tables.lock().unwrap();
+        tables
+            .entry(tkey)
+            .or_default()
+            .seg_appends
+            .insert(1, vec![(0, 99, ts_copy)]);
+    }
+    let view_after = e.append_view(TABLE, ts_insert).unwrap();
+    assert!(
+        view_after.covers(seg2_row, ts_insert),
+        "reader at ts_insert must still see seg_2 after COPY commits seg_1 at ts_copy"
+    );
+    assert!(
+        !view_after.covers(seg1_row, ts_insert),
+        "reader at ts_insert must not see future COPY rows in seg_1"
+    );
+    let view_latest = e.append_view(TABLE, ts_copy).unwrap();
+    assert!(view_latest.covers(seg1_row, ts_copy));
+    assert!(view_latest.covers(seg2_row, ts_copy));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rollback_import_segments_clears_aborted_import_so_checkpoints_succeed() {
+    const TABLE: &str = "claim_abort_import_seg";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!("CREATE TABLE {TABLE} (id INT);"))
+        .await
+        .unwrap();
+    e.execute(&format!("INSERT INTO {TABLE} VALUES (1);"))
+        .await
+        .unwrap();
+    let before_segments = e.segment_row_counts(TABLE);
+
+    let opened = e.begin_import(TABLE).await.unwrap();
+    let seg = opened.segment;
+    let _ = e.reserve_import_rows(TABLE, 50, opened).await.unwrap();
+    e.rollback_import_segments(TABLE, &[seg]);
+
+    assert_eq!(e.segment_row_counts(TABLE), before_segments);
+    let next_opened = e.begin_import(TABLE).await.unwrap();
+    assert!(
+        next_opened.segment > seg,
+        "next COPY must not reuse rolled-back segment {seg}, got {}",
+        next_opened.segment
+    );
+    e.rollback_import_segments(TABLE, &[next_opened.segment]);
+    e.flush().await.unwrap();
+    e.execute(&format!("INSERT INTO {TABLE} VALUES (2);"))
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    assert_eq!(
+        count(&e, &format!("SELECT COUNT(*) FROM {TABLE};")).await,
+        2
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn prune_catalog_entries_for_ts_deletes_orphaned_frf_without_catalog_blk() {
+    const TABLE: &str = "claim_orphan_frf";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!("CREATE TABLE {TABLE} (id INT);"))
+        .await
+        .unwrap();
+    let qualified = e.qualified_table(TABLE);
+    let db_id = e.database_id_of(&qualified);
+    let table_id = e
+        .storage
+        .catalog
+        .get_table_by_name(&qualified)
+        .unwrap()
+        .unwrap()
+        .id;
+    let store = e.storage.catalog.store();
+    let blk_frf = format!("blk|{db_id}|{table_id}|4|0|fast_rough_filter");
+    let seg_frf = storage::catalog::catalog_format::catalog_segment_tag_key(
+        &db_id.to_string(),
+        &table_id.to_string(),
+        4,
+        "fast_rough_filter",
+    );
+    store.put(blk_frf.as_bytes(), b"stale-frf").unwrap();
+    store.put(seg_frf.as_bytes(), b"stale-seg-frf").unwrap();
+
+    e.prune_catalog_entries_for_ts(Some((db_id, table_id, 4)), |ts| ts == 999)
+        .unwrap();
+
+    assert!(store.get(blk_frf.as_bytes()).unwrap().is_none());
+    assert!(store.get(seg_frf.as_bytes()).unwrap().is_none());
+}
