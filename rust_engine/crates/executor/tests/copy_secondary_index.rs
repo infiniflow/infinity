@@ -20,6 +20,12 @@
 use executor::{Engine, QueryResult};
 use std::path::Path;
 
+async fn scratch_dir() -> tempfile::TempDir {
+    let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+    tokio::fs::create_dir_all(&scratch).await.unwrap();
+    tempfile::tempdir_in(scratch).unwrap()
+}
+
 async fn query_ids(engine: &Engine, sql: &str) -> Vec<i64> {
     let mut ids: Vec<i64> = engine
         .execute(sql)
@@ -124,8 +130,8 @@ async fn copy_preserves_other_segments_across_sequences_and_layouts() {
             Sequence::CopyThenInsert,
             Sequence::CopyInsertThenCopy,
         ] {
-            let dir = tempfile::tempdir().unwrap();
-            let csvs = tempfile::tempdir().unwrap();
+            let dir = scratch_dir().await;
+            let csvs = scratch_dir().await;
             let csv1 = write_int_csv(csvs.path(), "batch1.csv", 10, 50);
             let csv2 = write_int_csv(csvs.path(), "batch2.csv", 60, 50);
             let e = Engine::open_async(dir.path(), Default::default())
@@ -241,8 +247,8 @@ async fn copy_preserves_other_segments_across_column_types() {
     for low_card in [false, true] {
         let layout = if low_card { "low" } else { "default" };
         for tc in &cases {
-            let dir = tempfile::tempdir().unwrap();
-            let csvs = tempfile::tempdir().unwrap();
+            let dir = scratch_dir().await;
+            let csvs = scratch_dir().await;
             let csv_path = csvs.path().join(format!("{}.csv", tc.name));
             std::fs::write(&csv_path, tc.csv_body).unwrap();
             let e = Engine::open_async(dir.path(), Default::default())
@@ -299,8 +305,8 @@ async fn copy_preserves_other_segments_across_column_types() {
 async fn all_null_copy_keeps_existing_indexed_segments() {
     for low_card in [false, true] {
         let layout = if low_card { "low" } else { "default" };
-        let dir = tempfile::tempdir().unwrap();
-        let csvs = tempfile::tempdir().unwrap();
+        let dir = scratch_dir().await;
+        let csvs = scratch_dir().await;
         let first_csv = write_int_csv(csvs.path(), "first.csv", 10, 10);
         let null_jsonl = csvs.path().join("nulls.jsonl");
         std::fs::write(
@@ -325,10 +331,8 @@ async fn all_null_copy_keeps_existing_indexed_segments() {
         };
         e.execute(create_idx).await.unwrap();
 
-        // Segment 0: undumped INSERT rows in memory tail.
         e.execute(&int_insert_sql("idx_t", 0, 10)).await.unwrap();
         e.execute(&int_insert_sql("plain_t", 0, 10)).await.unwrap();
-        // Segment 1: dumped/imported chunk on disk.
         e.execute(&format!(
             "COPY idx_t FROM '{first_csv}' WITH (DELIMITER ',', FORMAT CSV);"
         ))
@@ -339,7 +343,6 @@ async fn all_null_copy_keeps_existing_indexed_segments() {
         ))
         .await
         .unwrap();
-        // Segment 2: all-NULL COPY produces no new chunk for segment 2.
         e.execute(&format!(
             "COPY idx_t FROM '{}' WITH (FORMAT JSONL);",
             null_jsonl.display()
@@ -357,6 +360,196 @@ async fn all_null_copy_keeps_existing_indexed_segments() {
             &e,
             &format!("all-NULL COPY [{layout}]"),
             &["v = 2", "v >= 3"],
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
+async fn low_card_copy_preserves_live_readers_when_existing_chunk_fails_to_reopen() {
+    let dir = scratch_dir().await;
+    let csvs = scratch_dir().await;
+    let csv1 = write_int_csv(csvs.path(), "batch1.csv", 0, 10);
+    let csv2 = write_int_csv(csvs.path(), "batch2.csv", 10, 10);
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE idx_t (id INT, v INT);")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX a ON idx_t (v) WITH (cardinality = 'low');")
+        .await
+        .unwrap();
+
+    e.execute(&format!(
+        "COPY idx_t FROM '{csv1}' WITH (DELIMITER ',', FORMAT CSV);"
+    ))
+    .await
+    .unwrap();
+    let files = e.index_files("idx_t", "a");
+    assert_eq!(files.len(), 1, "first COPY should write one low-card chunk");
+    let chunk_path = &files[0];
+    let hidden_path = chunk_path.with_extension("idx.hidden");
+    std::fs::rename(chunk_path, &hidden_path).unwrap();
+
+    assert_eq!(
+        query_ids(&e, "SELECT id FROM idx_t WHERE v = 2;").await,
+        vec![2, 7]
+    );
+
+    e.execute(&format!(
+        "COPY idx_t FROM '{csv2}' WITH (DELIMITER ',', FORMAT CSV);"
+    ))
+    .await
+    .unwrap();
+    std::fs::rename(&hidden_path, chunk_path).unwrap();
+
+    assert_eq!(
+        query_ids(&e, "SELECT id FROM idx_t WHERE v = 2;").await,
+        vec![2, 7, 12, 17]
+    );
+
+    e.flush().await.unwrap();
+    drop(e);
+    let reopened = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        query_ids(&reopened, "SELECT id FROM idx_t WHERE v = 2;").await,
+        vec![2, 7, 12, 17]
+    );
+}
+
+#[tokio::test]
+async fn low_card_copy_after_restart_keeps_chunk_count_on_dump() {
+    let dir = scratch_dir().await;
+    let csvs = scratch_dir().await;
+    let csv1 = write_int_csv(csvs.path(), "batch1.csv", 0, 50);
+    let csv2 = write_int_csv(csvs.path(), "batch2.csv", 50, 50);
+
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE idx_t (id INT, v INT);")
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE plain_t (id INT, v INT);")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX a ON idx_t (v) WITH (cardinality = 'low');")
+        .await
+        .unwrap();
+    copy_both(&e, &csv1).await;
+    assert_eq!(e.index_files("idx_t", "a").len(), 1);
+    e.flush().await.unwrap();
+    drop(e);
+
+    let reopened = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert!(
+        reopened
+            .secondary_index_state("idx_t", "v")
+            .unwrap()
+            .tail
+            .is_none(),
+        "reopen should map the low-card chunk instead of re-indexing into the tail"
+    );
+    let preds = ["v = 2", "v >= 3"];
+    assert_matches_plain(&reopened, "low-card after restart", &preds).await;
+
+    copy_both(&reopened, &csv2).await;
+    assert_matches_plain(&reopened, "low-card after second COPY", &preds).await;
+
+    reopened.dump_index("idx_t", "a").await.unwrap();
+    assert_eq!(
+        reopened.index_files("idx_t", "a").len(),
+        2,
+        "DUMP INDEX after restart + COPY should keep two chunks, not duplicate segment 0"
+    );
+    assert!(reopened
+        .secondary_index_state("idx_t", "v")
+        .unwrap()
+        .tail
+        .is_none());
+    assert_matches_plain(&reopened, "low-card after dump", &preds).await;
+
+    reopened.flush().await.unwrap();
+    drop(reopened);
+    let final_open = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_matches_plain(&final_open, "low-card after second restart", &preds).await;
+}
+
+#[tokio::test]
+async fn multiple_indexes_with_mixed_cardinalities_survive_copy_and_restart() {
+    for low_first in [false, true] {
+        let dir = scratch_dir().await;
+        let csvs = scratch_dir().await;
+        let write_signed_csv = |name: &str, start: i64| {
+            let path = csvs.path().join(name);
+            let body: String = (start..start + 20)
+                .map(|id| format!("{id},{}\n", (id % 5) - 2))
+                .collect();
+            std::fs::write(&path, body).unwrap();
+            path.display().to_string()
+        };
+        let csv1 = write_signed_csv("batch1.csv", 0);
+        let csv2 = write_signed_csv("batch2.csv", 20);
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE idx_t (id INT, v INT);")
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE plain_t (id INT, v INT);")
+            .await
+            .unwrap();
+        if low_first {
+            e.execute("CREATE INDEX idx_first ON idx_t (v) WITH (cardinality = 'low');")
+                .await
+                .unwrap();
+            e.execute("CREATE INDEX idx_second ON idx_t (v);")
+                .await
+                .unwrap();
+        } else {
+            e.execute("CREATE INDEX idx_first ON idx_t (v);")
+                .await
+                .unwrap();
+            e.execute("CREATE INDEX idx_second ON idx_t (v) WITH (cardinality = 'low');")
+                .await
+                .unwrap();
+        }
+
+        copy_both(&e, &csv1).await;
+        e.flush().await.unwrap();
+        drop(e);
+
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let preds = ["v = -1", "v >= 1"];
+        let order = if low_first { "low-first" } else { "high-first" };
+        assert_matches_plain(&reopened, &format!("{order} after restart"), &preds).await;
+
+        copy_both(&reopened, &csv2).await;
+        reopened.dump_index("idx_t", "idx_first").await.unwrap();
+        reopened.dump_index("idx_t", "idx_second").await.unwrap();
+        assert_eq!(reopened.index_files("idx_t", "idx_first").len(), 2);
+        assert_eq!(reopened.index_files("idx_t", "idx_second").len(), 2);
+        assert_matches_plain(&reopened, &format!("{order} after second COPY"), &preds).await;
+
+        reopened.flush().await.unwrap();
+        drop(reopened);
+        let final_open = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_matches_plain(
+            &final_open,
+            &format!("{order} after second restart"),
+            &preds,
         )
         .await;
     }

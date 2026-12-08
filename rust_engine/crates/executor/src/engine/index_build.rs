@@ -246,7 +246,7 @@ impl Engine {
             .or_else(|| meta.types.get(ci).cloned())
             .unwrap_or_default();
         let kind = secondary_key_kind(&ty);
-        let is_low = self.secondary_low_cardinality(&table, &im.column, &ty);
+        let is_low = index_is_low_cardinality(&im.options, &ty);
         let dir = self
             .blocks_root()
             .join(format!("db_{db_id}/tbl_{table_id}/idx_{}", im.id));
@@ -1241,10 +1241,6 @@ impl Engine {
                 .secondary
                 .declared_types
                 .insert(index_id, type_upper.clone());
-            // One segment's build only covers that segment: other segments'
-            // undumped rows live only in the memory tail, so keep the tail and
-            // drop only this segment's rows (which the chunk written below is
-            // about to cover).
             if let Some(seg) = only_segment {
                 let tail = entry
                     .secondary
@@ -1267,9 +1263,6 @@ impl Engine {
                 None
             }
         };
-        if let Some((tail, seg)) = prune_tail {
-            tail.retain_rows(|id| (id >> 32) as u32 != seg);
-        }
         // One row's indexed value: the cell itself, or `func(cell)` for a
         // functional index. A NULL has no key (`InsertInner` skips it).
         let evaluate = |row: &[Value]| -> Option<Value> {
@@ -1304,7 +1297,7 @@ impl Engine {
         // branch is what left `tinyint` chunks empty.
         let int_column = key_domain(&type_upper) == KeyDomain::Integer;
         let key_kind = secondary_key_kind(&type_upper);
-        let low_card = self.secondary_low_cardinality(table, column, &type_upper);
+        let low_card = self.secondary_low_cardinality(table, index_id, &type_upper);
         let spans: std::collections::BTreeMap<_, _> = self
             .segment_row_counts(table)
             .into_iter()
@@ -1363,13 +1356,6 @@ impl Engine {
             keyed = grouped.keys().copied().collect();
             let (written_readers, written_meta, written_registered, _) =
                 self.write_secondary_low_chunks(table, index_id, key_kind, grouped, &spans);
-            // Reload the catalog's full chunk list (mirroring
-            // `write_secondary_pgm_chunks`): a one-segment build writes only
-            // its own segment's chunk, so replacing `secondary.low` with that
-            // call's readers alone dropped every earlier segment's chunk.
-            // Preserve newly written readable chunks if catalog registration
-            // failed, and keep both existing and newly written coverage if the
-            // catalog reload itself fails.
             match self.load_secondary_low_chunks(table, index_id, key_kind) {
                 Some((mut readers, mut meta)) => {
                     for ((reader, m), registered) in written_readers
@@ -1491,6 +1477,9 @@ impl Engine {
                     tail.note_unindexed((segment << 32) + u64::from(last));
                 }
             }
+        }
+        if let Some((tail, seg)) = prune_tail {
+            tail.retain_rows(|id| (id >> 32) as u32 != seg || id >= base);
         }
         // The tail registered before the scan is deliberately left alone: it
         // holds every row the write hook saw while the chunks above were being
@@ -3342,7 +3331,6 @@ impl Engine {
             else {
                 continue;
             };
-            let column = im.column.clone();
             // The key type is what the writer recorded beside the tail
             // (`declared_types`), and a functional index records the function's
             // return type there (`IndexSecondaryFunctional::GetFuncReturnType`):
@@ -3375,7 +3363,7 @@ impl Engine {
                     }
                 }
             };
-            let low_card = self.secondary_low_cardinality(&im.table, &column, &ty);
+            let low_card = index_is_low_cardinality(&im.options, &ty);
             let tail_kind = secondary_key_kind(&ty);
             // Frozen tails an earlier attempt could not finish come first: a
             // failed segment keeps its tail in `sealing` (readable, but not
@@ -3939,7 +3927,7 @@ impl Engine {
     pub(crate) fn secondary_low_cardinality(
         &self,
         table: &str,
-        column: &str,
+        index_id: u64,
         declared: &str,
     ) -> bool {
         let declared = declared.trim().to_ascii_uppercase();
@@ -3950,12 +3938,8 @@ impl Engine {
             .catalog
             .indexes_of_table(table)
             .ok()
-            .and_then(|list| list.into_iter().find(|im| im.column == column))
-            .is_some_and(|im| {
-                im.options.iter().any(|(key, value)| {
-                    key.eq_ignore_ascii_case("CARDINALITY") && value.eq_ignore_ascii_case("low")
-                })
-            })
+            .and_then(|list| list.into_iter().find(|im| im.id == index_id))
+            .is_some_and(|im| index_is_low_cardinality(&im.options, &declared))
     }
 
     /// Writes one low-cardinality chunk per segment and returns the readers with
@@ -3968,7 +3952,7 @@ impl Engine {
     /// Returns the readers and the `(base row id, data row count)` of every chunk
     /// it wrote, the `ChunkIndexMetaInfo` the reference records per chunk.
     ///
-    /// The third element says whether **every** segment produced a readable
+    /// The fourth element says whether **every** segment produced a readable
     /// chunk. A caller that retires a frozen tail must check it: a segment that
     /// failed has no chunk to cover its rows, so dropping the tail would make
     /// them unreadable and unretryable.
@@ -4227,7 +4211,7 @@ impl Engine {
         };
         let spans = self.recovery_prefixes(&index, &meta, false)?;
         let declared = self.secondary_declared_type(table, index_id, column);
-        if self.secondary_low_cardinality(table, column, &declared) {
+        if self.secondary_low_cardinality(table, index_id, &declared) {
             return self.merge_low_card_chunks(table, index_id, &declared, &spans);
         }
         use storage::secondary_segment::{write_secondary_segment_typed, SecondarySegmentReader};
@@ -4565,9 +4549,9 @@ impl Engine {
     }
 
     /// Loads every live low-cardinality chunk the catalog lists for
-    /// `(table, index_id)` (`GetChunkIDs1`). Returns `None` if the table or
-    /// catalog chunk read fails, so callers do not replace existing readers
-    /// with an empty list on error.
+    /// `(table, index_id)` (`GetChunkIDs1`). Returns `None` if the table,
+    /// catalog chunk read, or any chunk open fails, so callers do not replace
+    /// existing readers with an empty or partial list on error.
     fn load_secondary_low_chunks(
         &self,
         table: &str,
@@ -4593,18 +4577,17 @@ impl Engine {
         for (segment, chunks) in layers {
             for (chunk_id, info) in chunks {
                 let path = root.join(format!("seg_{segment}/chunk_{chunk_id}.idx"));
-                if let Ok(reader) = LowCardReader::open_with_kind(&path, kind) {
-                    readers.push((u64::from(segment) << 32, Arc::new(reader)));
-                    meta.push((info.base_row_id, info.row_count as usize));
-                }
+                let reader = LowCardReader::open_with_kind(&path, kind).ok()?;
+                readers.push((u64::from(segment) << 32, Arc::new(reader)));
+                meta.push((info.base_row_id, info.row_count as usize));
             }
         }
         Some((readers, meta))
     }
 
     /// Re-reads a low-cardinality column's chunks into the registry, from the
-    /// catalog's chunk list (`GetChunkIDs1`), keeping existing readers if the
-    /// catalog read fails.
+    /// catalog's chunk list (`GetChunkIDs1`), keeping existing readers if
+    /// reloading fails.
     fn reload_secondary_low_chunks(&self, table: &str, index_id: u64, kind: KeyKind) {
         let Some((readers, meta)) = self.load_secondary_low_chunks(table, index_id, kind) else {
             return;
@@ -5681,11 +5664,7 @@ impl Engine {
             // A BOOL or JSON column is always built low-cardinality
             // (`NewSecondaryIndexInMem`), whatever the statement asked for, so
             // the reported text has to say what was built - not merely what the
-            // options list contains. The check is by **this** index's name: a
-            // column may carry two secondary indexes with different
-            // cardinalities, and `secondary_low_cardinality` resolves a column
-            // to the first one, which is what the builder needs but not what
-            // `SHOW INDEX` asks about.
+            // options list contains. The check is by **this** index's record.
             other_parameters: {
                 let base = other_params_of(&im.index_type, &im.options, || {
                     let column_type = meta
@@ -6943,4 +6922,13 @@ impl Drop for DumpSlotGuard<'_> {
             .unwrap()
             .remove(&self.key);
     }
+}
+
+fn index_is_low_cardinality(options: &[(String, String)], declared: &str) -> bool {
+    let declared = declared.trim().to_ascii_uppercase();
+    declared.starts_with("BOOL")
+        || declared.starts_with("JSON")
+        || options.iter().any(|(key, value)| {
+            key.eq_ignore_ascii_case("CARDINALITY") && value.eq_ignore_ascii_case("low")
+        })
 }
