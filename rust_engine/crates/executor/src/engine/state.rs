@@ -7221,6 +7221,12 @@ pub struct Engine {
     /// same block (`storage/block/block_lock`). A dump holds every gate, in key
     /// order, so it sees whole batches.
     pub(crate) batch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// One lock per table for compactions and `RENAME TABLE`: serializes a
+    /// compaction across its segment claim, history wait, read and commit (and
+    /// keeps a rename from moving the table entry out from under an active
+    /// claim), without holding `batch_locks` while waiting for earlier writes
+    /// to finish their bottom halves.
+    pub(crate) compact_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// One gate per table: a transaction's bottom half (rows → index entries →
     /// block mirror) runs under its table's gate, so two transactions of the
     /// same table do their bottom work one after the other while transactions

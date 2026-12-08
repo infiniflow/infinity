@@ -3524,8 +3524,28 @@ impl Engine {
     /// (`ix_08: 238 rows after restart, expected 325`).
     pub fn recover_block_floors(&self) -> Result<std::collections::HashMap<String, u64>> {
         let mut floors = std::collections::HashMap::new();
+        for (table, floor) in self.recover_segment_block_floors()? {
+            let newest = floor.segments.values().copied().max().unwrap_or(0);
+            floors.insert(table, newest);
+        }
+        Ok(floors)
+    }
+
+    /// The same rebuild, reported **per table and per segment**: each live
+    /// segment's newest on-disk timestamp plus the table's deprecated segment
+    /// set.
+    ///
+    /// A compaction writes its merged segment directly at `compact_ts` while a
+    /// concurrent `INSERT` into a higher segment can commit at an earlier
+    /// `insert_ts < compact_ts` and live only in the WAL before a crash. Using
+    /// a single per-table maximum hid that `INSERT` behind `compact_ts` on
+    /// reopen and dropped its rows.
+    pub fn recover_segment_block_floors(
+        &self,
+    ) -> Result<std::collections::HashMap<String, txn::TableBlockFloor>> {
+        let mut floors = std::collections::HashMap::new();
         for meta in self.storage.catalog.list_tables()? {
-            let floor = self.restore_blocks(&meta.name)?;
+            let floor = self.restore_blocks_segments(&meta.name)?;
             // The replay names a table the way the WAL does (`default_db.t`), so
             // the key has to be that form even when the catalog lists a bare one.
             floors.insert(self.qualified_table(&meta.name), floor);
@@ -3545,16 +3565,33 @@ impl Engine {
     /// bytes, and it is why `appends:`/`append_ts:`/`deletes:` do not have to be
     /// persisted anywhere the reference would not have them.
     pub(crate) fn restore_blocks(&self, table: &str) -> Result<u64> {
+        let floor = self.restore_blocks_segments(table)?;
+        Ok(floor.segments.values().copied().max().unwrap_or(0))
+    }
+
+    pub(crate) fn restore_blocks_segments(&self, table: &str) -> Result<txn::TableBlockFloor> {
         let table = self.qualified_table(table);
         let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
-            return Ok(0);
+            return Ok(txn::TableBlockFloor::default());
         };
+        let db_id = self.database_id_of(&table);
+        let dropped_segments: std::collections::HashSet<u32> = self
+            .storage
+            .catalog
+            .dropped_segments(&db_id.to_string(), &meta.id.to_string())
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
         let root = self.blocks_root();
         // A column the block format cannot express has no file, so this table
         // has nothing to restore. The types themselves are not needed: every
         // fact below comes from the blocks' `version` files.
         if meta.types.iter().any(|t| column_type_of(t).is_none()) {
-            return Ok(0);
+            return Ok(txn::TableBlockFloor {
+                segments: Default::default(),
+                dropped_segments,
+                default_floor: 0,
+            });
         }
         let blocks: Vec<BlockId> = self.visible_block_ids(&table);
         let _writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
@@ -3565,8 +3602,8 @@ impl Engine {
         let mut delete_ts: Vec<u64> = Vec::new();
         let mut segment_rows: std::collections::BTreeMap<u32, u64> = Default::default();
         let mut segment_first_ts: std::collections::BTreeMap<u32, u64> = Default::default();
+        let mut segment_newest: std::collections::HashMap<u32, u64> = Default::default();
         let mut total = 0u64;
-        let mut newest = 0u64;
         for id in &blocks {
             let Ok(block) = self.block_map(&table, &root, *id) else {
                 continue;
@@ -3583,6 +3620,7 @@ impl Engine {
                 .map(|c| c.cumulative_row_count.max(0) as usize)
                 .unwrap_or(0);
             let mut seen = 0u64;
+            let seg_floor = segment_newest.entry(id.segment_id).or_default();
             for create in version.created.iter() {
                 let cumulative = create.cumulative_row_count.max(0) as u64;
                 let added = cumulative.saturating_sub(seen);
@@ -3591,7 +3629,7 @@ impl Engine {
                 appends.push(total);
                 append_ts.push(create.create_ts);
                 appends_copy.push(0);
-                newest = newest.max(create.create_ts);
+                *seg_floor = (*seg_floor).max(create.create_ts);
                 segment_first_ts
                     .entry(id.segment_id)
                     .or_insert(create.create_ts);
@@ -3609,14 +3647,18 @@ impl Engine {
                 }
                 deletes.push((base + slot) as u64);
                 delete_ts.push(ts);
-                newest = newest.max(ts);
+                *seg_floor = (*seg_floor).max(ts);
             }
         }
         // The journals are not written anywhere: they are derived from the same
         // files on demand (`Engine::ensure_journals`), which is why the port
         // needs no second KV. `segment_rows`/`segment_first_ts` only feed that
         // derivation now.
-        Ok(newest)
+        Ok(txn::TableBlockFloor {
+            segments: segment_newest,
+            dropped_segments,
+            default_floor: 0,
+        })
     }
 
     /// Applies the row commands a WAL replay found above the blocks' own floor:
@@ -3645,6 +3687,10 @@ impl Engine {
         let mut on_disk_by_table: std::collections::HashMap<
             String,
             std::collections::HashSet<usize>,
+        > = Default::default();
+        let mut dropped_by_table: std::collections::HashMap<
+            String,
+            std::collections::HashSet<u32>,
         > = Default::default();
         // The schema each table went through, read once per table from the
         // catalog (see `Catalog::column_timeline`).
@@ -3685,6 +3731,15 @@ impl Engine {
                     .map(|(seq, _)| seq)
                     .collect()
             });
+            let dropped = dropped_by_table.entry(table.clone()).or_insert_with(|| {
+                let db_id = self.database_id_of(&table);
+                self.storage
+                    .catalog
+                    .dropped_segments(&db_id.to_string(), &meta.id.to_string())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect()
+            });
             // The cells are attributed to the ids the frame was written with,
             // **not** reordered onto the current schema: a cell whose column
             // was dropped since still belongs to that column, and a checkpoint
@@ -3715,7 +3770,7 @@ impl Engine {
             let mut attributed: Vec<(usize, std::collections::BTreeMap<u64, Value>)> =
                 Vec::with_capacity(append.rows.len());
             for (seq, text) in &append.rows {
-                if on_disk.contains(&(*seq as usize)) {
+                if dropped.contains(&((*seq >> 32) as u32)) || on_disk.contains(&(*seq as usize)) {
                     continue;
                 }
                 let cells = common::row_text::split(text);
@@ -3735,6 +3790,9 @@ impl Engine {
                     }
                 }
                 attributed.push((*seq as usize, placed));
+            }
+            if attributed.is_empty() {
+                continue;
             }
             // One `create` per append transaction, stamped with its commit ts.
             let record = self.note_append(&table, attributed.len(), false, None);
@@ -3759,11 +3817,30 @@ impl Engine {
             let table = self.qualified_table(&delete.table);
             // A tombstone for an id the table no longer has (see the append
             // loop) cannot mark a row of the table that exists now.
-            match self.storage.catalog.get_table_by_name(&table) {
-                Ok(Some(meta)) if delete.table_id == u64::MAX || delete.table_id == meta.id => {}
-                _ => continue,
+            let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+                continue;
+            };
+            if delete.table_id != u64::MAX && delete.table_id != meta.id {
+                continue;
             }
-            let ids: Vec<usize> = delete.row_ids.iter().map(|id| *id as usize).collect();
+            let dropped = dropped_by_table.entry(table.clone()).or_insert_with(|| {
+                let db_id = self.database_id_of(&table);
+                self.storage
+                    .catalog
+                    .dropped_segments(&db_id.to_string(), &meta.id.to_string())
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect()
+            });
+            let ids: Vec<usize> = delete
+                .row_ids
+                .iter()
+                .filter(|id| !dropped.contains(&((*id >> 32) as u32)))
+                .map(|id| *id as usize)
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
             self.note_deleted_ids(&table, &ids);
             self.settle_delete_ts(&table, ids.len(), delete.commit_ts);
             if !rows.contains_key(&table) {

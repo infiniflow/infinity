@@ -179,12 +179,15 @@ pub struct Txn {
 }
 
 impl Txn {
-    /// The highest commit ts whose WAL record had been appended when this
-    /// transaction began. The conflict check counts every commit at or below
-    /// it as history, whether or not its bottom half has published it yet.
-    pub fn last_appended_commit_ts(&self) -> TxnTimeStamp {
-        self.last_appended_commit_ts
+    /// The read timestamp that sees every commit the conflict check counts as
+    /// this transaction's history: one past the last commit appended before it
+    /// began, never below `begin_ts`. Every commit at or below it is published
+    /// once [`TxnManager::begin_after_history`] returns.
+    pub fn history_read_ts(&self) -> TxnTimeStamp {
+        self.begin_ts
+            .max(self.last_appended_commit_ts.saturating_add(1))
     }
+
     pub fn put(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.writes.push((key.into(), value.into()));
     }
@@ -592,6 +595,34 @@ impl TxnManager {
 
     pub fn begin(&self) -> Txn {
         self.begin_with_text("")
+    }
+
+    /// [`Self::begin`] for a statement that reads rows and then writes by the
+    /// ids it read (`DELETE`, `UPDATE`, a compaction): returns once every
+    /// commit the conflict check counts as this transaction's history is
+    /// visible, so a read at [`Txn::history_read_ts`] sees all of it.
+    ///
+    /// The conflict check skips every commit whose WAL record was appended
+    /// before the begin (`last_appended_commit_ts`), published or not. Read
+    /// below such a commit, the statement saw rows that commit had already
+    /// deleted or moved, and nothing failed it: a `DELETE` marked ids a
+    /// compaction had retired, an `UPDATE` re-added rows it had rewritten, and
+    /// a compaction copied rows a `DELETE` had removed. A commit appended after
+    /// the begin is concurrent, and the conflict rules judge it.
+    pub async fn begin_after_history(&self) -> Txn {
+        let txn = self.begin();
+        self.wait_visible(txn.last_appended_commit_ts).await;
+        txn
+    }
+
+    /// Runs `f` between two commits, holding `commit_lock`: a commit's
+    /// `before_wal` callback, its WAL append and its catalog batch all run
+    /// either before `f` starts or after it returns.
+    ///
+    /// `f` must not wait on anything a commit holds: every commit waits for it.
+    pub async fn between_commits<R>(&self, f: impl AsyncFnOnce() -> R) -> R {
+        let _commit = self.commit_lock.lock().await;
+        f().await
     }
 
     /// Takes the id the reference's `BeginTxnShared` takes for one statement.
@@ -1469,12 +1500,36 @@ impl TxnManager {
         appends: &mut Vec<ReplayedAppend>,
         deletes: &mut Vec<ReplayedDelete>,
     ) -> Result<usize> {
-        let table_floor = |table: &str| -> TxnTimeStamp {
-            block_floors
-                .get(table)
-                .copied()
-                .unwrap_or_else(|| block_floors.get("").copied().unwrap_or(0))
-        };
+        let segment_floors: std::collections::HashMap<String, TableBlockFloor> = block_floors
+            .iter()
+            .map(|(table, floor)| (table.clone(), TableBlockFloor::scalar(*floor)))
+            .collect();
+        self.recover_into_segment_floors(checkpoint_ts, &segment_floors, appends, deletes)
+            .await
+    }
+
+    /// [`Self::recover_into`] with a per-segment floor for every table.
+    ///
+    /// A compaction writes its merged segment directly at `compact_ts` while a
+    /// concurrent `INSERT` into a higher segment may have committed earlier
+    /// (`insert_ts < compact_ts`) and only reached the WAL before a crash.
+    /// Checking each command against its own segment's on-disk floor (defaulting
+    /// to `0` for segments not yet on disk, and skipping deprecated source
+    /// segments) replays that `INSERT` instead of skipping it behind the merged
+    /// segment's timestamp.
+    pub async fn recover_into_segment_floors(
+        &self,
+        checkpoint_ts: TxnTimeStamp,
+        block_floors: &std::collections::HashMap<String, TableBlockFloor>,
+        appends: &mut Vec<ReplayedAppend>,
+        deletes: &mut Vec<ReplayedDelete>,
+    ) -> Result<usize> {
+        let fallback = block_floors.get("").cloned().unwrap_or_default();
+        let table_floor =
+            |table: &str| -> &TableBlockFloor { block_floors.get(table).unwrap_or(&fallback) };
+        let all_scalar = block_floors
+            .values()
+            .all(|f| f.segments.is_empty() && f.dropped_segments.is_empty());
         let mut applied = 0;
         // A sealed segment's name carries the timestamp it was sealed at, and
         // every record inside it is at or below that, so a segment both floors
@@ -1494,9 +1549,15 @@ impl TxnManager {
         // that held them was sealed with a ts the frame covers, and their blocks
         // were never written (`test_insert_checkpoint`: one 8192-row batch lost
         // on the restart after each checkpoint).
-        // The *lowest* table floor, so a segment is only skipped when every
-        // table's files really do cover its records.
-        let floor = checkpoint_ts.min(block_floors.values().copied().min().unwrap_or(0));
+        // The *lowest* conservative table floor, so a segment is only skipped
+        // when every table's files really do cover its records.
+        let floor = checkpoint_ts.min(
+            block_floors
+                .values()
+                .map(TableBlockFloor::sealed_segment_floor)
+                .min()
+                .unwrap_or(0),
+        );
         let covered: std::collections::HashSet<std::path::PathBuf> =
             sealed_segments(&self.wal_path)?
                 .into_iter()
@@ -1512,11 +1573,12 @@ impl TxnManager {
                 let Some(entry) = iter.next() else {
                     break; // torn / corrupt tail
                 };
-                // Per record: the row commands name their table, so the block
-                // floor is looked up there. The entry-level skip below only
-                // takes the cheap way out when *no* table can still need it.
+                // Per record: the row commands name their table and segments,
+                // so per-segment floors are checked inside the loop below. The
+                // entry-level skip only runs when every table uses a scalar
+                // floor (or no segment can still need this commit).
                 let for_kv = entry.commit_ts > checkpoint_ts;
-                let for_any_blocks = entry.commit_ts > floor;
+                let for_any_blocks = !all_scalar || entry.commit_ts > floor;
                 if !for_kv && !for_any_blocks {
                     continue;
                 }
@@ -1532,13 +1594,31 @@ impl TxnManager {
                             ..
                         } => {
                             // Rows live in the block, never in a `row:` key.
-                            if entry.commit_ts > table_floor(&join_table(db_name, table_name)) {
-                                appends.push(ReplayedAppend {
-                                    table: join_table(db_name, table_name),
-                                    table_id: table_id.parse().unwrap_or(u64::MAX),
-                                    commit_ts: entry.commit_ts,
-                                    rows: append_rows(db_name, table_name, row_ranges, block)?,
-                                });
+                            let table = join_table(db_name, table_name);
+                            let tf = table_floor(&table);
+                            let needs = if row_ranges.is_empty() {
+                                entry.commit_ts > tf.default_floor
+                            } else {
+                                row_ranges.iter().any(|(start, _)| {
+                                    tf.needs_segment(start.segment_id, entry.commit_ts)
+                                })
+                            };
+                            if needs {
+                                let rows: Vec<(u64, String)> =
+                                    append_rows(db_name, table_name, row_ranges, block)?
+                                        .into_iter()
+                                        .filter(|(seq, _)| {
+                                            tf.needs_segment((*seq >> 32) as u32, entry.commit_ts)
+                                        })
+                                        .collect();
+                                if !rows.is_empty() {
+                                    appends.push(ReplayedAppend {
+                                        table,
+                                        table_id: table_id.parse().unwrap_or(u64::MAX),
+                                        commit_ts: entry.commit_ts,
+                                        rows,
+                                    });
+                                }
                             }
                         }
                         WalCmd::Delete {
@@ -1550,12 +1630,19 @@ impl TxnManager {
                         } => {
                             // The tombstone is the block's `version`; the KV
                             // keeps no `del:` key.
-                            if entry.commit_ts > table_floor(&join_table(db_name, table_name)) {
+                            let table = join_table(db_name, table_name);
+                            let tf = table_floor(&table);
+                            let filtered: Vec<u64> = row_ids
+                                .iter()
+                                .filter(|id| tf.needs_segment(id.segment_id, entry.commit_ts))
+                                .map(|id| id.to_u64())
+                                .collect();
+                            if !filtered.is_empty() {
                                 deletes.push(ReplayedDelete {
-                                    table: join_table(db_name, table_name),
+                                    table,
                                     table_id: table_id.parse().unwrap_or(u64::MAX),
                                     commit_ts: entry.commit_ts,
-                                    row_ids: row_ids.iter().map(|id| id.to_u64()).collect(),
+                                    row_ids: filtered,
                                 });
                             }
                         }
@@ -2331,6 +2418,83 @@ fn build_append(
         table_id,
         row_ranges,
         block,
+    }
+}
+
+/// Per-table block-file floor derived from on-disk block `version` files and
+/// the catalog's dropped-segment set.
+///
+/// Each live segment carries its own newest timestamp (`segments[seg_id]`)
+/// because a compaction writes its merged segment at `compact_ts` while a
+/// concurrent `INSERT` in a higher segment may have committed earlier
+/// (`insert_ts < compact_ts`) and only reached the WAL before a crash. Folding
+/// a table's segments into a single scalar `max` raised the floor to
+/// `compact_ts` and skipped that `INSERT`'s `WalCmd::Append` on recovery.
+#[derive(Debug, Clone, Default)]
+pub struct TableBlockFloor {
+    /// Newest create/delete timestamp on disk for each live segment id.
+    pub segments: std::collections::HashMap<u32, TxnTimeStamp>,
+    /// Segment ids already deprecated in the catalog (retired by compaction).
+    pub dropped_segments: std::collections::HashSet<u32>,
+    /// Fallback scalar floor used when a caller has no per-segment breakdown
+    /// (e.g. [`TxnManager::recover_into`] tests) or for empty-segment commands.
+    pub default_floor: TxnTimeStamp,
+}
+
+impl TableBlockFloor {
+    pub fn scalar(floor: TxnTimeStamp) -> Self {
+        Self {
+            segments: Default::default(),
+            dropped_segments: Default::default(),
+            default_floor: floor,
+        }
+    }
+
+    /// Whether a WAL row command at `commit_ts` touching `segment` still needs
+    /// to be replayed into the table's append/delete buffers.
+    ///
+    /// If `segment` is not in `segments` (and not in `dropped_segments`), two
+    /// distinct cases exist:
+    /// - a higher segment `id > segment` is already on disk (written by a
+    ///   compaction, import, or checkpoint): every unretired segment below `id`
+    ///   was already flushed up to `id`'s timestamp, or was retired and had its
+    ///   `drop|seg|` marker reclaimed by `CLEANUP`; using the highest on-disk
+    ///   timestamp among segments `> segment` prevents `CLEANUP` from
+    ///   resurrecting retired `INSERT` rows on restart;
+    /// - no higher segment is on disk: `segment` is a newer uncheckpointed
+    ///   segment (such as an `INSERT` committed concurrently with a compaction
+    ///   at `insert_ts < compact_ts`), so it falls back to `default_floor`
+    ///   (`0`) and replays.
+    pub fn needs_segment(&self, segment: u32, commit_ts: TxnTimeStamp) -> bool {
+        if self.dropped_segments.contains(&segment) {
+            return false;
+        }
+        let seg_floor = self.segments.get(&segment).copied().unwrap_or_else(|| {
+            self.segments
+                .iter()
+                .filter(|(&id, _)| id > segment)
+                .map(|(_, &ts)| ts)
+                .max()
+                .unwrap_or(self.default_floor)
+        });
+        commit_ts > seg_floor
+    }
+
+    /// Conservative lower bound below which no segment of this table can still
+    /// need WAL replay (used for skipping whole sealed WAL segments).
+    ///
+    /// When a compaction retired source segments (`!dropped_segments.is_empty()`),
+    /// an earlier concurrent `INSERT` (`insert_ts < compact_ts`) may live in a
+    /// higher segment with no block on disk yet, so a sealed WAL segment must
+    /// not be skipped based solely on the merged segment's `compact_ts`.
+    pub fn sealed_segment_floor(&self) -> TxnTimeStamp {
+        if self.segments.is_empty() {
+            self.default_floor
+        } else if !self.dropped_segments.is_empty() {
+            0
+        } else {
+            self.segments.values().copied().min().unwrap_or(0)
+        }
     }
 }
 

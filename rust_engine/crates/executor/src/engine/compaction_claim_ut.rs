@@ -110,8 +110,15 @@ fn insert_sql(table: &str, title: &str) -> String {
 /// A compaction parked right after its claim, until the test lets it go (or
 /// fails it there).
 struct Parked {
-    reached: Arc<tokio::sync::Notify>,
+    table: &'static str,
+    at_claim: Arc<tokio::sync::Notify>,
     release: Arc<tokio::sync::Notify>,
+}
+
+impl Drop for Parked {
+    fn drop(&mut self) {
+        crate::engine::statements::set_compaction_park_hook(self.table, None);
+    }
 }
 
 impl Parked {
@@ -139,7 +146,27 @@ impl Parked {
                 }))
             })),
         );
-        Self { reached, release }
+        Self {
+            table,
+            at_claim: reached,
+            release,
+        }
+    }
+
+    /// Waits until the compaction is parked at its claim.
+    async fn reached(&self) {
+        bounded("the compaction's claim", self.at_claim.notified()).await;
+    }
+}
+
+/// Waits for `signal`, and fails the test if it never comes: a test whose
+/// compaction never got where it parks proves nothing.
+async fn bounded(what: &str, signal: impl std::future::Future<Output = ()>) {
+    if tokio::time::timeout(std::time::Duration::from_secs(20), signal)
+        .await
+        .is_err()
+    {
+        panic!("never reached: {what}");
     }
 }
 
@@ -163,16 +190,18 @@ async fn wait_for_rows(e: &Engine, table: &str, rows: u64) {
     );
 }
 
-/// Waits until a transaction commits after `before` (the manager's count of
-/// commits): the count moves once the commit's WAL record is appended.
-async fn wait_committed(e: &Engine, before: u64) {
+/// Waits until `reached` holds: a statement spawned while something is parked
+/// got as far as the test needs. The manager's counts say how far: the
+/// committed count moves once a commit's WAL record is appended, the active
+/// count once a transaction begins.
+async fn wait_for(e: &Engine, what: &str, reached: impl Fn(&Engine) -> bool) {
     for _ in 0..2000 {
-        if e.txn.total_committed_txn_count() > before {
+        if reached(e) {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    panic!("no commit after the {before} before it");
+    panic!("never reached: {what}");
 }
 
 /// Copies a directory the engine still has open: what a crash at this point
@@ -227,7 +256,7 @@ async fn writes_that_commit_inside_a_compaction_keep_every_row() {
         let e = Arc::clone(&e);
         tokio::spawn(async move { e.compact_table("claim_ins").await })
     };
-    parked.reached.notified().await;
+    parked.reached().await;
     let committed = e.txn.total_committed_txn_count();
     let inserting = {
         let e = Arc::clone(&e);
@@ -240,7 +269,10 @@ async fn writes_that_commit_inside_a_compaction_keep_every_row() {
     // The `INSERT` allocates its ids inside its commit, before the WAL record
     // is appended: both have happened before the copy below.
     wait_for_rows(&e, "claim_ins", 5 * ROWS as u64).await;
-    wait_committed(&e, committed).await;
+    wait_for(&e, "the INSERT's commit", |e| {
+        e.txn.total_committed_txn_count() > committed
+    })
+    .await;
     let copying = {
         let e = Arc::clone(&e);
         let sql = copy_sql(files.path(), "claim_ins", "copied");
@@ -390,7 +422,7 @@ async fn a_compaction_that_stops_after_its_claim_releases_it() {
         let e = Arc::clone(&e);
         tokio::spawn(async move { e.compact_table("claim_fail").await })
     };
-    parked.reached.notified().await;
+    parked.reached().await;
     let inserting = {
         let e = Arc::clone(&e);
         tokio::spawn(async move {
@@ -418,7 +450,7 @@ async fn a_compaction_that_stops_after_its_claim_releases_it() {
         let e = Arc::clone(&e);
         tokio::spawn(async move { e.compact_table("claim_fail").await })
     };
-    parked.reached.notified().await;
+    parked.reached().await;
     compacting.abort();
     assert!(compacting.await.unwrap_err().is_cancelled());
     crate::engine::statements::set_compaction_park_hook("claim_fail", None);
@@ -445,7 +477,7 @@ async fn a_compaction_that_stops_after_its_claim_releases_it() {
         let e = Arc::clone(&e);
         tokio::spawn(async move { e.compact_table("claim_fail").await })
     };
-    parked.reached.notified().await;
+    parked.reached().await;
     let inserting = {
         let e = Arc::clone(&e);
         tokio::spawn(async move {
@@ -606,7 +638,14 @@ async fn concurrent_writes_and_compactions_keep_the_count() {
 /// A compaction of one table parked at several named points, each once: the
 /// test waits until a point is reached, does its work there, and releases it.
 struct Stops {
+    table: &'static str,
     points: Vec<StopPoint>,
+}
+
+impl Drop for Stops {
+    fn drop(&mut self) {
+        crate::engine::statements::set_compaction_park_hook(self.table, None);
+    }
 }
 
 type StopPoint = (
@@ -644,7 +683,7 @@ impl Stops {
                 }))
             })),
         );
-        Self { points }
+        Self { table, points }
     }
 
     fn point(&self, at: &str) -> &StopPoint {
@@ -652,7 +691,7 @@ impl Stops {
     }
 
     async fn reached(&self, at: &str) {
-        self.point(at).1.notified().await;
+        bounded(at, self.point(at).1.notified()).await;
     }
 
     fn release(&self, at: &str) {
@@ -682,13 +721,17 @@ async fn rows_by_title(e: &Engine, table: &str, titles: &[&str]) -> (usize, Vec<
 /// compaction goes on. Returns the compaction's result, the statement's, and
 /// whether the statement had committed when the copy was taken.
 ///
-/// Which side of its WAL append the statement is on at the copy follows from
-/// where the compaction is parked, so the copy waits for that side instead of
-/// guessing it from a poll. While the compaction reads (`claimed`, `read`) it
-/// holds the table's gates, which these statements take only after their
-/// commit, if at all: the statement commits, and the copy waits for it. Inside
-/// its commit (`blocks`) it holds the commit turn every commit needs: the
-/// statement cannot commit until the compaction goes on.
+/// How far the statement gets before the copy follows from where the
+/// compaction is parked, so the copy waits for that point instead of guessing
+/// it from a poll. While the compaction reads (`claimed`, `read`) it holds the
+/// table's gates, which these statements take only after their commit, if at
+/// all: the statement commits, and the copy waits for it. From the
+/// compaction's commit on, the statement cannot commit until the compaction
+/// goes on - inside the commit (`blocks`) the compaction holds the commit turn
+/// every commit needs, and once its record is in the WAL (`committed`) the
+/// statement waits for it to be published - so the copy waits for the
+/// statement to begin: that fixes which side of the compaction's WAL record
+/// the statement began on.
 async fn change_inside_compaction(
     e: &Arc<Engine>,
     table: &'static str,
@@ -702,15 +745,25 @@ async fn change_inside_compaction(
         tokio::spawn(async move { e.compact_table(table).await })
     };
     stops.reached(at).await;
-    let before = e.txn.total_committed_txn_count();
+    let (before, active) = (e.txn.total_committed_txn_count(), e.txn.active_txn_count());
     let case = format!("{stmt} at {at}");
     let changing = {
         let e = Arc::clone(e);
         tokio::spawn(async move { e.execute(&stmt).await.map(|_| ()) })
     };
-    let in_copy = at != "blocks";
+    let in_copy = matches!(at, "claimed" | "read");
     if in_copy {
-        wait_committed(e, before).await;
+        wait_for(e, "the statement's commit", |e| {
+            e.txn.total_committed_txn_count() > before
+        })
+        .await;
+    } else {
+        // Or its commit: a statement that does not wait for the compaction
+        // commits at once, and the assert below says so.
+        wait_for(e, "the statement's begin", |e| {
+            e.txn.active_txn_count() > active || e.txn.total_committed_txn_count() > before
+        })
+        .await;
     }
     crash_copy(dir, crashed);
     assert_eq!(
@@ -729,12 +782,13 @@ async fn change_inside_compaction(
 /// sources, or while it commits, never lose their effect, and both statements
 /// return `Ok`: one that commits during the read fails that pass of the
 /// compaction (`Compact` against `Update`/`Delete`/`AddColumn`), which
-/// `compact_table` reads again, and one that starts during the commit applies
-/// to the merged rows. Checked running, after a restart, and in a copy of the
-/// directory taken while both were in flight, before the compaction's commit.
+/// `compact_table` reads again, and one that starts during the commit, or
+/// after it but before it is published, applies to the merged rows. Checked
+/// running, after a restart, and in a copy of the directory taken while both
+/// were in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn changes_to_the_sources_during_a_compaction_keep_their_effect() {
-    let cases: [(&str, &str, &str); 8] = [
+    let cases: [(&str, &str, &str); 10] = [
         (
             "claimed",
             "UPDATE {t} SET body = 'updated' WHERE title = 'source2';",
@@ -772,6 +826,20 @@ async fn changes_to_the_sources_during_a_compaction_keep_their_effect() {
             "blocks",
             "ALTER TABLE {t} ADD COLUMN (extra VARCHAR DEFAULT 'filled');",
             "alter",
+        ),
+        // Started once the compaction's record is in the WAL, before it is
+        // published: the compaction is history to the statement, which has to
+        // read the merged rows. It read below the compaction and wrote by the
+        // ids the merge had retired: the rows stayed.
+        (
+            "committed",
+            "UPDATE {t} SET body = 'updated' WHERE title = 'source2';",
+            "update",
+        ),
+        (
+            "committed",
+            "DELETE FROM {t} WHERE title = 'source1';",
+            "delete",
         ),
     ];
     let mut wrong = Vec::new();
@@ -925,7 +993,10 @@ async fn a_client_compaction_returns_ok_around_a_concurrent_change() {
         };
         stops.reached("claimed").await;
         let before = e.txn.total_committed_txn_count();
+        let compact_lock = e.compact_lock(TABLE);
+        let holders = Arc::strong_count(&compact_lock);
         let sql = sql.replace("{t}", TABLE);
+        let compaction = sql.is_empty();
         let changing = {
             let e = Arc::clone(&e);
             tokio::spawn(async move {
@@ -936,12 +1007,17 @@ async fn a_client_compaction_returns_ok_around_a_concurrent_change() {
                 }
             })
         };
-        for _ in 0..200 {
-            if e.txn.total_committed_txn_count() > before || changing.is_finished() {
-                break;
+        // A change commits while the compaction reads; another compaction
+        // waits for the table's compaction lock.
+        wait_for(&e, kind, |e| {
+            if compaction {
+                Arc::strong_count(&compact_lock) > holders
+            } else {
+                e.txn.total_committed_txn_count() > before
             }
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-        }
+        })
+        .await;
+        drop(compact_lock);
         stops.release("claimed");
         let compacted = compacting.await.unwrap();
         let changed = changing.await.unwrap();
@@ -1037,19 +1113,19 @@ async fn a_client_compaction_returns_ok_around_another_compaction_or_an_optimize
         };
         stops.reached(at).await;
         let rival = if kind == "compaction" {
-            // Begun while the first one is inside its commit: its sources are
-            // gone from the layout, its log entry is not written yet.
-            let active = e.txn.active_txn_count();
+            // Picked while the first one is inside its commit: its sources are
+            // gone from the layout, and it queues on the table's compaction lock.
+            let compact_lock = e.compact_lock(TABLE);
+            let holders = Arc::strong_count(&compact_lock);
             let second = {
                 let e = Arc::clone(&e);
                 tokio::spawn(async move { e.compact_table(TABLE).await })
             };
-            for _ in 0..200 {
-                if e.txn.active_txn_count() > active || second.is_finished() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            }
+            wait_for(&e, "the second compaction at the lock", |_| {
+                Arc::strong_count(&compact_lock) > holders
+            })
+            .await;
+            drop(compact_lock);
             Some(second)
         } else {
             // As `optimize_index_chunks` commits it: at a reserved ts, which
@@ -1213,7 +1289,9 @@ async fn a_restored_table_keeps_its_rows_through_a_compaction_and_an_insert() {
 /// Two `DELETE`s whose WAL records were appended before a compaction began,
 /// and whose bottom halves - where the tombstones go - still wait: the first
 /// on the table's bottom gate, held here, the second behind it in the table's
-/// queue. The conflict rules count both as history, so the compaction reads
+/// queue. Both begin before either commits (a `DELETE` that begins after
+/// another one's record is in the WAL waits for it to be published): they
+/// queue behind a compaction of another table held inside its commit. The conflict rules count both as history, so the compaction reads
 /// only once they are published. It used to go straight to the gates and read
 /// between the two bottom halves: the second `DELETE`'s rows were merged, its
 /// tombstones hit the retired ids, and the rows came back. A pass after a
@@ -1240,40 +1318,88 @@ async fn a_compaction_reads_after_the_deletes_before_it_are_published() {
             .await
             .unwrap();
     }
+    const OTHER: &str = "claim_history_other";
+    e.execute(&format!(
+        "CREATE TABLE {OTHER} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    for k in 0..4 {
+        e.execute(&copy_sql(files.path(), OTHER, &format!("source{k}")))
+            .await
+            .unwrap();
+    }
+    let stops = Stops::install(OTHER, &["blocks"]);
+    let other = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move { e.compact_table(OTHER).await })
+    };
+    stops.reached("blocks").await;
     let gate = e.bottom_gate(TABLE);
     let held = gate.lock().await;
+    let (before, active) = (e.txn.total_committed_txn_count(), e.txn.active_txn_count());
     let mut deleting = Vec::new();
     for title in ["source0", "source1"] {
-        let before = e.txn.total_committed_txn_count();
         let e2 = Arc::clone(&e);
         deleting.push(tokio::spawn(async move {
             e2.execute(&format!("DELETE FROM {TABLE} WHERE title = '{title}';"))
                 .await
                 .map(|_| ())
         }));
-        wait_committed(&e, before).await;
     }
+    wait_for(&e, "both deletes' begin", |e| {
+        e.txn.active_txn_count() >= active + 2
+    })
+    .await;
+    stops.release("blocks");
+    other.await.unwrap().expect("the other table's compaction");
+    crate::engine::statements::set_compaction_park_hook(OTHER, None);
+    wait_for(&e, "both deletes' commit", |e| {
+        e.txn.total_committed_txn_count() >= before + 3
+    })
+    .await;
+    // Both deletes are committed and neither is published: their bottom
+    // halves wait for the gate this test holds.
+    let deleted = e.txn.wal_appended_ts();
+    assert!(
+        e.txn.current_ts() < deleted,
+        "the deletes are published already"
+    );
+    // What a reader sees once the pass has begun and waited for its history.
+    let seen = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    {
+        let (e, seen) = (Arc::clone(&e), Arc::clone(&seen));
+        crate::engine::statements::set_compaction_park_hook(
+            TABLE,
+            Some(Box::new(move |at: &str| {
+                if at == "begun" {
+                    seen.store(e.txn.current_ts(), std::sync::atomic::Ordering::SeqCst);
+                }
+                None
+            })),
+        );
+    }
+    let active = e.txn.active_txn_count();
     let compacting = {
         let e = Arc::clone(&e);
         tokio::spawn(async move { e.compact_table(TABLE).await })
     };
-    // Without the wait for that history, the compaction takes the batch gate
-    // at once and queues on the bottom gate ahead of the second bottom half;
-    // with it, it takes neither until both are published, which needs the
-    // gate given back.
-    let batch = e.batch_gate(TABLE);
-    for _ in 0..200 {
-        if batch.try_lock().is_err() {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    // The pass begins with both deletes in its history and unpublished.
+    wait_for(&e, "the compaction's begin", |e| {
+        e.txn.active_txn_count() > active
+    })
+    .await;
     drop(held);
     compacting.await.unwrap().expect("the compaction");
+    crate::engine::statements::set_compaction_park_hook(TABLE, None);
     for task in deleting {
         task.await.unwrap().expect("the delete");
     }
+    let seen = seen.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        seen >= deleted,
+        "the pass went on at ts {seen}, before the deletes it counts as history (ts {deleted}) were published"
+    );
     let titles = ["source0", "source1", "source2", "source3"];
     let want = (2 * ROWS, vec![0, 0, ROWS, ROWS]);
     assert_eq!(rows_by_title(&e, TABLE, &titles).await, want, "running");
@@ -1322,21 +1448,27 @@ async fn a_compaction_never_merges_another_ones_claim() {
         let e = Arc::clone(&e);
         tokio::spawn(async move { e.compact_segments(TABLE, &[0, 1, 2]).await })
     };
-    parked.reached.notified().await;
-    let active = e.txn.active_txn_count();
+    parked.reached().await;
+    // The claim is listed, with no row, and no pick takes it: three written
+    // segments are one short of a pick.
+    let layout = e.segment_row_counts(TABLE);
+    assert!(layout.contains(&(3, 0)), "the claim is listed: {layout:?}");
+    assert_eq!(
+        e.compaction_candidates(TABLE),
+        Vec::<u32>::new(),
+        "picked from {layout:?}"
+    );
+    // So a compaction that picks now has nothing to wait for.
     let second = {
         let e = Arc::clone(&e);
         tokio::spawn(async move { e.compact_table(TABLE).await })
     };
-    for _ in 0..400 {
-        if e.txn.active_txn_count() > active || second.is_finished() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    let second = tokio::time::timeout(std::time::Duration::from_secs(20), second)
+        .await
+        .expect("the second compaction waited for the first");
+    second.unwrap().expect("the second compaction");
     parked.release.notify_one();
     assert!(first.await.unwrap().is_err(), "the first compaction fails");
-    second.await.unwrap().expect("the second compaction");
     crate::engine::statements::set_compaction_park_hook(TABLE, None);
     let want = (3 * ROWS, vec![ROWS; 3]);
     assert_eq!(rows_by_title(&e, TABLE, &titles).await, want, "running");
@@ -1381,18 +1513,18 @@ async fn the_periodic_task_counts_only_a_pass_that_merged() {
         let e = Arc::clone(&e);
         tokio::spawn(async move { e.compact_table(TABLE).await })
     };
-    parked.reached.notified().await;
-    let active = e.txn.active_txn_count();
+    parked.reached().await;
+    let compact_lock = e.compact_lock(TABLE);
+    let holders = Arc::strong_count(&compact_lock);
     let periodic = {
         let e = Arc::clone(&e);
         tokio::spawn(async move { e.notify_compact().await })
     };
-    for _ in 0..400 {
-        if e.txn.active_txn_count() > active || periodic.is_finished() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    wait_for(&e, "the periodic pass at the lock", |_| {
+        Arc::strong_count(&compact_lock) > holders
+    })
+    .await;
+    drop(compact_lock);
     let committed = e.txn.total_committed_txn_count();
     parked.release.notify_one();
     client.await.unwrap().expect("the client's compaction");
@@ -1442,13 +1574,14 @@ async fn a_compaction_dropped_while_it_claims_leaves_no_segment() {
         }))
         .await
         .unwrap();
-    while e.allocator_jobs.load(std::sync::atomic::Ordering::SeqCst) == started {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    wait_for(&e, "the allocator's hold", |e| {
+        e.allocator_jobs.load(std::sync::atomic::Ordering::SeqCst) != started
+    })
+    .await;
     let parked = Parked::install(TABLE, false);
     let at_claim = Arc::new(std::sync::atomic::AtomicBool::new(false));
     {
-        let (reached, at_claim) = (Arc::clone(&parked.reached), Arc::clone(&at_claim));
+        let (reached, at_claim) = (Arc::clone(&parked.at_claim), Arc::clone(&at_claim));
         tokio::spawn(async move {
             reached.notified().await;
             at_claim.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -1460,17 +1593,27 @@ async fn a_compaction_dropped_while_it_claims_leaves_no_segment() {
     };
     // Dropped either right after its claim, or while the claim waits in the
     // queue.
-    while !at_claim.load(std::sync::atomic::Ordering::SeqCst) && allocator.jobs.capacity() == idle {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    wait_for(&e, "the claim, or a claim queued", |_| {
+        at_claim.load(std::sync::atomic::Ordering::SeqCst) || allocator.jobs.capacity() != idle
+    })
+    .await;
     compacting.abort();
     assert!(compacting.await.unwrap_err().is_cancelled());
     unblock.send(()).unwrap();
-    while allocator.jobs.capacity() < idle {
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
-    // The last job has been taken off the queue; let it finish.
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    // The queue runs its jobs in order: once a job sent now has run, every
+    // job sent before it has finished.
+    let (ran, marker) = tokio::sync::oneshot::channel::<()>();
+    allocator
+        .jobs
+        .send(Box::new(move |_| {
+            let _ = ran.send(());
+        }))
+        .await
+        .unwrap();
+    bounded("the allocator's queue", async {
+        marker.await.unwrap();
+    })
+    .await;
     crate::engine::statements::set_compaction_park_hook(TABLE, None);
     let layout = e.segment_row_counts(TABLE);
     assert!(
@@ -1509,18 +1652,18 @@ async fn a_merge_of_every_segment_picks_again_after_another_compaction() {
         let e = Arc::clone(&e);
         tokio::spawn(async move { e.compact_segments(TABLE, &[0, 1, 2, 3]).await })
     };
-    parked.reached.notified().await;
-    let active = e.txn.active_txn_count();
+    parked.reached().await;
+    let compact_lock = e.compact_lock(TABLE);
+    let holders = Arc::strong_count(&compact_lock);
     let all = {
         let e = Arc::clone(&e);
         tokio::spawn(async move { e.compact_all_segments(TABLE).await })
     };
-    for _ in 0..400 {
-        if e.txn.active_txn_count() > active || all.is_finished() {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+    wait_for(&e, "the merge of every segment at the lock", |_| {
+        Arc::strong_count(&compact_lock) > holders
+    })
+    .await;
+    drop(compact_lock);
     parked.release.notify_one();
     assert!(first.await.unwrap().expect("the first compaction"));
     all.await.unwrap().expect("the merge of every segment");
@@ -1537,14 +1680,452 @@ async fn a_merge_of_every_segment_picks_again_after_another_compaction() {
     );
 }
 
-/// A merge of every segment ignores an empty segment and merges the rest. A
-/// compaction whose table was renamed while it held its claim fails, and its
-/// claim is left listed under the new name; the merge used to pick that
-/// empty segment, find it held no row, and merge nothing - on every call.
+/// A `RENAME` waits for a compaction of the table that holds its claim, and
+/// the renamed table keeps no empty segment. The compaction lets its claim go
+/// by the name it began with: renamed under it, it failed, its claim stayed
+/// listed under the new name, and a merge of every segment picked that empty
+/// segment, found no row in it, and merged nothing - on every call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn a_merge_of_every_segment_skips_an_empty_one() {
+async fn a_rename_waits_for_a_compaction_that_holds_its_claim() {
     const TABLE: &str = "claim_renamed";
     const RENAMED: &str = "claim_renamed_to";
+    for fail in [false, true] {
+        let dir = tempdir().unwrap();
+        let files = tempdir().unwrap();
+        let e = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute(&format!(
+            "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+        ))
+        .await
+        .unwrap();
+        let titles = ["source0", "source1", "source2", "source3"];
+        for title in titles {
+            e.execute(&copy_sql(files.path(), TABLE, title))
+                .await
+                .unwrap();
+        }
+        let parked = Parked::install(TABLE, fail);
+        let compacting = {
+            let e = Arc::clone(&e);
+            tokio::spawn(async move { e.compact_table(TABLE).await })
+        };
+        parked.reached().await;
+        // Every holder of the table's compaction lock holds a handle to it: the
+        // map's, the compaction's and this one, so one more is the `RENAME`
+        // waiting for it.
+        let gate = e.compact_lock(TABLE);
+        let holders = Arc::strong_count(&gate);
+        let renaming = {
+            let e = Arc::clone(&e);
+            tokio::spawn(async move {
+                e.execute(&format!("ALTER TABLE {TABLE} RENAME TO {RENAMED};"))
+                    .await
+                    .map(|_| ())
+            })
+        };
+        wait_for(&e, "the rename at the table's compaction lock", |_| {
+            Arc::strong_count(&gate) > holders || renaming.is_finished()
+        })
+        .await;
+        drop(gate);
+        parked.release.notify_one();
+        let compacted = compacting.await.unwrap();
+        assert_eq!(
+            compacted.is_err(),
+            fail,
+            "fail={fail}: unexpected compaction result {compacted:?}"
+        );
+        renaming.await.unwrap().expect("the rename");
+        drop(parked);
+        let layout = e.segment_row_counts(RENAMED);
+        assert!(
+            layout.iter().all(|(_, rows)| *rows > 0),
+            "fail={fail}: an empty segment on the renamed table: {layout:?}"
+        );
+        e.compact_all_segments(RENAMED).await.unwrap();
+        let written: Vec<(u32, u64)> = e
+            .segment_row_counts(RENAMED)
+            .into_iter()
+            .filter(|(_, rows)| *rows > 0)
+            .collect();
+        assert_eq!(
+            written.iter().map(|(_, rows)| *rows).collect::<Vec<_>>(),
+            vec![4 * ROWS as u64],
+            "fail={fail}: one merged segment: {written:?}"
+        );
+        assert_eq!(
+            rows_by_title(&e, RENAMED, &titles).await,
+            (4 * ROWS, vec![ROWS; 4]),
+            "fail={fail}"
+        );
+    }
+}
+
+/// An append that reserved rows below a compaction's claim and has not
+/// published them yet - its bottom half waits for the table's batch gate
+/// while the compaction claims the merged segment - is drained by
+/// `begin_after_history` before the pass reads its sources, so the merge
+/// keeps every row on the first pass. In the unsealed segment as a source of
+/// a merge of every segment, retiring without draining dropped those rows even
+/// after a clean restart. In the unsealed segment below the merged one, the
+/// table's blocks, written as a committed prefix, stopped at those rows: the
+/// merged segment never reached the files, and a crash lost every merged row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_append_still_publishing_below_the_claim_keeps_every_row() {
+    const TABLE: &str = "claim_publishing";
+    let mut wrong = Vec::new();
+    for (case, every_segment, copies) in [
+        ("below the merged segment", false, 4),
+        ("in a source", true, 3),
+    ] {
+        let dir = tempdir().unwrap();
+        let files = tempdir().unwrap();
+        let crashed = tempdir().unwrap();
+        let e = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute(&format!(
+            "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+        ))
+        .await
+        .unwrap();
+        let mut titles: Vec<String> = (0..copies).map(|k| format!("source{k}")).collect();
+        for title in &titles {
+            e.execute(&copy_sql(files.path(), TABLE, title))
+                .await
+                .unwrap();
+        }
+        // The segment an `INSERT` appends to: unsealed, so a pick of
+        // `compaction_candidates` leaves it out and a merge of every segment
+        // takes it.
+        e.execute(&format!("INSERT INTO {TABLE} VALUES ('early', 'one row');"))
+            .await
+            .unwrap();
+        let stops = Stops::install(TABLE, &["pre_claim"]);
+        let compacting = {
+            let e = Arc::clone(&e);
+            tokio::spawn(async move {
+                if every_segment {
+                    e.compact_all_segments(TABLE).await
+                } else {
+                    e.compact_table(TABLE).await
+                }
+            })
+        };
+        stops.reached("pre_claim").await;
+        let before = e.txn.total_committed_txn_count();
+        let inserting = {
+            let e = Arc::clone(&e);
+            tokio::spawn(async move { e.execute(&insert_sql(TABLE, "late")).await.map(|_| ()) })
+        };
+        // Committed, its rows reserved in the unsealed segment below the
+        // claim, and NOT yet published: its bottom half waits for the batch
+        // gate held during Phase 1.
+        wait_for(&e, "the insert's commit", |e| {
+            e.txn.total_committed_txn_count() > before
+        })
+        .await;
+        let reserved = e.append_totals(TABLE).last().copied().unwrap_or(0);
+        let published = e.committed_rows(TABLE, u64::MAX) as u64;
+        if published >= reserved {
+            wrong.push(format!(
+                "{case}: expected unpublished append before claim (published={published}, reserved={reserved})"
+            ));
+        }
+        stops.release("pre_claim");
+        let compacted = compacting.await.unwrap();
+        let inserted = inserting.await.unwrap();
+        crate::engine::statements::set_compaction_park_hook(TABLE, None);
+        if compacted.is_err() || inserted.is_err() {
+            wrong.push(format!(
+                "{case}: compaction {compacted:?}, insert {inserted:?}"
+            ));
+        }
+        titles.extend(["early".to_string(), "late".to_string()]);
+        let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
+        let mut per_title = vec![ROWS; copies];
+        per_title.extend([1, ROWS]);
+        let want = (copies * ROWS + 1 + ROWS, per_title);
+        let rows = rows_by_title(&e, TABLE, &titles).await;
+        if rows != want {
+            wrong.push(format!("{case}: running: {rows:?}"));
+        }
+        crash_copy(dir.path(), crashed.path());
+        let reopened = Engine::open_async(crashed.path(), Default::default())
+            .await
+            .unwrap();
+        let rows = rows_by_title(&reopened, TABLE, &titles).await;
+        if rows != want {
+            wrong.push(format!("{case}: crash copy: {rows:?}"));
+        }
+        drop(reopened);
+        e.flush().await.unwrap();
+        let e = Arc::try_unwrap(e).ok().expect("one engine handle");
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let rows = rows_by_title(&e, TABLE, &titles).await;
+        if rows != want {
+            wrong.push(format!("{case}: after a restart: {rows:?}"));
+        }
+    }
+    // Also pin the defensive safety check: an uncommitted direct reservation
+    // (`EngineTxn::append` / `reserve_rows`) below the claim fails the pass
+    // instead of retiring an unsealed segment without its rows.
+    {
+        let dir = tempdir().unwrap();
+        let files = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(&format!(
+            "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+        ))
+        .await
+        .unwrap();
+        for k in 0..3 {
+            e.execute(&copy_sql(files.path(), TABLE, &format!("source{k}")))
+                .await
+                .unwrap();
+        }
+        e.execute(&format!("INSERT INTO {TABLE} VALUES ('early', 'one row');"))
+            .await
+            .unwrap();
+        let _uncommitted = e.reserve_rows(TABLE, 5, false).await.unwrap();
+        let merged = e.compact_segments(TABLE, &[0, 1, 2, 3]).await;
+        if !matches!(merged, Err(Error::TxnConflict(_))) {
+            wrong.push(format!(
+                "uncommitted direct reservation below claim: expected TxnConflict, got {merged:?}"
+            ));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A checkpoint whose bound falls between an `INSERT` that committed after a
+/// compaction's claim (`insert_ts`) and the compaction's own commit
+/// (`compact_ts > insert_ts`) still writes the `INSERT`'s segment. Rebased,
+/// `append_ts` is `[compact_ts, insert_ts]` (non-monotonic): stopping at the
+/// first `stamp > bound` returned `0`, so the checkpoint skipped the `INSERT`
+/// while advancing the replay floor past `insert_ts` and losing its rows on a
+/// crash.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_checkpoint_writes_an_insert_rebased_after_a_newer_compaction() {
+    const TABLE: &str = "claim_rebased_cp";
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let crashed = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    let sources = ["source0", "source1", "source2", "source3"];
+    for title in sources {
+        e.execute(&copy_sql(files.path(), TABLE, title))
+            .await
+            .unwrap();
+    }
+    let stops = Stops::install(TABLE, &["claimed"]);
+    let compacting = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move { e.compact_table(TABLE).await })
+    };
+    stops.reached("claimed").await;
+    // Commit an INSERT after the claim (segment 5 > claim 4), while compaction
+    // still holds `batch_gate`: its `insert_ts` will be smaller than the
+    // compaction's `compact_ts`.
+    let before = e.txn.total_committed_txn_count();
+    let inserting = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move {
+            e.execute(&insert_sql(TABLE, "after_claim"))
+                .await
+                .map(|_| ())
+        })
+    };
+    wait_for(&e, "the insert's commit", |e| {
+        e.txn.total_committed_txn_count() > before
+    })
+    .await;
+    let insert_ts = e.txn.wal_appended_ts();
+    // Hold an unpublished commit between `insert_ts` and `compact_ts` so
+    // `checkpoint_ts()` (`current_ts()`) stops at `insert_ts` once the insert
+    // finishes its bottom half, even after the compaction commits at a higher
+    // timestamp.
+    let turn = e.txn.reserve_commit_ts();
+    let blocker_ts = turn.ts();
+    let blocker_txn = e.txn.begin();
+    let blocker_ts = e
+        .txn
+        .commit_at_deferred(blocker_txn, blocker_ts)
+        .await
+        .unwrap();
+    drop(turn);
+    let blocker_guard = BottomGuard::new(&e.txn, blocker_ts);
+    // Commit a second INSERT into segment 5 between `blocker_ts` and
+    // `compact_ts` (`insert_ts < blocker_ts < insert2_ts < compact_ts`):
+    // - before checkpoint, neither insert has a block on disk while segment 4
+    //   is on disk at `compact_ts`;
+    // - after checkpoint at `bound_ts = insert_ts`, segment 4 is on disk at
+    //   `compact_ts`, segment 5 is on disk at `insert_ts` (covering
+    //   `after_claim` only), and `after_bound` (`insert2_ts < compact_ts`)
+    //   lives only in the WAL.
+    let before2 = e.txn.total_committed_txn_count();
+    let inserting2 = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move {
+            e.execute(&insert_sql(TABLE, "after_bound"))
+                .await
+                .map(|_| ())
+        })
+    };
+    wait_for(&e, "second insert commit", |e| {
+        e.txn.total_committed_txn_count() > before2
+    })
+    .await;
+    let insert2_ts = e.txn.wal_appended_ts();
+    stops.release("claimed");
+    // Compaction's `compact_table` finishes cleanly; `inserting` completes its
+    // bottom half and returns (its `wait_visible(insert_ts)` is satisfied);
+    // `inserting2` finishes its bottom half into `pending_rows` and waits on
+    // `wait_visible(insert2_ts)` until `blocker_guard` drops.
+    compacting.await.unwrap().expect("the compaction");
+    inserting.await.unwrap().expect("the insert");
+    wait_for(&e, "second insert buffered", |e| {
+        e.committed_rows(TABLE, u64::MAX) >= 6 * ROWS
+    })
+    .await;
+    drop(stops);
+    let ts = e.append_ts(TABLE);
+    assert_eq!(
+        ts.len(),
+        3,
+        "merged segment then two concurrent inserts: {ts:?}"
+    );
+    assert!(
+        ts[0] > insert2_ts && insert2_ts > blocker_ts && ts[1] == insert_ts && ts[2] == insert2_ts,
+        "expected [compact_ts > insert2_ts > blocker_ts > insert_ts], got {ts:?} \
+         (insert_ts={insert_ts}, blocker_ts={blocker_ts}, insert2_ts={insert2_ts})"
+    );
+    assert_eq!(
+        e.checkpoint_ts(),
+        insert_ts,
+        "checkpoint bound must sit at insert_ts (< insert2_ts < compact_ts)"
+    );
+    assert_eq!(
+        e.committed_rows(TABLE, insert_ts),
+        5 * ROWS,
+        "committed_rows must cover the rebased insert at insert_ts without the newer insert2_ts"
+    );
+    let titles6 = [
+        "source0",
+        "source1",
+        "source2",
+        "source3",
+        "after_claim",
+        "after_bound",
+    ];
+    let want6 = (6 * ROWS, vec![ROWS; 6]);
+    // Crash BEFORE checkpoint: segment 4 is on disk at compact_ts, while
+    // segment 5 (`after_claim` at insert_ts, `after_bound` at insert2_ts)
+    // lives only in the WAL. A scalar table floor (= compact_ts) skipped both
+    // WAL appends and permanently lost all 198 acknowledged rows.
+    let pre_cp_crashed = tempdir().unwrap();
+    crash_copy(dir.path(), pre_cp_crashed.path());
+    {
+        let reopened = Engine::open_async(pre_cp_crashed.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows_by_title(&reopened, TABLE, &titles6).await,
+            want6,
+            "crash copy BEFORE checkpoint (insert_ts < insert2_ts < compact_ts on disk)"
+        );
+    }
+    // Bounded checkpoint at `insert_ts`: writes segment 4 (`compact_ts`) and
+    // segment 5 (`insert_ts`, `after_claim` only), leaving `after_bound`
+    // (`insert2_ts < compact_ts`) in the WAL only.
+    e.checkpoint().await.unwrap();
+    crash_copy(dir.path(), crashed.path());
+    drop(blocker_guard);
+    inserting2.await.unwrap().expect("the second insert");
+    let reopened = Engine::open_async(crashed.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_title(&reopened, TABLE, &titles6).await,
+        want6,
+        "crash copy after bounded checkpoint at insert_ts (must keep after_claim and replay after_bound)"
+    );
+    drop(reopened);
+    e.flush().await.unwrap();
+    let e = Arc::try_unwrap(e).ok().expect("one engine handle");
+    drop(e);
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_title(&e, TABLE, &titles6).await,
+        want6,
+        "after a clean restart"
+    );
+}
+
+/// Cleaning up a compacted segment removes its `drop|seg|` catalog marker
+/// while the original `INSERT`'s `WalCmd::Append` still sits in the active
+/// `wal.log`. On restart, per-segment recovery must derive a missing lower
+/// segment's floor from the merged higher segment on disk rather than `0`, so
+/// the retired `INSERT` rows are never resurrected alongside the merged copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cleanup_after_compaction_does_not_resurrect_retired_rows_on_restart() {
+    const TABLE: &str = "claim_cleanup_restart";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    e.execute(&insert_sql(TABLE, "source0")).await.unwrap();
+    e.compact_all_segments(TABLE).await.unwrap();
+    e.flush().await.unwrap();
+    e.cleanup().await.unwrap();
+    e.flush().await.unwrap();
+    drop(e);
+
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        snapshot(&e, TABLE, &["source0"]).await,
+        (ROWS, vec![ROWS], vec![(1, ROWS as u64)]),
+        "retired segment 0 rows must not be resurrected after CLEANUP + restart"
+    );
+}
+
+/// A merge of every segment whose passes all find a segment they picked
+/// merged by another compaction reports a retryable conflict: the segments it
+/// was asked to merge are not one segment. It returned `Ok`, and its caller
+/// could not tell. Here every pass meets another merge of the table, run after
+/// the pass has begun and before it takes the table's gate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_merge_of_every_segment_that_every_pass_finds_merged_reports_a_conflict() {
+    const TABLE: &str = "claim_overtaken";
     let dir = tempdir().unwrap();
     let files = tempdir().unwrap();
     let e = Arc::new(
@@ -1563,31 +2144,41 @@ async fn a_merge_of_every_segment_skips_an_empty_one() {
             .await
             .unwrap();
     }
-    let parked = Parked::install(TABLE, false);
-    let compacting = {
-        let e = Arc::clone(&e);
-        tokio::spawn(async move { e.compact_table(TABLE).await })
-    };
-    parked.reached.notified().await;
-    e.execute(&format!("ALTER TABLE {TABLE} RENAME TO {RENAMED};"))
-        .await
-        .unwrap();
-    parked.release.notify_one();
-    let _ = compacting.await.unwrap();
+    let inside = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let others = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    {
+        let (e, inside, others) = (Arc::clone(&e), Arc::clone(&inside), Arc::clone(&others));
+        crate::engine::statements::set_compaction_park_hook(
+            TABLE,
+            Some(Box::new(move |at: &str| {
+                // The other merge passes the same point; it runs straight on.
+                if at != "picked" || inside.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                    return None;
+                }
+                let (e, inside, others) =
+                    (Arc::clone(&e), Arc::clone(&inside), Arc::clone(&others));
+                Some(Box::pin(async move {
+                    let merged = e.compact_all_segments(TABLE).await;
+                    others.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    inside.store(false, std::sync::atomic::Ordering::SeqCst);
+                    merged
+                }))
+            })),
+        );
+    }
+    let merged = e.compact_all_segments(TABLE).await;
     crate::engine::statements::set_compaction_park_hook(TABLE, None);
-    e.compact_all_segments(RENAMED).await.unwrap();
-    let written: Vec<(u32, u64)> = e
-        .segment_row_counts(RENAMED)
-        .into_iter()
-        .filter(|(_, rows)| *rows > 0)
-        .collect();
-    assert_eq!(
-        written.iter().map(|(_, rows)| *rows).collect::<Vec<_>>(),
-        vec![4 * ROWS as u64],
-        "one merged segment: {written:?}"
+    assert!(
+        matches!(merged, Err(Error::TxnConflict(_))),
+        "the merge of every segment: {merged:?}"
     );
     assert_eq!(
-        rows_by_title(&e, RENAMED, &titles).await,
+        others.load(std::sync::atomic::Ordering::SeqCst),
+        Engine::COMPACT_ATTEMPTS,
+        "one other merge per pass"
+    );
+    assert_eq!(
+        rows_by_title(&e, TABLE, &titles).await,
         (4 * ROWS, vec![ROWS; 4])
     );
 }

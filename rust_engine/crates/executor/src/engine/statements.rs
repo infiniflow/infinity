@@ -919,6 +919,7 @@ impl Engine {
             self_weak: Mutex::new(std::sync::Weak::new()),
             spann_builds_inflight: Mutex::new(std::collections::HashSet::new()),
             batch_locks: Mutex::new(HashMap::new()),
+            compact_locks: Mutex::new(HashMap::new()),
             bottom_gates: Mutex::new(HashMap::new()),
             bottom_queues: Mutex::new(BottomQueues::default()),
             allocator: Mutex::new(None),
@@ -989,13 +990,13 @@ impl Engine {
         // checkpoint raised it above another table's rows that were still only
         // in the append buffer, and the replay then skipped their tail
         // (`ix_08: 238 rows after restart, expected 325`).
-        let floors = engine.recover_block_floors()?;
+        let floors = engine.recover_segment_block_floors()?;
         mark("recover_blocks");
         // Two floors, because the two halves of a commit reach the disk in
         // sequence: the KV batch is written first, the block in `CommitBottom`
         // after. A record above `applied` (the newest checkpoint frame) still
-        // has KV work to do; a record above its table's floor still has to reach
-        // a block.
+        // has KV work to do; a record above its segment's floor still has to
+        // reach a block.
         let mut restored_rows = 0usize;
         let mut restored_deletes = 0usize;
         if wal_enabled {
@@ -1003,7 +1004,7 @@ impl Engine {
             let mut replayed_deletes = Vec::new();
             engine
                 .txn
-                .recover_into_floors(
+                .recover_into_segment_floors(
                     applied,
                     &floors,
                     &mut replayed_appends,
@@ -1872,6 +1873,24 @@ impl Engine {
         Arc::clone(gates.entry(key).or_default())
     }
 
+    /// The per-table compaction lock (see [`Self::compact_locks`]).
+    ///
+    /// **Lock order.** `compact_lock` sits above both `ddl_lock` and the write
+    /// gates:
+    /// - `compact_segments`: `compact_lock` → `batch_gate` → `bottom_gate` →
+    ///   `WriteTurn` → `commit_lock`.
+    /// - `RENAME TABLE`: `compact_lock` → `batch_gate` (dropped) → `ddl_lock`
+    ///   → `WriteTurn` → `commit_lock`.
+    ///
+    /// Writers (`INSERT`, `COPY`, `DELETE`, `UPDATE`) and other DDL never take
+    /// `compact_lock`, so holding it across `begin_after_history` cannot block
+    /// any commit's bottom half.
+    pub(crate) fn compact_lock(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = self.table_key(table);
+        let mut locks = self.compact_locks.lock().unwrap();
+        Arc::clone(locks.entry(key).or_default())
+    }
+
     /// The live-row count, using the incremental counter when available.
     pub(crate) fn live_row_count(&self, table: &str) -> Result<usize> {
         let key = self.table_key(table);
@@ -2335,26 +2354,41 @@ impl Engine {
 
     /// How many rows the append log says were committed at or before `bound`.
     ///
-    /// The records are cumulative and in row-id order, so the committed ones are
-    /// a prefix of the table's ids - which is what lets a checkpoint write a
-    /// block without a hole. A record with no timestamp yet belongs to a
-    /// transaction that has not finished (`reserve_rows` without the ts, settled
-    /// by its bottom half), and the count stops there.
+    /// The records are cumulative and in row-id order, so a checkpoint writes
+    /// a dense prefix of the table's ids with no hole. A record with no
+    /// timestamp yet belongs to a transaction that has not finished
+    /// (`reserve_rows` without the ts, settled by its bottom half), and the
+    /// scan stops there.
+    ///
+    /// Timestamps are **not** strictly monotonic once a compaction rebases a
+    /// concurrent `INSERT`: the merged segment sits below the `INSERT`'s
+    /// segment (in segment-id order) with a newer `compact_ts > insert_ts`.
+    /// Breaking on the first `stamp > bound` would skip the older `INSERT`
+    /// after it, letting a checkpoint at `bound = insert_ts` advance the
+    /// replay floor past that `INSERT` without writing its block. Every entry
+    /// before `0` is already committed and settled (the compaction wrote its
+    /// merged segment's blocks inside its commit), so the prefix extends
+    /// through the last entry whose timestamp is at or before `bound`.
     pub(crate) fn committed_rows(&self, table: &str, bound: u64) -> usize {
         let totals = self.append_totals(table);
         let ts = self.append_ts(table);
         let mut prev = 0u64;
-        let mut rows = 0usize;
+        let mut prefix = 0usize;
+        let mut covered = 0usize;
         for (i, total) in totals.iter().enumerate() {
             let batch = total.saturating_sub(prev);
             prev = *total;
             match ts.get(i).copied().unwrap_or(0) {
                 0 => break,
-                stamp if stamp > bound => break,
-                _ => rows += batch as usize,
+                stamp => {
+                    prefix += batch as usize;
+                    if stamp <= bound {
+                        covered = prefix;
+                    }
+                }
             }
         }
-        rows
+        covered
     }
 
     /// The imported extent of `segment`, when it still holds exactly the rows a
@@ -2558,7 +2592,9 @@ impl Engine {
             return self.reserve_rows_inline(table, n, new_segment, copy, ts);
         };
         let (reply, answer) = tokio::sync::oneshot::channel();
-        let table = table.to_string();
+        // Resolve the caller's session database before crossing onto the
+        // allocator task, which runs outside the session task-local.
+        let table = self.table_key(table);
         // The job body runs on the allocator task and only touches memory, so
         // sending it is a bounded queue push and awaiting the reply is a
         // `oneshot` - neither holds a thread.
@@ -2791,7 +2827,7 @@ impl Engine {
             return Ok(self.reserve_import_rows_inline(table, n, cursor));
         };
         let (reply, answer) = tokio::sync::oneshot::channel();
-        let table = table.to_string();
+        let table = self.table_key(table);
         allocator
             .jobs
             .send(Box::new(move |engine| {
@@ -8320,33 +8356,48 @@ impl Engine {
             .collect())
     }
 
-    /// Rows matched by an equality on an indexed column, or the whole table
+    /// The transaction of a `DELETE` or `UPDATE`, and the rows it changes:
+    /// those matched by an equality on an indexed column, or the whole table
     /// when no such index applies. Point deletes/updates over a big table must
     /// not materialise every row.
-    pub(crate) async fn rows_for_predicate(
+    ///
+    /// The transaction begins **before** the read, and the read is at the
+    /// snapshot that holds all of its history ([`Txn::history_read_ts`]), not
+    /// at the read ts the statement pinned when it started. The conflict check
+    /// skips every commit appended before the begin; a statement that read
+    /// below one - a compaction appended but not yet published - wrote by the
+    /// ids that commit had retired, and nothing failed it: the `DELETE`'s
+    /// tombstones and the `UPDATE`'s deletes hit dead ids, and the rows stayed.
+    /// A commit appended after the begin is concurrent, and conflicts.
+    pub(crate) async fn begin_with_matching_rows(
         &self,
         table: &str,
         where_pred: Option<&Predicate>,
-    ) -> Result<Vec<(usize, Vec<Value>)>> {
-        if let Some((col, CmpOp::Eq, val)) = where_pred.and_then(|p| p.as_column_literal()) {
-            if let Some(ids) = self.index_lookup(table, col, val) {
-                return self.fetch_some_rows_with_ids(table, &ids);
+    ) -> Result<(Txn, Vec<(usize, Vec<Value>)>)> {
+        let txn = self.txn.begin_after_history().await;
+        let read = async {
+            if let Some((col, CmpOp::Eq, val)) = where_pred.and_then(|p| p.as_column_literal()) {
+                if let Some(ids) = self.index_lookup(table, col, val) {
+                    return self.fetch_some_rows_with_ids(table, &ids);
+                }
             }
-        }
-        // No index answered, but the predicate still names its rows: a
-        // comparison on one column is checked against the block's bytes, so
-        // only the matching rows are ever decoded (this is the scan half of an
-        // `UPDATE`/`DELETE`, which materialised the whole table before).
-        if let Some(bounds) = where_pred.and_then(|p| {
-            let schema = self.table_schema(table).ok()?;
-            crate::blocks::ColumnBounds::from_predicate(&schema, p)
-        }) {
-            if let Some(ids) = self.row_ids_in_bounds(table, &bounds) {
-                let ids: Vec<u64> = ids.into_iter().map(|id| id as u64).collect();
-                return self.fetch_some_rows_with_ids(table, &ids);
+            // No index answered, but the predicate still names its rows: a
+            // comparison on one column is checked against the block's bytes, so
+            // only the matching rows are ever decoded (this is the scan half of an
+            // `UPDATE`/`DELETE`, which materialised the whole table before).
+            if let Some(bounds) = where_pred.and_then(|p| {
+                let schema = self.table_schema(table).ok()?;
+                crate::blocks::ColumnBounds::from_predicate(&schema, p)
+            }) {
+                if let Some(ids) = self.row_ids_in_bounds(table, &bounds) {
+                    let ids: Vec<u64> = ids.into_iter().map(|id| id as u64).collect();
+                    return self.fetch_some_rows_with_ids(table, &ids);
+                }
             }
-        }
-        self.fetch_rows_with_ids(table).await
+            self.fetch_rows_with_ids(table).await
+        };
+        let rows = crate::engine::state::with_read_ts(txn.history_read_ts(), read).await?;
+        Ok((txn, rows))
     }
 
     /// Parses a stored row, padding trailing cells from the column defaults.

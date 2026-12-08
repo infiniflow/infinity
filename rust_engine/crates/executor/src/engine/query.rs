@@ -1781,12 +1781,25 @@ impl Engine {
         // keeps, so the files are already the renamed table's.
         // Move the per-table entry (allocator, registries) to the new
         // name; the row ids it describes did not change.
+        // Under the table's compaction lock and batch gate: a
+        // compaction holds `compact_lock` from before it claims its
+        // merged segment until it commits or lets the claim go, and it
+        // lets the claim go by the name it began with. An entry moved
+        // under it took the claim along, and the renamed table kept an
+        // empty segment nobody released. Holding `_compact` through
+        // `ddl_commit_typed` also keeps a compaction of `table` from
+        // starting between the entry move and the catalog rename.
         let old_tkey = self.table_key(table);
         let new_tkey = self.table_key(new_name);
+        let compact_lock = self.compact_lock(table);
+        let _compact = compact_lock.lock().await;
+        let gate = self.batch_gate(table);
+        let batch = gate.lock().await;
         let migrated = self.tables.lock().unwrap().remove(&old_tkey);
         if let Some(entry) = migrated {
             self.tables.lock().unwrap().insert(new_tkey.clone(), entry);
         }
+        drop(batch);
         // move the secondary-index declarations; the old table entry
         // (whose registries refer to the old row ids) is dropped and
         // rebuilt from the renamed rows below.
@@ -2895,8 +2908,11 @@ impl Engine {
             Some(p) => Some(planner::predicate_expr(p, &schema)?),
             None => None,
         };
+        let (t, rows) = self
+            .begin_with_matching_rows(table, where_pred.as_ref())
+            .await?;
         let mut to_del = Vec::new();
-        for (seq, row) in self.rows_for_predicate(table, where_pred.as_ref()).await? {
+        for (seq, row) in rows {
             let matches = match &pred {
                 Some(e) => e.eval_predicate(&row),
                 None => true,
@@ -2906,7 +2922,6 @@ impl Engine {
             }
         }
         if !to_del.is_empty() {
-            let t = self.txn.begin();
             let ts = self.commit_with_deletes(table, &to_del, &[], t).await?;
             // An earlier bottom half may still hold the visibility clock
             // below this delete. Acknowledge it only once a new reader
@@ -3003,9 +3018,12 @@ impl Engine {
             Some(p) => Some(planner::predicate_expr(p, &schema)?),
             None => None,
         };
+        let (t, rows) = self
+            .begin_with_matching_rows(table, where_pred.as_ref())
+            .await?;
         let mut to_del = Vec::new();
         let mut new_rows = Vec::new();
-        for (seq, row) in self.rows_for_predicate(table, where_pred.as_ref()).await? {
+        for (seq, row) in rows {
             let matches = match &pred {
                 Some(e) => e.eval_predicate(&row),
                 None => true,
@@ -3028,7 +3046,6 @@ impl Engine {
             // The id itself is allocated inside the commit
             // (`SubmitForAllocation` runs between the conflict check and
             // the WAL entry), so `base` only exists in `prepare`.
-            let t = self.txn.begin();
             // The rewritten rows are handed to the block writer
             // (`AppendInBlock`), not staged as `row:` keys: an UPDATE is
             // the reference's delete-plus-append, and the appended rows

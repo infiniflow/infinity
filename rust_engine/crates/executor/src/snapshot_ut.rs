@@ -409,35 +409,44 @@ async fn acknowledged_writes_are_visible_on_the_restored_table() {
     for (statement, journal, probe, expected_rows) in [
         (
             "INSERT INTO t VALUES (999999)",
-            Engine::append_ts as fn(&Engine, &str) -> Vec<u64>,
+            Some(Engine::append_ts as fn(&Engine, &str) -> Vec<u64>),
             "SELECT id FROM t WHERE id = 999999",
             1,
         ),
+        // A `DELETE` or `UPDATE` reads the rows it changes only once the
+        // commits before its begin are published (`begin_after_history`), so
+        // it waits for the earlier commit before it writes anything: it is
+        // held up from its begin on, not from its journal stamp.
         (
             "DELETE FROM t WHERE id = 999999",
-            Engine::delete_ts,
+            None,
             "SELECT id FROM t WHERE id = 999999",
             0,
         ),
-        // An UPDATE is a delete plus an append, so it leaves the append
-        // journal; it has to acknowledge the commit the same way the other two
-        // do, or the client is told the row changed before a reader sees it.
+        // An UPDATE is a delete plus an append; it has to acknowledge the
+        // commit the same way the other two do, or the client is told the row
+        // changed before a reader sees it.
         (
             "UPDATE t SET id = 999998 WHERE id = 1",
-            Engine::append_ts as fn(&Engine, &str) -> Vec<u64>,
+            None,
             "SELECT id FROM t WHERE id = 999998",
             1,
         ),
     ] {
-        // The writer can stamp its journal, but readers still see the snapshot
-        // before it until an earlier commit finishes its bottom half.
+        // The writer gets as far as it can - its journal stamped, or its
+        // transaction begun - but readers still see the snapshot before it
+        // until an earlier commit finishes its bottom half.
         let earlier = e.txn.commit_deferred(e.txn.begin()).await.unwrap();
+        let active = e.txn.active_txn_count();
         let mut write = std::pin::pin!(e.execute(statement));
         tokio::select! {
             biased;
             result = &mut write => panic!("{statement} returned before becoming visible: {result:?}"),
             () = async {
-                while !journal(&e, "t").iter().any(|ts| *ts > earlier) {
+                while !match journal {
+                    Some(journal) => journal(&e, "t").iter().any(|ts| *ts > earlier),
+                    None => e.txn.active_txn_count() > active,
+                } {
                     tokio::task::yield_now().await;
                 }
             } => {}

@@ -14,6 +14,17 @@
 
 use super::*;
 
+/// How the passes of [`Engine::compact_picked`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compacted {
+    /// A pass committed a merge.
+    Merged,
+    /// The picker chose nothing.
+    NothingPicked,
+    /// Every pass found a segment it picked merged by another compaction.
+    Stale,
+}
+
 impl Engine {
     /// The upper bound a checkpoint writes at: the last commit whose bottom half
     /// finished (`NewTxnManager::current_ts_`, the checkpoint's `begin_ts`).
@@ -51,6 +62,9 @@ impl Engine {
     /// transaction after its read never reported one there, and lost the
     /// change instead: the rows a `DELETE` removed came back, a column change
     /// left the merged rows without it.
+    ///
+    /// Passes that all find their pick merged by another compaction return
+    /// `Ok`: the segments they picked are merged.
     pub async fn compact_table(&self, table: &str) -> Result<()> {
         self.compact_picked(table, Self::compaction_candidates, Self::COMPACT_ATTEMPTS)
             .await
@@ -67,6 +81,7 @@ impl Engine {
     pub(crate) async fn compact_table_once(&self, table: &str) -> Result<bool> {
         self.compact_picked(table, Self::compaction_candidates, 1)
             .await
+            .map(|ended| ended == Compacted::Merged)
     }
 
     /// `NewTxn::Compact`: merge every segment of `table` into one new segment.
@@ -75,13 +90,23 @@ impl Engine {
     /// (`TestTxnCompact` calls `NewTxn::Compact` with explicit segment ids), so
     /// it merges unconditionally — even a single segment, which the manual and
     /// periodic tasks would never choose.
+    ///
+    /// Passes that all find a segment they picked merged by another
+    /// compaction leave more than one segment, so they return a retryable
+    /// conflict, as passes that all lose a conflict do.
     pub async fn compact_all_segments(&self, table: &str) -> Result<()> {
         // A table the catalog does not know is an error, not a table with
         // nothing to merge: the allocator's counters outlive a `DROP`.
         self.table_meta(&self.table_key(table))?;
-        self.compact_picked(table, Self::written_segments, Self::COMPACT_ATTEMPTS)
-            .await
-            .map(|_| ())
+        match self
+            .compact_picked(table, Self::written_segments, Self::COMPACT_ATTEMPTS)
+            .await?
+        {
+            Compacted::Stale => Err(Error::TxnConflict(format!(
+                "every compaction pass of {table} found a segment it picked merged by another"
+            ))),
+            Compacted::Merged | Compacted::NothingPicked => Ok(()),
+        }
     }
 
     /// The segments [`Self::compact_all_segments`] merges: every one that holds
@@ -96,13 +121,13 @@ impl Engine {
     }
 
     /// Up to `attempts` passes, each merging what `pick` chooses at its start.
-    /// `true` when a pass committed a merge; `false` when `pick` chose nothing.
     ///
     /// A pass ends without a merge in two ways that are reasons to pick again,
     /// not results: a retryable conflict, and a stale pick - another compaction
     /// merged a picked segment while this one waited for the table's gate
     /// (`compact_segments` returns `false`). A conflict reaches the caller only
-    /// when it is still there after the last pass; a stale last pass is `Ok`.
+    /// when it is still there after the last pass; a stale last pass is
+    /// [`Compacted::Stale`], and the caller says what that means for it.
     /// The next pass reads only after the statement it lost to is published:
     /// that statement's WAL record is in by then, and a pass waits for every
     /// record appended before it began (`compact_segments`).
@@ -111,19 +136,21 @@ impl Engine {
         table: &str,
         pick: fn(&Self, &str) -> Vec<u32>,
         attempts: usize,
-    ) -> Result<bool> {
+    ) -> Result<Compacted> {
         let mut attempt = 1;
         loop {
             let sources = pick(self, table);
             if sources.is_empty() {
-                return Ok(false);
+                return Ok(Compacted::NothingPicked);
             }
             let pass: std::pin::Pin<
                 Box<dyn std::future::Future<Output = Result<bool>> + Send + '_>,
             > = Box::pin(self.compact_segments(table, &sources));
             match pass.await {
+                Ok(true) => return Ok(Compacted::Merged),
                 Ok(false) | Err(Error::TxnConflict(_)) if attempt < attempts => attempt += 1,
-                other => return other,
+                Ok(false) => return Ok(Compacted::Stale),
+                Err(err) => return Err(err),
             }
         }
     }
@@ -724,53 +751,78 @@ impl Engine {
         // Compaction rewrites segments, so both the manual and the periodic
         // task require `kWritable` (`compaction_process_impl.cpp:270-295`).
         self.ensure_writable()?;
-        // The transaction begins **before** anything below reads a source row,
-        // so a `DELETE`, `UPDATE` or column change of this table that commits
-        // from here on is concurrent with it: the conflict rules fail the
-        // compaction if that statement commits first (`Compact` against
-        // `Delete`/`Update`/`AddColumn`/`DropColumn`), and a `DELETE` or
-        // `UPDATE` that commits after it retries. A failed compaction runs
-        // again at the next tick. Begun after the read, such a statement
-        // counted as history: the merge kept the rows it had deleted, and its
-        // delete marked ids the merge had retired.
-        let mut t = self.txn.begin();
-        // A statement whose WAL record was appended before that is history to
-        // this transaction: the conflict rules skip it. Its bottom half may
-        // still be queued, and a `DELETE`'s tombstones go in there, under the
-        // bottom gate this pass takes below. Read before they land, the merge
-        // copied the rows that statement deleted, and its tombstones then hit
-        // retired ids: the rows came back. So this pass reads only once all of
-        // that history is visible, and waits for it before taking the gates
-        // those bottom halves need. A statement that appends after the begin
-        // is concurrent instead, and the conflict rules fail the pass.
-        self.txn.wait_visible(t.last_appended_commit_ts()).await;
-        // One write batch at a time per table: a compaction moves every row it
-        // merges and drops the buffer entries of the segments it consumed, so
-        // it must not interleave with an import's commit or with its block
-        // write (a row the compaction cleared but never re-published left the
-        // mirror with an empty block).
+        #[cfg(test)]
+        crate::engine::statements::park_compaction(table, "picked").await?;
+        // One compaction at a time per table, serialized with `RENAME TABLE`
+        // too: `_compact` outlives `claim`, so a rename waits until the claim
+        // is either committed or dropped under the original name, and a second
+        // compaction never begins its transaction before the first finishes.
+        let compact_lock = self.compact_lock(table);
+        let _compact = compact_lock.lock().await;
+        // Phase 1: check that every picked segment still holds rows and claim
+        // the merged segment before beginning the transaction or holding the
+        // write gates across the history wait.
+        //
+        // Taking `batch_gate` across the claim excludes any in-flight `COPY`
+        // (which allocates its segment before committing and appends its log
+        // record afterwards). Running `claim_compaction_segment` inside
+        // `between_commits` (`commit_lock`) excludes any mid-commit `INSERT`
+        // and seals any unsealed segment:
+        // - every `INSERT` that reserved rows below `claim` has already
+        //   appended its WAL record (`ts <= last_appended_commit_ts`), and
+        // - every `INSERT` or `COPY` from here on allocates above `claim`.
+        //
+        // Dropping `batch_gate` before `begin_after_history` lets every
+        // earlier `INSERT` finish its bottom half and advance `visible_ts`.
         let gate = self.batch_gate(table);
-        let _batch = gate.lock().await;
-        // The segments were picked before the gate. Every compaction of this
-        // table passes it, so one that held it while this pass waited has
-        // committed, or let its claim go, by now. A picked segment that holds
-        // no row any more is the sign: that compaction merged it, or it was a
-        // claim nobody wrote - an id the allocator may hand out again, to this
-        // very pass's claim, which would then retire its own merged segment.
-        // Either way the pick is stale and another pass does the work: no
-        // commit, and no conflict with the compaction that went first.
-        let live: std::collections::HashSet<u32> = self
-            .segment_row_counts(table)
-            .into_iter()
-            .filter(|(_, rows)| *rows > 0)
-            .map(|(segment, _)| segment)
-            .collect();
-        if !sources.iter().all(|segment| live.contains(segment)) {
-            return Ok(false);
-        }
+        let claim = {
+            let _batch = gate.lock().await;
+            // The segments were picked before the lock. Every compaction of
+            // this table passes `_compact`, so one that held it while this
+            // pass waited has committed, or let its claim go, by now. A picked
+            // segment that holds no row any more is the sign: that compaction
+            // merged it, or it was a claim nobody wrote - an id the allocator
+            // may hand out again, to this very pass's claim, which would then
+            // retire its own merged segment. Either way the pick is stale and
+            // another pass does the work: no commit, and no conflict with the
+            // compaction that went first.
+            let live: std::collections::HashSet<u32> = self
+                .segment_row_counts(table)
+                .into_iter()
+                .filter(|(_, rows)| *rows > 0)
+                .map(|(segment, _)| segment)
+                .collect();
+            if !sources.iter().all(|segment| live.contains(segment)) {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            crate::engine::statements::park_compaction(table, "pre_claim").await?;
+            // The merged segment: one past every id the table has used,
+            // retired ones included, and **claimed** in the allocator before a
+            // source row is read. An `INSERT` allocates inside its own commit,
+            // without the gates this pass holds, so one that commits after
+            // this opens the segment after `claim` instead of writing into a
+            // source segment or at the merged segment's ids.
+            self.txn
+                .between_commits(async || self.claim_compaction_segment(table))
+                .await?
+        };
+        let next_seg = claim.segment;
         let sources: std::collections::HashSet<u32> = sources.iter().copied().collect();
         let mut source_ids: Vec<u32> = sources.iter().copied().collect();
         source_ids.sort_unstable();
+        // Phase 2: begin the transaction **before** anything below reads a
+        // source row, and wait for every commit appended before it to finish
+        // its bottom half (no `batch_gate` or `bottom_gate` is held here).
+        //
+        // That guarantees two things at once:
+        // - every `INSERT` that reserved rows below `claim` (including into an
+        //   unsealed source segment) has published its rows and stamped its
+        //   append record before we read or rebase, and
+        // - every `DELETE`/`UPDATE` in our history has published its
+        //   tombstones, while any `DELETE`, `UPDATE` or column change that
+        //   commits from here on is concurrent and caught by conflict checks.
+        let mut t = self.txn.begin_after_history().await;
         // `NewTxn::Compact`: exclusive per table against writes and index DDL.
         // Named as every statement names the table (`db.t`): the rules match
         // tables by name, so the bare name conflicted with nothing.
@@ -778,6 +830,14 @@ impl Engine {
             table: self.qualified_table(table),
             segments: source_ids.clone(),
         });
+        #[cfg(test)]
+        crate::engine::statements::park_compaction(table, "begun").await?;
+        // Phase 3: one write batch at a time per table for the read + commit.
+        // A compaction moves every row it merges and drops the buffer entries
+        // of the segments it consumed, so it must not interleave with an
+        // import's commit or with its block write (a row the compaction
+        // cleared but never re-published left the mirror with an empty block).
+        let _batch = gate.lock().await;
         // The table's **bottom** gate is taken here and held for the whole
         // pass, not just across the commit. Two steps below read and write the
         // segments this compaction is about to retire - the pre-write of the
@@ -788,6 +848,8 @@ impl Engine {
         // `batch_gate`, so the batch gate alone does not exclude them.
         let compact_gate = self.bottom_gate(table);
         let compact_turn = compact_gate.lock().await;
+        #[cfg(test)]
+        crate::engine::statements::park_compaction(table, "gated").await?;
         // Compaction moves rows between segments without changing how many are
         // live, so the counter survives even though the mirror's row-id
         // snapshot does not (it stops matching the moment the first row moves).
@@ -811,13 +873,6 @@ impl Engine {
             // so this writes them all.
             let _ = self.write_blocks_bounded_locked(table, u64::MAX);
         }
-        // The merged segment: one past every id the table has used, retired
-        // ones included, and **claimed** in the allocator before a source row
-        // is read. An `INSERT` allocates inside its own commit, without the
-        // gates this pass holds, so one that commits while it runs opens the
-        // segment after this one instead of writing its rows at the same ids.
-        let claim = self.claim_compaction_segment(table)?;
-        let next_seg = claim.segment;
         #[cfg(test)]
         crate::engine::statements::park_compaction(table, "claimed").await?;
         // The layout the row ids were allocated in, before anything moves: the
@@ -829,6 +884,20 @@ impl Engine {
             .into_iter()
             .filter(|(segment, _)| *segment < next_seg)
             .collect();
+        // Nothing reserves rows below the claim from here on. Every ordinary
+        // `INSERT` below the claim already published during Phase 2, so this
+        // safety check only trips if an uncommitted direct reservation (such
+        // as `EngineTxn::append`) is still open below the claim: retiring a
+        // source segment holding those rows would drop them, and a committed-
+        // prefix block write would stop short of the merged segment.
+        let below_claim: u64 = layout.iter().map(|(_, rows)| rows).sum();
+        let published = self.committed_rows(table, u64::MAX) as u64;
+        let reserved = self.append_totals(table).last().copied().unwrap_or(0);
+        if published < reserved && published < below_claim {
+            return Err(Error::TxnConflict(format!(
+                "an append into {table} has not published the rows it reserved below segment {next_seg}"
+            )));
+        }
         // Only the picked segments' rows move, read one block at a time: a row
         // id names its segment, block and slot, so the walk never materialises
         // the table (compaction moves every row of its sources, and a table
