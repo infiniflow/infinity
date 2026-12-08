@@ -406,20 +406,22 @@ async fn acknowledged_writes_are_visible_on_the_restored_table() {
     e.execute("DROP TABLE t;").await.unwrap();
     e.execute("RESTORE TABLE SNAPSHOT s;").await.unwrap();
 
-    for (statement, journal, probe, expected_rows) in [
+    for (statement, waits_before_commit, journal, probe, expected_rows) in [
         (
             "INSERT INTO t VALUES (999999)",
-            Some(Engine::append_ts as fn(&Engine, &str) -> Vec<u64>),
+            false,
+            Engine::append_ts as fn(&Engine, &str) -> Vec<u64>,
             "SELECT id FROM t WHERE id = 999999",
             1,
         ),
         // A `DELETE` or `UPDATE` reads the rows it changes only once the
-        // commits before its begin are published (`begin_after_history`), so
-        // it waits for the earlier commit before it writes anything: it is
-        // held up from its begin on, not from its journal stamp.
+        // commits before its begin are published (`begin_after_history`), then
+        // commits and still waits for any commit ahead of its own commit ts
+        // before returning to the client.
         (
             "DELETE FROM t WHERE id = 999999",
-            None,
+            true,
+            Engine::delete_ts as fn(&Engine, &str) -> Vec<u64>,
             "SELECT id FROM t WHERE id = 999999",
             0,
         ),
@@ -428,30 +430,49 @@ async fn acknowledged_writes_are_visible_on_the_restored_table() {
         // changed before a reader sees it.
         (
             "UPDATE t SET id = 999998 WHERE id = 1",
-            None,
+            true,
+            Engine::append_ts as fn(&Engine, &str) -> Vec<u64>,
             "SELECT id FROM t WHERE id = 999998",
             1,
         ),
     ] {
-        // The writer gets as far as it can - its journal stamped, or its
-        // transaction begun - but readers still see the snapshot before it
-        // until an earlier commit finishes its bottom half.
+        // Hold an earlier commit unfinished: `INSERT` commits right past it and
+        // waits on post-commit visibility; `DELETE`/`UPDATE` first pause at
+        // `begin_after_history`, then (after we arm a second deferred commit
+        // and release `earlier`) commit, stamp their journal, and still wait on
+        // post-commit visibility behind that second commit.
         let earlier = e.txn.commit_deferred(e.txn.begin()).await.unwrap();
         let active = e.txn.active_txn_count();
         let mut write = std::pin::pin!(e.execute(statement));
+        let blocker = if waits_before_commit {
+            tokio::select! {
+                biased;
+                result = &mut write => panic!("{statement} returned before history was visible: {result:?}"),
+                () = async {
+                    while e.txn.active_txn_count() <= active {
+                        tokio::task::yield_now().await;
+                    }
+                } => {}
+            }
+            // Committed after `write` began (so `begin_after_history` does not
+            // wait on it) and before `write` commits (so `write`'s post-commit
+            // visibility wait must block on it).
+            let second = e.txn.commit_deferred(e.txn.begin()).await.unwrap();
+            e.txn.finish_bottom(earlier);
+            second
+        } else {
+            earlier
+        };
         tokio::select! {
             biased;
             result = &mut write => panic!("{statement} returned before becoming visible: {result:?}"),
             () = async {
-                while !match journal {
-                    Some(journal) => journal(&e, "t").iter().any(|ts| *ts > earlier),
-                    None => e.txn.active_txn_count() > active,
-                } {
+                while !journal(&e, "t").iter().any(|ts| *ts > blocker) {
                     tokio::task::yield_now().await;
                 }
             } => {}
         }
-        e.txn.finish_bottom(earlier);
+        e.txn.finish_bottom(blocker);
         write.await.unwrap();
         assert_eq!(result(&e, probe).await.len(), expected_rows);
     }

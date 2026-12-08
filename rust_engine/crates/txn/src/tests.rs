@@ -713,6 +713,130 @@ async fn a_segment_is_skipped_only_when_both_floors_cover_it() {
         "both floors cover every record, so the skip is right: {} row(s) replayed",
         appends.iter().map(|a| a.rows.len()).sum::<usize>()
     );
+    // With per-segment floors, `segments = { 4 => frame }` and `dropped_segments = {}`
+    // (post-CLEANUP) still must not skip a sealed WAL segment at the file level:
+    // if an absent higher segment (e.g. segment 5) sat in that sealed file,
+    // `needs_segment` must be reached, while lower segment 0 stays covered.
+    let mut seg_floors = std::collections::HashMap::new();
+    seg_floors.insert(
+        "default_db.t".to_string(),
+        TableBlockFloor {
+            segments: [(4, frame)].into_iter().collect(),
+            dropped_segments: Default::default(),
+            default_floor: 0,
+        },
+    );
+    seg_floors.insert(
+        "default_db.t2".to_string(),
+        TableBlockFloor {
+            segments: [(0, frame)].into_iter().collect(),
+            dropped_segments: Default::default(),
+            default_floor: 0,
+        },
+    );
+    assert_eq!(seg_floors["default_db.t"].sealed_segment_floor(), 0);
+    assert!(!seg_floors["default_db.t"].needs_segment(0, frame));
+    assert!(seg_floors["default_db.t"].needs_segment(5, 1));
+    let mut seg_appends = Vec::new();
+    let mut seg_deletes = Vec::new();
+    m.recover_into_segment_floors(frame, &seg_floors, &mut seg_appends, &mut seg_deletes)
+        .await
+        .unwrap();
+    assert!(
+        seg_appends.is_empty(),
+        "lower segment 0 below merged segment 4 stays covered: {seg_appends:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_sealed_segment_replays_an_absent_higher_segment_after_cleanup() {
+    use storage::wal::block::{BlockColumn, ColumnValues};
+    use storage::wal::ddl_def::{DataType, LogicalType};
+    const SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+    let dir = tempdir().unwrap();
+    {
+        let store: Arc<dyn MetaStore> =
+            Arc::new(RocksMetaStore::open(dir.path().join("kv")).unwrap());
+        let m = TxnManager::open(dir.path().join("wal.log"), store)
+            .await
+            .unwrap();
+        // Segment 5 append committed before the compaction/checkpoint frame,
+        // sealed into a rotated WAL segment alongside a large filler.
+        let mut t = m.begin();
+        t.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "1".to_string(),
+            row_ranges: vec![(WalRowId::new(5, 0), 2)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&[Some("0\trow-0"), Some("1\trow-1")]),
+            )],
+        }]);
+        m.commit(t).await.unwrap();
+        let mut filler = m.begin();
+        filler.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t2".to_string(),
+            table_id: "2".to_string(),
+            row_ranges: vec![(WalRowId::new(0, 0), 1)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&[Some(&"x".repeat(SEGMENT_BYTES))]),
+            )],
+        }]);
+        m.commit(filler).await.unwrap();
+        m.flush().unwrap();
+        m.append_checkpoint_flushed().await.unwrap();
+        m.rotate_wal_if_large().await.unwrap();
+    }
+    assert!(
+        !sealed_segments(&dir.path().join("wal.log"))
+            .unwrap()
+            .is_empty(),
+        "the test needs a sealed segment"
+    );
+    let m = TxnManager::open(
+        dir.path().join("wal.log"),
+        Arc::new(RocksMetaStore::open(dir.path().join("kv2")).unwrap()) as Arc<dyn MetaStore>,
+    )
+    .await
+    .unwrap();
+    let frame = m.applied_ts().await.unwrap();
+    // Simulate post-CLEANUP on-disk state: merged segment 4 is on disk at
+    // `frame`, `dropped_segments` is empty (reclaimed by CLEANUP), and segment
+    // 5 has no block on disk yet.
+    let mut floors = std::collections::HashMap::new();
+    floors.insert(
+        "default_db.t".to_string(),
+        TableBlockFloor {
+            segments: [(4, frame)].into_iter().collect(),
+            dropped_segments: Default::default(),
+            default_floor: 0,
+        },
+    );
+    floors.insert(
+        "default_db.t2".to_string(),
+        TableBlockFloor {
+            segments: [(0, frame)].into_iter().collect(),
+            dropped_segments: Default::default(),
+            default_floor: 0,
+        },
+    );
+    let mut appends = Vec::new();
+    let mut deletes = Vec::new();
+    m.recover_into_segment_floors(frame, &floors, &mut appends, &mut deletes)
+        .await
+        .unwrap();
+    assert_eq!(
+        appends.len(),
+        1,
+        "segment 5 must replay from the sealed WAL segment (and t2 segment 0 must stay skipped): {appends:?}"
+    );
+    assert_eq!(appends[0].table, "default_db.t");
+    assert_eq!(appends[0].rows.len(), 2);
 }
 
 #[tokio::test]
