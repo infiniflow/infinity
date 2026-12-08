@@ -1826,16 +1826,9 @@ impl Engine {
             let Some((dims, options)) = entry.hnsw_options.get(id).copied() else {
                 continue;
             };
-            // `HnswIndexInMem::begin_row_id_`: the segment's first row.
-            let begin_row_id = (seq >> 32) << 32;
             let mem = entry.hnsw_mem.entry((*id, segment)).or_insert_with(|| {
                 Arc::new(tokio::sync::Mutex::new(
-                    crate::hnsw_mem::HnswIndexInMem::new_with(
-                        dims,
-                        &options,
-                        segment,
-                        begin_row_id,
-                    ),
+                    crate::hnsw_mem::HnswIndexInMem::new_with(dims, &options, segment),
                 ))
             });
             out.push((*id, column.clone(), std::sync::Arc::clone(&*mem)));

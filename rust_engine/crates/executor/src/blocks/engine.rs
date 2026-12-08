@@ -2564,7 +2564,11 @@ impl Engine {
                             k.eq_ignore_ascii_case("CARDINALITY") && v.eq_ignore_ascii_case("low")
                         });
                     if low {
-                        publish_lowcard_chunks_from_dir(&seg_dir, *segment)
+                        publish_lowcard_chunks_from_dir(
+                            &seg_dir,
+                            *segment,
+                            crate::secondary_key_kind(&declared),
+                        )
                     } else {
                         publish_secondary_chunks_from_dir(
                             &seg_dir,
@@ -2979,7 +2983,7 @@ impl Engine {
                     {
                         continue;
                     }
-                    let (row_count, index_size) = if rebuild {
+                    let (base_offset, row_count, index_size) = if rebuild {
                         // `spann_build_progress`: 0 is idle, non-zero is "a
                         // segment is being streamed". The build is a single
                         // call into the index crate, so this is the granularity
@@ -2993,8 +2997,25 @@ impl Engine {
                         let Some(size) = built else {
                             continue;
                         };
-                        (*seg_rows, size)
+                        (0, *seg_rows, size)
                     } else {
+                        let mut previous = recorded_chunks
+                            .iter()
+                            .find(|(s, _)| s == segment)
+                            .map(|(_, entries)| entries.clone())
+                            .unwrap_or_default();
+                        let prefix = match crate::engine::index_build::chunk_prefix(
+                            *segment,
+                            &mut previous,
+                            *seg_rows,
+                        ) {
+                            Ok(prefix) if prefix < *seg_rows => prefix,
+                            Ok(_) => continue,
+                            Err(reason) => {
+                                common::log_error!("SPANN dump: {table}.{} segment {segment}: {reason}; skipping delta", im.name);
+                                continue;
+                            }
+                        };
                         // §5.2-b/§5.3/§5.4: the rows written since the last dump
                         // are assigned into the tree the chain already holds (one
                         // descent, one leaf page each), leaves that crossed the
@@ -3106,7 +3127,7 @@ impl Engine {
                             }
                             tree.run_fixups(Some(&lookup), 8);
                         }
-                        if overflow.is_some() {
+                        if overflow.is_some() || moved != ids.len() as u64 {
                             // Hand **every** row back to the tail, not just the
                             // refused suffix: the tree is dropped without being
                             // published (a partial delta is not a delta), so the
@@ -3197,7 +3218,7 @@ impl Engine {
                             continue;
                         }
                         installed = Some(chain_after);
-                        (covered as u64 + moved, size)
+                        (prefix, *seg_rows - prefix, size)
                     };
                     // The writer invariant "no row in two leaves" costs one slot
                     // read per row, which a delta cannot pay (the comment above
@@ -3263,21 +3284,21 @@ impl Engine {
                     vec![IndexChunk {
                         chunk_id,
                         base_name: String::new(),
-                        base_row_id: u64::from(*segment) << 32,
+                        base_row_id: (u64::from(*segment) << 32) | base_offset,
                         row_count,
                         term_count: 0,
                         index_size,
                         commit_ts: chunk_ts,
                     }]
+                } else if im.index_type.eq_ignore_ascii_case("HNSW")
+                    || im.index_type.eq_ignore_ascii_case("IVF")
+                {
+                    // Their dump transaction records physical row slots. File headers
+                    // count vectors and cannot reconstruct a range containing NULLs.
+                    continue;
                 } else {
                     let deprecated = self.deprecated_chunk_ids(table, &im.name, *segment);
-                    publish_chunk_files(
-                        &seg_dir,
-                        *seg_rows,
-                        im.index_type.eq_ignore_ascii_case("HNSW"),
-                        *segment,
-                        &deprecated,
-                    )
+                    publish_chunk_files(&seg_dir, *seg_rows, *segment, &deprecated)
                 };
                 if chunks.is_empty() {
                     continue;
@@ -6836,9 +6857,11 @@ impl Engine {
         table: &str,
         column: &str,
         options: &HnswOptions,
-        segment: Option<u32>,
+        segment: u32,
+        offsets: std::ops::Range<u64>,
     ) -> Result<(usize, Vec<u8>)> {
-        let vectors = self.column_vectors(table, column, segment).await?;
+        let mut vectors = self.column_vectors(table, column, Some(segment)).await?;
+        vectors.retain(|(offset, _)| offsets.contains(&u64::from(*offset)));
         if vectors.is_empty() {
             return Err(Error::Invalid(format!(
                 "no vectors to index in '{table}.{column}'"
@@ -7010,12 +7033,13 @@ impl Engine {
         } else {
             segments
         };
-        // `(start_row, chunk, count, span)` per segment whose memory form has
-        // rows. `count` is the graph's vector count and `span` the interval the
-        // record claims; they differ once a restart folded several gaps into one
-        // graph (§7.3).
-        let mut from_memory: std::collections::BTreeMap<u32, (u64, Vec<u8>, usize, u64)> =
-            Default::default();
+        let mut prefixes = if new_chunk {
+            self.recovery_prefixes(&index_meta, &meta, false)?
+        } else {
+            Default::default()
+        };
+        // Reuse a resident graph only if all its labels belong to this segment's unsealed tail.
+        let mut from_memory = std::collections::BTreeMap::new();
         if new_chunk {
             let mems: Vec<(
                 u32,
@@ -7042,23 +7066,22 @@ impl Engine {
                 if mem.is_empty() {
                     continue;
                 }
-                let labels: Vec<u32> = mem.rows().iter().map(|s| *s as u32).collect();
-                // `HnswIndexInMem::begin_row_id_`: the chunk's record names the
-                // memory index's *first* row, not the segment's base - an
-                // incremental dump of one segment starts where the previous
-                // chunk ended (`GetChunkIndexMetaInfo`).
-                let first = mem.begin_row_id();
+                let Some(prefix) = prefixes.get(&segment).copied().unwrap_or(Some(0)) else {
+                    continue;
+                };
+                if !mem
+                    .rows()
+                    .iter()
+                    .all(|seq| seq >> 32 == u64::from(segment) && u64::from(*seq as u32) >= prefix)
+                {
+                    common::log_error!("HNSW dump: {table}.{index_name} graph contains labels outside segment {segment} tail starting at {prefix}; skipping segment");
+                    prefixes.insert(segment, None);
+                    continue;
+                }
+                let labels: Vec<u32> = mem.rows().iter().map(|&seq| seq as u32).collect();
+                let end = u64::from(*labels.iter().max().unwrap()) + 1;
                 let (count, chunk) = encode_hnsw_chunk_from(mem.index(), &labels);
-                // The record names a **span**, not a count (§7.3). A restart
-                // inserts several gaps into one graph, so its labels are not
-                // `[first, first + count)`: recording the count under-claims,
-                // the next open treats rows the graph already holds as a gap,
-                // and every restart writes one more overlapping chunk. The span
-                // can over-claim only over rows another chunk covers, which
-                // costs nothing.
-                let last = labels.iter().copied().max().map(u64::from).unwrap_or(first);
-                let span = last.saturating_sub(first) + 1;
-                from_memory.insert(segment, (first, chunk, count, span));
+                from_memory.insert(segment, (chunk, count, end));
             }
         }
         let db_id = self.database_id_of(&table);
@@ -7099,54 +7122,26 @@ impl Engine {
             if !new_chunk && !force_append && !chunks.is_empty() {
                 continue;
             }
-            // An **incremental** dump only writes the segments whose memory
-            // form holds rows the recorded chunks do not cover. The reference's
-            // `DumpMemIndex` dumps a segment's `MemIndex`, which holds exactly
-            // the rows appended since that segment's last dump, so a segment
-            // already covered contributes nothing. Without this a multi-segment
-            // table re-chunked its earlier segments on every import
-            // (`write_hnsw_chunk` rebuilds per segment once the buffered graph
-            // spans more than one) - three segments took six chunks instead of
-            // three, and a query then merged two generations of one segment.
-            if new_chunk && !force_append {
-                let covered: u64 = catalog::layout::read_index_chunks(
-                    self.storage.catalog.store().as_ref(),
-                    &db_id.to_string(),
-                    &meta.id.to_string(),
-                    &index_id.to_string(),
-                )
-                .unwrap_or_default()
-                .into_iter()
-                .find(|(seg, _)| seg == segment)
-                .and_then(|(_, list)| list.into_iter().map(|(_, info)| info.row_count).max())
-                .unwrap_or(0);
-                if covered >= *rows {
-                    continue;
-                }
-            }
-            // `(chunk bytes, its first row id, vector count)`. The row id is
-            // the chunk's own, so a second chunk of one segment starts where
-            // the first ended.
-            let built = match from_memory.get(segment) {
-                Some((first, chunk, count, span)) => Some((chunk.clone(), *first, *count, *span)),
-                None => {
-                    if *rows == 0 {
-                        None
-                    } else {
-                        self.hnsw_chunk(&table, &column, &options, Some(*segment))
-                            .await
-                            .ok()
-                            .map(|(count, chunk)| {
-                                // A whole-segment build labels a dense prefix,
-                                // so the count is the span there.
-                                (chunk, u64::from(*segment) << 32, count, count as u64)
-                            })
-                    }
-                }
-            };
-            let Some((chunk, base_row_id, count, span)) = built else {
+            let Some(prefix) = prefixes.get(segment).copied().unwrap_or(Some(0)) else {
                 continue;
             };
+            if prefix >= *rows {
+                continue;
+            }
+            let (chunk, count, end) = match from_memory.remove(segment) {
+                Some(built) => built,
+                None => {
+                    let Ok((count, chunk)) = self
+                        .hnsw_chunk(&table, &column, &options, *segment, prefix..*rows)
+                        .await
+                    else {
+                        continue;
+                    };
+                    (chunk, count, *rows)
+                }
+            };
+            let span = end - prefix;
+            let base_row_id = (u64::from(*segment) << 32) | prefix;
             // `GetAndSetNextChunkID`: take the id and raise the counter in one
             // batch, before the chunk is written. Reading it here and recording
             // it below handed the same id out twice when the process died in
@@ -8507,10 +8502,10 @@ impl Engine {
         column: &str,
         options: &IvfOptions,
         segment: Option<u32>,
-        from: u32,
+        offsets: std::ops::Range<u64>,
     ) -> Result<(usize, Vec<u8>)> {
         let mut vectors = self.column_vectors(table, column, segment).await?;
-        vectors.retain(|(label, _)| *label >= from);
+        vectors.retain(|(label, _)| offsets.contains(&u64::from(*label)));
         if vectors.is_empty() {
             return Err(Error::Invalid(format!(
                 "no vectors to index in '{table}.{column}'"
@@ -8781,12 +8776,17 @@ impl Engine {
             .get_table_by_name(&table)?
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
         let index_id = self.index_position(&table, index_name)?;
-        let column = self
+        let index = self
             .storage
             .catalog
             .index_by_name(&table, index_name)?
-            .map(|im| im.column)
             .ok_or_else(|| Error::NotFound(format!("index '{index_name}'")))?;
+        let prefixes = if tail {
+            self.recovery_prefixes(&index, &meta, false)?
+        } else {
+            Default::default()
+        };
+        let column = index.column;
         let options = self.ivf_storage_option(&table, index_name);
         // One chunk per segment: the reference trains and dumps per segment
         // (`PopulateIvfIndexInner` is handed a `SegmentMeta`), and the chunk's
@@ -8824,18 +8824,26 @@ impl Engine {
                 // With nothing buffered it contributes nothing: `DumpMemIndex`
                 // returns "empty mem index" before a chunk is allocated, and
                 // leaves no record either.
-                let (first, rows) = self.ivf_memory_tail(&table, index_id as u64, segment);
-                if rows == 0 {
+                let Some(prefix) = prefixes.get(&segment).copied().unwrap_or(Some(0)) else {
+                    continue;
+                };
+                if prefix >= rows || !self.ivf_has_pending_rows(&table, index_id as u64, segment) {
                     continue;
                 }
-                first
+                prefix as u32
             } else {
                 // `CREATE INDEX` / compaction / import: `PopulateIvfIndexInner`
                 // is handed a `SegmentMeta` and builds the segment's whole set.
                 0
             };
             let (count, chunk) = self
-                .ivf_chunk_from(&table, &column, &options, Some(segment), from)
+                .ivf_chunk_from(
+                    &table,
+                    &column,
+                    &options,
+                    Some(segment),
+                    u64::from(from)..rows,
+                )
                 .await?;
             let base_offset = from;
             let dir = self.blocks_root().join(format!(
@@ -8879,7 +8887,7 @@ impl Engine {
                 chunk_id,
                 base_name: String::new(),
                 base_row_id: (u64::from(segment) << 32) | u64::from(base_offset),
-                row_count: count as u64,
+                row_count: rows - u64::from(base_offset),
                 term_count: 0,
                 index_size: 0,
                 commit_ts: crate::engine::chunk_commit_ts(self),
@@ -8916,89 +8924,46 @@ impl Engine {
         Ok(written)
     }
 
-    /// The rows one segment's IVF **memory index** holds: `(first in-segment
-    /// offset, how many)`.
-    ///
-    /// `IVFIndexInMem` is created at `AppendMemIndex`'s `base_row_id` and grows
-    /// by the rows each append feeds it, so a dump covers exactly the rows
-    /// written since the segment's previous dump
-    /// (`IVFIndexInMem::GetChunkIndexMetaInfo` -> `ChunkIndexMetaInfo{begin_row_id_,
-    /// input_row_count_}`). The chunk's offsets are segment-relative, so the
-    /// first entry of `ivf_mem` is the tail's `begin_row_id`.
-    ///
-    /// A dump with no buffered rows contributes nothing: `DumpMemIndex` returns
-    /// "empty mem index" before the chunk is allocated.
-    fn ivf_memory_tail(&self, table: &str, index_id: u64, segment: u32) -> (u32, usize) {
-        let key = self.table_key(table);
-        let tail = self
-            .tables
+    fn ivf_has_pending_rows(&self, table: &str, index_id: u64, segment: u32) -> bool {
+        self.tables
             .lock()
             .unwrap()
-            .get(&key)
-            .and_then(|e| e.ivf_mem.get(&index_id))
-            .map(|rows| rows.iter().map(|(seq, _)| *seq).collect::<Vec<_>>())
-            .unwrap_or_default();
-        // Only this segment's rows: the memory map is per index, and a row of
-        // another segment is another chunk's job.
-        let mut offsets: Vec<u32> = tail
-            .iter()
-            .filter(|seq| (**seq >> 32) as u32 == segment)
-            .map(|seq| (*seq & 0xffff_ffff) as u32)
-            .collect();
-        if offsets.is_empty() {
-            return (0, 0);
-        }
-        offsets.sort_unstable();
-        (offsets[0], offsets.len())
+            .get(&self.table_key(table))
+            .and_then(|entry| entry.ivf_mem.get(&index_id))
+            .is_some_and(|rows| rows.iter().any(|(seq, _)| seq >> 32 == u64::from(segment)))
     }
 
     /// Reads back a mirror written by [`Self::write_ivf_index`], returning
     /// the IVF chunks so a query can probe them (plan #89).
     pub fn load_ivf_indexes(&self, table: &str, index_name: &str) -> Vec<index::ivf::IvfSegment> {
         let options = self.ivf_storage_option(table, index_name);
-        let mut out = Vec::new();
-        // The catalog's chunk list (`GetChunkIDs1`), over every segment: the
-        // reference probes the chunks a segment records, and an entry `Cleanup`
-        // retired is not one of them.
-        let Some(index_id) = self.index_position(table, index_name).ok() else {
+        let Ok(index_id) = self.index_position(table, index_name) else {
             return Vec::new();
         };
-        let plain = !options.storage.eq_ignore_ascii_case("scalar_quantization")
-            && !options.storage.eq_ignore_ascii_case("product_quantization");
-        for (_, _, path) in self.catalog_index_files(table, index_id as u64) {
-            if plain {
-                // A plain chunk is `[header][centroids][count|offsets|vectors]…`
-                // with every region contiguous and 4-byte aligned, so the
-                // segment can point at the mapping instead of decoding it. That
-                // is the difference between one `Vec<f32>` per vector and none
-                // (`docs/MAP_MANAGER_PLAN.md` §13.2).
-                if let Some(segment) = Self::open_ivf_plain_chunk_mapped(&path) {
-                    out.push(segment);
-                    continue;
-                }
-                // A chunk this cannot map (unreadable, or a layout the ranges
-                // reject) falls back to the decoding path below.
-            }
-            let Ok(bytes) = storage::chunk_store::read_file(&path) else {
-                continue;
-            };
-            if options.storage.eq_ignore_ascii_case("scalar_quantization") {
-                if let Some(segment) = Self::decode_ivf_sq_chunk(&bytes, options.sq_bits) {
-                    out.push(segment);
-                }
-                continue;
-            }
-            if options.storage.eq_ignore_ascii_case("product_quantization") {
-                if let Some(segment) = Self::decode_ivf_pq_chunk(&bytes, &options) {
-                    out.push(segment);
-                }
-                continue;
-            }
-            if let Some(segment) = Self::decode_ivf_plain_chunk(&bytes) {
-                out.push(segment);
-            }
+        self.catalog_index_files(table, index_id as u64)
+            .into_iter()
+            .filter_map(|(_, _, path)| Self::open_ivf_chunk(&path, &options))
+            .collect()
+    }
+
+    pub(crate) fn open_ivf_chunk(
+        path: &std::path::Path,
+        options: &IvfOptions,
+    ) -> Option<index::ivf::IvfSegment> {
+        if options.storage.eq_ignore_ascii_case("scalar_quantization") {
+            return Self::decode_ivf_sq_chunk(
+                &storage::chunk_store::read_file(path).ok()?,
+                options.sq_bits,
+            );
         }
-        out
+        if options.storage.eq_ignore_ascii_case("product_quantization") {
+            return Self::decode_ivf_pq_chunk(
+                &storage::chunk_store::read_file(path).ok()?,
+                options,
+            );
+        }
+        Self::open_ivf_plain_chunk_mapped(path)
+            .or_else(|| Self::decode_ivf_plain_chunk(&storage::chunk_store::read_file(path).ok()?))
     }
 
     /// Decodes a plain IVF chunk into the heap.

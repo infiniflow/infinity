@@ -17887,7 +17887,7 @@ mod tests {
             .await
             .unwrap();
             e.set_flush_dumps_mem_index(true);
-            e.flush().await.unwrap();
+            Box::pin(e.flush()).await.unwrap();
             // Leave the last batch in the WAL, past the persisted HNSW chunk.
             e.execute("INSERT INTO docs VALUES (2,[0,2]), (3,[0,3]);")
                 .await
@@ -17907,6 +17907,66 @@ mod tests {
                 assert_eq!(graph.rows(), &[1 << 32, (1 << 32) + 1]);
             }
         }
+        e.set_flush_dumps_mem_index(true);
+        Box::pin(e.flush()).await.unwrap();
+        drop(e);
+        let e = Box::pin(Engine::open_default_async(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(hnsw_mem_rows(&e).await, 0, "the dump covers both segments");
+
+        // Leave a later chunk in segment 1, then remove its prefix. Even a
+        // WAL row past that later chunk must wait until the segment is repaired.
+        e.execute("INSERT INTO docs VALUES (4,[0,4]);")
+            .await
+            .unwrap();
+        e.set_flush_dumps_mem_index(true);
+        Box::pin(e.flush()).await.unwrap();
+        let chunk = e
+            .index_files("docs", "vec_idx")
+            .into_iter()
+            .find(|p| p.ends_with("seg_1/chunk_0.idx"))
+            .unwrap();
+        assert!(chunk.with_file_name("chunk_1.idx").exists());
+        e.execute("INSERT INTO docs VALUES (5,[0,5]);")
+            .await
+            .unwrap();
+        drop(e);
+        let first_segment_chunk = chunk
+            .parent()
+            .unwrap()
+            .with_file_name("seg_0")
+            .join("chunk_0.idx");
+        tokio::fs::remove_file(first_segment_chunk).await.unwrap();
+        tokio::fs::remove_file(chunk).await.unwrap();
+        let e = Box::pin(Engine::open_default_async(dir.path()))
+            .await
+            .unwrap();
+        for graph in e.hnsw_mem_segments("default_db.docs", "vec").unwrap() {
+            let graph = graph.lock().await;
+            if graph.segment == 0 {
+                assert_eq!(graph.rows(), &[0], "the independent segment recovers");
+            } else {
+                assert!(
+                    graph.is_empty(),
+                    "an invalid segment has no recoverable tail"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ivf_chunk_coverage_includes_null_slots() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        e.execute("CREATE TABLE docs (vec EMBEDDING(FLOAT,2)); INSERT INTO docs VALUES ([1,0]), (NULL), ([0,1]); CREATE INDEX vi ON docs(vec) USING IVF WITH (metric=l2);").await.unwrap();
+        e.flush().await.unwrap();
+        drop(e);
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        assert!(e.tables.lock().unwrap()[&e.table_key("docs")]
+            .ivf_mem
+            .values()
+            .all(Vec::is_empty));
     }
 
     /// A reopened table's secondary index must keep indexing.

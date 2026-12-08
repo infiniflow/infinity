@@ -32,13 +32,6 @@ pub(crate) struct HnswIndexInMem {
     /// index cannot be split back into segments at dump time, which is why a
     /// multi-segment table had to rebuild per segment there.
     pub segment: u32,
-    /// `HnswIndexInMem::begin_row_id_`: the first row this graph holds. A
-    /// chunk's record names it, so an incremental dump of one segment starts
-    /// where the previous chunk ended.
-    ///
-    /// Set when the graph is created (the segment's base) and advanced as rows
-    /// arrive, so it always names the first row actually inserted.
-    begin_row_id: u64,
     handler: HnswHandler,
     /// Row id per added vector (the graph's labels).
     rows: Vec<u64>,
@@ -56,11 +49,10 @@ pub(crate) struct HnswIndexInMem {
 impl HnswIndexInMem {
     /// `InitAbstractIndexT`: the memory segment uses the index's encoding and
     /// metric (plain / LVQ / RaBitQ, l2 / ip / cosine), and its LSG config.
-    pub fn new_with(dims: usize, options: &HnswOptions, segment: u32, begin_row_id: u64) -> Self {
+    pub fn new_with(dims: usize, options: &HnswOptions, segment: u32) -> Self {
         Self {
             dims,
             segment,
-            begin_row_id,
             handler: HnswHandler::from_index(HnswIndex::with_encoding(
                 dims,
                 options.m,
@@ -72,11 +64,6 @@ impl HnswIndexInMem {
             rows: Vec::new(),
             lsg: options.lsg,
         }
-    }
-
-    /// `HnswIndexInMem::begin_row_id_`: the first row this graph holds.
-    pub fn begin_row_id(&self) -> u64 {
-        self.begin_row_id
     }
 
     /// `Add`: returns false when the vector does not match the segment's dims.
@@ -95,9 +82,6 @@ impl HnswIndexInMem {
             != 1
         {
             return false;
-        }
-        if self.rows.is_empty() {
-            self.begin_row_id = seq;
         }
         self.rows.push(seq);
         true
@@ -132,11 +116,6 @@ impl HnswIndexInMem {
         this.train_from_first_batch(&batch);
         if this.handler.insert_vecs_threaded(batch, threads).await != rows.len() {
             return false;
-        }
-        if let Some((first, _)) = rows.first() {
-            if this.rows.is_empty() {
-                this.begin_row_id = *first;
-            }
         }
         this.rows.extend(rows.iter().map(|(seq, _)| *seq));
         true
