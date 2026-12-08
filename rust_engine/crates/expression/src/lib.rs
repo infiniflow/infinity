@@ -2016,22 +2016,26 @@ mod tests {
         );
     }
 
-    /// SUBSTRING counts characters, accepts a negative start (from the end) and
-    /// clamps a range that runs past the end.
+    /// SUBSTRING is the reference's three-argument form: a zero-based start and
+    /// a length, clamped at the end of the string (`substring_impl.cpp:84-87`
+    /// registers only `(varchar, bigint, bigint)`).
     #[test]
     fn substring_positions() {
-        let s = |start: i64, len: Option<i64>| {
-            let mut args = vec![Value::Str("abcdef".into()), Value::Int(start)];
-            if let Some(l) = len {
-                args.push(Value::Int(l));
-            }
-            call("SUBSTRING", &args)
+        let s = |start: i64, len: i64| {
+            call(
+                "SUBSTRING",
+                &[
+                    Value::Str("abcdef".into()),
+                    Value::Int(start),
+                    Value::Int(len),
+                ],
+            )
         };
-        assert_eq!(s(0, Some(2)), Value::Str("ab".into()));
-        assert_eq!(s(2, None), Value::Str("cdef".into()));
-        assert_eq!(s(-2, None), Value::Str("ef".into()));
-        assert_eq!(s(4, Some(100)), Value::Str("ef".into()));
-        assert_eq!(s(100, Some(2)), Value::Str("".into()));
+        assert_eq!(s(0, 2), Value::Str("ab".into()));
+        assert_eq!(s(2, 100), Value::Str("cdef".into()));
+        assert_eq!(s(4, 100), Value::Str("ef".into()));
+        assert_eq!(s(100, 2), Value::Str("".into()));
+        assert_eq!(s(2, 0), Value::Str("".into()));
         assert_eq!(call("SUBSTR", &[Value::Int(1), Value::Int(0)]), Value::Null);
     }
 

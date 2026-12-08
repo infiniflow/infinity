@@ -36,10 +36,13 @@ mod tests {
     }
 
     fn slt_files(dir: &Path, out: &mut Vec<PathBuf>) {
-        let Ok(entries) = fs::read_dir(dir) else {
-            return;
-        };
-        for entry in entries.flatten() {
+        // A directory the corpus is expected to hold must not be skipped: an
+        // unreadable one would let the count checks pass without parsing it.
+        let entries = fs::read_dir(dir)
+            .unwrap_or_else(|e| panic!("cannot read slt directory {}: {e}", dir.display()));
+        for entry in entries {
+            let entry =
+                entry.unwrap_or_else(|e| panic!("cannot read an entry of {}: {e}", dir.display()));
             let path = entry.path();
             if path.is_dir() {
                 slt_files(&path, out);
@@ -55,6 +58,11 @@ mod tests {
     /// `statement error` blocks are skipped: they are statements the *engine* is
     /// expected to reject (a duplicate index, a bad option, a dangling comma),
     /// and which layer rejects them is not part of this test.
+    ///
+    /// The block boundary and line joining follow the conformance reader: a
+    /// record ends only at a truly empty line (a whitespace-only line is part of
+    /// the SQL), and the lines keep their own newlines, so an inline `--`
+    /// comment does not swallow the line after it.
     fn ok_statements(text: &str) -> Vec<(usize, String)> {
         let mut out = Vec::new();
         let mut lines = text.lines().enumerate();
@@ -62,16 +70,18 @@ mod tests {
             let Some(rest) = line.strip_prefix("statement ") else {
                 continue;
             };
-            let expect_ok = rest.trim() == "ok";
+            // `statement ok`, and the runner's `statement ok retry N backoff …`
+            // variant: the first word after `statement` is the expectation.
+            let expect_ok = rest.split_whitespace().next() == Some("ok");
             let mut sql = String::new();
             for (_, l) in lines.by_ref() {
-                if l.trim().is_empty() {
+                if l.is_empty() {
                     break;
                 }
                 if !sql.is_empty() {
-                    sql.push(' ');
+                    sql.push('\n');
                 }
-                sql.push_str(l.trim());
+                sql.push_str(l);
             }
             if expect_ok && !sql.is_empty() {
                 out.push((i + 1, sql));
