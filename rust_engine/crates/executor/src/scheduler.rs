@@ -126,11 +126,20 @@ impl TaskScheduler {
         // `TaskScheduler::Init`: `min(hardware_concurrency, CPULimit)` workers.
         // On hybrid P/E-core CPUs, default worker count to the P-core count so
         // async query workers stay on P-cores instead of spilling to E-cores.
+        //
+        // `[general] cpu_limit` reaches this as [`WORKER_LIMIT`]; the
+        // `INFINITY_WORKER_THREADS` escape hatch still wins over it, and the
+        // topology decides when neither is set.
+        let requested = WORKER_LIMIT.load(Ordering::Relaxed);
         let workers = std::env::var("INFINITY_WORKER_THREADS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|n| *n > 0)
+            .or_else(|| (requested > 0).then_some(requested))
             .unwrap_or_else(|| p_cores.as_ref().map_or(total_cpus, Vec::len));
+        // A limit above the hardware is pointless and would oversubscribe the
+        // pool the P/E-core split exists to avoid.
+        let workers = workers.min(total_cpus).max(1);
         // The blocking pool is left at tokio's default. It is not a concurrency
         // limit for the engine: tasklets are async tasks now, so the pool only
         // holds work that genuinely blocks. A cap of `cores + 4` made the pool
@@ -450,6 +459,21 @@ impl TaskScheduler {
     pub fn workers(&self) -> usize {
         self.workers
     }
+}
+
+/// A worker count requested before the runtime exists, from `[general]
+/// cpu_limit`.
+///
+/// `scheduler()` builds the runtime on first use, and `main` calls it before it
+/// reads any config, so the count has to be handed over beforehand. `0` means
+/// "not set" (env and topology decide).
+static WORKER_LIMIT: AtomicUsize = AtomicUsize::new(0);
+
+/// Cap the runtime's worker count. Must be called before the first
+/// [`scheduler()`]; later calls have no effect because the runtime is already
+/// built.
+pub fn set_worker_limit(workers: usize) {
+    WORKER_LIMIT.store(workers.max(1), Ordering::Relaxed);
 }
 
 pub fn scheduler() -> &'static TaskScheduler {

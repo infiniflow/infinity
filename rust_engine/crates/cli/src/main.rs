@@ -653,8 +653,45 @@ fn configured_interval(text: &str, key: &str) -> common::Result<Option<u64>> {
     }
 }
 
+/// `[general] cpu_limit` from the `-f/--config` file, resolved before the
+/// runtime exists.
+///
+/// `main` starts the process-wide scheduler before any config is parsed, and
+/// the worker count is fixed when it does, so the one setting that sizes that
+/// pool has to be read here first. Only an explicit, positive entry caps the
+/// count: the built-in default is the CPU topology, which the scheduler already
+/// applies, and a missing entry must not change it.
+fn args_cpu_limit(args: &[String]) -> Option<usize> {
+    let mut path = None;
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if let Some(rest) = a.strip_prefix("--config=") {
+            path = Some(rest.to_string());
+        } else if a == "-f" || a == "--config" {
+            if let Some(p) = args.get(i + 1) {
+                path = Some(p.clone());
+                i += 1;
+            }
+        }
+        i += 1;
+    }
+    let text = std::fs::read_to_string(path?).ok()?;
+    toml_value(&text, "cpu_limit")?
+        .trim()
+        .parse::<usize>()
+        .ok()
+        .filter(|n| *n > 0)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    // `[general] cpu_limit`: the worker count is fixed when the scheduler
+    // starts below, and the config is read only after that, so the limit is
+    // resolved here first (M-`TaskScheduler::Init`: `min(cores, CPULimit)`).
+    if let Some(limit) = args_cpu_limit(&args) {
+        executor::set_worker_limit(limit);
+    }
     // The process enters its runtime **exactly once**, here, and every command
     // below is a future driven by it. Nothing inside awaits a `block_on`: the
     // engine's runtime is the process's only one, and a nested `block_on` on it
