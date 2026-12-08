@@ -1255,6 +1255,11 @@ fn eval_datetime_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value>
             };
             dt_component(&val, &field.to_ascii_uppercase())
         }
+        // `CurrentDate`/`CurrentTime`/`CurrentTimestamp`: the wall clock shifted
+        // by `[general] time_zone_bias` (`config->hour_offset_` in C++).
+        "CURRENT_DATE" => Value::Str(common::datetime::local_now_text().0),
+        "CURRENT_TIME" => Value::Str(common::datetime::local_now_text().1),
+        "CURRENT_TIMESTAMP" => Value::Str(common::datetime::local_now_text().2),
         _ => return None,
     })
 }
@@ -1840,6 +1845,35 @@ mod tests {
             args: args.iter().map(|v| Expr::Literal(v.clone())).collect(),
         }
         .eval(&[])
+    }
+
+    /// `CurrentDate`/`CurrentTime`/`CurrentTimestamp` answer the wall clock as
+    /// text at the configured bias; the shape is fixed even though the value is
+    /// not.
+    #[test]
+    fn current_time_functions_answer_shaped_text() {
+        let date = call("CURRENT_DATE", &[]);
+        let Value::Str(date) = &date else {
+            panic!("current_date must be a string, got {date:?}");
+        };
+        assert_eq!(date.len(), 10, "{date}");
+        assert_eq!(&date[4..5], "-");
+
+        let time = call("CURRENT_TIME", &[]);
+        let Value::Str(time) = &time else {
+            panic!("current_time must be a string, got {time:?}");
+        };
+        assert_eq!(time.len(), 8, "{time}");
+        assert_eq!(&time[2..3], ":");
+
+        let ts = call("CURRENT_TIMESTAMP", &[]);
+        let Value::Str(ts) = &ts else {
+            panic!("current_timestamp must be a string, got {ts:?}");
+        };
+        assert_eq!(ts.len(), 19, "{ts}");
+        assert_eq!(&ts[10..11], " ");
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[13..14], ":");
     }
 
     /// The numeric functions the reference registers for every scalar type:

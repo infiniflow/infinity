@@ -80,6 +80,9 @@ pub const SCALAR_FUNCTIONS: &[&str] = &[
     "IS_NULL",
     // date / time
     "CENTURY",
+    "CURRENT_DATE",
+    "CURRENT_TIME",
+    "CURRENT_TIMESTAMP",
     "DATEPART",
     "DATE_PART",
     "DAY",

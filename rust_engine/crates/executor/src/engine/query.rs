@@ -1447,6 +1447,19 @@ impl Engine {
                     .lock()
                     .unwrap()
                     .insert(key.to_ascii_lowercase(), value.clone());
+                // `SET CONFIG time_zone_bias` (and `time_zone "UTC+8"`, whose
+                // suffix is the bias) shifts `current_date`/`current_time`/
+                // `current_timestamp`; the reference updates `hour_offset_` in
+                // the same step (`physical_command_impl.cpp:320-349`).
+                if key.eq_ignore_ascii_case("time_zone_bias") {
+                    if let Ok(hours) = value.trim().parse::<i32>() {
+                        common::datetime::set_time_zone_bias_hours(hours);
+                    }
+                } else if key.eq_ignore_ascii_case("time_zone") {
+                    if let Some(hours) = common::datetime::time_zone_bias_from_str(value) {
+                        common::datetime::set_time_zone_bias_hours(hours);
+                    }
+                }
                 // `SET CONFIG result_cache "clear"` empties the cache.
                 if key.eq_ignore_ascii_case("result_cache") && value.eq_ignore_ascii_case("clear") {
                     self.result_cache.lock().unwrap().clear();
