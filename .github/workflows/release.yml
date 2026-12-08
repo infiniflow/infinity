@@ -118,6 +118,16 @@ jobs:
       - name: Check out code
         uses: actions/checkout@v6
 
+      # `release.sh` uses GNU `date --rfc-3339`, `tar`'s GNU options and
+      # `sha256sum`; the macOS runner ships BSD versions. Install the GNU ones
+      # and put their `gnubin` directories on PATH under the usual names.
+      - name: Install GNU tools (macOS)
+        if: matrix.os == 'darwin'
+        run: |
+          brew install coreutils gnu-tar
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
+
       - name: Install the pinned toolchain
         # `rust-toolchain.toml` lives in `rust_engine/`, and rustup only reads the
         # file of the directory it is invoked from, so this has to run there.
@@ -305,15 +315,31 @@ jobs:
       - name: List the release payload
         run: ls -lh dist
 
+      # Every package job uploads a `SHA256SUMS` for its own arch, and
+      # `merge-multiple` lands them on one name, so only one arch's list would
+      # survive while `dist/` holds all three. Recompute over the merged files.
+      - name: Recompute checksums
+        run: |
+          cd dist
+          rm -f SHA256SUMS
+          shopt -s nullglob
+          files=(./*.tar.gz ./*.deb ./*.rpm)
+          if [[ ${#files[@]} -gt 0 ]]; then
+            sha256sum "${files[@]}" > SHA256SUMS
+          fi
+
       - name: Prepare release body
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           RELEASE_DATETIME=$(date --rfc-3339=seconds)
-          cat <<EOF > release_body.md
-          Release ${RELEASE_TAG} created from ${GITHUB_SHA} at ${RELEASE_DATETIME}
-
+          # A quoted heredoc keeps the Markdown backticks literal; the three
+          # variable values go in through `printf`, so no backtick is executed.
+          {
+            printf 'Release %s created from %s at %s\n\n' \
+              "${RELEASE_TAG}" "${GITHUB_SHA}" "${RELEASE_DATETIME}"
+            cat <<'BODY'
           Each architecture ships, at both a `<version>` and a `<version>~dev.<date>`:
 
           | Package | Contents |
@@ -324,7 +350,8 @@ jobs:
           Formats: `.deb` and `.rpm` for Linux, `.tar.gz` for Linux and macOS.
           The binaries do not depend on `libstdc++.so.6`; the only C library
           requirement is glibc, pinned in the packages to what the build needs.
-          EOF
+          BODY
+          } > release_body.md
 
       - name: Create release
         uses: softprops/action-gh-release@v2

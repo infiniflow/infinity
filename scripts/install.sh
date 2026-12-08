@@ -1,4 +1,4 @@
-#!/usr/bin/bash
+#!/usr/bin/env bash
 
 # Install an Infinity tarball.
 #
@@ -20,7 +20,7 @@
 #
 # The dictionary tree is *not* in the tarball: it is ~250 MB and a host only
 # needs the languages it indexes. Point the engine at a copy with
-# RAGFLOW_DICT_PATH, or install one under /usr/share/infinity/resource.
+# INFINITY_RESOURCE_PATH, or install one under /usr/share/infinity/resource.
 
 set -euo pipefail
 
@@ -58,11 +58,21 @@ TOP="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # added and nothing else. Paths are relative to $TOP and keep their leading
 # `usr/`: that prefix is part of the destination (`usr/bin` is /usr/bin), and
 # stripping it was how an earlier version installed into /bin.
-mapfile -t FILES < <(cd "$TOP" && find usr -type f | sort)
-mapfile -t DIRS < <(cd "$TOP" && find usr -type d | sort)
+# The operator's config is preserved on upgrade; every other file is replaced.
+# A fresh install writes the packaged default.
+CONFIG_REL="usr/etc/infinity_conf.toml"
+
+# The list is built with a `while read` loop rather than `mapfile`, which macOS's
+# stock bash 3.2 does not have.
+FILES=()
+while IFS= read -r rel; do FILES+=("$rel"); done < <(cd "$TOP" && find usr -type f | sort)
+DIRS=()
+while IFS= read -r rel; do DIRS+=("$rel"); done < <(cd "$TOP" && find usr -type d | sort)
 
 if [[ -n "$UNINSTALL" ]]; then
     for rel in "${FILES[@]}"; do
+        # An uninstall keeps the operator's config; it is theirs to edit.
+        [[ "$rel" == "$CONFIG_REL" ]] && continue
         rm -f "$ROOT/$rel"
     done
     # Reverse order: a directory is only removed once it is empty, and `|| true`
@@ -77,6 +87,12 @@ fi
 
 for rel in "${FILES[@]}"; do
     dest="$ROOT/$rel"
+    # Keep an operator's edited config across an upgrade; a fresh install still
+    # writes the packaged default.
+    if [[ "$rel" == "$CONFIG_REL" && -e "$dest" ]]; then
+        ok "kept the existing $rel"
+        continue
+    fi
     mkdir -p "$(dirname "$dest")"
     # Preserve the mode from the tarball: the engine must stay executable and
     # the config 0644. `install` also replaces an existing file cleanly, which
@@ -88,5 +104,5 @@ done
 ok "installed $(printf '%s\n' "${FILES[@]}" | wc -l | tr -d ' ') files under ${ROOT:-/}"
 echo
 echo "The engine reads its dictionaries from /usr/share/infinity/resource."
-echo "If they live elsewhere, export RAGFLOW_DICT_PATH before starting it, or"
+echo "If they live elsewhere, export INFINITY_RESOURCE_PATH before starting it, or"
 echo "copy a resource tree to /usr/share/infinity/resource."

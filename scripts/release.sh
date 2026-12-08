@@ -325,6 +325,26 @@ function build_rust() {
         envs+=("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$linker")
         ok "static libstdc++: no libstdc++.so.6 dependency"
     fi
+    # Pin the instruction set here too, not only in the workflow: a manual run
+    # otherwise falls back to `.cargo/config.toml`'s `target-cpu=native` while
+    # the package is still named `x86_64-v3`, so it can fault on an older CPU.
+    # The values match `.github/workflows/release.yml`.
+    if [[ "$HOST_OS" == linux ]]; then
+        case "$HOST_ARCH" in
+            amd64)
+                envs+=("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C target-cpu=x86-64-v3")
+                # RocksDB's C side; `-mpclmul` because no x86-64-vN level defines
+                # `__PCLMUL__` and `crc32c.cc` needs it.
+                envs+=("CFLAGS_x86_64_unknown_linux_gnu=-march=x86-64-v3 -mpclmul")
+                envs+=("CXXFLAGS_x86_64_unknown_linux_gnu=-march=x86-64-v3 -mpclmul")
+                ;;
+            arm64)
+                envs+=("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C target-cpu=neoverse-n2")
+                envs+=("CFLAGS_aarch64_unknown_linux_gnu=-mcpu=neoverse-n2")
+                envs+=("CXXFLAGS_aarch64_unknown_linux_gnu=-mcpu=neoverse-n2")
+                ;;
+        esac
+    fi
     # `RUSTC_WRAPPER` is cleared so a sccache binary that is not installed does
     # not fail the build; the release job installs the pinned toolchain itself.
     ( cd "$RUST_DIR" \
@@ -569,9 +589,13 @@ EOF
         install -m 0755 "$WORKSPACE/conf/postinst" "$root/DEBIAN/postinst"
         cat > "$root/DEBIAN/prerm" <<'PRERM'
 #!/usr/bin/bash
-# Stop the unit so an upgrade does not leave the old binary running while the
-# new one replaces it. `|| true`: the unit is not started on a fresh install.
-systemctl stop infinity 2>/dev/null || true
+# On an upgrade, stop the unit so the old binary is not running while the new
+# one replaces it, and record that it was up so `postinst` can restart it. A
+# fresh install or a removal leaves no marker.
+if [ "$1" = "upgrade" ] && systemctl is-active --quiet infinity; then
+    systemctl stop infinity 2>/dev/null || true
+    : > /run/infinity.was-active
+fi
 PRERM
         chmod 0755 "$root/DEBIAN/prerm"
     fi
@@ -605,9 +629,12 @@ function rpm() {
         post_block=$'%post\n'
         post_block+="$(sed 's/^/ /' "$WORKSPACE/conf/postinst")"$'\n'
         post_block+=$'\n%preun\n'
-        post_block+=$'# Stop the unit so an upgrade does not leave the old binary running while\n'
-        post_block+=$'# the new one replaces it, and tolerate the unit never having been started.\n'
-        post_block+=$'systemctl stop infinity 2>/dev/null || true\n'
+        post_block+=$'# On an upgrade ($1 == 1), record that the unit was running and stop it;\n'
+        post_block+=$'# `%post` restarts it. A fresh install or an erase leaves no marker.\n'
+        post_block+=$'if [ "$1" = "1" ] && systemctl is-active --quiet infinity; then\n'
+        post_block+=$'    systemctl stop infinity 2>/dev/null || true\n'
+        post_block+=$'    : > /run/infinity.was-active\n'
+        post_block+=$'fi\n'
     else
         files_block=$'/usr/lib/libinfinity_embedded.a\n/usr/lib/librag_analyzer.a\n/usr/include/infinity\n/usr/lib/pkgconfig\n/usr/share/doc/infinity-dev'
     fi
@@ -827,12 +854,18 @@ function publish_sdk() {
         return 0
     fi
     if [[ "$PRERELEASE" == "false" ]]; then
+        # Build from this checkout first: without it `uv publish` uploads
+        # whatever wheel already sits in `dist/`, which may be another commit's.
+        # Mirrors the `infinity-sdk` job in `.github/workflows/release.yml`.
         # The script runs with `set -x`, which would print the token as part
         # of the command. Inside the guarded section add `set +x` is not
         # enough (the shell echoes the `set +x` line either way), so pass the
         # secret through the environment `uv` reads instead of argv.
         set +x
-        cd "$WORKSPACE" && UV_PUBLISH_TOKEN="$PYPI_API_TOKEN" uv publish
+        cd "$WORKSPACE"
+        uv run --python 3.13 python/infinity_sdk/prepare_huqie.py
+        uv build --python 3.13
+        UV_PUBLISH_TOKEN="$PYPI_API_TOKEN" uv publish
         set -x
     else
         echo "Skipping twine upload because $RELEASE_TAG is a prerelease."
