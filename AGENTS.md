@@ -74,37 +74,12 @@ configure into an hour of compiling ~222 vcpkg ports from source:
 3. **Pass the overlay triplet and the chainload toolchain**, because the
    triplet definition lives in this repository, not in the image's vcpkg tree.
 
-The `ymake` wrapper does all of this (see §3.2). The raw commands it runs, for
-reference:
-
-```bash
-# $HOME is mounted at the same path, so a checkout under it is visible inside
-# the container at $PWD. A checkout elsewhere needs `-v "$PWD:$PWD"` as well.
-docker run -d --privileged --name infinity_build_x64_v3 \
-    -v $HOME:$HOME -v /boot:/boot -v /var/infinity:/var/infinity \
-    --network host infiniflow/infinity-x64-x64-v3-builder:latest
-
-# Once per container: libstdc++'s C++23 module metadata is not in the image.
-docker exec infinity_build_x64_v3 bash -c \
-  "cp $PWD/.github/workflows/x64-x64-libstdc++.modules.json \
-      /x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json"
-
-docker exec infinity_build_x64_v3 bash -c "
-  cd $PWD &&
-  SYS_ROOT=/x86_64-linux-gnu/x86_64-linux-gnu/sysroot/ GCC_TOOLCHAIN=/x86_64-linux-gnu \
-  cmake -G Ninja \
-    -DCMAKE_C_COMPILER=clang-20 -DCMAKE_CXX_COMPILER=clang++-20 \
-    -DCMAKE_TOOLCHAIN_FILE=\$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake \
-    -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=$PWD/cmake/toolchains/x86_64-linux-v3.cmake \
-    -DVCPKG_OVERLAY_TRIPLETS=$PWD/cmake/triplets \
-    -DVCPKG_TARGET_TRIPLET=x64-linux-v3 \
-    -DCMAKE_CXX_STDLIB_MODULES_JSON=/x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json \
-    -DCMAKE_BUILD_TYPE=Debug -S $PWD -B $PWD/cmake-build-debug"
-```
-
-`SYS_ROOT` and `GCC_TOOLCHAIN` are consumed by
+The `ymake` wrapper does all of this (see §3.2); `scripts/ymake.sh` is the
+readable form of the exact `docker run` / `docker exec` / `cmake` invocation,
+including the one-per-container copy of `libstdc++.modules.json` that the image
+lacks. `SYS_ROOT` and `GCC_TOOLCHAIN` are consumed by
 `cmake/triplets/x64-linux-v3.cmake`, which expands them into the per-port build
-commands. Without them the vcpkg ports fail to compile.
+commands; without them the vcpkg ports fail to compile.
 
 ### 3.2 `ymake` — the build shortcut
 
@@ -139,12 +114,10 @@ below are root-relative (`./scripts/ymake.sh`); from a subdirectory use
 - `init` wipes the build directory and reconfigures, so it costs a full rebuild
   of Infinity. It is applied implicitly when the build directory has no
   `CMakeCache.txt`. To reconfigure **without** wiping, run `cmake` by hand
-  inside the container with the same arguments (see §3.1), pointing `-B` at the
-  build directory you want (`cmake-build-debug`, `cmake-build-reldeb`,
-  `cmake-build-release`) and `-DCMAKE_BUILD_TYPE` at its matching type
-  (`Debug`, `RelWithDebInfo`, `Release`). `-B` selects the directory and `-D`
-  updates its cache: CMake always rewrites the directory `-B` names, even when
-  its name does not match the `CMAKE_BUILD_TYPE` you pass.
+  inside the container with the same arguments (see §3.1), pointing `-B` and
+  `-DCMAKE_BUILD_TYPE` at the build directory and type you want. CMake always
+  rewrites the directory `-B` names, even when its name does not match the
+  `CMAKE_BUILD_TYPE` you pass.
 - A configure on a fresh container resolves every vcpkg port from the image's
   binary cache; there is no compile step. If it starts building ports, the
   triplet or the cache mount is wrong — see §3.1.
@@ -470,10 +443,9 @@ so what a job *contains* matters as much as how long it takes. A function that
 mixes concerns is a poor job even when each part looks cheap:
 
 - **Separate CPU from I/O.** A function that decodes a block (CPU) and then
-  `fsync`s it (I/O) holds a pool thread through both. Under load the I/O half
-  sits waiting for the disk while the CPU half sits waiting for a thread,
-  and the two queues feed each other. Do the I/O in the caller (awaited) and
-  pool only the CPU, or the reverse.
+  `fsync`s it (I/O) holds a pool thread through both, and under load the two
+  queues feed each other. Do the I/O in the caller (awaited) and pool only the
+  CPU, or the reverse.
 - **Separate I/O from locks.** A job that takes a lock and then reads a file
   makes every other waiter queue behind the disk. Take the lock, copy what is
   needed, release it, then do the I/O.
@@ -589,11 +561,8 @@ async" wrapper:
   parked-worker path §7.2 forbids.
 - Move owned data into the job and return it, instead of cloning; the clone can
   cost more than the work you moved.
-- **The leaf must be pure CPU — split it if it is not.** A job that mixes
-  decoding with `fsync`, or takes a lock and then reads a file, holds a pool
-  thread through both and can deadlock against another job on the same
-  saturated pool. §7.5 gives the split rules; the fan-out signature enforces
-  the shape by taking a synchronous body that cannot await.
+- **The leaf must be pure CPU — split it if it is not** (§7.5). The fan-out
+  signature enforces the shape by taking a synchronous body that cannot await.
 - `block_in_place` is **not** an alternative to this list. It keeps the work on
   a worker and merely lets tokio replace that worker, hiding the cost rather
   than removing it. The fix is to make the leaf async (if it awaits) or
