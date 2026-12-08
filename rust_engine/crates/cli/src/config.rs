@@ -436,7 +436,9 @@ impl Config {
             }
             ("storage", "cleanup_interval") => self.cleanup_interval = parse_time_info(&string())?,
             ("storage", "compact_interval") => self.compact_interval = parse_time_info(&string())?,
-            ("storage", "mem_index_capacity") => self.mem_index_capacity = integer()? as u64,
+            ("storage", "mem_index_capacity") => {
+                self.mem_index_capacity = raw.parse().map_err(|_| ConfigError::InvalidConfig)?;
+            }
             ("storage", "flush_dumps_mem_index") => self.flush_dumps_mem_index = boolean()?,
             ("storage", "snapshot_dir") => self.snapshot_dir = string(),
             ("storage", "storage_type") => {
@@ -1164,6 +1166,24 @@ mod tests {
         on.apply_text("[storage]\nflush_dumps_mem_index = true\n")
             .unwrap();
         assert!(on.flush_dumps_mem_index());
+    }
+
+    #[test]
+    fn negative_mem_index_capacity_keeps_the_configured_capacity() {
+        let mut config = Config::default();
+        config
+            .apply_text("[storage]\nmem_index_capacity = -1\n")
+            .unwrap();
+        assert_eq!(config.mem_index_capacity(), 65_536);
+        assert!(config
+            .warnings()
+            .iter()
+            .any(|w| w.contains("mem_index_capacity")));
+
+        config
+            .apply_text("[storage]\nmem_index_capacity = 0\n")
+            .unwrap();
+        assert_eq!(config.mem_index_capacity(), 0);
     }
 
     /// C++: `ConfigTest.TestWrongParamNames`.
