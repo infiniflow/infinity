@@ -21,6 +21,9 @@
 
 use executor::{Engine, QueryResult};
 
+mod common;
+use common::{open, scratch_dir};
+
 const ROWS: &str = "INSERT INTO t VALUES (1, 'harmful chemical reaction'), \
                     (2, 'chemical processes are harmful'), (3, 'nothing here'), \
                     (4, 'abcdefgh famil xyz'), (5, 'medical chemicals'), \
@@ -32,18 +35,6 @@ fn sparsegram(name: &str) -> String {
 
 fn regular(name: &str) -> String {
     format!("CREATE INDEX {name} ON t (doc) USING FULLTEXT WITH (analyzer='standard');")
-}
-
-async fn scratch_dir() -> tempfile::TempDir {
-    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
-    tokio::fs::create_dir_all(&scratch).await.unwrap();
-    tempfile::tempdir_in(scratch).unwrap()
-}
-
-async fn open(dir: &tempfile::TempDir) -> Engine {
-    Engine::open_async(dir.path(), Default::default())
-        .await
-        .unwrap()
 }
 
 /// The `id` of each row `sql` returns, sorted.

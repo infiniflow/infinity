@@ -18,8 +18,6 @@
 //! by `src/unit_test/main/config_ut.cpp`; validation returns the reference's
 //! error categories (version, time zone, IP, byte size, log level, time info).
 
-#![allow(dead_code)]
-
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -50,12 +48,14 @@ fn buffer_size_for_memory(physical_memory: Option<u64>, cgroup_memory: Option<u6
 }
 
 /// C++: `ErrorCode` subset used by `Config::Init`.
+///
+/// The variants keep the reference's names verbatim, which is why every one
+/// shares the `Invalid` prefix.
+#[allow(clippy::enum_variant_names)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigError {
     InvalidConfig,
-    MismatchVersion,
     InvalidTimezone,
-    InvalidIpAddr,
     InvalidByteSize,
     InvalidLogLevel,
     InvalidTimeInfo,
@@ -63,8 +63,10 @@ pub enum ConfigError {
 
 /// Why `Config::set` refused one entry.
 ///
-/// `Unknown` and `Invalid` are handled differently on purpose: see
-/// [`SetOutcome`].
+/// `Unknown` and `Invalid` are handled differently on purpose: an unknown key
+/// is an operator using an older or newer spelling and is only worth a warning,
+/// while a known key with a malformed value is a real mistake in a setting the
+/// engine will use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetError {
     /// This build has no knob by that name (an old or a newer spelling).
@@ -77,23 +79,6 @@ impl From<ConfigError> for SetError {
     fn from(_: ConfigError) -> Self {
         SetError::Invalid
     }
-}
-
-/// What `Config::set` did with one `key = value` line.
-///
-/// The three cases have to stay distinguishable: an unknown key is an operator
-/// using an older or newer spelling and is only worth a warning, while a known
-/// key with a malformed value is a real mistake in a setting the engine will
-/// use. Collapsing them (the old `Result<(), ConfigError>`) is what made both
-/// fatal.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SetOutcome {
-    /// The value was parsed and stored.
-    Applied,
-    /// No such knob in this build: ignored, with a warning.
-    Unknown,
-    /// A known knob with a value it cannot take.
-    Invalid,
 }
 
 /// C++: `LogLevel`.
@@ -182,6 +167,11 @@ pub struct Config {
     cleanup_interval: u64,
     compact_interval: u64,
     mem_index_capacity: u64,
+    /// `[storage] flush_dumps_mem_index`: `FLUSH DATA` also dumps every memory
+    /// index into its chunk. Off by default, because the reference's flush is a
+    /// bare checkpoint and the cross-engine byte gate compares directories after
+    /// `flush_data()`.
+    flush_dumps_mem_index: bool,
     snapshot_dir: String,
 
     lru_num: usize,
@@ -253,6 +243,7 @@ impl Default for Config {
             cleanup_interval: DEFAULT_CLEANUP_INTERVAL_SECS,
             compact_interval: 10,
             mem_index_capacity: 65536,
+            flush_dumps_mem_index: false,
             snapshot_dir: "/var/infinity/snapshot".into(),
             lru_num: 7,
             temp_dir: "/var/infinity/tmp".into(),
@@ -273,6 +264,13 @@ impl Default for Config {
 /// knowledge of, so they are skipped without a second warning each.
 const UNUSED_SECTION: &str = "\u{0}unused";
 
+// The accessors in this impl mirror the reference `Config` API one-to-one. The
+// binary reads the fields it needs through `apply_text`/`resolved_settings` and
+// the typed helpers (`log_settings`, `buffer_manager_size`, …); the rest exist
+// so the config unit tests can assert the parsed value the way
+// `config_ut.cpp` does. The allow is scoped to this impl rather than the file,
+// so a genuinely unused item elsewhere is still reported.
+#[allow(dead_code)]
 impl Config {
     /// C++: `Config::Init(path, nullptr)`.
     pub fn init(&mut self, path: Option<&Path>) -> Result<(), ConfigError> {
@@ -438,7 +436,10 @@ impl Config {
             }
             ("storage", "cleanup_interval") => self.cleanup_interval = parse_time_info(&string())?,
             ("storage", "compact_interval") => self.compact_interval = parse_time_info(&string())?,
-            ("storage", "mem_index_capacity") => self.mem_index_capacity = integer()? as u64,
+            ("storage", "mem_index_capacity") => {
+                self.mem_index_capacity = raw.parse().map_err(|_| ConfigError::InvalidConfig)?;
+            }
+            ("storage", "flush_dumps_mem_index") => self.flush_dumps_mem_index = boolean()?,
             ("storage", "snapshot_dir") => self.snapshot_dir = string(),
             ("storage", "storage_type") => {
                 self.storage_type = match string().to_ascii_lowercase().as_str() {
@@ -675,6 +676,9 @@ impl Config {
     }
     pub fn mem_index_capacity(&self) -> u64 {
         self.mem_index_capacity
+    }
+    pub fn flush_dumps_mem_index(&self) -> bool {
+        self.flush_dumps_mem_index
     }
     pub fn snapshot_dir(&self) -> &str {
         &self.snapshot_dir
@@ -1151,6 +1155,35 @@ mod tests {
         assert!(!config.object_storage_https());
         assert_eq!(config.lru_num(), 8);
         assert_eq!(config.result_cache(), "off");
+    }
+
+    /// `[storage] flush_dumps_mem_index` is off by default and comes back as a
+    /// bool, so the server reads it from `Config` rather than re-parsing text.
+    #[test]
+    fn flush_dumps_mem_index_is_a_config_bool() {
+        assert!(!Config::default().flush_dumps_mem_index());
+        let mut on = Config::default();
+        on.apply_text("[storage]\nflush_dumps_mem_index = true\n")
+            .unwrap();
+        assert!(on.flush_dumps_mem_index());
+    }
+
+    #[test]
+    fn negative_mem_index_capacity_keeps_the_configured_capacity() {
+        let mut config = Config::default();
+        config
+            .apply_text("[storage]\nmem_index_capacity = -1\n")
+            .unwrap();
+        assert_eq!(config.mem_index_capacity(), 65_536);
+        assert!(config
+            .warnings()
+            .iter()
+            .any(|w| w.contains("mem_index_capacity")));
+
+        config
+            .apply_text("[storage]\nmem_index_capacity = 0\n")
+            .unwrap();
+        assert_eq!(config.mem_index_capacity(), 0);
     }
 
     /// C++: `ConfigTest.TestWrongParamNames`.

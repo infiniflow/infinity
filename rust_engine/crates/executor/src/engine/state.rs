@@ -1166,6 +1166,88 @@ pub(crate) fn cacheable_result(res: &QueryResult) -> bool {
     matches!(res, QueryResult::Rows { rows, .. } if rows.len() <= 4096)
 }
 
+/// A wall-clock expression can change the final rows without a database write.
+/// The plan's base-table scan cache is independent of these expressions.
+pub(crate) fn select_reads_clock(stmt: &Statement) -> bool {
+    let Statement::Select {
+        items,
+        from,
+        join,
+        where_pred,
+        group_by,
+        having,
+        order_by,
+        search,
+        ctes,
+        cross_tables,
+        limit_expr,
+        offset_expr,
+        ..
+    } = stmt
+    else {
+        return false;
+    };
+    let reads_clock = |name: &str, args: &[ExprAst]| {
+        is_clock_function(name)
+            || ((name.eq_ignore_ascii_case("SUBQUERY") || name.eq_ignore_ascii_case("EXISTS"))
+                && matches!(args, [ExprAst::Literal(Literal::Str(sql))] if nested_select_reads_clock(sql)))
+    };
+    let derived_reads_clock = from
+        .iter()
+        .chain(join.iter().map(|join| &join.table))
+        .chain(cross_tables)
+        .any(|source| {
+            source
+                .split_whitespace()
+                .next()
+                .is_some_and(|word| word.eq_ignore_ascii_case("select"))
+                && nested_select_reads_clock(source)
+        });
+    items
+        .iter()
+        .any(|item| item.contains_function(&reads_clock))
+        || where_pred
+            .iter()
+            .chain(having.as_deref())
+            .any(|pred| pred.contains_function(&reads_clock))
+        || group_by
+            .iter()
+            .chain(order_by.iter().filter_map(|key| key.expr.as_ref()))
+            .chain(limit_expr)
+            .chain(offset_expr)
+            .any(|expr| expr.contains_function(&reads_clock))
+        || search
+            .iter()
+            .flat_map(|search| &search.matches)
+            .any(|term| {
+                term.args.iter().any(|arg| {
+                    arg.contains_function(&reads_clock)
+                        || matches!(arg, ExprAst::Literal(Literal::Str(options))
+                        if search_option(options, "filter").is_some_and(|sql| {
+                            parse_filter_predicate(&sql)
+                                .is_ok_and(|pred| pred.contains_function(&reads_clock))
+                        }))
+                }) || term
+                    .filter
+                    .as_ref()
+                    .is_some_and(|pred| pred.contains_function(&reads_clock))
+            })
+        || ctes.iter().any(|cte| select_reads_clock(&cte.query))
+        || derived_reads_clock
+}
+
+fn is_clock_function(name: &str) -> bool {
+    ["current_date", "current_time", "current_timestamp"]
+        .iter()
+        .any(|clock| name.eq_ignore_ascii_case(clock))
+}
+
+/// Scalar subqueries and derived tables carry SQL until execution. Inspect
+/// their parsed expressions before deciding whether to cache the outer query.
+fn nested_select_reads_clock(sql: &str) -> bool {
+    parser::parse_one(sql).is_ok_and(|stmt| select_reads_clock(&stmt))
+}
+
 /// True when a statement is a search: a `SELECT` carrying a `SEARCH` clause.
 ///
 /// These are the reads the memory governor admits like writes. The distinction

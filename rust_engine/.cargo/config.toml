@@ -86,10 +86,9 @@ rustflags = [
 # `std::simd`'s `f32x8` can use 256-bit SVE registers instead of being split
 # across two 128-bit NEON ones. The default `generic` target has `neon` only.
 #
-# This is a bigger commitment than the x86 side: `sve2` is absent from ARMv8
-# parts, and a binary built this way faults on them. It is pinned because the
-# release lane and the arm64 test lane both run on that hardware; a build meant
-# for older ARM servers needs the override changed to `generic`.
+# `sve2` is absent from ARMv8 parts, and a binary built this way faults on them.
+# The ARMv9 test lane runs on that hardware. `scripts/release.sh` instead uses
+# `target-cpu=generic` with `-march=armv8-a` for the published Linux packages.
 #
 # The CI also sets `CFLAGS`/`CXXFLAGS_aarch64_unknown_linux_gnu=-mcpu=neoverse-n2`,
 # for the same reason as on x86_64: the RocksDB build script sees the `native`

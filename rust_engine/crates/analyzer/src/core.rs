@@ -1470,28 +1470,36 @@ impl UserDefinedScripts {
             .unwrap_or_else(|| path.to_string())
     }
 
+    /// The shared body of `analyze_fn` / `term_weight_fn`: a missing module and
+    /// a registered module without the requested callable are different errors
+    /// in the reference, so the distinction is kept here too.
+    fn script_fn<T>(
+        &self,
+        module: &str,
+        pick: impl FnOnce(&UserDefinedScript) -> &Option<T>,
+    ) -> Result<T, UserDefinedError>
+    where
+        T: Clone,
+    {
+        let modules = self.modules.lock().unwrap();
+        let script = modules.get(module).ok_or(UserDefinedError::MissingModule)?;
+        pick(script)
+            .clone()
+            .ok_or(UserDefinedError::MissingFunction)
+    }
+
     pub(crate) fn analyze_fn(
         &self,
         module: &str,
     ) -> Result<UserDefinedAnalyzeFn, UserDefinedError> {
-        let modules = self.modules.lock().unwrap();
-        let script = modules.get(module).ok_or(UserDefinedError::MissingModule)?;
-        script
-            .analyze
-            .clone()
-            .ok_or(UserDefinedError::MissingFunction)
+        self.script_fn(module, |script| &script.analyze)
     }
 
     pub(crate) fn term_weight_fn(
         &self,
         module: &str,
     ) -> Result<UserDefinedTermWeightFn, UserDefinedError> {
-        let modules = self.modules.lock().unwrap();
-        let script = modules.get(module).ok_or(UserDefinedError::MissingModule)?;
-        script
-            .term_weight
-            .clone()
-            .ok_or(UserDefinedError::MissingFunction)
+        self.script_fn(module, |script| &script.term_weight)
     }
 }
 

@@ -938,41 +938,38 @@ fn like_match(text: &str, pattern: &str, escape: char) -> bool {
 /// Evaluates a scalar function. The name must be one of the functions registered
 /// in [`registry`]: callers construct calls through [`registry::func`], which
 /// rejects an unknown name at bind time instead of letting it evaluate to NULL.
+/// Evaluates a scalar function. The name must be one of the functions registered
+/// in [`registry`]: callers construct calls through [`registry::func`], which
+/// rejects an unknown name at bind time instead of letting it evaluate to NULL.
+///
+/// Each family lives in its own helper, so a new function joins its family's
+/// match instead of growing this dispatcher. The families' name sets are
+/// disjoint, so the order of the calls does not affect the answer.
 fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
+    let up = name.to_ascii_uppercase();
+    for family in [
+        eval_numeric_func as fn(&str, &[Expr], &[Value]) -> Option<Value>,
+        eval_string_func as fn(&str, &[Expr], &[Value]) -> Option<Value>,
+        eval_like_func as fn(&str, &[Expr], &[Value]) -> Option<Value>,
+        eval_json_func as fn(&str, &[Expr], &[Value]) -> Option<Value>,
+        eval_datetime_func as fn(&str, &[Expr], &[Value]) -> Option<Value>,
+        eval_predicate_func as fn(&str, &[Expr], &[Value]) -> Option<Value>,
+    ] {
+        if let Some(value) = family(&up, args, row) {
+            return value;
+        }
+    }
+    // `registry::func` rejects every name no family implements, so this is
+    // only reachable through a hand-built expression; it answers NULL rather
+    // than panicking.
+    Value::Null
+}
+
+/// The numeric family: one arm per name, each NULL on a non-numeric argument.
+fn eval_numeric_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
     let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
     let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
-    match name.to_ascii_uppercase().as_str() {
-        // An interval literal is carried as a tagged string.
-        "INTERVAL" => match a0() {
-            Value::Str(s) => {
-                let (n, unit) = s.trim().split_once(' ').unwrap_or((s.trim(), ""));
-                match n.parse::<i64>() {
-                    Ok(v) => Value::Str(format!("{INTERVAL_TAG}{v} {unit}")),
-                    Err(_) => Value::Null,
-                }
-            }
-            _ => Value::Null,
-        },
-        "EXTRACT" => {
-            let field = match a0() {
-                Value::Str(s) => s.to_ascii_uppercase(),
-                _ => return Value::Null,
-            };
-            let src = match a1() {
-                Value::Str(s) => s,
-                other => other.to_slt_string(),
-            };
-            dt_component(&src, &field)
-        }
-        // The parser rewrites `EXTRACT(<field> FROM x)` to `extract_<field>(x)`.
-        n if n.starts_with("EXTRACT_") => {
-            let field = &n["EXTRACT_".len()..];
-            let src = match a0() {
-                Value::Str(s) => s,
-                other => other.to_slt_string(),
-            };
-            dt_component(&src, field)
-        }
+    Some(match name {
         "POW" | "POWER" => match (a0().as_f64(), a1().as_f64()) {
             (Some(x), Some(y)) => Value::Float(x.powf(y)),
             _ => Value::Null,
@@ -1018,16 +1015,16 @@ fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
             // returns a float, rounded to `n` decimal places (negative `n`
             // rounds to tens/hundreds/…).
             if args.len() < 2 {
-                return match x {
+                return Some(match x {
                     Value::Int(i) => Value::Int(i),
                     Value::Float(f) => Value::Float(f.round()),
                     _ => Value::Null,
-                };
+                });
             }
             let xf = match &x {
                 Value::Float(f) => *f,
                 Value::Int(i) => *i as f64,
-                _ => return Value::Null,
+                _ => return Some(Value::Null),
             };
             let n = match a1() {
                 Value::Int(i) => i,
@@ -1039,7 +1036,7 @@ fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
         }
         "TRUNC" | "TRUNCATE" => {
             let Some(xf) = a0().as_f64() else {
-                return Value::Null;
+                return Some(Value::Null);
             };
             let n = match a1() {
                 Value::Int(i) => i,
@@ -1052,6 +1049,15 @@ fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
             Value::Str(format!("{t:.prec$}", prec = n.max(0) as usize))
         }
         // 1-based position of a substring, or 0 when absent
+        _ => return None,
+    })
+}
+
+/// The string family. Every arm answers NULL for a non-string argument.
+fn eval_string_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
+    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    Some(match name {
         "CHAR_POSITION" | "STRPOS" | "INSTR" => match (a0(), a1()) {
             (Value::Str(hay), Value::Str(needle)) => match hay.find(&needle) {
                 Some(i) => Value::Int(hay[..i].chars().count() as i64 + 1),
@@ -1087,27 +1093,6 @@ fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
             Value::Str(s) => Value::Str(s.trim_end().to_string()),
             _ => Value::Null,
         },
-        "LIKE" | "NOT_LIKE" | "ILIKE" | "NOT_ILIKE" => {
-            let text = match a0() {
-                Value::Null => return Value::Null,
-                Value::Str(s) => s,
-                other => other.to_slt_string(),
-            };
-            let pattern = match a1() {
-                Value::Null => return Value::Null,
-                Value::Str(s) => s,
-                other => other.to_slt_string(),
-            };
-            let up = name.to_ascii_uppercase();
-            let ci = up == "ILIKE" || up == "NOT_ILIKE";
-            let neg = up == "NOT_LIKE" || up == "NOT_ILIKE";
-            let matched = if ci {
-                like_match(&text.to_lowercase(), &pattern.to_lowercase(), '\\')
-            } else {
-                like_match(&text, &pattern, '\\')
-            };
-            Value::Bool(matched != neg)
-        }
         "SUBSTRING" | "SUBSTR" => match a0() {
             Value::Str(s) => {
                 let chars: Vec<char> = s.chars().collect();
@@ -1128,6 +1113,49 @@ fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
             }
             _ => Value::Null,
         },
+        "MD5" => match a0() {
+            Value::Str(s) => Value::Str(md5::md5_hex(&s)),
+            other => Value::Str(md5::md5_hex(&other.to_slt_string())),
+        },
+        _ => return None,
+    })
+}
+
+/// The four LIKE spellings, which differ only in case folding and negation.
+fn eval_like_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
+    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    Some(match name {
+        "LIKE" | "NOT_LIKE" | "ILIKE" | "NOT_ILIKE" => {
+            let text = match a0() {
+                Value::Null => return Some(Value::Null),
+                Value::Str(s) => s,
+                other => other.to_slt_string(),
+            };
+            let pattern = match a1() {
+                Value::Null => return Some(Value::Null),
+                Value::Str(s) => s,
+                other => other.to_slt_string(),
+            };
+            let up = name.to_ascii_uppercase();
+            let ci = up == "ILIKE" || up == "NOT_ILIKE";
+            let neg = up == "NOT_LIKE" || up == "NOT_ILIKE";
+            let matched = if ci {
+                like_match(&text.to_lowercase(), &pattern.to_lowercase(), '\\')
+            } else {
+                like_match(&text, &pattern, '\\')
+            };
+            Value::Bool(matched != neg)
+        }
+        _ => return None,
+    })
+}
+
+/// The JSON family: extract, contains and parse.
+fn eval_json_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
+    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    Some(match name {
         "JSON_EXTRACT"
         | "JSON_EXTRACT_STRING"
         | "JSON_EXTRACT_INT"
@@ -1138,59 +1166,28 @@ fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
         | "JSON_EXISTS_PATH" => {
             let doc = match a0() {
                 Value::Str(s) => s,
-                _ => return Value::Null,
+                _ => return Some(Value::Null),
             };
             let path = match a1() {
                 Value::Str(s) => s,
-                _ => return Value::Null,
+                _ => return Some(Value::Null),
             };
             json::extract_typed(&doc, &path, &name.to_ascii_lowercase())
         }
         "JSON_CONTAINS" => {
             let doc = match a0() {
                 Value::Str(s) => s,
-                _ => return Value::Null,
+                _ => return Some(Value::Null),
             };
             if args.len() == 2 {
-                return json::contains_value(&doc, &a1());
+                return Some(json::contains_value(&doc, &a1()));
             }
             let path = match a1() {
                 Value::Str(s) => s,
-                _ => return Value::Null,
+                _ => return Some(Value::Null),
             };
             let target = args.get(2).map(|e| e.eval(row)).unwrap_or(Value::Null);
             json::contains(&doc, &path, &target)
-        }
-        "MD5" => match a0() {
-            Value::Str(s) => Value::Str(md5::md5_hex(&s)),
-            other => Value::Str(md5::md5_hex(&other.to_slt_string())),
-        },
-        "ISNAN" => Value::Bool(matches!(a0(), Value::Float(f) if f.is_nan())),
-        "ISINF" => Value::Bool(matches!(a0(), Value::Float(f) if f.is_infinite())),
-        "ISFINITE" => Value::Bool(
-            matches!(a0(), Value::Float(f) if f.is_finite() || matches!(a0(), Value::Int(_))),
-        ),
-        "IS_NULL" => Value::Bool(matches!(a0(), Value::Null)),
-        "IS_NOT_NULL" => Value::Bool(!matches!(a0(), Value::Null)),
-        "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "QUARTER" | "ERA" | "CENTURY"
-        | "EPOCH" | "WEEKOFYEAR" | "WEEK" | "DAYOFMONTH" | "DAYOFYEAR" | "WEEKDAY"
-        | "DAYOFWEEK" => {
-            let s = match a0() {
-                Value::Str(s) => s,
-                _ => return Value::Null,
-            };
-            dt_component(&s, &name.to_ascii_uppercase())
-        }
-        "DATEPART" | "DATE_PART" => {
-            let field = match a0() {
-                Value::Str(s) => s,
-                _ => return Value::Null,
-            };
-            let val = match a1() {
-                Value::Str(s) => s,
-                _ => return Value::Null,
-            };
-            dt_component(&val, &field.to_ascii_uppercase())
         }
         "PARSE_JSON" => match a0() {
             Value::Str(s) => match json::parse(&s) {
@@ -1199,18 +1196,104 @@ fn eval_func(name: &str, args: &[Expr], row: &[Value]) -> Value {
             },
             _ => Value::Null,
         },
+        _ => return None,
+    })
+}
+
+/// The date/time family, including both EXTRACT spellings.
+fn eval_datetime_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
+    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    Some(match name {
+        "INTERVAL" => match a0() {
+            Value::Str(s) => {
+                let (n, unit) = s.trim().split_once(' ').unwrap_or((s.trim(), ""));
+                match n.parse::<i64>() {
+                    Ok(v) => Value::Str(format!("{INTERVAL_TAG}{v} {unit}")),
+                    Err(_) => Value::Null,
+                }
+            }
+            _ => Value::Null,
+        },
+        "EXTRACT" => {
+            let field = match a0() {
+                Value::Str(s) => s.to_ascii_uppercase(),
+                _ => return Some(Value::Null),
+            };
+            let src = match a1() {
+                Value::Str(s) => s,
+                other => other.to_slt_string(),
+            };
+            dt_component(&src, &field)
+        }
+        // The parser rewrites `EXTRACT(<field> FROM x)` to `extract_<field>(x)`.
+        n if n.starts_with("EXTRACT_") => {
+            let field = &n["EXTRACT_".len()..];
+            let src = match a0() {
+                Value::Str(s) => s,
+                other => other.to_slt_string(),
+            };
+            dt_component(&src, field)
+        }
+        "YEAR" | "MONTH" | "DAY" | "HOUR" | "MINUTE" | "SECOND" | "QUARTER" | "ERA" | "CENTURY"
+        | "EPOCH" | "WEEKOFYEAR" | "WEEK" | "DAYOFMONTH" | "DAYOFYEAR" | "WEEKDAY"
+        | "DAYOFWEEK" => {
+            let s = match a0() {
+                Value::Str(s) => s,
+                _ => return Some(Value::Null),
+            };
+            dt_component(&s, &name.to_ascii_uppercase())
+        }
+        "DATEPART" | "DATE_PART" => {
+            let field = match a0() {
+                Value::Str(s) => s,
+                _ => return Some(Value::Null),
+            };
+            let val = match a1() {
+                Value::Str(s) => s,
+                _ => return Some(Value::Null),
+            };
+            dt_component(&val, &field.to_ascii_uppercase())
+        }
+        // `CurrentDate`/`CurrentTime`/`CurrentTimestamp`: the wall clock shifted
+        // by `[general] time_zone_bias` (`config->hour_offset_` in C++).
+        "CURRENT_DATE" => Value::Str(common::datetime::local_now_text().0),
+        "CURRENT_TIME" => Value::Str(common::datetime::local_now_text().1),
+        "CURRENT_TIMESTAMP" => Value::Str(common::datetime::local_now_text().2),
+        _ => return None,
+    })
+}
+
+/// Type-inspection predicates and CAST.
+fn eval_predicate_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
+    let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
+    let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
+    Some(match name {
+        "ISNAN" => Value::Bool(matches!(a0(), Value::Float(f) if f.is_nan())),
+        "ISINF" => Value::Bool(matches!(a0(), Value::Float(f) if f.is_infinite())),
+        // An integer is finite by construction. The `Value::Int` arm has to be
+        // outside the `matches!` guard: a guard only runs after the pattern
+        // matched, so `matches!(x, Value::Float(f) if … || matches!(x, Value::Int(_)))`
+        // can never see an `Int` and answered `false` for every integer.
+        "ISFINITE" => Value::Bool(match a0() {
+            Value::Float(f) => f.is_finite(),
+            Value::Int(_) => true,
+            _ => false,
+        }),
+        "IS_NULL" => Value::Bool(matches!(a0(), Value::Null)),
+        "IS_NOT_NULL" => Value::Bool(!matches!(a0(), Value::Null)),
         "CAST" => {
             let ty = match a1() {
                 Value::Str(s) => s.to_ascii_uppercase(),
-                _ => return Value::Null,
+                _ => return Some(Value::Null),
             };
             cast_value(&a0(), &ty)
         }
         // `registry::func` rejects every other name, so this arm is unreachable for
         // calls built through it; a hand-built expression still yields NULL rather
         // than panicking.
-        _ => Value::Null,
-    }
+        _ => return None,
+    })
 }
 
 /// Computes an aggregate over `rows`. Empty `cols` means `COUNT(*)`.
@@ -1753,5 +1836,351 @@ mod tests {
             .eval(&[]),
             Value::Null
         );
+    }
+
+    /// Calls `func(name, args...)` with literal arguments.
+    fn call(name: &str, args: &[Value]) -> Value {
+        Expr::Func {
+            name: name.into(),
+            args: args.iter().map(|v| Expr::Literal(v.clone())).collect(),
+        }
+        .eval(&[])
+    }
+
+    /// `CurrentDate`/`CurrentTime`/`CurrentTimestamp` answer the wall clock as
+    /// text at the configured bias; the shape is fixed even though the value is
+    /// not.
+    #[test]
+    fn current_time_functions_answer_shaped_text() {
+        let date = call("CURRENT_DATE", &[]);
+        let Value::Str(date) = &date else {
+            panic!("current_date must be a string, got {date:?}");
+        };
+        assert_eq!(date.len(), 10, "{date}");
+        assert_eq!(&date[4..5], "-");
+
+        let time = call("CURRENT_TIME", &[]);
+        let Value::Str(time) = &time else {
+            panic!("current_time must be a string, got {time:?}");
+        };
+        assert_eq!(time.len(), 8, "{time}");
+        assert_eq!(&time[2..3], ":");
+
+        let ts = call("CURRENT_TIMESTAMP", &[]);
+        let Value::Str(ts) = &ts else {
+            panic!("current_timestamp must be a string, got {ts:?}");
+        };
+        assert_eq!(ts.len(), 19, "{ts}");
+        assert_eq!(&ts[10..11], " ");
+        assert_eq!(&ts[4..5], "-");
+        assert_eq!(&ts[13..14], ":");
+    }
+
+    /// The numeric functions the reference registers for every scalar type:
+    /// each one answers NULL on a non-numeric argument rather than coercing it.
+    #[test]
+    fn numeric_scalar_functions() {
+        let cases = [
+            ("LN", 1.0f64, 1.0f64.ln()),
+            ("LOG10", 10.0, 1.0),
+            ("LOG2", 2.0, 1.0),
+            ("EXP", 1.0, 1.0f64.exp()),
+        ];
+        for (name, input, expected) in cases {
+            assert_eq!(
+                call(name, &[Value::Float(input)]),
+                Value::Float(expected),
+                "{name}"
+            );
+            // A string is not a number here; the reference yields NULL.
+            assert_eq!(call(name, &[Value::Str("1".into())]), Value::Null, "{name}");
+        }
+        for (name, expected) in [("CEIL", 2.0), ("CEILING", 2.0), ("FLOOR", 1.0)] {
+            assert_eq!(
+                call(name, &[Value::Float(1.2)]),
+                Value::Float(expected),
+                "{name}"
+            );
+            assert_eq!(call(name, &[Value::Null]), Value::Null, "{name}");
+        }
+        assert_eq!(
+            call("POW", &[Value::Int(2), Value::Int(10)]),
+            Value::Float(1024.0)
+        );
+        assert_eq!(
+            call("POWER", &[Value::Float(4.0), Value::Float(0.5)]),
+            Value::Float(2.0)
+        );
+        // A non-numeric operand makes the whole call NULL, not a partial answer.
+        assert_eq!(call("POW", &[Value::Int(2), Value::Null]), Value::Null);
+    }
+
+    /// `EXTRACT(<field> FROM x)` arrives as `extract_<field>(x)` after the
+    /// parser rewrite; both spellings must answer the same component.
+    #[test]
+    fn extract_has_two_spellings() {
+        assert_eq!(
+            call(
+                "EXTRACT",
+                &[Value::Str("year".into()), Value::Str("2020-03-04".into())]
+            ),
+            Value::Int(2020)
+        );
+        assert_eq!(
+            call("EXTRACT_YEAR", &[Value::Str("2020-03-04".into())]),
+            Value::Int(2020)
+        );
+        // A non-string source is rendered the way SELECT renders it.
+        assert_eq!(call("EXTRACT_YEAR", &[Value::Int(2020)]), Value::Int(2020));
+        // A field name the calendar does not have is NULL.
+        assert_eq!(
+            call(
+                "EXTRACT",
+                &[Value::Str("nope".into()), Value::Str("2020-03-04".into())]
+            ),
+            Value::Null
+        );
+        assert_eq!(call("EXTRACT_YEAR", &[Value::Null]), Value::Null);
+    }
+
+    /// INTERVAL only accepts `"<n> <unit>"`; anything else is NULL rather than a
+    /// half-built tagged string.
+    #[test]
+    fn interval_requires_a_number() {
+        assert_eq!(
+            call("INTERVAL", &[Value::Str("10 DAY".into())]),
+            Value::Str(format!("{INTERVAL_TAG}10 DAY"))
+        );
+        assert_eq!(
+            call("INTERVAL", &[Value::Str("ten DAY".into())]),
+            Value::Null
+        );
+        assert_eq!(call("INTERVAL", &[Value::Int(10)]), Value::Null);
+    }
+
+    /// The string functions: each one is NULL on a non-string argument, so a
+    /// numeric column never renders into a string by accident.
+    #[test]
+    fn string_scalar_functions() {
+        assert_eq!(
+            call("LOWER", &[Value::Str("AbC".into())]),
+            Value::Str("abc".into())
+        );
+        assert_eq!(call("LOWER", &[Value::Null]), Value::Null);
+        for (name, expected) in [
+            ("REVERSE", "cba"),
+            ("TRIM", "a b"),
+            ("LTRIM", "a b  "),
+            ("RTRIM", "  a b"),
+        ] {
+            let input = match name {
+                "TRIM" => "  a b  ",
+                "LTRIM" => "  a b  ",
+                "RTRIM" => "  a b  ",
+                _ => "abc",
+            };
+            assert_eq!(
+                call(name, &[Value::Str(input.into())]),
+                Value::Str(expected.into()),
+                "{name}"
+            );
+        }
+        // CHAR_POSITION is 1-based and answers 0 for "absent", not NULL.
+        assert_eq!(
+            call(
+                "CHAR_POSITION",
+                &[Value::Str("héllo".into()), Value::Str("llo".into())]
+            ),
+            Value::Int(3),
+            "positions count characters, not bytes"
+        );
+        assert_eq!(
+            call(
+                "STRPOS",
+                &[Value::Str("abc".into()), Value::Str("z".into())]
+            ),
+            Value::Int(0)
+        );
+        assert_eq!(
+            call("INSTR", &[Value::Str("abc".into()), Value::Int(1)]),
+            Value::Null
+        );
+        assert_eq!(
+            call("MD5", &[Value::Str("abc".into())]),
+            Value::Str("900150983cd24fb0d6963f7d28e17f72".into())
+        );
+        // MD5 renders a non-string the way SELECT does.
+        assert_eq!(
+            call("MD5", &[Value::Int(1)]),
+            Value::Str("c4ca4238a0b923820dcc509a6f75849b".into())
+        );
+    }
+
+    /// SUBSTRING is the reference's three-argument form: a zero-based start and
+    /// a length, clamped at the end of the string (`substring_impl.cpp:84-87`
+    /// registers only `(varchar, bigint, bigint)`).
+    #[test]
+    fn substring_positions() {
+        let s = |start: i64, len: i64| {
+            call(
+                "SUBSTRING",
+                &[
+                    Value::Str("abcdef".into()),
+                    Value::Int(start),
+                    Value::Int(len),
+                ],
+            )
+        };
+        assert_eq!(s(0, 2), Value::Str("ab".into()));
+        assert_eq!(s(2, 100), Value::Str("cdef".into()));
+        assert_eq!(s(4, 100), Value::Str("ef".into()));
+        assert_eq!(s(100, 2), Value::Str("".into()));
+        assert_eq!(s(2, 0), Value::Str("".into()));
+        assert_eq!(call("SUBSTR", &[Value::Int(1), Value::Int(0)]), Value::Null);
+    }
+
+    /// The four LIKE spellings differ only in case sensitivity and negation;
+    /// the test pins all four, because a swap here silently changes a filter.
+    #[test]
+    fn like_spellings() {
+        assert_eq!(
+            call("LIKE", &[Value::Str("abc".into()), Value::Str("a%".into())]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            call(
+                "NOT_LIKE",
+                &[Value::Str("abc".into()), Value::Str("a%".into())]
+            ),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            call(
+                "ILIKE",
+                &[Value::Str("ABC".into()), Value::Str("a%".into())]
+            ),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            call(
+                "NOT_ILIKE",
+                &[Value::Str("ABC".into()), Value::Str("a%".into())]
+            ),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            call("LIKE", &[Value::Str("ABC".into()), Value::Str("a%".into())]),
+            Value::Bool(false)
+        );
+    }
+
+    #[test]
+    fn json_contains_forms() {
+        // `JsonManager::json_contains` (`json_manager_impl.cpp:444`) returns
+        // false unless the document itself is an array, and then compares the
+        // token against the top-level elements only.
+        let doc = Value::Str("[1,2,\"x\"]".into());
+        assert_eq!(
+            call("JSON_CONTAINS", &[doc.clone(), Value::Int(2)]),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            call("JSON_CONTAINS", &[doc.clone(), Value::Int(3)]),
+            Value::Bool(false)
+        );
+        // An object is not an array, so it contains nothing.
+        assert_eq!(
+            call(
+                "JSON_CONTAINS",
+                &[Value::Str(r#"{"a":1}"#.into()), Value::Int(1)]
+            ),
+            Value::Bool(false)
+        );
+        // Three arguments navigate to the path first; there an array *does*
+        // match element-wise.
+        let nested = Value::Str(r#"{"b":[1,2]}"#.into());
+        assert_eq!(
+            call(
+                "JSON_CONTAINS",
+                &[nested.clone(), Value::Str("$.b".into()), Value::Int(1)]
+            ),
+            Value::Bool(true)
+        );
+        assert_eq!(
+            call(
+                "JSON_CONTAINS",
+                &[nested, Value::Str("$.b".into()), Value::Int(9)]
+            ),
+            Value::Bool(false)
+        );
+        assert_eq!(
+            call("JSON_CONTAINS", &[Value::Null, Value::Int(1)]),
+            Value::Null
+        );
+    }
+
+    /// The predicate helpers never coerce: `ISNAN(1)` is false because 1 is not a
+    /// float, and IS_NULL is the only one that reads NULL as true.
+    #[test]
+    fn predicate_helpers() {
+        assert_eq!(call("ISNAN", &[Value::Float(f64::NAN)]), Value::Bool(true));
+        assert_eq!(call("ISNAN", &[Value::Int(1)]), Value::Bool(false));
+        assert_eq!(
+            call("ISINF", &[Value::Float(f64::INFINITY)]),
+            Value::Bool(true)
+        );
+        assert_eq!(call("ISINF", &[Value::Float(1.0)]), Value::Bool(false));
+        assert_eq!(call("ISFINITE", &[Value::Float(1.0)]), Value::Bool(true));
+        assert_eq!(call("ISFINITE", &[Value::Int(1)]), Value::Bool(true));
+        assert_eq!(
+            call("ISFINITE", &[Value::Float(f64::NAN)]),
+            Value::Bool(false)
+        );
+        assert_eq!(call("IS_NULL", &[Value::Null]), Value::Bool(true));
+        assert_eq!(call("IS_NULL", &[Value::Int(0)]), Value::Bool(false));
+        assert_eq!(call("IS_NOT_NULL", &[Value::Null]), Value::Bool(false));
+        assert_eq!(call("IS_NOT_NULL", &[Value::Int(0)]), Value::Bool(true));
+    }
+
+    #[test]
+    fn date_part_and_parse_json() {
+        assert_eq!(
+            call(
+                "DATEPART",
+                &[Value::Str("month".into()), Value::Str("2020-03-04".into())]
+            ),
+            Value::Int(3)
+        );
+        assert_eq!(
+            call("DATE_PART", &[Value::Null, Value::Str("2020-03-04".into())]),
+            Value::Null
+        );
+        // PARSE_JSON normalises the document and NULLs a malformed one.
+        assert_eq!(
+            call("PARSE_JSON", &[Value::Str(r#"{ "a" : 1 }"#.into())]),
+            Value::Str(r#"{"a":1}"#.into())
+        );
+        assert_eq!(
+            call("PARSE_JSON", &[Value::Str("{oops".into())]),
+            Value::Null
+        );
+        assert_eq!(call("PARSE_JSON", &[Value::Int(1)]), Value::Null);
+    }
+
+    #[test]
+    fn cast_and_unknown_names() {
+        assert_eq!(
+            call("CAST", &[Value::Str("42".into()), Value::Str("int".into())]),
+            Value::Int(42)
+        );
+        // A missing type argument is NULL, not "cast to the default type".
+        assert_eq!(call("CAST", &[Value::Str("42".into())]), Value::Null);
+        assert_eq!(
+            call("CAST", &[Value::Str("42".into()), Value::Null]),
+            Value::Null
+        );
+        // `registry::func` rejects unknown names, so this arm is only reachable
+        // through a hand-built expression; it must answer NULL, not panic.
+        assert_eq!(call("NO_SUCH_FUNCTION", &[Value::Int(1)]), Value::Null);
     }
 }

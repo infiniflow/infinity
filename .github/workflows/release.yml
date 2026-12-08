@@ -1,5 +1,28 @@
 name: release
 
+# Builds one set of packages per architecture by calling scripts/release.sh on a
+# runner of that architecture, then publishes them to a single GitHub release.
+#
+# The script owns the packaging: it runs `cargo build --release`, assembles
+# `infinity` (binary + unit + config) and `infinity-dev` (static archives +
+# headers + pkg-config) at a dev version and, for official tags, a release
+# version. It links the static C++ runtime on Linux. This workflow only
+# decides *which* arch runs where, and does the one thing the script cannot do
+# per-arch: the multi-arch Docker image.
+#
+# Why one job per architecture rather than one job building all of them:
+#   - `release.sh` packages the host's own architecture only, deliberately. A
+#     cross-compiled Rust binary is a different toolchain problem (workflow 3
+#     of AGENTS.md section 3), and a package whose binary is the wrong machine
+#     code is worse than a missing package.
+#   - `ubuntu-24.04-arm` is a native arm64 runner, so arm64 needs no QEMU.
+#   - macOS is a separate job because it ships a tarball only and needs no
+#     dpkg/rpm.
+#
+# Both Linux runners are pinned to 24.04 rather than `-latest`: the binary links
+# against the runner's glibc, and 24.04 is the documented floor (glibc 2.39).
+# `-latest` would silently raise that floor when GitHub moves it.
+
 on:
   schedule:
     - cron: '0 13 * * *'  # This schedule runs every 13:00:00Z(21:00:00+08:00)
@@ -20,6 +43,11 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
+
+env:
+  # Every job builds the same commit; a shallow clone is enough for that and
+  # makes the checkout faster than the C++ pipeline's `submodules: recursive`.
+  RUST_BACKTRACE: "1"
 
 jobs:
   prepare:
@@ -47,193 +75,241 @@ jobs:
           echo "release_tag=${RELEASE_TAG}" >> ${GITHUB_OUTPUT}
           echo "prerelease=${PRERELEASE}" >> ${GITHUB_OUTPUT}
 
-  build:
+  # One job per architecture. `arch` names the runner and the package suffix;
+  # `target_cpu` is what release.sh uses to name an x86-64 microarchitecture
+  # level and is empty for arm64.
+  #
+  # Package sets are uploaded to the same release from every job (gh upload
+  # --clobber merges rather than replaces), so no arch waits for another.
+  packages:
     needs: prepare
+    name: packages (${{ matrix.arch }}${{ matrix.target_cpu && format('-{0}', matrix.target_cpu) || '' }})
     strategy:
+      fail-fast: false
       matrix:
+        # Only the x86-64-v3 baseline ships: v2 is below what the SIMD kernels
+        # are worth compiling against and v4 excludes every CPU older than
+        # Sapphire Rapids, so neither was ever a level anyone installed.
+        #
+        # `os` is spelled out on every entry, not only on macOS: a `!matrix.os`
+        # condition reading an *undefined* key is not obvious, and two rows
+        # differing only in `runs-on` are what make the job name ambiguous.
+        #
+        # The amd64 runner is pinned to `ubuntu-24.04` rather than
+        # `ubuntu-latest`: the binary is linked against the build host's glibc,
+        # and the documented floor (glibc 2.39) is exactly 24.04's. `-latest`
+        # moves to the next LTS on its own schedule, which would raise the floor
+        # of the published packages without a line changing here.
         include:
-          # - target: x64-v1
-          #   builder_image: infiniflow/infinity-x64-x64-v1-builder:latest
-          - target: x64-v2
-            builder_image: infiniflow/infinity-x64-x64-v2-builder:latest
-          - target: x64-v3
-            builder_image: infiniflow/infinity-x64-x64-v3-builder:latest
-          - target: x64-v4
-            builder_image: infiniflow/infinity-x64-x64-v4-builder:latest
-          - target: arm64
-            builder_image: infiniflow/infinity-x64-arm64-builder:latest
-    runs-on: ubuntu-latest
+          - os: linux
+            arch: amd64
+            runs-on: ubuntu-24.04
+            target_cpu: x86-64-v3
+          - os: linux
+            arch: arm64
+            runs-on: ubuntu-24.04-arm
+            target_cpu: ""
+          - os: darwin
+            arch: arm64
+            runs-on: macos-latest
+            target_cpu: ""
+    runs-on: ${{ matrix.runs-on }}
     steps:
-    - name: Check out code
-      uses: actions/checkout@v6
-      with:
-        submodules: recursive
+      - name: Check out code
+        uses: actions/checkout@v6
 
-    - name: Start builder container
-      run: |
-        BUILDER_CONTAINER=infinity_builder
-        echo "BUILDER_CONTAINER=${BUILDER_CONTAINER}" >> ${GITHUB_ENV}
-        TZ=$(readlink -f /etc/localtime | awk -F '/zoneinfo/' '{print $2}')
-        docker run -d --name ${BUILDER_CONTAINER} -e TZ=${TZ} -e UV_INDEX=https://pypi.org/simple/ -v ${PWD}:/infinity ${{ matrix.builder_image }}
+      # `release.sh` uses GNU `date --rfc-3339`, `tar`'s GNU options and
+      # `sha256sum`; the macOS runner ships BSD versions. Install the GNU ones
+      # and put their `gnubin` directories on PATH under the usual names.
+      - name: Install GNU tools (macOS)
+        if: matrix.os == 'darwin'
+        run: |
+          brew install coreutils gnu-tar
+          echo "$(brew --prefix coreutils)/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$(brew --prefix gnu-tar)/libexec/gnubin" >> "$GITHUB_PATH"
 
-    - name: Create libstdc++ modules JSON for cross-compilation
-      run: |
-        case ${{ matrix.target }} in
-        x64-v1 | x64-v2 | x64-v3 | x64-v4) docker exec ${BUILDER_CONTAINER} bash -c "cp /infinity/.github/workflows/x64-x64-libstdc++.modules.json /x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json";;
-        arm64) docker exec ${BUILDER_CONTAINER} bash -c "cp /infinity/.github/workflows/x64-arm64-libstdc++.modules.json /x86_64-aarch64-none-linux-gnu-15.2.1/lib/gcc/aarch64-none-linux-gnu/15.2.1/libstdc++.modules.json";;
-        esac
+      - name: Install the pinned toolchain
+        # `rust-toolchain.toml` lives in `rust_engine/`, and rustup only reads the
+        # file of the directory it is invoked from, so this has to run there.
+        working-directory: rust_engine
+        run: rustup toolchain install --profile minimal
 
-    - name: Build release version
-      env:
-        RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-      run: |
-        case ${{ matrix.target }} in
-          x64-v1)
-            export TRIPLET=x64-linux-v1
-            export SYS_ROOT=/x86_64-linux-gnu/x86_64-linux-gnu/sysroot/
-            export GCC_TOOLCHAIN=/x86_64-linux-gnu/
-            export DEB_ARCH=amd64
-            export RPM_ARCH=x86_64
-            export PACKAGE_SUFFIX=v1
-            export CHAINLOAD_TOOLCHAIN=x86_64-linux-v1.cmake
-            export STDLIB_MODULES_JSON=/x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json
-            ;;
-          x64-v2)
-            export TRIPLET=x64-linux-v2
-            export SYS_ROOT=/x86_64-linux-gnu/x86_64-linux-gnu/sysroot/
-            export GCC_TOOLCHAIN=/x86_64-linux-gnu/
-            export DEB_ARCH=amd64
-            export RPM_ARCH=x86_64
-            export PACKAGE_SUFFIX=v2
-            export CHAINLOAD_TOOLCHAIN=x86_64-linux-v2.cmake
-            export STDLIB_MODULES_JSON=/x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json
-            ;;
-          x64-v3)
-            export TRIPLET=x64-linux-v3
-            export SYS_ROOT=/x86_64-linux-gnu/x86_64-linux-gnu/sysroot/
-            export GCC_TOOLCHAIN=/x86_64-linux-gnu/
-            export DEB_ARCH=amd64
-            export RPM_ARCH=x86_64
-            export PACKAGE_SUFFIX=v3
-            export CHAINLOAD_TOOLCHAIN=x86_64-linux-v3.cmake
-            export STDLIB_MODULES_JSON=/x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json
-            ;;
-          x64-v4)
-            export TRIPLET=x64-linux-v4
-            export SYS_ROOT=/x86_64-linux-gnu/x86_64-linux-gnu/sysroot/
-            export GCC_TOOLCHAIN=/x86_64-linux-gnu/
-            export DEB_ARCH=amd64
-            export RPM_ARCH=x86_64
-            export PACKAGE_SUFFIX=v4
-            export CHAINLOAD_TOOLCHAIN=x86_64-linux-v4.cmake
-            export STDLIB_MODULES_JSON=/x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json
-            ;;
-          arm64)
-            export TRIPLET=arm64-linux
-            export SYS_ROOT=/x86_64-aarch64-none-linux-gnu-15.2.1/aarch64-none-linux-gnu/libc/
-            export GCC_TOOLCHAIN=/x86_64-aarch64-none-linux-gnu-15.2.1/
-            export DEB_ARCH=arm64
-            export RPM_ARCH=aarch64
-            export PACKAGE_SUFFIX=
-            export CHAINLOAD_TOOLCHAIN=arm64-linux.cmake
-            export STDLIB_MODULES_JSON=/x86_64-aarch64-none-linux-gnu-15.2.1/lib/gcc/aarch64-none-linux-gnu/15.2.1/libstdc++.modules.json
-            ;;
-        esac
+      - name: Install sccache
+        uses: mozilla-actions/sccache-action@v0.0.9
 
-        docker exec ${BUILDER_CONTAINER} bash -c "apt-fast -y update && apt-fast install -y rpm"
+      - name: Configure sccache
+        # The workspace sets `rustc-wrapper = "sccache"` and cargo has no
+        # fallback, so the binary has to be on PATH. `release.sh` passes
+        # RUSTC_WRAPPER through, which is what makes this take effect.
+        run: |
+          echo "SCCACHE_GHA_ENABLED=true" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
 
-        docker exec ${BUILDER_CONTAINER} bash -c "
-            git config --global safe.directory \"*\" && \
-            cd /infinity && rm -fr cmake-build-reldeb && mkdir -p cmake-build-reldeb && \
-            SYS_ROOT=${SYS_ROOT} GCC_TOOLCHAIN=${GCC_TOOLCHAIN} cmake -G Ninja \
-              -DCMAKE_C_COMPILER=clang-20 \
-              -DCMAKE_CXX_COMPILER=clang++-20 \
-              -DCMAKE_TOOLCHAIN_FILE=\$VCPKG_ROOT/scripts/buildsystems/vcpkg.cmake \
-              -DVCPKG_CHAINLOAD_TOOLCHAIN_FILE=\$PWD/cmake/toolchains/${CHAINLOAD_TOOLCHAIN} \
-              -DVCPKG_OVERLAY_TRIPLETS=\$PWD/cmake/triplets \
-              -DVCPKG_TARGET_TRIPLET=${TRIPLET} \
-              -DCMAKE_CXX_STDLIB_MODULES_JSON=${STDLIB_MODULES_JSON} \
-              -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-              -DCPACK_PACKAGE_VERSION=${RELEASE_TAG} \
-              -DPACKAGE_SUFFIX=${PACKAGE_SUFFIX} \
-              -DCPACK_DEBIAN_PACKAGE_ARCHITECTURE=${DEB_ARCH} \
-              -DCPACK_RPM_PACKAGE_ARCHITECTURE=${RPM_ARCH} \
-              -S /infinity -B /infinity/cmake-build-reldeb && \
-            cmake --build /infinity/cmake-build-reldeb --target infinity && \
-            cd /infinity/cmake-build-reldeb && cpack"
+      - name: Install Linux build dependencies
+        # clang/libclang for `librocksdb-sys` (bindgen), mold for the link, and
+        # the two packages release.sh shells out to. Deliberately no vcpkg and no
+        # builder image: the C++ engine is not built here.
+        if: matrix.os == 'linux'
+        run: |
+          for attempt in 1 2 3; do
+            sudo apt-get update -qq &&
+              sudo apt-get install -y -qq clang libclang-dev mold dpkg-dev rpm &&
+              break
+            echo "apt failed (attempt ${attempt}/3); retrying" >&2
+            sleep $((attempt * 15))
+            [ "${attempt}" = 3 ] && exit 1
+          done
+          if ! command -v ld.mold >/dev/null 2>&1; then
+            sudo ln -sf "$(command -v mold)" /usr/bin/ld.mold
+          fi
+          # clang-sys needs libclang, and its search is overridden by
+          # LIBCLANG_PATH. Point it at the LLVM that ships libclang.so*.
+          so=$(ls /usr/lib/llvm-*/lib/libclang.so* 2>/dev/null | sort -V | tail -1)
+          if [ -n "$so" ]; then
+            echo "LIBCLANG_PATH=$(dirname "$so")" >> "$GITHUB_ENV"
+          fi
 
-    - name: Upload artifacts
-      uses: actions/upload-artifact@v4
-      with:
-        name: release-${{ matrix.target }}
-        path: |
-          cmake-build-reldeb/infinity-*.deb
-          cmake-build-reldeb/infinity-*.rpm
-          cmake-build-reldeb/infinity-*.tar.gz
-        retention-days: 1
+      - name: Install macOS build dependencies
+        # `librocksdb-sys` runs bindgen, whose build script links against
+        # `@rpath/libclang.dylib`; on the runner that rpath does not resolve, so
+        # dyld is handed the SDK directory. The same directory is given to
+        # clang-sys through LIBCLANG_PATH.
+        if: matrix.os == 'darwin'
+        run: |
+          dir=""
+          for candidate in "$(xcode-select -p)/usr/lib" \
+                           "$(xcode-select -p)/Toolchains/XcodeDefault.xctoolchain/usr/lib" \
+                           /Library/Developer/CommandLineTools/usr/lib; do
+            if [ -f "${candidate}/libclang.dylib" ]; then dir="${candidate}"; break; fi
+          done
+          if [ -z "${dir}" ]; then
+            brew install llvm
+            dir="$(brew --prefix llvm)/lib"
+          fi
+          echo "LIBCLANG_PATH=${dir}" >> "${GITHUB_ENV}"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=${dir}:${HOME}/lib:/usr/local/lib:/usr/lib" \
+            >> "${GITHUB_ENV}"
+          ls -l "${dir}/libclang.dylib"
 
-    - name: Set up QEMU
-      if: matrix.target == 'arm64'
-      uses: docker/setup-qemu-action@v3
-      with:
-        platforms: arm64
+      - name: Build and package
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          # ARCH names the runner and the package suffix; TARGET_CPU selects the
+          # x86-64 level and is empty for arm64 and macOS.
+          RUST_TARGET_CPU: ${{ matrix.target_cpu }}
+        run: |
+          # DIST_ONLY: the release is created once, by the `release` job, from
+          # every arch's artifacts. A job that uploaded directly would race the
+          # others on the same release.
+          #
+          # SKIP_DOCKER: the image is a separate job. SKIP_SDK: the Python SDK is
+          # not per-arch. SKIP_RETAG: the tag is what triggered this run.
+          DIST_ONLY=1 SKIP_DOCKER=1 SKIP_SDK=1 SKIP_RETAG=1 \
+            bash scripts/release.sh "${RELEASE_TAG}"
 
-    - name: Set up Docker Buildx
-      if: matrix.target == 'arm64'
-      uses: docker/setup-buildx-action@v3
+      - name: Upload packages
+        uses: actions/upload-artifact@v4
+        with:
+          # The macOS job shares an `arch` value with the arm64 job, and two
+          # artifacts cannot share a name, so the OS is part of it.
+          name: packages-${{ matrix.os }}-${{ matrix.arch }}-${{ matrix.target_cpu || 'native' }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 1
 
-    - name: Build and push image
-      env:
-        RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-      run: |
-        docker login --username infiniflow --password-stdin <<< ${{ secrets.DOCKERHUB_TOKEN }}
+  # The image is built once, on a Linux runner, from the amd64 package set:
+  # pushing a multi-arch manifest from a mixed set of runners needs buildx and
+  # QEMU, and the C++ pipeline's equivalent (five per-target images) is not what
+  # this rewrite is for. `release.sh --docker` is not a mode it has; the image
+  # is assembled here from the same inputs the script used.
+  image:
+    needs: [prepare, packages]
+    # Pinned to 24.04 for the same reason the amd64 packages job is: this job
+    # rebuilds the binary, and the base image it goes into is glibc 2.39. A
+    # `-latest` that moved to a newer LTS would produce a binary the image
+    # cannot load.
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+        with:
+          submodules: recursive
 
-        if [[ "${{ matrix.target }}" == "arm64" ]]; then
-          docker buildx build \
-          --platform linux/arm64 \
-          -t infiniflow/infinity:${RELEASE_TAG}-arm64 \
-          -f scripts/Dockerfile_infinity \
-          --push .
-        else
+      - name: Install the pinned toolchain
+        working-directory: rust_engine
+        run: rustup toolchain install --profile minimal
+
+      - name: Install build dependencies
+        run: |
+          for attempt in 1 2 3; do
+            sudo apt-get update -qq &&
+              sudo apt-get install -y -qq clang libclang-dev mold dpkg-dev rpm &&
+              break
+            sleep $((attempt * 15))
+            [ "${attempt}" = 3 ] && exit 1
+          done
+          if ! command -v ld.mold >/dev/null 2>&1; then
+            sudo ln -sf "$(command -v mold)" /usr/bin/ld.mold
+          fi
+          so=$(ls /usr/lib/llvm-*/lib/libclang.so* 2>/dev/null | sort -V | tail -1)
+          [ -n "$so" ] && echo "LIBCLANG_PATH=$(dirname "$so")" >> "$GITHUB_ENV"
+
+      - name: Build the engine for the image
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          RUST_TARGET_CPU: x86-64-v3
+        run: |
+          # DIST_ONLY so this job only produces the binary and the image; the
+          # packages job already published the deb/rpm/tarballs.
+          DIST_ONLY=1 SKIP_DOCKER=1 SKIP_SDK=1 SKIP_RETAG=1 \
+            bash scripts/release.sh "${RELEASE_TAG}"
+
+      - name: Build and push image
+        env:
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        run: |
+          docker login --username infiniflow --password-stdin <<< ${{ secrets.DOCKERHUB_TOKEN }}
+          # `Dockerfile_infinity` copies `resource/` and a file named `infinity`
+          # from its context, so the context holds exactly those two - the same
+          # layout `release.sh` gives it.
+          ctx="${RUNNER_TEMP}/image-context"
+          rm -rf "$ctx" && mkdir -p "$ctx"
+          cp -a resource "$ctx/resource"
+          install -D -m 0755 rust_engine/target/release/infinity "$ctx/infinity"
           docker build \
-          -t infiniflow/infinity:${RELEASE_TAG}-${{ matrix.target }} \
-          -f scripts/Dockerfile_infinity .
-          docker push infiniflow/infinity:${RELEASE_TAG}-${{ matrix.target }}
-        fi
+            -t infiniflow/infinity:${RELEASE_TAG}-x86_64-v3 \
+            -f scripts/Dockerfile_infinity "$ctx"
+          docker push infiniflow/infinity:${RELEASE_TAG}-x86_64-v3
 
   release:
-    needs: [prepare, build]
+    needs: [prepare, packages]
     runs-on: ubuntu-latest
     steps:
-      # - name: Download x64-v1 artifacts
-      #   uses: actions/download-artifact@v4
-      #   with:
-      #     name: release-x64-v1
-      #     path: artifacts/x64-v1
-
-      - name: Download x64-v2 artifacts
+      # Download every arch's set into one directory: `dist/` is what the
+      # upload globs walk, and `merge-multiple` is what keeps the artifact
+      # subdirectories out of the file names.
+      - name: Download packages
         uses: actions/download-artifact@v4
         with:
-          name: release-x64-v2
-          path: artifacts/x64-v2
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
 
-      - name: Download x64-v3 artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: release-x64-v3
-          path: artifacts/x64-v3
+      - name: List the release payload
+        run: ls -lh dist
 
-      - name: Download x64-v4 artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: release-x64-v4
-          path: artifacts/x64-v4
-
-      - name: Download arm64 artifacts
-        uses: actions/download-artifact@v4
-        with:
-          name: release-arm64
-          path: artifacts/arm64
+      # Every package job uploads a `SHA256SUMS` for its own arch, and
+      # `merge-multiple` lands them on one name, so only one arch's list would
+      # survive while `dist/` holds all three. Recompute over the merged files.
+      - name: Recompute checksums
+        run: |
+          cd dist
+          rm -f SHA256SUMS
+          shopt -s nullglob
+          files=(./*.tar.gz ./*.deb ./*.rpm)
+          if [[ ${#files[@]} -gt 0 ]]; then
+            sha256sum "${files[@]}" > SHA256SUMS
+          fi
 
       - name: Prepare release body
         env:
@@ -241,9 +317,24 @@ jobs:
           PRERELEASE: ${{ needs.prepare.outputs.prerelease }}
         run: |
           RELEASE_DATETIME=$(date --rfc-3339=seconds)
-          cat <<EOF > release_body.md
-          Release ${RELEASE_TAG} created from ${GITHUB_SHA} at ${RELEASE_DATETIME}
-          EOF
+          # A quoted heredoc keeps the Markdown backticks literal; the three
+          # variable values go in through `printf`, so no backtick is executed.
+          {
+            printf 'Release %s created from %s at %s\n\n' \
+              "${RELEASE_TAG}" "${GITHUB_SHA}" "${RELEASE_DATETIME}"
+            cat <<'BODY'
+          Each architecture ships a `<version>~dev.<date>` package set. Official tags also ship a `<version>` set.
+
+          | Package | Contents |
+          |---|---|
+          | `infinity-<arch>` | the server binary, its systemd unit and its config |
+          | `infinity-dev-<arch>` | `libinfinity_embedded.a` and `librag_analyzer.a` with their C headers and pkg-config files |
+
+          Formats: `.deb` and `.rpm` for Linux, `.tar.gz` for Linux and macOS.
+          The binaries do not depend on `libstdc++.so.6`; the only C library
+          requirement is glibc, pinned in the packages to what the build needs.
+          BODY
+          } > release_body.md
 
       - name: Create release
         uses: softprops/action-gh-release@v2
@@ -256,11 +347,7 @@ jobs:
           tag_name: ${{ env.RELEASE_TAG }}
           body_path: release_body.md
           files: |
-            # artifacts/x64-v1/*
-            artifacts/x64-v2/*
-            artifacts/x64-v3/*
-            artifacts/x64-v4/*
-            artifacts/arm64/*
+            dist/*
 
   tag:
     needs: [prepare, release]
@@ -278,23 +365,6 @@ jobs:
         run: |
           git tag -f ${RELEASE_TAG} ${GITHUB_SHA}
           git push -f origin ${RELEASE_TAG}:refs/tags/${RELEASE_TAG}
-
-  # manifest:
-  #   needs: [prepare, build]
-  #   runs-on: ubuntu-latest
-  #   steps:
-  #     - name: Create and push multi-arch manifest
-  #       env:
-  #         RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-  #       run: |
-  #         docker login --username infiniflow --password-stdin <<< ${{ secrets.DOCKERHUB_TOKEN }}
-  #         docker manifest create infiniflow/infinity:${RELEASE_TAG} \
-  #           infiniflow/infinity:${RELEASE_TAG}-x64-v1 \
-  #           infiniflow/infinity:${RELEASE_TAG}-x64-v2 \
-  #           infiniflow/infinity:${RELEASE_TAG}-x64-v3 \
-  #           infiniflow/infinity:${RELEASE_TAG}-x64-v4 \
-  #           infiniflow/infinity:${RELEASE_TAG}-arm64
-  #         docker manifest push infiniflow/infinity:${RELEASE_TAG}
 
   infinity-sdk:
     needs: [prepare, release]

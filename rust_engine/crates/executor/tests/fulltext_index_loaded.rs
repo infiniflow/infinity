@@ -19,6 +19,9 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use executor::{Engine, QueryResult};
 
+mod common;
+use common::{open, run, scratch_dir};
+
 const CREATE_TABLE: &str = "CREATE TABLE t (id INTEGER, doc VARCHAR);";
 const ROWS: &str = "INSERT INTO t VALUES (1, 'running families run family'), \
                     (2, 'la maison bleue'), (3, 'les maisons bleues');";
@@ -31,24 +34,6 @@ const SPARSEGRAM_ON_DOC: &str =
     "CREATE INDEX ft_s ON t (doc) USING FULLTEXT WITH (analyzer='sparsegram-3-12');";
 const SPARSEGRAM_FIRST_ON_DOC: &str =
     "CREATE INDEX ft_0 ON t (doc) USING FULLTEXT WITH (analyzer='sparsegram-3-12');";
-
-async fn scratch_dir() -> tempfile::TempDir {
-    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
-    tokio::fs::create_dir_all(&scratch).await.unwrap();
-    tempfile::tempdir_in(scratch).unwrap()
-}
-
-async fn open(dir: &tempfile::TempDir) -> Engine {
-    Engine::open_async(dir.path(), Default::default())
-        .await
-        .unwrap()
-}
-
-async fn run(engine: &Engine, statements: &[&str]) {
-    for sql in statements {
-        engine.execute(sql).await.unwrap();
-    }
-}
 
 /// `(id, score)` per returned row, in rank order.
 async fn search(engine: &Engine, target: &str, query: &str) -> Vec<(i64, f64)> {

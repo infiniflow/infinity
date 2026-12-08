@@ -21,7 +21,6 @@ expression.workspace = true
 analyzer.workspace = true
 planner.workspace = true
 index.workspace = true
-lz4_flex.workspace = true
 arrow-array.workspace = true
 arrow-buffer.workspace = true
 arrow-schema.workspace = true

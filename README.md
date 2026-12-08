@@ -53,17 +53,17 @@ Supports a wide range of data types including strings, numerics, vectors, and mo
 
 - Intuitive Python API. See the [Python API](https://infiniflow.org/docs/dev/pysdk_api_reference)
 - A single-binary architecture with no dependencies, making deployment a breeze.
-- Embedded in Python as a module and friendly to AI developers.  
+- Embedded in Python as a module and friendly to AI developers.
 
 ## 🎮 Get Started
 
-This section provides guidance on deploying the Infinity database using Docker, with the client and server as separate processes. 
+This section provides guidance on deploying the Infinity database using Docker, with the client and server as separate processes.
 
 ### Prerequisites
 
-- CPU: x86_64 with AVX2 support.
+- CPU: x86-64-v3 (AVX2 and BMI2; a VM that exposes AVX2 but not BMI2 will fault with an illegal instruction).
 - OS:
-  - Linux with glibc 2.17+.
+  - Linux (the image carries its own glibc; native packages need glibc 2.39+).
   - Windows 10+ with WSL/WSL2.
   - MacOS
 - Python: Python 3.11+.
@@ -85,7 +85,7 @@ If you are on Windows 10+, you must enable WSL or WSL2 to deploy Infinity using 
 1. Follow [this](https://learn.microsoft.com/en-us/windows/wsl/systemd) to enable systemd inside WSL2.
 2. Install docker-ce according to the [instructions here](https://docs.docker.com/engine/install/ubuntu).
 3. If you have installed Docker Desktop version 4.29+ for Windows: **Settings** **>** **Features in development**, then select **Enable host networking**.
-4. Pull the Docker image and start Infinity: 
+4. Pull the Docker image and start Infinity:
 
    ```bash
    sudo mkdir -p /var/infinity && sudo chown -R $USER /var/infinity
@@ -104,7 +104,7 @@ pip install infinity-sdk==0.7.5
 ```python
 import infinity
 
-infinity_obj = infinity.connect(infinity.NetworkAddress("<SERVER_IP_ADDRESS>", 23817)) 
+infinity_obj = infinity.connect(infinity.NetworkAddress("<SERVER_IP_ADDRESS>", 23817))
 db_object = infinity_object.get_database("default_db")
 table_object = db_object.create_table("my_table", {"num": {"type": "integer"}, "body": {"type": "varchar"}, "vec": {"type": "vector, 4, float"}})
 table_object.insert([{"num": 1, "body": "unnecessary and harmful", "vec": [1.0, 1.2, 0.8, 0.9]}])

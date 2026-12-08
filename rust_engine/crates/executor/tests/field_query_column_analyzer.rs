@@ -22,24 +22,15 @@
 
 use executor::{Engine, QueryResult};
 
+mod common;
+use common::{open, scratch_dir};
+
 const ROWS: &str = "INSERT INTO t VALUES (1, 'running families run family'), \
                     (2, 'la maison bleue'), (3, 'les maisons bleues'), \
                     (4, 'harmful chemical reaction');";
 
 fn fulltext(name: &str, analyzer: &str) -> String {
     format!("CREATE INDEX {name} ON t (doc) USING FULLTEXT WITH (analyzer='{analyzer}');")
-}
-
-async fn scratch_dir() -> tempfile::TempDir {
-    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
-    tokio::fs::create_dir_all(&scratch).await.unwrap();
-    tempfile::tempdir_in(scratch).unwrap()
-}
-
-async fn open(dir: &tempfile::TempDir) -> Engine {
-    Engine::open_async(dir.path(), Default::default())
-        .await
-        .unwrap()
 }
 
 /// Each `(id, score)` row `sql` returns, sorted by id.

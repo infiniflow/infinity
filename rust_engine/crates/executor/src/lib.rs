@@ -126,7 +126,7 @@ mod replay_txn_ut;
 #[cfg(test)]
 mod request_ut;
 mod scheduler;
-pub use scheduler::{block_on, scheduler, sleep, TaskScheduler};
+pub use scheduler::{block_on, scheduler, set_worker_limit, sleep, TaskScheduler};
 #[cfg(test)]
 mod select_ddl_ut;
 mod snapshot;

@@ -187,23 +187,14 @@ impl Service {
                                     &sessions,
                                     &next_session,
                                     &peer,
-                                    sid,
                                 ),
                             )
                             .await
                         }
                     }
                     _ => {
-                        dispatch_arm(
-                            name,
-                            &buf,
-                            engine.clone(),
-                            &sessions,
-                            &next_session,
-                            &peer,
-                            0,
-                        )
-                        .await
+                        dispatch_arm(name, &buf, engine.clone(), &sessions, &next_session, &peer)
+                            .await
                     }
                 }
             })
@@ -563,653 +554,244 @@ fn as_show_config(arm: ArmResponse) -> Result<vg::ShowConfigResponse, ServerErro
     }
 }
 
-impl vg::InfinityService for Service {
-    async fn connect(
-        &self,
-        request: vg::ConnectRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        self.run(
-            "Connect",
-            vg::InfinityServiceConnectArgsRecv { request },
-            0,
-            as_common,
-        )
-        .await
-    }
+/// Every `InfinityService` method, as one row per RPC.
+///
+/// The 45 session-scoped handlers differ only in the request type, the
+/// `ArgsRecv` wrapper `dispatch_arm` decodes, the reply type and the
+/// response mapper; writing them out by hand produced ~1000 lines of
+/// structurally identical code (dryer scored 994 duplicate pairs here).
+///
+/// `connect` is the one handler that must pass session id `0`: its request
+/// has no `session_id` and the reply is what allocates one. The three `stub`
+/// rows keep answering `unknown method` — `dispatch_arm` does decode those
+/// requests, but this engine never served segment/block introspection.
+///
+/// The RPC name in each row is the key `dispatch_arm` (`lib.rs`) matches on;
+/// `every_rpc_in_the_table_is_known_to_dispatch_arm` below pins that pairing.
+macro_rules! infinity_service {
+    (
+        session: [ $( ($m:ident, $rpc:literal, $req:ty, $args:ident, $resp:ty, $map:path) ),* $(,)? ]
+        connect: [ $( ($crpc:literal, $creq:ty, $cargs:ident, $cresp:ty, $cmap:path) ),* $(,)? ]
+        stub:    [ $( ($sm:ident, $srpc:literal, $sreq:ty, $sresp:ty) ),* $(,)? ]
+    ) => {
+        impl vg::InfinityService for Service {
+            $(
+                async fn $m(&self, request: $req) -> Result<$resp, ServerError> {
+                    let sid = request.session_id.unwrap_or(0);
+                    self.run($rpc, vg::$args { request }, sid, $map).await
+                }
+            )*
+            $(
+                async fn connect(&self, request: $creq) -> Result<$cresp, ServerError> {
+                    self.run($crpc, vg::$cargs { request }, 0, $cmap).await
+                }
+            )*
+            $(
+                async fn $sm(&self, _request: $sreq) -> Result<$sresp, ServerError> {
+                    Err(application(concat!("unknown method: ", $srpc)))
+                }
+            )*
+        }
 
-    async fn disconnect(
-        &self,
-        request: vg::CommonRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Disconnect",
-            vg::InfinityServiceDisconnectArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
+        #[cfg(test)]
+        impl Service {
+            /// The RPCs `dispatch_arm` decodes, for the parity test. The three
+            /// `stub` rows are absent: `dispatch_arm` rejects those names with
+            /// `unknown method` too, which is exactly what the stub answers.
+            pub(crate) const DISPATCHABLE_RPC_NAMES: &'static [&'static str] =
+                &[ $( $crpc, )* $( $rpc, )* ];
+        }
+    };
+}
 
-    async fn create_database(
-        &self,
-        request: vg::CreateDatabaseRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "CreateDatabase",
-            vg::InfinityServiceCreateDatabaseArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn drop_database(
-        &self,
-        request: vg::DropDatabaseRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "DropDatabase",
-            vg::InfinityServiceDropDatabaseArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn create_table(
-        &self,
-        request: vg::CreateTableRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "CreateTable",
-            vg::InfinityServiceCreateTableArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn drop_table(
-        &self,
-        request: vg::DropTableRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "DropTable",
-            vg::InfinityServiceDropTableArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn rename_table(
-        &self,
-        request: vg::RenameTableRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "RenameTable",
-            vg::InfinityServiceRenameTableArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn insert(&self, request: vg::InsertRequest) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Insert",
-            vg::InfinityServiceInsertArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn import(&self, request: vg::ImportRequest) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Import",
-            vg::InfinityServiceImportArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn export(&self, request: vg::ExportRequest) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Export",
-            vg::InfinityServiceExportArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn select(&self, request: vg::SelectRequest) -> Result<vg::SelectResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Select",
-            vg::InfinityServiceSelectArgsRecv { request },
-            sid,
-            as_select,
-        )
-        .await
-    }
-
-    async fn explain(
-        &self,
-        request: vg::ExplainRequest,
-    ) -> Result<vg::SelectResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Explain",
-            vg::InfinityServiceExplainArgsRecv { request },
-            sid,
-            as_select,
-        )
-        .await
-    }
-
-    async fn delete(&self, request: vg::DeleteRequest) -> Result<vg::DeleteResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Delete",
-            vg::InfinityServiceDeleteArgsRecv { request },
-            sid,
-            as_delete,
-        )
-        .await
-    }
-
-    async fn update(&self, request: vg::UpdateRequest) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Update",
-            vg::InfinityServiceUpdateArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn list_database(
-        &self,
-        request: vg::ListDatabaseRequest,
-    ) -> Result<vg::ListDatabaseResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ListDatabase",
-            vg::InfinityServiceListDatabaseArgsRecv { request },
-            sid,
-            as_list_database,
-        )
-        .await
-    }
-
-    async fn list_table(
-        &self,
-        request: vg::ListTableRequest,
-    ) -> Result<vg::ListTableResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ListTable",
-            vg::InfinityServiceListTableArgsRecv { request },
-            sid,
-            as_list_table,
-        )
-        .await
-    }
-
-    async fn list_index(
-        &self,
-        request: vg::ListIndexRequest,
-    ) -> Result<vg::ListIndexResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ListIndex",
-            vg::InfinityServiceListIndexArgsRecv { request },
-            sid,
-            as_list_index,
-        )
-        .await
-    }
-
-    async fn show_table(
-        &self,
-        request: vg::ShowTableRequest,
-    ) -> Result<vg::ShowTableResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ShowTable",
-            vg::InfinityServiceShowTableArgsRecv { request },
-            sid,
-            as_show_table,
-        )
-        .await
-    }
-
-    async fn show_columns(
-        &self,
-        request: vg::ShowColumnsRequest,
-    ) -> Result<vg::SelectResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ShowColumns",
-            vg::InfinityServiceShowColumnsArgsRecv { request },
-            sid,
-            as_select,
-        )
-        .await
-    }
-
-    async fn show_database(
-        &self,
-        request: vg::ShowDatabaseRequest,
-    ) -> Result<vg::ShowDatabaseResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ShowDatabase",
-            vg::InfinityServiceShowDatabaseArgsRecv { request },
-            sid,
-            as_show_database,
-        )
-        .await
-    }
-
-    async fn show_segments(
-        &self,
-        request: vg::ShowSegmentsRequest,
-    ) -> Result<vg::SelectResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ShowSegments",
-            vg::InfinityServiceShowSegmentsArgsRecv { request },
-            sid,
-            as_select,
-        )
-        .await
-    }
-
-    async fn show_segment(
-        &self,
-        _request: vg::ShowSegmentRequest,
-    ) -> Result<vg::ShowSegmentResponse, ServerError> {
-        // Segment/block introspection was never served by this engine; the
-        // reference answers from its own storage layers.
-        Err(application("unknown method: ShowSegment"))
-    }
-
-    async fn show_blocks(
-        &self,
-        request: vg::ShowBlocksRequest,
-    ) -> Result<vg::SelectResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ShowBlocks",
-            vg::InfinityServiceShowBlocksArgsRecv { request },
-            sid,
-            as_select,
-        )
-        .await
-    }
-
-    async fn show_block(
-        &self,
-        _request: vg::ShowBlockRequest,
-    ) -> Result<vg::ShowBlockResponse, ServerError> {
-        Err(application("unknown method: ShowBlock"))
-    }
-
-    async fn show_block_column(
-        &self,
-        _request: vg::ShowBlockColumnRequest,
-    ) -> Result<vg::ShowBlockColumnResponse, ServerError> {
-        Err(application("unknown method: ShowBlockColumn"))
-    }
-
-    async fn show_current_node(
-        &self,
-        request: vg::ShowCurrentNodeRequest,
-    ) -> Result<vg::ShowCurrentNodeResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ShowCurrentNode",
-            vg::InfinityServiceShowCurrentNodeArgsRecv { request },
-            sid,
-            as_show_current_node,
-        )
-        .await
-    }
-
-    async fn get_database(
-        &self,
-        request: vg::GetDatabaseRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "GetDatabase",
-            vg::InfinityServiceGetDatabaseArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn get_table(
-        &self,
-        request: vg::GetTableRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "GetTable",
-            vg::InfinityServiceGetTableArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn create_index(
-        &self,
-        request: vg::CreateIndexRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "CreateIndex",
-            vg::InfinityServiceCreateIndexArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn drop_index(
-        &self,
-        request: vg::DropIndexRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "DropIndex",
-            vg::InfinityServiceDropIndexArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn show_index(
-        &self,
-        request: vg::ShowIndexRequest,
-    ) -> Result<vg::ShowIndexResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ShowIndex",
-            vg::InfinityServiceShowIndexArgsRecv { request },
-            sid,
-            as_show_index,
-        )
-        .await
-    }
-
-    async fn optimize(
-        &self,
-        request: vg::OptimizeRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Optimize",
-            vg::InfinityServiceOptimizeArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn alter_index(
-        &self,
-        request: vg::AlterIndexRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "AlterIndex",
-            vg::InfinityServiceAlterIndexArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn add_columns(
-        &self,
-        request: vg::AddColumnsRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "AddColumns",
-            vg::InfinityServiceAddColumnsArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn drop_columns(
-        &self,
-        request: vg::DropColumnsRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "DropColumns",
-            vg::InfinityServiceDropColumnsArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn cleanup(&self, request: vg::CommonRequest) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Cleanup",
-            vg::InfinityServiceCleanupArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn dump_index(
-        &self,
-        request: vg::DumpIndexRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "DumpIndex",
-            vg::InfinityServiceDumpIndexArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn command(
-        &self,
-        request: vg::CommandRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Command",
-            vg::InfinityServiceCommandArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn flush(&self, request: vg::FlushRequest) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Flush",
-            vg::InfinityServiceFlushArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn compact(
-        &self,
-        request: vg::CompactRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "Compact",
-            vg::InfinityServiceCompactArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn create_table_snapshot(
-        &self,
-        request: vg::CreateTableSnapshotRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "CreateTableSnapshot",
-            vg::InfinityServiceCreateTableSnapshotArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn create_database_snapshot(
-        &self,
-        request: vg::CreateDatabaseSnapshotRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "CreateDatabaseSnapshot",
-            vg::InfinityServiceCreateDatabaseSnapshotArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn create_system_snapshot(
-        &self,
-        request: vg::CreateSystemSnapshotRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "CreateSystemSnapshot",
-            vg::InfinityServiceCreateSystemSnapshotArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn restore_snapshot(
-        &self,
-        request: vg::RestoreSnapshotRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "RestoreSnapshot",
-            vg::InfinityServiceRestoreSnapshotArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn show_snapshot(
-        &self,
-        request: vg::ShowSnapshotRequest,
-    ) -> Result<vg::ShowSnapshotResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ShowSnapshot",
-            vg::InfinityServiceShowSnapshotArgsRecv { request },
-            sid,
-            as_show_snapshot,
-        )
-        .await
-    }
-
-    async fn list_snapshots(
-        &self,
-        request: vg::ListSnapshotsRequest,
-    ) -> Result<vg::ListSnapshotsResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ListSnapshots",
-            vg::InfinityServiceListSnapshotsArgsRecv { request },
-            sid,
-            as_list_snapshots,
-        )
-        .await
-    }
-
-    async fn drop_snapshot(
-        &self,
-        request: vg::DropSnapshotRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "DropSnapshot",
-            vg::InfinityServiceDropSnapshotArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn set_config(
-        &self,
-        request: vg::SetConfigRequest,
-    ) -> Result<vg::CommonResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "SetConfig",
-            vg::InfinityServiceSetConfigArgsRecv { request },
-            sid,
-            as_common,
-        )
-        .await
-    }
-
-    async fn show_config(
-        &self,
-        request: vg::ShowConfigRequest,
-    ) -> Result<vg::ShowConfigResponse, ServerError> {
-        let sid = request.session_id.unwrap_or(0);
-        self.run(
-            "ShowConfig",
-            vg::InfinityServiceShowConfigArgsRecv { request },
-            sid,
-            as_show_config,
-        )
-        .await
-    }
+infinity_service! {
+    session: [
+        (disconnect, "Disconnect", vg::CommonRequest,
+         InfinityServiceDisconnectArgsRecv, vg::CommonResponse, as_common),
+        (create_database, "CreateDatabase", vg::CreateDatabaseRequest,
+         InfinityServiceCreateDatabaseArgsRecv, vg::CommonResponse, as_common),
+        (drop_database, "DropDatabase", vg::DropDatabaseRequest,
+         InfinityServiceDropDatabaseArgsRecv, vg::CommonResponse, as_common),
+        (create_table, "CreateTable", vg::CreateTableRequest,
+         InfinityServiceCreateTableArgsRecv, vg::CommonResponse, as_common),
+        (drop_table, "DropTable", vg::DropTableRequest,
+         InfinityServiceDropTableArgsRecv, vg::CommonResponse, as_common),
+        (rename_table, "RenameTable", vg::RenameTableRequest,
+         InfinityServiceRenameTableArgsRecv, vg::CommonResponse, as_common),
+        (insert, "Insert", vg::InsertRequest,
+         InfinityServiceInsertArgsRecv, vg::CommonResponse, as_common),
+        (import, "Import", vg::ImportRequest,
+         InfinityServiceImportArgsRecv, vg::CommonResponse, as_common),
+        (export, "Export", vg::ExportRequest,
+         InfinityServiceExportArgsRecv, vg::CommonResponse, as_common),
+        (select, "Select", vg::SelectRequest,
+         InfinityServiceSelectArgsRecv, vg::SelectResponse, as_select),
+        (explain, "Explain", vg::ExplainRequest,
+         InfinityServiceExplainArgsRecv, vg::SelectResponse, as_select),
+        (delete, "Delete", vg::DeleteRequest,
+         InfinityServiceDeleteArgsRecv, vg::DeleteResponse, as_delete),
+        (update, "Update", vg::UpdateRequest,
+         InfinityServiceUpdateArgsRecv, vg::CommonResponse, as_common),
+        (list_database, "ListDatabase", vg::ListDatabaseRequest,
+         InfinityServiceListDatabaseArgsRecv, vg::ListDatabaseResponse, as_list_database),
+        (list_table, "ListTable", vg::ListTableRequest,
+         InfinityServiceListTableArgsRecv, vg::ListTableResponse, as_list_table),
+        (list_index, "ListIndex", vg::ListIndexRequest,
+         InfinityServiceListIndexArgsRecv, vg::ListIndexResponse, as_list_index),
+        (show_table, "ShowTable", vg::ShowTableRequest,
+         InfinityServiceShowTableArgsRecv, vg::ShowTableResponse, as_show_table),
+        (show_columns, "ShowColumns", vg::ShowColumnsRequest,
+         InfinityServiceShowColumnsArgsRecv, vg::SelectResponse, as_select),
+        (show_database, "ShowDatabase", vg::ShowDatabaseRequest,
+         InfinityServiceShowDatabaseArgsRecv, vg::ShowDatabaseResponse, as_show_database),
+        (show_segments, "ShowSegments", vg::ShowSegmentsRequest,
+         InfinityServiceShowSegmentsArgsRecv, vg::SelectResponse, as_select),
+        (show_blocks, "ShowBlocks", vg::ShowBlocksRequest,
+         InfinityServiceShowBlocksArgsRecv, vg::SelectResponse, as_select),
+        (show_current_node, "ShowCurrentNode", vg::ShowCurrentNodeRequest,
+         InfinityServiceShowCurrentNodeArgsRecv, vg::ShowCurrentNodeResponse, as_show_current_node),
+        (get_database, "GetDatabase", vg::GetDatabaseRequest,
+         InfinityServiceGetDatabaseArgsRecv, vg::CommonResponse, as_common),
+        (get_table, "GetTable", vg::GetTableRequest,
+         InfinityServiceGetTableArgsRecv, vg::CommonResponse, as_common),
+        (create_index, "CreateIndex", vg::CreateIndexRequest,
+         InfinityServiceCreateIndexArgsRecv, vg::CommonResponse, as_common),
+        (drop_index, "DropIndex", vg::DropIndexRequest,
+         InfinityServiceDropIndexArgsRecv, vg::CommonResponse, as_common),
+        (show_index, "ShowIndex", vg::ShowIndexRequest,
+         InfinityServiceShowIndexArgsRecv, vg::ShowIndexResponse, as_show_index),
+        (optimize, "Optimize", vg::OptimizeRequest,
+         InfinityServiceOptimizeArgsRecv, vg::CommonResponse, as_common),
+        (alter_index, "AlterIndex", vg::AlterIndexRequest,
+         InfinityServiceAlterIndexArgsRecv, vg::CommonResponse, as_common),
+        (add_columns, "AddColumns", vg::AddColumnsRequest,
+         InfinityServiceAddColumnsArgsRecv, vg::CommonResponse, as_common),
+        (drop_columns, "DropColumns", vg::DropColumnsRequest,
+         InfinityServiceDropColumnsArgsRecv, vg::CommonResponse, as_common),
+        (cleanup, "Cleanup", vg::CommonRequest,
+         InfinityServiceCleanupArgsRecv, vg::CommonResponse, as_common),
+        (dump_index, "DumpIndex", vg::DumpIndexRequest,
+         InfinityServiceDumpIndexArgsRecv, vg::CommonResponse, as_common),
+        (command, "Command", vg::CommandRequest,
+         InfinityServiceCommandArgsRecv, vg::CommonResponse, as_common),
+        (flush, "Flush", vg::FlushRequest,
+         InfinityServiceFlushArgsRecv, vg::CommonResponse, as_common),
+        (compact, "Compact", vg::CompactRequest,
+         InfinityServiceCompactArgsRecv, vg::CommonResponse, as_common),
+        (create_table_snapshot, "CreateTableSnapshot", vg::CreateTableSnapshotRequest,
+         InfinityServiceCreateTableSnapshotArgsRecv, vg::CommonResponse, as_common),
+        (create_database_snapshot, "CreateDatabaseSnapshot", vg::CreateDatabaseSnapshotRequest,
+         InfinityServiceCreateDatabaseSnapshotArgsRecv, vg::CommonResponse, as_common),
+        (create_system_snapshot, "CreateSystemSnapshot", vg::CreateSystemSnapshotRequest,
+         InfinityServiceCreateSystemSnapshotArgsRecv, vg::CommonResponse, as_common),
+        (restore_snapshot, "RestoreSnapshot", vg::RestoreSnapshotRequest,
+         InfinityServiceRestoreSnapshotArgsRecv, vg::CommonResponse, as_common),
+        (show_snapshot, "ShowSnapshot", vg::ShowSnapshotRequest,
+         InfinityServiceShowSnapshotArgsRecv, vg::ShowSnapshotResponse, as_show_snapshot),
+        (list_snapshots, "ListSnapshots", vg::ListSnapshotsRequest,
+         InfinityServiceListSnapshotsArgsRecv, vg::ListSnapshotsResponse, as_list_snapshots),
+        (drop_snapshot, "DropSnapshot", vg::DropSnapshotRequest,
+         InfinityServiceDropSnapshotArgsRecv, vg::CommonResponse, as_common),
+        (set_config, "SetConfig", vg::SetConfigRequest,
+         InfinityServiceSetConfigArgsRecv, vg::CommonResponse, as_common),
+        (show_config, "ShowConfig", vg::ShowConfigRequest,
+         InfinityServiceShowConfigArgsRecv, vg::ShowConfigResponse, as_show_config),
+    ]
+    connect: [
+        ("Connect", vg::ConnectRequest,
+         InfinityServiceConnectArgsRecv, vg::CommonResponse, as_common),
+    ]
+    stub: [
+        (show_segment, "ShowSegment", vg::ShowSegmentRequest, vg::ShowSegmentResponse),
+        (show_block, "ShowBlock", vg::ShowBlockRequest, vg::ShowBlockResponse),
+        (show_block_column, "ShowBlockColumn", vg::ShowBlockColumnRequest, vg::ShowBlockColumnResponse),
+    ]
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every name the macro table routes through `dispatch_arm` must be a key
+    /// that match knows. Empty bytes cannot decode, so each call errors; what
+    /// matters is that the error is not the "unknown method" fallback, which is
+    /// what a typo in the table would produce at runtime and nowhere else.
+    ///
+    /// The three stub rows are excluded by construction: `dispatch_arm` answers
+    /// `unknown method` for them, the same reply the stub returns.
+    #[tokio::test]
+    async fn every_rpc_in_the_table_is_known_to_dispatch_arm() {
+        let sessions = std::sync::RwLock::new(std::collections::HashMap::new());
+        let next_session = std::sync::atomic::AtomicI64::new(1);
+        let peer = crate::peer::PeerManager::new("node", "127.0.0.1", 0);
+        assert_eq!(
+            Service::DISPATCHABLE_RPC_NAMES.len(),
+            46,
+            "45 session rows plus Connect"
+        );
+        assert_eq!(
+            Service::DISPATCHABLE_RPC_NAMES
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            46,
+            "an RPC name appears twice in the table"
+        );
+        for name in Service::DISPATCHABLE_RPC_NAMES {
+            let out = crate::dispatch_arm(name, &[], None, &sessions, &next_session, &peer).await;
+            // Empty bytes either fail to decode or decode into a default arm;
+            // both mean the name matched, which is what this test is about.
+            if let Err(error) = out {
+                let message = error.to_string();
+                assert!(
+                    !message.contains("unknown method"),
+                    "{name} is in the handler table but dispatch_arm does not know it: {message}"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn show_table_decodes_the_generated_request_and_returns_catalog_metadata() {
+        use vg::InfinityService;
+
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE items (id INT, name VARCHAR)")
+            .await
+            .unwrap();
+        let service = Service::new(
+            Some(Arc::new(engine)),
+            Default::default(),
+            Arc::new(AtomicI64::new(1)),
+            Arc::new(PeerManager::new("node", "127.0.0.1", 0)),
+        );
+        let session = service
+            .connect(vg::ConnectRequest {
+                client_version: Some(crate::CURRENT_VERSION_INDEX),
+            })
+            .await
+            .unwrap();
+        assert_eq!(session.error_code, Some(crate::OK));
+        let sid = session.session_id.unwrap();
+        let response = service
+            .show_table(vg::ShowTableRequest {
+                db_name: Some("default_db".into()),
+                table_name: Some("items".into()),
+                session_id: Some(sid),
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.error_code, Some(crate::OK));
+        assert_eq!(response.database_name.as_deref(), Some("default_db"));
+        assert_eq!(response.table_name.as_deref(), Some("items"));
+        assert_eq!(response.column_count, Some(2));
+    }
 
     /// The boundary [`Service::run`] wraps every RPC in: a panicking request
     /// comes back as a value, not as an unwind that kills the handler task and

@@ -452,9 +452,10 @@ pub(crate) fn encode_value_with_shape(
         // Json is stored as BSON, not text: the reference writes
         // `JsonManager::to_bson` - the value wrapped in `{"data": …}`, keys
         // sorted, small integers as `int32` (`json_manager_impl.cpp:139`).
-        _ if type_text.trim().eq_ignore_ascii_case("json") => {
-            ::common::json::parse(value).ok_or_else(bad)?.to_bson()
-        }
+        _ if type_text.trim().eq_ignore_ascii_case("json") => ::common::json::parse(value)
+            .ok_or_else(bad)?
+            .to_bson()
+            .ok_or_else(bad)?,
         // Varchar keeps its UTF-8 bytes.
         _ => value.as_bytes().to_vec(),
     };

@@ -1,14 +1,25 @@
-FROM ubuntu:22.04
+FROM ubuntu:24.04
+
+# The runtime base for the engine built by `scripts/release.sh`. The C++ build
+# used to compile inside a 6 GB builder image and copy `cmake-build-reldeb/src/infinity`
+# here; the Rust binary is a single self-contained file, so the context is just
+# that file plus the dictionary tree.
+#
+# 24.04, not 22.04: the binary is built against the host's glibc and needs
+# GLIBC_2.38/2.39 symbols (`fmod`, `pidfd_spawnp`, the `__isoc23_*` family),
+# which 22.04's 2.35 does not export. On 22.04 it fails at startup with
+# `version GLIBC_2.39 not found`. Keep this in step with the glibc floor
+# `docs/getstarted/deploy_infinity_server.mdx` promises.
 
 RUN apt update && \
-    apt --no-install-recommends install -y ca-certificates && \
-    apt update && \
-    apt install -y curl libatomic1
+    apt --no-install-recommends install -y ca-certificates curl libatomic1 && \
+    rm -rf /var/lib/apt/lists/*
 
-# https://docs.docker.com/reference/dockerfile/#copy
-# If <src> is a directory, the entire contents of the directory are copied, including filesystem metadata.
-# The directory itself isn't copied, only its contents.
+# The analyzer dictionaries the full-text index is built and queried with.
 COPY resource /usr/share/infinity/resource
-COPY cmake-build-reldeb/src/infinity /usr/bin
+
+# Built with `cargo build --release -p cli` and staged here by release.sh.
+# It does not depend on libstdc++.so.6, so no C++ runtime is installed.
+COPY infinity /usr/bin/infinity
 
 ENTRYPOINT ["/usr/bin/infinity"]

@@ -15,14 +15,14 @@ This document provides guidance on deploying the Infinity database using binary,
 
 ## Prerequisites
 
-- CPU: x86_64 with AVX2 support.
+- CPU: x86-64-v3 (AVX2 and BMI2; a VM that exposes AVX2 but not BMI2 will fault with an illegal instruction).
 - OS: 
-  - Linux with glibc 2.17+.
+  - Linux with glibc 2.39+ (Ubuntu 24.04, Debian 13, RHEL 10 or later).
   - Windows 10+ with WSL/WSL2.
 
 ## Install Infinity server
 
-This section provides instructions on deploying Infinity using binary package on Linux x86_64. You can download the binary package (deb, rpm, or tgz) for your Linux system from https://github.com/infiniflow/infinity/releases. The prebuilt packages are compatible with Linux distributions based on glibc 2.17 or later, for example, RHEL 7, Debian 8, Ubuntu 14.04.
+This section provides instructions on deploying Infinity using binary package on Linux x86_64. You can download the binary package (deb, rpm, or tgz) for your Linux system from https://github.com/infiniflow/infinity/releases. The prebuilt packages require glibc 2.39 or later, for example Ubuntu 24.04, Debian 13, RHEL 10. On a host with an older glibc, `rpm -i` rejects the dependency and `dpkg -i` installs it unconfigured; a tarball installs but the server fails to start with a `GLIBC_2.39 not found` loader error, because the binary is built against the build host's libc.
 
 
 <Tabs
@@ -55,6 +55,17 @@ sudo systemctl start infinity
 
   </TabItem>
 </Tabs>
+
+For a Linux runtime tarball, unpack the archive and run `sudo ./install.sh` from its top-level directory. Before starting the systemd unit, create the `infinity` service account if needed and give it ownership of its working directory. For a fresh host:
+
+```bash
+sudo useradd --system --create-home --home-dir /var/infinity infinity
+sudo install -d -o infinity /var/infinity
+sudo systemctl daemon-reload
+sudo systemctl start infinity
+```
+
+On upgrade, the tarball installer keeps your `infinity_conf.toml` and writes the packaged settings beside it as `infinity_conf.toml.default`.
 
 ## Install Infinity client
 

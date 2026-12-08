@@ -18,6 +18,8 @@
 
 use crate::types::{DateT, IntervalT, TimeUnit};
 use crate::Error;
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const DAYS_PER_YEAR_LEAP: i32 = 146097;
 const EPOCH_YEAR: i32 = 1970;
@@ -27,6 +29,67 @@ const DAY_SECOND: i32 = 24 * 60 * 60;
 
 fn is_leap_year(year: i32) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+/// The reference `Config` default: `time_zone = "UTC"` with
+/// `time_zone_bias = 8` (`config_ut.cpp:42-43`).
+pub const DEFAULT_TIME_ZONE_BIAS_HOURS: i32 = 8;
+
+/// `Config::hour_offset_`: the offset the current-time functions add to UTC.
+///
+/// The reference keeps it on its process-wide `Config`, read by
+/// `CurrentDate`/`CurrentTime`/`CurrentTimestamp` through `InfinityContext`;
+/// a process-wide value here is the same shape.
+static TIME_ZONE_BIAS_HOURS: AtomicI32 = AtomicI32::new(DEFAULT_TIME_ZONE_BIAS_HOURS);
+
+/// `Config::SetTimeZoneBias`: the offset, in whole hours.
+pub fn set_time_zone_bias_hours(hours: i32) {
+    TIME_ZONE_BIAS_HOURS.store(hours, Ordering::Relaxed);
+}
+
+/// The current offset, in hours.
+pub fn time_zone_bias_hours() -> i32 {
+    TIME_ZONE_BIAS_HOURS.load(Ordering::Relaxed)
+}
+
+/// `Config::ParseTimeZoneStr`'s `UTC±N` / `GMT±N` suffix as the bias, which is
+/// the part `SET CONFIG time_zone` applies. Bare `"UTC"`/`"GMT"` is 0.
+pub fn time_zone_bias_from_str(text: &str) -> Option<i32> {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower == "utc" || lower == "gmt" {
+        return Some(0);
+    }
+    let rest = lower
+        .strip_prefix("utc")
+        .or_else(|| lower.strip_prefix("gmt"))?;
+    rest.trim().parse().ok()
+}
+
+/// `(date, time, timestamp)` text for the UTC instant `utc_secs`, shifted by
+/// `bias_hours` and formatted as the reference prints them
+/// (`DateType::ToString` for the date, `HH:MM:SS` for the time).
+pub fn local_datetime_text(utc_secs: i64, bias_hours: i32) -> (String, String, String) {
+    let local = utc_secs + i64::from(bias_hours) * 3_600;
+    let days = local.div_euclid(86_400);
+    let secs = local.rem_euclid(86_400);
+    let date = DateT::new(days as i32).to_string_value();
+    let time = format!(
+        "{:02}:{:02}:{:02}",
+        secs / 3_600,
+        (secs % 3_600) / 60,
+        secs % 60
+    );
+    let timestamp = format!("{date} {time}");
+    (date, time, timestamp)
+}
+
+/// [`local_datetime_text`] for the current wall clock at the process bias.
+pub fn local_now_text() -> (String, String, String) {
+    let utc_secs = match SystemTime::now().duration_since(UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    };
+    local_datetime_text(utc_secs, time_zone_bias_hours())
 }
 
 fn days_in_month(year: i32, month: i32) -> i32 {
@@ -216,6 +279,50 @@ const _: i32 = DAYS_PER_YEAR_LEAP + EPOCH_YEAR;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The offset moves the wall-clock text by whole hours; `secs` is a UTC
+    /// instant and each case is checked at the same instant.
+    #[test]
+    fn time_zone_bias_shifts_the_current_time_text() {
+        // 2023-11-14T22:13:20Z.
+        let utc = 1_700_000_000;
+        assert_eq!(
+            local_datetime_text(utc, 0),
+            (
+                "2023-11-14".to_string(),
+                "22:13:20".to_string(),
+                "2023-11-14 22:13:20".to_string()
+            )
+        );
+        assert_eq!(
+            local_datetime_text(utc, 8),
+            (
+                "2023-11-15".to_string(),
+                "06:13:20".to_string(),
+                "2023-11-15 06:13:20".to_string()
+            )
+        );
+        assert_eq!(
+            local_datetime_text(utc, -8),
+            (
+                "2023-11-14".to_string(),
+                "14:13:20".to_string(),
+                "2023-11-14 14:13:20".to_string()
+            )
+        );
+        // The epoch itself, either side of the day boundary.
+        assert_eq!(local_datetime_text(0, 8).2, "1970-01-01 08:00:00");
+        assert_eq!(local_datetime_text(0, -8).2, "1969-12-31 16:00:00");
+    }
+
+    #[test]
+    fn time_zone_bias_parses_the_reference_spelling() {
+        assert_eq!(time_zone_bias_from_str("UTC"), Some(0));
+        assert_eq!(time_zone_bias_from_str("gmt"), Some(0));
+        assert_eq!(time_zone_bias_from_str("UTC+8"), Some(8));
+        assert_eq!(time_zone_bias_from_str(" utc -5 "), Some(-5));
+        assert_eq!(time_zone_bias_from_str("Asia/Shanghai"), None);
+    }
 
     // C++: src/unit_test/parser/type/datetime/date_type_ut.cpp:TestSameSize
     #[test]
