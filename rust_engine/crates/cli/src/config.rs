@@ -167,6 +167,11 @@ pub struct Config {
     cleanup_interval: u64,
     compact_interval: u64,
     mem_index_capacity: u64,
+    /// `[storage] flush_dumps_mem_index`: `FLUSH DATA` also dumps every memory
+    /// index into its chunk. Off by default, because the reference's flush is a
+    /// bare checkpoint and the cross-engine byte gate compares directories after
+    /// `flush_data()`.
+    flush_dumps_mem_index: bool,
     snapshot_dir: String,
 
     lru_num: usize,
@@ -238,6 +243,7 @@ impl Default for Config {
             cleanup_interval: DEFAULT_CLEANUP_INTERVAL_SECS,
             compact_interval: 10,
             mem_index_capacity: 65536,
+            flush_dumps_mem_index: false,
             snapshot_dir: "/var/infinity/snapshot".into(),
             lru_num: 7,
             temp_dir: "/var/infinity/tmp".into(),
@@ -431,6 +437,7 @@ impl Config {
             ("storage", "cleanup_interval") => self.cleanup_interval = parse_time_info(&string())?,
             ("storage", "compact_interval") => self.compact_interval = parse_time_info(&string())?,
             ("storage", "mem_index_capacity") => self.mem_index_capacity = integer()? as u64,
+            ("storage", "flush_dumps_mem_index") => self.flush_dumps_mem_index = boolean()?,
             ("storage", "snapshot_dir") => self.snapshot_dir = string(),
             ("storage", "storage_type") => {
                 self.storage_type = match string().to_ascii_lowercase().as_str() {
@@ -667,6 +674,9 @@ impl Config {
     }
     pub fn mem_index_capacity(&self) -> u64 {
         self.mem_index_capacity
+    }
+    pub fn flush_dumps_mem_index(&self) -> bool {
+        self.flush_dumps_mem_index
     }
     pub fn snapshot_dir(&self) -> &str {
         &self.snapshot_dir
@@ -1143,6 +1153,17 @@ mod tests {
         assert!(!config.object_storage_https());
         assert_eq!(config.lru_num(), 8);
         assert_eq!(config.result_cache(), "off");
+    }
+
+    /// `[storage] flush_dumps_mem_index` is off by default and comes back as a
+    /// bool, so the server reads it from `Config` rather than re-parsing text.
+    #[test]
+    fn flush_dumps_mem_index_is_a_config_bool() {
+        assert!(!Config::default().flush_dumps_mem_index());
+        let mut on = Config::default();
+        on.apply_text("[storage]\nflush_dumps_mem_index = true\n")
+            .unwrap();
+        assert!(on.flush_dumps_mem_index());
     }
 
     /// C++: `ConfigTest.TestWrongParamNames`.

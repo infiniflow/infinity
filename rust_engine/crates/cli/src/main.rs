@@ -416,6 +416,9 @@ async fn configure_server(
         common::log_warn!("{line}");
     }
     engine.seed_config(resolved.config_values());
+    // `[general] time_zone_bias`: the offset `current_date`/`current_time`/
+    // `current_timestamp` add to UTC (`Config::hour_offset_`).
+    common::datetime::set_time_zone_bias_hours(resolved.time_zone_bias());
     // `[wal] wal_flush` / `flush_method_at_commit`: `Config` already validated it
     // while loading and restored the default for a bad entry, so this parse
     // cannot fail - but it is a `Result`, and unwrapping at startup is worse than
@@ -431,37 +434,22 @@ async fn configure_server(
     let buffer_size = resolved.buffer_manager_size();
     engine.set_buffer_budget(usize::try_from(buffer_size).unwrap_or(usize::MAX));
     engine.set_memory_limit(buffer_size as u64);
-    // `[storage] mem_index_capacity` — rows an in-memory index holds before it
-    // is dumped into a sealed chunk (the reference defaults to 65536 rows).
-    let capacity = toml_value(text, "mem_index_capacity")
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .unwrap_or(64 * 1024);
+    // Every remaining setting comes from the resolved `Config`, never from the
+    // raw text: reading `text` directly here is what let `compact_interval`
+    // report 120 s while the scheduler ran with 0 (see the comment on
+    // `compact_interval` below). `Config` owns the defaults and the
+    // validation, so this is the single source `SHOW CONFIGS` also reports.
+    let capacity = usize::try_from(resolved.mem_index_capacity()).unwrap_or(usize::MAX);
     engine.set_memindex_capacity(capacity);
     // `[storage] flush_dumps_mem_index` — `FLUSH DATA` also dumps every memory
     // index into its chunk. Off by default: the reference's flush is a bare
     // checkpoint, and the cross-engine byte gates compare directories after
     // `flush_data()`.
-    let flush_dumps = matches!(
-        toml_value(text, "flush_dumps_mem_index")
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase()
-            .as_str(),
-        "true" | "1" | "on" | "yes"
-    );
-    engine.set_flush_dumps_mem_index(flush_dumps);
-    let checkpoint = configured_interval(text, "checkpoint_interval")?
-        .unwrap_or(config::DEFAULT_CHECKPOINT_INTERVAL_SECS);
-    let cleanup = configured_interval(text, "cleanup_interval")?
-        .unwrap_or(config::DEFAULT_CLEANUP_INTERVAL_SECS);
-    // The same value `SHOW CONFIGS` reports: `Config` owns the default (120 s,
-    // matching the shipped configs). Reading the text directly fell back to 0
-    // when the file named no interval, which means "compaction off" to the
-    // scheduler while the resolved-settings line still printed 120 s - a
-    // config-less server silently never compacted and said otherwise.
+    engine.set_flush_dumps_mem_index(resolved.flush_dumps_mem_index());
+    let checkpoint = resolved.checkpoint_interval();
+    let cleanup = resolved.cleanup_interval();
     let compact = resolved.compact_interval();
-    let optimize = configured_interval(text, "optimize_interval")?
-        .unwrap_or(config::DEFAULT_OPTIMIZE_INTERVAL_SECS);
+    let optimize = resolved.optimize_index_interval();
     if !maintenance {
         engine
             .start_background_tasks(
@@ -607,50 +595,6 @@ fn read_ivecs(path: &str) -> common::Result<Vec<Vec<i32>>> {
         out.push(row);
     }
     Ok(out)
-}
-
-/// Parses a duration like `1s`, `500ms`, `1.5s` or `0s` into whole seconds.
-///
-/// `None` is an unparseable value or a positive one that rounds to zero: `"250ms"`
-/// is a legitimate request for a sub-second sweep, and turning it into `0` would
-/// silently disable the sweep instead. Zero itself stays `Some(0)` - it is the
-/// explicit off switch.
-fn parse_interval_secs(text: &str) -> Option<u64> {
-    let t = text.trim();
-    if t.is_empty() {
-        return Some(0);
-    }
-    let (num, scale) = if let Some(v) = t.strip_suffix("ms") {
-        (v, 0.001)
-    } else if let Some(v) = t.strip_suffix('s') {
-        (v, 1.0)
-    } else if let Some(v) = t.strip_suffix('m') {
-        (v, 60.0)
-    } else {
-        (t, 1.0)
-    };
-    let value: f64 = num.trim().parse().ok()?;
-    if !value.is_finite() || value < 0.0 {
-        return None;
-    }
-    let secs = (value * scale).round() as u64;
-    if secs == 0 && value > 0.0 {
-        return None;
-    }
-    Some(secs)
-}
-
-/// The same for a duration setting.
-fn configured_interval(text: &str, key: &str) -> common::Result<Option<u64>> {
-    match toml_value(text, key) {
-        None => Ok(None),
-        Some(raw) if raw.trim().is_empty() => Ok(None),
-        Some(raw) => parse_interval_secs(&raw).map(Some).ok_or_else(|| {
-            common::Error::Invalid(format!(
-                "[buffer] {key}: '{raw}' is not a duration (expected e.g. \"30s\", \"1m\" or \"0s\" to disable)"
-            ))
-        }),
-    }
 }
 
 /// `[general] cpu_limit` from the `-f/--config` file, resolved before the
@@ -1488,33 +1432,6 @@ mod config_parse_tests {
             .collect();
         assert_eq!(listed, vec!["default_db.t1", "default_db.t2"]);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// A positive value a whole-second interval cannot express is refused, not
-    /// turned into `0` (which is the explicit off switch). An operator who
-    /// wrote `"250ms"` asked for a sub-second sweep, and silently disabling it
-    /// is the opposite of that.
-    #[test]
-    fn a_sub_second_interval_is_rejected_not_zeroed() {
-        assert_eq!(parse_interval_secs("0s"), Some(0));
-        assert_eq!(parse_interval_secs("30s"), Some(30));
-        assert_eq!(parse_interval_secs("1.5s"), Some(2));
-        assert_eq!(parse_interval_secs("250ms"), None);
-        assert_eq!(parse_interval_secs("abc"), None);
-        assert_eq!(parse_interval_secs("-5s"), None);
-    }
-
-    /// The error names the field, so an operator can find it in the file.
-    ///
-    /// The byte-size settings go through `config::Config`, which reports a bad
-    /// value by name; this covers the duration one still read here.
-    #[test]
-    fn an_invalid_interval_names_its_field() {
-        let text = "cleanup_interval = \"250ms\"\n";
-        let err = configured_interval(text, "cleanup_interval")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("cleanup_interval"), "{err}");
     }
 
     /// An inline comment after a quoted value is not part of the value.
