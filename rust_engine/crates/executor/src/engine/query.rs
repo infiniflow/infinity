@@ -2898,19 +2898,14 @@ impl Engine {
         if let Some(p) = where_pred.as_ref() {
             self.validate_where_predicate(table, p)?;
         }
-        // A subquery in the filter is evaluated once, before the scan.
-        let where_pred = match where_pred {
-            Some(p) => Some(self.resolve_subquery_pred(p, &HashMap::new(), &[]).await?),
-            None => None,
-        };
+        let (t, where_pred, rows) = self
+            .begin_with_matching_rows(table, where_pred.as_ref())
+            .await?;
         let schema = self.table_schema(table)?;
         let pred = match &where_pred {
             Some(p) => Some(planner::predicate_expr(p, &schema)?),
             None => None,
         };
-        let (t, rows) = self
-            .begin_with_matching_rows(table, where_pred.as_ref())
-            .await?;
         let mut to_del = Vec::new();
         for (seq, row) in rows {
             let matches = match &pred {
@@ -2953,10 +2948,6 @@ impl Engine {
         if let Some(p) = where_pred.as_ref() {
             self.validate_where_predicate(table, p)?;
         }
-        let where_pred = match where_pred {
-            Some(p) => Some(self.resolve_subquery_pred(p, &HashMap::new(), &[]).await?),
-            None => None,
-        };
         let schema = self.table_schema(table)?;
         let types = self.column_types(table)?;
         let not_nulls = self
@@ -3014,13 +3005,13 @@ impl Engine {
             }
             asg.push((idx, planner::compile_expr(e, &schema)?));
         }
+        let (t, where_pred, rows) = self
+            .begin_with_matching_rows(table, where_pred.as_ref())
+            .await?;
         let pred = match &where_pred {
             Some(p) => Some(planner::predicate_expr(p, &schema)?),
             None => None,
         };
-        let (t, rows) = self
-            .begin_with_matching_rows(table, where_pred.as_ref())
-            .await?;
         let mut to_del = Vec::new();
         let mut new_rows = Vec::new();
         for (seq, row) in rows {

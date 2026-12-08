@@ -929,17 +929,11 @@ async fn changes_to_the_sources_during_a_compaction_keep_their_effect() {
         if let Some(problem) = check(e, "after a restart", changed.is_ok()).await {
             wrong.push(format!("{case}: {problem}"));
         }
-        // The copy taken while both were in flight. A crash inside the
-        // compaction's commit (`blocks`) leaves the merged blocks next to their
-        // sources whether or not a statement ran, which is a recovery bug of
-        // its own.
-        if at != "blocks" {
-            let e = Engine::open_async(crashed.path(), Default::default())
-                .await
-                .unwrap();
-            if let Some(problem) = check(e, "crash copy", changed.is_ok() && in_copy).await {
-                wrong.push(format!("{case}: {problem}"));
-            }
+        let e = Engine::open_async(crashed.path(), Default::default())
+            .await
+            .unwrap();
+        if let Some(problem) = check(e, "crash copy", changed.is_ok() && in_copy).await {
+            wrong.push(format!("{case}: {problem}"));
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
@@ -2181,4 +2175,162 @@ async fn a_merge_of_every_segment_that_every_pass_finds_merged_reports_a_conflic
         rows_by_title(&e, TABLE, &titles).await,
         (4 * ROWS, vec![ROWS; 4])
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn partial_checkpoint_of_multi_block_insert_above_claim_replays_tail() {
+    const TABLE: &str = "claim_partial_blk_cp";
+    const BIG_ROWS: usize = 9000;
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let crashed = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    let sources = ["source0", "source1", "source2", "source3"];
+    for title in sources {
+        e.execute(&copy_sql(files.path(), TABLE, title))
+            .await
+            .unwrap();
+    }
+    let stops = Stops::install(TABLE, &["claimed"]);
+    let compacting = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move { e.compact_table(TABLE).await })
+    };
+    stops.reached("claimed").await;
+
+    let values: Vec<String> = (0..BIG_ROWS)
+        .map(|i| format!("('after_claim', 'row-{i}')"))
+        .collect();
+    let big_sql = format!("INSERT INTO {TABLE} VALUES {};", values.join(", "));
+    let before = e.txn.total_committed_txn_count();
+    let inserting = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move { e.execute(&big_sql).await.map(|_| ()) })
+    };
+    wait_for(&e, "the 9,000-row insert's commit", |e| {
+        e.txn.total_committed_txn_count() > before
+    })
+    .await;
+    let insert_ts = e.txn.wal_appended_ts();
+    stops.release("claimed");
+    compacting.await.unwrap().expect("the compaction");
+    inserting.await.unwrap().expect("the 9,000-row insert");
+    drop(stops);
+
+    e.write_blocks_bounded_locked(TABLE, insert_ts).unwrap();
+    crash_copy(dir.path(), crashed.path());
+    let qualified = e.qualified_table(TABLE);
+    let db_id = e.database_id_of(&qualified);
+    let table_id = e
+        .storage
+        .catalog
+        .get_table_by_name(&qualified)
+        .unwrap()
+        .unwrap()
+        .id;
+    let blk0 = crashed
+        .path()
+        .join("data")
+        .join(storage::definition::format::block_dir(
+            db_id, table_id, 5, 0,
+        ));
+    let blk1 = crashed
+        .path()
+        .join("data")
+        .join(storage::definition::format::block_dir(
+            db_id, table_id, 5, 1,
+        ));
+    assert!(
+        blk0.join(storage::definition::format::VERSION_FILE)
+            .exists(),
+        "block 0 should be on disk in the crash copy"
+    );
+    assert!(
+        blk1.join(storage::definition::format::VERSION_FILE)
+            .exists(),
+        "block 1 should exist before simulating the interrupted checkpoint"
+    );
+    std::fs::remove_dir_all(&blk1).unwrap();
+
+    let reopened = Engine::open_async(crashed.path(), Default::default())
+        .await
+        .unwrap();
+    let titles5 = ["source0", "source1", "source2", "source3", "after_claim"];
+    assert_eq!(
+        rows_by_title(&reopened, TABLE, &titles5).await,
+        (4 * ROWS + BIG_ROWS, vec![ROWS, ROWS, ROWS, ROWS, BIG_ROWS])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delete_and_update_subquery_and_scan_share_one_snapshot() {
+    for is_delete in [true, false] {
+        let table = if is_delete {
+            "subq_snap_delete"
+        } else {
+            "subq_snap_update"
+        };
+        let dir = tempdir().unwrap();
+        let e = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.execute(&format!("CREATE TABLE {table} (id INT, v INT);"))
+            .await
+            .unwrap();
+        e.execute(&format!("INSERT INTO {table} VALUES (1, 10);"))
+            .await
+            .unwrap();
+
+        let stops = Stops::install(table, &["subquery"]);
+        let sql = if is_delete {
+            format!("DELETE FROM {table} WHERE id = (SELECT MAX(id) FROM {table});")
+        } else {
+            format!("UPDATE {table} SET v = 99 WHERE id = (SELECT MAX(id) FROM {table});")
+        };
+        let runner = {
+            let e = Arc::clone(&e);
+            tokio::spawn(async move { e.execute(&sql).await })
+        };
+        stops.reached("subquery").await;
+        e.execute(&format!("UPDATE {table} SET id = 2 WHERE id = 1;"))
+            .await
+            .unwrap();
+        stops.release("subquery");
+
+        let res = runner.await.unwrap().unwrap();
+        if is_delete {
+            assert!(
+                matches!(res.as_slice(), [QueryResult::Deleted { count: 1 }]),
+                "DELETE with scalar subquery should delete 1 row, got {res:?}"
+            );
+            assert_eq!(
+                count(&e, &format!("SELECT COUNT(*) FROM {table};")).await,
+                0
+            );
+        } else {
+            assert!(
+                matches!(res.as_slice(), [QueryResult::Updated { count: 1 }]),
+                "UPDATE with scalar subquery should update 1 row, got {res:?}"
+            );
+            assert_eq!(
+                count(
+                    &e,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE id = 2 AND v = 99;")
+                )
+                .await,
+                1
+            );
+        }
+    }
 }

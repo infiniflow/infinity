@@ -3589,6 +3589,7 @@ impl Engine {
         if meta.types.iter().any(|t| column_type_of(t).is_none()) {
             return Ok(txn::TableBlockFloor {
                 segments: Default::default(),
+                blocks: Default::default(),
                 dropped_segments,
                 default_floor: 0,
             });
@@ -3603,6 +3604,8 @@ impl Engine {
         let mut segment_rows: std::collections::BTreeMap<u32, u64> = Default::default();
         let mut segment_first_ts: std::collections::BTreeMap<u32, u64> = Default::default();
         let mut segment_newest: std::collections::HashMap<u32, u64> = Default::default();
+        let mut block_floors: std::collections::HashMap<(u32, u16), txn::BlockFloor> =
+            Default::default();
         let mut total = 0u64;
         for id in &blocks {
             let Ok(block) = self.block_map(&table, &root, *id) else {
@@ -3620,6 +3623,8 @@ impl Engine {
                 .map(|c| c.cumulative_row_count.max(0) as usize)
                 .unwrap_or(0);
             let mut seen = 0u64;
+            let mut block_create_ts = 0u64;
+            let mut block_delete_ts = 0u64;
             let seg_floor = segment_newest.entry(id.segment_id).or_default();
             for create in version.created.iter() {
                 let cumulative = create.cumulative_row_count.max(0) as u64;
@@ -3629,6 +3634,7 @@ impl Engine {
                 appends.push(total);
                 append_ts.push(create.create_ts);
                 appends_copy.push(0);
+                block_create_ts = block_create_ts.max(create.create_ts);
                 *seg_floor = (*seg_floor).max(create.create_ts);
                 segment_first_ts
                     .entry(id.segment_id)
@@ -3647,8 +3653,17 @@ impl Engine {
                 }
                 deletes.push((base + slot) as u64);
                 delete_ts.push(ts);
+                block_delete_ts = block_delete_ts.max(ts);
                 *seg_floor = (*seg_floor).max(ts);
             }
+            block_floors.insert(
+                (id.segment_id, id.block_id),
+                txn::BlockFloor {
+                    row_count: row_count as u32,
+                    create_ts: block_create_ts,
+                    delete_ts: block_delete_ts,
+                },
+            );
         }
         // The journals are not written anywhere: they are derived from the same
         // files on demand (`Engine::ensure_journals`), which is why the port
@@ -3656,9 +3671,124 @@ impl Engine {
         // derivation now.
         Ok(txn::TableBlockFloor {
             segments: segment_newest,
+            blocks: block_floors,
             dropped_segments,
             default_floor: 0,
         })
+    }
+
+    pub(crate) fn prune_uncommitted_blocks(&self, committed_ts: u64) -> Result<()> {
+        if committed_ts == 0 {
+            return Ok(());
+        }
+        let io_err = |path: &std::path::Path, source| Error::Io {
+            path: path.to_path_buf(),
+            source,
+        };
+        let remove_tree_checked = |dir: &std::path::Path| -> Result<()> {
+            storage::chunk_store::remove_tree(dir);
+            if dir.exists() {
+                std::fs::remove_dir_all(dir).map_err(|e| io_err(dir, e))?;
+            }
+            Ok(())
+        };
+        let root = self.blocks_root();
+        for meta in self.storage.catalog.list_tables()? {
+            let db_id = self.database_id_of(&meta.name);
+            let table_root = root
+                .join(format!("db_{db_id}"))
+                .join(format!("tbl_{}", meta.id));
+            let Ok(entries) = std::fs::read_dir(&table_root) else {
+                continue;
+            };
+            let mut pruned_any = false;
+            for seg_entry in entries.flatten() {
+                let seg_name = seg_entry.file_name();
+                let Some(seg_str) = seg_name.to_str() else {
+                    continue;
+                };
+                if !seg_str.starts_with("seg_") {
+                    continue;
+                }
+                let seg_dir = seg_entry.path();
+                let Ok(blks) = std::fs::read_dir(&seg_dir) else {
+                    continue;
+                };
+                let mut remaining_blocks = 0usize;
+                let mut pruned_in_seg = false;
+                for blk_entry in blks.flatten() {
+                    let blk_name = blk_entry.file_name();
+                    let Some(blk_str) = blk_name.to_str() else {
+                        continue;
+                    };
+                    if !blk_str.starts_with("blk_") {
+                        continue;
+                    }
+                    let blk_dir = blk_entry.path();
+                    let version_path = blk_dir.join(storage::definition::format::VERSION_FILE);
+                    let Ok(bytes) = std::fs::read(&version_path) else {
+                        remove_tree_checked(&blk_dir)?;
+                        pruned_in_seg = true;
+                        pruned_any = true;
+                        continue;
+                    };
+                    let Ok(version) = BlockVersionFile::decode(&bytes) else {
+                        remove_tree_checked(&blk_dir)?;
+                        pruned_in_seg = true;
+                        pruned_any = true;
+                        continue;
+                    };
+                    let has_committed = version.created.iter().any(|c| c.create_ts <= committed_ts);
+                    if !version.created.is_empty() && !has_committed {
+                        remove_tree_checked(&blk_dir)?;
+                        pruned_in_seg = true;
+                        pruned_any = true;
+                        continue;
+                    }
+                    let has_uncommitted_create =
+                        version.created.iter().any(|c| c.create_ts > committed_ts);
+                    let has_uncommitted_delete = (0..version.deleted.len())
+                        .any(|slot| version.deleted.stamp(slot) > committed_ts);
+                    if has_uncommitted_create || has_uncommitted_delete {
+                        let mut prev = 0i64;
+                        let mut kept_batches: Vec<(u64, u32)> = Vec::new();
+                        for c in version.created.iter() {
+                            let cum = c.cumulative_row_count.max(prev);
+                            let delta = (cum - prev) as u32;
+                            prev = cum;
+                            if c.create_ts <= committed_ts {
+                                kept_batches.push((c.create_ts, delta));
+                            } else {
+                                break;
+                            }
+                        }
+                        let kept_rows: usize = kept_batches.iter().map(|(_, n)| *n as usize).sum();
+                        let capacity = version.deleted.len().max(DEFAULT_BLOCK_CAPACITY);
+                        let mut cleaned = BlockVersionFile::new(&kept_batches, capacity);
+                        for slot in 0..kept_rows.min(version.deleted.len()) {
+                            let ts = version.deleted.stamp(slot);
+                            if ts != 0 && ts <= committed_ts {
+                                cleaned.delete(slot, ts);
+                            }
+                        }
+                        storage::definition::format::write_synced(&version_path, &cleaned.encode())
+                            .map_err(|e| io_err(&version_path, e))?;
+                        pruned_any = true;
+                    }
+                    remaining_blocks += 1;
+                }
+                if pruned_in_seg && remaining_blocks == 0 {
+                    remove_tree_checked(&seg_dir)?;
+                }
+            }
+            if pruned_any {
+                let tkey = self.table_key(&meta.name);
+                if let Some(entry) = self.tables.lock().unwrap().get_mut(&tkey) {
+                    entry.block_index = None;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Applies the row commands a WAL replay found above the blocks' own floor:

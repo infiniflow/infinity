@@ -982,6 +982,9 @@ impl Engine {
             engine.reload_all_analyzers();
         }
         mark("replay_commands");
+        if wal_enabled {
+            engine.prune_uncommitted_blocks(engine.txn.current_ts())?;
+        }
         // The blocks next, then the WAL's rows on top: what the files carry is
         // already applied, so the replay starts above the newest timestamp they
         // hold (the reference's checkpoint record gives it the same floor).
@@ -8373,31 +8376,45 @@ impl Engine {
         &self,
         table: &str,
         where_pred: Option<&Predicate>,
-    ) -> Result<(Txn, Vec<(usize, Vec<Value>)>)> {
+    ) -> Result<(Txn, Option<Predicate>, Vec<(usize, Vec<Value>)>)> {
         let txn = self.txn.begin_after_history().await;
         let read = async {
-            if let Some((col, CmpOp::Eq, val)) = where_pred.and_then(|p| p.as_column_literal()) {
-                if let Some(ids) = self.index_lookup(table, col, val) {
-                    return self.fetch_some_rows_with_ids(table, &ids);
-                }
-            }
-            // No index answered, but the predicate still names its rows: a
-            // comparison on one column is checked against the block's bytes, so
-            // only the matching rows are ever decoded (this is the scan half of an
-            // `UPDATE`/`DELETE`, which materialised the whole table before).
-            if let Some(bounds) = where_pred.and_then(|p| {
-                let schema = self.table_schema(table).ok()?;
-                crate::blocks::ColumnBounds::from_predicate(&schema, p)
-            }) {
-                if let Some(ids) = self.row_ids_in_bounds(table, &bounds) {
-                    let ids: Vec<u64> = ids.into_iter().map(|id| id as u64).collect();
-                    return self.fetch_some_rows_with_ids(table, &ids);
-                }
-            }
-            self.fetch_rows_with_ids(table).await
+            let where_pred = match where_pred {
+                Some(p) => Some(self.resolve_subquery_pred(p, &HashMap::new(), &[]).await?),
+                None => None,
+            };
+            #[cfg(test)]
+            park_compaction(table, "subquery").await?;
+            let rows = self
+                .matching_rows_for_predicate(table, where_pred.as_ref())
+                .await?;
+            Ok::<_, Error>((where_pred, rows))
         };
-        let rows = crate::engine::state::with_read_ts(txn.history_read_ts(), read).await?;
-        Ok((txn, rows))
+        let (where_pred, rows) =
+            crate::engine::state::with_read_ts(txn.history_read_ts(), read).await?;
+        Ok((txn, where_pred, rows))
+    }
+
+    async fn matching_rows_for_predicate(
+        &self,
+        table: &str,
+        where_pred: Option<&Predicate>,
+    ) -> Result<Vec<(usize, Vec<Value>)>> {
+        if let Some((col, CmpOp::Eq, val)) = where_pred.and_then(|p| p.as_column_literal()) {
+            if let Some(ids) = self.index_lookup(table, col, val) {
+                return self.fetch_some_rows_with_ids(table, &ids);
+            }
+        }
+        if let Some(bounds) = where_pred.and_then(|p| {
+            let schema = self.table_schema(table).ok()?;
+            crate::blocks::ColumnBounds::from_predicate(&schema, p)
+        }) {
+            if let Some(ids) = self.row_ids_in_bounds(table, &bounds) {
+                let ids: Vec<u64> = ids.into_iter().map(|id| id as u64).collect();
+                return self.fetch_some_rows_with_ids(table, &ids);
+            }
+        }
+        self.fetch_rows_with_ids(table).await
     }
 
     /// Parses a stored row, padding trailing cells from the column defaults.

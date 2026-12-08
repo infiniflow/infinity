@@ -722,6 +722,7 @@ async fn a_segment_is_skipped_only_when_both_floors_cover_it() {
         "default_db.t".to_string(),
         TableBlockFloor {
             segments: [(4, frame)].into_iter().collect(),
+            blocks: Default::default(),
             dropped_segments: Default::default(),
             default_floor: 0,
         },
@@ -730,6 +731,7 @@ async fn a_segment_is_skipped_only_when_both_floors_cover_it() {
         "default_db.t2".to_string(),
         TableBlockFloor {
             segments: [(0, frame)].into_iter().collect(),
+            blocks: Default::default(),
             dropped_segments: Default::default(),
             default_floor: 0,
         },
@@ -813,6 +815,7 @@ async fn a_sealed_segment_replays_an_absent_higher_segment_after_cleanup() {
         "default_db.t".to_string(),
         TableBlockFloor {
             segments: [(4, frame)].into_iter().collect(),
+            blocks: Default::default(),
             dropped_segments: Default::default(),
             default_floor: 0,
         },
@@ -821,6 +824,7 @@ async fn a_sealed_segment_replays_an_absent_higher_segment_after_cleanup() {
         "default_db.t2".to_string(),
         TableBlockFloor {
             segments: [(0, frame)].into_iter().collect(),
+            blocks: Default::default(),
             dropped_segments: Default::default(),
             default_floor: 0,
         },
@@ -837,6 +841,87 @@ async fn a_sealed_segment_replays_an_absent_higher_segment_after_cleanup() {
     );
     assert_eq!(appends[0].table, "default_db.t");
     assert_eq!(appends[0].rows.len(), 2);
+}
+
+#[tokio::test]
+async fn partial_block_checkpoint_replays_only_missing_blocks() {
+    use storage::wal::block::{BlockColumn, ColumnValues};
+    use storage::wal::ddl_def::{DataType, LogicalType};
+    let dir = tempdir().unwrap();
+    let (append_ts, delete_ts) = {
+        let store: Arc<dyn MetaStore> =
+            Arc::new(RocksMetaStore::open(dir.path().join("kv")).unwrap());
+        let m = TxnManager::open(dir.path().join("wal.log"), store)
+            .await
+            .unwrap();
+        let mut t = m.begin();
+        let vals: Vec<String> = (0..9000).map(|i| format!("row-{i}")).collect();
+        let refs: Vec<Option<&str>> = vals.iter().map(|s| Some(s.as_str())).collect();
+        t.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "1".to_string(),
+            row_ranges: vec![(WalRowId::new(5, 0), 9000)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&refs),
+            )],
+        }]);
+        let append_ts = m.commit(t).await.unwrap();
+        let mut d = m.begin();
+        d.set_typed_commands(vec![WalCmd::Delete {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "1".to_string(),
+            row_ids: vec![WalRowId::new(5, 10), WalRowId::new(5, 8500)],
+        }]);
+        let delete_ts = m.commit(d).await.unwrap();
+        (append_ts, delete_ts)
+    };
+    let m = TxnManager::open(
+        dir.path().join("wal.log"),
+        Arc::new(RocksMetaStore::open(dir.path().join("kv2")).unwrap()) as Arc<dyn MetaStore>,
+    )
+    .await
+    .unwrap();
+    let mut floors = std::collections::HashMap::new();
+    floors.insert(
+        "default_db.t".to_string(),
+        TableBlockFloor {
+            segments: [(5, delete_ts)].into_iter().collect(),
+            blocks: [(
+                (5, 0),
+                BlockFloor {
+                    row_count: storage::DEFAULT_BLOCK_CAPACITY as u32,
+                    create_ts: append_ts,
+                    delete_ts,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            dropped_segments: Default::default(),
+            default_floor: 0,
+        },
+    );
+    let mut appends = Vec::new();
+    let mut deletes = Vec::new();
+    m.recover_into_segment_floors(0, &floors, &mut appends, &mut deletes)
+        .await
+        .unwrap();
+    assert_eq!(appends.len(), 1);
+    assert_eq!(
+        appends[0].rows.len(),
+        9000 - storage::DEFAULT_BLOCK_CAPACITY,
+        "only block 1's 808 missing rows should replay"
+    );
+    assert_eq!(
+        appends[0].rows[0].0,
+        (5u64 << 32) | storage::DEFAULT_BLOCK_CAPACITY as u64
+    );
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].row_ids, vec![(5u64 << 32) | 8500]);
 }
 
 #[tokio::test]

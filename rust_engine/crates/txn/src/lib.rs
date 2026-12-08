@@ -1529,7 +1529,7 @@ impl TxnManager {
             |table: &str| -> &TableBlockFloor { block_floors.get(table).unwrap_or(&fallback) };
         let all_scalar = block_floors
             .values()
-            .all(|f| f.segments.is_empty() && f.dropped_segments.is_empty());
+            .all(|f| f.segments.is_empty() && f.blocks.is_empty() && f.dropped_segments.is_empty());
         let mut applied = 0;
         // A sealed segment's name carries the timestamp it was sealed at, and
         // every record inside it is at or below that, so a segment both floors
@@ -1599,21 +1599,30 @@ impl TxnManager {
                             let needs = if row_ranges.is_empty() {
                                 entry.commit_ts > tf.default_floor
                             } else {
-                                row_ranges.iter().any(|(start, _)| {
-                                    tf.needs_segment(start.segment_id, entry.commit_ts)
+                                row_ranges.iter().any(|(start, count)| {
+                                    tf.needs_append_range(
+                                        start.segment_id,
+                                        start.segment_offset,
+                                        *count,
+                                        entry.commit_ts,
+                                    )
                                 })
                             };
                             if needs {
-                                let mut seg_cache: std::collections::HashMap<u32, bool> =
+                                let mut absent_cache: std::collections::HashMap<u32, TxnTimeStamp> =
                                     std::collections::HashMap::new();
                                 let rows: Vec<(u64, String)> =
                                     append_rows(db_name, table_name, row_ranges, block)?
                                         .into_iter()
                                         .filter(|(seq, _)| {
                                             let seg = (*seq >> 32) as u32;
-                                            *seg_cache.entry(seg).or_insert_with(|| {
-                                                tf.needs_segment(seg, entry.commit_ts)
-                                            })
+                                            let offset = *seq as u32;
+                                            tf.needs_append_row_cached(
+                                                seg,
+                                                offset,
+                                                entry.commit_ts,
+                                                &mut absent_cache,
+                                            )
                                         })
                                         .collect();
                                 if !rows.is_empty() {
@@ -1637,14 +1646,17 @@ impl TxnManager {
                             // keeps no `del:` key.
                             let table = join_table(db_name, table_name);
                             let tf = table_floor(&table);
-                            let mut seg_cache: std::collections::HashMap<u32, bool> =
+                            let mut absent_cache: std::collections::HashMap<u32, TxnTimeStamp> =
                                 std::collections::HashMap::new();
                             let filtered: Vec<u64> = row_ids
                                 .iter()
                                 .filter(|id| {
-                                    *seg_cache.entry(id.segment_id).or_insert_with(|| {
-                                        tf.needs_segment(id.segment_id, entry.commit_ts)
-                                    })
+                                    tf.needs_delete_row_cached(
+                                        id.segment_id,
+                                        id.segment_offset,
+                                        entry.commit_ts,
+                                        &mut absent_cache,
+                                    )
                                 })
                                 .map(|id| id.to_u64())
                                 .collect();
@@ -2432,19 +2444,25 @@ fn build_append(
     }
 }
 
-/// Per-table block-file floor derived from on-disk block `version` files and
-/// the catalog's dropped-segment set.
-///
-/// Each live segment carries its own newest timestamp (`segments[seg_id]`)
-/// because a compaction writes its merged segment at `compact_ts` while a
-/// concurrent `INSERT` in a higher segment may have committed earlier
-/// (`insert_ts < compact_ts`) and only reached the WAL before a crash. Folding
-/// a table's segments into a single scalar `max` raised the floor to
-/// `compact_ts` and skipped that `INSERT`'s `WalCmd::Append` on recovery.
+/// On-disk coverage of a single block `(segment_id, block_id)` read from its
+/// `version` file during recovery.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockFloor {
+    /// Persisted rows in this block (`created.last().cumulative_row_count`).
+    pub row_count: u32,
+    /// Newest create timestamp persisted in this block.
+    pub create_ts: TxnTimeStamp,
+    /// Newest delete timestamp persisted in this block (`0` if none).
+    pub delete_ts: TxnTimeStamp,
+}
+
+/// Per-segment and per-block WAL replay floors for one table.
 #[derive(Debug, Clone, Default)]
 pub struct TableBlockFloor {
     /// Newest create/delete timestamp on disk for each live segment id.
     pub segments: std::collections::HashMap<u32, TxnTimeStamp>,
+    /// Per-block `(segment_id, block_id)` coverage read from on-disk `version` files.
+    pub blocks: std::collections::HashMap<(u32, u16), BlockFloor>,
     /// Segment ids already deprecated in the catalog (retired by compaction).
     pub dropped_segments: std::collections::HashSet<u32>,
     /// Fallback scalar floor used when a caller has no per-segment breakdown
@@ -2453,52 +2471,149 @@ pub struct TableBlockFloor {
 }
 
 impl TableBlockFloor {
+    const BLOCK_CAPACITY: u32 = storage::DEFAULT_BLOCK_CAPACITY as u32;
+
     pub fn scalar(floor: TxnTimeStamp) -> Self {
         Self {
             segments: Default::default(),
+            blocks: Default::default(),
             dropped_segments: Default::default(),
             default_floor: floor,
         }
     }
 
+    fn absent_segment_floor(&self, segment: u32) -> TxnTimeStamp {
+        self.segments
+            .iter()
+            .filter(|(&id, _)| id > segment)
+            .map(|(_, &ts)| ts)
+            .max()
+            .unwrap_or(self.default_floor)
+    }
+
     /// Whether a WAL row command at `commit_ts` touching `segment` still needs
-    /// to be replayed into the table's append/delete buffers.
-    ///
-    /// If `segment` is absent from both `segments` and `dropped_segments`, two
-    /// cases apply:
-    /// - a higher segment `id > segment` is already on disk: use the highest
-    ///   on-disk timestamp among segments `> segment`, preserving the previous
-    ///   table-floor bound for lower segments so `CLEANUP` removing `drop|seg|`
-    ///   markers does not resurrect retired compaction source rows on restart;
-    /// - no higher segment is on disk: `segment` is a newer uncheckpointed
-    ///   segment (such as an `INSERT` committed concurrently with a compaction
-    ///   at `insert_ts < compact_ts`), so fall back to `default_floor` (`0`)
-    ///   and replay it.
+    /// to be replayed at the segment level (used when per-block coverage is absent).
     pub fn needs_segment(&self, segment: u32, commit_ts: TxnTimeStamp) -> bool {
         if self.dropped_segments.contains(&segment) {
             return false;
         }
-        let seg_floor = self.segments.get(&segment).copied().unwrap_or_else(|| {
-            self.segments
-                .iter()
-                .filter(|(&id, _)| id > segment)
-                .map(|(_, &ts)| ts)
-                .max()
-                .unwrap_or(self.default_floor)
-        });
+        let seg_floor = self
+            .segments
+            .get(&segment)
+            .copied()
+            .unwrap_or_else(|| self.absent_segment_floor(segment));
         commit_ts > seg_floor
+    }
+
+    /// Whether any row in `(segment, start_offset..start_offset + row_count)`
+    /// at `commit_ts` is missing from the on-disk blocks.
+    pub fn needs_append_range(
+        &self,
+        segment: u32,
+        start_offset: u32,
+        row_count: u64,
+        commit_ts: TxnTimeStamp,
+    ) -> bool {
+        if self.dropped_segments.contains(&segment) || row_count == 0 {
+            return false;
+        }
+        let Some(&seg_floor) = self.segments.get(&segment) else {
+            return commit_ts > self.absent_segment_floor(segment);
+        };
+        if self.blocks.is_empty() {
+            return commit_ts > seg_floor;
+        }
+        let end_offset = start_offset.saturating_add((row_count - 1).min(u32::MAX as u64) as u32);
+        let first_block = (start_offset / Self::BLOCK_CAPACITY) as u16;
+        let last_block = (end_offset / Self::BLOCK_CAPACITY) as u16;
+        for blk in first_block..=last_block {
+            let max_slot = if blk == last_block {
+                end_offset % Self::BLOCK_CAPACITY
+            } else {
+                Self::BLOCK_CAPACITY - 1
+            };
+            match self.blocks.get(&(segment, blk)) {
+                None => return true,
+                Some(bf) if max_slot >= bf.row_count || commit_ts > bf.create_ts => return true,
+                Some(_) => {}
+            }
+        }
+        false
+    }
+
+    /// Whether a single appended row `(segment, offset)` at `commit_ts` is
+    /// missing from the on-disk blocks.
+    pub fn needs_append_row(&self, segment: u32, offset: u32, commit_ts: TxnTimeStamp) -> bool {
+        let mut cache = std::collections::HashMap::new();
+        self.needs_row_cached(segment, offset, commit_ts, false, &mut cache)
+    }
+
+    /// Whether a delete of `(segment, offset)` at `commit_ts` is missing from
+    /// the on-disk blocks.
+    pub fn needs_delete_row(&self, segment: u32, offset: u32, commit_ts: TxnTimeStamp) -> bool {
+        let mut cache = std::collections::HashMap::new();
+        self.needs_row_cached(segment, offset, commit_ts, true, &mut cache)
+    }
+
+    fn needs_append_row_cached(
+        &self,
+        segment: u32,
+        offset: u32,
+        commit_ts: TxnTimeStamp,
+        absent_cache: &mut std::collections::HashMap<u32, TxnTimeStamp>,
+    ) -> bool {
+        self.needs_row_cached(segment, offset, commit_ts, false, absent_cache)
+    }
+
+    fn needs_delete_row_cached(
+        &self,
+        segment: u32,
+        offset: u32,
+        commit_ts: TxnTimeStamp,
+        absent_cache: &mut std::collections::HashMap<u32, TxnTimeStamp>,
+    ) -> bool {
+        self.needs_row_cached(segment, offset, commit_ts, true, absent_cache)
+    }
+
+    fn needs_row_cached(
+        &self,
+        segment: u32,
+        offset: u32,
+        commit_ts: TxnTimeStamp,
+        is_delete: bool,
+        absent_cache: &mut std::collections::HashMap<u32, TxnTimeStamp>,
+    ) -> bool {
+        if self.dropped_segments.contains(&segment) {
+            return false;
+        }
+        let Some(&seg_floor) = self.segments.get(&segment) else {
+            let floor = *absent_cache
+                .entry(segment)
+                .or_insert_with(|| self.absent_segment_floor(segment));
+            return commit_ts > floor;
+        };
+        if self.blocks.is_empty() {
+            return commit_ts > seg_floor;
+        }
+        let blk = (offset / Self::BLOCK_CAPACITY) as u16;
+        let slot = offset % Self::BLOCK_CAPACITY;
+        match self.blocks.get(&(segment, blk)) {
+            None => true,
+            Some(bf) => {
+                let ts = if is_delete {
+                    bf.delete_ts
+                } else {
+                    bf.create_ts
+                };
+                slot >= bf.row_count || commit_ts > ts
+            }
+        }
     }
 
     /// Conservative lower bound below which no segment of this table can still
     /// need WAL replay (used for skipping whole sealed WAL segments).
-    ///
-    /// Only scalar-floor callers (`segments.is_empty()`) provide a single
-    /// table-wide floor that covers absent segments. When per-segment floors
-    /// are present, a higher segment that has not yet been flushed to blocks
-    /// can still need replay even after `CLEANUP` deletes `drop|seg|` markers,
-    /// so return `0` and let [`Self::needs_segment`] decide per record.
     pub fn sealed_segment_floor(&self) -> TxnTimeStamp {
-        if self.segments.is_empty() {
+        if self.segments.is_empty() && self.blocks.is_empty() {
             self.default_floor
         } else {
             0
