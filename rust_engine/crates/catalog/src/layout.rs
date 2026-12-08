@@ -2708,7 +2708,7 @@ pub fn append_index_chunk(
     chunk: &IndexChunk,
 ) -> Result<usize> {
     let idx_str = index.index_id.to_string();
-    let mut written = 0usize;
+    let mut batch = Vec::with_capacity(5);
     // `AddSegmentIndexID1`: the pair exists from the moment a chunk does.
     let seg_key =
         key::catalog_index_segment_key(&set.db_id, &set.table_id, &idx_str, index.segment_id);
@@ -2720,8 +2720,10 @@ pub fn append_index_chunk(
             (Some(a), None) | (None, Some(a)) => a,
             (None, None) => CPP_MIRROR_TS,
         };
-        store.put(seg_key.as_bytes(), paired_ts.to_string().as_bytes())?;
-        written += 1;
+        batch.push((
+            seg_key.into_bytes(),
+            Some(paired_ts.to_string().into_bytes()),
+        ));
     }
     // `AddChunkIndexID1`: the id key is what `LoadChunkIDs1` enumerates. A ts
     // is required - a "0" would make the reference's replay skip the dump that
@@ -2739,10 +2741,12 @@ pub fn append_index_chunk(
     let value = existing
         .or_else(|| (chunk.commit_ts != 0).then(|| chunk.commit_ts.to_string().into_bytes()));
     let Some(value) = value else {
-        return Ok(written);
+        if !batch.is_empty() {
+            store.atomic_batch(&batch)?;
+        }
+        return Ok(batch.len());
     };
-    store.put(id_key.as_bytes(), &value)?;
-    written += 1;
+    batch.push((id_key.into_bytes(), Some(value)));
     // `SetChunkInfo`. `nlohmann::json::dump()` orders an object's keys, so the
     // byte order of the record is fixed: base_name, base_row_id, index_size,
     // row_count, term_count.
@@ -2762,8 +2766,7 @@ pub fn append_index_chunk(
         chunk.row_count,
         chunk.term_count
     );
-    store.put(key.as_bytes(), value.as_bytes())?;
-    written += 1;
+    batch.push((key.into_bytes(), Some(value.into_bytes())));
     // `GetAndSetNextChunkID`: only ever moves forward.
     let next_key = key::catalog_index_segment_tag_key(
         &set.db_id,
@@ -2777,19 +2780,13 @@ pub fn append_index_chunk(
         .and_then(|v| String::from_utf8_lossy(&v).parse::<u32>().ok())
         .unwrap_or(0);
     if chunk.chunk_id >= current {
-        store.put(
-            next_key.as_bytes(),
-            (chunk.chunk_id + 1).to_string().as_bytes(),
-        )?;
-        written += 1;
+        batch.push((
+            next_key.into_bytes(),
+            Some((chunk.chunk_id + 1).to_string().into_bytes()),
+        ));
     }
-    // [`index_coverage_key`] follows the append: the digest names the chunks and
-    // their offsets, so a seal that did not extend it would leave a restart
-    // believing the segment covers less than it does - a gap it would then fill
-    // with rows that are already indexed. Read-modify-write under the same
-    // transaction that writes the record, so the two cannot disagree for longer
-    // than a failed commit; a digest that is absent or unreadable is simply left
-    // absent, and the reader falls back to the records.
+    // Finish reading the digest before publishing anything. An error on this
+    // read or the final write leaves the whole chunk available for retry.
     let coverage_key = index_coverage_key(&set.db_id, &set.table_id, &idx_str, index.segment_id);
     let mut covered: Vec<(u64, ChunkInfo)> = store
         .get(coverage_key.as_bytes())?
@@ -2810,12 +2807,12 @@ pub fn append_index_chunk(
         },
     ));
     covered.sort_unstable_by_key(|(id, _)| *id);
-    store.put(
-        coverage_key.as_bytes(),
-        encode_index_coverage(&covered).as_bytes(),
-    )?;
-    written += 1;
-    Ok(written)
+    batch.push((
+        coverage_key.into_bytes(),
+        Some(encode_index_coverage(&covered).into_bytes()),
+    ));
+    store.atomic_batch(&batch)?;
+    Ok(batch.len())
 }
 
 /// Replaces one segment's chunk list with `chunks`
