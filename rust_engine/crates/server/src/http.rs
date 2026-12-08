@@ -5566,6 +5566,19 @@ mod tests {
         assert_eq!(s, 200, "{b}");
         assert!(b.contains("\"banana\""), "{b}");
 
+        let (s, b) = route(&engine, &peer, "GET", &format!("{table}/meta"), dense).await;
+        assert_eq!(s, 200, "{b}");
+        let response = parse_json(&b).unwrap();
+        let plan = response.get("output").and_then(Json::as_arr).unwrap();
+        assert!(
+            plan.iter().skip(1).any(|row| {
+                row.get("Physical Plan")
+                    .and_then(Json::as_str)
+                    .is_some_and(|line| line.contains("KNN SCAN"))
+            }),
+            "{b}"
+        );
+
         let (s, b) = route(
             &engine,
             &peer,

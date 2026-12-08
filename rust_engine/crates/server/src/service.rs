@@ -187,23 +187,14 @@ impl Service {
                                     &sessions,
                                     &next_session,
                                     &peer,
-                                    sid,
                                 ),
                             )
                             .await
                         }
                     }
                     _ => {
-                        dispatch_arm(
-                            name,
-                            &buf,
-                            engine.clone(),
-                            &sessions,
-                            &next_session,
-                            &peer,
-                            0,
-                        )
-                        .await
+                        dispatch_arm(name, &buf, engine.clone(), &sessions, &next_session, &peer)
+                            .await
                     }
                 }
             })
@@ -747,8 +738,7 @@ mod tests {
             "an RPC name appears twice in the table"
         );
         for name in Service::DISPATCHABLE_RPC_NAMES {
-            let out =
-                crate::dispatch_arm(name, &[], None, &sessions, &next_session, &peer, 0).await;
+            let out = crate::dispatch_arm(name, &[], None, &sessions, &next_session, &peer).await;
             // Empty bytes either fail to decode or decode into a default arm;
             // both mean the name matched, which is what this test is about.
             if let Err(error) = out {
@@ -759,6 +749,48 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn show_table_decodes_the_generated_request_and_returns_catalog_metadata() {
+        use vg::InfinityService;
+
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE items (id INT, name VARCHAR)")
+            .await
+            .unwrap();
+        let service = Service::new(
+            Some(Arc::new(engine)),
+            Default::default(),
+            Arc::new(AtomicI64::new(1)),
+            Arc::new(PeerManager::new("node", "127.0.0.1", 0)),
+        );
+        let session = service
+            .connect(vg::ConnectRequest {
+                client_version: Some(crate::CURRENT_VERSION_INDEX),
+            })
+            .await
+            .unwrap();
+        assert_eq!(session.error_code, Some(crate::OK));
+        let sid = session.session_id.unwrap();
+        let response = service
+            .show_table(vg::ShowTableRequest {
+                db_name: Some("default_db".into()),
+                table_name: Some("items".into()),
+                session_id: Some(sid),
+            })
+            .await
+            .unwrap();
+        assert_eq!(response.error_code, Some(crate::OK));
+        assert_eq!(response.database_name.as_deref(), Some("default_db"));
+        assert_eq!(response.table_name.as_deref(), Some("items"));
+        assert_eq!(response.column_count, Some(2));
     }
 
     /// The boundary [`Service::run`] wraps every RPC in: a panicking request

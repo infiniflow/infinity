@@ -819,16 +819,25 @@ mod tests {
         msg.push(0);
         stream.write_all(&msg).await.unwrap();
 
-        // The simple query protocol keeps the connection open, so the reply is
-        // read until it goes quiet rather than until EOF.
-        let mut resp = Vec::new();
-        let mut buf = [0u8; 4096];
-        loop {
-            match tokio::time::timeout(Duration::from_millis(500), stream.read(&mut buf)).await {
-                Ok(Ok(0)) | Ok(Err(_)) | Err(_) => break,
-                Ok(Ok(n)) => resp.extend_from_slice(&buf[..n]),
+        // Startup and the query each end with a ReadyForQuery frame.
+        let resp = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut resp = Vec::new();
+            for _ in 0..2 {
+                loop {
+                    let (kind, body) = read_message_async(&mut stream)
+                        .await
+                        .unwrap()
+                        .expect("connection closed before ReadyForQuery");
+                    resp.extend(body);
+                    if kind == b'Z' {
+                        break;
+                    }
+                }
             }
-        }
+            resp
+        })
+        .await
+        .expect("timed out waiting for ReadyForQuery");
         let text = String::from_utf8_lossy(&resp);
         assert!(text.contains("42"), "response: {text:?}");
         assert!(text.contains("SELECT 1"), "response: {text:?}");
@@ -842,6 +851,10 @@ mod tests {
         // `handle_connection_async` return and release the engine here.
         stream.write_all(&command_message(b'X', b"")).await.unwrap();
         let mut rest = [0u8; 64];
-        let _ = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut rest)).await;
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut rest))
+            .await
+            .expect("server did not close the session after Terminate")
+            .unwrap();
+        assert_eq!(n, 0, "unexpected bytes after Terminate: {:?}", &rest[..n]);
     }
 }

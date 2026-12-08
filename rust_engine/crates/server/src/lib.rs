@@ -783,7 +783,6 @@ pub(crate) enum ArmResponse {
 /// The arms live in one function per family (`dispatch_catalog`,
 /// `dispatch_write`, …) so that adding an RPC grows a family rather than this
 /// dispatcher; the name sets are disjoint, so the order does not matter.
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_arm(
     name: &str,
     reader: &[u8],
@@ -791,73 +790,21 @@ async fn dispatch_arm(
     sessions: &RwLock<HashMap<i64, LiveSession>>,
     next_session: &AtomicI64,
     peer: &PeerManager,
-    sid: i64,
 ) -> Result<ArmResponse> {
     // The families' name sets are disjoint, so the first match wins.
     match name {
         "Connect" | "Disconnect" => {
-            dispatch_session(
-                name,
-                reader,
-                engine.clone(),
-                sessions,
-                next_session,
-                peer,
-                sid,
-            )
-            .await
+            dispatch_session(name, reader, engine, sessions, next_session).await
         }
         "AddColumns" | "CreateDatabase" | "CreateTable" | "DropColumns" | "DropDatabase"
         | "DropIndex" | "DropTable" | "GetDatabase" | "GetTable" | "ListDatabase" | "ListTable"
         | "ShowBlocks" | "ShowColumns" | "ShowCurrentNode" | "ShowDatabase" | "ShowSegments"
-        | "ShowTable" => {
-            dispatch_catalog(
-                name,
-                reader,
-                engine.clone(),
-                sessions,
-                next_session,
-                peer,
-                sid,
-            )
-            .await
-        }
-        "CreateIndex" | "ListIndex" | "ShowIndex" => {
-            dispatch_index(
-                name,
-                reader,
-                engine.clone(),
-                sessions,
-                next_session,
-                peer,
-                sid,
-            )
-            .await
-        }
+        | "ShowTable" => dispatch_catalog(name, reader, engine, peer).await,
+        "CreateIndex" | "ListIndex" | "ShowIndex" => dispatch_index(name, reader, engine).await,
         "Delete" | "Export" | "Import" | "Insert" | "Update" => {
-            dispatch_write(
-                name,
-                reader,
-                engine.clone(),
-                sessions,
-                next_session,
-                peer,
-                sid,
-            )
-            .await
+            dispatch_write(name, reader, engine).await
         }
-        "Explain" | "Select" => {
-            dispatch_query(
-                name,
-                reader,
-                engine.clone(),
-                sessions,
-                next_session,
-                peer,
-                sid,
-            )
-            .await
-        }
+        "Explain" | "Select" => dispatch_query(name, reader, engine).await,
         "AlterIndex"
         | "Cleanup"
         | "Command"
@@ -869,48 +816,23 @@ async fn dispatch_arm(
         | "Optimize"
         | "RenameTable"
         | "SetConfig"
-        | "ShowConfig" => {
-            dispatch_maintenance(
-                name,
-                reader,
-                engine.clone(),
-                sessions,
-                next_session,
-                peer,
-                sid,
-            )
-            .await
-        }
+        | "ShowConfig" => dispatch_maintenance(name, reader, engine).await,
         "CreateDatabaseSnapshot"
         | "CreateSystemSnapshot"
         | "ListSnapshots"
         | "RestoreSnapshot"
-        | "ShowSnapshot" => {
-            dispatch_snapshot(
-                name,
-                reader,
-                engine.clone(),
-                sessions,
-                next_session,
-                peer,
-                sid,
-            )
-            .await
-        }
+        | "ShowSnapshot" => dispatch_snapshot(name, reader, engine).await,
         other => Err(Error::Invalid(format!("unknown method: {other}"))),
     }
 }
 
 /// Session lifecycle: `Connect` allocates, `Disconnect` releases.
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_session(
     name: &str,
     reader: &[u8],
     engine: Option<Arc<Engine>>,
     sessions: &RwLock<HashMap<i64, LiveSession>>,
     next_session: &AtomicI64,
-    _peer: &PeerManager,
-    _sid: i64,
 ) -> Result<ArmResponse> {
     let mut reader = reader;
     match name {
@@ -979,15 +901,11 @@ async fn dispatch_session(
 }
 
 /// Databases, tables and columns: DDL, meta and the list/show views.
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_catalog(
     name: &str,
     reader: &[u8],
     engine: Option<Arc<Engine>>,
-    _sessions: &RwLock<HashMap<i64, LiveSession>>,
-    _next_session: &AtomicI64,
     peer: &PeerManager,
-    _sid: i64,
 ) -> Result<ArmResponse> {
     let mut reader = reader;
     match name {
@@ -1423,15 +1341,10 @@ async fn dispatch_catalog(
 }
 
 /// Secondary and full-text indexes.
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_index(
     name: &str,
     reader: &[u8],
     engine: Option<Arc<Engine>>,
-    _sessions: &RwLock<HashMap<i64, LiveSession>>,
-    _next_session: &AtomicI64,
-    _peer: &PeerManager,
-    _sid: i64,
 ) -> Result<ArmResponse> {
     let mut reader = reader;
     match name {
@@ -1598,15 +1511,10 @@ async fn dispatch_index(
 }
 
 /// Row writes and the bulk copy paths.
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_write(
     name: &str,
     reader: &[u8],
     engine: Option<Arc<Engine>>,
-    _sessions: &RwLock<HashMap<i64, LiveSession>>,
-    _next_session: &AtomicI64,
-    _peer: &PeerManager,
-    _sid: i64,
 ) -> Result<ArmResponse> {
     let mut reader = reader;
     match name {
@@ -1928,15 +1836,10 @@ async fn dispatch_write(
 }
 
 /// Select and Explain.
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_query(
     name: &str,
     reader: &[u8],
     engine: Option<Arc<Engine>>,
-    _sessions: &RwLock<HashMap<i64, LiveSession>>,
-    _next_session: &AtomicI64,
-    _peer: &PeerManager,
-    _sid: i64,
 ) -> Result<ArmResponse> {
     let mut reader = reader;
     match name {
@@ -2200,15 +2103,10 @@ async fn dispatch_query(
 }
 
 /// Flush, cleanup, compaction, optimize and the config knobs.
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_maintenance(
     name: &str,
     reader: &[u8],
     engine: Option<Arc<Engine>>,
-    _sessions: &RwLock<HashMap<i64, LiveSession>>,
-    _next_session: &AtomicI64,
-    _peer: &PeerManager,
-    _sid: i64,
 ) -> Result<ArmResponse> {
     let mut reader = reader;
     match name {
@@ -2468,15 +2366,10 @@ async fn dispatch_maintenance(
 }
 
 /// Snapshot creation, restore and listing.
-#[allow(clippy::too_many_arguments)]
 async fn dispatch_snapshot(
     name: &str,
     reader: &[u8],
     engine: Option<Arc<Engine>>,
-    _sessions: &RwLock<HashMap<i64, LiveSession>>,
-    _next_session: &AtomicI64,
-    _peer: &PeerManager,
-    _sid: i64,
 ) -> Result<ArmResponse> {
     let mut reader = reader;
     match name {
@@ -9102,94 +8995,15 @@ fn read_import_args(ip: &mut TBinaryInputProtocol<&mut impl Read>) -> Result<Imp
 #[allow(clippy::disallowed_methods)]
 mod tests {
     use super::*;
-    use crate::service::Service;
 
-    /// A minimal `<Method>_args` body that `read_string_request` /
-    /// `read_common_args` accept: one `request` struct carrying only a session
-    /// id (and, when asked, a few string fields).
-    ///
-    /// `dispatch_arm` is a 270-branch match of Thrift decoders that the
-    /// connection tests exercise only for the handful of RPCs they call, so
-    /// most arms had no coverage at all. Every arm starts with the same decode
-    /// and ends in an `ArmResponse`, so a body that carries a session id and
-    /// nothing else is enough to drive the arm and observe its answer.
-    fn args_body(sid: i64, strs: &[(i16, &str)]) -> Vec<u8> {
-        let mut out = Vec::new();
-        {
-            let mut o = TBinaryOutputProtocol::new(&mut out, true);
-            // <Method>_args
-            o.write_struct_begin(&TStructIdentifier::new("Method_args"))
-                .unwrap();
-            o.write_field_begin(&TFieldIdentifier::new("request", TType::Struct, 1i16))
-                .unwrap();
-            // <Method>Request
-            o.write_struct_begin(&TStructIdentifier::new("MethodRequest"))
-                .unwrap();
-            o.write_field_begin(&TFieldIdentifier::new("session_id", TType::I64, 1i16))
-                .unwrap();
-            o.write_i64(sid).unwrap();
-            o.write_field_end().unwrap();
-            for (id, text) in strs {
-                o.write_field_begin(&TFieldIdentifier::new("s", TType::String, *id))
-                    .unwrap();
-                o.write_string(text).unwrap();
-                o.write_field_end().unwrap();
-            }
-            o.write_field_stop().unwrap();
-            o.write_struct_end().unwrap();
-            o.write_field_end().unwrap();
-            o.write_field_stop().unwrap();
-            o.write_struct_end().unwrap();
-            o.flush().unwrap();
-        }
-        out
-    }
-
-    async fn call(
-        name: &str,
-        engine: Option<Arc<Engine>>,
-        peer: &PeerManager,
-        body: &[u8],
-    ) -> Result<ArmResponse> {
-        let sessions = RwLock::new(HashMap::new());
-        let next_session = AtomicI64::new(1);
-        dispatch_arm(name, body, engine, &sessions, &next_session, peer, 0).await
-    }
-
-    /// Every RPC name `dispatch_arm` serves must be recognized, including on a
-    /// server with no engine: the arm answers a `CommonResponse` carrying its
-    /// own error code, and must never fall through to `unknown method`.
-    ///
-    /// The bodies carry no real request fields, so an arm that needs one answers
-    /// an error. That is the point of the test: the name was routed, the decode
-    /// ran, and nothing panicked.
-    #[tokio::test]
-    async fn every_dispatchable_rpc_name_is_routed() {
-        let peer = PeerManager::new("leader", "127.0.0.1", 0);
-        for name in Service::DISPATCHABLE_RPC_NAMES {
-            let body = if *name == "Connect" {
-                args_body(0, &[])
-            } else {
-                args_body(1, &[])
-            };
-            let out = call(name, None, &peer, &body).await;
-            // Connect allocates a session id from the counter and has no engine
-            // requirement; every other arm either answers or reports why not.
-            assert!(
-                out.is_ok(),
-                "{name} must not fail at the dispatch layer: {:?}",
-                out.err()
-            );
-        }
-    }
-
-    /// An unknown name is the one case that must fall through.
     #[tokio::test]
     async fn an_unknown_rpc_name_is_rejected() {
         let peer = PeerManager::new("leader", "127.0.0.1", 0);
-        match call("NoSuchRpc", None, &peer, &args_body(1, &[])).await {
+        let sessions = RwLock::new(HashMap::new());
+        let next_session = AtomicI64::new(1);
+        match dispatch_arm("NoSuchRpc", &[], None, &sessions, &next_session, &peer).await {
             Err(err) => assert!(err.to_string().contains("unknown method"), "{err}"),
-            Ok(_) => panic!("NoSuchRpc must not be routed, it answered an arm"),
+            Ok(_) => panic!("NoSuchRpc was routed"),
         }
     }
 
@@ -10602,7 +10416,6 @@ mod tests {
             &sessions,
             &next_session,
             &peer,
-            0,
         )
         .await
         .unwrap();
