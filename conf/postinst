@@ -8,10 +8,8 @@ mkdir -p /var/infinity && chown -R infinity /var/infinity
 
 mkdir -p /usr/share/infinity/resource && chown -R infinity /usr/share/infinity/resource
 
-# An upgrade stops the unit in `prerm`/`%preun` and records that it was running.
-# Restart it so a successful upgrade leaves the database up; a fresh install has
-# no marker and stays stopped.
-if [ -e /run/infinity.was-active ]; then
+# The upgrade script stops the active unit. RPM runs this after removing the
+# old package, and Debian runs it after unpacking the new one.
+if [ -e /run/infinity.was-active ] && systemctl daemon-reload && systemctl start infinity; then
     rm -f /run/infinity.was-active
-    systemctl start infinity 2>/dev/null || true
 fi

@@ -14,9 +14,10 @@
  *   target/release/libinfinity_embedded.a    (static, what a Go binary links)
  *   target/release/libinfinity_embedded.so   (shared, dlopen or link)
  *
- * The archive carries RocksDB, so a static link also needs the C++ runtime:
+ * The archive carries RocksDB and the storage client's native trust-store code.
+ * Link with `pkg-config --libs infinity-embedded`, or pass:
  *   -lstdc++ -lm -lpthread -ldl   (Linux)
- *   -lc++ -lm -lpthread           (macOS)
+ *   -lc++ -lm -lpthread -liconv -framework Security -framework CoreFoundation (macOS)
  *
  * ABI version: INF_EMBEDDED_ABI_VERSION below. Check it at startup.
  */

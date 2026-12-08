@@ -5,8 +5,8 @@ name: release
 #
 # The script owns the packaging: it runs `cargo build --release`, assembles
 # `infinity` (binary + unit + config) and `infinity-dev` (static archives +
-# headers + pkg-config) at both a release and a dev version, and links the
-# static C++ runtime so no package needs libstdc++.so.6. This workflow only
+# headers + pkg-config) at a dev version and, for official tags, a release
+# version. It links the static C++ runtime on Linux. This workflow only
 # decides *which* arch runs where, and does the one thing the script cannot do
 # per-arch: the multi-arch Docker image.
 #
@@ -197,20 +197,6 @@ jobs:
           # ARCH names the runner and the package suffix; TARGET_CPU selects the
           # x86-64 level and is empty for arm64 and macOS.
           RUST_TARGET_CPU: ${{ matrix.target_cpu }}
-          # The Rust target flags the CI uses, kept identical to
-          # `rust_engine.yml`: the same artifact has to pass the same gates.
-          # On x86-64 the level is in the artifact, which is why
-          # `RUST_TARGET_CPU` and this must name the same one.
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: >-
-            -C target-cpu=${{ matrix.target_cpu || 'x86-64-v3' }}
-          CFLAGS_x86_64_unknown_linux_gnu: >-
-            -march=${{ matrix.target_cpu || 'x86-64-v3' }} -mpclmul
-          CXXFLAGS_x86_64_unknown_linux_gnu: >-
-            -march=${{ matrix.target_cpu || 'x86-64-v3' }} -mpclmul
-          CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS: >-
-            -C target-cpu=neoverse-n2
-          CFLAGS_aarch64_unknown_linux_gnu: -mcpu=neoverse-n2
-          CXXFLAGS_aarch64_unknown_linux_gnu: -mcpu=neoverse-n2
         run: |
           # DIST_ONLY: the release is created once, by the `release` job, from
           # every arch's artifacts. A job that uploaded directly would race the
@@ -272,9 +258,6 @@ jobs:
         env:
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
           RUST_TARGET_CPU: x86-64-v3
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS: -C target-cpu=x86-64-v3
-          CFLAGS_x86_64_unknown_linux_gnu: -march=x86-64-v3 -mpclmul
-          CXXFLAGS_x86_64_unknown_linux_gnu: -march=x86-64-v3 -mpclmul
         run: |
           # DIST_ONLY so this job only produces the binary and the image; the
           # packages job already published the deb/rpm/tarballs.
@@ -340,7 +323,7 @@ jobs:
             printf 'Release %s created from %s at %s\n\n' \
               "${RELEASE_TAG}" "${GITHUB_SHA}" "${RELEASE_DATETIME}"
             cat <<'BODY'
-          Each architecture ships, at both a `<version>` and a `<version>~dev.<date>`:
+          Each architecture ships a `<version>~dev.<date>` package set. Official tags also ship a `<version>` set.
 
           | Package | Contents |
           |---|---|

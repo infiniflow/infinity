@@ -17,7 +17,8 @@
 #             analyzer (`librag_analyzer.{a,so}`), with their C headers. This is
 #             what a Go/cgo build such as RAGFlow consumes.
 #
-# Each kind is built twice, at two version numbers:
+# A tagged release produces both versions. A nightly run produces the dev
+# version only, using the engine version in the checkout as its base.
 #
 #   dev version   `<major>.<minor>.<patch+1>~dev.<YYYYMMDD>` — a nightly. Debian
 #                 and RPM both sort `~` below the release, so an installed
@@ -134,7 +135,6 @@ function git_retag() {
         fi
     else
         # For prereleases, allow retagging
-        git push $REMOTE_NAME :refs/tags/$RELEASE_TAG
         git tag -f $RELEASE_TAG HEAD
         git push -f $REMOTE_NAME $RELEASE_TAG:refs/tags/$RELEASE_TAG
     fi
@@ -147,10 +147,15 @@ function git_retag() {
 # C++ pipeline's scheme (`<next patch>~nightly.<date>` -> here `~dev.<date>`) so
 # an operator's existing update policy still sorts it below the release.
 #
-# Both are parsed out of the same tag so a `v0.7.5` run and a nightly run of the
-# same commit describe the same code.
+# The mutable `nightly` tag takes its numeric base from the Rust binary's build
+# version. Official tags already carry their own numeric version.
 function version_fields() {
     local raw="${RELEASE_TAG#v}"
+    if [[ "$RELEASE_TAG" == nightly ]]; then
+        raw=$(sed -nE 's/^pub const BUILD_VERSION: &str = "([0-9]+\.[0-9]+\.[0-9]+)";$/\1/p' \
+            "$RUST_DIR/crates/cli/src/config.rs")
+        [[ -n "$raw" ]] || die "could not read the Rust CLI build version for nightly"
+    fi
     # MAJOR.MINOR.PATCH from the leading numeric part; anything else is carried
     # as the prerelease suffix (e.g. 0.7.0-dev1 -> 0.7.0 + dev1).
     if [[ ! "$raw" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(.*)$ ]]; then
@@ -171,15 +176,17 @@ function version_fields() {
 function set_versions() {
     version_fields
     if [[ -n "$RAW_SUFFIX" ]]; then
-        # A tag that already carries a suffix (0.7.0-dev1) is a prerelease of
-        # its own; publishing another nightly version beside it would give the
-        # same commit two names.
+        # A version tag with a suffix sorts below its corresponding release.
         RELEASE_VERSION="${V_MAJOR}.${V_MINOR}.${V_PATCH}~${RAW_SUFFIX}"
     else
         RELEASE_VERSION="${V_MAJOR}.${V_MINOR}.${V_PATCH}"
     fi
     DEV_DATE=$(date -u +%Y%m%d)
-    DEV_VERSION="${V_MAJOR}.${V_MINOR}.$((V_PATCH + 1))~dev.${DEV_DATE}"
+    DEV_VERSION="${V_MAJOR}.${V_MINOR}.$((10#$V_PATCH + 1))~dev.${DEV_DATE}"
+    PACKAGE_VERSIONS=("$DEV_VERSION")
+    if [[ "$RELEASE_TAG" != nightly ]]; then
+        PACKAGE_VERSIONS+=("$RELEASE_VERSION")
+    fi
 }
 
 # ---------------------------------------------------------------------------
@@ -320,6 +327,10 @@ function build_rust() {
         linker="$(libstdcpp_static_linker || true)"
     fi
     local -a envs=()
+    if [[ "$HOST_OS/$HOST_ARCH" == linux/arm64 ]]; then
+        # An inherited encoded value takes precedence over RUSTFLAGS.
+        envs+=(-u CARGO_ENCODED_RUSTFLAGS)
+    fi
     if [[ -n "$linker" ]]; then
         envs+=("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$linker")
         envs+=("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$linker")
@@ -328,7 +339,6 @@ function build_rust() {
     # Pin the instruction set here too, not only in the workflow: a manual run
     # otherwise falls back to `.cargo/config.toml`'s `target-cpu=native` while
     # the package is still named `x86_64-v3`, so it can fault on an older CPU.
-    # The values match `.github/workflows/release.yml`.
     if [[ "$HOST_OS" == linux ]]; then
         case "$HOST_ARCH" in
             amd64)
@@ -339,9 +349,12 @@ function build_rust() {
                 envs+=("CXXFLAGS_x86_64_unknown_linux_gnu=-march=x86-64-v3 -mpclmul")
                 ;;
             arm64)
-                envs+=("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C target-cpu=neoverse-n2")
-                envs+=("CFLAGS_aarch64_unknown_linux_gnu=-mcpu=neoverse-n2")
-                envs+=("CXXFLAGS_aarch64_unknown_linux_gnu=-mcpu=neoverse-n2")
+                # Keep the C++ release's ARMv8-A baseline. Use RUSTFLAGS to
+                # replace the workspace's native CPU flag because RocksDB's
+                # build script reads the first target-cpu option.
+                envs+=("RUSTFLAGS=-C link-arg=-fuse-ld=mold -C target-cpu=generic")
+                envs+=("CFLAGS_aarch64_unknown_linux_gnu=-march=armv8-a")
+                envs+=("CXXFLAGS_aarch64_unknown_linux_gnu=-march=armv8-a")
                 ;;
         esac
     fi
@@ -380,28 +393,24 @@ function require_resource() {
     printf '%s\n' "$dir"
 }
 
-# stage_runtime <tree> <version>
+# stage_runtime <tree>
 #
 # The layout mirrors what CPack produced, so the paths in the shipped systemd
 # unit (`/usr/bin/infinity`, `/usr/etc/infinity_conf.toml`) and in
 # `conf/postinst` stay correct.
 function stage_runtime() {
-    local tree="$1" version="$2"
+    local tree="$1"
     rm -rf "$tree"
-    mkdir -p "$tree/usr/bin" "$tree/usr/etc" "$tree/usr/lib/systemd/system"
+    mkdir -p "$tree/usr/bin" "$tree/usr/etc"
 
     install -m 0755 "$RUST_DIR/target/release/infinity" "$tree/usr/bin/infinity"
-    install -m 0644 "$WORKSPACE/conf/infinity.service" "$tree/usr/lib/systemd/system/infinity.service"
+    # The server validates the config against its build version. The nightly
+    # suffix belongs to the package version and file names.
     install -m 0644 "$WORKSPACE/conf/infinity_conf.toml" "$tree/usr/etc/infinity_conf.toml"
-
-    # The config's `general.version` is checked against the build at startup
-    # (`Config::validate` restores the build's value and logs a warning). Rewrite
-    # it so an installed package reports the version it was built as.
-    sed -i.bak -E "s/^version([[:space:]]*)=.*/version                  = \"${version}\"/" \
-        "$tree/usr/etc/infinity_conf.toml"
-    rm -f "$tree/usr/etc/infinity_conf.toml.bak"
-    grep -q "= \"${version}\"" "$tree/usr/etc/infinity_conf.toml" \
-        || die "could not set general.version in infinity_conf.toml"
+    if [[ "$HOST_OS" == linux ]]; then
+        mkdir -p "$tree/usr/lib/systemd/system"
+        install -m 0644 "$WORKSPACE/conf/infinity.service" "$tree/usr/lib/systemd/system/infinity.service"
+    fi
 }
 
 # stage_dev <tree> <version>
@@ -427,23 +436,15 @@ function stage_dev() {
     install -m 0644 "$RUST_DIR/crates/analyzer-ffi/include/rag_analyzer_c_api.h" \
         "$tree/usr/include/infinity/rag_analyzer_c_api.h"
 
-    # A pkg-config file per library, naming the archive by path rather than with
-    # `-l`: that is what makes the link static regardless of what else is on the
-    # consumer's search path.
-    #
-    # RocksDB's objects in `libinfinity_embedded.a` need the C++ runtime
-    # (`std::__cxx11::basic_string`), and a bare `-lstdc++` would resolve that to
-    # the consumer's shared copy - the very dependency these packages exist to
-    # avoid. `-Wl,-Bstatic -lstdc++ -Wl,-Bdynamic` asks the linker for the static
-    # archive and then restores the default, so the flags stay valid on any
-    # distribution; an absolute path to this host's `libstdc++.a` (what this used
-    # to write) names a file that only exists on the machine that built the
-    # package.
-    #
-    # `librag_analyzer.a` needs no C++ runtime: its only undefined C++ symbol is
-    # a weak `__cxa_thread_atexit_impl`, which glibc itself provides.
+    # Name the archives by path to force a static link, and derive that path
+    # from the .pc file so it works with any tarball installation prefix.
+    local embedded_libs="-Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -lm -lpthread -ldl"
+    if [[ "$HOST_OS" == darwin ]]; then
+        # The storage client's native trust store uses the system frameworks.
+        embedded_libs="-lc++ -lm -lpthread -liconv -framework Security -framework CoreFoundation"
+    fi
     cat > "$tree/usr/lib/pkgconfig/infinity-embedded.pc" <<EOF
-prefix=/usr
+prefix=\${pcfiledir}/../..
 exec_prefix=\${prefix}
 libdir=\${prefix}/lib
 includedir=\${prefix}/include/infinity
@@ -451,11 +452,11 @@ includedir=\${prefix}/include/infinity
 Name: infinity-embedded
 Description: The embedded Infinity document engine (Rust, static)
 Version: ${version}
-Libs: \${libdir}/libinfinity_embedded.a -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -lm -lpthread -ldl
+Libs: \${libdir}/libinfinity_embedded.a ${embedded_libs}
 Cflags: -I\${includedir}
 EOF
     cat > "$tree/usr/lib/pkgconfig/infinity-analyzer.pc" <<EOF
-prefix=/usr
+prefix=\${pcfiledir}/../..
 exec_prefix=\${prefix}
 libdir=\${prefix}/lib
 includedir=\${prefix}/include/infinity
@@ -468,23 +469,19 @@ Cflags: -I\${includedir}
 EOF
     # A host without pkg-config reads this instead of guessing the flags.
     mkdir -p "$tree/usr/share/doc/infinity-dev"
-    cat > "$tree/usr/share/doc/infinity-dev/LINKING" <<'EOF'
+    local prefix=/usr
+    [[ "$HOST_OS" != darwin ]] || prefix=/usr/local
+    cat > "$tree/usr/share/doc/infinity-dev/LINKING" <<EOF
 Both libraries are static archives. Link either one into your binary:
 
-  cc app.c $(pkg-config --cflags --libs infinity-embedded)
-  cc app.c $(pkg-config --cflags --libs infinity-analyzer)
+  cc app.c \$(pkg-config --cflags --libs infinity-embedded)
+  cc app.c \$(pkg-config --cflags --libs infinity-analyzer)
 
-or without pkg-config:
+Or use the paths for your installation prefix directly, for example:
 
-  cc app.c -I/usr/include/infinity /usr/lib/libinfinity_embedded.a \
-     -Wl,-Bstatic -lstdc++ -Wl,-Bdynamic -lm -lpthread -ldl
+  cc app.c -I${prefix}/include/infinity ${prefix}/lib/libinfinity_embedded.a ${embedded_libs}
 
-  cc app.c -I/usr/include/infinity /usr/lib/librag_analyzer.a \
-     -lm -lpthread
-
-The embedded engine needs the C++ runtime because it contains RocksDB; naming
-`-lstdc++` without `-Wl,-Bstatic` would make your binary depend on the shared
-libstdc++ the packages are built to avoid. The analyzer needs no C++ runtime.
+  cc app.c -I${prefix}/include/infinity ${prefix}/lib/librag_analyzer.a -lm -lpthread
 
 The analyzer reads its dictionaries from /usr/share/infinity/resource, or from
 INFINITY_RESOURCE_PATH when that is set.
@@ -615,26 +612,31 @@ function rpm() {
     # `$( [[ ... ]] && ... )` under `set -e` turns "the condition is false" into
     # an aborted script, and the condition here is false for one of the two
     # packages.
-    local requires_line="" files_block post_block="" preun_block=""
+    local requires_line="" files_block scriptlets=""
     if [[ -n "$requires" ]]; then
         requires_line="Requires:       ${requires}"
     fi
     if [[ "$name" == "infinity" ]]; then
         files_block=$'/usr/bin/infinity\n/usr/lib/systemd/system/infinity.service\n/usr/etc/infinity_conf.toml'
-        # Assembled from quoted pieces: inside a double-quoted string a backtick
-        # or `$(...)` in the text would be executed, and a comment mentioning
-        # `|| true` was enough to break the spec. `sed` indents the install
-        # script so it reads as part of the spec rather than as a stray block at
-        # column zero.
-        post_block=$'%post\n'
-        post_block+="$(sed 's/^/ /' "$WORKSPACE/conf/postinst")"$'\n'
-        post_block+=$'\n%preun\n'
-        post_block+=$'# On an upgrade ($1 == 1), record that the unit was running and stop it;\n'
-        post_block+=$'# `%post` restarts it. A fresh install or an erase leaves no marker.\n'
-        post_block+=$'if [ "$1" = "1" ] && systemctl is-active --quiet infinity; then\n'
-        post_block+=$'    systemctl stop infinity 2>/dev/null || true\n'
-        post_block+=$'    : > /run/infinity.was-active\n'
-        post_block+=$'fi\n'
+        # The new package stops the unit before replacing files. Restore it
+        # at the end of the transaction, after any old package's removal script.
+        scriptlets=$(cat <<'SCRIPTLETS'
+%pre
+if [ "$1" -gt 1 ] && systemctl is-active --quiet infinity; then
+    systemctl stop infinity || exit $?
+    : > /run/infinity.was-active
+fi
+
+%preun
+if [ "$1" -eq 0 ]; then
+    systemctl stop infinity 2>/dev/null || true
+    rm -f /run/infinity.was-active
+fi
+
+%posttrans
+SCRIPTLETS
+        )
+        scriptlets+=$'\n'"$(cat "$WORKSPACE/conf/postinst")"
     else
         files_block=$'/usr/lib/libinfinity_embedded.a\n/usr/lib/librag_analyzer.a\n/usr/include/infinity\n/usr/lib/pkgconfig\n/usr/share/doc/infinity-dev'
     fi
@@ -666,7 +668,7 @@ cp -a ${tree}/usr %{buildroot}/usr
 %files
 ${files_block}
 
-${post_block}
+${scriptlets}
 EOF
 
     rpmbuild -bb --define "_topdir $top" \
@@ -684,10 +686,7 @@ EOF
 # ---------------------------------------------------------------------------
 # Package set
 # ---------------------------------------------------------------------------
-# Four runtime packages and four dev packages, for the two version numbers.
-# The staging trees are reused between the two versions, which is safe because
-# nothing in them depends on the version except the config's `general.version`;
-# stage_runtime rewrites it on every call.
+# Stage a runtime package and a dev package in each supported format per version.
 function make_packages() {
     section "Assembling packages for ${PACKAGE_ARCH}"
     DIST_DIR="$DIST_DIR" mkdir -p "$DIST_DIR"
@@ -725,22 +724,18 @@ function make_packages() {
         warn "  these packages will not load on a host older than that (docs/getstarted/deploy_infinity_server.mdx)"
     fi
 
-    # Two (kind, version) pairs: the nightly and the release.
-    local versions=("dev:${DEV_VERSION}" "rel:${RELEASE_VERSION}")
-
-    local kind ver
-    for pair in "${versions[@]}"; do
-        kind="${pair%%:*}"
-        ver="${pair#*:}"
-
-        stage_runtime "$rt_tree" "$ver"
+    PACKAGE_ASSETS=()
+    local ver runtime_asset dev_asset
+    for ver in "${PACKAGE_VERSIONS[@]}"; do
+        runtime_asset="${prefix}-${ver}"
+        dev_asset="${dev_prefix}-${ver}"
+        stage_runtime "$rt_tree"
         stage_dev "$dv_tree" "$ver"
 
         # tarball, for both platforms
-        stage_tarball "$rt_tree" "$prefix" "$prefix" \
-            "$DIST_DIR/${prefix}-${ver}.tar.gz"
-        stage_tarball "$dv_tree" "$dev_prefix" "$dev_prefix" \
-            "$DIST_DIR/${dev_prefix}-${ver}.tar.gz"
+        stage_tarball "$rt_tree" "$prefix" "$prefix" "$DIST_DIR/${runtime_asset}.tar.gz"
+        stage_tarball "$dv_tree" "$dev_prefix" "$dev_prefix" "$DIST_DIR/${dev_asset}.tar.gz"
+        PACKAGE_ASSETS+=("${runtime_asset}.tar.gz" "${dev_asset}.tar.gz")
 
         if [[ "$HOST_OS" == linux ]]; then
             # Both packers are required. A host that had only one used to skip
@@ -774,10 +769,10 @@ function make_packages() {
 
             deb "$rt_tree" "$ver" infinity "$DEB_ARCH" "$deb_dep" \
                 "Infinity: the AI-native database for LLM applications" \
-                "$DIST_DIR/infinity-${PACKAGE_ARCH}-${ver}.deb"
+                "$DIST_DIR/${runtime_asset}.deb"
             rpm "$rt_tree" "$ver" infinity "$RPM_ARCH" "$rpm_dep" \
                 "Infinity: the AI-native database for LLM applications" \
-                "$DIST_DIR/infinity-${PACKAGE_ARCH}-${ver}.rpm"
+                "$DIST_DIR/${runtime_asset}.rpm"
 
             # Dev: nothing is required at install time. The archives are
             # self-contained; a host that links one already has a C++ runtime,
@@ -785,23 +780,18 @@ function make_packages() {
             # toolchain is older than the one that built the archive.
             deb "$dv_tree" "$ver" infinity-dev "$DEB_ARCH" "" \
                 "Infinity development files: the embedded engine and the text analyzer" \
-                "$DIST_DIR/${dev_prefix}-${ver}.deb"
+                "$DIST_DIR/${dev_asset}.deb"
             rpm "$dv_tree" "$ver" infinity-dev "$RPM_ARCH" "" \
                 "Infinity development files: the embedded engine and the text analyzer" \
-                "$DIST_DIR/${dev_prefix}-${ver}.rpm"
+                "$DIST_DIR/${dev_asset}.rpm"
+            PACKAGE_ASSETS+=("${runtime_asset}.deb" "${runtime_asset}.rpm"
+                             "${dev_asset}.deb" "${dev_asset}.rpm")
         fi
     done
 
     rm -rf "$rt_tree" "$dv_tree"
 
-    # `nullglob` so a packer this host does not have leaves no `./*.deb` line in
-    # the checksum file: a literal glob is not a checksum of anything.
-    ( shopt -s nullglob
-      cd "$DIST_DIR"
-      files=(./*.tar.gz ./*.deb ./*.rpm)
-      if [[ ${#files[@]} -gt 0 ]]; then
-          sha256sum "${files[@]}" > SHA256SUMS
-      fi )
+    ( cd "$DIST_DIR" && sha256sum "${PACKAGE_ASSETS[@]}" > SHA256SUMS )
     section "Packages"
     ls -lh "$DIST_DIR"
 }
@@ -893,18 +883,8 @@ function publish_github() {
     gh release edit $RELEASE_TAG --notes "Release $RELEASE_TAG created from $GITHUB_SHA at $RELEASE_DATETIME" \
         --prerelease=$PRERELEASE
 
-    # Upload assets (will overwrite existing ones with --clobber). Uploading
-    # only this host's arch keeps the macOS and Linux jobs from fighting over
-    # the same release: each adds its own files.
-    local assets=()
-    local f
-    for f in "$DIST_DIR"/*.tar.gz "$DIST_DIR"/*.deb "$DIST_DIR"/*.rpm; do
-        [[ -f "$f" ]] && assets+=("$f")
-    done
-    if [[ ${#assets[@]} -eq 0 ]]; then
-        die "no package in $DIST_DIR to upload"
-    fi
-    gh release upload "$RELEASE_TAG" "${assets[@]}" --clobber
+    # Upload only files from this run, including when dist/ has older builds.
+    ( cd "$DIST_DIR" && gh release upload "$RELEASE_TAG" "${PACKAGE_ASSETS[@]}" --clobber )
 }
 
 # ---------------------------------------------------------------------------
@@ -914,8 +894,7 @@ set_versions
 detect_host
 
 section "Release ${RELEASE_TAG}"
-echo "  release version: ${RELEASE_VERSION}"
-echo "  dev version:     ${DEV_VERSION}"
+echo "  package versions: ${PACKAGE_VERSIONS[*]}"
 echo "  prerelease:      ${PRERELEASE}"
 
 if [[ -n "$SKIP_RETAG" ]]; then
