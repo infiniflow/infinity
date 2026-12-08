@@ -399,8 +399,8 @@ fn rule(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
             _ => None,
         },
         // `new_txn_impl.cpp:3859-3907`.
-        TxnOp::DropIndex { index, .. } => match previous {
-            TxnOp::DropIndex { index: i, .. } if i == index => Some(NoRetry),
+        TxnOp::DropIndex { table, index } => match previous {
+            TxnOp::DropIndex { table: t, index: i } if t == table && i == index => Some(NoRetry),
             TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
             TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
             TxnOp::Snapshot { table: Some(t), .. } if Some(t.as_str()) == this.table() => {
@@ -745,6 +745,25 @@ mod tests {
         assert_eq!(
             conflict_between(&wide, &drop_index("i9")),
             Some(Conflict::NoRetry)
+        );
+    }
+
+    /// `new_txn_impl.cpp:3865-3872`: two drops of an index conflict only when
+    /// they name the same table and index; the same name on another table is
+    /// another index.
+    #[test]
+    fn dropping_an_index_conflicts_per_table() {
+        let drop_index = |table: &str| TxnOp::DropIndex {
+            table: table.into(),
+            index: "i".into(),
+        };
+        assert_eq!(
+            conflict_between(&drop_index("db.t1"), &drop_index("db.t1")),
+            Some(Conflict::NoRetry)
+        );
+        assert_eq!(
+            conflict_between(&drop_index("db.t1"), &drop_index("db.t2")),
+            None
         );
     }
 

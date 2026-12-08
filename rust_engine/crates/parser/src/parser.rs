@@ -722,11 +722,19 @@ impl Parser {
                 } else if self.eat_kw("INDEX") {
                     let if_exists = self.eat_if_exists();
                     let name = self.expect_ident()?;
-                    // tolerate `ON <table>`
-                    if self.eat_kw("ON") {
-                        let _ = self.expect_ident();
-                    }
-                    Ok(Statement::DropIndex { name, if_exists })
+                    // `DROP INDEX if_exists IDENTIFIER ON table_name`
+                    // (`parser.y`): the table is the one index to drop, since
+                    // two tables may each have an index of this name.
+                    let table = if self.eat_kw("ON") {
+                        Some(self.expect_table_name()?)
+                    } else {
+                        None
+                    };
+                    Ok(Statement::DropIndex {
+                        name,
+                        table,
+                        if_exists,
+                    })
                 } else if self.eat_kw("VIEW") {
                     let if_exists = self.eat_if_exists();
                     let name = self.expect_table_name()?;
@@ -3820,9 +3828,28 @@ mod tests {
             one("DROP INDEX idx1 ON t"),
             Statement::DropIndex {
                 name: "idx1".into(),
+                table: Some("t".into()),
                 if_exists: false,
             }
         );
+        // The table keeps its database, as in `CREATE INDEX … ON db.t`.
+        assert_eq!(
+            one("DROP INDEX IF EXISTS idx1 ON db1.t"),
+            Statement::DropIndex {
+                name: "idx1".into(),
+                table: Some("db1.t".into()),
+                if_exists: true,
+            }
+        );
+        assert_eq!(
+            one("DROP INDEX idx1"),
+            Statement::DropIndex {
+                name: "idx1".into(),
+                table: None,
+                if_exists: false,
+            }
+        );
+        assert!(parse("DROP INDEX idx1 ON").is_err(), "ON needs a table");
         match one("COPY t FROM '/x/y.csv' WITH (DELIMITER ',', FORMAT CSV)") {
             Statement::Copy {
                 table,

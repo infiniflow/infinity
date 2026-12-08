@@ -204,51 +204,40 @@ impl Engine {
         Ok(None)
     }
 
-    /// Builds the reference's `WalCmdDropIndexV2` from the index's catalog
-    /// record (`catalog|idx|{db_id}|{table_id}|{index_name}|{ts}` → index id);
-    /// the table name is resolved by matching the table id.
-    pub(crate) fn drop_index_command(&self, index_name: &str) -> Result<Option<storage::WalCmd>> {
-        let mut found: Option<(String, String, u64, String, String)> = None;
-        for (k, v) in self.storage.catalog.store().scan_prefix(b"catalog|idx|")? {
-            let key = String::from_utf8_lossy(&k).into_owned();
-            let parts: Vec<&str> = key.split('|').collect();
-            // catalog|idx|{db_id}|{table_id}|{index_name}|{ts}
-            if parts.len() >= 6 && parts[4] == index_name {
-                found = Some((
-                    parts[2].to_string(),
-                    parts[3].to_string(),
-                    parts[5].parse::<u64>().unwrap_or(0),
-                    String::from_utf8_lossy(&v).into_owned(),
-                    key,
-                ));
-                break;
-            }
-        }
-        let Some((db_id, table_id, create_ts, index_id, index_key)) = found else {
-            return Ok(None);
-        };
-        let mut table_name = String::new();
-        for (k, v) in self.storage.catalog.store().scan_prefix(b"catalog|tbl|")? {
-            let key = String::from_utf8_lossy(&k).into_owned();
-            let parts: Vec<&str> = key.split('|').collect();
-            if parts.len() >= 5
-                && parts[2] == db_id
-                && String::from_utf8_lossy(&v).as_ref() == table_id.as_str()
-            {
-                table_name = parts[3].to_string();
-                break;
-            }
-        }
-        Ok(Some(storage::WalCmd::DropIndex {
-            db_name: "default_db".to_string(),
+    /// Builds the reference's `WalCmdDropIndexV2` for `table`'s index from the
+    /// `drop|idx|{db_id}/{table_id}/{index_name}/{create_ts}/{index_id}`
+    /// marker the drop staged in `batch`, so the entry names the record this
+    /// very commit dropped. A drop that staged no such marker (an index on an
+    /// expression has no `catalog|idx|` record) is logged as its key-value
+    /// batch instead.
+    pub(crate) fn drop_index_command(
+        table: &str,
+        index_name: &str,
+        batch: &[(Vec<u8>, Option<Vec<u8>>)],
+    ) -> Option<storage::WalCmd> {
+        let marker = batch.iter().find_map(|(key, _)| {
+            let key = std::str::from_utf8(key).ok()?;
+            key.strip_prefix("drop|idx|").map(str::to_string)
+        })?;
+        let mut ids = marker.splitn(3, '/');
+        let (db_id, table_id, rest) = (ids.next()?, ids.next()?, ids.next()?);
+        // The index name may itself hold a `/`; the two fields after it do not.
+        let mut tail = rest.rsplitn(3, '/');
+        let (index_id, create_ts) = (tail.next()?, tail.next()?.parse::<u64>().ok()?);
+        let (db_id, table_id) = (db_id.to_string(), table_id.to_string());
+        let (db_name, table_name) = split_table_name(table);
+        Some(storage::WalCmd::DropIndex {
+            index_key: storage::catalog_format::catalog_index_key(
+                &db_id, &table_id, index_name, create_ts,
+            ),
+            db_name,
             db_id,
             table_name,
             table_id,
             index_name: index_name.to_string(),
-            index_id,
+            index_id: index_id.to_string(),
             create_ts,
-            index_key,
-        }))
+        })
     }
 
     /// Builds the reference's `WalCmdDropDatabaseV2` from the database's

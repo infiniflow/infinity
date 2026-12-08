@@ -471,8 +471,12 @@ pub enum Statement {
         name: String,
         if_exists: bool,
     },
+    /// `DROP INDEX [IF EXISTS] <name> [ON <table>]`. The reference requires
+    /// `ON`; without it the executor drops the index only when a single table
+    /// has one of that name.
     DropIndex {
         name: String,
+        table: Option<String>,
         if_exists: bool,
     },
     /// A tolerated session/utility statement (`SET …`, `PRAGMA …`).
