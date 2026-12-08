@@ -1155,6 +1155,15 @@ pub async fn replay_async(engine: &Engine, cmd: &WalCmd, commit_ts: u64) -> Comm
                         // `default_db` as every table's database name. The
                         // table comes from its name, as the other arms do: a
                         // replayed restore re-creates a table under a new id.
+                        //
+                        // Upgrade caveat: earlier builds dropped by name across
+                        // every table but logged only one record of that name
+                        // (sometimes a stale one), while this replay drops only
+                        // on the table the entry names. An unreplayed
+                        // `DROP INDEX` WAL entry written by an earlier build can
+                        // therefore bring back an index that build had dropped;
+                        // open the directory once (replay and checkpoint) with
+                        // the earlier build before upgrading to avoid it.
                         let db = match db_id.parse::<u64>() {
                             Ok(id) => catalog.database_name_of_id(id)?,
                             Err(_) => None,

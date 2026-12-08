@@ -24771,4 +24771,125 @@ mod tests {
              (before={before}, after={after})"
         );
     }
+
+    /// A `DROP INDEX` whose pre-lock lookup saw `id1` must clear `id2`'s
+    /// in-memory registry when another DDL drops `id1` and re-creates the same
+    /// name as `id2` before the drop acquires the table DDL lock.
+    #[tokio::test]
+    async fn drop_index_clears_recreated_index_storage_under_lock() {
+        let dir = tempdir().unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), EngineOptions::default())
+                .await
+                .unwrap(),
+        );
+        for sql in [
+            "CREATE TABLE t (id INTEGER, doc VARCHAR);",
+            "INSERT INTO t VALUES (1, 'red apple');",
+            "CREATE INDEX ft ON t (doc) USING FULLTEXT;",
+        ] {
+            engine.execute(sql).await.unwrap();
+        }
+        let id1 = engine
+            .storage
+            .catalog
+            .index_by_name("default_db.t", "ft")
+            .unwrap()
+            .expect("initial ft")
+            .id;
+
+        // Hold the per-table DDL lock so the spawned `DROP INDEX` finishes its
+        // synchronous pre-lock lookup and parks at `table_ddl_lock`.
+        let lock = {
+            let mut locks = engine.table_ddl_locks.lock().unwrap();
+            locks
+                .entry("default_db.t".to_string())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let guard = lock.lock_owned().await;
+        let drop_task = tokio::spawn({
+            let engine = Arc::clone(&engine);
+            async move { engine.execute("DROP INDEX ft ON t;").await }
+        });
+        for _ in 0..4 {
+            tokio::task::yield_now().await;
+        }
+        assert!(
+            !drop_task.is_finished(),
+            "DROP INDEX must wait for table_ddl_lock"
+        );
+
+        // Simulate a concurrent DROP + CREATE of `ft` that landed while the
+        // first drop waited on the lock, leaving `id2` loaded in memory.
+        assert_eq!(
+            engine
+                .storage
+                .catalog
+                .drop_index("default_db.t", "ft")
+                .unwrap()
+                .and_then(|d| d.index_id),
+            Some(id1)
+        );
+        engine
+            .storage
+            .catalog
+            .invalidate_table_indexes("default_db.t");
+        engine.drop_index_storage("default_db.t", DropScope::Record(id1));
+        let id2 = engine
+            .storage
+            .catalog
+            .create_index_typed("ft", "default_db.t", "doc", "FULLTEXT", &[])
+            .unwrap()
+            .id;
+        assert_ne!(id2, id1);
+        engine
+            .storage
+            .catalog
+            .invalidate_table_indexes("default_db.t");
+        engine.reload_analyzers("default_db.t");
+        // Populate `id2` in the in-memory full-text registry through a normal
+        // write (writes do not take `table_ddl_lock`), then confirm a query
+        // reads it.
+        engine
+            .execute("INSERT INTO t VALUES (2, 'green apple');")
+            .await
+            .unwrap();
+        engine
+            .execute("SELECT id FROM t SEARCH MATCH TEXT ('doc', 'apple', 'topn=10');")
+            .await
+            .unwrap();
+        let tkey = engine.table_key("default_db.t");
+        assert!(
+            engine
+                .tables
+                .lock()
+                .unwrap()
+                .get(&tkey)
+                .is_some_and(|e| e.text.contains_key(&id2)),
+            "recreated index id2 ({id2}) should be loaded before DROP resumes"
+        );
+
+        drop(guard);
+        drop_task.await.unwrap().unwrap();
+
+        assert!(
+            engine
+                .storage
+                .catalog
+                .index_by_name("default_db.t", "ft")
+                .unwrap()
+                .is_none(),
+            "recreated ft must be dropped from the catalog"
+        );
+        assert!(
+            !engine
+                .tables
+                .lock()
+                .unwrap()
+                .get(&tkey)
+                .is_some_and(|e| e.text.contains_key(&id2)),
+            "in-memory registry must clear id2 ({id2}), not stale id1 ({id1})"
+        );
+    }
 }

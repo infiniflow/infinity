@@ -345,3 +345,105 @@ async fn drop_index_without_on_needs_a_unique_name() {
         "{results:?}"
     );
 }
+
+/// Without `ON <table>`, `DROP INDEX` resolves the name within the session's
+/// active database when any table there carries it, and only falls back to a
+/// global search otherwise. Two same-named indexes in different databases are
+/// therefore not ambiguous: the one in the active database is dropped.
+#[tokio::test]
+async fn drop_index_without_on_prefers_the_session_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(&dir).await;
+
+    run(
+        &engine,
+        &[
+            "CREATE DATABASE db2;",
+            "CREATE TABLE t (id INTEGER, doc VARCHAR);",
+            "CREATE TABLE db2.t (id INTEGER, doc VARCHAR);",
+            "INSERT INTO t VALUES (1, 'red apple');",
+            "INSERT INTO db2.t VALUES (2, 'green apple');",
+            "CREATE INDEX ft ON t (doc) USING FULLTEXT;",
+            "CREATE INDEX ft ON db2.t (doc) USING FULLTEXT;",
+        ],
+    )
+    .await;
+
+    // The default session lives in `default_db`, so the bare name means `t`.
+    engine.execute("DROP INDEX ft;").await.unwrap();
+    assert!(
+        !has_index(&engine, "t", "ft"),
+        "default_db.t's ft is dropped"
+    );
+    assert!(
+        apple_ids(&engine, "t").await.is_err(),
+        "default_db.t's index is unusable"
+    );
+    assert!(
+        engine.show_index_info("db2.t", "ft").is_some(),
+        "db2.t's ft is left alone"
+    );
+    assert_eq!(apple_ids(&engine, "db2.t").await, Ok(vec![2]));
+
+    // Recreate the first index, then switch databases: the bare name now
+    // means db2.t.
+    run(
+        &engine,
+        &["CREATE INDEX ft ON t (doc) USING FULLTEXT;", "USE db2;"],
+    )
+    .await;
+    engine.execute("DROP INDEX ft;").await.unwrap();
+    assert!(
+        engine.show_index_info("db2.t", "ft").is_none(),
+        "db2.t's ft is dropped"
+    );
+    assert!(
+        apple_ids(&engine, "db2.t").await.is_err(),
+        "db2.t's index is unusable"
+    );
+    assert!(
+        has_index(&engine, "t", "ft"),
+        "default_db.t's ft is left alone"
+    );
+    assert_eq!(apple_ids(&engine, "default_db.t").await, Ok(vec![1]));
+}
+
+/// `ON <table>` names the target table, so a missing one is reported before
+/// `IF EXISTS` can swallow the error: the statement fails either way, with
+/// TABLE_NOT_EXIST (3022), qualified the way the catalog resolves the name.
+#[tokio::test]
+async fn drop_index_on_missing_table_reports_table_not_exist() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = open(&dir).await;
+
+    run(
+        &engine,
+        &[
+            "CREATE TABLE dropped_t (id INTEGER, doc VARCHAR);",
+            "DROP TABLE dropped_t;",
+            "CREATE TABLE renamed_old (id INTEGER, doc VARCHAR);",
+            "ALTER TABLE renamed_old RENAME TO renamed_new;",
+        ],
+    )
+    .await;
+
+    for (table, sql) in [
+        ("no_such_table", "DROP INDEX ft ON no_such_table;"),
+        ("no_such_table", "DROP INDEX IF EXISTS ft ON no_such_table;"),
+        ("dropped_t", "DROP INDEX ft ON dropped_t;"),
+        ("dropped_t", "DROP INDEX IF EXISTS ft ON dropped_t;"),
+        ("renamed_old", "DROP INDEX ft ON renamed_old;"),
+        ("renamed_old", "DROP INDEX IF EXISTS ft ON renamed_old;"),
+    ] {
+        let err = engine
+            .execute(sql)
+            .await
+            .expect_err("target table does not exist");
+        assert_eq!(err.status_code(), 3022, "{sql}: {err}");
+        assert!(
+            err.to_string()
+                .contains(&format!("table 'default_db.{table}' does not exist")),
+            "{sql}: {err}"
+        );
+    }
+}

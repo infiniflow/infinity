@@ -96,6 +96,14 @@ pub fn split_sparse_store_suffix(type_text: &str) -> (&str, Option<SparseStore>)
     }
 }
 
+/// Outcome of [`Catalog::drop_index`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DroppedIndex {
+    /// The catalog id of the marked index record, or `None` when the drop
+    /// only removed a name-only (expression) index from the table's tag.
+    pub index_id: Option<u64>,
+}
+
 /// Metadata of a table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TableMeta {
@@ -2597,17 +2605,29 @@ impl Catalog {
     /// Drops `table`'s index named `name`; another table's index of the same
     /// name stays (`NewTxn::DropIndexByName(db_name, table_name, index_name)`).
     ///
+    /// The marker-only drop, used by `DROP INDEX` and by WAL replay. See
+    /// [`Self::drop_index_on`] for the form that also rewrites the catalog
+    /// layout, which is what `ALTER TABLE … DROP COLUMN` needs.
+    ///
     /// A marker, like the other drops: `NewTxn::DropIndexByName` leaves
     /// `catalog|idx|…` and the index's chunk records alone and writes
     /// `drop|idx|{db}/{table}/{name}/{create_ts}/{index_id}`; the reference's
     /// cleanup removes both.
-    pub fn drop_index(&self, table: &str, name: &str) -> Result<bool> {
+    ///
+    /// `table` is resolved through `table_record_cached`, so callers must pass
+    /// a qualified `db.table` name rather than a bare table name.
+    ///
+    /// Returns `Some(DroppedIndex)` when an index was dropped (carrying the
+    /// marked record's `index_id`, or `None` for a name-only expression index),
+    /// and `None` when `table` or `name` did not exist.
+    pub fn drop_index(&self, table: &str, name: &str) -> Result<Option<DroppedIndex>> {
         let _ddl = self.begin_ddl();
         let Some((db_id, table_id, _)) = self.table_record_cached(table)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let (db_id, table_id) = (db_id.to_string(), table_id.to_string());
         let mut staged: Vec<BatchItem> = Vec::new();
+        let mut dropped_id: Option<u64> = None;
         for def in crate::layout::read_table_indexes(self.store.as_ref(), &db_id, &table_id)?
             .iter()
             .filter(|d| d.base.index_name == name)
@@ -2628,6 +2648,7 @@ impl Catalog {
                 &index_id.to_string(),
             );
             staged.push((key.into_bytes(), Some(Self::drop_marker_value())));
+            dropped_id = Some(index_id);
         }
         // An index whose target is an expression has no `IndexBase` and
         // therefore no `catalog|idx|` record to mark: its name lives in the
@@ -2654,14 +2675,22 @@ impl Catalog {
             }
         }
         if staged.is_empty() {
-            return Ok(false);
+            return Ok(None);
         }
         self.stage(&staged)?;
-        Ok(true)
+        Ok(Some(DroppedIndex {
+            index_id: dropped_id,
+        }))
     }
 
-    /// Drops `table`'s index named `name`. Two tables may own an index with the
-    /// same name, so callers that know the table must use this form.
+    /// Drops `table`'s index named `name`.
+    ///
+    /// Writes the drop marker and rewrites the catalog layout; this is the form
+    /// `ALTER TABLE … DROP COLUMN` uses. [`Self::drop_index`] is marker-only,
+    /// which is what `DROP INDEX` and WAL replay need.
+    ///
+    /// `table` is resolved through `get_table_by_name`, so callers should pass
+    /// a qualified `db.table` name rather than a bare table name.
     ///
     /// **Atomic only under [`Self::capture`].** The marker and the layout
     /// rewrite are two `stage` calls, so a caller outside a capture commits the
@@ -2963,8 +2992,8 @@ mod tests {
 
         // A drop is a marker, exactly as in the reference: the name stops
         // resolving, and the records it deprecated stay until `Cleanup`.
-        assert!(reopened.drop_index("db2.t", "i1").unwrap());
-        assert!(!reopened.drop_index("db2.t", "i1").unwrap());
+        assert!(reopened.drop_index("db2.t", "i1").unwrap().is_some());
+        assert!(reopened.drop_index("db2.t", "i1").unwrap().is_none());
         assert!(reopened.drop_table("db2.t").unwrap());
         assert!(!reopened.drop_table("db2.t").unwrap());
         assert!(reopened.drop_database("db2", false).unwrap());
@@ -3485,7 +3514,7 @@ mod tests {
         // Dropping removes the index from the C++ key space; the stray native
         // record is left where it is: nothing writes (or sweeps) that key
         // space, and the byte gate compares it verbatim.
-        assert!(c.drop_index("default_db.t", "idx").unwrap());
+        assert!(c.drop_index("default_db.t", "idx").unwrap().is_some());
         assert!(c.indexes_of_table("default_db.t").unwrap().is_empty());
         assert!(c.list_indexes().unwrap().is_empty());
     }
@@ -3522,10 +3551,17 @@ mod tests {
         c.create_table("default_db.t2", &cols(&["doc"])).unwrap();
         c.create_index_typed("shared", "default_db.t1", "doc", "FULLTEXT", &[])
             .unwrap();
-        c.create_index_typed("shared", "default_db.t2", "doc", "FULLTEXT", &[])
-            .unwrap();
+        let t2_id = c
+            .create_index_typed("shared", "default_db.t2", "doc", "FULLTEXT", &[])
+            .unwrap()
+            .id;
         counts.reset();
-        assert!(c.drop_index("default_db.t2", "shared").unwrap());
+        assert_eq!(
+            c.drop_index("default_db.t2", "shared").unwrap(),
+            Some(DroppedIndex {
+                index_id: Some(t2_id),
+            })
+        );
         assert_eq!(counts.get("batches"), 1);
         let left: Vec<String> = c
             .list_indexes()
@@ -3534,13 +3570,31 @@ mod tests {
             .map(|im| im.table)
             .collect();
         assert_eq!(left, ["default_db.t1"]);
-        assert!(!c.drop_index("default_db.t2", "shared").unwrap());
+        assert_eq!(c.drop_index("default_db.t2", "shared").unwrap(), None);
+
+        // Recreating the same name hands out a new id, and the next drop
+        // reports that new id rather than the earlier one.
+        let t2_recreated_id = c
+            .create_index_typed("shared", "default_db.t2", "doc", "FULLTEXT", &[])
+            .unwrap()
+            .id;
+        assert_ne!(t2_recreated_id, t2_id);
+        assert_eq!(
+            c.drop_index("default_db.t2", "shared").unwrap(),
+            Some(DroppedIndex {
+                index_id: Some(t2_recreated_id),
+            })
+        );
 
         // An index without a column (an expression target) lives in its
-        // table's name-only tag; the drop edits that table's tag only.
+        // table's name-only tag; the drop edits that table's tag only and
+        // reports `index_id: None`.
         c.create_index("expr", "default_db.t1", "").unwrap();
         c.create_index("expr", "default_db.t2", "").unwrap();
-        assert!(c.drop_index("default_db.t2", "expr").unwrap());
+        assert_eq!(
+            c.drop_index("default_db.t2", "expr").unwrap(),
+            Some(DroppedIndex { index_id: None })
+        );
         assert!(c.index_by_name("default_db.t1", "expr").unwrap().is_some());
         assert!(c.index_by_name("default_db.t2", "expr").unwrap().is_none());
     }
