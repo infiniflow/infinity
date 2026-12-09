@@ -48,9 +48,8 @@ type config struct {
 	LimitTables int  // 0 = all tables in the scenario
 }
 
-func loadConfig(t *testing.T) config {
+func loadConfig(t *testing.T, server string) config {
 	t.Helper()
-	server := os.Getenv("LT_SERVER")
 	if server == "" {
 		t.Skip("set LT_SERVER=host:port to run the load test")
 	}
@@ -244,7 +243,7 @@ func getenvInt(k string, d int) int {
 // TestLoadTest is the single entry point. It is a test rather than a main so
 // `go test -timeout` bounds a hung run and `-run` selects phases.
 func TestLoadTest(t *testing.T) {
-	cfg := loadConfig(t)
+	cfg := loadConfig(t, os.Getenv("LT_SERVER"))
 	run := &Run{Cfg: cfg, T: t}
 	run.Execute()
 }
@@ -266,14 +265,23 @@ type Run struct {
 	corpus        *Corpus
 	emb           *Embedder
 	alloc         Allocation
-	engine        *Engine
-	clients       []*Engine
+	engine        *loadClient
+	clients       []*loadClient
 
 	createdMu     sync.Mutex
 	createdTables []string
 	teardownDone  bool
 
-	report []phaseResult
+	report               []phaseResult
+	soak                 *kill9Soak
+	phaseErr             error
+	clientGeneration     int64
+	ingestProgress       []int
+	databaseOpened       bool
+	droppingDatabase     bool
+	phaseTable           int
+	phaseDumpIndexOffset int
+	mixedRemaining       time.Duration
 }
 
 func (r *Run) trackCreated(name string) {
@@ -354,46 +362,42 @@ func (r *Run) Execute() {
 		t.Fatalf("LT_SERVER: %v", err)
 	}
 	r.dbName = fmt.Sprintf("lt_load_%d_%d", r.Cfg.Seed, time.Now().UnixNano())
-	eng, err := Connect(host, port, r.dbName, m, 1024)
-	if err != nil {
-		t.Fatalf("connect: %v", err)
-	}
-	r.engine = eng
-	r.clients = append(r.clients, eng)
 	defer func() {
-		r.cleanupOnExit()
-		for _, client := range r.clients {
-			client.Close()
+		if r.soak == nil {
+			r.cleanupOnExit()
 		}
+		r.closeClients()
 	}()
-	for len(r.clients) < r.Cfg.Connections {
-		client, err := Connect(host, port, r.dbName, m, 1024)
-		if err != nil {
-			t.Fatalf("connect client %d/%d: %v", len(r.clients)+1, r.Cfg.Connections, err)
+	r.runPhase("connect", func() {
+		if err := r.openClients(host, port); err != nil {
+			r.failPhase(err)
 		}
-		r.clients = append(r.clients, client)
-	}
+	})
+
 	t.Logf("Thrift clients: %d (Go NumCPU=%d, scenario=%s)", len(r.clients), runtime.NumCPU(), r.Cfg.Scenario.Name)
 	r.record("setup", time.Since(start), 0, "mapping+corpus+embedder+clients")
 
 	// ---- P0: create tables ----------------------------------------------
-	r.phaseCreate()
+	r.runPhase("create", r.phaseCreate)
 	if os.Getenv("LT_CREATE_ONLY") != "" {
-		r.phaseTeardown()
+		r.runPhase("teardown", r.phaseTeardown)
 		r.printReport()
 		return
 	}
 
 	// ---- P1: ingest ------------------------------------------------------
-	r.phaseIngest()
+	if r.soak != nil {
+		r.ingestProgress = make([]int, len(r.alloc.Names))
+	}
+	r.runPhase("ingest", r.phaseIngest)
 
 	// ---- P2: index (only in the load-then-index order) -------------------
 	if r.Cfg.IndexLast {
-		r.phaseIndex()
+		r.runPhase("index", r.phaseIndex)
 	}
 
 	// ---- P2b: seal the indexes ------------------------------------------
-	r.phaseDumpIndex()
+	r.runPhase("dump", r.phaseDumpIndex)
 
 	// ---- queries --------------------------------------------------------
 	queries, err := BuildQueries(rand.New(rand.NewSource(r.Cfg.Seed)), r.corpus, r.alloc, r.emb, r.Cfg.Queries)
@@ -409,14 +413,15 @@ func (r *Run) Execute() {
 		kinds = []string{"dense", "denseidx", "scan"}
 	}
 	for _, k := range kinds {
-		r.phaseQueries(k, withKind(queries, k))
+		r.runPhase("query "+k, func() { r.phaseQueries(k, withKind(queries, k)) })
 	}
 
 	// ---- P7: readers plus writers ---------------------------------------
-	r.phaseMixed(queries)
+	r.mixedRemaining = time.Duration(getenvInt("LT_MIXED_SECONDS", 20)) * time.Second
+	r.runPhase("mixed", func() { r.phaseMixed(queries) })
 
 	// ---- P8: teardown ---------------------------------------------------
-	r.phaseTeardown()
+	r.runPhase("teardown", r.phaseTeardown)
 
 	r.printReport()
 }
@@ -453,7 +458,7 @@ func splitHostPort(s string) (string, int, error) {
 // be idempotent, and CREATE TABLE with ConflictTypeError would otherwise fail on
 // the second run against the same database (which is how this was found).
 func (r *Run) phaseCreate() {
-	if os.Getenv("LT_CLEAN_STALE") != "" {
+	if r.soak == nil && os.Getenv("LT_CLEAN_STALE") != "" {
 		r.dropExisting()
 	}
 
@@ -488,7 +493,8 @@ func (r *Run) phaseCreate() {
 		wg.Wait()
 		close(errCh)
 		for err := range errCh {
-			r.T.Fatalf("create table: %v", err)
+			r.failPhase(fmt.Errorf("create table: %w", err))
+			return
 		}
 	}
 	tableDuration := time.Since(start)
@@ -529,7 +535,8 @@ func (r *Run) phaseCreate() {
 		wg.Wait()
 		close(errCh)
 		for err := range errCh {
-			r.T.Fatalf("create indexes: %v", err)
+			r.failPhase(fmt.Errorf("create indexes: %w", err))
+			return
 		}
 		indexDuration := time.Since(indexStart)
 		count := len(r.alloc.Names) * r.mapping.IndexObjects(r.Cfg.Sparsegram)
@@ -610,6 +617,9 @@ func (r *Run) phaseIngest() {
 	close(jobs)
 
 	var inserted atomic.Int64
+	for _, n := range r.ingestProgress {
+		inserted.Add(int64(n))
+	}
 	// 64, not 1024: a smaller batch is what makes the per-commit cost visible.
 	// The index build work per row is unchanged (`ef_construction` fixes it),
 	// so the difference this exposes is everything around it - one RPC, one
@@ -654,7 +664,7 @@ func (r *Run) phaseIngest() {
 			for j := range jobs {
 				idx := j.idx
 				rows := r.alloc.Rows[idx]
-				if rows == 0 {
+				if rows == 0 || (r.soak != nil && r.ingestProgress[idx] >= rows) {
 					continue
 				}
 				tbl, err := eng.Table(r.alloc.Names[idx])
@@ -674,12 +684,13 @@ func (r *Run) phaseIngest() {
 	wg.Wait()
 	close(errCh)
 	for err := range errCh {
-		t.Fatalf("ingest: %v", err)
+		r.failPhase(fmt.Errorf("ingest: %w", err))
+		return
 	}
 
 	dur := time.Since(start)
 	got := int(inserted.Load())
-	if got != totalRows {
+	if r.soak == nil && got != totalRows {
 		t.Errorf("ingested %d rows, want %d", got, totalRows)
 	}
 	r.record("P1 ingest", dur, got, fmt.Sprintf("%d rows into %d tables, %.0f rows/s, batch %d",
@@ -700,7 +711,7 @@ func (r *Run) phaseIngest() {
 // The retry is unbounded on purpose. A bounded one would turn "the machine is
 // slower than the run assumed" into a failure, and the caller has a wall-clock
 // timeout anyway; what it must not do is spin, so each attempt waits.
-func ingestWithBackpressure(eng *Engine, tbl *infinity.Table, rows []Row, vectors []float32, table string) error {
+func ingestWithBackpressure(eng *loadClient, tbl *infinity.Table, rows []Row, vectors []float32, table string) error {
 	const maxWait = 30 * time.Second
 	wait := 250 * time.Millisecond
 	refusals := 0
@@ -736,7 +747,7 @@ func isMemoryRefusal(err error) bool {
 	return err != nil && strings.Contains(err.Error(), "memory limit exceeded")
 }
 
-func (r *Run) ingestTable(eng *Engine, tbl *infinity.Table, idx, batchSize int, inserted *atomic.Int64) error {
+func (r *Run) ingestTable(eng *loadClient, tbl *infinity.Table, idx, batchSize int, inserted *atomic.Int64) error {
 	rows := r.alloc.Rows[idx]
 	docs := r.alloc.Docs[idx]
 	kbID := fmt.Sprintf("kb_%05d", idx)
@@ -760,7 +771,14 @@ func (r *Run) ingestTable(eng *Engine, tbl *infinity.Table, idx, batchSize int, 
 			return fmt.Errorf("embed table %s: %w", r.alloc.Names[idx], err)
 		}
 		if err := ingestWithBackpressure(eng, tbl, rowBatch, vectors, r.alloc.Names[idx]); err != nil {
+			if r.interrupted(err) {
+				// The server may have committed this batch before losing the reply.
+				r.ingestProgress[idx] += len(rowBatch)
+			}
 			return err
+		}
+		if r.soak != nil {
+			r.ingestProgress[idx] += len(rowBatch)
 		}
 		inserted.Add(int64(len(rowBatch)))
 		rowBatch = rowBatch[:0]
@@ -768,6 +786,10 @@ func (r *Run) ingestTable(eng *Engine, tbl *infinity.Table, idx, batchSize int, 
 		return nil
 	}
 
+	resumeAt := 0
+	if r.soak != nil {
+		resumeAt = r.ingestProgress[idx]
+	}
 	for i := 0; i < rows; i++ {
 		art, text := r.corpus.Sample(rng)
 		docID := docIDs[i%docs]
@@ -775,6 +797,9 @@ func (r *Run) ingestTable(eng *Engine, tbl *infinity.Table, idx, batchSize int, 
 		row, err := rb.Build(rng, art, text, docID, kbID, order, 1+order/10)
 		if err != nil {
 			return fmt.Errorf("build row: %w", err)
+		}
+		if i < resumeAt {
+			continue
 		}
 		rowBatch = append(rowBatch, row)
 		texts = append(texts, text)
@@ -797,18 +822,22 @@ func (r *Run) phaseIndex() {
 	t := r.T
 	start := time.Now()
 	totalRows := 0
-	for i, name := range r.alloc.Names {
+	for i := r.phaseTable; i < len(r.alloc.Names); i++ {
+		name := r.alloc.Names[i]
 		if r.alloc.Rows[i] == 0 {
 			continue
 		}
 		tbl, err := r.engine.Table(name)
 		if err != nil {
-			t.Fatalf("P2 get table %s: %v", name, err)
+			r.failPhase(fmt.Errorf("P2 get table %s: %w", name, err))
+			return
 		}
 		if err := r.engine.CreateIndexes(tbl, r.Cfg.Sparsegram); err != nil {
-			t.Fatalf("P2 create indexes on %s: %v", name, err)
+			r.failPhase(fmt.Errorf("P2 create indexes on %s: %w", name, err))
+			return
 		}
 		totalRows += r.alloc.Rows[i]
+		r.phaseTable = i + 1
 		if i%25 == 0 {
 			t.Logf("P2: %d/%d tables indexed (%.0fs)", i+1, len(r.alloc.Names), time.Since(start).Seconds())
 		}
@@ -834,21 +863,31 @@ func (r *Run) phaseDumpIndex() {
 	t := r.T
 	start := time.Now()
 	dumped := 0
-	for i, name := range r.alloc.Names {
+	for i := r.phaseTable; i < len(r.alloc.Names); i++ {
+		name := r.alloc.Names[i]
 		if r.alloc.Rows[i] == 0 {
 			continue
 		}
 		tbl, err := r.engine.Table(name)
 		if err != nil {
-			t.Fatalf("P2b get table %s: %v", name, err)
+			r.failPhase(fmt.Errorf("P2b get table %s: %w", name, err))
+			return
 		}
 		// One dump per index: the server dumps the named index only.
-		for _, info := range r.indexNames(name) {
+		indexes := r.indexNames(name)
+		for j := r.phaseDumpIndexOffset; j < len(indexes); j++ {
+			info := indexes[j]
+			started := r.engine.requestStarted()
 			if _, err := tbl.DumpIndex(info); err != nil {
-				t.Fatalf("P2b dump %s.%s: %v", name, info, err)
+				r.failPhase(fmt.Errorf("P2b dump %s.%s: %w", name, info, err))
+				return
 			}
+			r.engine.succeeded("dump index", started)
 			dumped++
+			r.phaseDumpIndexOffset = j + 1
 		}
+		r.phaseDumpIndexOffset = 0
+		r.phaseTable = i + 1
 		if i%25 == 0 {
 			t.Logf("P2b: %d/%d tables sealed (%.0fs)", i+1, len(r.alloc.Names), time.Since(start).Seconds())
 		}
@@ -896,12 +935,7 @@ func (r *Run) phaseQueries(kind string, specs []QuerySpec) {
 	}
 	ctx := context.Background()
 	start := time.Now()
-	var timings []Timed
-	if len(r.clients) <= 1 {
-		timings = r.engine.RunSequential(ctx, specs)
-	} else {
-		timings = RunConcurrent(ctx, r.clients, specs)
-	}
+	timings := r.runQueries(ctx, specs)
 	dur := time.Since(start)
 
 	errs := 0
@@ -909,6 +943,10 @@ func (r *Run) phaseQueries(kind string, specs []QuerySpec) {
 	lats := make([]time.Duration, 0, len(timings))
 	for _, tm := range timings {
 		if tm.Err != nil {
+			if r.interrupted(tm.Err) {
+				r.phaseErr = tm.Err
+				return
+			}
 			errs++
 			continue
 		}
@@ -988,7 +1026,14 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 	hybrid := withKind(queries, "hybrid")
 	readers := min(max(0, getenvInt("LT_READERS", 8)), len(r.clients))
 	writers := min(max(0, getenvInt("LT_WRITERS", 2)), len(r.clients)-readers)
-	dur := time.Duration(getenvInt("LT_MIXED_SECONDS", 20)) * time.Second
+	dur := r.mixedRemaining
+	if r.soak != nil {
+		if dur < time.Second {
+			dur = time.Second
+		}
+		started := time.Now()
+		defer func() { r.mixedRemaining -= time.Since(started) }()
+	}
 	if len(hybrid) == 0 {
 		t.Log("P7 skipped: no queries")
 		return
@@ -1052,6 +1097,9 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 					if phaseCtx.Err() == nil {
 						readErrs.Add(1)
 						firstReadErrOnce.Do(func() { firstReadErr = err })
+						if r.interrupted(err) {
+							stopPhase()
+						}
 						// Back off on failure. Without this, a server that has
 						// gone away turns the reader loop into a busy spin: one
 						// run recorded 33,572,219 errors in 10 s and the error
@@ -1079,6 +1127,9 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 	recordWriterErr := func(err error) {
 		writerErrMu.Lock()
 		writerErrs = append(writerErrs, err)
+		if r.interrupted(err) {
+			stopPhase()
+		}
 		writerErrMu.Unlock()
 	}
 	// Per writer, not for the phase. A shared cap makes the writer count a
@@ -1110,7 +1161,7 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 			rng := rand.New(rand.NewSource(r.Cfg.Seed + int64(id)*104729))
 			rb := &RowBuilder{Mapping: r.mapping, Dim: r.emb.Dim()}
 			mine := 0
-			for ctx.Err() == nil && mine < writerRows {
+			for ctx.Err() == nil && (r.soak == nil || phaseCtx.Err() == nil) && mine < writerRows {
 				rows := make([]Row, 0, 32)
 				texts := make([]string, 0, 32)
 				for k := 0; k < 32; k++ {
@@ -1138,6 +1189,12 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 		}(i)
 	}
 	wg.Wait()
+	for _, err := range append(writerErrs, firstReadErr) {
+		if r.interrupted(err) {
+			r.phaseErr = err
+			return
+		}
+	}
 
 	var all []time.Duration
 	all = allReadLatencies(&readLats)
@@ -1183,11 +1240,19 @@ func (r *Run) phaseTeardown() {
 	dropped, dropErrs := r.dropTableList(r.alloc.Names)
 	r.teardownDone = true
 	if r.engine != nil && r.engine.Conn != nil && r.dbName != "" {
+		r.droppingDatabase = true
+		started := r.engine.requestStarted()
 		if _, err := r.engine.Conn.DropDatabase(r.dbName, infinity.ConflictTypeIgnore); err != nil {
 			dropErrs = append(dropErrs, fmt.Sprintf("drop database %s: %v", r.dbName, err))
+		} else {
+			r.engine.succeeded("drop database", started)
 		}
 	}
 	if len(dropErrs) > 0 {
+		if r.soak != nil {
+			r.phaseErr = fmt.Errorf("teardown: %s", strings.Join(dropErrs, "; "))
+			return
+		}
 		r.T.Errorf("P8 teardown failed (%d error(s)): %s", len(dropErrs), strings.Join(dropErrs, "; "))
 	}
 	r.record("P8 teardown", time.Since(start), 0, fmt.Sprintf("dropped %d tables", dropped))
@@ -1239,10 +1304,12 @@ func (r *Run) dropTableList(names []string) (int64, []string) {
 				defer wg.Done()
 				eng := r.clients[worker]
 				for name := range jobs {
+					started := eng.requestStarted()
 					if _, err := eng.DB.DropTable(name, infinity.ConflictTypeIgnore); err != nil {
 						addErr(fmt.Sprintf("drop %s: %v", name, err))
 						continue
 					}
+					eng.succeeded("drop table", started)
 					dropped.Add(1)
 				}
 			}(w)
