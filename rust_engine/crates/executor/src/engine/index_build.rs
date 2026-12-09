@@ -259,6 +259,7 @@ impl Engine {
         let mut disk = Vec::new();
         let mut low = Vec::new();
         let mut chunk_meta = Vec::new();
+        let mut by_id: HashMap<SecondaryChunkKey, SecondaryChunkReader> = HashMap::new();
         let extents: HashMap<_, _> = self.segment_row_counts(&table).into_iter().collect();
         let mut prefixes = HashMap::new();
         for (segment, entries) in chunks {
@@ -277,6 +278,7 @@ impl Engine {
                         continue;
                     }
                 };
+                let cached = reader.clone();
                 let offsets = match reader {
                     SecondaryChunkReader::Low(reader) => {
                         let offsets = reader.offsets();
@@ -299,6 +301,16 @@ impl Engine {
                     return Ok(());
                 }
                 chunk_meta.push((info.base_row_id, info.row_count as usize));
+                by_id.insert(
+                    (
+                        segment,
+                        chunk_id,
+                        info.base_row_id,
+                        info.row_count,
+                        info.term_count,
+                    ),
+                    cached,
+                );
                 info.row_count = span;
                 readable.push((chunk_id, info));
             }
@@ -332,6 +344,7 @@ impl Engine {
                     disk,
                     low,
                     meta: chunk_meta,
+                    by_id,
                 },
             );
             entry.secondary.disk_backed.insert(im.id);
@@ -1294,6 +1307,7 @@ impl Engine {
             let entry = tables.entry(tkey.clone()).or_default();
             entry.secondary.disk.remove(&index_id);
             entry.secondary.low.remove(&index_id);
+            entry.secondary.loaded_by_id.remove(&index_id);
         }
         if base == 0 {
             return Ok(());
@@ -1375,7 +1389,7 @@ impl Engine {
             );
             covered_segments = written.covered_segments;
             failed_entries = written.failed_entries;
-            match self.load_secondary_chunks(table, index_id, key_kind, true) {
+            match self.load_secondary_chunks(table, index_id, key_kind, true, &written.by_id) {
                 Some(loaded) => {
                     let mut tables = self.tables.lock().unwrap();
                     let entry = tables.entry(tkey.clone()).or_default();
@@ -1397,10 +1411,17 @@ impl Engine {
                             .entry(index_id)
                             .or_default()
                             .extend(written.meta);
+                        entry
+                            .secondary
+                            .loaded_by_id
+                            .entry(index_id)
+                            .or_default()
+                            .extend(written.by_id);
                     } else {
                         entry.secondary.low.insert(index_id, written.readers);
                         entry.secondary.disk.remove(&index_id);
                         entry.secondary.chunk_meta.insert(index_id, written.meta);
+                        entry.secondary.loaded_by_id.insert(index_id, written.by_id);
                     }
                 }
             }
@@ -3588,17 +3609,28 @@ impl Engine {
                         all_written = false;
                         continue;
                     }
-                    readers.push((segment << 32, Arc::new(reader)));
+                    let reader = Arc::new(reader);
+                    readers.push((
+                        segment << 32,
+                        (
+                            segment as u32,
+                            u64::from(next),
+                            record.base_row_id,
+                            record.row_count,
+                            record.term_count,
+                        ),
+                        reader,
+                    ));
                 }
                 {
                     let mut tables = self.tables.lock().unwrap();
                     let entry = tables.entry(tkey.clone()).or_default();
-                    entry
-                        .secondary
-                        .disk
-                        .entry(index_id)
-                        .or_default()
-                        .extend(readers);
+                    let loaded_by_id = entry.secondary.loaded_by_id.entry(index_id).or_default();
+                    let disk_list = entry.secondary.disk.entry(index_id).or_default();
+                    for (seg_base, key, reader) in readers {
+                        loaded_by_id.insert(key, SecondaryChunkReader::Pgm(Arc::clone(&reader)));
+                        disk_list.push((seg_base, reader));
+                    }
                     if all_written {
                         entry
                             .secondary
@@ -3649,6 +3681,12 @@ impl Engine {
                     .entry(index_id)
                     .or_default()
                     .extend(written.readers);
+                entry
+                    .secondary
+                    .loaded_by_id
+                    .entry(index_id)
+                    .or_default()
+                    .extend(written.by_id);
                 if written.all_written {
                     entry
                         .secondary
@@ -4015,6 +4053,7 @@ impl Engine {
         let set = self.index_segment_set(table);
         let mut readers: SecondaryLowChunks = Vec::new();
         let mut meta: Vec<(u64, usize)> = Vec::new();
+        let mut by_id: HashMap<SecondaryChunkKey, SecondaryChunkReader> = HashMap::new();
         let mut covered_segments = std::collections::HashSet::new();
         let mut failed_entries: Vec<(Vec<u8>, u64)> = Vec::new();
         let mut all_written = !grouped.is_empty();
@@ -4124,12 +4163,24 @@ impl Engine {
                 continue;
             }
             covered_segments.insert(segment);
+            let reader = Arc::new(reader);
             meta.push((record.base_row_id, record.row_count as usize));
-            readers.push((segment << 32, Arc::new(reader)));
+            by_id.insert(
+                (
+                    segment as u32,
+                    u64::from(next),
+                    record.base_row_id,
+                    record.row_count,
+                    record.term_count,
+                ),
+                SecondaryChunkReader::Low(Arc::clone(&reader)),
+            );
+            readers.push((segment << 32, reader));
         }
         SecondaryLowWrite {
             readers,
             meta,
+            by_id,
             covered_segments,
             failed_entries,
             all_written,
@@ -4297,31 +4348,115 @@ impl Engine {
         // a directory scan. Only a chunk the catalog lists belongs to the index,
         // so a superseded source that `Cleanup` has not reclaimed yet is not
         // folded back in.
-        let files = self.catalog_index_files(table, index_id);
-        let mut by_segment: std::collections::BTreeMap<u32, Vec<(u64, std::path::PathBuf)>> =
-            Default::default();
-        for (segment, chunk_id, path) in files {
-            by_segment
-                .entry(segment)
-                .or_default()
-                .push((chunk_id, path));
-        }
+        let set = self.index_segment_set(table);
+        let layers = catalog::layout::read_index_chunks(
+            self.storage.catalog.store().as_ref(),
+            &set.db_id,
+            &set.table_id,
+            &index_id.to_string(),
+        )?;
         let mut merged = false;
-        for (segment, chunks) in by_segment {
+        let mut newly_written: HashMap<SecondaryChunkKey, SecondaryChunkReader> = HashMap::new();
+        for (segment, chunks) in layers {
             if chunks.len() < 2 {
                 continue;
             }
-            // The merged chunk keeps the segment's first row as its base
-            // (`AddNewChunkIndex1` names the range it covers).
-            let mut pairs: Vec<(Key, u32)> = Vec::new();
+            let seg_dir = self.index_segment_dir(table, index_id, segment);
             // Every source must be read: skipping an unreadable one and then
             // replacing the segment's whole chunk list would drop the rows it
             // held, and its file is deleted below with the others.
-            let mut unreadable: Option<&std::path::PathBuf> = None;
-            for (_, path) in &chunks {
-                match open_secondary_chunk(path, kind, false) {
-                    Ok(SecondaryChunkReader::Pgm(reader)) => pairs.extend(reader.pairs()),
-                    Ok(SecondaryChunkReader::Low(reader)) => {
+            let mut readable: Vec<(
+                u64,
+                catalog::layout::ChunkInfo,
+                std::path::PathBuf,
+                SecondaryChunkReader,
+            )> = Vec::new();
+            let mut missing: Vec<(catalog::layout::ChunkInfo, std::path::PathBuf)> = Vec::new();
+            for (chunk_id, info) in chunks {
+                let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
+                match open_secondary_chunk(&path, kind, false) {
+                    Ok(reader) => readable.push((chunk_id, info, path, reader)),
+                    Err(_) => missing.push((info, path)),
+                }
+            }
+            if !missing.is_empty() {
+                let readable_records: Vec<catalog::layout::ChunkInfo> = readable
+                    .iter()
+                    .map(|(_, info, _, _)| info.clone())
+                    .collect();
+                let missing_records: Vec<catalog::layout::ChunkInfo> =
+                    missing.iter().map(|(info, _)| info.clone()).collect();
+                if chunks_cover_missing(segment, &readable_records, &missing_records) {
+                    // Only retire a dangling record whose full recorded span is
+                    // already covered by surviving readable chunks (e.g. a
+                    // superseded duplicate record whose file was reclaimed),
+                    // preserving each surviving chunk's recorded catalog span.
+                    common::log_error!(
+                        "[idx] merge {table} idx {index_id} seg {segment}: a superseded source \
+                         chunk could not be read ({}), retiring the duplicate record",
+                        missing[0].1.display()
+                    );
+                    let stamp = chunk_commit_ts(self);
+                    let mut surviving = Vec::with_capacity(readable.len());
+                    for (chunk_id, info, _, reader) in readable {
+                        let Ok(cid) = u32::try_from(chunk_id) else {
+                            continue;
+                        };
+                        newly_written.insert(
+                            (
+                                segment,
+                                chunk_id,
+                                info.base_row_id,
+                                info.row_count,
+                                info.term_count,
+                            ),
+                            reader,
+                        );
+                        surviving.push(catalog::layout::IndexChunk {
+                            chunk_id: cid,
+                            base_name: info.base_name,
+                            base_row_id: info.base_row_id,
+                            row_count: info.row_count,
+                            term_count: info.term_count,
+                            index_size: info.index_size,
+                            commit_ts: stamp,
+                        });
+                    }
+                    if surviving.len() != readable_records.len() {
+                        continue;
+                    }
+                    if self
+                        .storage
+                        .catalog
+                        .replace_segment_chunks(&set, index_id, segment, &surviving)
+                        .is_err()
+                    {
+                        continue;
+                    }
+                    merged = true;
+                } else {
+                    // Surviving chunks do not cover the missing chunk's span:
+                    // preserve the current catalog and live mapped readers so
+                    // queries do not lose rows from an in-memory reader.
+                    common::log_error!(
+                        "[idx] merge {table} idx {index_id} seg {segment}: source chunk {} could \
+                         not be read and is not covered by surviving chunks; preserving catalog \
+                         and readers",
+                        missing[0].1.display()
+                    );
+                }
+                continue;
+            }
+            let Some(&Some(end)) = spans.get(&segment) else {
+                continue;
+            };
+            // The merged chunk keeps the segment's first row as its base
+            // (`AddNewChunkIndex1` names the range it covers).
+            let mut pairs: Vec<(Key, u32)> = Vec::new();
+            for (_, _, _, reader) in &readable {
+                match reader {
+                    SecondaryChunkReader::Pgm(reader) => pairs.extend(reader.pairs()),
+                    SecondaryChunkReader::Low(reader) => {
                         for (key, offsets) in reader.iter_entries() {
                             let storage::secondary_lowcard::LowCardKey::Fixed(key) = key else {
                                 continue;
@@ -4331,89 +4466,14 @@ impl Engine {
                             }
                         }
                     }
-                    Err(_) => {
-                        unreadable = Some(path);
-                        break;
-                    }
                 }
             }
-            if let Some(missing) = unreadable {
-                // A record names a file that is gone (a chunk superseded by a
-                // later one whose record was never retired, or a file reclaimed
-                // out from under it). Skipping the segment leaves it stuck
-                // **forever**: the optimize tick retries, cannot read the same
-                // source again, and the segment is never folded - measured as
-                // one line every 30 s for nine hours, on a segment that listed
-                // two records (ids 0 and 1, same base row, same ts) with only
-                // `chunk_1.idx` on disk.
-                //
-                // The rows are still in the blocks, so the segment is
-                // rebuildable. `build_index_of_segment` writes a fresh chunk and
-                // records it; re-deriving the list from the directory then
-                // retires every name whose file no longer exists, which is what
-                // leaves the segment consistent again.
-                common::log_error!(
-                    "[idx] merge {table} idx {index_id} seg {segment}: a source chunk could not \
-                     be read ({}), retiring the record",
-                    missing.display()
-                );
-                let seg_dir = self.index_segment_dir(table, index_id, segment);
-                let stamp = chunk_commit_ts(self);
-                // A record without a commit ts is not published at all
-                // (`replace_segment_chunks` skips it), so the derived list has
-                // to carry one.
-                let derive = || -> Vec<catalog::layout::IndexChunk> {
-                    crate::blocks::chunk::publish_secondary_chunks_from_dir(&seg_dir, kind, segment)
-                        .into_iter()
-                        .map(|chunk| catalog::layout::IndexChunk {
-                            commit_ts: stamp,
-                            ..chunk
-                        })
-                        .collect()
-                };
-                let mut derived = derive();
-                if derived.is_empty() {
-                    // Every file of the segment is gone, so its keys live only
-                    // in the blocks and have to be rebuilt from the rows.
-                    if self
-                        .build_index_of_segment(table, column, index_id, Some(segment))
-                        .is_err()
-                    {
-                        continue;
-                    }
-                    derived = derive();
-                    if derived.is_empty() {
-                        continue;
-                    }
-                }
-                // Note: the rebuild is *not* run when a chunk file survives.
-                // `build_index_of_segment` re-emits the rows it is given, and
-                // the segment's published keys are already in the surviving
-                // chunk - running it doubled the chunk (measured: 4,194,304
-                // pairs for a 262,144-row segment). Retiring the dangling name
-                // is enough; folding what is left is the merge's own job.
-                let set = self.index_segment_set(table);
-                if self
-                    .storage
-                    .catalog
-                    .replace_segment_chunks(&set, index_id, segment, &derived)
-                    .is_err()
-                {
-                    continue;
-                }
-                merged = true;
-                continue;
-            }
-            let Some(&Some(end)) = spans.get(&segment) else {
-                continue;
-            };
             if pairs.is_empty() {
                 continue;
             }
             pairs.sort_by(|a, b| a.0.order(&b.0).then(a.1.cmp(&b.1)));
             // The merged chunk gets the id the **catalog** says comes next
             // (`GetAndSetNextChunkID`), so it never lands on a source's file.
-            let set = self.index_segment_set(table);
             let Ok(next) = self.storage.catalog.take_next_chunk_id(
                 &set.db_id,
                 &set.table_id,
@@ -4422,24 +4482,25 @@ impl Engine {
             ) else {
                 continue;
             };
-            let seg_dir = self.index_segment_dir(table, index_id, segment);
             if std::fs::create_dir_all(&seg_dir).is_err() {
                 continue;
             }
             let path = seg_dir.join(format!("chunk_{next}.idx"));
-            if write_secondary_segment_typed(&path, kind, &pairs).is_err()
-                || storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
-                    .is_err()
-            {
+            if write_secondary_segment_typed(&path, kind, &pairs).is_err() {
                 let _ = storage::chunk_store::remove_file(&path);
                 continue;
             }
+            let Ok(reader) =
+                storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
+            else {
+                let _ = storage::chunk_store::remove_file(&path);
+                continue;
+            };
             // `RemoveChunkIDs` + `AddNewChunkIndex1`: the segment lists the
             // merged chunk and no longer its sources. **Before** the source
             // files are removed: if the catalog write failed, a reader would
             // keep following records that name deleted files and answer with
             // half the rows until the index was rebuilt.
-            let set = self.index_segment_set(table);
             let record = catalog::layout::IndexChunk {
                 chunk_id: next,
                 base_name: String::new(),
@@ -4461,13 +4522,23 @@ impl Engine {
                 let _ = storage::chunk_store::remove_file(&path);
                 continue;
             }
-            for (_, old) in &chunks {
+            for (_, _, old, _) in &readable {
                 let _ = storage::chunk_store::remove_file(old);
             }
+            newly_written.insert(
+                (
+                    segment,
+                    u64::from(next),
+                    record.base_row_id,
+                    record.row_count,
+                    record.term_count,
+                ),
+                SecondaryChunkReader::Pgm(Arc::new(reader)),
+            );
             merged = true;
         }
         if merged {
-            self.reload_secondary_chunks(table, index_id, kind, false);
+            self.reload_secondary_chunks(table, index_id, kind, false, &newly_written);
         }
         Ok(merged)
     }
@@ -4492,8 +4563,17 @@ impl Engine {
 
     /// Re-reads a secondary index's chunks into the registry from the catalog's
     /// chunk list (`GetChunkIDs1`), keeping existing readers if reloading fails.
-    fn reload_secondary_chunks(&self, table: &str, index_id: u64, kind: KeyKind, prefer_low: bool) {
-        let Some(loaded) = self.load_secondary_chunks(table, index_id, kind, prefer_low) else {
+    fn reload_secondary_chunks(
+        &self,
+        table: &str,
+        index_id: u64,
+        kind: KeyKind,
+        prefer_low: bool,
+        newly_written: &HashMap<SecondaryChunkKey, SecondaryChunkReader>,
+    ) {
+        let Some(loaded) =
+            self.load_secondary_chunks(table, index_id, kind, prefer_low, newly_written)
+        else {
             return;
         };
         let tkey = self.table_key(table);
@@ -4523,6 +4603,7 @@ impl Engine {
                 .push((chunk_id, path));
         }
         let mut merged = false;
+        let mut newly_written: HashMap<SecondaryChunkKey, SecondaryChunkReader> = HashMap::new();
         'segments: for (segment, chunks) in by_segment {
             let Some(&Some(end)) = spans.get(&segment) else {
                 continue;
@@ -4582,12 +4663,15 @@ impl Engine {
                 continue;
             }
             let path = seg_dir.join(format!("chunk_{next}.idx"));
-            if write_lowcard_segment_typed(&path, &entries).is_err()
-                || storage::secondary_lowcard::LowCardReader::open_with_kind(&path, kind).is_err()
-            {
+            if write_lowcard_segment_typed(&path, &entries).is_err() {
                 let _ = storage::chunk_store::remove_file(&path);
                 continue;
             }
+            let Ok(reader) = storage::secondary_lowcard::LowCardReader::open_with_kind(&path, kind)
+            else {
+                let _ = storage::chunk_store::remove_file(&path);
+                continue;
+            };
             // `ChunkIndexMetaInfo::row_count_` counts **data rows**, not
             // distinct keys (`SecondaryIndexInMemT::GetRowCount`): two BOOL keys
             // cover every row of the segment, and a JSON document contributes
@@ -4630,26 +4714,47 @@ impl Engine {
                     let _ = storage::chunk_store::remove_file(old);
                 }
             }
-
+            newly_written.insert(
+                (
+                    segment,
+                    u64::from(next),
+                    record.base_row_id,
+                    record.row_count,
+                    record.term_count,
+                ),
+                SecondaryChunkReader::Low(Arc::new(reader)),
+            );
             merged = true;
         }
         if merged {
-            self.reload_secondary_chunks(table, index_id, kind, true);
+            self.reload_secondary_chunks(table, index_id, kind, true, &newly_written);
         }
         Ok(merged)
     }
 
     /// Loads every live chunk the catalog lists for `(table, index_id)`
-    /// (`GetChunkIDs1`). Returns `None` if the table, catalog chunk read, or
-    /// any chunk open fails, so callers do not replace existing readers with an
-    /// empty or partial list on error.
+    /// (`GetChunkIDs1`), reusing already-validated readers from `newly_written`
+    /// or the table's registry so unchanged chunks are not re-opened or
+    /// re-validated. Returns `None` if the table, catalog chunk read, or any
+    /// uncached chunk open fails, so callers do not replace existing readers
+    /// with an empty or partial list on error.
     pub(crate) fn load_secondary_chunks(
         &self,
         table: &str,
         index_id: u64,
         kind: KeyKind,
         prefer_low: bool,
+        newly_written: &HashMap<SecondaryChunkKey, SecondaryChunkReader>,
     ) -> Option<LoadedSecondaryChunks> {
+        let existing: HashMap<SecondaryChunkKey, SecondaryChunkReader> = {
+            let tkey = self.table_key(table);
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(&tkey)
+                .and_then(|entry| entry.secondary.loaded_by_id.get(&index_id))
+                .cloned()
+                .unwrap_or_default()
+        };
         let qualified = self.qualified_table(table);
         let table_meta = self.storage.catalog.get_table_by_name(&qualified).ok()??;
         let db_id = self.database_id_of(&qualified);
@@ -4666,10 +4771,26 @@ impl Engine {
         let mut disk: SecondaryDiskChunks = Vec::new();
         let mut low: SecondaryLowChunks = Vec::new();
         let mut meta: Vec<(u64, usize)> = Vec::new();
+        let mut by_id: HashMap<SecondaryChunkKey, SecondaryChunkReader> = HashMap::new();
         for (segment, chunks) in layers {
             for (chunk_id, info) in chunks {
-                let path = root.join(format!("seg_{segment}/chunk_{chunk_id}.idx"));
-                match open_secondary_chunk(&path, kind, prefer_low).ok()? {
+                let key = (
+                    segment,
+                    chunk_id,
+                    info.base_row_id,
+                    info.row_count,
+                    info.term_count,
+                );
+                let reader = if let Some(reader) = newly_written.get(&key) {
+                    reader.clone()
+                } else if let Some(reader) = existing.get(&key) {
+                    reader.clone()
+                } else {
+                    let path = root.join(format!("seg_{segment}/chunk_{chunk_id}.idx"));
+                    open_secondary_chunk(&path, kind, prefer_low).ok()?
+                };
+                by_id.insert(key, reader.clone());
+                match reader {
                     SecondaryChunkReader::Pgm(reader) => {
                         disk.push((u64::from(segment) << 32, reader));
                     }
@@ -4680,7 +4801,12 @@ impl Engine {
                 meta.push((info.base_row_id, info.row_count as usize));
             }
         }
-        Some(LoadedSecondaryChunks { disk, low, meta })
+        Some(LoadedSecondaryChunks {
+            disk,
+            low,
+            meta,
+            by_id,
+        })
     }
 
     pub(crate) fn install_secondary_chunks(
@@ -4700,6 +4826,7 @@ impl Engine {
             entry.secondary.disk.remove(&index_id);
         }
         entry.secondary.chunk_meta.insert(index_id, loaded.meta);
+        entry.secondary.loaded_by_id.insert(index_id, loaded.by_id);
     }
 
     pub(crate) fn index_lookup(
@@ -5550,7 +5677,7 @@ impl Engine {
             chunks.extend(
                 low_chunks
                     .iter()
-                    .map(|(base, reader)| (*base, reader.offsets().len())),
+                    .map(|(base, reader)| (*base, reader.row_count())),
             );
         }
         Some(SecondaryIndexState {
@@ -5571,10 +5698,9 @@ impl Engine {
     /// seal.
     ///
     /// `kind` selects among the indexes on `column` (a column may carry an IVF
-    /// and an HNSW index at once). `Secondary` goes through
-    /// [`Self::secondary_index_state`]'s tail; the other kinds report their
-    /// memory tail directly. `None` when the index does not exist or holds no
-    /// unsealed row.
+    /// and an HNSW index at once). `Secondary` reads its memory tail directly
+    /// from the secondary registry; the other kinds report their memory tail
+    /// directly. `None` when the index does not exist or holds no unsealed row.
     pub fn index_tail(
         &self,
         table: &str,
@@ -5583,10 +5709,16 @@ impl Engine {
     ) -> Option<(u64, usize)> {
         use storage::wal::index_def::IndexType;
         if matches!(kind, IndexType::Secondary) {
-            return self
-                .secondary_index_state(table, column)
-                .and_then(|state| state.tail)
-                .map(|tail| (tail.begin_row_id, tail.row_count));
+            let key = self.table_key(table);
+            let id = self
+                .secondary_index_ids_on_column(table, column)
+                .into_iter()
+                .next()?;
+            let tables = self.tables.lock().unwrap();
+            let index = tables.get(&key)?.secondary.indexes.get(&id)?;
+            return index
+                .begin_row_id()
+                .map(|begin_row_id| (begin_row_id, index.row_count()));
         }
         let key = self.table_key(table);
         let id = self.index_id_on_column(table, column, kind)?;
@@ -7034,23 +7166,70 @@ impl Drop for DumpSlotGuard<'_> {
     }
 }
 
-pub(crate) enum SecondaryChunkReader {
-    Pgm(Arc<storage::secondary_segment::SecondarySegmentReader>),
-    Low(Arc<storage::secondary_lowcard::LowCardReader>),
-}
-
 pub(crate) struct LoadedSecondaryChunks {
     pub(crate) disk: SecondaryDiskChunks,
     pub(crate) low: SecondaryLowChunks,
     pub(crate) meta: Vec<(u64, usize)>,
+    pub(crate) by_id: HashMap<SecondaryChunkKey, SecondaryChunkReader>,
 }
 
 struct SecondaryLowWrite {
     readers: SecondaryLowChunks,
     meta: Vec<(u64, usize)>,
+    by_id: HashMap<SecondaryChunkKey, SecondaryChunkReader>,
     covered_segments: std::collections::HashSet<u64>,
     failed_entries: Vec<(Vec<u8>, u64)>,
     all_written: bool,
+}
+
+fn chunks_cover_missing(
+    segment: u32,
+    readable: &[catalog::layout::ChunkInfo],
+    missing: &[catalog::layout::ChunkInfo],
+) -> bool {
+    if readable.is_empty() || missing.is_empty() {
+        return false;
+    }
+    let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(readable.len());
+    for chunk in readable {
+        let span = chunk.secondary_span();
+        if span == 0 || (chunk.base_row_id >> 32) != u64::from(segment) {
+            return false;
+        }
+        let Some(end) = chunk.base_row_id.checked_add(span) else {
+            return false;
+        };
+        if ((end - 1) >> 32) != u64::from(segment) {
+            return false;
+        }
+        intervals.push((chunk.base_row_id, end));
+    }
+    intervals.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(intervals.len());
+    for (lo, hi) in intervals {
+        if let Some(last) = merged.last_mut() {
+            if lo <= last.1 {
+                last.1 = last.1.max(hi);
+                continue;
+            }
+        }
+        merged.push((lo, hi));
+    }
+    missing.iter().all(|chunk| {
+        let span = chunk.secondary_span();
+        if span == 0 || (chunk.base_row_id >> 32) != u64::from(segment) {
+            return false;
+        }
+        let Some(end) = chunk.base_row_id.checked_add(span) else {
+            return false;
+        };
+        if ((end - 1) >> 32) != u64::from(segment) {
+            return false;
+        }
+        merged
+            .iter()
+            .any(|&(lo, hi)| lo <= chunk.base_row_id && end <= hi)
+    })
 }
 
 fn open_secondary_chunk(

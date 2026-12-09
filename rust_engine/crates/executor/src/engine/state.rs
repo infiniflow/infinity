@@ -5592,6 +5592,17 @@ pub(crate) type SecondaryDiskChunks =
 /// Sealed low-cardinality (boolean) chunk readers with their base row id.
 pub(crate) type SecondaryLowChunks = Vec<(u64, Arc<storage::secondary_lowcard::LowCardReader>)>;
 
+/// One validated on-disk secondary chunk reader (high- or low-cardinality).
+#[derive(Clone)]
+pub(crate) enum SecondaryChunkReader {
+    Pgm(Arc<storage::secondary_segment::SecondarySegmentReader>),
+    Low(Arc<storage::secondary_lowcard::LowCardReader>),
+}
+
+/// Catalog identity of a sealed secondary chunk:
+/// `(segment_id, chunk_id, base_row_id, row_count, term_count)`.
+pub(crate) type SecondaryChunkKey = (u32, u64, u64, u64, u64);
+
 /// What an index-registry drop removes: one record, every record on a column,
 /// or every record of the table.
 ///
@@ -5654,6 +5665,11 @@ pub(crate) struct SecondaryIndexes {
     /// Dumped chunk metadata per index: `(base row id, row count)` — the
     /// `ChunkIndexMetaInfo` the reference stores next to each chunk.
     pub(crate) chunk_meta: HashMap<u64, Vec<(u64, usize)>>,
+    /// Already-validated chunk readers keyed by
+    /// `(segment_id, chunk_id, base_row_id, row_count, term_count)` so
+    /// sequential `COPY` / `OPTIMIZE` refreshes reuse unchanged readers
+    /// instead of re-opening and re-validating every catalog chunk on disk.
+    pub(crate) loaded_by_id: HashMap<u64, HashMap<SecondaryChunkKey, SecondaryChunkReader>>,
     /// Indexes whose memory map is a tail backed by on-disk chunks.
     pub(crate) disk_backed: std::collections::HashSet<u64>,
     /// Functional indexes of this table, keyed by the expression the catalog

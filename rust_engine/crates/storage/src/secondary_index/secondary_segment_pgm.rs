@@ -228,6 +228,17 @@ impl Key {
         }
     }
 
+    /// Key order used for on-disk secondary index chunks, matching the
+    /// reference engine's `std::multimap` / `<` float ordering where `-0.0`
+    /// and `+0.0` compare equal.
+    pub fn chunk_order(&self, other: &Key) -> Ordering {
+        match (self, other) {
+            (Key::F32(a), Key::F32(b)) if *a == 0.0 && *b == 0.0 => Ordering::Equal,
+            (Key::F64(a), Key::F64(b)) if *a == 0.0 && *b == 0.0 => Ordering::Equal,
+            _ => self.order(other),
+        }
+    }
+
     pub fn as_f64(self) -> f64 {
         match self {
             Key::U64(v) => v as f64,
@@ -2051,7 +2062,7 @@ fn validate_tail(buf: &[u8], at: usize, n: usize, kind: KeyKind) -> Result<(), F
             for j in start + 1..stop {
                 let next_key = key_at_bytes(buf, segments_at + j * seg_width, kind)
                     .ok_or_else(|| invalid("missing PGM segment key"))?;
-                if prev_key.order(&next_key) == Ordering::Greater {
+                if prev_key.chunk_order(&next_key) == Ordering::Greater {
                     return Err(invalid("unsorted PGM segment keys"));
                 }
                 prev_key = next_key;
@@ -2068,7 +2079,7 @@ fn validate_tail(buf: &[u8], at: usize, n: usize, kind: KeyKind) -> Result<(), F
         let mut prev = key_at_bytes(buf, 0, kind).ok_or_else(|| invalid("missing first key"))?;
         for i in 1..n {
             let next = key_at_bytes(buf, i * kw, kind).ok_or_else(|| invalid("missing key"))?;
-            if prev.order(&next) == Ordering::Greater {
+            if prev.chunk_order(&next) == Ordering::Greater {
                 return Err(invalid("unsorted PGM chunk keys"));
             }
             prev = next;
@@ -2238,7 +2249,7 @@ impl SecondarySegmentReader {
             let key = self.key(i);
             let offset = self.offset(i);
             match out.last_mut() {
-                Some((last, offsets)) if last.order(&key) == Ordering::Equal => {
+                Some((last, offsets)) if last.chunk_order(&key) == Ordering::Equal => {
                     offsets.push(offset)
                 }
                 _ => out.push((key, vec![offset])),
@@ -2264,7 +2275,7 @@ impl SecondarySegmentReader {
             _ => self.lower_bound(0, self.row_count, &key),
         };
         let mut out = Vec::new();
-        while i < self.row_count && self.key(i).order(&key) == Ordering::Equal {
+        while i < self.row_count && self.key(i).chunk_order(&key) == Ordering::Equal {
             out.push(self.offset(i));
             i += 1;
         }
@@ -2272,7 +2283,7 @@ impl SecondarySegmentReader {
         // binary search over the mapped keys.
         if out.is_empty() {
             let mut i = self.lower_bound(0, self.row_count, &key);
-            while i < self.row_count && self.key(i).order(&key) == Ordering::Equal {
+            while i < self.row_count && self.key(i).chunk_order(&key) == Ordering::Equal {
                 out.push(self.offset(i));
                 i += 1;
             }
@@ -2289,7 +2300,7 @@ impl SecondarySegmentReader {
     /// *present* key, and a range query must also be correct for a bound that
     /// falls between two keys. A `start` after `end` is empty.
     pub fn range(&self, start: Key, end: Key) -> Vec<u32> {
-        if self.row_count == 0 || start.order(&end) == Ordering::Greater {
+        if self.row_count == 0 || start.chunk_order(&end) == Ordering::Greater {
             return Vec::new();
         }
         let begin = self.lower_bound(0, self.row_count, &start);
@@ -2303,7 +2314,7 @@ impl SecondarySegmentReader {
         let (mut lo, mut hi) = (lo, hi);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if self.key(mid).order(key) == Ordering::Less {
+            if self.key(mid).chunk_order(key) == Ordering::Less {
                 lo = mid + 1;
             } else {
                 hi = mid;
@@ -2317,7 +2328,7 @@ impl SecondarySegmentReader {
         let (mut lo, mut hi) = (lo, hi);
         while lo < hi {
             let mid = (lo + hi) / 2;
-            if self.key(mid).order(key) == Ordering::Greater {
+            if self.key(mid).chunk_order(key) == Ordering::Greater {
                 hi = mid;
             } else {
                 lo = mid + 1;
@@ -3183,11 +3194,17 @@ mod tests {
         }
     }
 
+    fn scratch_dir() -> tempfile::TempDir {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        tempfile::tempdir_in(scratch).unwrap()
+    }
+
     #[test]
     fn open_with_kind_rejects_lowcard_chunks_including_size_collision() {
         use crate::secondary_lowcard::{write_lowcard_segment_typed, LowCardKey, LowCardReader};
 
-        let dir = tempfile::tempdir().unwrap();
+        let dir = scratch_dir();
         // Exact 408-byte I32 LowCard chunk whose key/bitmap bytes coincide with
         // a candidate PGM header length if tail invariants are not verified.
         let collision = dir.path().join("lowcard_collision_i32.idx");
@@ -3280,5 +3297,105 @@ mod tests {
                 "PGM reader must reject LowCard chunk for {kind:?}"
             );
         }
+    }
+
+    #[test]
+    fn open_with_kind_accepts_cpp_signed_zero_pgm_chunks() {
+        let dir = scratch_dir();
+
+        // C++ SecondaryIndexDataHighCardinalityT enumerates std::multimap<double, u32>,
+        // where +0.0 == -0.0, so +0.0 may precede -0.0 in a valid PGM chunk.
+        let f64_path = dir.path().join("cpp_signed_zero_f64.idx");
+        write_secondary_segment_typed(
+            &f64_path,
+            KeyKind::F64,
+            &[
+                (Key::F64(-1.0), 0),
+                (Key::F64(0.0), 1),
+                (Key::F64(-0.0), 2),
+                (Key::F64(1.0), 3),
+            ],
+        )
+        .unwrap();
+        let reader = SecondarySegmentReader::open_with_kind(&f64_path, KeyKind::F64)
+            .expect("C++ F64 PGM chunk with +0.0 before -0.0 must open");
+        assert_eq!(reader.row_count(), 4);
+        assert_eq!(reader.lookup(Key::F64(0.0)), vec![1, 2]);
+        assert_eq!(reader.lookup(Key::F64(-0.0)), vec![1, 2]);
+        assert_eq!(reader.range(Key::F64(0.0), Key::F64(0.0)), vec![1, 2]);
+        assert_eq!(reader.range(Key::F64(-0.0), Key::F64(0.0)), vec![1, 2]);
+        assert_eq!(
+            reader.range(Key::F64(-1.0), Key::F64(1.0)),
+            vec![0, 1, 2, 3]
+        );
+
+        // Also verify a PGM tail whose model segment keys place +0.0 before -0.0.
+        let mut raw = Vec::new();
+        for key in [-1.0_f64, 0.0_f64, -0.0_f64, 1.0_f64] {
+            raw.extend_from_slice(&key.to_le_bytes());
+        }
+        for off in 0u32..4 {
+            raw.extend_from_slice(&off.to_le_bytes());
+        }
+        // PGM tail: n=4, first_key=-1.0, seg_count=2 ([+0.0, -0.0] at level 0), levels_offsets=[0, 2]
+        raw.extend_from_slice(&4u32.to_le_bytes());
+        raw.extend_from_slice(&(-1.0_f64).to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        // Segment 0: packed {f64 key, f64 slope, u32 intercept} = 20 bytes
+        raw.extend_from_slice(&0.0_f64.to_le_bytes());
+        raw.extend_from_slice(&0.0_f64.to_le_bytes());
+        raw.extend_from_slice(&1u32.to_le_bytes());
+        // Segment 1: packed {f64 key, f64 slope, u32 intercept} = 20 bytes
+        raw.extend_from_slice(&(-0.0_f64).to_le_bytes());
+        raw.extend_from_slice(&0.0_f64.to_le_bytes());
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        // levels_offsets: len=2, [0, 2]
+        raw.extend_from_slice(&2u32.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&2u64.to_le_bytes());
+        let seg_zero_path = dir.path().join("cpp_signed_zero_segments_f64.idx");
+        std::fs::write(&seg_zero_path, &raw).unwrap();
+        let seg_reader = SecondarySegmentReader::open_with_kind(&seg_zero_path, KeyKind::F64)
+            .expect("C++ F64 PGM tail with +0.0 before -0.0 segment keys must open");
+        assert_eq!(seg_reader.lookup(Key::F64(0.0)), vec![1, 2]);
+
+        // Same for F32.
+        let f32_path = dir.path().join("cpp_signed_zero_f32.idx");
+        write_secondary_segment_typed(
+            &f32_path,
+            KeyKind::F32,
+            &[
+                (Key::F32(-1.0), 0),
+                (Key::F32(0.0), 1),
+                (Key::F32(-0.0), 2),
+                (Key::F32(1.0), 3),
+            ],
+        )
+        .unwrap();
+        let f32_reader = SecondarySegmentReader::open_with_kind(&f32_path, KeyKind::F32)
+            .expect("C++ F32 PGM chunk with +0.0 before -0.0 must open");
+        assert_eq!(f32_reader.lookup(Key::F32(0.0)), vec![1, 2]);
+        assert_eq!(f32_reader.lookup(Key::F32(-0.0)), vec![1, 2]);
+
+        // Truly descending non-zero floats must still be rejected.
+        let bad_path = dir.path().join("unsorted_f64.idx");
+        let mut bad = Vec::new();
+        for key in [2.0_f64, -1.0_f64] {
+            bad.extend_from_slice(&key.to_le_bytes());
+        }
+        for off in 0u32..2 {
+            bad.extend_from_slice(&off.to_le_bytes());
+        }
+        bad.extend_from_slice(&2u32.to_le_bytes());
+        bad.extend_from_slice(&2.0_f64.to_le_bytes());
+        bad.extend_from_slice(&1u32.to_le_bytes());
+        bad.extend_from_slice(&2.0_f64.to_le_bytes());
+        bad.extend_from_slice(&0.0_f64.to_le_bytes());
+        bad.extend_from_slice(&0u32.to_le_bytes());
+        bad.extend_from_slice(&2u32.to_le_bytes());
+        bad.extend_from_slice(&0u64.to_le_bytes());
+        bad.extend_from_slice(&1u64.to_le_bytes());
+        std::fs::write(&bad_path, &bad).unwrap();
+        assert!(SecondarySegmentReader::open_with_kind(&bad_path, KeyKind::F64).is_err());
     }
 }

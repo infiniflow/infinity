@@ -26,6 +26,14 @@ async fn scratch_dir() -> tempfile::TempDir {
     tempfile::tempdir_in(scratch).unwrap()
 }
 
+fn sql_quote(s: &str) -> String {
+    s.replace('\'', "''")
+}
+
+fn sql_path(path: &Path) -> String {
+    sql_quote(&path.display().to_string())
+}
+
 async fn query_ids(engine: &Engine, sql: &str) -> Vec<i64> {
     let mut ids: Vec<i64> = engine
         .execute(sql)
@@ -98,13 +106,14 @@ impl Sequence {
 }
 
 async fn copy_both(e: &Engine, path: &str) {
+    let quoted = sql_quote(path);
     e.execute(&format!(
-        "COPY idx_t FROM '{path}' WITH (DELIMITER ',', FORMAT CSV);"
+        "COPY idx_t FROM '{quoted}' WITH (DELIMITER ',', FORMAT CSV);"
     ))
     .await
     .unwrap();
     e.execute(&format!(
-        "COPY plain_t FROM '{path}' WITH (DELIMITER ',', FORMAT CSV);"
+        "COPY plain_t FROM '{quoted}' WITH (DELIMITER ',', FORMAT CSV);"
     ))
     .await
     .unwrap();
@@ -279,7 +288,7 @@ async fn copy_preserves_other_segments_across_column_types() {
             let copy_sql = |table: &str| {
                 format!(
                     "COPY {table} FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
-                    csv_path.display()
+                    sql_path(&csv_path)
                 )
             };
             e.execute(&copy_sql("idx_t")).await.unwrap();
@@ -334,24 +343,26 @@ async fn all_null_copy_keeps_existing_indexed_segments() {
         e.execute(&int_insert_sql("idx_t", 0, 10)).await.unwrap();
         e.execute(&int_insert_sql("plain_t", 0, 10)).await.unwrap();
         e.execute(&format!(
-            "COPY idx_t FROM '{first_csv}' WITH (DELIMITER ',', FORMAT CSV);"
+            "COPY idx_t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            sql_quote(&first_csv)
         ))
         .await
         .unwrap();
         e.execute(&format!(
-            "COPY plain_t FROM '{first_csv}' WITH (DELIMITER ',', FORMAT CSV);"
+            "COPY plain_t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            sql_quote(&first_csv)
         ))
         .await
         .unwrap();
         e.execute(&format!(
             "COPY idx_t FROM '{}' WITH (FORMAT JSONL);",
-            null_jsonl.display()
+            sql_path(&null_jsonl)
         ))
         .await
         .unwrap();
         e.execute(&format!(
             "COPY plain_t FROM '{}' WITH (FORMAT JSONL);",
-            null_jsonl.display()
+            sql_path(&null_jsonl)
         ))
         .await
         .unwrap();
@@ -382,7 +393,8 @@ async fn low_card_copy_preserves_live_readers_when_existing_chunk_fails_to_reope
         .unwrap();
 
     e.execute(&format!(
-        "COPY idx_t FROM '{csv1}' WITH (DELIMITER ',', FORMAT CSV);"
+        "COPY idx_t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+        sql_quote(&csv1)
     ))
     .await
     .unwrap();
@@ -398,7 +410,8 @@ async fn low_card_copy_preserves_live_readers_when_existing_chunk_fails_to_reope
     );
 
     e.execute(&format!(
-        "COPY idx_t FROM '{csv2}' WITH (DELIMITER ',', FORMAT CSV);"
+        "COPY idx_t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+        sql_quote(&csv2)
     ))
     .await
     .unwrap();
@@ -576,7 +589,8 @@ async fn copy_keeps_imported_segment_tail_when_chunk_write_fails() {
         e.execute(create_idx).await.unwrap();
 
         e.execute(&format!(
-            "COPY t FROM '{csv1}' WITH (DELIMITER ',', FORMAT CSV);"
+            "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            sql_quote(&csv1)
         ))
         .await
         .unwrap();
@@ -593,7 +607,8 @@ async fn copy_keeps_imported_segment_tail_when_chunk_write_fails() {
         std::fs::write(&blocked_seg, b"obstruction").unwrap();
 
         e.execute(&format!(
-            "COPY t FROM '{csv2}' WITH (DELIMITER ',', FORMAT CSV);"
+            "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            sql_quote(&csv2)
         ))
         .await
         .unwrap();
@@ -668,7 +683,8 @@ async fn copy_preserves_existing_readers_and_new_tail_when_both_fail() {
         e.execute(create_idx).await.unwrap();
 
         e.execute(&format!(
-            "COPY t FROM '{csv1}' WITH (DELIMITER ',', FORMAT CSV);"
+            "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            sql_quote(&csv1)
         ))
         .await
         .unwrap();
@@ -683,7 +699,8 @@ async fn copy_preserves_existing_readers_and_new_tail_when_both_fail() {
         std::fs::write(&blocked_seg, b"obstruction").unwrap();
 
         e.execute(&format!(
-            "COPY t FROM '{csv2}' WITH (DELIMITER ',', FORMAT CSV);"
+            "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            sql_quote(&csv2)
         ))
         .await
         .unwrap();
@@ -740,7 +757,7 @@ async fn reopen_legacy_mixed_cardinality_chunks_written_by_previous_engine() {
         }
         e.execute(&format!(
             "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
-            csv1.display()
+            sql_path(&csv1)
         ))
         .await
         .unwrap();
@@ -799,7 +816,7 @@ async fn reopen_legacy_mixed_cardinality_chunks_written_by_previous_engine() {
         reopened
             .execute(&format!(
                 "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
-                csv2.display()
+                sql_path(&csv2)
             ))
             .await
             .unwrap();
@@ -1104,7 +1121,8 @@ async fn copy_does_not_mount_partial_index_after_failed_startup_load() {
         // covering only segment 1 and hiding segment 0.
         reopened
             .execute(&format!(
-                "COPY t FROM '{csv2}' WITH (DELIMITER ',', FORMAT CSV);"
+                "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+                sql_quote(&csv2)
             ))
             .await
             .unwrap();
@@ -1143,7 +1161,7 @@ async fn copy_with_null_rows_retires_unindexed_bounds_before_dump() {
 
         e.execute(&format!(
             "COPY t FROM '{}' WITH (FORMAT JSONL);",
-            jsonl.display()
+            sql_path(&jsonl)
         ))
         .await
         .unwrap();
@@ -1160,9 +1178,12 @@ async fn copy_with_null_rows_retires_unindexed_bounds_before_dump() {
         let reopened = Engine::open_async(dir.path(), Default::default())
             .await
             .unwrap();
+        let state = reopened
+            .secondary_index_state("t", "v")
+            .expect("secondary index must exist after restart");
         assert!(
-            reopened.secondary_index_state("t", "v").is_some(),
-            "[{layout}] index must mount cleanly after restart without overlapping chunk spans"
+            !state.chunks.is_empty() && state.tail.is_none(),
+            "[{layout}] index must mount chunks cleanly after restart without overlapping chunk spans"
         );
         assert_eq!(
             query_ids(&reopened, "SELECT id FROM t WHERE v = 10;").await,
@@ -1226,7 +1247,7 @@ async fn reopen_legacy_lowcard_collision_chunk_and_other_types() {
         e.execute("CREATE INDEX b ON t (v);").await.unwrap();
         e.execute(&format!(
             "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
-            csv_path.display()
+            sql_path(&csv_path)
         ))
         .await
         .unwrap();
@@ -1328,7 +1349,7 @@ async fn reopen_legacy_lowcard_collision_chunk_and_other_types() {
             }
             e.execute(&format!(
                 "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
-                csv_path.display()
+                sql_path(&csv_path)
             ))
             .await
             .unwrap();
@@ -1364,4 +1385,236 @@ async fn reopen_legacy_lowcard_collision_chunk_and_other_types() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn optimize_preserves_rows_when_one_chunk_in_segment_is_unreadable() {
+    // Reproduces moving chunk_1.idx aside while its reader is still mapped in
+    // memory, in a segment holding legacy LowCard chunk_0.idx + new PGM
+    // chunk_1.idx. OPTIMIZE must not drop chunk_1 from the catalog or unload
+    // its live reader.
+    let dir = scratch_dir().await;
+
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, v INT);").await.unwrap();
+    e.execute("CREATE INDEX a ON t (v) WITH (cardinality = 'low');")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX b ON t (v);").await.unwrap();
+    e.execute("INSERT INTO t VALUES (0, 0), (1, 1), (2, 2), (3, 1);")
+        .await
+        .unwrap();
+    e.dump_index("t", "a").await.unwrap();
+    e.dump_index("t", "b").await.unwrap();
+    e.flush().await.unwrap();
+
+    let a_bytes = std::fs::read(&e.index_files("t", "a")[0]).unwrap();
+    let b_path = e.index_files("t", "b")[0].clone();
+    drop(e);
+    let tmp = b_path.with_extension("idx.tmp");
+    std::fs::write(&tmp, &a_bytes).unwrap();
+    std::fs::rename(&tmp, &b_path).unwrap();
+
+    let reopened = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    reopened.execute("DROP INDEX a ON t;").await.unwrap();
+    reopened
+        .execute("INSERT INTO t VALUES (4, 1), (5, 2);")
+        .await
+        .unwrap();
+    reopened.dump_index("t", "b").await.unwrap();
+
+    let mut b_files = reopened.index_files("t", "b");
+    b_files.sort();
+    assert_eq!(b_files.len(), 2);
+    assert_eq!(
+        query_ids(&reopened, "SELECT id FROM t WHERE v = 1;").await,
+        vec![1, 3, 4],
+        "lookup before moving chunk_1.idx"
+    );
+
+    // Move chunk_1.idx aside while its reader is still mapped.
+    let chunk1 = b_files[1].clone();
+    let aside = chunk1.with_extension("idx.aside");
+    std::fs::rename(&chunk1, &aside).unwrap();
+
+    reopened.optimize_indexes_async().await.unwrap();
+
+    assert_eq!(
+        reopened.index_files("t", "b").len(),
+        2,
+        "catalog must keep both chunks when chunk_1 is unreadable and uncovered"
+    );
+    assert_eq!(
+        query_ids(&reopened, "SELECT id FROM t WHERE v = 1;").await,
+        vec![1, 3, 4],
+        "OPTIMIZE must not drop rows from still-mapped chunk_1 while it is unreadable"
+    );
+
+    // Restore chunk_1.idx; queries stay exact and a subsequent OPTIMIZE merges.
+    std::fs::rename(&aside, &chunk1).unwrap();
+    assert_eq!(
+        query_ids(&reopened, "SELECT id FROM t WHERE v = 1;").await,
+        vec![1, 3, 4],
+        "lookup after restoring chunk_1.idx"
+    );
+    reopened.optimize_indexes_async().await.unwrap();
+    assert_eq!(
+        reopened.index_files("t", "b").len(),
+        1,
+        "OPTIMIZE merges cleanly once chunk_1.idx is readable again"
+    );
+    assert_eq!(
+        query_ids(&reopened, "SELECT id FROM t WHERE v = 1;").await,
+        vec![1, 3, 4],
+        "lookup after clean merge"
+    );
+    reopened.flush().await.unwrap();
+    drop(reopened);
+
+    let final_open = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        query_ids(&final_open, "SELECT id FROM t WHERE v = 1;").await,
+        vec![1, 3, 4],
+        "lookup after restart"
+    );
+}
+
+#[tokio::test]
+async fn reopen_cpp_signed_zero_double_pgm_chunk_keeps_single_chunk() {
+    use storage::secondary_segment::{write_secondary_segment_typed, Key, KeyKind};
+
+    let dir = scratch_dir().await;
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, v DOUBLE);")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX b ON t (v);").await.unwrap();
+    e.execute("INSERT INTO t VALUES (0, -1.0), (1, 0.0), (2, -0.0), (3, 1.0);")
+        .await
+        .unwrap();
+    e.dump_index("t", "b").await.unwrap();
+    e.flush().await.unwrap();
+
+    let b_files = e.index_files("t", "b");
+    assert_eq!(b_files.len(), 1);
+    let chunk_path = b_files[0].clone();
+    drop(e);
+
+    // Overwrite chunk_0.idx with C++ std::multimap order (+0.0 before -0.0).
+    let tmp = chunk_path.with_extension("idx.tmp");
+    write_secondary_segment_typed(
+        &tmp,
+        KeyKind::F64,
+        &[
+            (Key::F64(-1.0), 0),
+            (Key::F64(0.0), 1),
+            (Key::F64(-0.0), 2),
+            (Key::F64(1.0), 3),
+        ],
+    )
+    .unwrap();
+    std::fs::rename(&tmp, &chunk_path).unwrap();
+
+    let reopened = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    let state = reopened.secondary_index_state("t", "v").unwrap();
+    assert_eq!(
+        state.chunks.len(),
+        1,
+        "C++ signed-zero chunk must mount on reopen"
+    );
+    assert!(
+        state.tail.is_none(),
+        "C++ signed-zero chunk must not be re-queued into memory tail"
+    );
+    reopened.dump_index("t", "b").await.unwrap();
+    assert_eq!(
+        reopened.index_files("t", "b").len(),
+        1,
+        "DUMP INDEX with no writes must keep chunk count at 1"
+    );
+    assert_eq!(
+        query_ids(&reopened, "SELECT id FROM t WHERE v = 0.0;").await,
+        vec![1, 2],
+        "equality lookup for 0.0 must return both +0.0 and -0.0 rows"
+    );
+}
+
+#[tokio::test]
+async fn optimize_keeps_unreadable_segment_reader_while_merging_other_segment() {
+    // Segment 0 has two chunks with chunk_1 temporarily moved aside while its
+    // reader is still mapped; segment 1 has two readable chunks that merge.
+    // Reloading after segment 1 merges must reuse segment 0's live reader for
+    // chunk_1 instead of failing the reload or dropping segment 0 rows.
+    let dir = scratch_dir().await;
+    let csvs = scratch_dir().await;
+    let csv0 = write_int_csv(csvs.path(), "seg0.csv", 0, 4);
+
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, v INT);").await.unwrap();
+    e.execute("CREATE INDEX a ON t (v);").await.unwrap();
+
+    // Segment 0 (imported sealed chunk_0) + segment 1 (two dumped chunks).
+    e.execute(&format!(
+        "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+        sql_quote(&csv0)
+    ))
+    .await
+    .unwrap();
+    // Create a second chunk in segment 1 (first unsealed INSERT segment).
+    e.execute("INSERT INTO t VALUES (10, 1), (11, 2);")
+        .await
+        .unwrap();
+    e.dump_index("t", "a").await.unwrap();
+    e.execute("INSERT INTO t VALUES (12, 1), (13, 2);")
+        .await
+        .unwrap();
+    e.dump_index("t", "a").await.unwrap();
+
+    // Create a third segment (segment 2) via COPY, then hide seg_0's chunk_0
+    // while segment 1 merges its two chunks.
+    let mut files = e.index_files("t", "a");
+    files.sort();
+    assert_eq!(files.len(), 3);
+    let seg0_chunk = files
+        .iter()
+        .find(|p| p.to_string_lossy().contains("seg_0"))
+        .unwrap()
+        .clone();
+    let aside = seg0_chunk.with_extension("idx.aside");
+    std::fs::rename(&seg0_chunk, &aside).unwrap();
+
+    e.optimize_indexes_async().await.unwrap();
+
+    // Segment 1's two chunks merged into 1 (total chunks: 1 in seg_0 + 1 in seg_1 = 2),
+    // and segment 0's live reader is still active!
+    assert_eq!(e.index_files("t", "a").len(), 2);
+    assert_eq!(
+        query_ids(&e, "SELECT id FROM t WHERE v = 1;").await,
+        vec![1, 10, 12],
+        "segment 0 live reader must stay mounted while segment 1 merges"
+    );
+
+    std::fs::rename(&aside, &seg0_chunk).unwrap();
+    e.flush().await.unwrap();
+    drop(e);
+
+    let reopened = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        query_ids(&reopened, "SELECT id FROM t WHERE v = 1;").await,
+        vec![1, 10, 12]
+    );
 }

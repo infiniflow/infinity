@@ -181,6 +181,7 @@ impl Engine {
         // longer matches the reference.
         let mut written_readers = Vec::new();
         let mut written_meta: Vec<(u64, usize)> = Vec::new();
+        let mut written_by_id: HashMap<SecondaryChunkKey, SecondaryChunkReader> = HashMap::new();
         let mut covered_segments = std::collections::HashSet::new();
         let mut failed_entries: Vec<(Vec<u8>, u64)> = Vec::new();
         let mut record_failed =
@@ -274,8 +275,19 @@ impl Engine {
                 continue;
             }
             covered_segments.insert(segment);
+            let reader = Arc::new(reader);
             written_meta.push((record.base_row_id, record.row_count as usize));
-            written_readers.push((segment << 32, Arc::new(reader)));
+            written_by_id.insert(
+                (
+                    segment as u32,
+                    u64::from(next),
+                    record.base_row_id,
+                    record.row_count,
+                    record.term_count,
+                ),
+                SecondaryChunkReader::Pgm(Arc::clone(&reader)),
+            );
+            written_readers.push((segment << 32, reader));
         }
         let tkey = self.table_key(table);
         // The readers are the **catalog's** chunk list, not this call's: a
@@ -283,7 +295,7 @@ impl Engine {
         // what an import does) writes one record, and replacing the list with
         // just that one dropped every other segment's chunk from the in-memory
         // reader set - a query then answered for the imported rows only.
-        match self.load_secondary_chunks(table, index_id, kind, false) {
+        match self.load_secondary_chunks(table, index_id, kind, false, &written_by_id) {
             Some(loaded) => {
                 let mut tables = self.tables.lock().unwrap();
                 let entry = tables.entry(tkey).or_default();
@@ -305,10 +317,17 @@ impl Engine {
                         .entry(index_id)
                         .or_default()
                         .extend(written_meta);
+                    entry
+                        .secondary
+                        .loaded_by_id
+                        .entry(index_id)
+                        .or_default()
+                        .extend(written_by_id);
                 } else {
                     entry.secondary.disk.insert(index_id, written_readers);
                     entry.secondary.low.remove(&index_id);
                     entry.secondary.chunk_meta.insert(index_id, written_meta);
+                    entry.secondary.loaded_by_id.insert(index_id, written_by_id);
                 }
             }
         }
