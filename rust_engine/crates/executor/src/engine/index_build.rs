@@ -1294,13 +1294,13 @@ impl Engine {
             })
             .collect();
         let keyed: std::collections::HashSet<u64>;
-        let rows = self
-            .fetch_rows_with_ids_projected_all(table, col_idx)?
-            .into_iter()
-            .filter(|(seq, _)| {
-                (*seq as u64) < base
-                    && only_segment.is_none_or(|id| id == (*seq as u64 >> 32) as u32)
-            });
+        let rows = crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+            self.fetch_rows_with_ids_projected_all(table, col_idx)
+        })?
+        .into_iter()
+        .filter(|(seq, _)| {
+            (*seq as u64) < base && only_segment.is_none_or(|id| id == (*seq as u64 >> 32) as u32)
+        });
         if low_card {
             // `SecondaryIndexDataLowCardinalityT`: unique keys, each with one
             // bitmap of segment offsets (`secondary_index_data_impl.cpp:284`).
@@ -2221,7 +2221,17 @@ impl Engine {
             // on this task instead of being handed to the blocking pool: a
             // blocking-pool job cannot `.await`, and wrapping an async body in
             // one would only put the file writes behind a second thread.
-            self.seal_index_tail(&seal_table, &seal_index).await;
+            //
+            // Override `READ_TS` to the engine's current visible timestamp: a
+            // capacity dump triggered from an `INSERT` inherits the writer's
+            // pre-insert `READ_TS`, which would hide the very commit that just
+            // crossed capacity from `write_plaid_index`.
+            let dump_read_ts = self.txn.current_ts();
+            Box::pin(crate::engine::state::with_read_ts_override_async(
+                dump_read_ts,
+                Box::pin(self.seal_index_tail(&seal_table, &seal_index)),
+            ))
+            .await;
             if let Some(meta) = self.storage.catalog.get_table_by_name(&table)? {
                 let _ = self
                     .publish_index_chunks(&table, meta.id, (index, ts))

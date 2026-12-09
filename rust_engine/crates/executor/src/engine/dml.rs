@@ -1045,7 +1045,6 @@ impl Engine {
                     );
                 }
                 engine.bump_writes(&bottom_table);
-                engine.note_live_rows(&bottom_table, bottom_row_count as isize);
                 // No row key for the multi-value/tensor tables either: their WAL
                 // frame is decoded back into row text by `block::to_data_block`
                 // (tensor and sparse columns render their text form), so the block
@@ -1064,6 +1063,10 @@ impl Engine {
                     // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
                     |_, _| Ok(()),
                 )?;
+                // Update `live_rows` only after the rows are in `pending_rows`
+                // so a concurrent index loader reading `live_rows` never sets
+                // `scanned_rows` past the rows present in the buffer.
+                engine.note_live_rows(&bottom_table, bottom_row_count as isize);
                 // The rows are readable now (`AppendInBlock`), so the record may
                 // carry this transaction's ts (`BlockVersion::Append(commit_ts, …)`).
                 engine.settle_append_at(&bottom_table, append_record, ts);
@@ -1140,8 +1143,13 @@ impl Engine {
         self.txn.wait_visible(ts).await;
         // §9.2's row bound, not §9.5's byte watermarks: a spann mem index is the
         // query's candidate list, so one import can put a million rows into
-        // every KNN query's rerank pool. This dump is a transaction of its own,
-        // so it runs after `batch` and `visible` are released.
+        // every KNN query's rerank pool. Both SPANN and sparse/PLAID capacity
+        // dumps commit a transaction of their own (and PLAID reads visible rows
+        // at the dump's snapshot), so they run after `batch` and `visible` are
+        // released and `wait_visible(ts)` has made this insert durable/visible.
+        // Boxed so the dump state machine does not inflate `insert_literals_inner`'s
+        // future frame on 2 MiB test stacks.
+        Box::pin(self.dump_sparse_and_multivector_over_capacity(table)).await;
         self.dump_spann_over_capacity(table).await;
         // The append buffer is the writer's only copy of the rows since the last
         // checkpoint, and the reference bounds it with a timer - which a bulk
@@ -2555,9 +2563,11 @@ impl Engine {
             }
             // C++ `AppendMemIndex`: a segment that reached
             // `mem_index_capacity` rows is dumped right after the batch.
+            // Sparse/PLAID capacity dumps run in `insert_literals_inner` after
+            // `visible` is dropped and `wait_visible(ts)` completes, because
+            // they commit a dump transaction whose PLAID chunk writer reads
+            // visible rows at the dump's snapshot.
             self.dump_hnsw_over_capacity(index_table).await;
-            self.dump_sparse_and_multivector_over_capacity(index_table)
-                .await;
             self.dump_secondary_over_capacity_blocking(index_table);
         }
         // This batch's index growth, folded into the engine-wide total (plan
@@ -3487,6 +3497,13 @@ impl Engine {
                 }
                 self.write_blocks_import(table, ts)?;
             }
+            // Update `live_rows` only after both `pending_rows` publication and
+            // staged block adoption/writes complete so concurrent index loaders
+            // never set `scanned_rows` past rows visible to them.
+            let imported_rows: usize = batches_owned.iter().sum();
+            if imported_rows > 0 {
+                self.note_live_rows(table, imported_rows as isize);
+            }
             // The staged blocks are blocks of the table now; the commit's own
             // write above has given them their catalog records.
             self.forget_staged_import_blocks(table);
@@ -3538,17 +3555,17 @@ impl Engine {
             }
             return Ok((ts, post_err));
         }
-        let _visible = BottomGuard::new(&self.txn, ts);
         // `CommitBottomAppend` for the imported segments on the table's worker.
+        // Sparse/PLAID capacity dumps run in `copy_from` after `copy_from_inner`
+        // drops `batch_gate` and `staging_imports`, so `wait_visible` cannot
+        // deadlock an earlier `INSERT` waiting on `batch_gate` and `write_plaid_index`
+        // observes the imported rows.
         let bottom_table = table.to_string();
         let shard_key = bottom_table.clone();
         if let Err(err) = self
             .run_commit_bottom(&shard_key, move |engine: &Engine| {
                 Box::pin(async move {
                     engine.dump_hnsw_over_capacity(&bottom_table).await;
-                    engine
-                        .dump_sparse_and_multivector_over_capacity(&bottom_table)
-                        .await;
                     engine.dump_secondary_over_capacity_blocking(&bottom_table);
                     Ok(())
                 })

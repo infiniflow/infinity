@@ -953,6 +953,177 @@ async fn partial_block_checkpoint_replays_only_missing_blocks() {
 }
 
 #[tokio::test]
+async fn checkpoint_covered_compact_wal_suppresses_legacy_retired_segment_replay() {
+    use storage::wal::block::{BlockColumn, ColumnValues};
+    use storage::wal::ddl_def::{DataType, LogicalType};
+    let dir = tempdir().unwrap();
+    let (compact_ts, recreated_ts, post_compact_ts) = {
+        let store: Arc<dyn MetaStore> =
+            Arc::new(RocksMetaStore::open(dir.path().join("kv")).unwrap());
+        let m = TxnManager::open(dir.path().join("wal.log"), store)
+            .await
+            .unwrap();
+        // Old table (table_id = "10"): append into seg 0, delete a row in seg 0,
+        // then compact seg 0 -> merged seg 4.
+        let mut a = m.begin();
+        a.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "10".to_string(),
+            row_ranges: vec![(WalRowId::new(0, 0), 2)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&[Some("a"), Some("b")]),
+            )],
+        }]);
+        m.commit(a).await.unwrap();
+
+        let mut d = m.begin();
+        d.set_typed_commands(vec![WalCmd::Delete {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "10".to_string(),
+            row_ids: vec![WalRowId::new(0, 1)],
+        }]);
+        m.commit(d).await.unwrap();
+
+        let mut c = m.begin();
+        c.set_typed_commands(vec![WalCmd::Compact {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "10".to_string(),
+            index_names: Vec::new(),
+            index_ids: Vec::new(),
+            new_segment_infos: Vec::new(),
+            deprecated_segment_ids: vec![0],
+        }]);
+        let compact_ts = m.commit(c).await.unwrap();
+
+        // A newer table with the same name (`table_id = "11"`) appending to seg 0
+        // must NOT be suppressed by table_id "10"'s compaction.
+        let mut a2 = m.begin();
+        a2.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "11".to_string(),
+            row_ranges: vec![(WalRowId::new(0, 0), 1)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&[Some("new-table")]),
+            )],
+        }]);
+        let recreated_ts = m.commit(a2).await.unwrap();
+
+        // An append to seg 0 AFTER compact_ts on table_id "10" must also NOT be
+        // suppressed (suppression is bounded by compact_ts).
+        let mut a3 = m.begin();
+        a3.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "10".to_string(),
+            row_ranges: vec![(WalRowId::new(0, 0), 1)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&[Some("after-compact")]),
+            )],
+        }]);
+        let post_compact_ts = m.commit(a3).await.unwrap();
+        (compact_ts, recreated_ts, post_compact_ts)
+    };
+    let m = TxnManager::open(
+        dir.path().join("wal.log"),
+        Arc::new(RocksMetaStore::open(dir.path().join("kv2")).unwrap()) as Arc<dyn MetaStore>,
+    )
+    .await
+    .unwrap();
+    // Simulate a legacy CLEANUP: merged seg 4 is on disk, seg 0 is absent,
+    // and neither `drop|seg|` nor `retired|seg|` exists (`dropped_segments` empty).
+    let mut floors = std::collections::HashMap::new();
+    floors.insert(
+        "default_db.t".to_string(),
+        TableBlockFloor {
+            segments: [(4, compact_ts)].into_iter().collect(),
+            blocks: [(
+                (4, 0),
+                BlockFloor {
+                    row_count: 1,
+                    create_ts: compact_ts,
+                    delete_ts: 0,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            dropped_segments: Default::default(),
+            default_floor: 0,
+        },
+    );
+    let mut appends = Vec::new();
+    let mut deletes = Vec::new();
+    m.recover_into_segment_floors(compact_ts + 1, &floors, &mut appends, &mut deletes)
+        .await
+        .unwrap();
+    assert!(
+        deletes.is_empty(),
+        "delete against legacy-retired seg 0 must be suppressed: {deletes:?}"
+    );
+    assert_eq!(
+        appends.len(),
+        2,
+        "only recreated table and post-compact append replay"
+    );
+    assert_eq!(appends[0].table_id, 11);
+    assert_eq!(appends[0].commit_ts, recreated_ts);
+    assert_eq!(appends[1].table_id, 10);
+    assert_eq!(appends[1].commit_ts, post_compact_ts);
+}
+
+#[tokio::test]
+async fn rename_retries_against_in_flight_append_bottom_even_after_wal_append() {
+    let dir = tempdir().unwrap();
+    let m = manager(dir.path()).await;
+
+    // Append commits its WAL record (`last_appended` advances), but its bottom
+    // half has not called `finish_bottom` yet.
+    let mut append = m.begin();
+    append.set_op(TxnOp::Append {
+        table: "default_db.t".into(),
+    });
+    append.put(row("default_db.t", 1), b"v1".to_vec());
+    let append_ts = m.commit_deferred(append).await.unwrap();
+
+    // `RenameTable` begins *after* `append` wrote WAL (`last_appended_commit_ts >= append_ts`),
+    // while `append`'s bottom half is still in flight. It must get a retryable conflict.
+    let mut rename1 = m.begin();
+    rename1.set_op(TxnOp::RenameTable {
+        db: "default_db".into(),
+        old: "default_db.t".into(),
+        new: "default_db.t2".into(),
+    });
+    rename1.put(b"cat:rename".to_vec(), b"1".to_vec());
+    let err = m.commit(rename1).await.unwrap_err();
+    assert!(
+        matches!(err, common::Error::TxnConflict(_)),
+        "expected retryable conflict while append bottom half is in flight, got {err:?}"
+    );
+
+    // Once `append` finishes its bottom half, `RenameTable` succeeds cleanly.
+    m.finish_bottom(append_ts);
+    let mut rename2 = m.begin();
+    rename2.set_op(TxnOp::RenameTable {
+        db: "default_db".into(),
+        old: "default_db.t".into(),
+        new: "default_db.t2".into(),
+    });
+    rename2.put(b"cat:rename".to_vec(), b"1".to_vec());
+    m.commit(rename2).await.unwrap();
+}
+
+#[tokio::test]
 async fn checkpoint_ts_skips_already_applied_records() {
     let dir = tempdir().unwrap();
     {

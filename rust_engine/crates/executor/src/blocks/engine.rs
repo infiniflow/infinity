@@ -3953,6 +3953,7 @@ impl Engine {
                 if let Some(entry) = self.tables.lock().unwrap().get_mut(&tkey) {
                     entry.block_index = None;
                 }
+                self.drop_block_maps(meta.id);
             }
         }
         Ok(())

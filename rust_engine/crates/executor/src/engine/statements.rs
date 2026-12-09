@@ -1884,8 +1884,8 @@ impl Engine {
     /// gates:
     /// - `compact_segments`: `compact_lock` → `batch_gate` → `bottom_gate` →
     ///   `WriteTurn` → `commit_lock`.
-    /// - `RENAME TABLE`: `compact_lock` → `batch_gate` (dropped) → `ddl_lock`
-    ///   → `WriteTurn` → `commit_lock`.
+    /// - `RENAME TABLE`: `compact_lock(old, new)` (canonical order) →
+    ///   `batch_gate(old, new)` (canonical order) → `ddl_lock` → `WriteTurn` → `commit_lock`.
     ///
     /// Writers (`INSERT`, `COPY`, `DELETE`, `UPDATE`) and other DDL never take
     /// `compact_lock`, so holding it across `begin_after_history` cannot block
@@ -3525,21 +3525,47 @@ impl Engine {
         // hands the batch back for the WAL and the commit), so the cache has to
         // be dropped again here: a reader between the two would otherwise
         // repopulate it with the pre-commit schema.
-        let committed = self.txn.commit_at(txn, commit_ts).await;
-        if let Some(tbl) = invalidate_table_name.as_deref() {
-            if index_only {
-                self.storage.catalog.invalidate_table_indexes(tbl);
+        let invalidate = || {
+            if let Some(tbl) = invalidate_table_name.as_deref() {
+                if index_only {
+                    self.storage.catalog.invalidate_table_indexes(tbl);
+                } else {
+                    self.storage.catalog.invalidate_table(tbl);
+                }
             } else {
-                self.storage.catalog.invalidate_table(tbl);
+                self.storage.catalog.invalidate_tables();
             }
-        } else {
-            self.storage.catalog.invalidate_tables();
-        }
-        committed?;
-        // Still under `ddl_guard` (a `DropDatabase` never releases it early):
-        // the post-commit work runs while no other DDL can interleave.
-        if let Some(after) = after_commit {
-            after(&out);
+        };
+        let committed_ts = match Box::pin(self.txn.commit_at_deferred_no_sync_with_applied(
+            txn,
+            commit_ts,
+            async |_| Ok(()),
+            || {},
+            || {
+                // Runs synchronously under `commit_lock` and the commit turn
+                // (and still under `ddl_guard` for non-early-release ops like
+                // `RenameTable` and `DropDatabase`), right after `apply_split`
+                // and before any later writer can enter `commit_deferred_locked`
+                // or reserve row IDs under the renamed table.
+                invalidate();
+                if let Some(after) = after_commit {
+                    after(&out);
+                }
+            },
+        ))
+        .await
+        {
+            Ok(ts) => ts,
+            Err(err) => {
+                invalidate();
+                return Err(err);
+            }
+        };
+        let visible = BottomGuard::new(&self.txn, committed_ts);
+        let sync_err = self.txn.flush_after_commit(committed_ts).await.err();
+        drop(visible);
+        if let Some(err) = sync_err {
+            return Err(err);
         }
         // The catalog records this DDL wrote are made durable by the commit
         // (`apply_split` flushes the store the moment it takes a batch without
@@ -6958,7 +6984,9 @@ impl Engine {
                 Some(n) => n,
                 None => {
                     drop(tables);
-                    self.row_count(table).unwrap_or(0)
+                    crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+                        self.row_count(table).unwrap_or(0)
+                    })
                 }
             }
         };
@@ -7049,46 +7077,59 @@ impl Engine {
                         // - stay in the tail, where the search scores them
                         // exactly. Only those rows are decoded: reading every
                         // row to find them re-rendered the whole tensor column.
-                        if let Some(all) = self.tensor_row_ids(table, ci) {
-                            let set: std::collections::HashSet<usize> = all
-                                .into_iter()
-                                .filter(|seq| !known.contains(seq))
-                                .map(|seq| seq as usize)
-                                .collect();
-                            if !set.is_empty() {
-                                for (seq, cells) in self
-                                    .read_blocks_candidates_values(table, &[ci], &set)
-                                    .await?
-                                    .1
-                                {
-                                    let Some(cell) = cells.get(ci) else {
-                                        continue;
-                                    };
-                                    let text = match cell {
-                                        Value::Str(s) => s.clone(),
-                                        other => other.to_slt_string(),
-                                    };
-                                    if let Some(doc) = parse_multivector_doc(&text, dims) {
-                                        index.insert(seq as u64, doc);
+                        //
+                        // Run at `u64::MAX` (matching `reserved`, `pending_rows_of`,
+                        // and `fetch_rows_with_ids_projected_all`): `entry.mv` is a
+                        // shared engine-wide cache whose search results are filtered
+                        // against the reader's `read_ts`, so building it under a
+                        // caller's older `READ_TS` would omit newer published rows
+                        // while marking `scanned_rows = reserved`.
+                        Box::pin(crate::engine::state::with_read_ts_override_async(
+                            u64::MAX,
+                            async {
+                                if let Some(all) = self.tensor_row_ids(table, ci) {
+                                    let set: std::collections::HashSet<usize> = all
+                                        .into_iter()
+                                        .filter(|seq| !known.contains(seq))
+                                        .map(|seq| seq as usize)
+                                        .collect();
+                                    if !set.is_empty() {
+                                        for (seq, cells) in self
+                                            .read_blocks_candidates_values(table, &[ci], &set)
+                                            .await?
+                                            .1
+                                        {
+                                            let Some(cell) = cells.get(ci) else {
+                                                continue;
+                                            };
+                                            let text = match cell {
+                                                Value::Str(s) => s.clone(),
+                                                other => other.to_slt_string(),
+                                            };
+                                            if let Some(doc) = parse_multivector_doc(&text, dims) {
+                                                index.insert(seq as u64, doc);
+                                            }
+                                        }
+                                        for (seq, values) in self.pending_rows_of(table) {
+                                            if !set.contains(&seq) {
+                                                continue;
+                                            }
+                                            let Some(Value::Str(text)) = values.get(ci) else {
+                                                continue;
+                                            };
+                                            if let Some(doc) = parse_multivector_doc(text, dims) {
+                                                index.insert(seq as u64, doc);
+                                            }
+                                        }
                                     }
                                 }
-                                for (seq, values) in self.pending_rows_of(table) {
-                                    if !set.contains(&seq) {
-                                        continue;
-                                    }
-                                    let Some(Value::Str(text)) = values.get(ci) else {
-                                        continue;
-                                    };
-                                    if let Some(doc) = parse_multivector_doc(text, dims) {
-                                        index.insert(seq as u64, doc);
-                                    }
-                                }
-                            }
-                        }
+                                Ok::<(), Error>(())
+                            },
+                        ))
+                        .await?;
                         // Rows written since the last dump live in the registered
-                        // index's tail; they are buffered here too, or replacing
-                        // the registration without this dropped them from every
-                        // answer.
+                        // index's tail; copy them *before* taking `self.tables`
+                        // to preserve the `index -> tables` lock order.
                         if let Some(previous) = cached.as_ref() {
                             let rows = previous.read().map(|p| p.tail_rows()).unwrap_or_default();
                             for (seq, doc) in rows {
@@ -7122,7 +7163,11 @@ impl Engine {
                         if docs == reserved as usize && self.deleted_set(table).is_empty() {
                             (0..docs as u64).collect()
                         } else {
-                            self.multivector_row_ids(table, ci, dims).await?
+                            crate::engine::state::with_read_ts_override_async(
+                                u64::MAX,
+                                self.multivector_row_ids(table, ci, dims),
+                            )
+                            .await?
                         };
                     // A mirror that covers a **prefix** of the rows is usable: the
                     // next dump appends the rows past the ones already mirrored, so
@@ -7176,7 +7221,11 @@ impl Engine {
                         // `insert` finds no memory index and keeps them in the tail,
                         // where the search scores them exactly.
                         if docs < seqs.len() {
-                            for (seq, cells) in self.fetch_rows_with_ids_projected_all(table, ci)? {
+                            let rows =
+                                crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+                                    self.fetch_rows_with_ids_projected_all(table, ci)
+                                })?;
+                            for (seq, cells) in rows {
                                 if seq < docs {
                                     continue;
                                 }
@@ -7194,8 +7243,8 @@ impl Engine {
                             index.scanned_rows = reserved;
                         }
                         // Rows written since the last dump live in the registered
-                        // index's tail; they are buffered here too, or replacing the
-                        // registration without this dropped them from every answer.
+                        // index's tail; copy them *before* taking `self.tables`
+                        // to preserve the `index -> tables` lock order.
                         if let Some(previous) = cached.as_ref() {
                             let rows = previous.read().map(|p| p.tail_rows()).unwrap_or_default();
                             for (seq, doc) in rows {
@@ -7252,7 +7301,10 @@ impl Engine {
             self.mv_emvb_config(table, &index_name),
         );
         let mut scanned = 0usize;
-        for (seq, cells) in self.fetch_rows_with_ids_projected_all(table, ci)? {
+        let all_rows = crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+            self.fetch_rows_with_ids_projected_all(table, ci)
+        })?;
+        for (seq, cells) in all_rows {
             scanned += 1;
             let text = match cells.get(ci) {
                 Some(Value::Str(s)) => s.clone(),
@@ -7288,7 +7340,12 @@ impl Engine {
         // the fast path compares the chunk's document count with the rows it can
         // read and falls back to a rebuild when they disagree.
         if record.index_type.eq_ignore_ascii_case("PLAID") {
-            let _ = self.write_plaid_index(table, &index_name).await;
+            let dump_read_ts = self.txn.current_ts();
+            let _ = Box::pin(crate::engine::state::with_read_ts_override_async(
+                dump_read_ts,
+                Box::pin(self.write_plaid_index(table, &index_name)),
+            ))
+            .await;
         }
         Ok(shared)
     }
@@ -8132,7 +8189,9 @@ impl Engine {
                 Some(n) => n,
                 None => {
                     drop(tables);
-                    self.row_count(table).unwrap_or(0)
+                    crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+                        self.row_count(table).unwrap_or(0)
+                    })
                 }
             }
         };
@@ -8288,7 +8347,10 @@ impl Engine {
             return Ok(shared);
         }
         let mut scanned = 0usize;
-        for (seq, cells) in self.fetch_rows_with_ids_projected_all(table, ci)? {
+        let all_rows = crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+            self.fetch_rows_with_ids_projected_all(table, ci)
+        })?;
+        for (seq, cells) in all_rows {
             scanned += 1;
             // A NULL sparse cell has no postings; only stored values are indexed.
             let Some(Value::Str(text)) = cells.get(ci) else {

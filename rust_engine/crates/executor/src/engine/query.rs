@@ -1764,113 +1764,98 @@ impl Engine {
         let Statement::RenameTable { table, new_name } = stmt else {
             unreachable!("stmt_rename_table is only called for RenameTable");
         };
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-        if self.storage.catalog.get_table_by_name(new_name)?.is_some() {
-            return Err(Error::Invalid(format!("table '{new_name}' already exists")));
-        }
-        let _ = meta;
         // `RenameTable` moves the catalog only: the row ids and the
         // segment ids stay the same (the reference's
         // `cleanup_and_rename_table` asserts the pre-rename segment id),
         // and so does the block directory, which is keyed by table id.
-        // The block directory is keyed by table id, which a rename
-        // keeps, so the files are already the renamed table's.
         // Move the per-table entry (allocator, registries) to the new
-        // name; the row ids it describes did not change.
-        // Under the table's compaction lock and batch gate: a
-        // compaction holds `compact_lock` from before it claims its
-        // merged segment until it commits or lets the claim go, and it
-        // lets the claim go by the name it began with. An entry moved
-        // under it took the claim along, and the renamed table kept an
-        // empty segment nobody released. Holding `_compact` through
-        // `ddl_commit_typed` also keeps a compaction of `table` from
-        // starting between the entry move and the catalog rename.
+        // name under `ddl_lock` at the catalog-commit boundary, while
+        // holding the source table's compaction lock and batch gate:
+        // - Holding `_compact` and `_batch` keeps any compaction or insert
+        //   of `table` from racing the entry move or releasing a segment
+        //   claim under the old name.
+        // - Moving `TableEntry` inside `ddl_commit_typed_then`'s
+        //   `after_commit` (under `ddl_lock`, synchronously after
+        //   `apply_split` and before `flush_after_commit`) prevents both
+        //   concurrent `RENAME A TO t` / `RENAME B TO t` entry overwrites
+        //   and post-commit rollback on fsync failure or cancellation.
         let old_tkey = self.table_key(table);
         let new_tkey = self.table_key(new_name);
-        let compact_lock = self.compact_lock(table);
-        let _compact = compact_lock.lock().await;
-        let gate = self.batch_gate(table);
-        // Keep `_batch` held through `ddl_commit_typed` so no concurrent
-        // `INSERT` sees `old_tkey` missing while the rename is in flight, and
-        // restore `old_tkey` if the commit fails or is cancelled.
-        let _batch = gate.lock().await;
-        struct RenameEntryGuard<'a> {
-            tables: &'a std::sync::Mutex<
-                std::collections::HashMap<String, crate::engine::state::TableEntry>,
-            >,
-            old_key: String,
-            new_key: String,
-            armed: bool,
-        }
-        impl Drop for RenameEntryGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    let mut tables = self.tables.lock().unwrap();
-                    if let Some(entry) = tables.remove(&self.new_key) {
-                        tables.entry(self.old_key.clone()).or_insert(entry);
-                    }
-                }
-            }
-        }
-        let moved = {
-            let mut tables = self.tables.lock().unwrap();
-            if let Some(entry) = tables.remove(&old_tkey) {
-                tables.insert(new_tkey.clone(), entry);
-                true
-            } else {
-                false
-            }
+        // Acquire `compact_lock` and `batch_gate` for both `table` and `new_name`
+        // in canonical `table_key` order so concurrent `RENAME A TO B` /
+        // `RENAME B TO A` cannot deadlock and no concurrent `INSERT INTO new_name`
+        // can race `after_commit` between `apply_split` and `build_index_of`.
+        let (first_tbl, second_tbl) = if old_tkey == new_tkey {
+            (table, None)
+        } else if old_tkey < new_tkey {
+            (table, Some(new_name))
+        } else {
+            (new_name, Some(table))
         };
-        let mut rename_guard = RenameEntryGuard {
-            tables: &self.tables,
-            old_key: old_tkey,
-            new_key: new_tkey,
-            armed: moved,
+        let compact_first = self.compact_lock(first_tbl);
+        let _compact_first = compact_first.lock().await;
+        let compact_second = second_tbl.map(|t| self.compact_lock(t));
+        let _compact_second = match &compact_second {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
         };
-        // move the secondary-index declarations; the old table entry
-        // (whose registries refer to the old row ids) is dropped and
-        // rebuilt from the renamed rows below.
-        // The indexes to rebuild after the rename, each under its own
-        // catalog id: the registries are keyed by id, so the columns
-        // come from the catalog list.
-        let pairs: Vec<(String, u64)> = self
-            .storage
-            .catalog
-            .indexes_of_table(table)?
-            .into_iter()
-            .filter(|i| is_secondary_kind(&i.index_type))
-            .map(|i| (i.column, i.id))
-            .collect();
-        let rename_cmd = self.rename_table_command(table, new_name)?;
-        self.ddl_commit_typed(
+        let gate_first = self.batch_gate(first_tbl);
+        let _batch_first = gate_first.lock().await;
+        let gate_second = second_tbl.map(|t| self.batch_gate(t));
+        let _batch_second = match &gate_second {
+            Some(lock) => Some(lock.lock().await),
+            None => None,
+        };
+        let rename_cmd: std::sync::Mutex<Option<storage::WalCmd>> = std::sync::Mutex::new(None);
+        self.ddl_commit_typed_then(
             TxnOp::RenameTable {
                 db: split_table_name(table).0,
                 old: table.to_string(),
                 new: new_name.to_string(),
             },
             || {
+                if self.storage.catalog.get_table_by_name(table)?.is_none() {
+                    return Err(Error::NotFound(format!("table '{table}'")));
+                }
+                if self.storage.catalog.get_table_by_name(new_name)?.is_some() {
+                    return Err(Error::Invalid(format!("table '{new_name}' already exists")));
+                }
+                let pairs: Vec<(String, u64)> = self
+                    .storage
+                    .catalog
+                    .indexes_of_table(table)?
+                    .into_iter()
+                    .filter(|i| is_secondary_kind(&i.index_type))
+                    .map(|i| (i.column, i.id))
+                    .collect();
+                *rename_cmd.lock().unwrap() = self.rename_table_command(table, new_name)?;
                 // The reference's rename writes the new name's record
                 // and the old name's marker only: an index record is
                 // keyed by the **table id**, which a rename keeps, so it
                 // needs neither a drop nor a re-create (doing that
                 // stamped it with a new ts and made the catalog differ).
                 self.storage.catalog.rename_table(table, new_name)?;
-                for (column, id) in &pairs {
-                    let _ = self.build_index_of(new_name, column, *id);
-                }
-                Ok(())
+                Ok(pairs)
             },
-            |_| rename_cmd,
+            |_| rename_cmd.lock().unwrap().take(),
+            |pairs| {
+                if old_tkey != new_tkey {
+                    let mut tables = self.tables.lock().unwrap();
+                    if let Some(entry) = tables.remove(&old_tkey) {
+                        tables.insert(new_tkey.clone(), entry);
+                    }
+                }
+                if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(new_name) {
+                    self.register_table_ids(&meta);
+                }
+                crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+                    for (column, id) in pairs {
+                        let _ = self.build_index_of(new_name, column, *id);
+                    }
+                });
+            },
         )
         .await?;
-        rename_guard.armed = false;
-        if let Some(meta) = self.storage.catalog.get_table_by_name(new_name)? {
-            self.register_table_ids(&meta);
-        }
         Ok(QueryResult::values(vec![], Vec::new()))
     }
 

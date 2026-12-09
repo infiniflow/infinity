@@ -241,6 +241,12 @@ impl Engine {
         let result = self.copy_from_inner(table, path, opts).await;
         if result.is_ok() {
             self.settle_import_extent(table, &before);
+            // `copy_from_inner` has dropped `batch_gate` and `staging_imports`.
+            // Wait for already-synced commits (including this import) to become
+            // visible, then run sparse/PLAID capacity dumps so `write_plaid_index`
+            // sees the imported rows without holding `batch_gate`.
+            self.txn.wait_visible(self.txn.wal_appended_ts()).await;
+            Box::pin(self.dump_sparse_and_multivector_over_capacity(table)).await;
         }
         result
     }
@@ -574,7 +580,6 @@ impl Engine {
             // statement opened.
             let (_ts, post_err) = self
                 .commit_import_chunk(table, t, &segments, &staged_rows, &batches_all, || {
-                    self.note_live_rows(table, staged as isize);
                     staging.committed();
                 })
                 .await?;
@@ -822,9 +827,6 @@ impl Engine {
         let t_commit = t2.elapsed();
         let t3 = std::time::Instant::now();
         let _visible = BottomGuard::new(&self.txn, ts);
-        // The published live-row count, as `INSERT` reports it: the cache
-        // freshness and index coverage gates compare against it.
-        self.note_live_rows(table, total_rows as isize);
         // The published rows and the block they land in are one step: a
         // checkpoint that ran between them would compute the block's bitmap
         // coverage from a journal that already had these rows but wrote the
@@ -842,6 +844,10 @@ impl Engine {
             for (base, chunk) in &extents {
                 self.publish_rows(table, *base, chunk)?;
             }
+            // The published live-row count, as `INSERT` reports it: update only
+            // after `publish_rows` so concurrent index loaders never set
+            // `scanned_rows` past the rows present in `pending_rows`.
+            self.note_live_rows(table, total_rows as isize);
             if append_record != usize::MAX {
                 self.settle_append_at(table, append_record, ts);
             }
@@ -1178,7 +1184,6 @@ impl Engine {
             let no_staged_text = StagedRows::new();
             let (_ts, post_err) = self
                 .commit_import_chunk(table, t, &segments, &no_staged_text, &batches_all, || {
-                    self.note_live_rows(table, staged as isize);
                     staging.committed();
                 })
                 .await?;

@@ -208,13 +208,25 @@ async fn wait_for(e: &Engine, what: &str, reached: impl Fn(&Engine) -> bool) {
 /// leaves on disk.
 fn crash_copy(from: &std::path::Path, to: &std::path::Path) {
     std::fs::create_dir_all(to).unwrap();
-    for entry in std::fs::read_dir(from).unwrap() {
+    let entries = match std::fs::read_dir(from) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => panic!("crash_copy read_dir {from:?}: {err}"),
+    };
+    for entry in entries {
         let entry = entry.unwrap();
         let target = to.join(entry.file_name());
-        if entry.file_type().unwrap().is_dir() {
+        let file_type = match entry.file_type() {
+            Ok(ft) => ft,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => panic!("crash_copy file_type {:?}: {err}", entry.path()),
+        };
+        if file_type.is_dir() {
             crash_copy(&entry.path(), &target);
-        } else {
-            std::fs::copy(entry.path(), &target).unwrap();
+        } else if let Err(err) = std::fs::copy(entry.path(), &target) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                panic!("crash_copy {:?} -> {:?}: {err}", entry.path(), target);
+            }
         }
     }
 }
@@ -3779,4 +3791,456 @@ async fn block_cursor_refreshes_on_slot_past_cached_extent() {
         assert!(cursor2.row(65).unwrap().is_none());
     })
     .await;
+}
+
+/// Upgrade regression: older engines removed `drop|seg|` on `CLEANUP` without
+/// writing `retired|seg|`. Reopening a directory whose checkpoint covers the
+/// compaction and whose retained WAL still carries the original `Append` and
+/// `Compact` records must recover retirement evidence from `Compact` instead of
+/// replaying the retired segment alongside the merged segment.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_cleanup_without_retired_marker_does_not_replay_compacted_segment() {
+    const TABLE: &str = "legacy_cleanup_upgrade";
+    let dir = tempdir().unwrap();
+    {
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(&format!("CREATE TABLE {TABLE} (id INT, body VARCHAR);"))
+            .await
+            .unwrap();
+        // Put id=100 in seg 0, then create three more sealed segments so
+        // `COMPACT` merges segments 0..=3 into segment 4.
+        e.execute(&format!("INSERT INTO {TABLE} VALUES (100, 's0');"))
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        for (i, seg) in [(200, 1u32), (300, 2u32), (400, 3u32)] {
+            let csv = dir.path().join(format!("seg_{seg}.csv"));
+            std::fs::write(&csv, format!("{i},s{seg}\n")).unwrap();
+            e.execute(&format!(
+                "COPY {TABLE} FROM '{}' WITH (DELIMITER ',');",
+                csv.display()
+            ))
+            .await
+            .unwrap();
+        }
+        e.compact_all_segments(TABLE).await.unwrap();
+        assert_eq!(
+            visible_per_segment(&e, TABLE).await,
+            vec![(4, 4)],
+            "compaction must merge segments 0..=3 into segment 4"
+        );
+        e.flush().await.unwrap();
+    }
+    // Reopen before `CLEANUP` so `mirrored_ts` resets to 0 and `CLEANUP`
+    // retains the sealed WAL segments containing both the original `Append`
+    // (seg 0) and `Compact` (deprecating seg 0 -> merged seg 4), matching the
+    // real upgrade scenario (`restart -> CLEANUP + checkpoint`).
+    {
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.cleanup().await.unwrap();
+        e.flush().await.unwrap();
+
+        // Simulate the older binary's `CLEANUP`: remove both `drop|seg|` and
+        // `retired|seg|` markers from the catalog KV store while leaving the
+        // merged segment on disk and the retained WAL intact.
+        let store = e.storage.catalog.store();
+        for prefix in ["drop|seg|", "retired|seg|"] {
+            for (k, _) in store.scan_prefix(prefix.as_bytes()).unwrap() {
+                store.delete(&k).unwrap();
+            }
+        }
+        store.flush().unwrap();
+        let meta = e
+            .storage
+            .catalog
+            .get_table_by_name(&e.qualified_table(TABLE))
+            .unwrap()
+            .unwrap();
+        let db_id = e.database_id_of(&e.qualified_table(TABLE)).to_string();
+        assert!(e
+            .storage
+            .catalog
+            .dropped_segments(&db_id, &meta.id.to_string())
+            .unwrap()
+            .is_empty());
+        assert!(e
+            .retired_segments(&db_id, &meta.id.to_string())
+            .unwrap()
+            .is_empty());
+    }
+
+    // Prove the retained WAL genuinely still holds both `Append` on seg 0 and
+    // `Compact` deprecating seg 0 — otherwise reopening could pass trivially.
+    let wal_dir = dir.path().join("wal");
+    let mut saw_seg0_append = false;
+    let mut saw_seg0_compact = false;
+    for entry in std::fs::read_dir(&wal_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.starts_with("wal.log"))
+        {
+            continue;
+        }
+        let mut iter = storage::wal::wal_entry::WalEntryIterator::make(&path, false)
+            .await
+            .unwrap();
+        while iter.has_next() {
+            let Some(we) = iter.next() else {
+                break;
+            };
+            for cmd in &we.cmds {
+                match cmd {
+                    storage::WalCmd::Append {
+                        table_name,
+                        row_ranges,
+                        ..
+                    } if table_name == TABLE
+                        && row_ranges.iter().any(|(r, _)| r.segment_id == 0) =>
+                    {
+                        saw_seg0_append = true;
+                    }
+                    storage::WalCmd::Compact {
+                        table_name,
+                        deprecated_segment_ids,
+                        ..
+                    } if table_name == TABLE && deprecated_segment_ids.contains(&0) => {
+                        saw_seg0_compact = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    assert!(
+        saw_seg0_append && saw_seg0_compact,
+        "retained WAL must contain both seg 0 Append ({saw_seg0_append}) and Compact ({saw_seg0_compact})"
+    );
+
+    let reopened = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        visible_per_segment(&reopened, TABLE).await,
+        vec![(4, 4)],
+        "only merged seg 4 must be visible after reopening legacy CLEANUP state"
+    );
+    let count = reopened
+        .execute(&format!("SELECT COUNT(*) FROM {TABLE};"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| matches!(r, QueryResult::Rows { .. }))
+        .map(|r| r.rows_text()[0][0].clone())
+        .unwrap();
+    assert_eq!(
+        count, "4",
+        "retired seg 0 must not replay beside merged seg 4"
+    );
+    let id100_count = reopened
+        .execute(&format!("SELECT COUNT(*) FROM {TABLE} WHERE id = 100;"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| matches!(r, QueryResult::Rows { .. }))
+        .map(|r| r.rows_text()[0][0].clone())
+        .unwrap();
+    assert_eq!(
+        id100_count, "1",
+        "id=100 must appear once (only in the merged segment)"
+    );
+}
+
+/// Cancelling `RENAME TABLE` after `apply_split` has applied the catalog rename
+/// but while `flush_after_commit` is still awaiting WAL fsync must keep the
+/// moved `TableEntry` (and its buffered rows) under the new table name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_table_cancelled_during_wal_fsync_keeps_buffered_rows() {
+    let dir = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.txn.set_wal_flush(txn::WalFlush::FlushAtOnce);
+    e.execute("CREATE TABLE ren_src (id INT, body VARCHAR);")
+        .await
+        .unwrap();
+    // Buffered rows only (no flush), so they live solely in `TableEntry::pending_rows`.
+    e.execute("INSERT INTO ren_src VALUES (1, 'a'), (2, 'b'), (3, 'c');")
+        .await
+        .unwrap();
+
+    // Pause WAL fsync so `RENAME TABLE` commits its catalog batch via
+    // `apply_split` and then suspends inside `flush_after_commit`.
+    let pause = e.txn.pause_wal_sync_for_test();
+    let e_task = Arc::clone(&e);
+    let rename_task = tokio::spawn(async move {
+        e_task
+            .execute("ALTER TABLE ren_src RENAME TO ren_dst;")
+            .await
+    });
+
+    // Wait until the catalog already resolves `ren_dst` (meaning `apply_split`
+    // ran while `flush_after_commit` is blocked by `pause`).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    loop {
+        if e.storage
+            .catalog
+            .get_table_by_name("default_db.ren_dst")
+            .unwrap()
+            .is_some()
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for rename catalog commit"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    assert!(
+        !rename_task.is_finished(),
+        "rename must still be suspended awaiting WAL fsync"
+    );
+
+    // Cancel the future in the post-apply_split / pre-fsync window, then release sync.
+    rename_task.abort();
+    let _ = rename_task.await;
+    drop(pause);
+
+    // All three buffered rows must remain readable under `ren_dst`.
+    let count = e
+        .execute("SELECT COUNT(*) FROM ren_dst;")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| matches!(r, QueryResult::Rows { .. }))
+        .map(|r| r.rows_text()[0][0].clone())
+        .unwrap();
+    assert_eq!(
+        count, "3",
+        "buffered rows must not vanish after fsync cancellation"
+    );
+    assert!(e
+        .storage
+        .catalog
+        .get_table_by_name("default_db.ren_src")
+        .unwrap()
+        .is_none());
+}
+
+/// Concurrent `RENAME A TO target` and `RENAME B TO target` must serialize
+/// under `ddl_lock`: exactly one succeeds, and the loser must not overwrite or
+/// remove the winner's moved `TableEntry`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn concurrent_renames_to_same_target_do_not_overwrite_buffered_entry() {
+    let dir = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.execute("CREATE TABLE ren_a (id INT);").await.unwrap();
+    e.execute("CREATE TABLE ren_b (id INT);").await.unwrap();
+    e.execute("INSERT INTO ren_a VALUES (1), (2), (3);")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO ren_b VALUES (10), (20);")
+        .await
+        .unwrap();
+
+    let (r_a, r_b) = tokio::join!(
+        e.execute("ALTER TABLE ren_a RENAME TO ren_target;"),
+        e.execute("ALTER TABLE ren_b RENAME TO ren_target;"),
+    );
+    assert!(
+        r_a.is_ok() ^ r_b.is_ok(),
+        "exactly one concurrent rename must succeed: r_a={r_a:?}, r_b={r_b:?}"
+    );
+    let (expected_target, survivor, expected_survivor) = if r_a.is_ok() {
+        ("3", "ren_b", "2")
+    } else {
+        ("2", "ren_a", "3")
+    };
+    let target_count = e
+        .execute("SELECT COUNT(*) FROM ren_target;")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| matches!(r, QueryResult::Rows { .. }))
+        .map(|r| r.rows_text()[0][0].clone())
+        .unwrap();
+    assert_eq!(target_count, expected_target);
+    let survivor_count = e
+        .execute(&format!("SELECT COUNT(*) FROM {survivor};"))
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| matches!(r, QueryResult::Rows { .. }))
+        .map(|r| r.rows_text()[0][0].clone())
+        .unwrap();
+    assert_eq!(survivor_count, expected_survivor);
+}
+
+/// Reloading the shared PLAID index cache (`multivector_index_by_id`) under a
+/// caller's older `READ_TS` after a capacity dump invalidated `entry.mv` must
+/// still index newer published rows rather than caching a partial index with
+/// `scanned_rows = live_rows`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plaid_reload_under_older_read_ts_preserves_newer_published_batch() {
+    const TABLE: &str = "plaid_stale_read_ts";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.set_memindex_capacity(48);
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (id INT, tb TENSOR(FLOAT, 4));"
+    ))
+    .await
+    .unwrap();
+    e.execute(&format!(
+        "CREATE INDEX idx_plaid ON {TABLE} (tb) USING PLAID WITH (nbits = 2);"
+    ))
+    .await
+    .unwrap();
+
+    let make_vec = |id: usize| -> (f32, f32, f32, f32) {
+        let a = ((id % 17) as f32 + 1.0) / 17.0;
+        let b = (((id / 17) % 17) as f32 + 1.0) / 17.0;
+        let c = (((id * 3) % 19) as f32 + 1.0) / 19.0;
+        let d = (((id * 7) % 23) as f32 + 1.0) / 23.0;
+        let norm = (a * a + b * b + c * c + d * d).sqrt();
+        (a / norm, b / norm, c / norm, d / norm)
+    };
+    let make_insert = |start: usize, count: usize| {
+        let mut sql = format!("INSERT INTO {TABLE} VALUES ");
+        for k in 0..count {
+            if k > 0 {
+                sql.push(',');
+            }
+            let id = start + k;
+            let (a, b, c, d) = make_vec(id);
+            sql.push_str(&format!(
+                "({id}, [[{a:.4}, {b:.4}, {c:.4}, {d:.4}], [{d:.4}, {c:.4}, {b:.4}, {a:.4}]])"
+            ));
+        }
+        sql.push(';');
+        sql
+    };
+
+    // Batch 1 triggers the first PLAID dump (`chunk_0` covers rows 0..48).
+    e.execute(&make_insert(0, 48)).await.unwrap();
+    let stale_read_ts = e.txn.current_ts();
+
+    // Batch 2 commits above `stale_read_ts`. Invalidate `entry.mv` and reload
+    // the shared cache under `stale_read_ts` (the concurrent writer window).
+    e.execute(&make_insert(48, 48)).await.unwrap();
+    e.invalidate_multivector_index_for_test(TABLE, "idx_plaid");
+    let index_id = e
+        .storage
+        .catalog
+        .indexes_of_table(&e.qualified_table(TABLE))
+        .unwrap()
+        .into_iter()
+        .find(|im| im.name == "idx_plaid")
+        .unwrap()
+        .id;
+    let reloaded = crate::engine::state::with_read_ts_override_async(stale_read_ts, async {
+        e.multivector_index_by_id(TABLE, "tb", index_id, 4)
+            .await
+            .unwrap()
+    })
+    .await;
+    // Verify the cached index covers all 96 rows across chunks + tail (not just 0..48).
+    {
+        let guard = reloaded.read().unwrap();
+        let mut covered: std::collections::HashSet<u64> = guard
+            .plaid_chunks
+            .iter()
+            .flat_map(|c| c.row_ids.iter().copied())
+            .collect();
+        covered.extend(guard.tail.keys().copied());
+        assert_eq!(
+            covered.len(),
+            96,
+            "reloaded PLAID cache must cover all 96 rows (batch 1 + batch 2), got {}",
+            covered.len()
+        );
+    }
+
+    // A self-query for row 60 (from batch 2) must find row 60 in the cached index.
+    let (a, b, c, d) = make_vec(60);
+    let q = format!(
+        "SELECT id FROM {TABLE} SEARCH MATCH TENSOR (tb, [[{a:.4}, {b:.4}, {c:.4}, {d:.4}], [{d:.4}, {c:.4}, {b:.4}, {a:.4}]], 'float', 'maxsim', 'topn=50');"
+    );
+    let ids: Vec<String> = e
+        .execute(&q)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| matches!(r, QueryResult::Rows { .. }))
+        .map(|r| {
+            r.rows_text()
+                .into_iter()
+                .map(|row| row[0].clone())
+                .collect()
+        })
+        .unwrap();
+    assert!(
+        ids.iter().any(|v| v == "60"),
+        "row 60 from batch 2 must survive PLAID reload under older READ_TS; got {ids:?}"
+    );
+}
+
+/// Rebuilding secondary indexes inside `stmt_rename_table::after_commit` must
+/// not inherit the caller's pre-lock `READ_TS`: rows committed while `RENAME`
+/// waited on locks must still be indexed under the renamed table.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rename_table_under_older_read_ts_keeps_secondary_index_for_newer_rows() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE ren_sec_old (id INT, k INT);")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX idx_k ON ren_sec_old (k);")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO ren_sec_old VALUES (1, 100);")
+        .await
+        .unwrap();
+    let stale_read_ts = e.txn.current_ts();
+    // Commit a newer row above `stale_read_ts`, then rename under `stale_read_ts`
+    // (the exact state when an INSERT or COMPACT committed while RENAME waited).
+    e.execute("INSERT INTO ren_sec_old VALUES (2, 200);")
+        .await
+        .unwrap();
+    crate::engine::state::with_read_ts_override_async(stale_read_ts, async {
+        e.execute("ALTER TABLE ren_sec_old RENAME TO ren_sec_new;")
+            .await
+            .unwrap();
+    })
+    .await;
+
+    let rows = e
+        .execute("SELECT id FROM ren_sec_new WHERE k = 200;")
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| matches!(r, QueryResult::Rows { .. }))
+        .map(|r| r.rows_text())
+        .unwrap();
+    assert_eq!(
+        rows,
+        vec![vec!["2".to_string()]],
+        "secondary index on renamed table must include rows committed after caller's initial READ_TS"
+    );
 }

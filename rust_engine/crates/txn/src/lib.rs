@@ -802,12 +802,31 @@ impl TxnManager {
     /// - `other_kv > last_kv`: the batch appeared after this transaction began -
     ///   conflict.
     fn matrix_conflict(&self, txn: &Txn, commit_ts: TxnTimeStamp) -> Option<(Conflict, String)> {
+        let needs_bottom_done = matches!(
+            txn.op,
+            TxnOp::RenameTable { .. } | TxnOp::AddColumn { .. } | TxnOp::DropColumn { .. }
+        );
+        // Snapshot in-flight bottom halves *before* locking `candidates` (no
+        // nested locks): a DML whose WAL entry was appended before this DDL
+        // began (`*ts <= last_appended_commit_ts`) is still NOT finished
+        // history while its `BottomGuard` is armed (`done == false`), because
+        // its bottom half will still write under the old table name or schema.
+        let in_flight_bottom: Vec<TxnTimeStamp> = if needs_bottom_done {
+            self.bottom_txns
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(&ts, &done)| (!done && ts != commit_ts).then_some(ts))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let candidates = self.candidates.lock().unwrap();
         for (ts, candidate) in candidates.iter() {
             if candidate.txn_id == txn.id {
                 continue;
             }
-            if *ts <= txn.last_appended_commit_ts {
+            if *ts <= txn.last_appended_commit_ts && in_flight_bottom.binary_search(ts).is_err() {
                 // Its WAL record was appended before this transaction began, so
                 // it is committed history rather than a concurrent writer.
                 //
@@ -1239,7 +1258,30 @@ impl TxnManager {
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
         R: FnOnce(),
     {
-        self.commit_deferred_locked(txn, commit_ts, before_wal, on_rollback)
+        self.commit_deferred_locked(txn, commit_ts, before_wal, on_rollback, || {})
+            .await
+    }
+
+    /// [`Self::commit_at_deferred_no_sync_or_rollback`] with an `on_applied`
+    /// hook that runs synchronously **under `commit_lock` and the commit turn**,
+    /// immediately after `apply_split` succeeds and before any later writer can
+    /// enter `commit_deferred_locked` (e.g. to move in-memory table registries
+    /// atomically with a catalog rename before `INSERT INTO new_name` can
+    /// reserve row IDs).
+    pub async fn commit_at_deferred_no_sync_with_applied<F, R, A>(
+        &self,
+        txn: Txn,
+        commit_ts: TxnTimeStamp,
+        before_wal: F,
+        on_rollback: R,
+        on_applied: A,
+    ) -> Result<TxnTimeStamp>
+    where
+        F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: FnOnce(),
+        A: FnOnce(),
+    {
+        self.commit_deferred_locked(txn, commit_ts, before_wal, on_rollback, on_applied)
             .await
     }
 
@@ -1261,7 +1303,7 @@ impl TxnManager {
         R: FnOnce(),
     {
         let ts = self
-            .commit_deferred_locked(txn, commit_ts, before_wal, on_rollback)
+            .commit_deferred_locked(txn, commit_ts, before_wal, on_rollback, || {})
             .await?;
         // Ownership of the bottom passes to the caller when this returns: every
         // caller arms its own guard before its next await.
@@ -1277,16 +1319,18 @@ impl TxnManager {
 
     /// The commit proper: ordered by commit ts, holding `commit_lock` and the
     /// turn until the entry is written and the catalog batch applied.
-    async fn commit_deferred_locked<F, R>(
+    async fn commit_deferred_locked<F, R, A>(
         &self,
         mut txn: Txn,
         commit_ts: TxnTimeStamp,
         before_wal: F,
         on_rollback: R,
+        on_applied: A,
     ) -> Result<TxnTimeStamp>
     where
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
         R: FnOnce(),
+        A: FnOnce(),
     {
         // `GetWriteCommitTS` -> `wait_conflict_ck_`: only the smallest commit ts
         // may write its entry, so the log (and everything the entry decides:
@@ -1419,6 +1463,7 @@ impl TxnManager {
         // sees a commit that is still being applied.
         self.total_committed.fetch_add(1, Ordering::Relaxed);
         self.finish_candidate(commit_ts, true);
+        on_applied();
         committed.store(true, Ordering::SeqCst);
         Ok(commit_ts)
     }
@@ -1672,6 +1717,26 @@ impl TxnManager {
             .values()
             .all(|f| f.segments.is_empty() && f.blocks.is_empty() && f.dropped_segments.is_empty());
         let mut applied = 0;
+        let appends_start = appends.len();
+        let deletes_start = deletes.len();
+        let mut append_keys: Vec<(String, String)> = Vec::new();
+        let mut delete_keys: Vec<(String, String)> = Vec::new();
+        // Upgrade compatibility: older engines removed `drop|seg|` on `CLEANUP`
+        // without persisting `retired|seg|`. Recover retirement evidence from
+        // retained, checkpoint-covered `Compact` WAL commands keyed by
+        // `(db_id, table_id)` and cap suppression at the compaction's commit ts
+        // so rows from retired segments are never replayed on top of the merged
+        // segment while unrelated or newer tables sharing the name are untouched.
+        let mut compact_retired: std::collections::HashMap<
+            (String, String),
+            std::collections::HashMap<u32, TxnTimeStamp>,
+        > = std::collections::HashMap::new();
+        // Fallback keyed by qualified table name, used only when a legacy
+        // `Append`/`Delete` WAL record lacks `table_id`.
+        let mut compact_retired_by_name: std::collections::HashMap<
+            String,
+            std::collections::HashMap<u32, TxnTimeStamp>,
+        > = std::collections::HashMap::new();
         // A sealed segment's name carries the timestamp it was sealed at, and
         // every record inside it is at or below that, so a segment both floors
         // already cover can be skipped **without being read**: the loop below
@@ -1727,6 +1792,7 @@ impl TxnManager {
                 for cmd in &entry.cmds {
                     match cmd {
                         WalCmd::Append {
+                            db_id,
                             db_name,
                             table_name,
                             table_id,
@@ -1767,6 +1833,7 @@ impl TxnManager {
                                         })
                                         .collect();
                                 if !rows.is_empty() {
+                                    append_keys.push((db_id.clone(), table_id.clone()));
                                     appends.push(ReplayedAppend {
                                         table,
                                         table_id: table_id.parse().unwrap_or(u64::MAX),
@@ -1777,6 +1844,7 @@ impl TxnManager {
                             }
                         }
                         WalCmd::Delete {
+                            db_id,
                             db_name,
                             table_name,
                             table_id,
@@ -1802,12 +1870,42 @@ impl TxnManager {
                                 .map(|id| id.to_u64())
                                 .collect();
                             if !filtered.is_empty() {
+                                delete_keys.push((db_id.clone(), table_id.clone()));
                                 deletes.push(ReplayedDelete {
                                     table,
                                     table_id: table_id.parse().unwrap_or(u64::MAX),
                                     commit_ts: entry.commit_ts,
                                     row_ids: filtered,
                                 });
+                            }
+                        }
+                        WalCmd::Compact {
+                            db_id,
+                            db_name,
+                            table_name,
+                            table_id,
+                            deprecated_segment_ids,
+                            ..
+                        } => {
+                            if entry.commit_ts <= checkpoint_ts {
+                                if !table_id.is_empty() {
+                                    let segs = compact_retired
+                                        .entry((db_id.clone(), table_id.clone()))
+                                        .or_default();
+                                    for &seg_id in deprecated_segment_ids {
+                                        segs.entry(seg_id)
+                                            .and_modify(|ts| *ts = (*ts).max(entry.commit_ts))
+                                            .or_insert(entry.commit_ts);
+                                    }
+                                }
+                                let table = join_table(db_name, table_name);
+                                let by_name = compact_retired_by_name.entry(table).or_default();
+                                for &seg_id in deprecated_segment_ids {
+                                    by_name
+                                        .entry(seg_id)
+                                        .and_modify(|ts| *ts = (*ts).max(entry.commit_ts))
+                                        .or_insert(entry.commit_ts);
+                                }
                             }
                         }
                         WalCmd::KvBatch {
@@ -1850,6 +1948,58 @@ impl TxnManager {
                     .fetch_max(entry.commit_ts, Ordering::SeqCst);
                 applied += 1;
             }
+        }
+        if !compact_retired.is_empty() || !compact_retired_by_name.is_empty() {
+            let mut key_iter = append_keys.into_iter();
+            let mut idx = 0usize;
+            appends.retain_mut(|append| {
+                let keep = if idx < appends_start {
+                    true
+                } else {
+                    let key = key_iter.next().unwrap_or_default();
+                    let segs = if !key.1.is_empty() {
+                        compact_retired.get(&key)
+                    } else {
+                        compact_retired_by_name.get(&append.table)
+                    };
+                    if let Some(segs) = segs {
+                        append.rows.retain(|(seq, _)| {
+                            let seg = (*seq >> 32) as u32;
+                            !segs
+                                .get(&seg)
+                                .is_some_and(|&compact_ts| append.commit_ts <= compact_ts)
+                        });
+                    }
+                    !append.rows.is_empty()
+                };
+                idx += 1;
+                keep
+            });
+            let mut key_iter = delete_keys.into_iter();
+            let mut idx = 0usize;
+            deletes.retain_mut(|delete| {
+                let keep = if idx < deletes_start {
+                    true
+                } else {
+                    let key = key_iter.next().unwrap_or_default();
+                    let segs = if !key.1.is_empty() {
+                        compact_retired.get(&key)
+                    } else {
+                        compact_retired_by_name.get(&delete.table)
+                    };
+                    if let Some(segs) = segs {
+                        delete.row_ids.retain(|seq| {
+                            let seg = (*seq >> 32) as u32;
+                            !segs
+                                .get(&seg)
+                                .is_some_and(|&compact_ts| delete.commit_ts <= compact_ts)
+                        });
+                    }
+                    !delete.row_ids.is_empty()
+                };
+                idx += 1;
+                keep
+            });
         }
         Ok(applied)
     }
@@ -2299,6 +2449,20 @@ impl TxnManager {
                 return Ok(());
             }
         }
+    }
+
+    /// Holds the WAL group-commit sync leader slot so a test can observe or
+    /// cancel a statement suspended inside [`Self::flush_after_commit`].
+    #[cfg(debug_assertions)]
+    pub fn pause_wal_sync_for_test(&self) -> WalSyncPauseGuard<'_> {
+        while self
+            .sync_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            std::thread::yield_now();
+        }
+        WalSyncPauseGuard(self)
     }
 
     /// Highest commit timestamp the checkpoint has put into an SST.
@@ -3047,6 +3211,17 @@ async fn read_all_segments(wal_path: &std::path::Path) -> Result<Vec<WalEntry>> 
         out.extend(WalManager::read_all(&path).await?);
     }
     Ok(out)
+}
+
+#[cfg(debug_assertions)]
+pub struct WalSyncPauseGuard<'a>(&'a TxnManager);
+
+#[cfg(debug_assertions)]
+impl Drop for WalSyncPauseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.sync_in_flight.store(false, Ordering::Release);
+        self.0.sync_notify.notify_waiters();
+    }
 }
 
 #[cfg(test)]

@@ -432,6 +432,18 @@ fn rule(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
             TxnOp::DropTable { .. } if this.same_table(previous) => Some(NoRetry),
             TxnOp::DropDatabase { db } if this.in_db(db) => Some(NoRetry),
             TxnOp::Snapshot { table: Some(t), .. } if t == old || t == new => Some(Retry),
+            // A DML committed under `old` may still be running its bottom half
+            // (writing into `tables[old]`) when `RenameTable` takes `batch_gate`.
+            // Retry so the in-flight bottom half finishes before `RenameTable`
+            // moves `TableEntry` from `old` to `new`.
+            TxnOp::Append { table: a }
+            | TxnOp::Import { table: a }
+            | TxnOp::Delete { table: a, .. }
+            | TxnOp::Update { table: a, .. }
+                if same_table_or_bare(a, old) =>
+            {
+                Some(Retry)
+            }
             _ => None,
         },
         // `new_txn_impl.cpp:3215-3243`.
@@ -473,8 +485,10 @@ fn rule(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
         // append's bottom is done and the buffer matches the schema it is about
         // to publish. `Retry`, not `NoRetry`: the statement itself is legal.
         TxnOp::AddColumn { table: t } | TxnOp::DropColumn { table: t, .. } => match previous {
-            TxnOp::Append { table: a } | TxnOp::Import { table: a }
-                if a == t || a == bare_name(t) =>
+            TxnOp::Append { table: a }
+            | TxnOp::Import { table: a }
+            | TxnOp::Update { table: a, .. }
+                if same_table_or_bare(a, t) =>
             {
                 Some(Retry)
             }
@@ -490,6 +504,10 @@ fn rule(this: &TxnOp, previous: &TxnOp) -> Option<Conflict> {
 /// different transactions are recognised as the same table.
 fn bare_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
+}
+
+fn same_table_or_bare(a: &str, b: &str) -> bool {
+    a == b || (!a.contains('.') && a == bare_name(b)) || (!b.contains('.') && b == bare_name(a))
 }
 
 fn conflict_between_drop(this: &TxnOp, previous: &TxnOp) -> bool {
@@ -1136,6 +1154,26 @@ mod tests {
         assert_eq!(
             conflict_between(&rename, &snapshot("s", Some("db.t"))),
             Some(Conflict::Retry)
+        );
+        // An in-flight DML on `old` forces `RenameTable` to retry so the DML's
+        // bottom half finishes before `TableEntry` moves to `new`.
+        assert_eq!(
+            conflict_between(
+                &rename,
+                &TxnOp::Append {
+                    table: "db.t".into()
+                }
+            ),
+            Some(Conflict::Retry)
+        );
+        assert_eq!(
+            conflict_between(
+                &rename,
+                &TxnOp::Append {
+                    table: "other_db.t".into()
+                }
+            ),
+            None
         );
         assert_eq!(
             conflict_between(&rename, &snapshot("s", Some("t2"))),

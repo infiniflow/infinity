@@ -6904,10 +6904,18 @@ thread_local! {
     /// into this thread-local before running the job (the same shape as
     /// `POOL_SESSION`), and [`read_ts`] prefers the task-local when one is set.
     static POOL_READ_TS: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+    /// Synchronous override for non-async spans running inside an async
+    /// statement (e.g. rebuilding shared secondary/multi-vector caches at
+    /// `u64::MAX` inside a synchronous callback without inheriting the caller's
+    /// pre-lock `READ_TS`).
+    static READ_TS_SYNC: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
 /// The timestamp the current statement reads at (`u64::MAX` outside one).
 pub(crate) fn read_ts() -> u64 {
+    if let Some(ts) = READ_TS_SYNC.with(|cell| cell.get()) {
+        return ts;
+    }
     // A span that has to see rows its own statement just wrote (the import's
     // in-transaction `PopulateIndex`, whose builders scan the table) sets this.
     // The async form is checked first: an import's population spawns
@@ -6920,6 +6928,19 @@ pub(crate) fn read_ts() -> u64 {
         Ok(ts) => ts,
         Err(_) => POOL_READ_TS.with(|cell| cell.get()),
     }
+}
+
+/// Overrides [`read_ts`] for the duration of a synchronous closure `f`.
+pub(crate) fn with_read_ts_override_sync<T>(ts: u64, f: impl FnOnce() -> T) -> T {
+    struct Reset(Option<u64>);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            READ_TS_SYNC.with(|c| c.set(self.0));
+        }
+    }
+    let previous = READ_TS_SYNC.with(|c| c.replace(Some(ts)));
+    let _restore = Reset(previous);
+    f()
 }
 
 tokio::task_local! {
