@@ -843,7 +843,110 @@ pub(crate) struct AppendView {
     /// this process. Checked before the cumulative `totals`/`bases` fallback so
     /// concurrent `COPY` (staging a lower segment id) and `INSERT` (allocating
     /// a higher segment id) never misalign each other's timestamps.
-    pub(crate) by_segment: std::collections::BTreeMap<u32, Vec<(u32, u32, u64)>>,
+    ///
+    /// Shared with the table entry: a view is taken per bounded read, and the
+    /// ranges only change on a write (`Arc::make_mut`).
+    pub(crate) by_segment: SegAppends,
+    /// The segments a compaction wrote, with the commit ts of the row each of
+    /// their ranges was moved from (see [`MovedSegment`]).
+    pub(crate) moved: MovedSegments,
+}
+
+/// `segment -> [(start_off, end_off, commit_ts)]`, shared copy-on-write.
+pub(crate) type SegAppends = std::sync::Arc<std::collections::BTreeMap<u32, Vec<(u32, u32, u64)>>>;
+
+/// `merged segment -> MovedSegment`, shared copy-on-write.
+pub(crate) type MovedSegments = std::sync::Arc<std::collections::BTreeMap<u32, MovedSegment>>;
+
+/// A segment a compaction wrote, as a reader below that compaction sees it.
+///
+/// The merged rows are copies of source rows, created at `compact_ts`. A
+/// statement that started before the compaction published still reads the
+/// source segments, but the full-text caches are moved onto the merged ids in
+/// place (`reindex_compacted_text`), so its hits name merged rows. Hiding them
+/// for being newer than the snapshot answered a `topn` query with nothing;
+/// showing all of them would leak rows committed after the snapshot. Each
+/// merged range therefore keeps the commit ts of the append its source rows
+/// came from, and a fetch below `compact_ts` sees exactly the rows the reader
+/// saw in the sources.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MovedSegment {
+    pub(crate) compact_ts: u64,
+    /// `(start_off, end_off, origin_ts)` over the merged segment's offsets;
+    /// `origin_ts == 0` is a source row with no recorded ts (older than this
+    /// process), which every reader sees.
+    pub(crate) runs: Vec<(u32, u32, u64)>,
+}
+
+impl MovedSegment {
+    /// The origin ts of merged offset `offset`, `None` past the merged rows.
+    pub(crate) fn origin(&self, offset: u32) -> Option<u64> {
+        let idx = self.runs.partition_point(|&(_, end, _)| end <= offset);
+        self.runs
+            .get(idx)
+            .filter(|&&(start, _, _)| offset >= start)
+            .map(|&(_, _, ts)| ts)
+    }
+}
+
+/// [`AppendView::covers`] over borrowed parts, so a caller holding the table
+/// lock can answer one row without building a view.
+pub(crate) fn append_covers(
+    by_segment: &std::collections::BTreeMap<u32, Vec<(u32, u32, u64)>>,
+    bases: impl Iterator<Item = (u32, u64)>,
+    totals: &[u64],
+    stamp_at: impl Fn(usize) -> u64,
+    seq: usize,
+    read_ts: u64,
+) -> bool {
+    let segment = (seq >> 32) as u32;
+    let offset = seq & 0xffff_ffff;
+    if let Some(runs) = by_segment.get(&segment) {
+        let off = offset as u32;
+        let idx = runs.partition_point(|&(_, end, _)| end <= off);
+        if let Some(&(start, _end, stamp)) = runs.get(idx) {
+            if off >= start {
+                return stamp == 0 || stamp <= read_ts;
+            }
+            // `off < start` means the row predates the first in-process
+            // append recorded for this segment (e.g. reopened blocks).
+            return true;
+        }
+        return false;
+    }
+    let mut bases = bases.peekable();
+    let ordinal = if bases.peek().is_some() {
+        let mut seen = 0usize;
+        let mut found = None;
+        for (id, rows) in bases {
+            if id == segment {
+                if offset < rows as usize {
+                    found = Some(seen + offset);
+                }
+                break;
+            }
+            seen += rows as usize;
+        }
+        let Some(ordinal) = found else {
+            return false;
+        };
+        ordinal
+    } else if totals.is_empty() {
+        return false;
+    } else {
+        seq
+    };
+    if totals.is_empty() {
+        return true;
+    }
+    let index = totals.partition_point(|total| (*total as usize) <= ordinal);
+    if index >= totals.len() {
+        return false;
+    }
+    match stamp_at(index) {
+        0 => true,
+        stamp => stamp <= read_ts,
+    }
 }
 
 impl AppendView {
@@ -855,55 +958,36 @@ impl AppendView {
     /// counts as committed, because hiding rows whose append ts was never
     /// recorded would lose them on every reopen.
     pub(crate) fn covers(&self, seq: usize, read_ts: u64) -> bool {
-        let segment = (seq >> 32) as u32;
-        let offset = seq & 0xffff_ffff;
-        if let Some(runs) = self.by_segment.get(&segment) {
-            let off = offset as u32;
-            let idx = runs.partition_point(|&(_, end, _)| end <= off);
-            if let Some(&(start, _end, stamp)) = runs.get(idx) {
-                if off >= start {
-                    return stamp == 0 || stamp <= read_ts;
-                }
-                // `off < start` means the row predates the first in-process
-                // append recorded for this segment (e.g. reopened blocks).
-                return true;
-            }
-            return false;
+        append_covers(
+            &self.by_segment,
+            self.bases.iter().copied(),
+            &self.totals,
+            |i| self.stamps.get(i).copied().unwrap_or(0),
+            seq,
+            read_ts,
+        )
+    }
+
+    /// Visibility of a row a compaction moved, for a reader below that
+    /// compaction: `None` when `seq` is not in such a segment, so the
+    /// caller's ordinary rule applies.
+    pub(crate) fn moved_visible(&self, seq: usize, read_ts: u64) -> Option<bool> {
+        let moved = self.moved.get(&((seq >> 32) as u32))?;
+        if read_ts >= moved.compact_ts {
+            return None;
         }
-        let ordinal = if !self.bases.is_empty() {
-            let mut seen = 0usize;
-            let mut found = None;
-            for (id, rows) in &self.bases {
-                if *id == segment {
-                    if offset < *rows as usize {
-                        found = Some(seen + offset);
-                    }
-                    break;
-                }
-                seen += *rows as usize;
-            }
-            let Some(ordinal) = found else {
-                return false;
-            };
-            ordinal
-        } else if self.totals.is_empty() {
-            return false;
-        } else {
-            seq
-        };
-        if self.totals.is_empty() {
-            return true;
-        }
-        let index = self
-            .totals
-            .partition_point(|total| (*total as usize) <= ordinal);
-        if index >= self.totals.len() {
-            return false;
-        }
-        match self.stamps.get(index).copied().unwrap_or(0) {
-            0 => true,
-            stamp => stamp <= read_ts,
-        }
+        Some(
+            moved
+                .origin((seq & 0xffff_ffff) as u32)
+                .is_some_and(|ts| ts == 0 || ts <= read_ts),
+        )
+    }
+
+    /// [`Self::covers`] for a fetch by row id: a row a later compaction moved
+    /// counts as created when its source row was.
+    pub(crate) fn fetch_covers(&self, seq: usize, read_ts: u64) -> bool {
+        self.moved_visible(seq, read_ts)
+            .unwrap_or_else(|| self.covers(seq, read_ts))
     }
 }
 

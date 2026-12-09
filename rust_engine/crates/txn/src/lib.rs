@@ -492,6 +492,53 @@ impl Drop for CommitRelease<'_> {
     }
 }
 
+/// Runs a commit's undo unless disarmed after the WAL append succeeded.
+///
+/// Declared after `_commit` and `wal`, so if `before_wal` errors or is
+/// cancelled at any `.await`, the undo runs synchronously while `commit_lock`
+/// is still held. Once `before_wal` finishes, the WAL append runs synchronously
+/// with no `.await`, so cancellation cannot tear the append or skip rollback.
+struct PrepareUndo<R: FnOnce()> {
+    undo: Option<R>,
+}
+
+impl<R: FnOnce()> PrepareUndo<R> {
+    fn run(&mut self) {
+        if let Some(undo) = self.undo.take() {
+            undo();
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.undo = None;
+    }
+}
+
+impl<R: FnOnce()> Drop for PrepareUndo<R> {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
+/// Publishes a committed transaction whose caller never took over its bottom.
+///
+/// [`TxnManager::commit_at_deferred_or_rollback`] awaits the WAL sync after the
+/// commit; a caller dropped there never creates the guard that finishes its
+/// bottom, and the pending entry would hold the visibility clock forever.
+struct PendingBottom<'a> {
+    manager: &'a TxnManager,
+    ts: TxnTimeStamp,
+    armed: bool,
+}
+
+impl Drop for PendingBottom<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.manager.finish_bottom(self.ts);
+        }
+    }
+}
+
 impl TxnManager {
     /// Opens the manager, seeding counters from any existing WAL (recovery)
     /// and rebuilding the conflict state from it.
@@ -1173,6 +1220,29 @@ impl TxnManager {
         Ok(ts)
     }
 
+    /// Commits a deferred transaction without awaiting WAL fsync, invoking
+    /// `on_rollback` synchronously under `commit_lock` if `before_wal` or
+    /// `wal.append_sync` fails (or if cancelled before `append_sync`).
+    ///
+    /// Returns `Ok(ts)` with zero `.await` points after `append_sync` succeeds
+    /// so the caller can arm its `BottomGuard`, mark staging/claims committed,
+    /// run its in-memory bottom half, and then await [`Self::flush_after_commit`]
+    /// while still holding `BottomGuard`.
+    pub async fn commit_at_deferred_no_sync_or_rollback<F, R>(
+        &self,
+        txn: Txn,
+        commit_ts: TxnTimeStamp,
+        before_wal: F,
+        on_rollback: R,
+    ) -> Result<TxnTimeStamp>
+    where
+        F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: FnOnce(),
+    {
+        self.commit_deferred_locked(txn, commit_ts, before_wal, on_rollback)
+            .await
+    }
+
     /// Commits a deferred transaction, invoking `on_rollback` synchronously
     /// under `commit_lock` if `before_wal` or `wal.append` fails.
     ///
@@ -1193,7 +1263,15 @@ impl TxnManager {
         let ts = self
             .commit_deferred_locked(txn, commit_ts, before_wal, on_rollback)
             .await?;
+        // Ownership of the bottom passes to the caller when this returns: every
+        // caller arms its own guard before its next await.
+        let mut pending = PendingBottom {
+            manager: self,
+            ts,
+            armed: true,
+        };
         let sync_err = self.flush_after_commit(ts).await.err();
+        pending.armed = false;
         Ok((ts, sync_err))
     }
 
@@ -1247,8 +1325,19 @@ impl TxnManager {
                 });
             }
         }
+        // Acquire the WAL guard *before* `before_wal` mutates any state so
+        // there is no suspension point between `before_wal` and `append_sync`.
+        // Canonical lock order: `commit_lock -> wal.wal` (neither `before_wal`
+        // nor any holder of `wal.wal` acquires the other).
+        let mut wal = self.wal.wal.lock().await;
+        // Declared after `_release` and `wal`, so a cancelled or failed prepare
+        // undoes its work while it still holds `commit_lock`, before the turn
+        // is handed on.
+        let mut undo = PrepareUndo {
+            undo: Some(on_rollback),
+        };
         if let Err(err) = before_wal(&mut txn).await {
-            on_rollback();
+            undo.run();
             return Err(err);
         }
         let entry = WalEntry::new(
@@ -1263,17 +1352,22 @@ impl TxnManager {
         );
         // `WalManager::NewFlush` appends a batch of transactions and then fsyncs
         // once (`wal_handle_->Sync()`, #3534). The append happens here, under
-        // the commit-ts turn, so the log stays in commit order; the fsync runs
-        // in the caller, after the turn is released, so commits that arrive
-        // together share one `Sync()`.
-        if let Err(err) = self
-            .wal
-            .run(async move |wal| wal.append(&entry).await.map(|_| ()))
-            .await
-        {
-            on_rollback();
+        // the commit-ts turn, synchronously (page-cache write only, no fsync)
+        // so async cancellation cannot tear the WAL file or skip rollback; the
+        // fsync runs in the caller after the turn is released so concurrent
+        // commits share one `Sync()`.
+        let append_res = match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| wal.append_sync(&entry))
+            }
+            _ => wal.append_sync(&entry),
+        };
+        if let Err(err) = append_res {
+            undo.run();
             return Err(err);
         }
+        undo.disarm();
+        drop(wal);
         self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
         let mut writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = txn
             .writes
@@ -1558,10 +1652,12 @@ impl TxnManager {
     /// A compaction writes its merged segment directly at `compact_ts` while a
     /// concurrent `INSERT` into a higher segment may have committed earlier
     /// (`insert_ts < compact_ts`) and only reached the WAL before a crash.
-    /// Checking each command against its own segment's on-disk floor (defaulting
-    /// to `0` for segments not yet on disk, and skipping deprecated source
-    /// segments) replays that `INSERT` instead of skipping it behind the merged
-    /// segment's timestamp.
+    /// Checking each command against its own segment's on-disk floor replays
+    /// that `INSERT` instead of skipping it behind the merged segment's
+    /// timestamp. A segment with no block on disk takes the table's default
+    /// floor - its rows may live only in the WAL - unless the catalog has
+    /// evidence that a compaction retired it ([`TableBlockFloor::dropped_segments`],
+    /// which includes the retirement records `Cleanup` leaves behind).
     pub async fn recover_into_segment_floors(
         &self,
         checkpoint_ts: TxnTimeStamp,
@@ -1933,8 +2029,13 @@ impl TxnManager {
         // [`Self::write_checkpoint`]. Complete the timestamp even if the fsync
         // fails so waiters in `begin_after_history` never stall indefinitely.
         self.register_bottom(commit_ts);
+        let _pending = PendingBottom {
+            manager: self,
+            ts: commit_ts,
+            armed: true,
+        };
         let sync = self.sync_wal_grouped(commit_ts).await;
-        self.finish_bottom(commit_ts);
+        drop(_pending);
         sync?;
         Ok(())
     }
@@ -2079,7 +2180,7 @@ impl TxnManager {
     }
 
     /// The commit path's durability step, per `[wal] wal_flush`.
-    async fn flush_after_commit(&self, target_ts: TxnTimeStamp) -> Result<()> {
+    pub async fn flush_after_commit(&self, target_ts: TxnTimeStamp) -> Result<()> {
         match self.wal_flush() {
             // `flush_at_once`: the entry is on disk when the commit returns.
             WalFlush::FlushAtOnce => self.sync_wal_grouped(target_ts).await,
@@ -2510,7 +2611,9 @@ pub struct TableBlockFloor {
     pub segments: std::collections::HashMap<u32, TxnTimeStamp>,
     /// Per-block `(segment_id, block_id)` coverage read from on-disk `version` files.
     pub blocks: std::collections::HashMap<(u32, u16), BlockFloor>,
-    /// Segment ids already deprecated in the catalog (retired by compaction).
+    /// Segment ids a compaction retired: the catalog's `drop|seg|` markers and
+    /// the retirement records `Cleanup` keeps once it has removed a marker.
+    /// A command for one of them is never replayed.
     pub dropped_segments: std::collections::HashSet<u32>,
     /// Fallback scalar floor used when a caller has no per-segment breakdown
     /// (e.g. [`TxnManager::recover_into`] tests) or for empty-segment commands.
@@ -2529,13 +2632,16 @@ impl TableBlockFloor {
         }
     }
 
-    fn absent_segment_floor(&self, segment: u32) -> TxnTimeStamp {
-        self.segments
-            .iter()
-            .filter(|(&id, _)| id > segment)
-            .map(|(_, &ts)| ts)
-            .max()
-            .unwrap_or(self.default_floor)
+    /// The floor of a segment that has no block on disk and no retirement
+    /// record.
+    ///
+    /// Nothing on disk covers its rows, so every committed command above the
+    /// default floor is replayed: a WAL-only `INSERT` into a lower segment is
+    /// not covered by a higher (merged) segment's newer floor. A segment a
+    /// compaction retired never gets here - its retirement record survives
+    /// `Cleanup` and lands in `dropped_segments`.
+    fn absent_segment_floor(&self, _segment: u32) -> TxnTimeStamp {
+        self.default_floor
     }
 
     /// Whether a WAL row command at `commit_ts` touching `segment` still needs

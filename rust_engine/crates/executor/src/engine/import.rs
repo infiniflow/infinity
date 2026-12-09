@@ -777,23 +777,17 @@ impl Engine {
         let tkey = self.table_key(table);
         let rollback_state = std::sync::Mutex::new(None);
         let append_record = std::sync::Mutex::new(usize::MAX);
-        let (ts, sync_err) = self
+        let ts = self
             .txn
-            .commit_at_deferred_or_rollback(
+            .commit_at_deferred_no_sync_or_rollback(
                 t,
                 ts,
                 async |_txn| {
-                    let _ = self.ensure_journals(table);
+                    self.ensure_journals_loaded(table);
                     {
                         let tables = self.tables.lock().unwrap();
                         if let Some(entry) = tables.get(&tkey) {
-                            *rollback_state.lock().unwrap() = Some((
-                                entry.append_totals.clone(),
-                                entry.append_ts.clone(),
-                                entry.append_copy.clone(),
-                                entry.imports.clone(),
-                                entry.seg_appends.clone(),
-                            ));
+                            *rollback_state.lock().unwrap() = Some(entry.import_undo(&segments));
                         }
                     }
                     let rec = self.note_append(table, total_rows, true, None);
@@ -804,26 +798,21 @@ impl Engine {
                         self.note_import_ts(table, segment, ts);
                         if imported > 0 {
                             let mut tables = self.tables.lock().unwrap();
-                            tables
-                                .entry(tkey.clone())
-                                .or_default()
-                                .seg_appends
+                            let entry = tables.entry(tkey.clone()).or_default();
+                            std::sync::Arc::make_mut(&mut entry.seg_appends)
                                 .insert(segment, vec![(0, imported as u32, ts)]);
                         }
                     }
                     Ok(())
                 },
                 || {
-                    if let Some((totals, stamps, copy, imports, seg_appends)) =
-                        rollback_state.lock().unwrap().take()
-                    {
+                    // Only this statement's own record and segments: a whole-log
+                    // restore would also undo a concurrent statement's settle.
+                    if let Some(undo) = rollback_state.lock().unwrap().take() {
+                        let record = *append_record.lock().unwrap();
                         let mut tables = self.tables.lock().unwrap();
                         if let Some(entry) = tables.get_mut(&tkey) {
-                            entry.append_totals = totals;
-                            entry.append_ts = stamps;
-                            entry.append_copy = copy;
-                            entry.imports = imports;
-                            entry.seg_appends = seg_appends;
+                            entry.undo_import(undo, &[record]);
                         }
                     }
                 },
@@ -906,6 +895,7 @@ impl Engine {
         })
         .await?;
         drop(_turn);
+        let sync_err = self.txn.flush_after_commit(ts).await.err();
         drop(_visible);
         if let Some(err) = sync_err {
             return Err(err);
@@ -1661,7 +1651,9 @@ impl Engine {
         };
         for &seg in segments {
             entry.segments.remove(&seg);
-            entry.seg_appends.remove(&seg);
+            if entry.seg_appends.contains_key(&seg) {
+                std::sync::Arc::make_mut(&mut entry.seg_appends).remove(&seg);
+            }
             entry.staged_import_blocks.retain(|&(s, _), _| s != seg);
         }
         if let Some((cur_seg, cur_off, _)) = entry.row_counter {

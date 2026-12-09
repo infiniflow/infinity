@@ -3600,11 +3600,10 @@ impl Engine {
             return Ok(txn::TableBlockFloor::default());
         };
         let db_id = self.database_id_of(&table);
+        // Retirement evidence that survives `Cleanup`: a segment absent from
+        // disk is replayed unless it is in this set.
         let dropped_segments: std::collections::HashSet<u32> = self
-            .storage
-            .catalog
-            .dropped_segments(&db_id.to_string(), &meta.id.to_string())
-            .unwrap_or_default()
+            .retired_segments(&db_id.to_string(), &meta.id.to_string())?
             .into_iter()
             .collect();
         let root = self.blocks_root();
@@ -4031,9 +4030,7 @@ impl Engine {
             });
             let dropped = dropped_by_table.entry(table.clone()).or_insert_with(|| {
                 let db_id = self.database_id_of(&table);
-                self.storage
-                    .catalog
-                    .dropped_segments(&db_id.to_string(), &meta.id.to_string())
+                self.retired_segments(&db_id.to_string(), &meta.id.to_string())
                     .unwrap_or_default()
                     .into_iter()
                     .collect()
@@ -4139,9 +4136,7 @@ impl Engine {
             }
             let dropped = dropped_by_table.entry(table.clone()).or_insert_with(|| {
                 let db_id = self.database_id_of(&table);
-                self.storage
-                    .catalog
-                    .dropped_segments(&db_id.to_string(), &meta.id.to_string())
+                self.retired_segments(&db_id.to_string(), &meta.id.to_string())
                     .unwrap_or_default()
                     .into_iter()
                     .collect()
@@ -4666,9 +4661,7 @@ impl Engine {
         // `u64::MAX` (a checkpoint, an index rebuild, `Cleanup`) applies them all.
         let read_ts = crate::read_ts();
         let dropped: std::collections::HashSet<u32> = self
-            .storage
-            .catalog
-            .dropped_segments_with_ts(&db_id.to_string(), &meta.id.to_string())
+            .retired_segments_with_ts(&db_id.to_string(), &meta.id.to_string())
             .unwrap_or_default()
             .into_iter()
             .filter(|(_, ts)| *ts <= read_ts)
@@ -5923,7 +5916,7 @@ impl Engine {
         if read_ts == u64::MAX {
             return None;
         }
-        let _ = self.ensure_journals(table);
+        self.ensure_journals_loaded(table);
         let key = self.table_key(table);
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
@@ -5932,6 +5925,7 @@ impl Engine {
                 stamps: Vec::new(),
                 bases: Vec::new(),
                 by_segment: Default::default(),
+                moved: Default::default(),
             });
         };
         Some(entry.append_view_locked())
@@ -5993,7 +5987,7 @@ impl Engine {
     /// the same `self.tables` lock so concurrent appends cannot tear the view.
     pub(crate) fn pending_rows_at(&self, table: &str, read_ts: u64) -> Vec<(usize, Vec<Value>)> {
         if read_ts != u64::MAX {
-            let _ = self.ensure_journals(table);
+            self.ensure_journals_loaded(table);
         }
         let key = self.table_key(table);
         // A reader is positional against the table's **live** schema: that is
@@ -6028,10 +6022,22 @@ impl Engine {
         ids: &std::collections::HashSet<usize>,
         read_ts: u64,
     ) -> std::collections::HashMap<usize, Vec<Value>> {
-        if read_ts != u64::MAX {
-            let _ = self.ensure_journals(table);
+        if ids.is_empty() {
+            return Default::default();
         }
         let key = self.table_key(table);
+        if self
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .is_none_or(|entry| entry.pending_rows.is_empty())
+        {
+            return Default::default();
+        }
+        if read_ts != u64::MAX {
+            self.ensure_journals_loaded(table);
+        }
         let order = self.table_schema_ids(table).unwrap_or_default();
         let fill = self.fill_values(table, &order);
         let tables = self.tables.lock().unwrap();
@@ -6041,13 +6047,12 @@ impl Engine {
         if entry.pending_rows.is_empty() {
             return Default::default();
         }
-        let view = (read_ts != u64::MAX).then(|| entry.append_view_locked());
         ids.iter()
             .filter_map(|seq| {
-                if view.as_ref().is_some_and(|v| !v.covers(*seq, read_ts)) {
+                let k = entry.pending_rows.index_of(*seq)?;
+                if read_ts != u64::MAX && !entry.covers_locked(*seq, read_ts) {
                     return None;
                 }
-                let k = entry.pending_rows.index_of(*seq)?;
                 entry
                     .pending_rows
                     .row(k, &order, &fill)
@@ -6064,10 +6069,25 @@ impl Engine {
         seq: usize,
         read_ts: u64,
     ) -> Option<Vec<Value>> {
-        if read_ts != u64::MAX {
-            let _ = self.ensure_journals(table);
-        }
         let key = self.table_key(table);
+        {
+            let tables = self.tables.lock().unwrap();
+            let entry = tables.get(&key)?;
+            entry.pending_rows.index_of(seq)?;
+            if read_ts != u64::MAX && entry.journals_loaded() && !entry.covers_locked(seq, read_ts)
+            {
+                return None;
+            }
+        }
+        if read_ts != u64::MAX {
+            self.ensure_journals_loaded(table);
+            let tables = self.tables.lock().unwrap();
+            let entry = tables.get(&key)?;
+            entry.pending_rows.index_of(seq)?;
+            if !entry.covers_locked(seq, read_ts) {
+                return None;
+            }
+        }
         // The row is rendered in the **live** schema, which is what every reader
         // of this accessor encodes against: a column dropped since stays in the
         // buffer but must not take a slot, or the retired value lands in the
@@ -6092,7 +6112,8 @@ impl Engine {
             })
             .unwrap_or_default();
         self.tables.lock().unwrap().get(&key).and_then(|e| {
-            if read_ts != u64::MAX && !e.append_view_locked().covers(seq, read_ts) {
+            // Checked in place: a point read must not copy the journals.
+            if read_ts != u64::MAX && !e.covers_locked(seq, read_ts) {
                 return None;
             }
             e.buffered_row(seq, &order, &fill)
@@ -6154,7 +6175,7 @@ impl Engine {
         let read_ts = crate::read_ts();
         let dead = self.tombstone_set_at(&table, read_ts).unwrap_or_default();
         if read_ts != u64::MAX {
-            let _ = self.ensure_journals(&table);
+            self.ensure_journals_loaded(&table);
         }
         // The buffer is cloned cell by cell under its own lock: cloning the
         // whole row first (`pending_rows_of`) copied the columns this read does
@@ -6483,34 +6504,42 @@ impl Engine {
         // the membership set anyway hashed every id of every lookup (11% of a
         // 1000-row indexed range query).
         if read_ts != u64::MAX {
-            let _ = self.ensure_journals(&table);
+            self.ensure_journals_loaded(&table);
         }
-        let buffered: std::collections::HashMap<usize, Vec<Value>> = {
+        let (appends_view, buffered): (
+            Option<crate::blocks::AppendView>,
+            std::collections::HashMap<usize, Vec<Value>>,
+        ) = {
             let tables = self.tables.lock().unwrap();
             match tables.get(&self.table_key(&table)) {
-                Some(entry) if !entry.pending_rows.is_empty() => {
+                Some(entry) => {
                     let view = (read_ts != u64::MAX).then(|| entry.append_view_locked());
-                    let requested: std::collections::HashSet<usize> =
-                        rows.iter().map(|seq| *seq as usize).collect();
-                    (0..entry.pending_rows.len())
-                        .filter_map(|k| {
-                            let seq = entry.pending_rows.row_id(k);
-                            if !requested.contains(&seq)
-                                || view.as_ref().is_some_and(|v| !v.covers(seq, read_ts))
-                            {
-                                return None;
-                            }
-                            Some((
-                                seq,
-                                entry
-                                    .pending_rows
-                                    .row_or_null(k, &meta.ids)
-                                    .unwrap_or_default(),
-                            ))
-                        })
-                        .collect()
+                    let buffered = if entry.pending_rows.is_empty() {
+                        Default::default()
+                    } else {
+                        let requested: std::collections::HashSet<usize> =
+                            rows.iter().map(|seq| *seq as usize).collect();
+                        (0..entry.pending_rows.len())
+                            .filter_map(|k| {
+                                let seq = entry.pending_rows.row_id(k);
+                                if !requested.contains(&seq)
+                                    || view.as_ref().is_some_and(|v| !v.fetch_covers(seq, read_ts))
+                                {
+                                    return None;
+                                }
+                                Some((
+                                    seq,
+                                    entry
+                                        .pending_rows
+                                        .row_or_null(k, &meta.ids)
+                                        .unwrap_or_default(),
+                                ))
+                            })
+                            .collect()
+                    };
+                    (view, buffered)
                 }
-                _ => Default::default(),
+                None => (None, Default::default()),
             }
         };
         let blocks = self.visible_block_ids(&table);
@@ -6563,8 +6592,24 @@ impl Engine {
                         .iter()
                         .copied()
                         .filter(|slot| {
-                            *slot < row_count
-                                && Self::slot_visible(version, *slot, created_at, read_ts)
+                            if *slot >= row_count {
+                                return false;
+                            }
+                            let seq = ((segment_id as usize) << 32)
+                                | (block_index as usize * DEFAULT_BLOCK_CAPACITY + *slot);
+                            match appends_view
+                                .as_ref()
+                                .and_then(|v| v.moved_visible(seq, read_ts))
+                            {
+                                Some(moved) => {
+                                    moved
+                                        && match version.deleted.stamp(*slot) {
+                                            0 => true,
+                                            deleted => deleted > read_ts,
+                                        }
+                                }
+                                None => Self::slot_visible(version, *slot, created_at, read_ts),
+                            }
                         })
                         .collect();
                     let mut cols: Vec<ColumnData> = wanted
@@ -6611,25 +6656,28 @@ impl Engine {
             };
             for k in at..end {
                 let s = rows[order[k]] as usize;
-                let is_dead = dead.contains(s as u64);
+                if dead.contains(s as u64) {
+                    continue;
+                }
                 let run_index = visible_run[k - at];
+                let from_block = match (&decoded, run_index) {
+                    (Some((cols, _)), Some(ri)) => Some((cols, ri)),
+                    _ => None,
+                };
+                let from_buf = if from_block.is_none() {
+                    buffered.get(&s)
+                } else {
+                    None
+                };
+                if from_block.is_none() && from_buf.is_none() {
+                    continue;
+                }
                 count += 1;
                 for (o, pos) in wanted.iter().enumerate() {
-                    let cell = if is_dead {
-                        None
-                    } else if let (Some((cols, _)), Some(ri)) = (&decoded, run_index) {
+                    let cell = if let Some((cols, ri)) = from_block {
                         Some(cols[o].value_at(ri))
                     } else {
-                        // Either the block does not hold this slot at all (the
-                        // row was written after the last checkpoint, so its
-                        // slot is past the block's `row_count`), or the version
-                        // hides it. The append buffer decides: a buffered row
-                        // is the row, and only a genuinely absent one is NULL.
-                        // Checking the buffer only when `decoded` was `None`
-                        // made a row inserted after a checkpoint read as NULL
-                        // through an indexed lookup, because the block for its
-                        // slot existed but did not cover it yet.
-                        buffered.get(&s).and_then(|v| v.get(*pos).cloned())
+                        from_buf.and_then(|v| v.get(*pos).cloned())
                     };
                     match cell {
                         Some(v) => data[o].push_value(&v),
@@ -6871,6 +6919,12 @@ impl Engine {
             None => self.pending_rows_at(&table, read_ts).into_iter().collect(),
         };
         if blocks.is_empty() && buffered.is_empty() {
+            // Rows exist but none is visible at `read_ts` (or none of the wanted
+            // ids): an empty snapshot of a table that has storage, not a table
+            // with no storage at all.
+            if self.buffered_row_count(&table) > 0 {
+                return Ok((meta.columns.clone(), Vec::new()));
+            }
             return Err(Error::NotFound(format!("no blocks for table '{table}'")));
         }
         // Resolve the conditions once against the schema; a column the record

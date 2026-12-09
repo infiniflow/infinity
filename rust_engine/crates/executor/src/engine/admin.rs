@@ -918,6 +918,24 @@ impl Engine {
                 }
             }
         }
+        // The commit ts each moved row was appended at, run-length encoded over
+        // the merged offsets: a statement still reading below this compaction
+        // is handed merged ids by the full-text caches and must see exactly
+        // the rows it saw in the sources (`MovedSegment`).
+        let moved_runs: Vec<(u32, u32, u64)> = {
+            let tables = self.tables.lock().unwrap();
+            let mut runs: Vec<(u32, u32, u64)> = Vec::new();
+            if let Some(entry) = tables.get(&self.table_key(table)) {
+                for (i, (seq, _)) in rows.iter().enumerate() {
+                    let origin = entry.origin_ts(*seq);
+                    match runs.last_mut() {
+                        Some((_, end, ts)) if *ts == origin && *end == i as u32 => *end += 1,
+                        _ => runs.push((i as u32, i as u32 + 1, origin)),
+                    }
+                }
+            }
+            runs
+        };
         // The new segment starts at its own row-id base (`segment_id << 32`).
         let base = (next_seg as usize) << 32;
         // `CompactTxnStore::ToWalEntry`: one `CompactV2` command carrying the
@@ -956,9 +974,9 @@ impl Engine {
         // `commit_lock`, so it can neither `.await` nor take the gate.
         let tkey = self.table_key(table);
         let rollback_state = std::sync::Mutex::new(None);
-        let (_compact_ts, sync_err) = self
+        let _compact_ts = self
             .txn
-            .commit_at_deferred_or_rollback(
+            .commit_at_deferred_no_sync_or_rollback(
                 t,
                 compact_ts,
                 async |_txn| {
@@ -970,8 +988,8 @@ impl Engine {
                     ];
                     let saved_id_logs: Vec<(Vec<u8>, Option<Vec<u8>>)> = id_log_keys
                         .iter()
-                        .map(|k| (k.clone(), store.get(k).ok().flatten()))
-                        .collect();
+                        .map(|k| Ok((k.clone(), store.get(k)?)))
+                        .collect::<Result<_>>()?;
                     let mut saved_catalog: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
                     let db_id = self.database_id_of(table);
                     let meta_id = self.storage.catalog.get_table_by_name(table)?.map(|m| m.id);
@@ -982,10 +1000,10 @@ impl Engine {
                             "unsealed_segment_id",
                         )
                         .into_bytes();
-                        saved_catalog.push((
-                            unsealed_key.clone(),
-                            store.get(&unsealed_key).ok().flatten(),
-                        ));
+                        // A failed read must stop the prepare before it mutates
+                        // anything: `None` here would make the rollback delete a
+                        // key that exists.
+                        saved_catalog.push((unsealed_key.clone(), store.get(&unsealed_key)?));
                         if !source_ids.is_empty() {
                             let index_ids: Vec<u64> = self
                                 .storage
@@ -1008,15 +1026,13 @@ impl Engine {
                                             &idx_id.to_string(),
                                             seg,
                                         );
-                                    if let Ok(Some(v)) = store.get(pair.as_bytes()) {
+                                    if let Some(v) = store.get(pair.as_bytes())? {
                                         saved_catalog.push((pair.as_bytes().to_vec(), Some(v)));
                                     }
-                                    if let Ok(tags) =
-                                        store.scan_prefix(format!("{pair}|").as_bytes())
+                                    for (k, v) in
+                                        store.scan_prefix(format!("{pair}|").as_bytes())?
                                     {
-                                        for (k, v) in tags {
-                                            saved_catalog.push((k, Some(v)));
-                                        }
+                                        saved_catalog.push((k, Some(v)));
                                     }
                                 }
                             }
@@ -1041,6 +1057,7 @@ impl Engine {
                             entry.imports.clone(),
                             entry.pending_rows.clone(),
                             entry.pending_bytes,
+                            std::sync::Arc::clone(&entry.moved_segments),
                         );
                         // A writer that allocated after the claim opened a segment
                         // past the merged one and owns the counter now; moving it back
@@ -1056,12 +1073,16 @@ impl Engine {
                         // metas are garbage collected with the old row keys, while the
                         // segments this compaction did not pick keep theirs.
                         entry.segments.retain(|id, _| !sources.contains(id));
-                        entry.seg_appends.retain(|id, _| !sources.contains(id));
+                        let seg_appends = std::sync::Arc::make_mut(&mut entry.seg_appends);
+                        seg_appends.retain(|id, _| !sources.contains(id));
+                        let moved = std::sync::Arc::make_mut(&mut entry.moved_segments);
+                        moved.retain(|id, _| !sources.contains(id));
                         if rows.is_empty() {
                             // Nothing to merge: the claimed segment stays empty and is
                             // not listed, as no compaction ever wrote it.
                             entry.segments.remove(&next_seg);
-                            entry.seg_appends.remove(&next_seg);
+                            seg_appends.remove(&next_seg);
+                            moved.remove(&next_seg);
                         } else {
                             entry.segments.insert(
                                 next_seg,
@@ -1070,9 +1091,14 @@ impl Engine {
                                     rows: rows.len() as u32,
                                 },
                             );
-                            entry
-                                .seg_appends
-                                .insert(next_seg, vec![(0, rows.len() as u32, compact_ts)]);
+                            seg_appends.insert(next_seg, vec![(0, rows.len() as u32, compact_ts)]);
+                            moved.insert(
+                                next_seg,
+                                crate::blocks::MovedSegment {
+                                    compact_ts,
+                                    runs: moved_runs.clone(),
+                                },
+                            );
                         }
                         entry.block_index = None;
                         entry.block_rows = None;
@@ -1091,16 +1117,18 @@ impl Engine {
                     // segment-id order and reads their block `version` files from the same
                     // log - and drops the merged segments' own boundaries.
                     if !sources.is_empty() {
-                        let rebased = self.rebase_appends(
-                            table,
-                            &layout,
-                            &sources,
-                            rows.len() as u64,
-                            compact_ts,
-                        );
-                        {
-                            let mut tables = self.tables.lock().unwrap();
-                            let entry = tables.entry(tkey.clone()).or_default();
+                        // Read and rewritten under one lock, so a record stamped
+                        // meanwhile is not written back unstamped.
+                        let rebased = self.with_journals_mut(table, |entry| {
+                            let rebased = Self::rebase_append_logs(
+                                entry.append_totals.as_deref().unwrap_or(&[]),
+                                entry.append_ts.as_deref().unwrap_or(&[]),
+                                entry.append_copy.as_deref().unwrap_or(&[]),
+                                &layout,
+                                &sources,
+                                rows.len() as u64,
+                                compact_ts,
+                            );
                             entry.append_totals = Some(rebased.totals.clone());
                             entry.append_ts = Some(rebased.ts.clone());
                             // A merge writes the new segment's blocks from the merged rows
@@ -1112,7 +1140,8 @@ impl Engine {
                             for index in entry.open_appends.values_mut() {
                                 *index = rebased.moved.get(*index).copied().unwrap_or(usize::MAX);
                             }
-                        }
+                            rebased
+                        });
                         let _ = self.write_id_log(&appends_key(&tkey), &rebased.totals);
                         let _ = self.write_id_log(&append_ts_key(&tkey), &rebased.ts);
                         let _ = self.write_id_log(&append_copy_key(&tkey), &rebased.copy);
@@ -1208,6 +1237,7 @@ impl Engine {
                             entry.imports = saved_entry.12;
                             entry.pending_rows = saved_entry.13;
                             entry.pending_bytes = saved_entry.14;
+                            entry.moved_segments = saved_entry.15;
                             entry.block_index = None;
                         }
                         let store = self.storage.catalog.store();
@@ -1424,6 +1454,8 @@ impl Engine {
                     .await;
             }
         }
+        drop(_batch);
+        let sync_err = self.txn.flush_after_commit(compact_ts).await.err();
         drop(_visible);
         if let Some(err) = sync_err {
             return Err(err);

@@ -640,6 +640,8 @@ async fn concurrent_writes_and_compactions_keep_the_count() {
 struct Stops {
     table: &'static str,
     points: Vec<StopPoint>,
+    /// How many times a compaction of the table passed each point.
+    hits: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
 }
 
 impl Drop for Stops {
@@ -668,9 +670,13 @@ impl Stops {
             .collect();
         let hooked = points.clone();
         let fired = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+        let hits: Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>> =
+            Default::default();
+        let counted = Arc::clone(&hits);
         crate::engine::statements::set_compaction_park_hook(
             table,
             Some(Box::new(move |at: &str| {
+                *counted.lock().unwrap().entry(at.to_string()).or_default() += 1;
                 let (point, reached, release) = hooked.iter().find(|(p, ..)| *p == at)?;
                 if !fired.lock().unwrap().insert(*point) {
                     return None;
@@ -683,7 +689,16 @@ impl Stops {
                 }))
             })),
         );
-        Self { table, points }
+        Self {
+            table,
+            points,
+            hits,
+        }
+    }
+
+    /// How many times a compaction passed `at` so far.
+    fn hits(&self, at: &str) -> usize {
+        self.hits.lock().unwrap().get(at).copied().unwrap_or(0)
     }
 
     fn point(&self, at: &str) -> &StopPoint {
@@ -1146,11 +1161,19 @@ async fn a_client_compaction_returns_ok_around_another_compaction_or_an_optimize
             Some(second) => second.await.unwrap(),
             None => Ok(()),
         };
+        let passes = stops.hits("begun");
         crate::engine::statements::set_compaction_park_hook(TABLE, None);
         let case = format!("{kind} at {at}");
         if compacted.is_err() || second.is_err() {
             wrong.push(format!(
                 "{case}: compaction {compacted:?}, the other {second:?}"
+            ));
+        }
+        // The optimize names one of the segments the pass read, so that pass
+        // must lose its commit and a second one must pick and read again.
+        if kind == "optimize" && passes < 2 {
+            wrong.push(format!(
+                "{case}: the optimize cost the compaction no pass ({passes} begun)"
             ));
         }
         let titles: Vec<&str> = titles.iter().map(String::as_str).collect();
@@ -2053,6 +2076,35 @@ async fn a_checkpoint_writes_an_insert_rebased_after_a_newer_compaction() {
     // segment 5 (`insert_ts`, `after_claim` only), leaving `after_bound`
     // (`insert2_ts < compact_ts`) in the WAL only.
     e.checkpoint().await.unwrap();
+    // What the bounded checkpoint wrote for segment 5: `after_claim` at
+    // `insert_ts`, and nothing of `after_bound` (`insert2_ts` is above the bound).
+    {
+        let qualified = e.qualified_table(TABLE);
+        let meta = e
+            .storage
+            .catalog
+            .get_table_by_name(&qualified)
+            .unwrap()
+            .unwrap();
+        let version = e
+            .read_block_version(storage::definition::format::BlockId {
+                db_id: e.database_id_of(&qualified),
+                table_id: meta.id,
+                segment_id: 5,
+                block_id: 0,
+            })
+            .expect("the bounded checkpoint wrote segment 5's block");
+        let creates: Vec<(u64, i64)> = version
+            .created
+            .iter()
+            .map(|c| (c.create_ts, c.cumulative_row_count))
+            .collect();
+        assert_eq!(
+            creates,
+            vec![(insert_ts, ROWS as i64)],
+            "segment 5 must hold after_claim at insert_ts only (insert2_ts={insert2_ts})"
+        );
+    }
     crash_copy(dir.path(), crashed.path());
     drop(blocker_guard);
     inserting2.await.unwrap().expect("the second insert");
@@ -3071,27 +3123,42 @@ async fn prune_uncommitted_blocks_propagates_non_notfound_read_errors() {
     let seg_dir = blk_dir.parent().unwrap();
     let committed = std::collections::HashSet::from([e.txn.current_ts()]);
 
+    // The permission sub-cases need a runner that `chmod 000` actually stops:
+    // a privileged one (root in a container) still reads the file, and the
+    // probe then says nothing about error propagation, so it is skipped.
     std::fs::set_permissions(&version_path, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let res = e.prune_uncommitted_blocks(e.txn.current_ts(), e.txn.current_ts(), &committed);
+    let file_enforced = std::fs::read(&version_path).is_err();
+    let res = file_enforced
+        .then(|| e.prune_uncommitted_blocks(e.txn.current_ts(), e.txn.current_ts(), &committed));
     std::fs::set_permissions(&version_path, std::fs::Permissions::from_mode(0o644)).unwrap();
-
-    assert!(
-        matches!(res, Err(Error::Io { .. })),
-        "non-NotFound read error must propagate instead of deleting committed block, got {res:?}"
-    );
-    assert!(
-        blk_dir.exists() && version_path.exists(),
-        "committed block must not be deleted on unreadable version file"
-    );
+    if let Some(res) = res {
+        assert!(
+            matches!(res, Err(Error::Io { .. })),
+            "non-NotFound read error must propagate instead of deleting committed block, got {res:?}"
+        );
+        assert!(
+            blk_dir.exists() && version_path.exists(),
+            "committed block must not be deleted on unreadable version file"
+        );
+    } else {
+        eprintln!("skipping the unreadable-file case: the runner bypasses file permissions");
+    }
 
     std::fs::set_permissions(seg_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
-    let dir_res = e.prune_uncommitted_blocks(e.txn.current_ts(), e.txn.current_ts(), &committed);
+    let dir_enforced = std::fs::read_dir(seg_dir).is_err();
+    let dir_res = dir_enforced
+        .then(|| e.prune_uncommitted_blocks(e.txn.current_ts(), e.txn.current_ts(), &committed));
     std::fs::set_permissions(seg_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
-    assert!(
-        matches!(dir_res, Err(Error::Io { .. })),
-        "non-NotFound read_dir error must propagate, got {dir_res:?}"
-    );
+    if let Some(dir_res) = dir_res {
+        assert!(
+            matches!(dir_res, Err(Error::Io { .. })),
+            "non-NotFound read_dir error must propagate, got {dir_res:?}"
+        );
+    } else {
+        eprintln!("skipping the unlistable-directory case: the runner bypasses file permissions");
+    }
 
+    // Independent of the runner's privileges: always checked.
     let orig_version = std::fs::read(&version_path).unwrap();
     std::fs::write(&version_path, b"corrupt-version").unwrap();
     let corrupt_res =
@@ -3258,10 +3325,7 @@ async fn append_view_handles_out_of_order_copy_and_insert_segments() {
     {
         let tkey = e.table_key(TABLE);
         let mut tables = e.tables.lock().unwrap();
-        tables
-            .entry(tkey)
-            .or_default()
-            .seg_appends
+        std::sync::Arc::make_mut(&mut tables.entry(tkey).or_default().seg_appends)
             .insert(1, vec![(0, 99, ts_copy)]);
     }
     let view_after = e.append_view(TABLE, ts_insert).unwrap();
@@ -3352,4 +3416,367 @@ async fn prune_catalog_entries_for_ts_deletes_orphaned_frf_without_catalog_blk()
 
     assert!(store.get(blk_frf.as_bytes()).unwrap().is_none());
     assert!(store.get(seg_frf.as_bytes()).unwrap().is_none());
+}
+
+/// A statement that reads below a compaction that has not published yet gets
+/// merged ids from the full-text cache (it is moved onto them in place), so a
+/// fetch must resolve those rows as the source rows it saw - and still hide
+/// the ones its snapshot predates.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_reader_below_an_unpublished_compaction_fetches_the_moved_rows() {
+    const TABLE: &str = "claim_moved_fetch";
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    e.execute(&format!(
+        "CREATE INDEX {TABLE}_body ON {TABLE} (body) USING FULLTEXT;"
+    ))
+    .await
+    .unwrap();
+    let titles = ["source0", "source1", "source2", "source3"];
+    let mut before_last = 0;
+    for title in titles {
+        before_last = e.txn.current_ts();
+        e.execute(&copy_sql(files.path(), TABLE, title))
+            .await
+            .unwrap();
+    }
+    let top3 = format!("SELECT title FROM {TABLE} SEARCH MATCH TEXT (body, 'row', 3);");
+    let last = format!("SELECT title FROM {TABLE} SEARCH MATCH TEXT (body, 'source3', 200);");
+    let earlier = format!("SELECT title FROM {TABLE} SEARCH MATCH TEXT (body, 'source2', 200);");
+    let rows = |results: Vec<QueryResult>| -> usize {
+        results
+            .iter()
+            .find(|r| matches!(r, QueryResult::Rows { .. }))
+            .map(|r| r.rows_text().len())
+            .unwrap_or(0)
+    };
+    // The cache exists before the merge, so the merge moves it.
+    assert_eq!(rows(e.execute(&top3).await.unwrap()), 3);
+    let seen: Arc<std::sync::Mutex<Option<(usize, usize, usize)>>> = Default::default();
+    {
+        let (e, seen) = (Arc::clone(&e), Arc::clone(&seen));
+        let (top3, last, earlier) = (top3.clone(), last.clone(), earlier.clone());
+        crate::engine::statements::set_compaction_park_hook(
+            TABLE,
+            Some(Box::new(move |at: &str| {
+                if at != "committed" {
+                    return None;
+                }
+                let (e, seen) = (Arc::clone(&e), Arc::clone(&seen));
+                let (top3, last, earlier) = (top3.clone(), last.clone(), earlier.clone());
+                Some(Box::pin(async move {
+                    // A reader at the current snapshot sees every source row.
+                    let now = rows(e.execute(&top3).await?);
+                    // A reader whose snapshot predates the last COPY must not
+                    // see its rows through the merged ids.
+                    let old_last = crate::engine::state::with_read_ts_override_async(
+                        before_last,
+                        e.execute(&last),
+                    )
+                    .await?;
+                    let old_earlier = crate::engine::state::with_read_ts_override_async(
+                        before_last,
+                        e.execute(&earlier),
+                    )
+                    .await?;
+                    *seen.lock().unwrap() = Some((now, rows(old_last), rows(old_earlier)));
+                    Ok(())
+                }))
+            })),
+        );
+    }
+    let merged = tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        e.compact_all_segments(TABLE),
+    )
+    .await
+    .expect("the compaction finished");
+    crate::engine::statements::set_compaction_park_hook(TABLE, None);
+    merged.unwrap();
+    let (now, old_last, old_earlier) = seen.lock().unwrap().expect("the hook ran");
+    assert_eq!(
+        now, 3,
+        "the top-3 below the compaction were rows the merge moved"
+    );
+    assert_eq!(old_last, 0, "a snapshot before the last COPY saw its rows");
+    assert_eq!(
+        old_earlier, ROWS,
+        "a snapshot before the last COPY lost older rows"
+    );
+    assert_eq!(rows(e.execute(&top3).await.unwrap()), 3, "after the merge");
+}
+
+/// A committed `INSERT` whose rows only reached the WAL sits in a segment with
+/// no block on disk, below a segment a later `COPY` (or compaction) wrote at a
+/// newer ts. Recovery must replay it: only a retirement record says a missing
+/// segment's rows moved, and the higher segment's floor is not one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_wal_only_insert_below_a_newer_segment_is_replayed_after_a_crash() {
+    const TABLE: &str = "claim_absent_lower";
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    // Two segments on disk.
+    e.execute(&copy_sql(files.path(), TABLE, "source0"))
+        .await
+        .unwrap();
+    e.execute(&copy_sql(files.path(), TABLE, "source1"))
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    // The WAL-only write: below every segment the next statements open.
+    e.execute(&insert_sql(TABLE, "inserted")).await.unwrap();
+    let inserted_segments: Vec<u32> = e
+        .segment_row_counts(TABLE)
+        .into_iter()
+        .map(|(segment, _)| segment)
+        .collect();
+    e.execute(&copy_sql(files.path(), TABLE, "source2"))
+        .await
+        .unwrap();
+    let crashed = tempdir().unwrap();
+    crash_copy(dir.path(), crashed.path());
+    let titles = ["source0", "source1", "inserted", "source2"];
+    let want = (4 * ROWS, vec![ROWS; 4]);
+    assert_eq!(
+        rows_by_title(&e, TABLE, &titles).await,
+        want,
+        "before the crash"
+    );
+    drop(e);
+    let reopened = Engine::open_async(crashed.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        rows_by_title(&reopened, TABLE, &titles).await,
+        want,
+        "the crash copy lost the WAL-only insert (segments {inserted_segments:?})"
+    );
+}
+
+/// The other half of the rule: `Cleanup` removes a retired segment's marker,
+/// and the record it keeps instead is what stops a restart from replaying the
+/// original `INSERT` next to its merged copy - even when no checkpoint follows
+/// the cleanup and the record is the only evidence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cleanup_keeps_a_retirement_record_for_the_segments_it_removes() {
+    const TABLE: &str = "claim_retired_record";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    e.execute(&insert_sql(TABLE, "source0")).await.unwrap();
+    e.compact_all_segments(TABLE).await.unwrap();
+    e.flush().await.unwrap();
+    e.cleanup().await.unwrap();
+    let meta = e
+        .storage
+        .catalog
+        .get_table_by_name(&e.qualified_table(TABLE))
+        .unwrap()
+        .unwrap();
+    let db_id = e.database_id_of(&e.qualified_table(TABLE)).to_string();
+    let table_id = meta.id.to_string();
+    assert!(
+        e.storage
+            .catalog
+            .dropped_segments(&db_id, &table_id)
+            .unwrap()
+            .is_empty(),
+        "cleanup removed the marker"
+    );
+    assert_eq!(
+        e.retired_segments(&db_id, &table_id).unwrap(),
+        vec![0],
+        "cleanup kept the retirement record"
+    );
+    // A new segment never reuses the retired id.
+    assert!(e.next_segment_id(TABLE) > 1);
+    let crashed = tempdir().unwrap();
+    crash_copy(dir.path(), crashed.path());
+    drop(e);
+    let e = Engine::open_async(crashed.path(), Default::default())
+        .await
+        .unwrap();
+    // Prove the `retired|seg|` record itself survived the crash in SST (not
+    // merely a stale pre-cleanup `drop|seg|` marker).
+    assert!(
+        e.storage
+            .catalog
+            .dropped_segments(&db_id, &table_id)
+            .unwrap()
+            .is_empty(),
+        "reopened crash copy must not still carry the deleted drop|seg| marker"
+    );
+    assert_eq!(
+        e.retired_segments(&db_id, &table_id).unwrap(),
+        vec![0],
+        "reopened crash copy must retain the flushed retired|seg| record"
+    );
+    assert_eq!(
+        snapshot(&e, TABLE, &["source0"]).await,
+        (ROWS, vec![ROWS], vec![(1, ROWS as u64)]),
+        "the retired rows came back next to their merged copy"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn read_columns_batch_for_rows_skips_future_and_dead_hits() {
+    const TABLE: &str = "claim_batch_rows_mvcc";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!("CREATE TABLE {TABLE} (id INT, body VARCHAR);"))
+        .await
+        .unwrap();
+    e.execute(&format!(
+        "INSERT INTO {TABLE} VALUES (1, 'one'), (2, 'two');"
+    ))
+    .await
+    .unwrap();
+    e.flush().await.unwrap();
+    e.execute(&format!("DELETE FROM {TABLE} WHERE id = 2;"))
+        .await
+        .unwrap();
+    let read_ts = e.txn.current_ts();
+    // Insert a future row (seq 2) after `read_ts`.
+    e.execute(&format!("INSERT INTO {TABLE} VALUES (3, 'three');"))
+        .await
+        .unwrap();
+    crate::engine::state::with_read_ts_override_async(read_ts, async {
+        // Ask for visible row 0, deleted row 1, and future row 2.
+        let batch = e
+            .read_columns_batch_for_rows(TABLE, &[0, 1], &[0, 1, 2])
+            .expect("batch returned");
+        assert_eq!(
+            batch.len(),
+            1,
+            "dead and future index hits must be skipped instead of emitting NULL phantom rows"
+        );
+        assert_eq!(batch.data[0].value_at(0), expression::Value::Int(1));
+    })
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn undo_import_preserves_concurrent_settled_stamp() {
+    const TABLE: &str = "claim_undo_import_stamp";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    e.execute(&insert_sql(TABLE, "base")).await.unwrap();
+    let tkey = e.table_key(TABLE);
+    // Simulate a concurrent UPDATE that reserved an unsettled append record
+    // before the COPY snapshotted its undo state, then settled its stamp
+    // while the COPY's WAL write was in flight.
+    let update_rec = e.note_append(TABLE, 5, false, None);
+    let undo = {
+        let tables = e.tables.lock().unwrap();
+        tables.get(&tkey).unwrap().import_undo(&[7])
+    };
+    let copy_rec = e.note_append(TABLE, 10, true, None);
+    {
+        let mut tables = e.tables.lock().unwrap();
+        let entry = tables.entry(tkey.clone()).or_default();
+        Arc::make_mut(&mut entry.seg_appends).insert(7, vec![(0, 10, 99)]);
+    }
+    let update_ts = e.txn.current_ts() + 10;
+    e.settle_append_at(TABLE, update_rec, update_ts);
+    {
+        let mut tables = e.tables.lock().unwrap();
+        tables
+            .get_mut(&tkey)
+            .unwrap()
+            .undo_import(undo, &[copy_rec]);
+    }
+    let stamps = e.append_ts(TABLE);
+    assert_eq!(
+        stamps.get(update_rec).copied(),
+        Some(update_ts),
+        "COPY rollback must not revert a concurrent UPDATE's settled stamp"
+    );
+    assert_eq!(stamps.len(), update_rec + 1);
+    let tables = e.tables.lock().unwrap();
+    assert!(!tables.get(&tkey).unwrap().seg_appends.contains_key(&7));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn block_cursor_refreshes_on_slot_past_cached_extent() {
+    const TABLE: &str = "claim_cursor_extent";
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute(&format!("CREATE TABLE {TABLE} (id INT, body VARCHAR);"))
+        .await
+        .unwrap();
+    let mut sql = format!("INSERT INTO {TABLE} VALUES ");
+    for i in 0..64 {
+        if i > 0 {
+            sql.push(',');
+        }
+        sql.push_str(&format!("({i}, 'row-{i}')"));
+    }
+    sql.push(';');
+    e.execute(&sql).await.unwrap();
+    e.flush().await.unwrap();
+    // Insert slot 64 (buffered) and read at a snapshot that includes it.
+    e.execute(&format!("INSERT INTO {TABLE} VALUES (64, 'row-64');"))
+        .await
+        .unwrap();
+    let read_ts = e.txn.current_ts();
+    // Insert slot 65 AFTER `read_ts` so we also verify future slots stay hidden.
+    e.execute(&format!("INSERT INTO {TABLE} VALUES (65, 'row-65');"))
+        .await
+        .unwrap();
+    crate::engine::state::with_read_ts_override_async(read_ts, async {
+        // First batch caches block (0, 0) while its on-disk extent is only 64.
+        let mut cursor = e.block_cursor(TABLE).unwrap();
+        let batch1 = cursor.rows(&[0, 1]).unwrap();
+        assert_eq!(batch1.len(), 2);
+        // Checkpoint extends block (0, 0) on disk to 66 rows and clears the buffer.
+        e.flush().await.unwrap();
+        // Second batch asks for slot 64 (committed at `read_ts`, past the
+        // cached 64-row extent) and slot 65 (committed after `read_ts`).
+        let batch2 = cursor.rows(&[64, 65]).unwrap();
+        assert_eq!(
+            batch2.iter().map(|(seq, _)| *seq).collect::<Vec<_>>(),
+            vec![64],
+            "cursor must refresh to see slot 64 while still hiding future slot 65"
+        );
+        // Point lookup on a fresh cursor with a stale block mapping also refreshes.
+        let mut cursor2 = e.block_cursor(TABLE).unwrap();
+        assert!(cursor2.row(64).unwrap().is_some());
+        assert!(cursor2.row(65).unwrap().is_none());
+    })
+    .await;
 }

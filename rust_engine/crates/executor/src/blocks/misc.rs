@@ -106,6 +106,15 @@ pub(crate) enum Num {
     I(i64),
 }
 
+/// What a mapped block says about one slot (`BlockCursor::slot_state`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SlotState {
+    Visible,
+    Hidden,
+    /// Past the mapped block's extent: the block set has to be re-read.
+    Unresolved,
+}
+
 pub(crate) struct BlockCursor<'a> {
     pub(crate) engine: &'a Engine,
     /// Fully-qualified table name (`db.table`), the form the row keys use.
@@ -220,6 +229,54 @@ impl<'a> BlockCursor<'a> {
         true
     }
 
+    /// [`crate::blocks::AppendView::fetch_covers`] against the cursor's own
+    /// snapshot; an unbounded cursor (no view) sees every buffered row.
+    fn fetch_covers(&self, seq: usize, read_ts: u64) -> bool {
+        self.appends
+            .as_ref()
+            .is_none_or(|v| v.fetch_covers(seq, read_ts))
+    }
+
+    /// Whether slot `seq` of a mapped block is visible at `read_ts`.
+    ///
+    /// A slot past the block's physical extent is **unresolved**, not hidden:
+    /// the mapping predates the write that filled it, and the caller refreshes
+    /// its block set instead of dropping the row. A slot in a segment a later
+    /// compaction wrote is visible when the row it was moved from was
+    /// ([`crate::blocks::MovedSegment`]); the delete stamp still applies.
+    fn slot_state(
+        version: &BlockVersionFile,
+        appends: Option<&crate::blocks::AppendView>,
+        seq: usize,
+        created_at: usize,
+        read_ts: u64,
+    ) -> SlotState {
+        let slot = (seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
+        let extent = version
+            .created
+            .last()
+            .map(|c| c.cumulative_row_count.max(0) as usize)
+            .unwrap_or(0);
+        if slot >= extent {
+            return SlotState::Unresolved;
+        }
+        let visible = match appends.and_then(|v| v.moved_visible(seq, read_ts)) {
+            Some(moved) => {
+                moved
+                    && match version.deleted.stamp(slot) {
+                        0 => true,
+                        deleted => deleted > read_ts,
+                    }
+            }
+            None => Engine::slot_visible(version, slot, created_at, read_ts),
+        };
+        if visible {
+            SlotState::Visible
+        } else {
+            SlotState::Hidden
+        }
+    }
+
     /// Many rows at once, in id order.
     ///
     /// The ids are grouped by block and each block is decoded once, instead of
@@ -282,17 +339,15 @@ impl<'a> BlockCursor<'a> {
                 .copied()
                 .filter(|seq| !self.dead.contains(*seq as u64))
                 .collect();
+            // Unfiltered read, then the cursor's own view decides: one snapshot
+            // for the whole cursor instead of a journal copy per call.
             let mut pending = self
                 .engine
-                .buffered_rows_for_at(&self.table, &live, read_ts);
+                .buffered_rows_for_at(&self.table, &live, u64::MAX);
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
                 if let Some(mut values) = pending.remove(seq) {
-                    if self
-                        .appends
-                        .as_ref()
-                        .is_some_and(|v| !v.covers(*seq, read_ts))
-                    {
+                    if !self.fetch_covers(*seq, read_ts) {
                         continue;
                     }
                     if let Some(cols) = wanted_cols {
@@ -335,9 +390,16 @@ impl<'a> BlockCursor<'a> {
             let (_, block) = self.block.as_ref().unwrap();
             let version = block.version();
             let created_at = Engine::created_at(version, read_ts);
+            let appends = self.appends.as_ref();
             wanted.retain(|seq| {
-                let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
-                Engine::slot_visible(version, slot, created_at, read_ts)
+                match Self::slot_state(version, appends, *seq, created_at, read_ts) {
+                    SlotState::Visible => true,
+                    SlotState::Hidden => false,
+                    SlotState::Unresolved => {
+                        *complete = false;
+                        false
+                    }
+                }
             });
             if wanted.is_empty() {
                 continue;
@@ -887,15 +949,11 @@ impl<'a> BlockCursor<'a> {
                 .collect();
             let mut pending = self
                 .engine
-                .buffered_rows_for_at(&self.table, &live, read_ts);
+                .buffered_rows_for_at(&self.table, &live, u64::MAX);
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
                 if let Some(values) = pending.remove(seq) {
-                    if self
-                        .appends
-                        .as_ref()
-                        .is_some_and(|v| !v.covers(*seq, read_ts))
-                    {
+                    if !self.fetch_covers(*seq, read_ts) {
                         continue;
                     }
                     if let Some(Value::Str(text)) = values.get(col) {
@@ -951,9 +1009,16 @@ impl<'a> BlockCursor<'a> {
             let (_, block) = self.block.as_ref().unwrap();
             let version = block.version();
             let created_at = Engine::created_at(version, read_ts);
+            let appends = self.appends.as_ref();
             wanted.retain(|seq| {
-                let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
-                Engine::slot_visible(version, slot, created_at, read_ts)
+                match Self::slot_state(version, appends, *seq, created_at, read_ts) {
+                    SlotState::Visible => true,
+                    SlotState::Hidden => false,
+                    SlotState::Unresolved => {
+                        *complete = false;
+                        false
+                    }
+                }
             });
             if wanted.is_empty() {
                 continue;
@@ -1000,12 +1065,8 @@ impl<'a> BlockCursor<'a> {
             return Ok(None);
         }
         let read_ts = crate::read_ts();
-        if let Some(values) = self.engine.pending_row_at(&self.table, seq, read_ts) {
-            if self
-                .appends
-                .as_ref()
-                .is_some_and(|v| !v.covers(seq, read_ts))
-            {
+        if let Some(values) = self.engine.pending_row_at(&self.table, seq, u64::MAX) {
+            if !self.fetch_covers(seq, read_ts) {
                 return Ok(None);
             }
             let literals: Vec<Literal> = values
@@ -1021,7 +1082,6 @@ impl<'a> BlockCursor<'a> {
         let segment = (seq >> 32) as u32;
         let offset = (seq as u64 & 0xffff_ffff) as usize;
         let block = (offset / DEFAULT_BLOCK_CAPACITY) as u16;
-        let slot = offset % DEFAULT_BLOCK_CAPACITY;
         if !self.visible.contains(&(segment, block)) {
             // Same race as `rows`: the row may have been mirrored into a block
             // that the snapshot predates.
@@ -1046,12 +1106,29 @@ impl<'a> BlockCursor<'a> {
             };
             self.block = Some((id, block));
         }
-        let (_, block) = self.block.as_ref().unwrap();
-        let version = block.version();
-        let created_at = Engine::created_at(version, read_ts);
-        if !Engine::slot_visible(version, slot, created_at, read_ts) {
+        let mut state = {
+            let (_, block) = self.block.as_ref().unwrap();
+            let version = block.version();
+            let created_at = Engine::created_at(version, read_ts);
+            Self::slot_state(version, self.appends.as_ref(), seq, created_at, read_ts)
+        };
+        // A slot past the cached block's extent was written after the block
+        // was mapped: re-read the block set once before calling it absent.
+        if state == SlotState::Unresolved && self.refresh_visible() {
+            let Ok(block) = self.engine.block_map(&self.table, &self.root, id) else {
+                return Ok(None);
+            };
+            self.block = Some((id, block));
+            let (_, block) = self.block.as_ref().unwrap();
+            let version = block.version();
+            let created_at = Engine::created_at(version, read_ts);
+            state = Self::slot_state(version, self.appends.as_ref(), seq, created_at, read_ts);
+        }
+        if state != SlotState::Visible {
             return Ok(None);
         }
+        let (_, block) = self.block.as_ref().unwrap();
+        let version = block.version();
         // Decode only the slot this call asked for. The full-block decode this
         // used to do materialised 8192 rows (text column included) to return a
         // handful of search hits, which was the query path's largest cost.

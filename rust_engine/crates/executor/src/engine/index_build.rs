@@ -6510,7 +6510,18 @@ impl Engine {
             // A failed dump leaves the rows in the mem index: they are still
             // visible (the query merges the tail), so the statement that
             // triggered it has nothing to undo.
-            if self.dump_index_transaction(&table, &index).await.is_ok() {
+            //
+            // The dump is a transaction of its own and must cover every row
+            // the tail released, but it runs inside the triggering statement,
+            // whose snapshot is below that statement's own commit. Read
+            // unbounded, like the other index-maintenance paths.
+            let dumped: std::pin::Pin<
+                Box<dyn std::future::Future<Output = common::Result<()>> + Send + '_>,
+            > = Box::pin(crate::engine::state::with_read_ts_override_async(
+                u64::MAX,
+                self.dump_index_transaction(&table, &index),
+            ));
+            if dumped.await.is_ok() {
                 storage::trim_allocator();
             }
         }

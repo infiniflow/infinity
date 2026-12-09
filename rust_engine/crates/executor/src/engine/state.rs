@@ -5695,6 +5695,7 @@ impl Default for TableEntry {
             append_copy: None,
             open_appends: Default::default(),
             seg_appends: Default::default(),
+            moved_segments: Default::default(),
             deleted_ids: None,
             deleted_set: None,
             delete_ts: None,
@@ -5734,7 +5735,116 @@ impl Default for TableEntry {
     }
 }
 
+type SavedSegAppends = (u32, Option<Vec<(u32, u32, u64)>>);
+type SavedImportExtent = (u32, Option<(u32, u64, u64)>);
+
+/// The per-segment state an import's prepare overwrites, as it was before.
+pub(crate) struct ImportUndo {
+    seg_appends: Vec<SavedSegAppends>,
+    imports: Vec<SavedImportExtent>,
+}
+
 impl TableEntry {
+    /// Removes append record `index`, shifting the totals after it down by
+    /// its rows and re-pointing the open appends behind it.
+    pub(crate) fn remove_append_record(&mut self, index: usize) {
+        let Some(totals) = self.append_totals.as_mut() else {
+            return;
+        };
+        if index >= totals.len() {
+            return;
+        }
+        let prev = index
+            .checked_sub(1)
+            .and_then(|p| totals.get(p).copied())
+            .unwrap_or(0);
+        let delta = totals[index].saturating_sub(prev);
+        totals.remove(index);
+        for total in &mut totals[index..] {
+            *total = total.saturating_sub(delta);
+        }
+        if let Some(stamps) = self.append_ts.as_mut() {
+            if index < stamps.len() {
+                stamps.remove(index);
+            }
+        }
+        if let Some(kinds) = self.append_copy.as_mut() {
+            if index < kinds.len() {
+                kinds.remove(index);
+            }
+        }
+        for open_idx in self.open_appends.values_mut() {
+            if *open_idx != usize::MAX && *open_idx > index {
+                *open_idx -= 1;
+            }
+        }
+    }
+
+    /// What an import's prepare is about to change for `segments`, so its
+    /// rollback can put back exactly that ([`Self::undo_import`]).
+    pub(crate) fn import_undo(&self, segments: &[u32]) -> ImportUndo {
+        ImportUndo {
+            seg_appends: segments
+                .iter()
+                .map(|seg| (*seg, self.seg_appends.get(seg).cloned()))
+                .collect(),
+            imports: segments
+                .iter()
+                .map(|seg| {
+                    (
+                        *seg,
+                        self.imports
+                            .as_ref()
+                            .and_then(|list| list.iter().find(|(id, _, _)| id == seg).copied()),
+                    )
+                })
+                .collect(),
+        }
+    }
+
+    /// Undoes an import's prepare: its own append `records` and the extents
+    /// and ranges of its own segments. Every other record keeps its stamp - a
+    /// whole-log restore wrote a concurrent statement's settle back to zero.
+    pub(crate) fn undo_import(&mut self, undo: ImportUndo, records: &[usize]) {
+        let mut records: Vec<usize> = records
+            .iter()
+            .copied()
+            .filter(|r| *r != usize::MAX)
+            .collect();
+        records.sort_unstable();
+        for index in records.into_iter().rev() {
+            self.remove_append_record(index);
+        }
+        let seg_appends = std::sync::Arc::make_mut(&mut self.seg_appends);
+        for (seg, runs) in undo.seg_appends {
+            match runs {
+                Some(runs) => {
+                    seg_appends.insert(seg, runs);
+                }
+                None => {
+                    seg_appends.remove(&seg);
+                }
+            }
+        }
+        if let Some(list) = self.imports.as_mut() {
+            for (seg, before) in undo.imports {
+                list.retain(|(id, _, _)| *id != seg);
+                if let Some(before) = before {
+                    list.push(before);
+                }
+            }
+        }
+    }
+
+    /// Whether every journal `ensure_journals` derives is loaded.
+    pub(crate) fn journals_loaded(&self) -> bool {
+        self.append_totals.is_some()
+            && self.append_ts.is_some()
+            && self.append_copy.is_some()
+            && self.deleted_ids.is_some()
+            && self.delete_ts.is_some()
+    }
+
     /// An `IMPORT` is staging rows into this table (see
     /// [`TableEntry::staging_imports`]).
     ///
@@ -5862,7 +5972,9 @@ impl TableEntry {
         if end_off <= start_off {
             return;
         }
-        let runs = self.seg_appends.entry(seg).or_default();
+        let runs = std::sync::Arc::make_mut(&mut self.seg_appends)
+            .entry(seg)
+            .or_default();
         if runs.last().is_none_or(|&(_, end, _)| start_off >= end) {
             runs.push((start_off, end_off, ts));
         } else {
@@ -5896,8 +6008,53 @@ impl TableEntry {
             totals,
             stamps,
             bases,
-            by_segment: self.seg_appends.clone(),
+            by_segment: std::sync::Arc::clone(&self.seg_appends),
+            moved: std::sync::Arc::clone(&self.moved_segments),
         }
+    }
+
+    /// [`crate::blocks::AppendView::covers`] for one row, read in place under
+    /// the caller's `self.tables` lock: a point read does not copy the log.
+    pub(crate) fn covers_locked(&self, seq: usize, read_ts: u64) -> bool {
+        let totals = self.append_totals.as_deref().unwrap_or(&[]);
+        let stamps = self.append_ts.as_deref().unwrap_or(&[]);
+        crate::blocks::append_covers(
+            &self.seg_appends,
+            self.segments
+                .values()
+                .filter(|s| s.rows > 0)
+                .map(|s| (s.id, u64::from(s.rows))),
+            totals,
+            |i| match stamps.get(i).copied().unwrap_or(0) {
+                0 => self
+                    .open_appends
+                    .iter()
+                    .find(|(_, idx)| **idx == i)
+                    .map_or(0, |(ts, _)| *ts),
+                stamp => stamp,
+            },
+            seq,
+            read_ts,
+        )
+    }
+
+    /// The commit ts of the append that produced `seq` (`0` when unknown), as
+    /// a compaction records it for the rows it moves.
+    pub(crate) fn origin_ts(&self, seq: usize) -> u64 {
+        let segment = (seq >> 32) as u32;
+        let offset = (seq & 0xffff_ffff) as u32;
+        if let Some(moved) = self.moved_segments.get(&segment) {
+            return moved.origin(offset).unwrap_or(0);
+        }
+        self.seg_appends
+            .get(&segment)
+            .and_then(|runs| {
+                let idx = runs.partition_point(|&(_, end, _)| end <= offset);
+                runs.get(idx)
+                    .filter(|&&(start, _, _)| offset >= start)
+                    .map(|&(_, _, ts)| ts)
+            })
+            .unwrap_or(0)
     }
 
     /// Drops the buffered rows `keep` rejects.
@@ -6166,7 +6323,10 @@ pub(crate) struct TableEntry {
     /// Per-segment `(start_off, end_off, commit_ts)` append ranges recorded by
     /// writers in this process so MVCC `AppendView` stays accurate even when
     /// concurrent `COPY` and `INSERT` allocate out-of-order segment ids.
-    pub(crate) seg_appends: std::collections::BTreeMap<u32, Vec<(u32, u32, u64)>>,
+    pub(crate) seg_appends: crate::blocks::SegAppends,
+    /// The segments compactions wrote in this process, with the origin ts of
+    /// the rows they moved ([`crate::blocks::MovedSegment`]).
+    pub(crate) moved_segments: crate::blocks::MovedSegments,
     /// Row ids deleted since the table was created (`dellog:{table}`), loaded
     /// on first use.
     pub(crate) deleted_ids: Option<Vec<u64>>,

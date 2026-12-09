@@ -2169,6 +2169,37 @@ impl Engine {
         Some(shared)
     }
 
+    /// Runs `f` on the table's entry with its journals loaded, under **one**
+    /// `tables` lock.
+    ///
+    /// A journal update has to be a single step: reading a copy through
+    /// [`Self::ensure_journals`], changing it and storing it back lets two
+    /// writers (an import's record and an insert's settle) each store a copy
+    /// without the other's change - a lost stamp leaves its record unsettled
+    /// forever, and every checkpoint and compaction after it stops there.
+    pub(crate) fn with_journals_mut<T>(
+        &self,
+        table: &str,
+        f: impl FnOnce(&mut crate::engine::state::TableEntry) -> T,
+    ) -> T {
+        let tkey = self.table_key(table);
+        loop {
+            {
+                let mut tables = self.tables.lock().unwrap();
+                let entry = tables.entry(tkey.clone()).or_default();
+                if entry.journals_loaded() {
+                    return f(entry);
+                }
+            }
+            let _ = self.ensure_journals(table);
+        }
+    }
+
+    /// Whether the table's journals are loaded, without copying them.
+    pub(crate) fn ensure_journals_loaded(&self, table: &str) {
+        self.with_journals_mut(table, |_| ());
+    }
+
     /// The append/delete/import journals, rebuilt from the block files on the
     /// first use in this process.
     ///
@@ -2202,15 +2233,19 @@ impl Engine {
             self.journals_from_blocks(&tkey);
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
-        entry.append_totals = Some(appends);
-        entry.append_ts = Some(append_ts);
-        entry.append_copy = Some(append_copy);
-        entry.deleted_ids = Some(deletes);
-        // The journal was just rebuilt: a set built from the old one no longer
-        // describes it.
-        entry.deleted_set = None;
-        entry.delete_ts = Some(delete_ts);
-        entry.imports = Some(imports);
+        // Another thread may have loaded (and since updated) the journals while
+        // this one read the blocks: its copy is the live one.
+        if !entry.journals_loaded() {
+            entry.append_totals = Some(appends);
+            entry.append_ts = Some(append_ts);
+            entry.append_copy = Some(append_copy);
+            entry.deleted_ids = Some(deletes);
+            // The journal was just rebuilt: a set built from the old one no
+            // longer describes it.
+            entry.deleted_set = None;
+            entry.delete_ts = Some(delete_ts);
+            entry.imports = Some(imports);
+        }
         Journals {
             appends: entry.append_totals.clone().unwrap_or_default(),
             append_ts: entry.append_ts.clone().unwrap_or_default(),
@@ -2231,27 +2266,21 @@ impl Engine {
     pub(crate) fn settle_append_at(&self, table: &str, index: usize, ts: u64) {
         // A record `reserve_rows_at` made is found by its ts: a compaction that
         // committed since may have moved it, or merged it away (`usize::MAX`).
-        let index = {
-            let key = self.table_key(table);
-            let mut tables = self.tables.lock().unwrap();
-            tables
-                .get_mut(&key)
-                .and_then(|entry| entry.open_appends.remove(&ts))
-                .unwrap_or(index)
-        };
-        if index == usize::MAX {
-            return;
-        }
-        let n = self.append_totals(table).len();
-        if n == 0 || index >= n {
-            return;
-        }
-        let mut log = self.append_ts(table);
-        log.resize(n, 0);
-        log[index] = ts;
-        let tkey = self.table_key(table);
-        let mut tables = self.tables.lock().unwrap();
-        tables.entry(tkey).or_default().append_ts = Some(log);
+        // The lookup and the stamp are one step under the lock, so a record a
+        // concurrent writer appends keeps its own slot.
+        self.with_journals_mut(table, |entry| {
+            let index = entry.open_appends.remove(&ts).unwrap_or(index);
+            if index == usize::MAX {
+                return;
+            }
+            let n = entry.append_totals.as_ref().map_or(0, Vec::len);
+            if n == 0 || index >= n {
+                return;
+            }
+            let log = entry.append_ts.get_or_insert_with(Vec::new);
+            log.resize(n, 0);
+            log[index] = ts;
+        });
     }
 
     /// Rewrites the append log after a compaction merged `sources` into a new
@@ -2272,6 +2301,7 @@ impl Engine {
     /// their batches unchanged. Dropping them left the log short of rows the
     /// table holds - a checkpoint then never wrote those rows, and a restart
     /// lost them.
+    #[cfg(test)]
     pub(crate) fn rebase_appends(
         &self,
         table: &str,
@@ -2283,6 +2313,28 @@ impl Engine {
         let old_totals = self.append_totals(table);
         let old_ts = self.append_ts(table);
         let old_copy = self.append_copy(table);
+        Self::rebase_append_logs(
+            &old_totals,
+            &old_ts,
+            &old_copy,
+            layout,
+            sources,
+            new_rows,
+            new_ts,
+        )
+    }
+
+    /// [`Self::rebase_appends`] over logs the caller already holds, so it can
+    /// rewrite them under the same lock it read them in.
+    pub(crate) fn rebase_append_logs(
+        old_totals: &[u64],
+        old_ts: &[u64],
+        old_copy: &[u64],
+        layout: &[(u32, u64)],
+        sources: &std::collections::HashSet<u32>,
+        new_rows: u64,
+        new_ts: u64,
+    ) -> RebasedAppends {
         let mut out = RebasedAppends {
             totals: Vec::new(),
             ts: Vec::new(),
@@ -2495,35 +2547,31 @@ impl Engine {
         if count == 0 || first == usize::MAX {
             return;
         }
-        // One journal load for both halves: a second call would clone the
-        // whole cached journal again.
-        let (ids, mut log) = self.load_deletes(table);
-        let n = ids.len();
-        if first >= n {
-            return;
-        }
-        log.resize(n, 0);
-        for value in &mut log[first..(first + count).min(n)] {
-            *value = ts;
-        }
-        let tkey = self.table_key(table);
-        let mut tables = self.tables.lock().unwrap();
-        tables.entry(tkey).or_default().delete_ts = Some(log);
+        self.with_journals_mut(table, |entry| {
+            let n = entry.deleted_ids.as_ref().map_or(0, Vec::len);
+            if first >= n {
+                return;
+            }
+            let log = entry.delete_ts.get_or_insert_with(Vec::new);
+            log.resize(n, 0);
+            for value in &mut log[first..(first + count).min(n)] {
+                *value = ts;
+            }
+        });
     }
 
     /// Stamps the last `count` deletes with the commit timestamp their
     /// transaction got (`BlockVersion::Delete(row_id, commit_ts)`).
     pub(crate) fn settle_delete_ts(&self, table: &str, count: usize, ts: u64) {
-        let (ids, mut log) = self.load_deletes(table);
-        let n = ids.len();
-        if count == 0 || n == 0 {
-            return;
-        }
-        log.resize(n - count.min(n), 0);
-        log.resize(n, ts);
-        let tkey = self.table_key(table);
-        let mut tables = self.tables.lock().unwrap();
-        tables.entry(tkey).or_default().delete_ts = Some(log);
+        self.with_journals_mut(table, |entry| {
+            let n = entry.deleted_ids.as_ref().map_or(0, Vec::len);
+            if count == 0 || n == 0 {
+                return;
+            }
+            let log = entry.delete_ts.get_or_insert_with(Vec::new);
+            log.resize(n - count.min(n), 0);
+            log.resize(n, ts);
+        });
     }
 
     /// Test-only: the production paths call [`Self::reserve_rows_from`].
@@ -2600,34 +2648,7 @@ impl Engine {
             return;
         };
         if index != usize::MAX {
-            if let Some(totals) = entry.append_totals.as_mut() {
-                if index < totals.len() {
-                    let prev = index
-                        .checked_sub(1)
-                        .and_then(|p| totals.get(p).copied())
-                        .unwrap_or(0);
-                    let delta = totals[index].saturating_sub(prev);
-                    totals.remove(index);
-                    for total in &mut totals[index..] {
-                        *total = total.saturating_sub(delta);
-                    }
-                    if let Some(stamps) = entry.append_ts.as_mut() {
-                        if index < stamps.len() {
-                            stamps.remove(index);
-                        }
-                    }
-                    if let Some(kinds) = entry.append_copy.as_mut() {
-                        if index < kinds.len() {
-                            kinds.remove(index);
-                        }
-                    }
-                    for open_idx in entry.open_appends.values_mut() {
-                        if *open_idx != usize::MAX && *open_idx > index {
-                            *open_idx -= 1;
-                        }
-                    }
-                }
-            }
+            entry.remove_append_record(index);
         }
         for &(base, count) in range.ranges().iter().rev() {
             if count == 0 {
@@ -2636,12 +2657,15 @@ impl Engine {
             let seg = (base >> 32) as u32;
             let start_off = (base & 0xffff_ffff) as u32;
             let end_off = start_off + count as u32;
-            if let Some(runs) = entry.seg_appends.get_mut(&seg) {
-                if let Some(pos) = runs.iter().rposition(|&r| r == (start_off, end_off, ts)) {
-                    runs.remove(pos);
-                }
-                if runs.is_empty() {
-                    entry.seg_appends.remove(&seg);
+            if entry.seg_appends.contains_key(&seg) {
+                let seg_appends = Arc::make_mut(&mut entry.seg_appends);
+                if let Some(runs) = seg_appends.get_mut(&seg) {
+                    if let Some(pos) = runs.iter().rposition(|&r| r == (start_off, end_off, ts)) {
+                        runs.remove(pos);
+                    }
+                    if runs.is_empty() {
+                        seg_appends.remove(&seg);
+                    }
                 }
             }
             if entry.segments.get(&seg).is_some_and(|s| s.rows == end_off) {
@@ -2948,7 +2972,11 @@ impl Engine {
                     id: cursor.segment,
                     rows: offset,
                 });
-            entry.seg_appends.entry(cursor.segment).or_default();
+            if !entry.seg_appends.contains_key(&cursor.segment) {
+                Arc::make_mut(&mut entry.seg_appends)
+                    .entry(cursor.segment)
+                    .or_default();
+            }
             entry.note_write();
         }
         let mut batches = cursor.batches.clone();
@@ -3564,9 +3592,15 @@ impl Engine {
         if let Some(cmd) = typed {
             txn.set_typed_commands(vec![cmd]);
         }
-        let committed = self.txn.commit_at_deferred(txn, commit_ts).await;
+        let committed = self
+            .txn
+            .commit_at_deferred_no_sync_or_rollback(txn, commit_ts, async |_| Ok(()), || {})
+            .await;
         self.storage.catalog.invalidate_tables();
         let ts = committed?;
+        // Armed before the first await: a statement dropped inside its effects
+        // or WAL fsync still publishes the ts it owns.
+        let visible = crate::engine::state::BottomGuard::new(&self.txn, ts);
         // The commit stays invisible until its data is in place; the publish
         // runs even when the effects fail, or the commit barrier would wait for
         // a transaction that already owns a timestamp.
@@ -3574,8 +3608,12 @@ impl Engine {
         // safe to drop once a checkpoint has passed me" needs a finite value,
         // and `u64::MAX` is one no checkpoint ever reaches.
         let effect_result = effects(plan, commit_ts).await;
-        self.txn.finish_bottom(ts);
+        let sync_err = self.txn.flush_after_commit(ts).await.err();
+        drop(visible);
         effect_result?;
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
         Ok(out)
     }
 
@@ -8724,13 +8762,14 @@ impl Engine {
             .ok()
             .flatten()
             .and_then(|meta| {
-                self.storage
-                    .catalog
-                    .dropped_segments(
-                        &self.database_id_of(&qualified).to_string(),
-                        &meta.id.to_string(),
-                    )
-                    .ok()
+                // Retired ids included: one `Cleanup` kept a record for must
+                // never name a new segment, or the record would hide that
+                // segment's writes from a replay.
+                self.retired_segments(
+                    &self.database_id_of(&qualified).to_string(),
+                    &meta.id.to_string(),
+                )
+                .ok()
             })
             .unwrap_or_default()
             .into_iter()
@@ -9082,6 +9121,67 @@ impl Engine {
         }
     }
 
+    /// `retired|seg|{db}/{table}/{segment}`: the record `Cleanup` leaves for a
+    /// segment a compaction retired, once it has removed the `drop|seg|` marker
+    /// and the segment's files.
+    ///
+    /// The marker is the only evidence a restart has that the segment's rows
+    /// moved: the original `INSERT`'s `Append` can still be in the WAL, and
+    /// without the record a replay could not tell it from a committed write
+    /// whose segment simply has no block yet.
+    pub(crate) fn retired_segment_key(db_id: &str, table_id: &str, segment: u32) -> String {
+        format!("retired|seg|{db_id}/{table_id}/{segment}")
+    }
+
+    /// Every segment of the table a compaction retired, paired with the commit
+    /// ts at which it was retired: the live `drop|seg|` markers plus the records
+    /// `Cleanup` kept ([`Self::retired_segment_key`]).
+    pub(crate) fn retired_segments_with_ts(
+        &self,
+        db_id: &str,
+        table_id: &str,
+    ) -> Result<Vec<(u32, u64)>> {
+        let mut by_seg: std::collections::BTreeMap<u32, u64> = self
+            .storage
+            .catalog
+            .dropped_segments_with_ts(db_id, table_id)?
+            .into_iter()
+            .collect();
+        let prefix = format!("retired|seg|{db_id}/{table_id}/");
+        for (key, value) in self
+            .storage
+            .catalog
+            .store()
+            .scan_prefix(prefix.as_bytes())?
+        {
+            let key = String::from_utf8_lossy(&key);
+            if let Some(segment) = key
+                .strip_prefix(prefix.as_str())
+                .and_then(|rest| rest.parse::<u32>().ok())
+            {
+                let ts = String::from_utf8_lossy(&value)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                by_seg
+                    .entry(segment)
+                    .and_modify(|existing| *existing = (*existing).min(ts))
+                    .or_insert(ts);
+            }
+        }
+        Ok(by_seg.into_iter().collect())
+    }
+
+    /// Every segment of the table a compaction retired: the live `drop|seg|`
+    /// markers plus the records `Cleanup` kept ([`Self::retired_segment_key`]).
+    pub(crate) fn retired_segments(&self, db_id: &str, table_id: &str) -> Result<Vec<u32>> {
+        Ok(self
+            .retired_segments_with_ts(db_id, table_id)?
+            .into_iter()
+            .map(|(segment, _)| segment)
+            .collect())
+    }
+
     /// `Cleanup` reclaims the segments a compaction deprecated.
     ///
     /// `NewTxn::Compact` only marks them (`drop|seg|…`); `NewCatalog::
@@ -9090,15 +9190,25 @@ impl Engine {
     /// the table is merely compacted (`write_blocks`) and drops them here.
     pub(crate) fn reclaim_deprecated_segments(&self, checkpoint: TxnTimeStamp) -> Result<()> {
         self.reclaim_dropped_entities(checkpoint)?;
+        let (oldest, checkpoint_bound) = (self.txn.oldest_alive_ts(), checkpoint);
+        let reclaimable_ts = |ts: u64| -> bool {
+            let horizon = match (oldest, checkpoint_bound) {
+                (0, 0) => u64::MAX,
+                (0, c) => c,
+                (o, 0) => o,
+                (o, c) => o.min(c),
+            };
+            ts != 0 && ts <= horizon
+        };
+        let store = self.storage.catalog.store().clone();
+        let root = self.blocks_root();
+        type ReclaimEntry = (u64, u64, Vec<u64>, Vec<(u32, u64)>);
+        let mut to_reclaim: Vec<ReclaimEntry> = Vec::new();
+        let mut leftover_retired_dirs: Vec<std::path::PathBuf> = Vec::new();
         for meta in self.storage.catalog.list_tables()? {
             let db_id = self.database_id_of(&meta.name);
-            let dropped = self
-                .storage
-                .catalog
-                .dropped_segments(&db_id.to_string(), &meta.id.to_string())?;
-            if dropped.is_empty() {
-                continue;
-            }
+            let db_s = db_id.to_string();
+            let tbl_s = meta.id.to_string();
             let index_ids: Vec<u64> = self
                 .storage
                 .catalog
@@ -9106,59 +9216,125 @@ impl Engine {
                 .iter()
                 .map(|im| im.id)
                 .collect();
-            // The records being reclaimed live in the C++ key space, i.e. the
-            // catalog store, not in the row store.
-            let store = self.storage.catalog.store().clone();
-            let root = self.blocks_root();
-            for segment in &dropped {
-                for prefix in [
-                    format!("catalog|blk|{db_id}|{}|{segment}|", meta.id),
-                    format!("seg|{db_id}|{}|{segment}|", meta.id),
-                    format!("blk|{db_id}|{}|{segment}|", meta.id),
-                ] {
-                    for (k, _) in store.scan_prefix(prefix.as_bytes())? {
-                        store.delete(&k)?;
+            // Sweep any on-disk segment directory left behind by a previous
+            // cleanup that crashed after persisting `retired|seg|`.
+            let retired_prefix = format!("retired|seg|{db_s}/{tbl_s}/");
+            for (key, value) in store.scan_prefix(retired_prefix.as_bytes())? {
+                let ts = String::from_utf8_lossy(&value)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                if !reclaimable_ts(ts) {
+                    continue;
+                }
+                let key = String::from_utf8_lossy(&key);
+                if let Some(segment) = key
+                    .strip_prefix(retired_prefix.as_str())
+                    .and_then(|rest| rest.parse::<u32>().ok())
+                {
+                    let seg_dir = root.join(format!("db_{db_id}/tbl_{}/seg_{segment}", meta.id));
+                    if seg_dir.exists() {
+                        leftover_retired_dirs.push(seg_dir);
+                    }
+                    for index_id in &index_ids {
+                        let idx_dir = root.join(format!(
+                            "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
+                            meta.id
+                        ));
+                        if idx_dir.exists() {
+                            leftover_retired_dirs.push(idx_dir);
+                        }
                     }
                 }
-                store.delete(
-                    storage::catalog_format::catalog_segment_key(
-                        &db_id.to_string(),
-                        &meta.id.to_string(),
-                        *segment,
-                    )
-                    .as_bytes(),
-                )?;
-                for index_id in &index_ids {
-                    let prefix = format!("idx_chunk|{db_id}|{}|{index_id}|{segment}|", meta.id);
-                    for (k, _) in store.scan_prefix(prefix.as_bytes())? {
-                        store.delete(&k)?;
+            }
+            let dropped: Vec<(u32, u64)> = self
+                .storage
+                .catalog
+                .dropped_segments_with_ts(&db_s, &tbl_s)?
+                .into_iter()
+                .filter(|&(_, ts)| reclaimable_ts(ts))
+                .collect();
+            if dropped.is_empty() {
+                continue;
+            }
+            to_reclaim.push((db_id, meta.id, index_ids, dropped));
+        }
+        for dir in leftover_retired_dirs {
+            storage::chunk_store::remove_tree(dir);
+        }
+        if !to_reclaim.is_empty() {
+            // Phase 1: persist `retired|seg|` records while `drop|seg|` is
+            // still intact and flush RocksDB to SST. If we crash before Phase 2
+            // finishes, both markers survive so readers keep hiding the segment
+            // and the next cleanup finishes unlinking it.
+            let mut retired_puts: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            for (db_id, table_id, _, dropped) in &to_reclaim {
+                let db_s = db_id.to_string();
+                let tbl_s = table_id.to_string();
+                for (segment, drop_ts) in dropped {
+                    retired_puts.push((
+                        Self::retired_segment_key(&db_s, &tbl_s, *segment).into_bytes(),
+                        Some(drop_ts.to_string().into_bytes()),
+                    ));
+                }
+            }
+            store.atomic_batch(&retired_puts)?;
+            store.flush()?;
+
+            // Phase 2: remove the on-disk segment and index-chunk directories
+            // *before* deleting `drop|seg|`, so a crash after Phase 3 never
+            // leaves a `seg_*` directory on disk without its `drop|seg|` mark.
+            for (db_id, table_id, index_ids, dropped) in &to_reclaim {
+                for (segment, _) in dropped {
+                    for index_id in index_ids {
+                        storage::chunk_store::remove_tree(root.join(format!(
+                            "db_{db_id}/tbl_{table_id}/idx_{index_id}/seg_{segment}"
+                        )));
+                    }
+                    storage::chunk_store::remove_tree(
+                        root.join(format!("db_{db_id}/tbl_{table_id}/seg_{segment}")),
+                    );
+                }
+            }
+
+            // Phase 3: delete the reclaimed catalog keys and `drop|seg|`
+            // markers, then flush to SST so `retired|seg|` is the sole durable
+            // retirement evidence.
+            for (db_id, table_id, index_ids, dropped) in &to_reclaim {
+                let db_s = db_id.to_string();
+                let tbl_s = table_id.to_string();
+                for (segment, _) in dropped {
+                    for prefix in [
+                        format!("catalog|blk|{db_id}|{table_id}|{segment}|"),
+                        format!("seg|{db_id}|{table_id}|{segment}|"),
+                        format!("blk|{db_id}|{table_id}|{segment}|"),
+                    ] {
+                        for (k, _) in store.scan_prefix(prefix.as_bytes())? {
+                            store.delete(&k)?;
+                        }
                     }
                     store.delete(
-                        catalog::layout::dropped_index_segment_key(
-                            &db_id.to_string(),
-                            &meta.id.to_string(),
-                            *index_id,
-                            *segment,
-                        )
-                        .as_bytes(),
+                        storage::catalog_format::catalog_segment_key(&db_s, &tbl_s, *segment)
+                            .as_bytes(),
                     )?;
-                    storage::chunk_store::remove_tree(root.join(format!(
-                        "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
-                        meta.id
-                    )));
+                    for index_id in index_ids {
+                        let prefix = format!("idx_chunk|{db_id}|{table_id}|{index_id}|{segment}|");
+                        for (k, _) in store.scan_prefix(prefix.as_bytes())? {
+                            store.delete(&k)?;
+                        }
+                        store.delete(
+                            catalog::layout::dropped_index_segment_key(
+                                &db_s, &tbl_s, *index_id, *segment,
+                            )
+                            .as_bytes(),
+                        )?;
+                    }
+                    store.delete(
+                        catalog::layout::dropped_segment_key(&db_s, &tbl_s, *segment).as_bytes(),
+                    )?;
                 }
-                store.delete(
-                    catalog::layout::dropped_segment_key(
-                        &db_id.to_string(),
-                        &meta.id.to_string(),
-                        *segment,
-                    )
-                    .as_bytes(),
-                )?;
-                storage::chunk_store::remove_tree(
-                    root.join(format!("db_{db_id}/tbl_{}/seg_{segment}", meta.id)),
-                );
             }
+            store.flush()?;
         }
         // Directories of tables that no longer exist at all: `DROP TABLE` /
         // `DROP DATABASE` removes the catalog records, so the loop above never
@@ -9175,16 +9351,6 @@ impl Engine {
         // sweep has to honour the same one, so a `tbl_N` is only unreferenced
         // **and** eligible, not merely unreferenced. A table dropped before the
         // checkpoint is removed by its marker there, so nothing leaks.
-        let (oldest, checkpoint_bound) = (self.txn.oldest_alive_ts(), checkpoint);
-        let reclaimable_ts = |ts: u64| -> bool {
-            let horizon = match (oldest, checkpoint_bound) {
-                (0, 0) => u64::MAX,
-                (0, c) => c,
-                (o, 0) => o,
-                (o, c) => o.min(c),
-            };
-            ts != 0 && ts <= horizon
-        };
         let live: std::collections::HashSet<(String, String)> = self
             .storage
             .catalog
@@ -9499,6 +9665,7 @@ impl Engine {
             format!("drop|idx_seg|{db_id}/{table_id}/"),
             format!("drop|blk_col|{db_id}/{table_id}/"),
             format!("drop|tbl_col|{db_id}/{table_id}/"),
+            format!("retired|seg|{db_id}/{table_id}/"),
         ] {
             keys.extend(
                 store

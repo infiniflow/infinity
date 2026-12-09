@@ -713,17 +713,18 @@ async fn a_segment_is_skipped_only_when_both_floors_cover_it() {
         "both floors cover every record, so the skip is right: {} row(s) replayed",
         appends.iter().map(|a| a.rows.len()).sum::<usize>()
     );
-    // With per-segment floors, `segments = { 4 => frame }` and `dropped_segments = {}`
-    // (post-CLEANUP) still must not skip a sealed WAL segment at the file level:
-    // if an absent higher segment (e.g. segment 5) sat in that sealed file,
-    // `needs_segment` must be reached, while lower segment 0 stays covered.
+    // With per-segment floors, `segments = { 4 => frame }` and segment 0 known
+    // only through the retirement record `Cleanup` keeps (post-CLEANUP) still
+    // must not skip a sealed WAL segment at the file level: if an absent higher
+    // segment (e.g. segment 5) sat in that sealed file, `needs_segment` must be
+    // reached, while retired segment 0 stays covered.
     let mut seg_floors = std::collections::HashMap::new();
     seg_floors.insert(
         "default_db.t".to_string(),
         TableBlockFloor {
             segments: [(4, frame)].into_iter().collect(),
             blocks: Default::default(),
-            dropped_segments: Default::default(),
+            dropped_segments: [0].into_iter().collect(),
             default_floor: 0,
         },
     );
@@ -746,7 +747,34 @@ async fn a_segment_is_skipped_only_when_both_floors_cover_it() {
         .unwrap();
     assert!(
         seg_appends.is_empty(),
-        "lower segment 0 below merged segment 4 stays covered: {seg_appends:?}"
+        "retired segment 0 below merged segment 4 stays covered: {seg_appends:?}"
+    );
+    // Without a retirement record, a lower segment with no block is a WAL-only
+    // write: the higher segment's newer floor says nothing about it.
+    let unretired = TableBlockFloor {
+        segments: [(4, frame)].into_iter().collect(),
+        blocks: Default::default(),
+        dropped_segments: Default::default(),
+        default_floor: 0,
+    };
+    assert!(unretired.needs_segment(0, 1));
+    assert!(unretired.needs_append_range(0, 0, 3, 1));
+    assert!(unretired.needs_append_row(0, 2, 1));
+    let mut seg_floors = std::collections::HashMap::new();
+    seg_floors.insert("default_db.t".to_string(), unretired);
+    let mut seg_appends = Vec::new();
+    let mut seg_deletes = Vec::new();
+    m.recover_into_segment_floors(frame, &seg_floors, &mut seg_appends, &mut seg_deletes)
+        .await
+        .unwrap();
+    assert_eq!(
+        seg_appends
+            .iter()
+            .filter(|a| a.table == "default_db.t")
+            .map(|a| a.rows.len())
+            .sum::<usize>(),
+        2,
+        "a WAL-only append into lower segment 0 is replayed: {seg_appends:?}"
     );
 }
 
@@ -1360,4 +1388,104 @@ async fn append_cleanup_respects_reserved_write_turn() {
         mgr.current_ts() >= cleanup_ts,
         "dropping the WriteTurn must release the buffered cleanup timestamp"
     );
+}
+
+/// A commit dropped after its prepare and before its WAL append (here inside
+/// `before_wal`, the same as waiting for the WAL guard) undoes the prepare,
+/// hands its turn on and lets the visibility clock pass it.
+#[tokio::test]
+async fn a_commit_dropped_before_its_wal_append_runs_its_rollback() {
+    let dir = tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let rolled_back = std::sync::atomic::AtomicBool::new(false);
+    let prepared = std::sync::atomic::AtomicBool::new(false);
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 1), b"v1".to_vec());
+    let commit = m.commit_at_deferred_or_rollback(
+        t,
+        ts,
+        async |_| {
+            prepared.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            Ok(())
+        },
+        || rolled_back.store(true, Ordering::SeqCst),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), commit)
+            .await
+            .is_err(),
+        "the commit must still be inside its prepare"
+    );
+    drop(turn);
+    assert!(prepared.load(Ordering::SeqCst));
+    assert!(
+        rolled_back.load(Ordering::SeqCst),
+        "a cancelled prepare must be undone"
+    );
+    let mut t = m.begin();
+    t.put(row("default_db.t", 2), b"v2".to_vec());
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), m.commit(t))
+        .await
+        .expect("the turn was handed on")
+        .unwrap();
+    assert!(m.current_ts() >= next, "the clock passed the abandoned ts");
+}
+
+/// A commit that reached the log keeps its prepare: its rollback never runs.
+#[tokio::test]
+async fn a_committed_transaction_never_runs_its_rollback() {
+    let dir = tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let rolled_back = std::sync::atomic::AtomicBool::new(false);
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 1), b"v1".to_vec());
+    let (committed, sync_err) = m
+        .commit_at_deferred_or_rollback(
+            t,
+            ts,
+            async |_| Ok(()),
+            || rolled_back.store(true, Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+    drop(turn);
+    assert!(sync_err.is_none());
+    m.finish_bottom(committed);
+    assert!(!rolled_back.load(Ordering::SeqCst));
+    assert!(m.current_ts() >= committed);
+}
+
+#[tokio::test]
+async fn commit_no_sync_lets_caller_finish_bottom_before_wal_flush() {
+    let dir = tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let rolled_back = std::sync::atomic::AtomicBool::new(false);
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 1), b"v1".to_vec());
+    let committed = m
+        .commit_at_deferred_no_sync_or_rollback(
+            t,
+            ts,
+            async |_| Ok(()),
+            || rolled_back.store(true, Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+    drop(turn);
+    assert_eq!(committed, ts);
+    assert!(!rolled_back.load(Ordering::SeqCst));
+    // Visibility clock stays below `ts` while the caller owns the bottom half
+    // and awaits `flush_after_commit(ts)`.
+    assert!(m.current_ts() < ts);
+    m.flush_after_commit(ts).await.unwrap();
+    assert!(m.current_ts() < ts);
+    m.finish_bottom(ts);
+    assert!(m.current_ts() >= ts);
 }

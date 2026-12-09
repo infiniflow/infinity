@@ -1794,12 +1794,43 @@ impl Engine {
         let compact_lock = self.compact_lock(table);
         let _compact = compact_lock.lock().await;
         let gate = self.batch_gate(table);
-        let batch = gate.lock().await;
-        let migrated = self.tables.lock().unwrap().remove(&old_tkey);
-        if let Some(entry) = migrated {
-            self.tables.lock().unwrap().insert(new_tkey.clone(), entry);
+        // Keep `_batch` held through `ddl_commit_typed` so no concurrent
+        // `INSERT` sees `old_tkey` missing while the rename is in flight, and
+        // restore `old_tkey` if the commit fails or is cancelled.
+        let _batch = gate.lock().await;
+        struct RenameEntryGuard<'a> {
+            tables: &'a std::sync::Mutex<
+                std::collections::HashMap<String, crate::engine::state::TableEntry>,
+            >,
+            old_key: String,
+            new_key: String,
+            armed: bool,
         }
-        drop(batch);
+        impl Drop for RenameEntryGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut tables = self.tables.lock().unwrap();
+                    if let Some(entry) = tables.remove(&self.new_key) {
+                        tables.entry(self.old_key.clone()).or_insert(entry);
+                    }
+                }
+            }
+        }
+        let moved = {
+            let mut tables = self.tables.lock().unwrap();
+            if let Some(entry) = tables.remove(&old_tkey) {
+                tables.insert(new_tkey.clone(), entry);
+                true
+            } else {
+                false
+            }
+        };
+        let mut rename_guard = RenameEntryGuard {
+            tables: &self.tables,
+            old_key: old_tkey,
+            new_key: new_tkey,
+            armed: moved,
+        };
         // move the secondary-index declarations; the old table entry
         // (whose registries refer to the old row ids) is dropped and
         // rebuilt from the renamed rows below.
@@ -1836,6 +1867,7 @@ impl Engine {
             |_| rename_cmd,
         )
         .await?;
+        rename_guard.armed = false;
         if let Some(meta) = self.storage.catalog.get_table_by_name(new_name)? {
             self.register_table_ids(&meta);
         }
