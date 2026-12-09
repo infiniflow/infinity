@@ -3408,6 +3408,43 @@ mod tests {
         (Catalog::with_store(store), counts)
     }
 
+    #[test]
+    fn index_chunk_and_coverage_publish_in_one_batch() {
+        let dir = tempdir().unwrap();
+        let (c, counts) = counting_catalog(dir.path());
+        let set = layout::SegmentSet {
+            db_id: "1".into(),
+            table_id: "0".into(),
+            segments: Vec::new(),
+        };
+        let segment = layout::IndexSegment {
+            index_id: 1,
+            segment_id: 0,
+            chunks: Vec::new(),
+        };
+        let chunk = layout::IndexChunk {
+            chunk_id: 0,
+            base_name: String::new(),
+            base_row_id: 0,
+            row_count: 3,
+            term_count: 4,
+            index_size: 0,
+            commit_ts: 7,
+        };
+        counts.reset();
+        let written = c.append_index_chunk(&set, &segment, &chunk).unwrap();
+        assert_eq!(counts.get("puts"), 0);
+        assert_eq!(counts.get("batches"), 1);
+        assert_eq!(counts.get("items"), written);
+        let covered = layout::read_index_coverage(c.store().as_ref(), "1", "0", "1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            covered,
+            layout::read_index_chunks(c.store().as_ref(), "1", "0", "1").unwrap()
+        );
+    }
+
     /// `DROP TABLE` is one commit: the name and the table record go together.
     #[test]
     fn drop_table_is_one_batch() {

@@ -38,6 +38,7 @@ protected:
     const RowID begin_row_id_ = {};
     std::atomic_flag have_ivf_index_ = {};
     mutable std::shared_mutex rw_mutex_ = {};
+    u32 covered_row_count_ = 0; // Physical slots, including NULLs, for the catalog range.
     u32 input_row_count_ = 0;
     u32 input_embedding_count_ = 0;
     IVF_Index_Storage *ivf_index_storage_ = nullptr;

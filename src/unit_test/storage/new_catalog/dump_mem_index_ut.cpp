@@ -7027,18 +7027,10 @@ TEST_P(TestTxnDumpMemIndex, mem_index_gap_ranges) {
         EXPECT_EQ(ranges[0].second, u64(500));
     }
 
-    // A missing chunk in the middle of the segment (e.g. an aborted dump). This used to be a
-    // fatal "Chunk index row alignment error" at startup; it must be rebuilt instead.
+    // A hole before a later live chunk invalidates this segment's recovery.
     {
         CoveredRanges covered = {{0, 8192}, {24576, 28672}};
-        std::vector<BlockID> block_ids = {0, 1, 2, 3};
-        std::vector<size_t> block_row_cnts = {8192, 8192, 8192, 4096};
-        auto ranges = NewTxn::ComputeMemIndexGapRanges(segment_id, covered, block_ids, block_row_cnts, block_capacity);
-        ASSERT_EQ(ranges.size(), size_t(2));
-        EXPECT_EQ(ranges[0].first.segment_offset_, 8192u);
-        EXPECT_EQ(ranges[0].second, u64(8192));
-        EXPECT_EQ(ranges[1].first.segment_offset_, 16384u);
-        EXPECT_EQ(ranges[1].second, u64(8192));
+        EXPECT_TRUE(NewTxn::ComputeMemIndexGapRanges(segment_id, covered, {0, 1, 2, 3}, {8192, 8192, 8192, 4096}, block_capacity).empty());
     }
 
     // A chunk that declares a narrower range than it really covers (rows without index entries,
@@ -7100,6 +7092,25 @@ TEST_P(TestTxnDumpMemIndex, mem_index_gap_ranges_matches_row_oracle) {
             covered.emplace_back(begin, begin + len);
         }
 
+        if (iteration % 2 == 0) {
+            const SegmentOffset end = static_cast<SegmentOffset>(block_starts.back() + block_row_cnts.back());
+            if (end >= 2) {
+                const SegmentOffset middle = 1 + next_rand() % (end - 1);
+                covered = {{middle, end}, {0, middle}};
+            }
+        }
+        auto sorted = covered;
+        std::ranges::sort(sorted);
+        SegmentOffset end = 0;
+        bool valid = true;
+        for (auto [lo, hi] : sorted) {
+            valid &= lo == end && hi > lo;
+            end = hi;
+        }
+        if (!valid || end > block_starts.back() + block_row_cnts.back()) {
+            EXPECT_TRUE(NewTxn::ComputeMemIndexGapRanges(segment_id, covered, block_ids, block_row_cnts, block_capacity).empty());
+            continue;
+        }
         // Oracle: rebuild the gaps row by row, per block.
         std::vector<std::pair<SegmentOffset, u64>> expected;
         for (size_t i = 0; i < block_cnt; ++i) {

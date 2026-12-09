@@ -539,12 +539,13 @@ impl Engine {
         // fresh index has no sealed segment at all - an empty list here must not
         // skip the memory segment below, which is what made every query after
         // `CREATE INDEX` fall back to a full table scan.
-        let segments = {
+        let (segments, trust_label_count) = {
             let tables = self.tables.lock().unwrap();
-            tables
-                .get(&tkey)
-                .and_then(|e| e.vector.get(&index_id).cloned())
-                .unwrap_or_default()
+            let entry = tables.get(&tkey)?;
+            (
+                entry.vector.get(&index_id).cloned().unwrap_or_default(),
+                !entry.invalid_hnsw_coverage.contains(&index_id),
+            )
         };
         // Every sealed segment is its own graph; the query searches each
         // and merges the results through the reference's `MergeKnn`
@@ -643,7 +644,7 @@ impl Engine {
                 .iter()
                 .map(|&(node, _)| seg.labels[node] as usize)
                 .collect();
-            if all_covered(q, labelled) {
+            if trust_label_count && all_covered(q, labelled) {
                 let scored: Vec<(usize, f64, f64)> = raw
                     .iter()
                     .map(|&(node, d)| {
@@ -728,7 +729,7 @@ impl Engine {
             .iter()
             .map(|&(_, r)| r as usize)
             .collect();
-        if all_covered(q, labelled) {
+        if trust_label_count && all_covered(q, labelled) {
             let scored = can_prescore.then(|| plain_scored(merge.hits_by_idx(0)));
             return answered_scored(candidates, Vec::new(), scored);
         }

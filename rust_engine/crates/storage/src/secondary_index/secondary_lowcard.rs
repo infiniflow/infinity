@@ -408,48 +408,43 @@ impl LowCardReader {
         }
         let begin = self.lower_bound(&lo);
         let stop = self.upper_bound(&hi);
-        let mut out = Vec::new();
-        for i in begin..stop {
-            out.extend(self.bitmap_at(i));
-        }
-        out
+        self.bitmaps()
+            .skip(begin)
+            .take(stop - begin)
+            .flat_map(|bytes| decode_bitmap(bytes).unwrap_or_default())
+            .collect()
     }
 
     /// Every segment offset the chunk holds, ascending and de-duplicated.
-    ///
-    /// Same contract as the high-cardinality reader's: coverage is the ids a
-    /// chunk actually holds, not `[base, base + row_count)`.
     pub fn offsets(&self) -> Vec<u32> {
-        let mut out: Vec<u32> = Vec::new();
-        for i in 0..self.count {
-            out.extend(self.bitmap_at(i));
-        }
+        let mut out: Vec<_> = self
+            .bitmaps()
+            .flat_map(|bytes| decode_bitmap(bytes).unwrap_or_default())
+            .collect();
         out.sort_unstable();
         out.dedup();
         out
     }
 
-    /// Decodes the posting list of key `i`.
-    ///
-    /// Walk to it: every earlier entry carries an `i32` size prefix.
     fn bitmap_at(&self, i: usize) -> Vec<u32> {
-        let mut at = 4 + self.keys_len();
-        for _ in 0..i {
-            if at + 4 > self.map.len() {
-                return Vec::new();
-            }
-            let size = i32::from_le_bytes(self.map[at..at + 4].try_into().unwrap()) as usize;
-            at += 4 + size;
-        }
-        // `i32 bitmap_size`, then `WriteAdv`: `u32 count_`, `i32 size`, bitmap.
-        if at + 12 > self.map.len() {
-            return Vec::new();
-        }
-        let bitmap_size = i32::from_le_bytes(self.map[at..at + 4].try_into().unwrap()) as usize;
-        let size = i32::from_le_bytes(self.map[at + 8..at + 12].try_into().unwrap()) as usize;
-        let start = at + 12;
-        let end = (start + size).min(at + 4 + bitmap_size).min(self.map.len());
-        decode_bitmap(&self.map[start..end]).unwrap_or_default()
+        self.bitmaps()
+            .nth(i)
+            .and_then(|bytes| decode_bitmap(bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn bitmaps(&self) -> impl Iterator<Item = &[u8]> {
+        let mut rest = self.map.get(4 + self.keys_len()..).unwrap_or_default();
+        std::iter::from_fn(move || {
+            let size = usize::try_from(i32::from_le_bytes(rest.get(..4)?.try_into().ok()?)).ok()?;
+            let (record, next) = rest.get(4..)?.split_at_checked(size)?;
+            rest = next;
+            // WriteAdv stores a count and a nested serialized bitmap size.
+            let size =
+                usize::try_from(i32::from_le_bytes(record.get(4..8)?.try_into().ok()?)).ok()?;
+            record.get(8..)?.get(..size)
+        })
+        .take(self.count)
     }
 }
 

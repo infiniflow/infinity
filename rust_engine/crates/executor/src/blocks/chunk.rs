@@ -98,39 +98,6 @@ pub(crate) fn publish_secondary_chunks_from_dir(
     chunks
 }
 
-/// The chunks a low-cardinality segment directory already holds.
-pub(crate) fn publish_lowcard_chunks_from_dir(seg_dir: &Path, segment: u32) -> Vec<IndexChunk> {
-    use storage::secondary_lowcard::LowCardReader;
-    let Ok(entries) = std::fs::read_dir(seg_dir) else {
-        return Vec::new();
-    };
-    let mut chunks = Vec::new();
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Some(id) = name
-            .strip_prefix("chunk_")
-            .and_then(|rest| rest.strip_suffix(".idx"))
-            .and_then(|id| id.parse::<u32>().ok())
-        else {
-            continue;
-        };
-        let Ok(reader) = LowCardReader::open(&entry.path()) else {
-            continue;
-        };
-        chunks.push(IndexChunk {
-            chunk_id: id,
-            base_name: String::new(),
-            base_row_id: u64::from(segment) << 32,
-            row_count: reader.len() as u64,
-            term_count: 0,
-            index_size: 0,
-            commit_ts: 0,
-        });
-    }
-    chunks.sort_by_key(|c| c.chunk_id);
-    chunks
-}
-
 /// Publishes the chunks one BMP dump produced, from the memory index it sealed.
 ///
 /// `pending` is the images `SparseIndex::seal` just encoded - **one per
@@ -262,14 +229,10 @@ pub(crate) fn publish_fulltext_chunks(
     chunks
 }
 
-/// The `chunk_{id}.idx` files of an index that writes them in place (HNSW, IVF,
-/// PLAID). An HNSW chunk's header carries its vector count, so a multi-chunk
-/// index can be described exactly; the other kinds still write one chunk, which
-/// covers the whole snapshot.
+/// Discover chunk files for index kinds without a dedicated catalog publisher.
 pub(crate) fn publish_chunk_files(
     seg_dir: &Path,
     rows: u64,
-    hnsw: bool,
     segment: u32,
     deprecated: &std::collections::HashSet<u64>,
 ) -> Vec<IndexChunk> {
@@ -292,52 +255,16 @@ pub(crate) fn publish_chunk_files(
             ids.push(id);
         }
     }
-    if !hnsw {
-        // One chunk per dump, under **its own** id: a literal 0 would append a
-        // second record next to the one `write_ivf_index` published.
-        //
-        // The chunks **tile** the segment: a dump covers the rows its memory
-        // index buffered since the previous dump (`IVFIndexInMem`'s
-        // `begin_row_id_`/`input_row_count_`), so chunk *k* starts where chunk
-        // *k-1* ended. Their row counts come from the chunk header
-        // (`[row_count][embedding_count][dimension][centroid_count]`); the
-        // `rows` argument is only the fallback for a directory whose header
-        // cannot be read.
-        ids.sort_unstable();
-        let mut chunks = Vec::new();
-        let mut base_row_id = 0u64;
-        for id in ids {
-            let row_count = storage::chunk_store::chunk_store()
-                .read(&seg_dir.join(format!("chunk_{id}.idx")))
-                .ok()
-                .filter(|bytes| bytes.len() >= 8)
-                .map(|bytes| u64::from(u32::from_le_bytes(bytes[0..4].try_into().unwrap())))
-                .unwrap_or(rows);
-            chunks.push(IndexChunk {
-                chunk_id: id,
-                base_name: String::new(),
-                base_row_id: (u64::from(segment) << 32) | base_row_id,
-                row_count,
-                term_count: 0,
-                index_size: 0,
-                commit_ts: 0,
-            });
-            base_row_id += row_count;
-        }
-        return chunks;
-    }
     ids.sort_unstable();
     let mut chunks = Vec::new();
     let mut base_row_id = 0u64;
     for id in ids {
-        // `[M][ef_construction][cur_vec_num]…` — the third u64 is this chunk's
-        // vector count (`HnswHeader::cur_vec_num`, `knn_format.rs:44`).
         let row_count = storage::chunk_store::chunk_store()
             .read(&seg_dir.join(format!("chunk_{id}.idx")))
             .ok()
-            .filter(|bytes| bytes.len() >= 24)
-            .map(|bytes| u64::from_le_bytes(bytes[16..24].try_into().unwrap()))
-            .unwrap_or(0);
+            .filter(|bytes| bytes.len() >= 8)
+            .map(|bytes| u64::from(u32::from_le_bytes(bytes[0..4].try_into().unwrap())))
+            .unwrap_or(rows);
         chunks.push(IndexChunk {
             chunk_id: id,
             base_name: String::new(),

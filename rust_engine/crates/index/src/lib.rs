@@ -136,6 +136,8 @@ pub struct SecondaryIndex {
     published: RwLock<Arc<Map>>,
     /// RCU `dirty_map_`: everything written since the last fold.
     pending: Mutex<Map>,
+    /// Physical row bounds of inputs without a key, by segment.
+    unindexed: Mutex<BTreeMap<u64, (u32, u32)>>,
     /// Row entries in both maps (C++ `GetRowCount`), maintained on insert.
     rows: AtomicUsize,
     /// Approximate heap bytes, maintained by the mutators.
@@ -165,6 +167,7 @@ impl Default for SecondaryIndex {
         Self {
             published: RwLock::new(Arc::new(Map::new())),
             pending: Mutex::new(Map::new()),
+            unindexed: Mutex::default(),
             rows: AtomicUsize::new(0),
             bytes: AtomicUsize::new(0),
             published_keys: AtomicUsize::new(0),
@@ -176,6 +179,7 @@ impl Clone for SecondaryIndex {
     fn clone(&self) -> Self {
         // `pending` first, like every reader: `fold` takes it before it
         // republishes, so the two views cannot disagree.
+        let unindexed = self.unindexed.lock().unwrap();
         let pending = self.pending.lock().unwrap().clone();
         let published = self.snapshot();
         Self {
@@ -184,6 +188,7 @@ impl Clone for SecondaryIndex {
             bytes: AtomicUsize::new(self.bytes.load(AtomicOrdering::Relaxed)),
             published_keys: AtomicUsize::new(self.published_keys.load(AtomicOrdering::Relaxed)),
             pending: Mutex::new(pending),
+            unindexed: Mutex::new(unindexed.clone()),
         }
     }
 }
@@ -195,9 +200,42 @@ impl Clone for SecondaryIndex {
 /// chunk it writes becoming visible a reader would see neither copy. The dump
 /// keeps the taken entries here, and readers merge them, until the chunk is
 /// registered (`Engine::seal_secondary_index`).
-pub struct SealedTail(Map);
+pub struct SealedTail(Map, BTreeMap<u64, (u32, u32)>);
 
 impl SealedTail {
+    /// One independently retryable tail per segment, matching catalog publication.
+    pub fn into_segments(self) -> Vec<Self> {
+        if self.1.len() <= 1 {
+            return if self.is_empty() {
+                Vec::new()
+            } else {
+                vec![self]
+            };
+        }
+        let mut segments: BTreeMap<_, _> = self
+            .1
+            .into_iter()
+            .map(|(seg, bounds)| (seg, Self(Map::new(), BTreeMap::from([(seg, bounds)]))))
+            .collect();
+        for (key, ids) in self.0 {
+            for group in ids.chunk_by(|a, b| a >> 32 == b >> 32) {
+                segments
+                    .get_mut(&(group[0] >> 32))
+                    .expect("sealed segment bounds")
+                    .0
+                    .entry(key.clone())
+                    .or_default()
+                    .extend_from_slice(group);
+            }
+        }
+        segments.into_values().collect()
+    }
+
+    /// First and last physical offsets consumed by this dump, including NULLs.
+    pub fn bounds(&self) -> &BTreeMap<u64, (u32, u32)> {
+        &self.1
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -292,6 +330,10 @@ impl SecondaryIndex {
     /// memory tail is dumped into a sealed segment (the reference's
     /// `PopMemIndex`).
     pub fn take(&self) -> Map {
+        self.seal().0
+    }
+
+    fn take_entries(&self) -> Map {
         let mut pending = self.pending.lock().unwrap();
         let published =
             std::mem::replace(&mut *self.published.write().unwrap(), Arc::new(Map::new()));
@@ -314,7 +356,27 @@ impl SecondaryIndex {
     /// form readers can still query until the chunk that holds them is
     /// registered.
     pub fn seal(&self) -> SealedTail {
-        SealedTail(self.take())
+        let mut unindexed = self.unindexed.lock().unwrap();
+        let entries = self.take_entries();
+        let mut bounds = BTreeMap::new();
+        for &id in entries.values().flatten() {
+            let offset = id as u32;
+            let span = bounds
+                .entry(id >> 32)
+                .or_insert_with(|| unindexed.remove(&(id >> 32)).unwrap_or((offset, offset)));
+            span.0 = span.0.min(offset);
+            span.1 = span.1.max(offset);
+        }
+        SealedTail(entries, bounds)
+    }
+
+    /// Input slots that produce no key still determine a chunk's physical bounds.
+    pub fn note_unindexed(&self, id: RowID) {
+        let offset = id as u32;
+        let mut spans = self.unindexed.lock().unwrap();
+        let span = spans.entry(id >> 32).or_insert((offset, offset));
+        span.0 = span.0.min(offset);
+        span.1 = span.1.max(offset);
     }
 
     /// Whether `row_id` is already recorded under `key`.
@@ -478,6 +540,7 @@ impl SecondaryIndex {
         Ok(Self {
             published: RwLock::new(Arc::new(map)),
             pending: Mutex::new(Map::new()),
+            unindexed: Mutex::default(),
             rows: AtomicUsize::new(rows),
             bytes: AtomicUsize::new(bytes),
             published_keys: AtomicUsize::new(keys),

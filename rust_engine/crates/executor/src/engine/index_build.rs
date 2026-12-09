@@ -26,92 +26,28 @@ use index::maintain::IndexMaintainer;
 /// every start to report that nothing happened.
 const SLOW_INDEX_RECOVERY_MS: u128 = 20;
 
-/// One chunk's offsets as sorted, non-overlapping half-open ranges.
-///
-/// The **set** form (`BTreeSet<u32>`) was the cost of a reopen: an 8.4 M row
-/// secondary index inserted every offset of every chunk into a tree - hundreds
-/// of megabytes of nodes - to answer "does this row have a chunk", a question a
-/// range list answers with a comparison. Both readers hand the offsets out in
-/// order, so one pass compresses them.
-fn offset_ranges(offsets: impl IntoIterator<Item = u32>) -> Vec<(u32, u32)> {
-    let mut sorted: Vec<u32> = offsets.into_iter().collect();
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut out: Vec<(u32, u32)> = Vec::new();
-    for offset in sorted {
-        match out.last_mut() {
-            // `last.1` is exclusive, so the range grows only when the next
-            // offset is exactly its end.
-            Some(last) if last.1 == offset => last.1 = offset.saturating_add(1),
-            _ => out.push((offset, offset.saturating_add(1))),
+/// End offset of the continuous chunk prefix. An invalid segment has no
+/// recoverable tail. Offsets are checked before adding the chunk length.
+pub(crate) fn chunk_prefix(
+    segment: u32,
+    entries: &mut [(u64, catalog::layout::ChunkInfo)],
+    extent: u64,
+) -> std::result::Result<u64, String> {
+    entries.sort_unstable_by_key(|(_, info)| info.base_row_id);
+    let mut end = 0;
+    for (id, chunk) in entries {
+        let base = chunk.base_row_id;
+        let offset = u64::from(base as u32);
+        if base >> 32 != u64::from(segment)
+            || offset != end
+            || chunk.row_count == 0
+            || chunk.row_count > extent.min(1u64 << 32).saturating_sub(offset)
+        {
+            return Err(format!("chunk {id} has base {base} and length {}, expected segment {segment} offset {end} within {extent} slots", chunk.row_count));
         }
+        end += chunk.row_count;
     }
-    out
-}
-
-/// [`offset_ranges`] of several chunks of one segment, merged.
-fn merge_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
-    ranges.sort_unstable();
-    let mut out: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
-    for (begin, end) in ranges {
-        match out.last_mut() {
-            Some(last) if begin <= last.1 => last.1 = last.1.max(end),
-            _ => out.push((begin, end)),
-        }
-    }
-    out
-}
-
-/// Where a secondary index's published chunks reach: per segment, the offsets
-/// they hold as merged ranges.
-type CoveredRanges = std::collections::BTreeMap<u32, Vec<(u32, u32)>>;
-
-/// Whether `offset` is one of `ranges`.
-fn ranges_contain(ranges: &[(u32, u32)], offset: u32) -> bool {
-    // The ranges are sorted and disjoint, so the candidate is the last one that
-    // starts at or before `offset`.
-    let at = ranges.partition_point(|(begin, _)| *begin <= offset);
-    at > 0 && offset < ranges[at - 1].1
-}
-
-/// The ids in `rows` that no range of `ranges` covers.
-///
-/// Both are sorted (and the ranges are merged and disjoint, as
-/// [`merge_covered_ranges`] leaves them), so one pass with a moving range
-/// pointer answers every id. The `iter().any()` this replaces was
-/// O(rows × chunks), and a test is what made that cost visible: on an 8.4 M row
-/// table with hundreds of chunks the restart compared every row against every
-/// range - hundreds of millions of comparisons, seconds of startup spent
-/// deciding which rows were missing before one of them was read.
-///
-/// `rows` is the id list [`Engine::row_ids_including_deleted`] returns, which is
-/// sorted and deduped; the pointer only moves forward, so an unsorted list would
-/// silently mis-classify.
-fn ids_outside(ranges: &[(u64, u64)], rows: &[usize]) -> Vec<usize> {
-    let mut at = 0usize;
-    let mut gap = Vec::new();
-    for &row in rows {
-        let seq = row as u64;
-        // The ranges before `at` end at or below `seq`, so they cannot hold it.
-        while at < ranges.len() && ranges[at].1 <= seq {
-            at += 1;
-        }
-        // `ranges[at]` is the first range ending above `seq`: the id is covered
-        // only when it starts at or below it.
-        if at == ranges.len() || seq < ranges[at].0 {
-            gap.push(row);
-        }
-    }
-    gap
-}
-
-/// How many offsets below `limit` the ranges cover.
-fn ranges_covered_below(ranges: &[(u32, u32)], limit: u32) -> u64 {
-    ranges
-        .iter()
-        .filter(|(begin, _)| *begin < limit)
-        .map(|(begin, end)| u64::from((*end).min(limit).saturating_sub(*begin)))
-        .sum()
+    Ok(end)
 }
 
 /// One secondary index column's readers, snapshotted under the table lock so
@@ -195,12 +131,15 @@ impl Engine {
         let profile = std::env::var_os("INFINITY_PROFILE_OPEN").is_some();
         for im in self.storage.catalog.list_indexes()? {
             let started = std::time::Instant::now();
+            if (im.index_type.eq_ignore_ascii_case("BMP")
+                || im.index_type.eq_ignore_ascii_case("SPARSE"))
+                && !self.can_recover_whole_index(&im)?
+            {
+                continue;
+            }
             if is_secondary_kind(&im.index_type) {
-                // A functional index's column is its expression: restore how to
-                // evaluate it from the record (`FUNC`/`FUNC_COLUMN`/`FUNC_RETURN`,
-                // the reference's `func_col_params` and `func_return_type`), then
-                // rebuild it from its base column.
-                if let Some(function) = self.functional_from_meta(&im) {
+                let function = self.functional_from_meta(&im);
+                if let Some(function) = &function {
                     self.register_functional_index(
                         &im.table,
                         &im.column,
@@ -208,18 +147,8 @@ impl Engine {
                         &function.func,
                         &function.returns,
                     );
-                    self.build_index(&im.table, &im.column)?;
-                } else if self
-                    .table_schema(&im.table)?
-                    .iter()
-                    .any(|c| c == &im.column)
-                {
-                    // Map the published chunks and index only the rows they do
-                    // not cover, instead of re-reading the whole column: a
-                    // reopened table keeps its chunk readers and its memory tail
-                    // holds exactly the gap.
-                    self.load_secondary_index(&im)?;
                 }
+                self.load_secondary_index(&im, function.as_ref())?;
             }
             // A vector index's persisted HNSW graph, loaded so the search path
             // can walk it (best-effort: a table without a mirror just brute
@@ -243,7 +172,8 @@ impl Engine {
             // (`update_sparse_indexes`) has nothing to feed and the next
             // `DumpIndex` seals an empty tail - which is why the second run of
             // a mutated table produced no second chunk.
-            if im.index_type.eq_ignore_ascii_case("BMP")
+            if (im.index_type.eq_ignore_ascii_case("BMP")
+                || im.index_type.eq_ignore_ascii_case("SPARSE"))
                 && self
                     .table_schema(&im.table)?
                     .iter()
@@ -291,12 +221,17 @@ impl Engine {
     /// `base_row_id` and `row_count`, so the covered ranges are known without
     /// reading a single row; only the gaps are scanned (the reference's
     /// `CountMemIndexGapInSegment` + `AppendIndex`).
-    fn load_secondary_index(&self, im: &IndexMeta) -> Result<()> {
+    fn load_secondary_index(
+        &self,
+        im: &IndexMeta,
+        function: Option<&FunctionalIndex>,
+    ) -> Result<()> {
         let table = self.qualified_table(&im.table);
         let Some(meta) = self.storage.catalog.get_table_by_name(&table)? else {
             return Ok(());
         };
-        let Some(ci) = meta.columns.iter().position(|c| c == &im.column) else {
+        let column = function.map_or(&im.column, |f| &f.base);
+        let Some(ci) = meta.columns.iter().position(|c| c == column) else {
             return Ok(());
         };
         // A hand-written record without an id has no directory of its own:
@@ -306,9 +241,12 @@ impl Engine {
         }
         let db_id = self.database_id_of(&table).to_string();
         let table_id = meta.id.to_string();
-        let ty = meta.types.get(ci).cloned().unwrap_or_default();
+        let ty = function
+            .map(|f| f.returns.clone())
+            .or_else(|| meta.types.get(ci).cloned())
+            .unwrap_or_default();
         let kind = secondary_key_kind(&ty);
-        let is_low = ty.trim().to_ascii_uppercase().starts_with("BOOL");
+        let is_low = self.secondary_low_cardinality(&table, &im.column, &ty);
         let dir = self
             .blocks_root()
             .join(format!("db_{db_id}/tbl_{table_id}/idx_{}", im.id));
@@ -321,46 +259,74 @@ impl Engine {
         let mut disk = Vec::new();
         let mut low = Vec::new();
         let mut chunk_meta = Vec::new();
-        // Coverage is the **offsets a chunk holds**, not the span
-        // `[base_row_id, base_row_id + row_count)`. `row_count` counts distinct
-        // offsets, so a segment whose offsets have holes (a delete, an `UPDATE`,
-        // or `IMPORT` plus `INSERT` into one segment) puts rows outside that
-        // span even though the chunk holds them; treating the span as coverage
-        // re-indexed those rows and the next dump persisted the duplicate.
-        //
-        // Held as ranges, not as a set of offsets: see `offset_ranges`.
-        let mut covered: CoveredRanges = Default::default();
+        let extents: HashMap<_, _> = self.segment_row_counts(&table).into_iter().collect();
+        let mut prefixes = HashMap::new();
         for (segment, entries) in chunks {
-            for (chunk_id, info) in entries {
+            let mut readable = Vec::new();
+            for (chunk_id, mut info) in entries {
+                let span = info.secondary_span();
                 let path = dir.join(format!("seg_{segment}/chunk_{chunk_id}.idx"));
-                if is_low {
-                    let Ok(reader) = storage::secondary_lowcard::LowCardReader::open(&path) else {
+                let offsets = if is_low {
+                    let Ok(reader) =
+                        storage::secondary_lowcard::LowCardReader::open_with_kind(&path, kind)
+                    else {
+                        common::log_error!(
+                            "mem index recovery: {table}.{} segment {segment} cannot read {}",
+                            im.name,
+                            path.display()
+                        );
                         continue;
                     };
-                    covered
-                        .entry(segment)
-                        .or_default()
-                        .extend(offset_ranges(reader.offsets()));
+                    let offsets = reader.offsets();
                     low.push((u64::from(segment) << 32, Arc::new(reader)));
+                    offsets
                 } else {
                     let Ok(reader) =
                         storage::secondary_segment::SecondarySegmentReader::open_with_kind(
                             &path, kind,
                         )
                     else {
+                        common::log_error!(
+                            "mem index recovery: {table}.{} segment {segment} cannot read {}",
+                            im.name,
+                            path.display()
+                        );
                         continue;
                     };
-                    covered
-                        .entry(segment)
-                        .or_default()
-                        .extend(offset_ranges(reader.offsets()));
+                    let offsets = reader.offsets();
                     disk.push((u64::from(segment) << 32, Arc::new(reader)));
+                    offsets
+                };
+                let first = u64::from(info.base_row_id as u32);
+                if let Some(offset) = offsets
+                    .into_iter()
+                    .map(u64::from)
+                    .find(|&offset| offset < first || offset - first >= span)
+                {
+                    common::log_error!("mem index recovery: {table}.{} segment {segment}: chunk {chunk_id} offset {offset} outside base {first}, length {span}; skipping index", im.name);
+                    return Ok(());
                 }
                 chunk_meta.push((info.base_row_id, info.row_count as usize));
+                info.row_count = span;
+                readable.push((chunk_id, info));
             }
+            let end = match chunk_prefix(
+                segment,
+                &mut readable,
+                extents.get(&segment).copied().unwrap_or(0),
+            ) {
+                Ok(end) => Some(end),
+                Err(reason) => {
+                    common::log_error!("mem index recovery: {table}.{} segment {segment}: {reason}; skipping segment", im.name);
+                    None
+                }
+            };
+            prefixes.insert(segment, end);
         }
-        for ranges in covered.values_mut() {
-            *ranges = merge_ranges(std::mem::take(ranges));
+        // Predicate lookups use this reader for the whole table. If a
+        // segment is invalid, leave the reader unpublished so queries scan.
+        if prefixes.values().any(Option::is_none) {
+            return Ok(());
         }
         {
             let key = self.table_key(&table);
@@ -393,35 +359,26 @@ impl Engine {
         // `segment_row_counts`: that one counts what the **blocks** hold, and a
         // row appended after the last checkpoint lives only in the append
         // buffer - it is exactly the "gap" this has to index.
-        self.index_secondary_gap(&table, im.id, ci, &covered);
+        if self.row_count(&table)? as u64 > extents.values().sum::<u64>()
+            || extents.iter().any(|(segment, rows)| {
+                prefixes.get(segment).copied().flatten().unwrap_or(0) < *rows
+            })
+        {
+            self.index_secondary_gap(&table, im.id, ci, &prefixes, function);
+        }
         Ok(())
     }
 
-    /// Feeds the rows **no chunk covers** into one secondary index's memory
-    /// tail, in the same key form the per-row insert hook uses.
-    ///
-    /// Membership is judged per row: a row is a gap when the chunks of its
-    /// segment do not hold its offset. That is exact where a span is not - a
-    /// segment's offsets can have holes inside `[base, base + row_count)` - and
-    /// it still keeps a row that exists only in the append buffer, which a row
-    /// count would miss.
-    fn index_secondary_gap(&self, table: &str, index_id: u64, ci: usize, covered: &CoveredRanges) {
+    /// Index only rows beyond the validated physical prefix of their segment.
+    fn index_secondary_gap(
+        &self,
+        table: &str,
+        index_id: u64,
+        ci: usize,
+        prefixes: &HashMap<u32, Option<u64>>,
+        function: Option<&FunctionalIndex>,
+    ) {
         let tkey = self.table_key(table);
-        // Nothing to index when the chunks already hold every row.
-        //
-        // Without this the check itself was the cost: establishing "no gap" by
-        // fetching the rows one at a time reads every block of the table, vector
-        // column included - measured at 94.5 s of a 102 s open for 62 k units,
-        // i.e. every `rgrep` command paid a full table scan at startup to learn
-        // it had nothing to do. The fast path is four cheap facts: every row is
-        // in a block (no append-buffer row left), and for each segment the
-        // chunk offsets are dense from 0 up to the block row count. Anything
-        // else - a row written since the last dump, a compaction, a hole in the
-        // offsets - fails the test and falls through to the per-row scan, which
-        // stays exact.
-        if self.chunks_cover_every_row(table, covered) {
-            return;
-        }
         let Ok(rows) = self.fetch_rows_with_ids_projected_all(table, ci) else {
             return;
         };
@@ -436,16 +393,20 @@ impl Engine {
         for (seq, row) in rows {
             let segment = (seq as u64 >> 32) as u32;
             let offset = seq as u64 & 0xffff_ffff;
-            let in_chunk = covered
+            if prefixes
                 .get(&segment)
-                .is_some_and(|ranges| ranges_contain(ranges, offset as u32));
-            if in_chunk {
+                .is_some_and(|end| end.is_none_or(|end| offset < end))
+            {
                 continue;
             }
-            let Some(value) = row.get(ci) else { continue };
-            if matches!(value, Value::Null) {
-                continue;
-            }
+            let computed;
+            let value = if let Some(f) = function {
+                computed = functional_value(&f.func, ci, &row).unwrap_or(Value::Null);
+                &computed
+            } else {
+                let Some(value) = row.get(ci) else { continue };
+                value
+            };
             // The key is the **ordered** encoding of the value
             // (`ConvertToOrderedType`), the same one the per-row hook writes:
             // a raw text key would never match a key the query encodes.
@@ -458,42 +419,14 @@ impl Engine {
             };
             let index = Arc::clone(index);
             drop(tables);
-            for key in tail_keys.of(value) {
+            let keys = tail_keys.of(value);
+            if keys.is_empty() {
+                index.note_unindexed(seq as u64);
+            }
+            for key in keys {
                 index.insert(&key, seq as u64);
             }
         }
-    }
-
-    /// Whether the published chunks already hold every row of `table`, judged
-    /// from catalog and block metadata alone.
-    ///
-    /// Two facts make it exact without reading a cell: offsets inside a segment
-    /// are allocated densely from 0 (`block * capacity + created` is the extent
-    /// the blocks reserve), and a chunk's offset set is per segment. A segment
-    /// counts as fully covered when every offset in `0..reserved` is in the
-    /// chunk set. The whole test is refused when the live row count exceeds the
-    /// reserved one, which is the signature of a row still in the append buffer
-    /// - `reserved` comes from blocks, and a buffered row has none.
-    fn chunks_cover_every_row(&self, table: &str, covered: &CoveredRanges) -> bool {
-        let counts = self.block_segment_row_counts(table);
-        let reserved: u64 = counts.iter().map(|(_, rows)| *rows).sum();
-        let Ok(live) = self.row_count(table) else {
-            return false;
-        };
-        if live as u64 > reserved {
-            return false;
-        }
-        counts.iter().all(|(segment, rows)| {
-            if *rows == 0 {
-                return true;
-            }
-            let Some(ranges) = covered.get(segment) else {
-                return false;
-            };
-            // Only the offsets inside the segment's extent count, so an offset
-            // past it cannot make up a hole below it.
-            ranges_covered_below(ranges, *rows as u32) == *rows
-        })
     }
 
     /// Loads **one** index into this process, the way the open walk would.
@@ -634,10 +567,10 @@ impl Engine {
             let index_started = std::time::Instant::now();
             let kind = meta.index_type.trim();
             let table = self.qualified_table(&meta.table);
-            let Ok(schema) = self.table_schema(&table) else {
+            let Some(table_meta) = self.storage.catalog.get_table_by_name(&table)? else {
                 continue;
             };
-            let Some(ci) = schema.iter().position(|c| c == &meta.column) else {
+            let Some(ci) = table_meta.columns.iter().position(|c| c == &meta.column) else {
                 continue;
             };
             // A multi-vector index's memory state is rebuilt from the **gap**
@@ -658,11 +591,14 @@ impl Engine {
             // the first search.
             if is_multivector_kind(kind) {
                 walked.entry(table.clone()).or_default().0 += 1;
-                let Some(dims) = self
-                    .column_types(&table)
-                    .ok()
-                    .and_then(|types| types.get(ci).and_then(|t| crate::type_dim(t)))
-                else {
+                if !self
+                    .recovery_prefixes(&meta, &table_meta, false)?
+                    .values()
+                    .all(Option::is_some)
+                {
+                    continue;
+                }
+                let Some(dims) = table_meta.types.get(ci).and_then(|ty| type_dim(ty)) else {
                     continue;
                 };
                 if dims == 0 {
@@ -710,54 +646,7 @@ impl Engine {
                 }
                 continue;
             }
-            // A multi-vector index's memory state is rebuilt from the **gap**
-            // between the blocks and its chunks - the same walk FULLTEXT uses -
-            // not registered empty and left for the first query to fill.
-            //
-            // Registering it empty made the load a read-path job: a query
-            // loaded the chunks and buffered the rows past them (measured: 248 s
-            // and 8.4 GiB for one query over 62 k units), and until then the
-            // table's rows were outside its memory index. That also meant the
-            // table-wide watermark could not cover a table with one of these -
-            // nothing here knew whether the rows were in it.
-            //
-            // `multivector_index_by_id` is that loader: it maps every chunk the
-            // catalog lists and puts exactly the rows no chunk covers into the
-            // tail. Calling it here makes the recovery do the work once, at
-            // open, for every table, instead of once per process per column on
-            // the first search.
-            if is_multivector_kind(kind) {
-                walked.entry(table.clone()).or_default().0 += 1;
-                let Some(dims) = self
-                    .column_types(&table)
-                    .ok()
-                    .and_then(|types| types.get(ci).and_then(|t| crate::type_dim(t)))
-                else {
-                    continue;
-                };
-                if dims == 0 {
-                    // Not a decodable multi-vector column: nothing to index, and
-                    // no watermark - a writer must not skip rows this index can
-                    // never hold.
-                    continue;
-                }
-                self.multivector_index_by_id(&table, &meta.column, meta.id, dims)
-                    .await?;
-                mounted += 1;
-                walked.entry(table.clone()).or_default().1 += 1;
-                let elapsed = index_started.elapsed().as_millis();
-                if elapsed >= SLOW_INDEX_RECOVERY_MS {
-                    common::log_info!(
-                        "mem index recovery: {table}.{} ({kind}) filled its gap in {elapsed} ms",
-                        meta.name
-                    );
-                }
-                continue;
-            }
             walked.entry(table.clone()).or_default().0 += 1;
-            let Some(table_meta) = self.storage.catalog.get_table_by_name(&table)? else {
-                continue;
-            };
             // A full-text index is built here **whether or not** its chunks
             // already cover every row. `NewTxn::RecoverMemIndex` creates the
             // segment's memory index at startup for every index it walks, and
@@ -778,6 +667,13 @@ impl Engine {
                 // indexes, and resolving by column loaded, for each of them,
                 // the one a plain `MATCH` resolves to (the first by name that
                 // is not sparse-gram), so the others failed as "not loaded".
+                if !self
+                    .recovery_prefixes(&meta, &table_meta, false)?
+                    .values()
+                    .all(Option::is_some)
+                {
+                    continue;
+                }
                 let tokenizer = self.index_tokenizer(&table, &meta.column);
                 self.text_index_with_tokenizer_of_id(&table, meta.id, &meta.column, tokenizer)
                     .await?;
@@ -793,50 +689,17 @@ impl Engine {
                 }
                 continue;
             }
-            let db_id = self.database_id_of(&table).to_string();
-            let table_id = table_meta.id.to_string();
-            let index_id = meta.id.to_string();
-            // The digest first: one record per segment carries the chunks **and**
-            // the offset range each covers, so a restart does not read one
-            // `chunk_info` per chunk to work out what is already indexed. The
-            // digest proves it is current against the chunk ids themselves
-            // (`read_index_coverage`), and a directory the reference wrote - or
-            // one a `Cleanup` just shortened - has none, which is what the
-            // fallback below is for.
-            let chunks = match catalog::layout::read_index_coverage(
-                self.storage.catalog.store().as_ref(),
-                &db_id,
-                &table_id,
-                &index_id,
-            )? {
-                Some(chunks) => chunks,
-                None => catalog::layout::read_index_chunks(
-                    self.storage.catalog.store().as_ref(),
-                    &db_id,
-                    &table_id,
-                    &index_id,
-                )?,
-            };
-            // A record can outlive its file - a manual delete, an inode the
-            // filesystem lost, a `Cleanup` that ran between the record and the
-            // unlink. The coverage below is computed from the records, so such a
-            // record would make the index look complete while the rows it named
-            // are unreadable, leaving the query with neither a chunk nor a tail.
-            let chunks = self.readable_chunks(&table, meta.id, chunks);
-            let covered = merge_covered_ranges(&chunks);
-            // The rows themselves decide whether anything is missing: a span
-            // holds every slot it covers, deleted ones included, so counting
-            // them against the live row count could call an index complete while
-            // live row ids inside no span are missing from it. The gap filter
-            // below is the only honest test - it skips the ids the chunks hold
-            // and keeps the rest, deleted rows included, exactly as `AppendIndex`
-            // does.
-            // Which row ids the chunks do not cover, decided from the ids
-            // alone. Reading the rows first meant decoding the **whole table**
-            // into `Vec<Value>` - every cell of every column, every row - just
-            // to discover that a complete index had no gap: on a 200k-row
-            // table reopening took two minutes for an index whose chunks
-            // already covered every row.
+            let prefixes = self.recovery_prefixes(&meta, &table_meta, true)?;
+            let valid = prefixes.values().all(Option::is_some);
+            if kind.eq_ignore_ascii_case("HNSW") {
+                let mut tables = self.tables.lock().unwrap();
+                let entry = tables.entry(self.table_key(&table)).or_default();
+                if valid {
+                    entry.invalid_hnsw_coverage.remove(&meta.id);
+                } else {
+                    entry.invalid_hnsw_coverage.insert(meta.id);
+                }
+            }
             let rows = match table_rows.get(&table) {
                 Some(rows) => std::sync::Arc::clone(rows),
                 None => {
@@ -845,17 +708,31 @@ impl Engine {
                     rows
                 }
             };
-            let gap: Vec<usize> = ids_outside(&covered, rows.as_slice());
+            let gap: Vec<usize> = rows
+                .iter()
+                .copied()
+                .filter(|&row| {
+                    let prefix = prefixes
+                        .get(&((row as u64 >> 32) as u32))
+                        .copied()
+                        .unwrap_or(Some(0));
+                    prefix.is_some_and(|end| u64::from(row as u32) >= end)
+                })
+                .collect();
             if gap.is_empty() {
                 // Delta empty: the chunks already hold every block row, so this
                 // index covers the table. It counts towards the table-wide
                 // watermark, but only together with every other index of it.
-                walked.entry(table.clone()).or_default().1 += 1;
+                walked.entry(table.clone()).or_default().1 += usize::from(valid);
                 continue;
             }
             // Only the missing rows are read, and only this index's column:
             // the recovery needs one vector per gap row, not the rows.
-            let missing: std::collections::HashSet<usize> = gap.iter().copied().collect();
+            let declared = table_meta
+                .types
+                .get(ci)
+                .map(String::as_str)
+                .unwrap_or_default();
             if kind.eq_ignore_ascii_case("HNSW") {
                 // Only this record's graph: the rows this index is missing are
                 // not necessarily missing from the other HNSW index on the
@@ -863,9 +740,8 @@ impl Engine {
                 // appended in batches, so a recovery costs the missing rows
                 // and not the table.
                 let segments = self.hnsw_mem_segments_of(&table, &meta.column, Some(meta.id))?;
-                let (dim, element_type) =
-                    crate::blocks::embedding_shape(&schema[ci]).unwrap_or((0, 6));
-                if dim == 0 {
+                let shape = crate::blocks::embedding_shape(declared);
+                let Some((dim, element_type)) = shape.filter(|(dim, _)| *dim > 0) else {
                     // The same shape as SPANN's warning: without a decodable
                     // vector there is nothing to insert, and the rows stay
                     // outside the graph where every query scans them exactly.
@@ -879,9 +755,9 @@ impl Engine {
                     // Data the index can never hold: this is its final answer, and
                     // holding the watermark back for it would make every write
                     // re-feed the batch for ever.
-                    walked.entry(table.clone()).or_default().1 += 1;
+                    walked.entry(table.clone()).or_default().1 += usize::from(valid);
                     continue;
-                }
+                };
                 let mut cursor = self.block_cursor(&table)?;
                 let ids: Vec<u64> = gap.iter().map(|seq| *seq as u64).collect();
                 let mut filled = 0usize;
@@ -914,10 +790,13 @@ impl Engine {
                 )?;
                 for rows in batches {
                     for mem in &segments {
-                        let dims = { mem.lock().await.dims };
+                        let (segment, dims) = {
+                            let graph = mem.lock().await;
+                            (graph.segment, graph.dims)
+                        };
                         let fit: Vec<(u64, &Vec<f32>)> = rows
                             .iter()
-                            .filter(|(_, v)| v.len() == dims)
+                            .filter(|(seq, v)| (seq >> 32) as u32 == segment && v.len() == dims)
                             .map(|(seq, v)| (*seq, v))
                             .collect();
                         if !fit.is_empty() {
@@ -932,7 +811,7 @@ impl Engine {
                 }
                 mounted += 1;
                 filled_rows += filled;
-                walked.entry(table.clone()).or_default().1 += 1;
+                walked.entry(table.clone()).or_default().1 += usize::from(valid);
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
                     common::log_info!(
@@ -942,49 +821,7 @@ impl Engine {
                     );
                 }
             } else if kind.eq_ignore_ascii_case("IVF") {
-                let dims = self
-                    .column_types(&table)
-                    .ok()
-                    .and_then(|types| types.get(ci).and_then(|ty| type_dim(ty)))
-                    .unwrap_or(0);
-                let mut recovered: Vec<(u64, Vec<f32>)> = Vec::new();
-                if let Some((dim, element_type)) = crate::blocks::embedding_shape(&schema[ci]) {
-                    let mut cursor = self.block_cursor(&table)?;
-                    // `only_rows`: the gap, not the column - the same change the
-                    // HNSW branch above makes.
-                    let wanted: Vec<u64> = gap.iter().map(|seq| *seq as u64).collect();
-                    cursor.vectors_by_block_of_wanted(
-                        ci,
-                        dim,
-                        element_type,
-                        None,
-                        Some(&wanted),
-                        &mut |batch| {
-                            for (seq, v) in batch {
-                                if !v.is_empty() && (dims == 0 || v.len() == dims) {
-                                    recovered.push((*seq, v.clone()));
-                                }
-                            }
-                            true
-                        },
-                    )?;
-                } else {
-                    // A column the block layout cannot decode as a vector (a
-                    // `TENSOR`) keeps the text route.
-                    for (seq, cells) in self
-                        .fetch_rows_including_deleted_from(&table, 0)?
-                        .iter()
-                        .filter(|(seq, _)| missing.contains(seq))
-                    {
-                        let Some(value) = cells.get(ci) else { continue };
-                        let text = value.to_slt_string();
-                        let vector: Vec<f32> =
-                            parse_vec_str(&text).iter().map(|x| *x as f32).collect();
-                        if !vector.is_empty() && (dims == 0 || vector.len() == dims) {
-                            recovered.push((*seq as u64, vector));
-                        }
-                    }
-                }
+                let recovered = self.read_vector_gap(&table, ci, declared, &gap)?;
                 if !recovered.is_empty() {
                     let recovered_rows = recovered.len() as u64;
                     let mut tables = self.tables.lock().unwrap();
@@ -998,7 +835,7 @@ impl Engine {
                     entry.ivf_mem.entry(meta.id).or_default().extend(recovered);
                     mounted += 1;
                     filled_rows += recovered_rows as usize;
-                    walked.entry(table.clone()).or_default().1 += 1;
+                    walked.entry(table.clone()).or_default().1 += usize::from(valid);
                     let elapsed = index_started.elapsed().as_millis();
                     if elapsed >= SLOW_INDEX_RECOVERY_MS {
                         common::log_info!(
@@ -1021,24 +858,9 @@ impl Engine {
                     );
                 }
             } else if kind.eq_ignore_ascii_case("SPANN") {
-                // The one index whose restart rebuilt **nothing**: the chunk
-                // chain is mapped lazily by the first query and the tail is
-                // empty, so rows no chunk covers were neither in the chain nor
-                // in the tail and every query paid an exact scan for them -
-                // for the rest of the process, because the reclaim round skips
-                // an index whose tail is empty (`docs/checkpoint.md` §5.2).
-                //
-                // Feeding the gap into the segment's tail is the same shape
-                // fulltext and hnsw use: the next delta dump publishes it, and
-                // until then the tail answers. The cost is one read of the gap
-                // rows, never a rebuild - a rebuild (kmeans over the whole
-                // segment) is an order of magnitude more expensive and is what
-                // `dump_all_memory_indexes` does when nothing else will.
-                // The three ways out below all leave the gap outside the index,
-                // where every query pays an exact scan for it - so they say so.
-                // Skipping quietly is what made the original version look like it
-                // had recovered when it had not.
-                let dims = self.spann_dims_of(&table, &meta.column);
+                // The first query maps the chunk chain. Its tail must already
+                // cover the gap, including any rows just restored from the WAL.
+                let dims = type_dim(declared).unwrap_or(0);
                 if dims == 0 {
                     common::log_warn!(
                         "mem index recovery: {table}.{} (SPANN) cannot read column {} \
@@ -1051,7 +873,7 @@ impl Engine {
                     // Data the index can never hold: this is its final answer, and
                     // holding the watermark back for it would make every write
                     // re-feed the batch for ever.
-                    walked.entry(table.clone()).or_default().1 += 1;
+                    walked.entry(table.clone()).or_default().1 += usize::from(valid);
                     continue;
                 }
                 let Ok(opts) = crate::spann_mem::options_from(&meta.options) else {
@@ -1065,46 +887,10 @@ impl Engine {
                     // Data the index can never hold: this is its final answer, and
                     // holding the watermark back for it would make every write
                     // re-feed the batch for ever.
-                    walked.entry(table.clone()).or_default().1 += 1;
+                    walked.entry(table.clone()).or_default().1 += usize::from(valid);
                     continue;
                 };
-                let Some((dim, element_type)) = crate::blocks::embedding_shape(&schema[ci]) else {
-                    // A column the block layout cannot decode as a vector keeps
-                    // the rebuild route; adding it to the tail would need the
-                    // text parser here, and SPANN only ever reads embeddings.
-                    common::log_warn!(
-                        "mem index recovery: {table}.{} (SPANN) column {} is not stored \
-                         as a decodable vector; the {} uncovered row(s) wait for a rebuild",
-                        meta.name,
-                        meta.column,
-                        gap.len()
-                    );
-                    // Data the index can never hold: this is its final answer, and
-                    // holding the watermark back for it would make every write
-                    // re-feed the batch for ever.
-                    walked.entry(table.clone()).or_default().1 += 1;
-                    continue;
-                };
-                let mut recovered: Vec<(u64, Vec<f32>)> = Vec::new();
-                let mut cursor = self.block_cursor(&table)?;
-                // `only_rows`: the gap, not the column. The filter that used to
-                // sit in the callback is gone with it.
-                let wanted: Vec<u64> = gap.iter().map(|seq| *seq as u64).collect();
-                cursor.vectors_by_block_of_wanted(
-                    ci,
-                    dim,
-                    element_type,
-                    None,
-                    Some(&wanted),
-                    &mut |batch| {
-                        for (seq, v) in batch {
-                            if v.len() == dims && !v.is_empty() {
-                                recovered.push((*seq, v.clone()));
-                            }
-                        }
-                        true
-                    },
-                )?;
+                let recovered = self.read_vector_gap(&table, ci, declared, &gap)?;
                 if recovered.is_empty() {
                     common::log_warn!(
                         "mem index recovery: {table}.{} (SPANN) read no vector for the \
@@ -1116,7 +902,7 @@ impl Engine {
                     // Data the index can never hold: this is its final answer, and
                     // holding the watermark back for it would make every write
                     // re-feed the batch for ever.
-                    walked.entry(table.clone()).or_default().1 += 1;
+                    walked.entry(table.clone()).or_default().1 += usize::from(valid);
                     continue;
                 }
                 let mut tables = self.tables.lock().unwrap();
@@ -1137,7 +923,7 @@ impl Engine {
                 entry.bump_unsealed(meta.id, held);
                 mounted += 1;
                 filled_rows += held as usize;
-                walked.entry(table.clone()).or_default().1 += 1;
+                walked.entry(table.clone()).or_default().1 += usize::from(valid);
                 let elapsed = index_started.elapsed().as_millis();
                 if elapsed >= SLOW_INDEX_RECOVERY_MS {
                     common::log_info!(
@@ -1169,6 +955,138 @@ impl Engine {
         Ok(())
     }
 
+    /// Read the live vectors in an IVF or SPANN coverage gap, including buffered WAL rows.
+    fn read_vector_gap(
+        &self,
+        table: &str,
+        column: usize,
+        declared: &str,
+        gap: &[usize],
+    ) -> Result<Vec<(u64, Vec<f32>)>> {
+        let ids: Vec<u64> = gap.iter().map(|&seq| seq as u64).collect();
+        let mut cursor = self.block_cursor(table)?;
+        if let Some((dim, element_type)) = crate::blocks::embedding_shape(declared) {
+            if dim == 0 {
+                return Ok(Vec::new());
+            }
+            return Ok(cursor
+                .vectors(column, dim, element_type, &ids)?
+                .into_iter()
+                .map(|(seq, vector)| (seq as u64, vector))
+                .collect());
+        }
+        // Tensor columns use their text representation. Project the indexed column
+        // and keep the row IDs returned by the cursor, which skips deleted rows.
+        let dims = type_dim(declared).unwrap_or(0);
+        let mut recovered = Vec::new();
+        for (seq, cells) in cursor.rows_wanted_cols(&ids, Some(&[column]))? {
+            let Some(cell) = cells.get(column) else {
+                continue;
+            };
+            let vector = parse_vec_f32(&cell.to_slt_string());
+            if !vector.is_empty() && (dims == 0 || vector.len() == dims) {
+                recovered.push((seq as u64, vector));
+            }
+        }
+        Ok(recovered)
+    }
+
+    // These readers build a table-wide index. Publishing a partially populated
+    // reader would make an indexed predicate silently omit the skipped segment.
+    fn can_recover_whole_index(&self, index: &IndexMeta) -> Result<bool> {
+        let Some(table) = self.storage.catalog.get_table_by_name(&index.table)? else {
+            return Ok(false);
+        };
+        Ok(self
+            .recovery_prefixes(index, &table, false)?
+            .values()
+            .all(Option::is_some))
+    }
+
+    pub(crate) fn recovery_prefixes(
+        &self,
+        index: &IndexMeta,
+        table: &catalog::TableMeta,
+        check_labels: bool,
+    ) -> Result<HashMap<u32, Option<u64>>> {
+        let db = self.database_id_of(&index.table).to_string();
+        let table_id = table.id.to_string();
+        let index_id = index.id.to_string();
+        let store = self.storage.catalog.store();
+        let chunks = match catalog::layout::read_index_coverage(
+            store.as_ref(),
+            &db,
+            &table_id,
+            &index_id,
+        )? {
+            Some(chunks) => chunks,
+            None => catalog::layout::read_index_chunks(store.as_ref(), &db, &table_id, &index_id)?,
+        };
+        let extents: HashMap<_, _> = self.segment_row_counts(&index.table).into_iter().collect();
+        let mut prefixes = HashMap::new();
+        for (segment, mut entries) in self.readable_chunks(&index.table, index.id, chunks) {
+            if is_secondary_kind(&index.index_type) {
+                for (_, info) in &mut entries {
+                    info.row_count = info.secondary_span();
+                }
+            }
+            let extent = extents.get(&segment).copied().unwrap_or(0);
+            let checked = chunk_prefix(segment, &mut entries, extent).and_then(|end| {
+                if check_labels
+                    && end < extent
+                    && (index.index_type.eq_ignore_ascii_case("IVF")
+                        || index.index_type.eq_ignore_ascii_case("HNSW"))
+                {
+                    // An older dump could store the vector count in place of the
+                    // physical span. Before re-indexing its apparent tail, check
+                    // that the chunk does not already contain those row labels.
+                    let dir = self.index_segment_dir(&index.table, index.id, segment);
+                    for (id, info) in &entries {
+                        let path = dir.join(format!("chunk_{id}.idx"));
+                        let start = u64::from(info.base_row_id as u32);
+                        let span = start..start + info.row_count;
+                        let outside = if index.index_type.eq_ignore_ascii_case("HNSW") {
+                            let file = storage::chunk_store::chunk_store()
+                                .open(&path)
+                                .map_err(|e| e.to_string())?;
+                            let chunk = self
+                                .read_hnsw_chunk_parts(&index.table, &index.name, file.as_ref())
+                                .ok_or_else(|| format!("unreadable chunk {id}"))?;
+                            chunk
+                                .labels
+                                .iter()
+                                .copied()
+                                .find(|off| !span.contains(&u64::from(*off)))
+                        } else {
+                            let options = self.ivf_storage_option(&index.table, &index.name);
+                            let chunk = Self::open_ivf_chunk(&path, &options)
+                                .ok_or_else(|| format!("unreadable chunk {id}"))?;
+                            chunk
+                                .offsets()
+                                .into_iter()
+                                .find(|off| !span.contains(&u64::from(*off)))
+                        };
+                        if let Some(offset) = outside {
+                            return Err(format!(
+                                "chunk {id} offset {offset} outside declared range {span:?}"
+                            ));
+                        }
+                    }
+                }
+                Ok(end)
+            });
+            let prefix = match checked {
+                Ok(end) => Some(end),
+                Err(reason) => {
+                    common::log_error!("mem index recovery: {}.{} ({}) segment {segment}: {reason}; skipping segment", index.table, index.name, index.index_type);
+                    None
+                }
+            };
+            prefixes.insert(segment, prefix);
+        }
+        Ok(prefixes)
+    }
+
     /// The chunk records whose file is actually on disk.
     ///
     /// Every gap computation in [`Self::recover_mem_index`] reads the
@@ -1178,11 +1096,7 @@ impl Engine {
     /// (`docs/checkpoint.md` §7.4). Treating such a record as absent turns that
     /// into what every kind already handles: a gap that lands in the tail.
     ///
-    /// Only records with an empty `base_name` are checked. Those are the ones
-    /// whose file is `chunk_{id}.idx` under the segment directory; a full-text
-    /// chunk names four files after `base_name` (`.dic`/`.pos`/`.len`/`.ok`) and
-    /// has its own recovery path, so guessing at its shape here would turn a
-    /// harmless rename into a rebuild of the whole index.
+    /// Full-text chunks use the named dictionary, postings and length files.
     pub(crate) fn readable_chunks(
         &self,
         table: &str,
@@ -1204,14 +1118,17 @@ impl Engine {
             let kept: Vec<(u64, catalog::layout::ChunkInfo)> = entries
                 .into_iter()
                 .filter(|(chunk_id, info)| {
-                    if !info.base_name.is_empty() {
+                    let present = if info.base_name.is_empty() {
+                        dir.join(format!("chunk_{chunk_id}.idx")).is_file()
+                    } else {
+                        ["dic", "pos", "len"].iter().all(|suffix| {
+                            dir.join(format!("{}.{suffix}", info.base_name)).is_file()
+                        })
+                    };
+                    if present {
                         return true;
                     }
-                    let path = dir.join(format!("chunk_{chunk_id}.idx"));
-                    if path.exists() {
-                        return true;
-                    }
-                    common::log_debug!(
+                    common::log_error!(
                         "recover: {qualified} index {index_id} segment {segment} chunk \
                          {chunk_id} has a record but no file; treating it as a gap"
                     );
@@ -1365,6 +1282,25 @@ impl Engine {
         let int_column = key_domain(&type_upper) == KeyDomain::Integer;
         let key_kind = secondary_key_kind(&type_upper);
         let low_card = self.secondary_low_cardinality(table, column, &type_upper);
+        let spans: std::collections::BTreeMap<_, _> = self
+            .segment_row_counts(table)
+            .into_iter()
+            .filter_map(|(segment, rows)| {
+                if only_segment.is_some_and(|id| id != segment) {
+                    return None;
+                }
+                let slots = rows.min(base.saturating_sub(u64::from(segment) << 32));
+                Some((u64::from(segment), (0, slots.checked_sub(1)? as u32)))
+            })
+            .collect();
+        let keyed: std::collections::HashSet<u64>;
+        let rows = self
+            .fetch_rows_with_ids_projected_all(table, col_idx)?
+            .into_iter()
+            .filter(|(seq, _)| {
+                (*seq as u64) < base
+                    && only_segment.is_none_or(|id| id == (*seq as u64 >> 32) as u32)
+            });
         if low_card {
             // `SecondaryIndexDataLowCardinalityT`: unique keys, each with one
             // bitmap of segment offsets (`secondary_index_data_impl.cpp:284`).
@@ -1372,15 +1308,7 @@ impl Engine {
             // `WITH (cardinality='low')` asks for it on any other type.
             let mut grouped: HashMap<u64, std::collections::BTreeMap<Vec<u8>, Vec<u32>>> =
                 HashMap::new();
-            for (seq, row) in self.fetch_rows_with_ids_projected_all(table, col_idx)? {
-                // Rows from `base` on belong to the tail the write hook is
-                // feeding; the chunks below cover the ones before it.
-                if seq as u64 >= base {
-                    continue;
-                }
-                if only_segment.is_some_and(|only| (seq as u64 >> 32) as u32 != only) {
-                    continue;
-                }
+            for (seq, row) in rows {
                 let Some(value) = evaluate(&row) else {
                     continue;
                 };
@@ -1409,23 +1337,16 @@ impl Engine {
             }
             // A build, not a seal: there is no frozen tail to retire, so the
             // "every segment written" verdict has no caller here.
+            keyed = grouped.keys().copied().collect();
             let (readers, meta, _) =
-                self.write_secondary_low_chunks(table, index_id, key_kind, grouped);
+                self.write_secondary_low_chunks(table, index_id, key_kind, grouped, &spans);
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey.clone()).or_default();
             entry.secondary.low.insert(index_id, readers);
             entry.secondary.chunk_meta.insert(index_id, meta);
         } else if int_column {
             let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
-            for (seq, row) in self.fetch_rows_with_ids_projected_all(table, col_idx)? {
-                // Rows from `base` on belong to the tail the write hook is
-                // feeding; the chunks below cover the ones before it.
-                if seq as u64 >= base {
-                    continue;
-                }
-                if only_segment.is_some_and(|only| (seq as u64 >> 32) as u32 != only) {
-                    continue;
-                }
+            for (seq, row) in rows {
                 let Some(Value::Int(v)) = evaluate(&row) else {
                     continue;
                 };
@@ -1435,7 +1356,8 @@ impl Engine {
                     .or_default()
                     .push((ordered, (seq as u64 & 0xffff_ffff) as u32));
             }
-            self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment);
+            keyed = by_segment.keys().copied().collect();
+            self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, &spans);
         } else if key_kind != KeyKind::U64 {
             // FLOAT/DOUBLE keep the raw value ordered, like the reference's
             // `KeepOrderedSelf` (`secondary_index_data.cppm:38`): a 4-byte f32
@@ -1443,15 +1365,7 @@ impl Engine {
             // DATETIME/TIMESTAMP are the `ConvertToOrderedI32`/`I64` kinds: the
             // ordered day (or day+second) count, also raw.
             let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
-            for (seq, row) in self.fetch_rows_with_ids_projected_all(table, col_idx)? {
-                // Rows from `base` on belong to the tail the write hook is
-                // feeding; the chunks below cover the ones before it.
-                if seq as u64 >= base {
-                    continue;
-                }
-                if only_segment.is_some_and(|only| (seq as u64 >> 32) as u32 != only) {
-                    continue;
-                }
+            for (seq, row) in rows {
                 let key = match key_kind {
                     KeyKind::F32 | KeyKind::F64 => {
                         match evaluate(&row).and_then(|v| float_secondary_key(&type_upper, &v)) {
@@ -1480,20 +1394,13 @@ impl Engine {
                     .or_default()
                     .push((key, (seq as u64 & 0xffff_ffff) as u32));
             }
-            self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment);
+            keyed = by_segment.keys().copied().collect();
+            self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, &spans);
         } else {
             // VARCHAR (and JSON) keys are hashed to u64, exactly like the
             // reference's `std::hash<std::string_view>` (`ConvertToOrderedKeyValue`).
             let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
-            for (seq, row) in self.fetch_rows_with_ids_projected_all(table, col_idx)? {
-                // Rows from `base` on belong to the tail the write hook is
-                // feeding; the chunks below cover the ones before it.
-                if seq as u64 >= base {
-                    continue;
-                }
-                if only_segment.is_some_and(|only| (seq as u64 >> 32) as u32 != only) {
-                    continue;
-                }
+            for (seq, row) in rows {
                 let Some(value) = evaluate(&row) else {
                     continue;
                 };
@@ -1503,7 +1410,22 @@ impl Engine {
                     .or_default()
                     .push((Key::U64(ordered), (seq as u64 & 0xffff_ffff) as u32));
             }
-            self.write_secondary_pgm_chunks(table, index_id, KeyKind::U64, by_segment);
+            keyed = by_segment.keys().copied().collect();
+            self.write_secondary_pgm_chunks(table, index_id, KeyKind::U64, by_segment, &spans);
+        }
+        // A segment without a key has no file yet. Carry its physical slots into
+        // the first dump that has a key to publish.
+        let tables = self.tables.lock().unwrap();
+        if let Some(tail) = tables
+            .get(&tkey)
+            .and_then(|entry| entry.secondary.indexes.get(&index_id))
+        {
+            for (segment, (_, last)) in spans {
+                if !keyed.contains(&segment) {
+                    tail.note_unindexed(segment << 32);
+                    tail.note_unindexed((segment << 32) + u64::from(last));
+                }
+            }
         }
         // The tail registered before the scan is deliberately left alone: it
         // holds every row the write hook saw while the chunks above were being
@@ -2697,14 +2619,8 @@ impl Engine {
         } else if meta.index_type.eq_ignore_ascii_case("IVF") {
             // A `DumpIndex` seals the segment's memory tail, not a fresh
             // whole-segment snapshot (`DumpMemIndex` -> `DumpSegmentMemIndex`).
-            let _ = self.write_ivf_tail(&table, &meta.name).await;
-            let key = self.table_key(&table);
-            let mut tables = self.tables.lock().unwrap();
-            if let Some(rows) = tables
-                .get_mut(&key)
-                .and_then(|e| e.ivf_mem.get_mut(&meta.id))
-            {
-                rows.clear();
+            if let Err(error) = self.write_ivf_tail(&table, &meta.name).await {
+                common::log_error!("IVF dump: {table}.{}: {error}", meta.name);
             }
         } else if meta.index_type.eq_ignore_ascii_case("PLAID") {
             // `DumpSegmentMemIndex`'s `kPLAID` case: the chunk is the index
@@ -3401,22 +3317,10 @@ impl Engine {
             // reclaimable), and only this loop can ever retry it - the live
             // tail below is new rows, not those. Retiring them here is what
             // makes the retry terminate.
-            let pending: Vec<Arc<index::SealedTail>> = {
-                let tables = self.tables.lock().unwrap();
-                tables
-                    .get(&tkey)
-                    .and_then(|e| e.secondary.sealing.get(&index_id).cloned())
-                    .unwrap_or_default()
-            };
-            for frozen in pending {
-                self.write_frozen_secondary_tail(
-                    &tkey, &im.table, index_id, low_card, tail_kind, &frozen,
-                );
-            }
             // `seal` empties the tail, and the chunk below only becomes visible
             // after it is written; the frozen entries stay in `sealing`, where
             // readers merge them, so the window in between loses no row.
-            let sealed = {
+            let pending = {
                 let mut tables = self.tables.lock().unwrap();
                 let Some(entry) = tables.get_mut(&tkey) else {
                     continue;
@@ -3424,21 +3328,25 @@ impl Engine {
                 let Some(index) = entry.secondary.indexes.get(&index_id) else {
                     continue;
                 };
-                let sealed = Arc::new(index.seal());
-                if sealed.is_empty() {
-                    continue;
-                }
-                entry
-                    .secondary
-                    .sealing
-                    .entry(index_id)
-                    .or_default()
-                    .push(Arc::clone(&sealed));
-                sealed
+                let pending = entry.secondary.sealing.entry(index_id).or_default();
+                pending.extend(index.seal().into_segments().into_iter().map(Arc::new));
+                pending.clone()
             };
-            self.write_frozen_secondary_tail(
-                &tkey, &im.table, index_id, low_card, tail_kind, &sealed,
-            );
+            let mut failed_segments = std::collections::HashSet::new();
+            for frozen in pending {
+                let segment = *frozen
+                    .bounds()
+                    .first_key_value()
+                    .expect("nonempty frozen segment")
+                    .0;
+                if !failed_segments.contains(&segment)
+                    && !self.write_frozen_secondary_tail(
+                        &tkey, &im.table, index_id, low_card, tail_kind, &frozen,
+                    )
+                {
+                    failed_segments.insert(segment);
+                }
+            }
         }
     }
 
@@ -3459,7 +3367,7 @@ impl Engine {
         low_card: bool,
         tail_kind: KeyKind,
         sealed: &Arc<index::SealedTail>,
-    ) {
+    ) -> bool {
         let tkey = tkey.to_string();
         {
             let tail = sealed.entries();
@@ -3534,29 +3442,28 @@ impl Engine {
                         all_written = false;
                         continue;
                     }
-                    match storage::secondary_segment::SecondarySegmentReader::open_with_kind(
-                        &path, tail_kind,
-                    ) {
-                        Ok(reader) => readers.push((segment << 32, Arc::new(reader))),
-                        Err(_) => {
-                            // Written but unreadable is not published: the
-                            // chunk a reader cannot open is no better than a
-                            // missing one, and it must not retire the tail.
-                            all_written = false;
-                            continue;
-                        }
-                    }
+                    let Ok(reader) =
+                        storage::secondary_segment::SecondarySegmentReader::open_with_kind(
+                            &path, tail_kind,
+                        )
+                    else {
+                        all_written = false;
+                        continue;
+                    };
                     // `ChunkIndexMetaInfo::base_row_id_` is the **first row**
                     // this dump's memory index holds, not the segment's base: a
                     // segment dumped twice has two chunks and the second starts
                     // where the first ended (100 here, not 0).
-                    let first = entries.iter().map(|(_, offset)| *offset).min().unwrap_or(0);
+                    let (first, last) = sealed.bounds()[&segment];
                     let record = catalog::layout::IndexChunk {
                         chunk_id: next,
                         base_name: String::new(),
                         base_row_id: (segment << 32) | u64::from(first),
                         row_count: entries.len() as u64,
-                        term_count: 0,
+                        term_count: catalog::layout::secondary_span_hint(
+                            entries.len() as u64,
+                            u64::from(last) + 1 - u64::from(first),
+                        ),
                         index_size: 0,
                         // `current_ts()` is still the previous commit while an
                         // import's transaction is open; the import supplies its
@@ -3568,10 +3475,18 @@ impl Engine {
                         segment_id: segment as u32,
                         chunks: vec![record.clone()],
                     };
-                    let _ = self
+                    if let Err(error) = self
                         .storage
                         .catalog
-                        .append_index_chunk(&set, &index, &record);
+                        .append_index_chunk(&set, &index, &record)
+                    {
+                        common::log_error!(
+                            "secondary dump: {table} index {index_id} segment {segment}: {error}"
+                        );
+                        all_written = false;
+                        continue;
+                    }
+                    readers.push((segment << 32, Arc::new(reader)));
                 }
                 {
                     let mut tables = self.tables.lock().unwrap();
@@ -3599,6 +3514,7 @@ impl Engine {
                         }
                     }
                 }
+                all_written
             } else {
                 // `SecondaryIndexDataLowCardinalityT::InsertData`: one bitmap of
                 // segment offsets per unique key. A dump feeds it the tail's
@@ -3615,8 +3531,13 @@ impl Engine {
                             .push((*id & 0xffff_ffff) as u32);
                     }
                 }
-                let (readers, meta, all_written) =
-                    self.write_secondary_low_chunks(table, index_id, tail_kind, grouped);
+                let (readers, meta, all_written) = self.write_secondary_low_chunks(
+                    table,
+                    index_id,
+                    tail_kind,
+                    grouped,
+                    sealed.bounds(),
+                );
                 let mut tables = self.tables.lock().unwrap();
                 let entry = tables.entry(tkey.clone()).or_default();
                 entry
@@ -3645,6 +3566,7 @@ impl Engine {
                         pending.retain(|frozen| !Arc::ptr_eq(frozen, sealed));
                     }
                 }
+                all_written
             }
         }
     }
@@ -3991,6 +3913,7 @@ impl Engine {
         index_id: u64,
         kind: KeyKind,
         grouped: HashMap<u64, std::collections::BTreeMap<Vec<u8>, Vec<u32>>>,
+        spans: &std::collections::BTreeMap<u64, (u32, u32)>,
     ) -> (SecondaryLowChunks, Vec<(u64, usize)>, bool) {
         use storage::secondary_lowcard::{write_lowcard_segment_typed, LowCardKey, LowCardReader};
         // A chunk goes straight into the segment's own directory under the id
@@ -4038,21 +3961,19 @@ impl Engine {
             }
             // `AddNewChunkIndex1`.
             // First row of this chunk (see `write_secondary_pgm_chunks`).
-            let first = entries
+            let (first, last) = spans[&segment];
+            let slot_count = u64::from(last) + 1 - u64::from(first);
+            let key_rows = entries
                 .iter()
-                .flat_map(|(_, list)| list.iter().copied())
-                .min()
-                .unwrap_or(0);
+                .flat_map(|(_, offsets)| offsets.iter().copied())
+                .collect::<std::collections::BTreeSet<_>>()
+                .len() as u64;
             let record = catalog::layout::IndexChunk {
                 chunk_id: next,
                 base_name: String::new(),
                 base_row_id: (segment << 32) | u64::from(first),
-                row_count: entries
-                    .iter()
-                    .flat_map(|(_, list)| list.iter().copied())
-                    .collect::<std::collections::BTreeSet<u32>>()
-                    .len() as u64,
-                term_count: 0,
+                row_count: key_rows,
+                term_count: catalog::layout::secondary_span_hint(key_rows, slot_count),
                 index_size: 0,
                 commit_ts: chunk_commit_ts(self),
             };
@@ -4061,26 +3982,23 @@ impl Engine {
                 segment_id: segment as u32,
                 chunks: vec![record.clone()],
             };
-            let _ = self
+            let Ok(reader) = LowCardReader::open_with_kind(&path, kind) else {
+                all_written = false;
+                continue;
+            };
+            if let Err(error) = self
                 .storage
                 .catalog
-                .append_index_chunk(&set, &index, &record);
-            if let Ok(reader) = LowCardReader::open_with_kind(&path, kind) {
-                // The chunk covers one data row per distinct offset, not one per
-                // unique key (a JSON row contributes several terms).
-                let mut offsets: Vec<u32> = entries
-                    .iter()
-                    .flat_map(|(_, list)| list.iter().copied())
-                    .collect();
-                offsets.sort_unstable();
-                offsets.dedup();
-                meta.push((segment << 32, offsets.len()));
-                readers.push((segment << 32, Arc::new(reader)));
-            } else {
-                // Written but unreadable: no reader covers these rows, so the
-                // caller must not retire the tail.
+                .append_index_chunk(&set, &index, &record)
+            {
+                common::log_error!(
+                    "secondary dump: {table} index {index_id} segment {segment}: {error}"
+                );
                 all_written = false;
+                continue;
             }
+            meta.push((record.base_row_id, record.row_count as usize));
+            readers.push((segment << 32, Arc::new(reader)));
         }
         (readers, meta, all_written)
     }
@@ -4089,7 +4007,12 @@ impl Engine {
     /// record carries: `FUNC`, `FUNC_COLUMN` and `FUNC_RETURN`, falling back to
     /// parsing the expression for a record written by another engine.
     fn functional_from_meta(&self, im: &IndexMeta) -> Option<FunctionalIndex> {
-        if !im.index_type.eq_ignore_ascii_case("SECONDARYFUNCTIONAL") {
+        // Older catalog snapshots name an expression under the plain secondary
+        // type. Prefer an actual column with that name when one exists.
+        if !im.index_type.eq_ignore_ascii_case("SECONDARYFUNCTIONAL")
+            && (functional_parts(&im.column).is_none()
+                || self.table_schema(&im.table).ok()?.contains(&im.column))
+        {
             return None;
         }
         let opt = |name: &str| {
@@ -4218,9 +4141,22 @@ impl Engine {
         column: &str,
         index_id: u64,
     ) -> Result<bool> {
+        let Some(index) = self
+            .storage
+            .catalog
+            .indexes_of_table(table)?
+            .into_iter()
+            .find(|index| index.id == index_id)
+        else {
+            return Ok(false);
+        };
+        let Some(meta) = self.storage.catalog.get_table_by_name(table)? else {
+            return Ok(false);
+        };
+        let spans = self.recovery_prefixes(&index, &meta, false)?;
         let declared = self.secondary_declared_type(table, index_id, column);
         if self.secondary_low_cardinality(table, column, &declared) {
-            return self.merge_low_card_chunks(table, index_id, &declared);
+            return self.merge_low_card_chunks(table, index_id, &declared, &spans);
         }
         use storage::secondary_segment::{write_secondary_segment_typed, SecondarySegmentReader};
         let kind = secondary_key_kind(&declared);
@@ -4244,25 +4180,6 @@ impl Engine {
             }
             // The merged chunk keeps the segment's first row as its base
             // (`AddNewChunkIndex1` names the range it covers).
-            let base_offset = catalog::layout::read_index_chunks(
-                self.storage.catalog.store().as_ref(),
-                &self.index_segment_set(table).db_id,
-                &self.index_segment_set(table).table_id,
-                &index_id.to_string(),
-            )
-            .ok()
-            .and_then(|layers| {
-                layers
-                    .into_iter()
-                    .find(|(id, _)| *id == segment)
-                    .and_then(|(_, entries)| {
-                        entries
-                            .iter()
-                            .min_by_key(|(id, _)| *id)
-                            .map(|(_, info)| info.base_row_id & 0xffff_ffff)
-                    })
-            })
-            .unwrap_or(0);
             let mut pairs: Vec<(Key, u32)> = Vec::new();
             // Every source must be read: skipping an unreadable one and then
             // replacing the segment's whole chunk list would drop the rows it
@@ -4344,6 +4261,9 @@ impl Engine {
                 merged = true;
                 continue;
             }
+            let Some(&Some(end)) = spans.get(&segment) else {
+                continue;
+            };
             if pairs.is_empty() {
                 continue;
             }
@@ -4376,9 +4296,9 @@ impl Engine {
             let record = catalog::layout::IndexChunk {
                 chunk_id: next,
                 base_name: String::new(),
-                base_row_id: (u64::from(segment) << 32) | base_offset,
+                base_row_id: u64::from(segment) << 32,
                 row_count: pairs.len() as u64,
-                term_count: 0,
+                term_count: catalog::layout::secondary_span_hint(pairs.len() as u64, end),
                 index_size: 0,
                 commit_ts: chunk_commit_ts(self),
             };
@@ -4450,7 +4370,13 @@ impl Engine {
 
     /// The low-cardinality half of [`Self::merge_secondary_chunks`]: the union of
     /// the chunks' offset bitmaps per key, written as one chunk.
-    fn merge_low_card_chunks(&self, table: &str, index_id: u64, declared: &str) -> Result<bool> {
+    fn merge_low_card_chunks(
+        &self,
+        table: &str,
+        index_id: u64,
+        declared: &str,
+        spans: &HashMap<u32, Option<u64>>,
+    ) -> Result<bool> {
         use storage::secondary_lowcard::{write_lowcard_segment_typed, LowCardKey, LowCardReader};
         let kind = secondary_key_kind(declared);
         // `GetChunkIDs1`, not a directory scan.
@@ -4463,14 +4389,17 @@ impl Engine {
                 .push((chunk_id, path));
         }
         let mut merged = false;
-        for (segment, chunks) in by_segment {
+        'segments: for (segment, chunks) in by_segment {
+            let Some(&Some(end)) = spans.get(&segment) else {
+                continue;
+            };
             if chunks.len() < 2 {
                 continue;
             }
             let mut grouped: std::collections::BTreeMap<Vec<u8>, Vec<u32>> = Default::default();
             for (_, path) in &chunks {
                 let Ok(reader) = LowCardReader::open_with_kind(path, kind) else {
-                    continue;
+                    continue 'segments;
                 };
                 for i in 0..reader.len() {
                     let Some(key) = reader.key_at(i) else {
@@ -4518,11 +4447,6 @@ impl Engine {
             if write_lowcard_segment_typed(&path, &entries).is_err() {
                 continue;
             }
-            for (_, old) in &chunks {
-                if old != &path {
-                    let _ = storage::chunk_store::remove_file(old);
-                }
-            }
             // `ChunkIndexMetaInfo::row_count_` counts **data rows**, not
             // distinct keys (`SecondaryIndexInMemT::GetRowCount`): two BOOL keys
             // cover every row of the segment, and a JSON document contributes
@@ -4544,16 +4468,22 @@ impl Engine {
                 base_name: String::new(),
                 base_row_id: u64::from(segment) << 32,
                 row_count,
-                term_count: 0,
+                term_count: catalog::layout::secondary_span_hint(row_count, end),
                 index_size: 0,
                 commit_ts: chunk_commit_ts(self),
             };
-            let _ = self.storage.catalog.replace_segment_chunks(
+            self.storage.catalog.replace_segment_chunks(
                 &set,
                 index_id,
                 segment,
                 std::slice::from_ref(&record),
-            );
+            )?;
+            for (_, old) in &chunks {
+                if old != &path {
+                    let _ = storage::chunk_store::remove_file(old);
+                }
+            }
+
             merged = true;
         }
         if merged {
@@ -6673,51 +6603,42 @@ impl Engine {
 /// The row ranges an index's sealed chunks cover, sorted and merged into
 /// disjoint ascending intervals.
 ///
-/// C++ `ComputeMemIndexGapRanges` merges the chunk ranges the same way before
-/// it compares them with the blocks; a chunk's range is
-/// `[base_row_id, base_row_id + row_count)`.
-fn merge_covered_ranges(chunks: &[catalog::layout::SegmentIndex]) -> Vec<(u64, u64)> {
-    let mut ranges: Vec<(u64, u64)> = chunks
-        .iter()
-        .flat_map(|(_, chunks)| {
-            chunks
-                .iter()
-                .map(|(_, info)| (info.base_row_id, info.base_row_id + info.row_count))
-        })
-        .filter(|(begin, end)| end > begin)
-        .collect();
-    ranges.sort_unstable();
-    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(ranges.len());
-    for (begin, end) in ranges {
-        match merged.last_mut() {
-            Some(last) if begin <= last.1 => last.1 = last.1.max(end),
-            _ => merged.push((begin, end)),
-        }
-    }
-    merged
-}
-
 #[cfg(test)]
 mod coverage_tests {
     use super::*;
-
-    /// [`ids_outside`] answers exactly what the per-row `iter().any()` it
-    /// replaced did - and is what a restart's gap now costs (one pass over the
-    /// ids and the ranges) instead of rows × chunks comparisons.
     #[test]
-    fn ids_outside_skips_the_ranges_and_keeps_the_rest() {
-        let ranges = vec![(0u64, 10u64), (20, 25), (40, 41)];
-        let rows: Vec<usize> = (0..45).collect();
-        let want: Vec<usize> = (10..20).chain(25..40).chain(41..45).collect();
-        assert_eq!(ids_outside(&ranges, &rows), want);
-
-        // No range covers nothing; one range covers its own span and no more.
-        assert_eq!(ids_outside(&[], &[3, 4]), vec![3, 4]);
-        assert!(ids_outside(&[(0, 10)], &[0, 9]).is_empty());
-        // The end of a range is exclusive (25 is the first id past `20..25`),
-        // and an id inside a later range is covered.
-        assert_eq!(ids_outside(&ranges, &[15, 25, 40]), vec![15, 25]);
-        assert!(ids_outside(&ranges, &[]).is_empty());
+    fn only_a_segment_local_prefix_can_be_recovered() {
+        let base = 1u64 << 32;
+        let prefix = |ranges: &[(u64, u64)]| {
+            let mut entries: Vec<_> = ranges
+                .iter()
+                .enumerate()
+                .map(|(id, &(base_row_id, row_count))| {
+                    (
+                        id as u64,
+                        catalog::layout::ChunkInfo {
+                            base_row_id,
+                            row_count,
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            chunk_prefix(1, &mut entries, 8)
+        };
+        assert_eq!(prefix(&[]), Ok(0));
+        assert_eq!(prefix(&[(base + 3, 2), (base, 3)]), Ok(5));
+        for invalid in [
+            vec![(base + 1, 2)],
+            vec![(base, 2), (base + 3, 1)],
+            vec![(base, 4), (base + 3, 1)],
+            vec![(0, 3)],
+            vec![(base, u64::MAX)],
+            vec![(base, 9)],
+            vec![(base, 0)],
+        ] {
+            assert!(prefix(&invalid).is_err(), "{invalid:?}");
+        }
     }
 }
 

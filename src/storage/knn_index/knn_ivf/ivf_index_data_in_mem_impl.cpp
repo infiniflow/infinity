@@ -65,7 +65,10 @@ u32 IVFIndexInMem::GetInputRowCount() const {
     return input_row_count_;
 }
 
-const ChunkIndexMetaInfo IVFIndexInMem::GetChunkIndexMetaInfo() const { return ChunkIndexMetaInfo{"", begin_row_id_, input_row_count_, 0, 0}; }
+const ChunkIndexMetaInfo IVFIndexInMem::GetChunkIndexMetaInfo() const {
+    std::shared_lock lock(rw_mutex_);
+    return ChunkIndexMetaInfo{"", begin_row_id_, covered_row_count_, 0, 0};
+}
 
 template <LogicalType column_logical_type, EmbeddingDataType embedding_data_type>
 struct InMemStorage;
@@ -218,6 +221,7 @@ public:
                 BuildIndex();
             }
         }
+        covered_row_count_ += row_count;
         size_t mem2 = MemoryUsed();
         LOG_TRACE(fmt::format("ivf mem usage {} -> {}", mem1, mem2));
         IncreaseMemoryUsageBase(mem2 > mem1 ? mem2 - mem1 : 0);

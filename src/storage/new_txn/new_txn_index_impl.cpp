@@ -91,6 +91,13 @@ import embedding_info;
 
 namespace infinity {
 
+static u32 PhysicalChunkRows(IndexType type, const ChunkIndexMetaInfo &info) {
+    if ((type == IndexType::kSecondary || type == IndexType::kSecondaryFunctional) && info.term_cnt_ != 0) {
+        return info.term_cnt_;
+    }
+    return info.row_cnt_;
+}
+
 Status NewTxn::DumpMemIndex(const std::string &db_name, const std::string &table_name, const std::string &index_name) {
 
     std::shared_ptr<DBMeta> db_meta;
@@ -373,12 +380,19 @@ Status NewTxn::OptimizeIndexInner(SegmentIndexMeta &segment_index_meta,
             if (!status.ok()) {
                 return status;
             }
-            if (last_rowid != chunk_info_ptr->base_row_id_) {
-                UnrecoverableError("OptimizeIndex: base_row_id is not continuous");
+            const u32 span = PhysicalChunkRows(index_base->index_type_, *chunk_info_ptr);
+            if (last_rowid != chunk_info_ptr->base_row_id_ || span == 0 ||
+                span > std::numeric_limits<SegmentOffset>::max() - last_rowid.segment_offset_) {
+                LOG_ERROR(fmt::format("OptimizeIndex: invalid chunk {} coverage in segment {}; skipping segment", old_chunk_id, segment_id));
+                return Status::OK();
             }
-            last_rowid.segment_offset_ += chunk_info_ptr->row_cnt_;
+            last_rowid.segment_offset_ += span;
             row_cnt += chunk_info_ptr->row_cnt_;
             row_cnts.push_back(chunk_info_ptr->row_cnt_);
+        }
+        if ((index_base->index_type_ == IndexType::kSecondary || index_base->index_type_ == IndexType::kSecondaryFunctional) &&
+            last_rowid.segment_offset_ != row_cnt) {
+            term_cnt = last_rowid.segment_offset_;
         }
         deprecate_ids = *old_chunk_ids_ptr;
     }
@@ -2805,55 +2819,32 @@ Status NewTxn::CountMemIndexGapInSegment(SegmentIndexMeta &segment_index_meta,
     if (!status.ok()) {
         return status;
     }
-    std::vector<ChunkIndexMetaInfo> chunk_index_meta_infos;
+    auto [index_base, index_status] = segment_index_meta.table_index_meta().GetIndexBase();
+    if (!index_status.ok()) {
+        return index_status;
+    }
+    const SegmentID segment_id = segment_meta.segment_id();
+    std::vector<std::pair<SegmentOffset, SegmentOffset>> covered_ranges;
+    covered_ranges.reserve(chunk_ids_ptr->size());
     for (ChunkID chunk_id : *chunk_ids_ptr) {
         ChunkIndexMeta chunk_index_meta(chunk_id, segment_index_meta);
-        ChunkIndexMetaInfo *chunk_index_meta_info_ptr{};
-        status = chunk_index_meta.GetChunkInfo(chunk_index_meta_info_ptr);
+        ChunkIndexMetaInfo *chunk_info{};
+        status = chunk_index_meta.GetChunkInfo(chunk_info);
         if (!status.ok()) {
             return status;
         }
-        chunk_index_meta_infos.push_back(*chunk_index_meta_info_ptr);
-    }
-    std::ranges::sort(chunk_index_meta_infos,
-                      [](const ChunkIndexMetaInfo &lhs, const ChunkIndexMetaInfo &rhs) { return lhs.base_row_id_ < rhs.base_row_id_; });
-    SegmentID segment_id = segment_meta.segment_id();
-
-    // The coverage of the dumped chunks is the union of their [base, base + row_cnt) intervals.
-    // It is not required to be contiguous: a chunk can be missing (aborted dump) or declare a
-    // narrower range than it really covers (rows without entries, e.g. nullable columns). Both
-    // used to be fatal here ("Chunk index row alignment error"); now they are treated as holes
-    // to be rebuilt, which is exactly what the recovery path is for.
-    std::vector<std::pair<SegmentOffset, SegmentOffset>> covered_ranges;
-    covered_ranges.reserve(chunk_index_meta_infos.size());
-    for (const ChunkIndexMetaInfo &chunk_index_meta_info : chunk_index_meta_infos) {
-        const SegmentOffset begin = chunk_index_meta_info.base_row_id_.segment_offset_;
-        const SegmentOffset end = begin + chunk_index_meta_info.row_cnt_;
-        covered_ranges.emplace_back(begin, end);
-        LOG_TRACE(fmt::format("CountMemIndexGapInSegment: Chunk index row id {}.{}, row count {}",
-                              chunk_index_meta_info.base_row_id_.segment_id_,
-                              chunk_index_meta_info.base_row_id_.segment_offset_,
-                              chunk_index_meta_info.row_cnt_));
-    }
-    std::ranges::sort(covered_ranges);
-    std::vector<std::pair<SegmentOffset, SegmentOffset>> merged_covered_ranges;
-    merged_covered_ranges.reserve(covered_ranges.size());
-    for (const auto &[begin, end] : covered_ranges) {
-        if (!merged_covered_ranges.empty() && begin <= merged_covered_ranges.back().second) {
-            merged_covered_ranges.back().second = std::max(merged_covered_ranges.back().second, end);
-        } else {
-            merged_covered_ranges.emplace_back(begin, end);
+        const auto &info = *chunk_info;
+        const auto begin = info.base_row_id_.segment_offset_;
+        const auto span = PhysicalChunkRows(index_base->index_type_, info);
+        if (info.base_row_id_.segment_id_ != segment_id || span > std::numeric_limits<SegmentOffset>::max() - begin) {
+            LOG_ERROR(fmt::format("RecoverMemIndex: segment {} has invalid chunk base {} and row count {}; skipping segment",
+                                  segment_id,
+                                  info.base_row_id_.ToUint64(),
+                                  span));
+            return Status::OK();
         }
+        covered_ranges.emplace_back(begin, begin + span);
     }
-    for (size_t i = 1; i < merged_covered_ranges.size(); ++i) {
-        if (merged_covered_ranges[i - 1].second != merged_covered_ranges[i].first) {
-            LOG_WARN(fmt::format("CountMemIndexGapInSegment: segment {} has a gap in chunk coverage: [{}, {})",
-                                 segment_id,
-                                 merged_covered_ranges[i - 1].second,
-                                 merged_covered_ranges[i].first));
-        }
-    }
-
     std::vector<BlockID> *block_ids_ptr = nullptr;
     std::tie(block_ids_ptr, status) = segment_meta.GetBlockIDs1();
     if (!status.ok()) {
@@ -2873,7 +2864,8 @@ Status NewTxn::CountMemIndexGapInSegment(SegmentIndexMeta &segment_index_meta,
         }
         block_row_cnts.push_back(block_row_cnt);
     }
-    append_ranges = ComputeMemIndexGapRanges(segment_id, merged_covered_ranges, block_ids, block_row_cnts, block_capacity);
+    auto tail = ComputeMemIndexGapRanges(segment_id, covered_ranges, block_ids, block_row_cnts, block_capacity);
+    append_ranges.insert(append_ranges.end(), tail.begin(), tail.end());
     return Status::OK();
 }
 
@@ -2884,66 +2876,37 @@ std::vector<std::pair<RowID, u64>> NewTxn::ComputeMemIndexGapRanges(SegmentID se
                                                                     size_t block_capacity) {
     std::vector<std::pair<RowID, u64>> append_ranges;
     if (block_capacity == 0 || block_ids.size() != block_row_cnts.size()) {
+        LOG_ERROR(fmt::format("RecoverMemIndex: invalid block layout for segment {}; skipping segment", segment_id));
         return append_ranges;
     }
-    // Row ranges covered by chunks, sorted and then merged into disjoint ascending intervals.
-    std::vector<std::pair<SegmentOffset, SegmentOffset>> sorted_covered_ranges(covered_ranges);
-    std::ranges::sort(sorted_covered_ranges);
-    std::vector<std::pair<SegmentOffset, SegmentOffset>> merged_covered_ranges;
-    merged_covered_ranges.reserve(sorted_covered_ranges.size());
-    for (const auto &[begin, end] : sorted_covered_ranges) {
-        if (end <= begin) {
-            continue;
+    auto chunks = covered_ranges;
+    std::ranges::sort(chunks);
+    SegmentOffset prefix_end = 0;
+    for (const auto &[begin, end] : chunks) {
+        if (begin != prefix_end || end <= begin) {
+            LOG_ERROR(fmt::format("RecoverMemIndex: segment {} expected chunk at {}, found [{}, {}); skipping segment",
+                                  segment_id,
+                                  prefix_end,
+                                  begin,
+                                  end));
+            return {};
         }
-        if (!merged_covered_ranges.empty() && begin <= merged_covered_ranges.back().second) {
-            merged_covered_ranges.back().second = std::max(merged_covered_ranges.back().second, end);
-        } else {
-            merged_covered_ranges.emplace_back(begin, end);
-        }
+        prefix_end = end;
     }
-
-    size_t covered_idx = 0;
-    SegmentOffset covered_rows = 0;
-    SegmentOffset emitted_rows = 0;
-    SegmentOffset total_rows = 0;
+    u64 extent = 0;
     for (size_t i = 0; i < block_ids.size(); ++i) {
-        const SegmentOffset block_start = static_cast<SegmentOffset>(static_cast<u32>(block_ids[i]) << BLOCK_OFFSET_SHIFT);
-        const SegmentOffset block_end = block_start + static_cast<SegmentOffset>(block_row_cnts[i]);
-        total_rows += static_cast<SegmentOffset>(block_row_cnts[i]);
-        if (block_end <= block_start) {
-            continue; // empty block
-        }
-        while (covered_idx < merged_covered_ranges.size() && merged_covered_ranges[covered_idx].second <= block_start) {
-            ++covered_idx;
-        }
-        SegmentOffset cursor = block_start;
-        for (size_t j = covered_idx; j < merged_covered_ranges.size() && merged_covered_ranges[j].first < block_end; ++j) {
-            const SegmentOffset covered_begin = std::max(merged_covered_ranges[j].first, block_start);
-            const SegmentOffset covered_end = std::min(merged_covered_ranges[j].second, block_end);
-            if (covered_end <= cursor) {
-                continue;
-            }
-            if (covered_begin > cursor) {
-                append_ranges.emplace_back(RowID(segment_id, cursor), static_cast<u64>(covered_begin - cursor));
-                emitted_rows += covered_begin - cursor;
-            }
-            covered_rows += covered_end - std::max(covered_begin, cursor);
-            cursor = covered_end;
-        }
-        if (cursor < block_end) {
-            // Note: unlike the previous implementation, a block that is already fully covered
-            // does not stop the scan -- every later block is still inspected.
-            append_ranges.emplace_back(RowID(segment_id, cursor), static_cast<u64>(block_end - cursor));
-            emitted_rows += block_end - cursor;
+        const u64 begin = u64(block_ids[i]) * block_capacity;
+        const u64 end = begin + block_row_cnts[i];
+        extent = std::max(extent, end);
+        const u64 first = std::max<u64>(begin, prefix_end);
+        if (first < end) {
+            append_ranges.emplace_back(RowID(segment_id, static_cast<SegmentOffset>(first)), end - first);
         }
     }
-    // Every row that exists in the segment is either still covered by a chunk or must be rebuilt.
-    if (emitted_rows + covered_rows != total_rows) {
-        UnrecoverableError(fmt::format("Mem index gap computation is inconsistent: segment {}, emitted {}, covered {}, total rows {}",
-                                       segment_id,
-                                       emitted_rows,
-                                       covered_rows,
-                                       total_rows));
+    if (prefix_end > extent) {
+        LOG_ERROR(
+            fmt::format("RecoverMemIndex: segment {} chunk prefix {} exceeds block extent {}; skipping segment", segment_id, prefix_end, extent));
+        return {};
     }
     return append_ranges;
 }
