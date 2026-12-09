@@ -1761,33 +1761,42 @@ impl Pgm<u64> {
     /// `(n, first_key, segment_count, level_count, offsets_at)`. Every field is
     /// bounds-checked against `buf`, so this is safe on arbitrary bytes.
     fn header(buf: &[u8], at: usize) -> Result<(u32, u64, usize, usize, usize), FormatError> {
-        let read_u32 = |o: usize| -> Result<u32, FormatError> {
-            if o + 4 > buf.len() {
-                return Err(FormatError::Truncated {
-                    need: o + 4,
-                    got: buf.len(),
-                });
-            }
-            Ok(u32::from_le_bytes(buf[o..o + 4].try_into().unwrap()))
+        let short = |need: usize| FormatError::Truncated {
+            need,
+            got: buf.len(),
         };
-        if at + 16 > buf.len() {
-            return Err(FormatError::Truncated {
-                need: at + 16,
-                got: buf.len(),
-            });
+        let read_u32 = |o: usize| -> Result<u32, FormatError> {
+            let Some(bytes) = buf.get(o..o.checked_add(4).ok_or_else(|| short(usize::MAX))?) else {
+                return Err(short(o.saturating_add(4)));
+            };
+            Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
+        };
+        let segments_at = at.checked_add(16).ok_or_else(|| short(usize::MAX))?;
+        if segments_at > buf.len() {
+            return Err(short(segments_at));
         }
         let n = read_u32(at)?;
         let first_key = u64::from_le_bytes(buf[at + 4..at + 12].try_into().unwrap());
         let seg_count = read_u32(at + 12)? as usize;
-        let levels_at = at + 16 + seg_count * 16;
+        let levels_at = seg_count
+            .checked_mul(16)
+            .and_then(|bytes| segments_at.checked_add(bytes))
+            .ok_or_else(|| short(usize::MAX))?;
         let level_count = read_u32(levels_at)? as usize;
-        Ok((n, first_key, seg_count, level_count, levels_at + 4))
+        let offsets_at = levels_at.checked_add(4).ok_or_else(|| short(usize::MAX))?;
+        Ok((n, first_key, seg_count, level_count, offsets_at))
     }
 
     /// Reads the PGM at `at` in `buf`, requiring it to end exactly at `buf.len()`.
     fn decode(buf: &[u8], at: usize) -> Result<Self, FormatError> {
         let (n, first_key, seg_count, level_count, offsets_at) = Self::header(buf, at)?;
-        let end = offsets_at + level_count * 8;
+        let end = level_count
+            .checked_mul(8)
+            .and_then(|bytes| offsets_at.checked_add(bytes))
+            .ok_or(FormatError::Truncated {
+                need: usize::MAX,
+                got: buf.len(),
+            })?;
         if end != buf.len() {
             return Err(FormatError::Io(format!(
                 "pgm tail ends at {end}, chunk is {} bytes",
@@ -1940,31 +1949,130 @@ fn write_chunk(path: &Path, out: &[u8]) -> Result<(), FormatError> {
     std::fs::write(path, out).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
 }
 
+fn key_at_bytes(buf: &[u8], at: usize, kind: KeyKind) -> Option<Key> {
+    let w = kind.key_width();
+    let end = at.checked_add(w)?;
+    let slice = buf.get(at..end)?;
+    Some(match kind {
+        KeyKind::U64 => Key::U64(u64::from_le_bytes(slice.try_into().unwrap())),
+        KeyKind::I64 => Key::I64(i64::from_le_bytes(slice.try_into().unwrap())),
+        KeyKind::F64 => Key::F64(f64::from_bits(u64::from_le_bytes(
+            slice.try_into().unwrap(),
+        ))),
+        KeyKind::I32 => Key::I32(i32::from_le_bytes(slice.try_into().unwrap())),
+        KeyKind::F32 => Key::F32(f32::from_bits(u32::from_le_bytes(
+            slice.try_into().unwrap(),
+        ))),
+        KeyKind::I16 => Key::I16(i16::from_le_bytes(slice.try_into().unwrap())),
+        KeyKind::I8 => Key::I8(slice[0] as i8),
+        KeyKind::Bool => Key::Bool(slice[0] != 0),
+        KeyKind::Bytes => return None,
+    })
+}
+
+fn is_integral_sentinel(key: Key) -> bool {
+    matches!(
+        key,
+        Key::U64(u64::MAX)
+            | Key::I64(i64::MAX)
+            | Key::I32(i32::MAX)
+            | Key::I16(i16::MAX)
+            | Key::I8(i8::MAX)
+    )
+}
+
 /// Structurally validates a `PGMWithExtraFunction<K>::Save` tail at `at`
-/// (`secondary_index_pgm.cppm:129-150`) against `kind`'s element widths, and
-/// requires it to end exactly at EOF. The model is not decoded: a typed chunk
-/// is searched by binary search, so only the framing has to match.
-fn validate_tail(buf: &[u8], at: usize, kind: KeyKind) -> Result<(), FormatError> {
+/// (`secondary_index_pgm.cppm:129-150`) against `kind`'s element widths and
+/// PGM invariants, requiring it to end exactly at EOF.
+fn validate_tail(buf: &[u8], at: usize, n: usize, kind: KeyKind) -> Result<(), FormatError> {
     let short = |need: usize| FormatError::Truncated {
         need,
         got: buf.len(),
     };
+    let invalid = |msg: &str| FormatError::Io(msg.to_string());
     let read_u32 = |p: usize| -> Result<u32, FormatError> {
-        if p + 4 > buf.len() {
-            return Err(short(p + 4));
-        }
-        Ok(u32::from_le_bytes(buf[p..p + 4].try_into().unwrap()))
+        let end = p.checked_add(4).ok_or_else(|| short(usize::MAX))?;
+        let Some(bytes) = buf.get(p..end) else {
+            return Err(short(end));
+        };
+        Ok(u32::from_le_bytes(bytes.try_into().unwrap()))
     };
-    if at + 4 + kind.first_key_width() + 4 > buf.len() {
-        return Err(short(at + 4 + kind.first_key_width() + 4));
+    let seg_at = at
+        .checked_add(4)
+        .and_then(|v| v.checked_add(kind.first_key_width()))
+        .ok_or_else(|| short(usize::MAX))?;
+    let segments_at = seg_at.checked_add(4).ok_or_else(|| short(usize::MAX))?;
+    if segments_at > buf.len() {
+        return Err(short(segments_at));
     }
-    let seg_at = at + 4 + kind.first_key_width();
     let seg_count = read_u32(seg_at)? as usize;
-    let levels_at = seg_at + 4 + seg_count * kind.segment_width();
+    let seg_width = kind.segment_width();
+    let levels_at = seg_count
+        .checked_mul(seg_width)
+        .and_then(|bytes| segments_at.checked_add(bytes))
+        .ok_or_else(|| short(usize::MAX))?;
     let level_count = read_u32(levels_at)? as usize;
-    let end = levels_at + 4 + level_count * 8;
+    let offsets_at = levels_at.checked_add(4).ok_or_else(|| short(usize::MAX))?;
+    let end = level_count
+        .checked_mul(8)
+        .and_then(|bytes| offsets_at.checked_add(bytes))
+        .ok_or_else(|| short(usize::MAX))?;
     if end != buf.len() {
         return Err(short(end));
+    }
+    if seg_count == 0 && level_count == 0 {
+        if n > 0 {
+            let last_key = key_at_bytes(buf, (n - 1) * kind.key_width(), kind)
+                .ok_or_else(|| invalid("missing last key"))?;
+            if !is_integral_sentinel(last_key) {
+                return Err(invalid("empty PGM model for non-sentinel keys"));
+            }
+        }
+    } else {
+        if n == 0 || seg_count == 0 || level_count < 2 {
+            return Err(invalid("invalid PGM segment/level counts"));
+        }
+        let mut prev_level =
+            u64::from_le_bytes(buf[offsets_at..offsets_at + 8].try_into().unwrap());
+        if prev_level != 0 {
+            return Err(invalid("PGM levels_offsets[0] must be 0"));
+        }
+        for i in 1..level_count {
+            let o = offsets_at + i * 8;
+            let cur = u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+            if cur <= prev_level || cur > seg_count as u64 {
+                return Err(invalid("non-monotonic or out-of-range PGM levels_offsets"));
+            }
+            // Segment keys within each level must be non-decreasing.
+            let start = prev_level as usize;
+            let stop = cur as usize;
+            let mut prev_key = key_at_bytes(buf, segments_at + start * seg_width, kind)
+                .ok_or_else(|| invalid("missing PGM segment key"))?;
+            for j in start + 1..stop {
+                let next_key = key_at_bytes(buf, segments_at + j * seg_width, kind)
+                    .ok_or_else(|| invalid("missing PGM segment key"))?;
+                if prev_key.order(&next_key) == Ordering::Greater {
+                    return Err(invalid("unsorted PGM segment keys"));
+                }
+                prev_key = next_key;
+            }
+            prev_level = cur;
+        }
+        if prev_level != seg_count as u64 {
+            return Err(invalid("PGM levels_offsets does not end at segment count"));
+        }
+    }
+    // Keys stored in the chunk must be sorted non-decreasing.
+    if n > 1 {
+        let kw = kind.key_width();
+        let mut prev = key_at_bytes(buf, 0, kind).ok_or_else(|| invalid("missing first key"))?;
+        for i in 1..n {
+            let next = key_at_bytes(buf, i * kw, kind).ok_or_else(|| invalid("missing key"))?;
+            if prev.order(&next) == Ordering::Greater {
+                return Err(invalid("unsorted PGM chunk keys"));
+            }
+            prev = next;
+        }
     }
     Ok(())
 }
@@ -1994,9 +2102,9 @@ impl SecondarySegmentReader {
     /// header, so the kind has to come from the column's declared type.
     #[allow(unsafe_code)]
     pub fn open_with_kind(path: &Path, kind: KeyKind) -> Result<Self, FormatError> {
-        if kind == KeyKind::Bytes {
+        if matches!(kind, KeyKind::Bytes | KeyKind::Bool) {
             return Err(FormatError::Io(
-                "a JSON secondary chunk is low-cardinality only".to_string(),
+                "BOOL and JSON secondary chunks are low-cardinality only".to_string(),
             ));
         }
         // `open_path` rather than a hand-rolled `Mmap::map`: it registers the
@@ -2042,15 +2150,7 @@ impl SecondarySegmentReader {
                     continue;
                 }
             }
-            let ok = match kind {
-                KeyKind::U64 => Pgm::header(&map, pgm_at)
-                    .map(|(_, _, _, level_count, offsets_at)| {
-                        offsets_at + level_count * 8 == map.len()
-                    })
-                    .unwrap_or(false),
-                _ => validate_tail(&map, pgm_at, kind).is_ok(),
-            };
-            if ok {
+            if validate_tail(&map, pgm_at, n, kind).is_ok() {
                 row_count = Some(n);
                 break;
             }
@@ -3080,6 +3180,105 @@ mod tests {
                     Some(*a)
                 );
             }
+        }
+    }
+
+    #[test]
+    fn open_with_kind_rejects_lowcard_chunks_including_size_collision() {
+        use crate::secondary_lowcard::{write_lowcard_segment_typed, LowCardKey, LowCardReader};
+
+        let dir = tempfile::tempdir().unwrap();
+        // Exact 408-byte I32 LowCard chunk whose key/bitmap bytes coincide with
+        // a candidate PGM header length if tail invariants are not verified.
+        let collision = dir.path().join("lowcard_collision_i32.idx");
+        let entries = vec![
+            (
+                LowCardKey::Fixed(Key::I32(0)),
+                (0u32..13).map(|i| i * 2).collect::<Vec<_>>(),
+            ),
+            (LowCardKey::Fixed(Key::I32(1)), vec![1]),
+            (LowCardKey::Fixed(Key::I32(11)), vec![3]),
+            (LowCardKey::Fixed(Key::I32(20)), vec![5]),
+            (LowCardKey::Fixed(Key::I32(21)), vec![7]),
+            (LowCardKey::Fixed(Key::I32(22)), vec![9]),
+            (LowCardKey::Fixed(Key::I32(23)), vec![11]),
+            (LowCardKey::Fixed(Key::I32(24)), vec![13, 15]),
+            (LowCardKey::Fixed(Key::I32(25)), vec![17, 19]),
+            (LowCardKey::Fixed(Key::I32(26)), vec![21, 23]),
+            (LowCardKey::Fixed(Key::I32(27)), vec![25]),
+        ];
+        write_lowcard_segment_typed(&collision, &entries).unwrap();
+        assert_eq!(std::fs::read(&collision).unwrap().len(), 408);
+        assert!(LowCardReader::open_with_kind(&collision, KeyKind::I32).is_ok());
+        assert!(SecondarySegmentReader::open_with_kind(&collision, KeyKind::I32).is_err());
+
+        let cases = [
+            (
+                KeyKind::I8,
+                vec![
+                    (LowCardKey::Fixed(Key::I8(-1)), vec![0, 2]),
+                    (LowCardKey::Fixed(Key::I8(2)), vec![1]),
+                ],
+            ),
+            (
+                KeyKind::I16,
+                vec![
+                    (LowCardKey::Fixed(Key::I16(-10)), vec![0]),
+                    (LowCardKey::Fixed(Key::I16(10)), vec![1, 2]),
+                ],
+            ),
+            (
+                KeyKind::I32,
+                vec![
+                    (LowCardKey::Fixed(Key::I32(0)), vec![0]),
+                    (LowCardKey::Fixed(Key::I32(1)), vec![1, 3]),
+                    (LowCardKey::Fixed(Key::I32(2)), vec![2]),
+                ],
+            ),
+            (
+                KeyKind::I64,
+                vec![
+                    (LowCardKey::Fixed(Key::I64(100)), vec![0, 2]),
+                    (LowCardKey::Fixed(Key::I64(200)), vec![1]),
+                ],
+            ),
+            (
+                KeyKind::U64,
+                vec![
+                    (LowCardKey::Fixed(Key::U64(10)), vec![0, 2]),
+                    (LowCardKey::Fixed(Key::U64(20)), vec![1]),
+                ],
+            ),
+            (
+                KeyKind::F32,
+                vec![
+                    (LowCardKey::Fixed(Key::F32(-1.5)), vec![0]),
+                    (LowCardKey::Fixed(Key::F32(2.5)), vec![1, 2]),
+                ],
+            ),
+            (
+                KeyKind::F64,
+                vec![
+                    (LowCardKey::Fixed(Key::F64(-1.5)), vec![0]),
+                    (LowCardKey::Fixed(Key::F64(2.5)), vec![1, 2]),
+                ],
+            ),
+            (
+                KeyKind::Bool,
+                vec![
+                    (LowCardKey::Fixed(Key::Bool(false)), vec![0]),
+                    (LowCardKey::Fixed(Key::Bool(true)), vec![1]),
+                ],
+            ),
+        ];
+        for (i, (kind, entries)) in cases.into_iter().enumerate() {
+            let path = dir.path().join(format!("low_{i}.idx"));
+            write_lowcard_segment_typed(&path, &entries).unwrap();
+            assert!(LowCardReader::open_with_kind(&path, kind).is_ok());
+            assert!(
+                SecondarySegmentReader::open_with_kind(&path, kind).is_err(),
+                "PGM reader must reject LowCard chunk for {kind:?}"
+            );
         }
     }
 }

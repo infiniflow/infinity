@@ -379,6 +379,27 @@ impl SecondaryIndex {
         span.1 = span.1.max(offset);
     }
 
+    /// Retires unindexed slot bounds for `seg` strictly below `base` once a
+    /// chunk covers those slots. Leaves bounds at or above `base` (and other
+    /// segments) intact so later dumps compute non-overlapping spans.
+    pub fn retire_unindexed_before(&self, seg: u32, base: RowID) {
+        let mut spans = self.unindexed.lock().unwrap();
+        let seg_key = u64::from(seg);
+        let base_seg = (base >> 32) as u32;
+        if base_seg > seg {
+            spans.remove(&seg_key);
+        } else if base_seg == seg {
+            let base_off = base as u32;
+            if let Some(span) = spans.get_mut(&seg_key) {
+                if span.1 < base_off {
+                    spans.remove(&seg_key);
+                } else {
+                    span.0 = span.0.max(base_off);
+                }
+            }
+        }
+    }
+
     /// Whether `row_id` is already recorded under `key`.
     ///
     /// The DDL catch-up (`Engine::secondary_catch_up`) appends the rows a
@@ -919,5 +940,33 @@ mod tests {
         idx.retain_rows(|id| (id >> 32) as u32 != 2);
         assert_eq!(idx.row_count(), 0);
         assert_eq!(idx.approx_bytes(), 0);
+    }
+
+    #[test]
+    fn retire_unindexed_before_prunes_only_covered_slots() {
+        let idx = SecondaryIndex::new();
+        idx.note_unindexed(0);
+        idx.note_unindexed(1);
+        idx.note_unindexed((1u64 << 32) | 3);
+
+        // Retiring seg 0 below offset 2 removes seg 0's unindexed span while
+        // preserving seg 1.
+        idx.retire_unindexed_before(0, 2);
+        idx.insert(&10i32.to_be_bytes(), 2);
+        let sealed = idx.seal();
+        assert_eq!(sealed.bounds().get(&0), Some(&(2, 2)));
+
+        // When unindexed slots straddle `base`, advance the lower bound to `base`.
+        idx.note_unindexed(2);
+        idx.note_unindexed(5);
+        idx.retire_unindexed_before(0, 4);
+        idx.insert(&20i32.to_be_bytes(), 6);
+        let sealed = idx.seal();
+        assert_eq!(sealed.bounds().get(&0), Some(&(4, 6)));
+
+        // Seg 1 was untouched.
+        idx.insert(&30i32.to_be_bytes(), (1u64 << 32) | 5);
+        let sealed = idx.seal();
+        assert_eq!(sealed.bounds().get(&1), Some(&(3, 5)));
     }
 }

@@ -266,36 +266,28 @@ impl Engine {
             for (chunk_id, mut info) in entries {
                 let span = info.secondary_span();
                 let path = dir.join(format!("seg_{segment}/chunk_{chunk_id}.idx"));
-                let offsets = if is_low {
-                    let Ok(reader) =
-                        storage::secondary_lowcard::LowCardReader::open_with_kind(&path, kind)
-                    else {
+                let reader = match open_secondary_chunk(&path, kind, is_low) {
+                    Ok(reader) => reader,
+                    Err(_) => {
                         common::log_error!(
                             "mem index recovery: {table}.{} segment {segment} cannot read {}",
                             im.name,
                             path.display()
                         );
                         continue;
-                    };
-                    let offsets = reader.offsets();
-                    low.push((u64::from(segment) << 32, Arc::new(reader)));
-                    offsets
-                } else {
-                    let Ok(reader) =
-                        storage::secondary_segment::SecondarySegmentReader::open_with_kind(
-                            &path, kind,
-                        )
-                    else {
-                        common::log_error!(
-                            "mem index recovery: {table}.{} segment {segment} cannot read {}",
-                            im.name,
-                            path.display()
-                        );
-                        continue;
-                    };
-                    let offsets = reader.offsets();
-                    disk.push((u64::from(segment) << 32, Arc::new(reader)));
-                    offsets
+                    }
+                };
+                let offsets = match reader {
+                    SecondaryChunkReader::Low(reader) => {
+                        let offsets = reader.offsets();
+                        low.push((u64::from(segment) << 32, reader));
+                        offsets
+                    }
+                    SecondaryChunkReader::Pgm(reader) => {
+                        let offsets = reader.offsets();
+                        disk.push((u64::from(segment) << 32, reader));
+                        offsets
+                    }
                 };
                 let first = u64::from(info.base_row_id as u32);
                 if let Some(offset) = offsets
@@ -332,12 +324,16 @@ impl Engine {
             let key = self.table_key(&table);
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(key).or_default();
-            if is_low {
-                entry.secondary.low.insert(im.id, low);
-            } else {
-                entry.secondary.disk.insert(im.id, disk);
-            }
-            entry.secondary.chunk_meta.insert(im.id, chunk_meta);
+            Self::install_secondary_chunks(
+                entry,
+                im.id,
+                is_low,
+                LoadedSecondaryChunks {
+                    disk,
+                    low,
+                    meta: chunk_meta,
+                },
+            );
             entry.secondary.disk_backed.insert(im.id);
             // The ordered key domain of the column: the gap rows below are
             // encoded with it, and so is the query. Without it the two would
@@ -1236,12 +1232,22 @@ impl Engine {
         let prune_tail = {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey.clone()).or_default();
-            entry.secondary.disk_backed.insert(index_id);
-            entry
-                .secondary
-                .declared_types
-                .insert(index_id, type_upper.clone());
             if let Some(seg) = only_segment {
+                let mounted = entry.secondary.indexes.contains_key(&index_id)
+                    || entry.secondary.disk_backed.contains(&index_id)
+                    || entry.secondary.disk.contains_key(&index_id)
+                    || entry.secondary.low.contains_key(&index_id);
+                if !mounted {
+                    // Recovery left this index unmounted because an earlier
+                    // segment could not be loaded cleanly. Do not publish a
+                    // partial index covering only the imported segment.
+                    return Ok(());
+                }
+                entry.secondary.disk_backed.insert(index_id);
+                entry
+                    .secondary
+                    .declared_types
+                    .insert(index_id, type_upper.clone());
                 let tail = entry
                     .secondary
                     .indexes
@@ -1250,6 +1256,11 @@ impl Engine {
                     .clone();
                 Some((tail, seg))
             } else {
+                entry.secondary.disk_backed.insert(index_id);
+                entry
+                    .secondary
+                    .declared_types
+                    .insert(index_id, type_upper.clone());
                 // A full build: the tail starts empty, because the build
                 // re-reads every row the chunks are about to cover, so keeping
                 // what was there would double those entries. A row committed
@@ -1310,6 +1321,8 @@ impl Engine {
             })
             .collect();
         let keyed: std::collections::HashSet<u64>;
+        let covered_segments: std::collections::HashSet<u64>;
+        let failed_entries: Vec<(Vec<u8>, u64)>;
         let rows = self
             .fetch_rows_with_ids_projected_all(table, col_idx)?
             .into_iter()
@@ -1351,27 +1364,22 @@ impl Engine {
                         .push((seq as u64 & 0xffff_ffff) as u32);
                 }
             }
-            // A build, not a seal: there is no frozen tail to retire, so the
-            // "every segment written" verdict has no caller here.
             keyed = grouped.keys().copied().collect();
-            let (written_readers, written_meta, written_registered, _) =
-                self.write_secondary_low_chunks(table, index_id, key_kind, grouped, &spans);
-            match self.load_secondary_low_chunks(table, index_id, key_kind) {
-                Some((mut readers, mut meta)) => {
-                    for ((reader, m), registered) in written_readers
-                        .into_iter()
-                        .zip(written_meta)
-                        .zip(written_registered)
-                    {
-                        if !registered {
-                            readers.push(reader);
-                            meta.push(m);
-                        }
-                    }
+            let written = self.write_secondary_low_chunks(
+                table,
+                index_id,
+                key_kind,
+                grouped,
+                &spans,
+                only_segment.is_none(),
+            );
+            covered_segments = written.covered_segments;
+            failed_entries = written.failed_entries;
+            match self.load_secondary_chunks(table, index_id, key_kind, true) {
+                Some(loaded) => {
                     let mut tables = self.tables.lock().unwrap();
                     let entry = tables.entry(tkey.clone()).or_default();
-                    entry.secondary.low.insert(index_id, readers);
-                    entry.secondary.chunk_meta.insert(index_id, meta);
+                    Self::install_secondary_chunks(entry, index_id, true, loaded);
                 }
                 None => {
                     let mut tables = self.tables.lock().unwrap();
@@ -1382,16 +1390,17 @@ impl Engine {
                             .low
                             .entry(index_id)
                             .or_default()
-                            .extend(written_readers);
+                            .extend(written.readers);
                         entry
                             .secondary
                             .chunk_meta
                             .entry(index_id)
                             .or_default()
-                            .extend(written_meta);
+                            .extend(written.meta);
                     } else {
-                        entry.secondary.low.insert(index_id, written_readers);
-                        entry.secondary.chunk_meta.insert(index_id, written_meta);
+                        entry.secondary.low.insert(index_id, written.readers);
+                        entry.secondary.disk.remove(&index_id);
+                        entry.secondary.chunk_meta.insert(index_id, written.meta);
                     }
                 }
             }
@@ -1408,7 +1417,14 @@ impl Engine {
                     .push((ordered, (seq as u64 & 0xffff_ffff) as u32));
             }
             keyed = by_segment.keys().copied().collect();
-            self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, &spans);
+            (covered_segments, failed_entries) = self.write_secondary_pgm_chunks(
+                table,
+                index_id,
+                key_kind,
+                by_segment,
+                &spans,
+                only_segment.is_some(),
+            );
         } else if key_kind != KeyKind::U64 {
             // FLOAT/DOUBLE keep the raw value ordered, like the reference's
             // `KeepOrderedSelf` (`secondary_index_data.cppm:38`): a 4-byte f32
@@ -1446,7 +1462,14 @@ impl Engine {
                     .push((key, (seq as u64 & 0xffff_ffff) as u32));
             }
             keyed = by_segment.keys().copied().collect();
-            self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, &spans);
+            (covered_segments, failed_entries) = self.write_secondary_pgm_chunks(
+                table,
+                index_id,
+                key_kind,
+                by_segment,
+                &spans,
+                only_segment.is_some(),
+            );
         } else {
             // VARCHAR (and JSON) keys are hashed to u64, exactly like the
             // reference's `std::hash<std::string_view>` (`ConvertToOrderedKeyValue`).
@@ -1462,24 +1485,47 @@ impl Engine {
                     .push((Key::U64(ordered), (seq as u64 & 0xffff_ffff) as u32));
             }
             keyed = by_segment.keys().copied().collect();
-            self.write_secondary_pgm_chunks(table, index_id, KeyKind::U64, by_segment, &spans);
+            (covered_segments, failed_entries) = self.write_secondary_pgm_chunks(
+                table,
+                index_id,
+                KeyKind::U64,
+                by_segment,
+                &spans,
+                only_segment.is_some(),
+            );
         }
-        // A segment without a key has no file yet. Carry its physical slots into
-        // the first dump that has a key to publish.
-        let tables = self.tables.lock().unwrap();
-        if let Some(tail) = tables
-            .get(&tkey)
-            .and_then(|entry| entry.secondary.indexes.get(&index_id))
-        {
+        // A segment without a key (or a segment whose chunk write failed during
+        // a full build) has no file yet. Keep its rows and physical slots in
+        // the live tail so queries stay complete and the next dump persists it.
+        let tail_handle = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(&tkey)
+                .and_then(|entry| entry.secondary.indexes.get(&index_id))
+                .cloned()
+        };
+        if let Some(tail) = tail_handle {
+            if only_segment.is_none() {
+                for (key, row_id) in failed_entries {
+                    tail.insert(&key, row_id);
+                }
+            }
             for (segment, (_, last)) in spans {
-                if !keyed.contains(&segment) {
+                if !keyed.contains(&segment)
+                    || (only_segment.is_none() && !covered_segments.contains(&segment))
+                {
                     tail.note_unindexed(segment << 32);
                     tail.note_unindexed((segment << 32) + u64::from(last));
                 }
             }
         }
         if let Some((tail, seg)) = prune_tail {
-            tail.retain_rows(|id| (id >> 32) as u32 != seg || id >= base);
+            if covered_segments.contains(&u64::from(seg)) {
+                tail.retain_rows(|id| (id >> 32) as u32 != seg || id >= base);
+                tail.retire_unindexed_before(seg, base);
+            } else if !keyed.contains(&u64::from(seg)) {
+                tail.retain_rows(|id| (id >> 32) as u32 != seg || id >= base);
+            }
         }
         // The tail registered before the scan is deliberately left alone: it
         // holds every row the write hook saw while the chunks above were being
@@ -3492,6 +3538,7 @@ impl Engine {
                     )
                     .is_err()
                     {
+                        let _ = storage::chunk_store::remove_file(&path);
                         all_written = false;
                         continue;
                     }
@@ -3500,6 +3547,7 @@ impl Engine {
                             &path, tail_kind,
                         )
                     else {
+                        let _ = storage::chunk_store::remove_file(&path);
                         all_written = false;
                         continue;
                     };
@@ -3536,6 +3584,7 @@ impl Engine {
                         common::log_error!(
                             "secondary dump: {table} index {index_id} segment {segment}: {error}"
                         );
+                        let _ = storage::chunk_store::remove_file(&path);
                         all_written = false;
                         continue;
                     }
@@ -3584,12 +3633,13 @@ impl Engine {
                             .push((*id & 0xffff_ffff) as u32);
                     }
                 }
-                let (readers, meta, _, all_written) = self.write_secondary_low_chunks(
+                let written = self.write_secondary_low_chunks(
                     table,
                     index_id,
                     tail_kind,
                     grouped,
                     sealed.bounds(),
+                    false,
                 );
                 let mut tables = self.tables.lock().unwrap();
                 let entry = tables.entry(tkey.clone()).or_default();
@@ -3598,20 +3648,14 @@ impl Engine {
                     .low
                     .entry(index_id)
                     .or_default()
-                    .extend(readers);
-                if all_written {
+                    .extend(written.readers);
+                if written.all_written {
                     entry
                         .secondary
                         .chunk_meta
                         .entry(index_id)
                         .or_default()
-                        .extend(meta);
-                    entry
-                        .secondary
-                        .chunk_meta
-                        .entry(index_id)
-                        .or_default()
-                        .push((base, row_count));
+                        .extend(written.meta);
                     // Atomic with the readers above: a reader sees either the
                     // chunk or the frozen tail. A segment that failed keeps the
                     // tail readable and retryable.
@@ -3619,7 +3663,7 @@ impl Engine {
                         pending.retain(|frozen| !Arc::ptr_eq(frozen, sealed));
                     }
                 }
-                all_written
+                written.all_written
             }
         }
     }
@@ -3952,10 +3996,9 @@ impl Engine {
     /// Returns the readers and the `(base row id, data row count)` of every chunk
     /// it wrote, the `ChunkIndexMetaInfo` the reference records per chunk.
     ///
-    /// The fourth element says whether **every** segment produced a readable
-    /// chunk. A caller that retires a frozen tail must check it: a segment that
-    /// failed has no chunk to cover its rows, so dropping the tail would make
-    /// them unreadable and unretryable.
+    /// `all_written` says whether **every** segment produced a readable and
+    /// registered chunk. `covered_segments` names the segments that reached
+    /// that state so callers retiring staged rows only drop covered segments.
     fn write_secondary_low_chunks(
         &self,
         table: &str,
@@ -3963,7 +4006,8 @@ impl Engine {
         kind: KeyKind,
         grouped: HashMap<u64, std::collections::BTreeMap<Vec<u8>, Vec<u32>>>,
         spans: &std::collections::BTreeMap<u64, (u32, u32)>,
-    ) -> (SecondaryLowChunks, Vec<(u64, usize)>, Vec<bool>, bool) {
+        collect_failed: bool,
+    ) -> SecondaryLowWrite {
         use storage::secondary_lowcard::{write_lowcard_segment_typed, LowCardKey, LowCardReader};
         // A chunk goes straight into the segment's own directory under the id
         // the catalog hands out (`GetAndSetNextChunkID`), so no directory is
@@ -3971,9 +4015,24 @@ impl Engine {
         let set = self.index_segment_set(table);
         let mut readers: SecondaryLowChunks = Vec::new();
         let mut meta: Vec<(u64, usize)> = Vec::new();
-        let mut registered: Vec<bool> = Vec::new();
+        let mut covered_segments = std::collections::HashSet::new();
+        let mut failed_entries: Vec<(Vec<u8>, u64)> = Vec::new();
         let mut all_written = !grouped.is_empty();
+        let mut record_failed = |segment: u64, entries: &[(LowCardKey, Vec<u32>)]| {
+            if collect_failed {
+                for (key, offsets) in entries {
+                    let raw = match key {
+                        LowCardKey::Fixed(k) => k.ordered_bytes(),
+                        LowCardKey::Bytes(b) => b.clone(),
+                    };
+                    for offset in offsets {
+                        failed_entries.push((raw.clone(), (segment << 32) | u64::from(*offset)));
+                    }
+                }
+            }
+        };
         for (segment, keys) in grouped.into_iter() {
+            let had_keys = !keys.is_empty();
             let entries: Vec<(LowCardKey, Vec<u32>)> = keys
                 .into_iter()
                 .filter_map(|(raw, mut offsets)| {
@@ -3988,8 +4047,16 @@ impl Engine {
                 })
                 .collect();
             if entries.is_empty() {
+                if had_keys {
+                    all_written = false;
+                }
                 continue;
             }
+            let Some(&(first, last)) = spans.get(&segment) else {
+                all_written = false;
+                record_failed(segment, &entries);
+                continue;
+            };
             let Ok(next) = self.storage.catalog.take_next_chunk_id(
                 &set.db_id,
                 &set.table_id,
@@ -3997,21 +4064,24 @@ impl Engine {
                 segment as u32,
             ) else {
                 all_written = false;
+                record_failed(segment, &entries);
                 continue;
             };
             let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
             if std::fs::create_dir_all(&seg_dir).is_err() {
                 all_written = false;
+                record_failed(segment, &entries);
                 continue;
             }
             let path = seg_dir.join(format!("chunk_{next}.idx"));
             if write_lowcard_segment_typed(&path, &entries).is_err() {
+                let _ = storage::chunk_store::remove_file(&path);
                 all_written = false;
+                record_failed(segment, &entries);
                 continue;
             }
             // `AddNewChunkIndex1`.
             // First row of this chunk (see `write_secondary_pgm_chunks`).
-            let (first, last) = spans[&segment];
             let slot_count = u64::from(last) + 1 - u64::from(first);
             let key_rows = entries
                 .iter()
@@ -4035,28 +4105,35 @@ impl Engine {
             let Ok(reader) = LowCardReader::open_with_kind(&path, kind) else {
                 // Written but unreadable: no reader covers these rows, so the
                 // caller must not retire the tail.
+                let _ = storage::chunk_store::remove_file(&path);
                 all_written = false;
+                record_failed(segment, &entries);
                 continue;
             };
-            let chunk_registered = match self
+            if let Err(error) = self
                 .storage
                 .catalog
                 .append_index_chunk(&set, &index, &record)
             {
-                Ok(()) => true,
-                Err(error) => {
-                    common::log_error!(
-                        "secondary dump: {table} index {index_id} segment {segment}: {error}"
-                    );
-                    all_written = false;
-                    false
-                }
-            };
+                common::log_error!(
+                    "secondary dump: {table} index {index_id} segment {segment}: {error}"
+                );
+                let _ = storage::chunk_store::remove_file(&path);
+                all_written = false;
+                record_failed(segment, &entries);
+                continue;
+            }
+            covered_segments.insert(segment);
             meta.push((record.base_row_id, record.row_count as usize));
             readers.push((segment << 32, Arc::new(reader)));
-            registered.push(chunk_registered);
         }
-        (readers, meta, registered, all_written)
+        SecondaryLowWrite {
+            readers,
+            meta,
+            covered_segments,
+            failed_entries,
+            all_written,
+        }
     }
 
     /// The functional index an `IndexMeta` describes, from the parameters its
@@ -4214,7 +4291,7 @@ impl Engine {
         if self.secondary_low_cardinality(table, index_id, &declared) {
             return self.merge_low_card_chunks(table, index_id, &declared, &spans);
         }
-        use storage::secondary_segment::{write_secondary_segment_typed, SecondarySegmentReader};
+        use storage::secondary_segment::write_secondary_segment_typed;
         let kind = secondary_key_kind(&declared);
         // The chunks the catalog names, grouped by segment - `GetChunkIDs1`, not
         // a directory scan. Only a chunk the catalog lists belongs to the index,
@@ -4242,8 +4319,18 @@ impl Engine {
             // held, and its file is deleted below with the others.
             let mut unreadable: Option<&std::path::PathBuf> = None;
             for (_, path) in &chunks {
-                match SecondarySegmentReader::open_with_kind(path, kind) {
-                    Ok(reader) => pairs.extend(reader.pairs()),
+                match open_secondary_chunk(path, kind, false) {
+                    Ok(SecondaryChunkReader::Pgm(reader)) => pairs.extend(reader.pairs()),
+                    Ok(SecondaryChunkReader::Low(reader)) => {
+                        for (key, offsets) in reader.iter_entries() {
+                            let storage::secondary_lowcard::LowCardKey::Fixed(key) = key else {
+                                continue;
+                            };
+                            for offset in offsets {
+                                pairs.push((key, offset));
+                            }
+                        }
+                    }
                     Err(_) => {
                         unreadable = Some(path);
                         break;
@@ -4340,7 +4427,11 @@ impl Engine {
                 continue;
             }
             let path = seg_dir.join(format!("chunk_{next}.idx"));
-            if write_secondary_segment_typed(&path, kind, &pairs).is_err() {
+            if write_secondary_segment_typed(&path, kind, &pairs).is_err()
+                || storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
+                    .is_err()
+            {
+                let _ = storage::chunk_store::remove_file(&path);
                 continue;
             }
             // `RemoveChunkIDs` + `AddNewChunkIndex1`: the segment lists the
@@ -4367,6 +4458,7 @@ impl Engine {
                 common::log_error!(
                     "[idx] merge {table} idx {index_id} seg {segment}: catalog replace failed"
                 );
+                let _ = storage::chunk_store::remove_file(&path);
                 continue;
             }
             for (_, old) in &chunks {
@@ -4375,7 +4467,7 @@ impl Engine {
             merged = true;
         }
         if merged {
-            self.reload_secondary_chunks(table, index_id, kind);
+            self.reload_secondary_chunks(table, index_id, kind, false);
         }
         Ok(merged)
     }
@@ -4398,30 +4490,16 @@ impl Engine {
         }
     }
 
-    /// The catalog id of `table`'s secondary or BMP index on `column`.
-    /// Re-reads a high-cardinality column's chunks into the registry, from the
-    /// catalog's chunk list (`GetChunkIDs1`).
-    fn reload_secondary_chunks(&self, table: &str, index_id: u64, kind: KeyKind) {
-        use storage::secondary_segment::SecondarySegmentReader;
-        let mut readers: SecondaryDiskChunks = Vec::new();
-        let mut meta: std::collections::BTreeMap<u64, usize> = Default::default();
-        let files = self.catalog_index_files(table, index_id);
-        for (segment, _, path) in files {
-            if let Ok(reader) = SecondarySegmentReader::open_with_kind(&path, kind) {
-                *meta.entry(u64::from(segment)).or_default() += reader.row_count();
-                readers.push((u64::from(segment) << 32, Arc::new(reader)));
-            }
-        }
+    /// Re-reads a secondary index's chunks into the registry from the catalog's
+    /// chunk list (`GetChunkIDs1`), keeping existing readers if reloading fails.
+    fn reload_secondary_chunks(&self, table: &str, index_id: u64, kind: KeyKind, prefer_low: bool) {
+        let Some(loaded) = self.load_secondary_chunks(table, index_id, kind, prefer_low) else {
+            return;
+        };
         let tkey = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
-        entry.secondary.disk.insert(index_id, readers);
-        entry.secondary.chunk_meta.insert(
-            index_id,
-            meta.into_iter()
-                .map(|(segment, rows)| (segment << 32, rows))
-                .collect(),
-        );
+        Self::install_secondary_chunks(entry, index_id, prefer_low, loaded);
     }
 
     /// The low-cardinality half of [`Self::merge_secondary_chunks`]: the union of
@@ -4433,7 +4511,7 @@ impl Engine {
         declared: &str,
         spans: &HashMap<u32, Option<u64>>,
     ) -> Result<bool> {
-        use storage::secondary_lowcard::{write_lowcard_segment_typed, LowCardKey, LowCardReader};
+        use storage::secondary_lowcard::{write_lowcard_segment_typed, LowCardKey};
         let kind = secondary_key_kind(declared);
         // `GetChunkIDs1`, not a directory scan.
         let mut by_segment: std::collections::BTreeMap<u32, Vec<(u64, std::path::PathBuf)>> =
@@ -4454,18 +4532,22 @@ impl Engine {
             }
             let mut grouped: std::collections::BTreeMap<Vec<u8>, Vec<u32>> = Default::default();
             for (_, path) in &chunks {
-                let Ok(reader) = LowCardReader::open_with_kind(path, kind) else {
-                    continue 'segments;
-                };
-                for i in 0..reader.len() {
-                    let Some(key) = reader.key_at(i) else {
-                        continue;
-                    };
-                    let raw = match &key {
-                        LowCardKey::Fixed(key) => key.ordered_bytes(),
-                        LowCardKey::Bytes(bytes) => bytes.clone(),
-                    };
-                    grouped.entry(raw).or_default().extend(reader.lookup(key));
+                match open_secondary_chunk(path, kind, true) {
+                    Ok(SecondaryChunkReader::Low(reader)) => {
+                        for (key, offsets) in reader.iter_entries() {
+                            let raw = match &key {
+                                LowCardKey::Fixed(key) => key.ordered_bytes(),
+                                LowCardKey::Bytes(bytes) => bytes.clone(),
+                            };
+                            grouped.entry(raw).or_default().extend(offsets);
+                        }
+                    }
+                    Ok(SecondaryChunkReader::Pgm(reader)) => {
+                        for (key, offset) in reader.pairs() {
+                            grouped.entry(key.ordered_bytes()).or_default().push(offset);
+                        }
+                    }
+                    Err(_) => continue 'segments,
                 }
             }
             if grouped.is_empty() {
@@ -4500,7 +4582,10 @@ impl Engine {
                 continue;
             }
             let path = seg_dir.join(format!("chunk_{next}.idx"));
-            if write_lowcard_segment_typed(&path, &entries).is_err() {
+            if write_lowcard_segment_typed(&path, &entries).is_err()
+                || storage::secondary_lowcard::LowCardReader::open_with_kind(&path, kind).is_err()
+            {
+                let _ = storage::chunk_store::remove_file(&path);
                 continue;
             }
             // `ChunkIndexMetaInfo::row_count_` counts **data rows**, not
@@ -4528,12 +4613,18 @@ impl Engine {
                 index_size: 0,
                 commit_ts: chunk_commit_ts(self),
             };
-            self.storage.catalog.replace_segment_chunks(
+            if let Err(error) = self.storage.catalog.replace_segment_chunks(
                 &set,
                 index_id,
                 segment,
                 std::slice::from_ref(&record),
-            )?;
+            ) {
+                common::log_error!(
+                    "[idx] merge {table} idx {index_id} seg {segment}: catalog replace failed: {error}"
+                );
+                let _ = storage::chunk_store::remove_file(&path);
+                continue;
+            }
             for (_, old) in &chunks {
                 if old != &path {
                     let _ = storage::chunk_store::remove_file(old);
@@ -4543,22 +4634,22 @@ impl Engine {
             merged = true;
         }
         if merged {
-            self.reload_secondary_low_chunks(table, index_id, kind);
+            self.reload_secondary_chunks(table, index_id, kind, true);
         }
         Ok(merged)
     }
 
-    /// Loads every live low-cardinality chunk the catalog lists for
-    /// `(table, index_id)` (`GetChunkIDs1`). Returns `None` if the table,
-    /// catalog chunk read, or any chunk open fails, so callers do not replace
-    /// existing readers with an empty or partial list on error.
-    fn load_secondary_low_chunks(
+    /// Loads every live chunk the catalog lists for `(table, index_id)`
+    /// (`GetChunkIDs1`). Returns `None` if the table, catalog chunk read, or
+    /// any chunk open fails, so callers do not replace existing readers with an
+    /// empty or partial list on error.
+    pub(crate) fn load_secondary_chunks(
         &self,
         table: &str,
         index_id: u64,
         kind: KeyKind,
-    ) -> Option<(SecondaryLowChunks, Vec<(u64, usize)>)> {
-        use storage::secondary_lowcard::LowCardReader;
+        prefer_low: bool,
+    ) -> Option<LoadedSecondaryChunks> {
         let qualified = self.qualified_table(table);
         let table_meta = self.storage.catalog.get_table_by_name(&qualified).ok()??;
         let db_id = self.database_id_of(&qualified);
@@ -4572,31 +4663,43 @@ impl Engine {
         let root = self
             .blocks_root()
             .join(format!("db_{db_id}/tbl_{}/idx_{index_id}", table_meta.id));
-        let mut readers: SecondaryLowChunks = Vec::new();
+        let mut disk: SecondaryDiskChunks = Vec::new();
+        let mut low: SecondaryLowChunks = Vec::new();
         let mut meta: Vec<(u64, usize)> = Vec::new();
         for (segment, chunks) in layers {
             for (chunk_id, info) in chunks {
                 let path = root.join(format!("seg_{segment}/chunk_{chunk_id}.idx"));
-                let reader = LowCardReader::open_with_kind(&path, kind).ok()?;
-                readers.push((u64::from(segment) << 32, Arc::new(reader)));
+                match open_secondary_chunk(&path, kind, prefer_low).ok()? {
+                    SecondaryChunkReader::Pgm(reader) => {
+                        disk.push((u64::from(segment) << 32, reader));
+                    }
+                    SecondaryChunkReader::Low(reader) => {
+                        low.push((u64::from(segment) << 32, reader));
+                    }
+                }
                 meta.push((info.base_row_id, info.row_count as usize));
             }
         }
-        Some((readers, meta))
+        Some(LoadedSecondaryChunks { disk, low, meta })
     }
 
-    /// Re-reads a low-cardinality column's chunks into the registry, from the
-    /// catalog's chunk list (`GetChunkIDs1`), keeping existing readers if
-    /// reloading fails.
-    fn reload_secondary_low_chunks(&self, table: &str, index_id: u64, kind: KeyKind) {
-        let Some((readers, meta)) = self.load_secondary_low_chunks(table, index_id, kind) else {
-            return;
-        };
-        let tkey = self.table_key(table);
-        let mut tables = self.tables.lock().unwrap();
-        let entry = tables.entry(tkey).or_default();
-        entry.secondary.low.insert(index_id, readers);
-        entry.secondary.chunk_meta.insert(index_id, meta);
+    pub(crate) fn install_secondary_chunks(
+        entry: &mut TableEntry,
+        index_id: u64,
+        prefer_low: bool,
+        loaded: LoadedSecondaryChunks,
+    ) {
+        if prefer_low || !loaded.low.is_empty() {
+            entry.secondary.low.insert(index_id, loaded.low);
+        } else {
+            entry.secondary.low.remove(&index_id);
+        }
+        if !prefer_low || !loaded.disk.is_empty() {
+            entry.secondary.disk.insert(index_id, loaded.disk);
+        } else {
+            entry.secondary.disk.remove(&index_id);
+        }
+        entry.secondary.chunk_meta.insert(index_id, loaded.meta);
     }
 
     pub(crate) fn index_lookup(
@@ -5432,7 +5535,7 @@ impl Engine {
                 row_count: index.row_count(),
             })
         });
-        let chunks = entry
+        let mut chunks: Vec<(u64, usize)> = entry
             .secondary
             .disk
             .get(&id)
@@ -5443,6 +5546,13 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default();
+        if let Some(low_chunks) = entry.secondary.low.get(&id) {
+            chunks.extend(
+                low_chunks
+                    .iter()
+                    .map(|(base, reader)| (*base, reader.offsets().len())),
+            );
+        }
         Some(SecondaryIndexState {
             index_id: id,
             tail,
@@ -6924,11 +7034,59 @@ impl Drop for DumpSlotGuard<'_> {
     }
 }
 
+pub(crate) enum SecondaryChunkReader {
+    Pgm(Arc<storage::secondary_segment::SecondarySegmentReader>),
+    Low(Arc<storage::secondary_lowcard::LowCardReader>),
+}
+
+pub(crate) struct LoadedSecondaryChunks {
+    pub(crate) disk: SecondaryDiskChunks,
+    pub(crate) low: SecondaryLowChunks,
+    pub(crate) meta: Vec<(u64, usize)>,
+}
+
+struct SecondaryLowWrite {
+    readers: SecondaryLowChunks,
+    meta: Vec<(u64, usize)>,
+    covered_segments: std::collections::HashSet<u64>,
+    failed_entries: Vec<(Vec<u8>, u64)>,
+    all_written: bool,
+}
+
+fn open_secondary_chunk(
+    path: &std::path::Path,
+    kind: KeyKind,
+    prefer_low: bool,
+) -> std::result::Result<SecondaryChunkReader, storage::format::FormatError> {
+    use storage::secondary_lowcard::LowCardReader;
+    use storage::secondary_segment::SecondarySegmentReader;
+    if prefer_low {
+        match LowCardReader::open_with_kind(path, kind) {
+            Ok(reader) => Ok(SecondaryChunkReader::Low(Arc::new(reader))),
+            Err(err) if kind == KeyKind::Bytes || kind == KeyKind::Bool => Err(err),
+            Err(err) => SecondarySegmentReader::open_with_kind(path, kind)
+                .map(|reader| SecondaryChunkReader::Pgm(Arc::new(reader)))
+                .map_err(|_| err),
+        }
+    } else {
+        match SecondarySegmentReader::open_with_kind(path, kind) {
+            Ok(reader) => Ok(SecondaryChunkReader::Pgm(Arc::new(reader))),
+            Err(err) => LowCardReader::open_with_kind(path, kind)
+                .map(|reader| SecondaryChunkReader::Low(Arc::new(reader)))
+                .map_err(|_| err),
+        }
+    }
+}
+
 fn index_is_low_cardinality(options: &[(String, String)], declared: &str) -> bool {
     let declared = declared.trim().to_ascii_uppercase();
     declared.starts_with("BOOL")
         || declared.starts_with("JSON")
         || options.iter().any(|(key, value)| {
-            key.eq_ignore_ascii_case("CARDINALITY") && value.eq_ignore_ascii_case("low")
+            key.eq_ignore_ascii_case("CARDINALITY")
+                && value
+                    .trim()
+                    .trim_matches(|c| c == '\'' || c == '"')
+                    .eq_ignore_ascii_case("low")
         })
 }

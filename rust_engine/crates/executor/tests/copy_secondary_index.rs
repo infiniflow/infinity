@@ -554,3 +554,814 @@ async fn multiple_indexes_with_mixed_cardinalities_survive_copy_and_restart() {
         .await;
     }
 }
+
+#[tokio::test]
+async fn copy_keeps_imported_segment_tail_when_chunk_write_fails() {
+    for low_card in [true, false] {
+        let layout = if low_card { "low" } else { "default" };
+        let dir = scratch_dir().await;
+        let csvs = scratch_dir().await;
+        let csv1 = write_int_csv(csvs.path(), "batch1.csv", 0, 10);
+        let csv2 = write_int_csv(csvs.path(), "batch2.csv", 10, 10);
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, v INT);").await.unwrap();
+        let create_idx = if low_card {
+            "CREATE INDEX a ON t (v) WITH (cardinality = 'low');"
+        } else {
+            "CREATE INDEX a ON t (v);"
+        };
+        e.execute(create_idx).await.unwrap();
+
+        e.execute(&format!(
+            "COPY t FROM '{csv1}' WITH (DELIMITER ',', FORMAT CSV);"
+        ))
+        .await
+        .unwrap();
+        assert_eq!(
+            query_ids(&e, "SELECT id FROM t WHERE v = 2;").await,
+            vec![2, 7],
+            "[{layout}] predicate before second COPY"
+        );
+
+        let files = e.index_files("t", "a");
+        assert_eq!(files.len(), 1, "[{layout}] first COPY should write 1 chunk");
+        let idx_dir = files[0].parent().unwrap().parent().unwrap().to_path_buf();
+        let blocked_seg = idx_dir.join("seg_1");
+        std::fs::write(&blocked_seg, b"obstruction").unwrap();
+
+        e.execute(&format!(
+            "COPY t FROM '{csv2}' WITH (DELIMITER ',', FORMAT CSV);"
+        ))
+        .await
+        .unwrap();
+        // Even while the obstruction is still in place, the retained tail must
+        // keep segment 1 rows visible alongside segment 0's chunk.
+        assert_eq!(
+            query_ids(&e, "SELECT id FROM t WHERE v = 2;").await,
+            vec![2, 7, 12, 17],
+            "[{layout}] predicate while obstruction is still present"
+        );
+        std::fs::remove_file(&blocked_seg).unwrap();
+
+        assert_eq!(
+            query_ids(&e, "SELECT id, v FROM t;").await,
+            (0..20).collect::<Vec<i64>>(),
+            "[{layout}] full scan must see all 20 rows"
+        );
+        assert_eq!(
+            query_ids(&e, "SELECT id FROM t WHERE v = 2;").await,
+            vec![2, 7, 12, 17],
+            "[{layout}] failed chunk write must retain imported segment rows in tail"
+        );
+        assert_eq!(
+            query_ids(&e, "SELECT id FROM t WHERE v >= 3;").await,
+            vec![3, 4, 8, 9, 13, 14, 18, 19],
+            "[{layout}] range lookup must see both segment 0 chunk and segment 1 tail"
+        );
+
+        e.dump_index("t", "a").await.unwrap();
+        assert_eq!(
+            e.index_files("t", "a").len(),
+            2,
+            "[{layout}] DUMP INDEX should persist the retained segment 1 tail"
+        );
+        assert_eq!(
+            query_ids(&e, "SELECT id FROM t WHERE v = 2;").await,
+            vec![2, 7, 12, 17],
+            "[{layout}] predicate after DUMP INDEX"
+        );
+
+        e.flush().await.unwrap();
+        drop(e);
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 2;").await,
+            vec![2, 7, 12, 17],
+            "[{layout}] predicate after restart"
+        );
+    }
+}
+
+#[tokio::test]
+async fn copy_preserves_existing_readers_and_new_tail_when_both_fail() {
+    for low_card in [true, false] {
+        let layout = if low_card { "low" } else { "default" };
+        let dir = scratch_dir().await;
+        let csvs = scratch_dir().await;
+        let csv1 = write_int_csv(csvs.path(), "batch1.csv", 0, 10);
+        let csv2 = write_int_csv(csvs.path(), "batch2.csv", 10, 10);
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, v INT);").await.unwrap();
+        let create_idx = if low_card {
+            "CREATE INDEX a ON t (v) WITH (cardinality = 'low');"
+        } else {
+            "CREATE INDEX a ON t (v);"
+        };
+        e.execute(create_idx).await.unwrap();
+
+        e.execute(&format!(
+            "COPY t FROM '{csv1}' WITH (DELIMITER ',', FORMAT CSV);"
+        ))
+        .await
+        .unwrap();
+        let files = e.index_files("t", "a");
+        assert_eq!(files.len(), 1);
+        let chunk_path = files[0].clone();
+        let hidden_path = chunk_path.with_extension("idx.hidden");
+        let idx_dir = chunk_path.parent().unwrap().parent().unwrap().to_path_buf();
+        let blocked_seg = idx_dir.join("seg_1");
+
+        std::fs::rename(&chunk_path, &hidden_path).unwrap();
+        std::fs::write(&blocked_seg, b"obstruction").unwrap();
+
+        e.execute(&format!(
+            "COPY t FROM '{csv2}' WITH (DELIMITER ',', FORMAT CSV);"
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            query_ids(&e, "SELECT id FROM t WHERE v = 2;").await,
+            vec![2, 7, 12, 17],
+            "[{layout}] live query must keep both existing seg_0 reader and seg_1 tail"
+        );
+
+        std::fs::remove_file(&blocked_seg).unwrap();
+        std::fs::rename(&hidden_path, &chunk_path).unwrap();
+        e.dump_index("t", "a").await.unwrap();
+        assert_eq!(e.index_files("t", "a").len(), 2);
+
+        e.flush().await.unwrap();
+        drop(e);
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 2;").await,
+            vec![2, 7, 12, 17],
+            "[{layout}] predicate after restore, dump and restart"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reopen_legacy_mixed_cardinality_chunks_written_by_previous_engine() {
+    for low_first in [true, false] {
+        let order = if low_first { "low-first" } else { "high-first" };
+        let dir = scratch_dir().await;
+        let csvs = scratch_dir().await;
+        let csv1 = csvs.path().join("batch1.csv");
+        std::fs::write(&csv1, "0,0\n1,1\n2,2\n3,1\n").unwrap();
+        let csv2 = csvs.path().join("batch2.csv");
+        std::fs::write(&csv2, "10,0\n11,1\n12,2\n13,1\n").unwrap();
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, v INT);").await.unwrap();
+        if low_first {
+            e.execute("CREATE INDEX a ON t (v) WITH (cardinality = 'low');")
+                .await
+                .unwrap();
+            e.execute("CREATE INDEX b ON t (v);").await.unwrap();
+        } else {
+            e.execute("CREATE INDEX a ON t (v);").await.unwrap();
+            e.execute("CREATE INDEX b ON t (v) WITH (cardinality = 'low');")
+                .await
+                .unwrap();
+        }
+        e.execute(&format!(
+            "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            csv1.display()
+        ))
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+
+        // Simulate the previous engine (`0822f0493`), which picked the first
+        // index's cardinality for every index on the column: overwrite `b`'s
+        // persisted chunk with `a`'s chunk bytes so both share `a`'s format.
+        let a_files = e.index_files("t", "a");
+        let b_files = e.index_files("t", "b");
+        assert_eq!(a_files.len(), 1);
+        assert_eq!(b_files.len(), 1);
+        let a_bytes = std::fs::read(&a_files[0]).unwrap();
+        let b_path = b_files[0].clone();
+        drop(e);
+        // Replace via temp + rename so the new file gets a fresh inode.
+        let tmp_path = b_path.with_extension("idx.tmp");
+        std::fs::write(&tmp_path, &a_bytes).unwrap();
+        std::fs::rename(&tmp_path, &b_path).unwrap();
+
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            reopened.index_files("t", "b").len(),
+            1,
+            "[{order}] b should start with one persisted chunk"
+        );
+        reopened.dump_index("t", "b").await.unwrap();
+        assert_eq!(
+            reopened.index_files("t", "b").len(),
+            1,
+            "[{order}] dumping b with no new writes must not duplicate its legacy chunk"
+        );
+
+        // Drop `a` so predicates execute directly through `b`.
+        reopened.execute("DROP INDEX a ON t;").await.unwrap();
+        assert_eq!(
+            reopened.sorted_secondary_chunks("t", "v"),
+            vec![(0, 4)],
+            "[{order}] secondary_index_state must report the reopened legacy chunk"
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 1;").await,
+            vec![1, 3],
+            "[{order}] equality lookup through upgraded index b"
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v >= 1;").await,
+            vec![1, 2, 3],
+            "[{order}] range lookup through upgraded index b"
+        );
+
+        // A new COPY writes segment 1 in `b`'s declared format while keeping
+        // segment 0's legacy chunk readable.
+        reopened
+            .execute(&format!(
+                "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+                csv2.display()
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 1;").await,
+            vec![1, 3, 11, 13],
+            "[{order}] equality lookup across legacy seg_0 and new seg_1"
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v >= 1;").await,
+            vec![1, 2, 3, 11, 12, 13],
+            "[{order}] range lookup across legacy seg_0 and new seg_1"
+        );
+
+        // Append into segment 0 (or next unsealed segment), dump, and optimize
+        // so mixed legacy + new chunks merge cleanly into `b`'s declared format.
+        reopened
+            .execute("INSERT INTO t VALUES (20, 1), (21, 2);")
+            .await
+            .unwrap();
+        reopened.dump_index("t", "b").await.unwrap();
+        reopened.optimize_indexes_async().await.unwrap();
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 1;").await,
+            vec![1, 3, 11, 13, 20],
+            "[{order}] equality lookup after dump + optimize"
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v >= 1;").await,
+            vec![1, 2, 3, 11, 12, 13, 20, 21],
+            "[{order}] range lookup after dump + optimize"
+        );
+
+        let chunk_count = reopened.index_files("t", "b").len();
+        reopened.flush().await.unwrap();
+        drop(reopened);
+
+        let final_open = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        final_open.dump_index("t", "b").await.unwrap();
+        assert_eq!(
+            final_open.index_files("t", "b").len(),
+            chunk_count,
+            "[{order}] chunk count must remain stable across final restart + dump"
+        );
+        assert_eq!(
+            query_ids(&final_open, "SELECT id FROM t WHERE v = 1;").await,
+            vec![1, 3, 11, 13, 20],
+            "[{order}] final equality lookup after restart"
+        );
+        assert_eq!(
+            query_ids(&final_open, "SELECT id FROM t WHERE v >= 1;").await,
+            vec![1, 2, 3, 11, 12, 13, 20, 21],
+            "[{order}] final range lookup after restart"
+        );
+    }
+}
+
+#[tokio::test]
+async fn optimize_merges_legacy_and_declared_chunks_in_same_segment() {
+    for low_first in [true, false] {
+        let order = if low_first { "low-first" } else { "high-first" };
+        let dir = scratch_dir().await;
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, v INT);").await.unwrap();
+        if low_first {
+            e.execute("CREATE INDEX a ON t (v) WITH (cardinality = 'low');")
+                .await
+                .unwrap();
+            e.execute("CREATE INDEX b ON t (v);").await.unwrap();
+        } else {
+            e.execute("CREATE INDEX a ON t (v);").await.unwrap();
+            e.execute("CREATE INDEX b ON t (v) WITH (cardinality = 'low');")
+                .await
+                .unwrap();
+        }
+        e.execute("INSERT INTO t VALUES (0, 0), (1, 1), (2, 2), (3, 1);")
+            .await
+            .unwrap();
+        e.dump_index("t", "a").await.unwrap();
+        e.dump_index("t", "b").await.unwrap();
+        e.flush().await.unwrap();
+
+        let a_files = e.index_files("t", "a");
+        let b_files = e.index_files("t", "b");
+        assert_eq!(a_files.len(), 1);
+        assert_eq!(b_files.len(), 1);
+        let a_bytes = std::fs::read(&a_files[0]).unwrap();
+        let b_path = b_files[0].clone();
+        drop(e);
+        let tmp_path = b_path.with_extension("idx.tmp");
+        std::fs::write(&tmp_path, &a_bytes).unwrap();
+        std::fs::rename(&tmp_path, &b_path).unwrap();
+
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        reopened.execute("DROP INDEX a ON t;").await.unwrap();
+        // Append into the same unsealed segment 0, then dump so segment 0
+        // holds one legacy chunk and one declared-format chunk.
+        reopened
+            .execute("INSERT INTO t VALUES (4, 1), (5, 2);")
+            .await
+            .unwrap();
+        reopened.dump_index("t", "b").await.unwrap();
+        assert_eq!(
+            reopened.index_files("t", "b").len(),
+            2,
+            "[{order}] segment 0 should hold legacy chunk + new chunk before optimize"
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 1;").await,
+            vec![1, 3, 4],
+            "[{order}] equality lookup across mixed chunks in same segment"
+        );
+
+        reopened.optimize_indexes_async().await.unwrap();
+        assert_eq!(
+            reopened.index_files("t", "b").len(),
+            1,
+            "[{order}] optimize should fold legacy + declared chunks in segment 0 into one"
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 1;").await,
+            vec![1, 3, 4],
+            "[{order}] equality lookup after merging mixed chunks"
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v >= 1;").await,
+            vec![1, 2, 3, 4, 5],
+            "[{order}] range lookup after merging mixed chunks"
+        );
+
+        reopened.flush().await.unwrap();
+        drop(reopened);
+        let final_open = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            query_ids(&final_open, "SELECT id FROM t WHERE v = 1;").await,
+            vec![1, 3, 4],
+            "[{order}] equality lookup after restart"
+        );
+        assert_eq!(
+            query_ids(&final_open, "SELECT id FROM t WHERE v >= 1;").await,
+            vec![1, 2, 3, 4, 5],
+            "[{order}] range lookup after restart"
+        );
+    }
+}
+
+#[tokio::test]
+async fn create_index_retains_tail_when_chunk_write_fails() {
+    for low_card in [true, false] {
+        let layout = if low_card { "low" } else { "default" };
+        let dir = scratch_dir().await;
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, v INT);").await.unwrap();
+        e.execute("INSERT INTO t VALUES (0, 2), (1, NULL), (2, 7), (3, 2), (4, 9);")
+            .await
+            .unwrap();
+        // Discover the table directory and current index id via an unrelated
+        // index on `id` so `a` on `v` deterministically receives `probe_id + 1`.
+        e.execute("CREATE INDEX probe ON t (id);").await.unwrap();
+        let probe_files = e.index_files("t", "probe");
+        assert_eq!(probe_files.len(), 1);
+        let probe_idx_dir = probe_files[0].parent().unwrap().parent().unwrap();
+        let tbl_dir = probe_idx_dir.parent().unwrap().to_path_buf();
+        let probe_id: u64 = probe_idx_dir
+            .file_name()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .strip_prefix("idx_")
+            .unwrap()
+            .parse()
+            .unwrap();
+
+        let next_idx_dir = tbl_dir.join(format!("idx_{}", probe_id + 1));
+        std::fs::create_dir_all(&next_idx_dir).unwrap();
+        let blocked_seg = next_idx_dir.join("seg_0");
+        std::fs::write(&blocked_seg, b"obstruction").unwrap();
+
+        let create_idx = if low_card {
+            "CREATE INDEX a ON t (v) WITH (cardinality = 'low');"
+        } else {
+            "CREATE INDEX a ON t (v);"
+        };
+        e.execute(create_idx).await.unwrap();
+        assert!(
+            e.sorted_secondary_chunks("t", "v").is_empty(),
+            "[{layout}] obstructed CREATE INDEX should not install any chunk reader"
+        );
+        assert_eq!(
+            e.secondary_index_state("t", "v")
+                .and_then(|s| s.tail)
+                .map(|t| t.row_count),
+            Some(4),
+            "[{layout}] obstructed CREATE INDEX should retain all 4 keyed rows in tail"
+        );
+        assert_eq!(
+            query_ids(&e, "SELECT id FROM t WHERE v = 2;").await,
+            vec![0, 3],
+            "[{layout}] CREATE INDEX must retain rows in tail when chunk write fails"
+        );
+        assert_eq!(
+            query_ids(&e, "SELECT id FROM t WHERE v >= 7;").await,
+            vec![2, 4],
+            "[{layout}] range query must see failed-build rows in tail"
+        );
+
+        std::fs::remove_file(&blocked_seg).unwrap();
+        assert!(
+            e.index_files("t", "a").is_empty(),
+            "[{layout}] obstructed CREATE INDEX should leave no chunk file on disk"
+        );
+        e.dump_index("t", "a").await.unwrap();
+        assert_eq!(
+            e.index_files("t", "a").len(),
+            1,
+            "[{layout}] DUMP INDEX should persist the retained tail once unobstructed"
+        );
+        assert_eq!(
+            query_ids(&e, "SELECT id FROM t WHERE v = 2;").await,
+            vec![0, 3]
+        );
+
+        e.flush().await.unwrap();
+        drop(e);
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 2;").await,
+            vec![0, 3]
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v >= 7;").await,
+            vec![2, 4]
+        );
+    }
+}
+
+#[tokio::test]
+async fn copy_does_not_mount_partial_index_after_failed_startup_load() {
+    for low_card in [true, false] {
+        let layout = if low_card { "low" } else { "default" };
+        let dir = scratch_dir().await;
+        let csvs = scratch_dir().await;
+        let csv2 = write_int_csv(csvs.path(), "batch2.csv", 10, 10);
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, v INT);").await.unwrap();
+        let create_idx = if low_card {
+            "CREATE INDEX a ON t (v) WITH (cardinality = 'low');"
+        } else {
+            "CREATE INDEX a ON t (v);"
+        };
+        e.execute(create_idx).await.unwrap();
+        // Write two chunks in segment 0 so corrupting chunk 0 leaves chunk 1
+        // with a non-zero starting offset, causing `chunk_prefix` to fail and
+        // `load_secondary_index` to leave the index unmounted.
+        e.execute(&int_insert_sql("t", 0, 5)).await.unwrap();
+        e.dump_index("t", "a").await.unwrap();
+        e.execute(&int_insert_sql("t", 5, 5)).await.unwrap();
+        e.dump_index("t", "a").await.unwrap();
+        e.flush().await.unwrap();
+        let mut files = e.index_files("t", "a");
+        files.sort();
+        assert_eq!(files.len(), 2);
+        let chunk0 = files[0].clone();
+        drop(e);
+
+        let tmp = chunk0.with_extension("idx.corrupt");
+        std::fs::write(&tmp, b"corrupt-chunk-bytes").unwrap();
+        std::fs::rename(&tmp, &chunk0).unwrap();
+
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let before_copy = reopened.secondary_index_state("t", "v").unwrap();
+        assert!(
+            before_copy.tail.is_none() && before_copy.chunks.is_empty(),
+            "[{layout}] startup recovery should leave index unmounted when chunk_0 is corrupt"
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 2;").await,
+            vec![2, 7],
+            "[{layout}] corrupted startup chunk must fall back to exact scan"
+        );
+
+        // A subsequent COPY into segment 1 must not mount a partial index
+        // covering only segment 1 and hiding segment 0.
+        reopened
+            .execute(&format!(
+                "COPY t FROM '{csv2}' WITH (DELIMITER ',', FORMAT CSV);"
+            ))
+            .await
+            .unwrap();
+        let after_copy = reopened.secondary_index_state("t", "v").unwrap();
+        assert!(
+            after_copy.tail.is_none() && after_copy.chunks.is_empty(),
+            "[{layout}] COPY must keep broken index unmounted rather than publishing seg_1 alone"
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 2;").await,
+            vec![2, 7, 12, 17],
+            "[{layout}] COPY after failed startup index load must not drop segment 0"
+        );
+    }
+}
+
+#[tokio::test]
+async fn copy_with_null_rows_retires_unindexed_bounds_before_dump() {
+    for low_card in [true, false] {
+        let layout = if low_card { "low" } else { "default" };
+        let dir = scratch_dir().await;
+        let csvs = scratch_dir().await;
+        let jsonl = csvs.path().join("mixed_nulls.jsonl");
+        std::fs::write(&jsonl, "{\"id\": 0, \"v\": null}\n{\"id\": 1, \"v\": 10}\n").unwrap();
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, v INT);").await.unwrap();
+        let create_idx = if low_card {
+            "CREATE INDEX a ON t (v) WITH (cardinality = 'low');"
+        } else {
+            "CREATE INDEX a ON t (v);"
+        };
+        e.execute(create_idx).await.unwrap();
+
+        e.execute(&format!(
+            "COPY t FROM '{}' WITH (FORMAT JSONL);",
+            jsonl.display()
+        ))
+        .await
+        .unwrap();
+        // Subsequent INSERT + DUMP must not reuse segment 0's retired NULL
+        // slot as a chunk base_row_id.
+        e.execute("INSERT INTO t VALUES (2, 20), (3, 10);")
+            .await
+            .unwrap();
+        e.dump_index("t", "a").await.unwrap();
+        e.optimize_indexes_async().await.unwrap();
+        e.flush().await.unwrap();
+        drop(e);
+
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert!(
+            reopened.secondary_index_state("t", "v").is_some(),
+            "[{layout}] index must mount cleanly after restart without overlapping chunk spans"
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 10;").await,
+            vec![1, 3],
+            "[{layout}] equality lookup after COPY with NULL + INSERT + DUMP + restart"
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v >= 10;").await,
+            vec![1, 2, 3],
+            "[{layout}] range lookup after COPY with NULL + INSERT + DUMP + restart"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reopen_legacy_lowcard_collision_chunk_and_other_types() {
+    // 1. Exact 26-row / 11-key I32 LowCard chunk (408 bytes) whose key/bitmap
+    //    bytes collide with a naive PGM tail length check.
+    {
+        let dir = scratch_dir().await;
+        let csvs = scratch_dir().await;
+        let rows: [(i64, i32); 26] = [
+            (0, 0),
+            (1, 1),
+            (2, 0),
+            (3, 11),
+            (4, 0),
+            (5, 20),
+            (6, 0),
+            (7, 21),
+            (8, 0),
+            (9, 22),
+            (10, 0),
+            (11, 23),
+            (12, 0),
+            (13, 24),
+            (14, 0),
+            (15, 24),
+            (16, 0),
+            (17, 25),
+            (18, 0),
+            (19, 25),
+            (20, 0),
+            (21, 26),
+            (22, 0),
+            (23, 26),
+            (24, 0),
+            (25, 27),
+        ];
+        let csv_path = csvs.path().join("collision.csv");
+        let body: String = rows.iter().map(|(id, v)| format!("{id},{v}\n")).collect();
+        std::fs::write(&csv_path, body).unwrap();
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, v INT);").await.unwrap();
+        e.execute("CREATE INDEX a ON t (v) WITH (cardinality = 'low');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX b ON t (v);").await.unwrap();
+        e.execute(&format!(
+            "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            csv_path.display()
+        ))
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+
+        let a_bytes = std::fs::read(&e.index_files("t", "a")[0]).unwrap();
+        assert_eq!(a_bytes.len(), 408);
+        let b_path = e.index_files("t", "b")[0].clone();
+        drop(e);
+        let tmp = b_path.with_extension("idx.tmp");
+        std::fs::write(&tmp, &a_bytes).unwrap();
+        std::fs::rename(&tmp, &b_path).unwrap();
+
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        reopened.dump_index("t", "b").await.unwrap();
+        assert_eq!(reopened.index_files("t", "b").len(), 1);
+        reopened.execute("DROP INDEX a ON t;").await.unwrap();
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 0;").await,
+            (0..13).map(|i| i * 2).collect::<Vec<i64>>()
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 1;").await,
+            vec![1]
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v = 24;").await,
+            vec![13, 15]
+        );
+        assert_eq!(
+            query_ids(&reopened, "SELECT id FROM t WHERE v >= 24;").await,
+            vec![13, 15, 17, 19, 21, 23, 25]
+        );
+    }
+
+    // 2. Non-INT column types in both legacy cardinality orders.
+    struct TypeCase {
+        name: &'static str,
+        col_type: &'static str,
+        csv_body: &'static str,
+        eq_pred: &'static str,
+        want_eq: &'static [i64],
+    }
+    let cases = [
+        TypeCase {
+            name: "BIGINT",
+            col_type: "BIGINT",
+            csv_body: "0,100\n1,200\n2,300\n3,200\n",
+            eq_pred: "v = 200",
+            want_eq: &[1, 3],
+        },
+        TypeCase {
+            name: "DOUBLE",
+            col_type: "DOUBLE",
+            csv_body: "0,1.5\n1,2.5\n2,3.5\n3,2.5\n",
+            eq_pred: "v = 2.5",
+            want_eq: &[1, 3],
+        },
+        TypeCase {
+            name: "VARCHAR",
+            col_type: "VARCHAR",
+            csv_body: "0,alpha\n1,beta\n2,gamma\n3,beta\n",
+            eq_pred: "v = 'beta'",
+            want_eq: &[1, 3],
+        },
+        TypeCase {
+            name: "DATE",
+            col_type: "DATE",
+            csv_body: "0,2026-01-01\n1,2026-01-02\n2,2026-01-03\n3,2026-01-02\n",
+            eq_pred: "v = '2026-01-02'",
+            want_eq: &[1, 3],
+        },
+    ];
+    for low_first in [true, false] {
+        for tc in &cases {
+            let dir = scratch_dir().await;
+            let csvs = scratch_dir().await;
+            let csv_path = csvs.path().join(format!("{}.csv", tc.name));
+            std::fs::write(&csv_path, tc.csv_body).unwrap();
+
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(&format!("CREATE TABLE t (id INT, v {});", tc.col_type))
+                .await
+                .unwrap();
+            if low_first {
+                e.execute("CREATE INDEX a ON t (v) WITH (cardinality = 'low');")
+                    .await
+                    .unwrap();
+                e.execute("CREATE INDEX b ON t (v);").await.unwrap();
+            } else {
+                e.execute("CREATE INDEX a ON t (v);").await.unwrap();
+                e.execute("CREATE INDEX b ON t (v) WITH (cardinality = 'low');")
+                    .await
+                    .unwrap();
+            }
+            e.execute(&format!(
+                "COPY t FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+                csv_path.display()
+            ))
+            .await
+            .unwrap();
+            e.flush().await.unwrap();
+
+            let a_bytes = std::fs::read(&e.index_files("t", "a")[0]).unwrap();
+            let b_path = e.index_files("t", "b")[0].clone();
+            drop(e);
+            let tmp = b_path.with_extension("idx.tmp");
+            std::fs::write(&tmp, &a_bytes).unwrap();
+            std::fs::rename(&tmp, &b_path).unwrap();
+
+            let reopened = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            reopened.dump_index("t", "b").await.unwrap();
+            assert_eq!(
+                reopened.index_files("t", "b").len(),
+                1,
+                "{} (low_first={low_first}): dump must keep 1 chunk",
+                tc.name
+            );
+            reopened.execute("DROP INDEX a ON t;").await.unwrap();
+            assert_eq!(
+                query_ids(
+                    &reopened,
+                    &format!("SELECT id FROM t WHERE {};", tc.eq_pred)
+                )
+                .await,
+                tc.want_eq,
+                "{} (low_first={low_first}): lookup through upgraded b",
+                tc.name
+            );
+        }
+    }
+}

@@ -233,10 +233,10 @@ impl LowCardReader {
         }
         let count = u32::from_le_bytes(map[0..4].try_into().unwrap()) as usize;
         let mut key_offsets = Vec::new();
-        if kind == KeyKind::Bytes {
+        let keys_end = if kind == KeyKind::Bytes {
             // A term array is `[u32 len][bytes]…`, so the only way to index it
             // is a prefix pass; it runs once, at open.
-            key_offsets.reserve(count + 1);
+            key_offsets.reserve(count.min(map.len() / 4) + 1);
             key_offsets.push(4u32);
             let mut at = 4usize;
             for _ in 0..count {
@@ -247,7 +247,12 @@ impl LowCardReader {
                     });
                 }
                 let len = u32::from_le_bytes(map[at..at + 4].try_into().unwrap()) as usize;
-                at += 4 + len;
+                at = at.checked_add(4).and_then(|v| v.checked_add(len)).ok_or(
+                    FormatError::Truncated {
+                        need: usize::MAX,
+                        got: map.len(),
+                    },
+                )?;
                 if at > map.len() {
                     return Err(FormatError::Truncated {
                         need: at,
@@ -256,13 +261,102 @@ impl LowCardReader {
                 }
                 key_offsets.push(at as u32);
             }
+            at
+        } else {
+            let keys_end = count
+                .checked_mul(kind.key_width())
+                .and_then(|n| n.checked_add(4))
+                .ok_or(FormatError::Truncated {
+                    need: usize::MAX,
+                    got: map.len(),
+                })?;
+            if keys_end > map.len() {
+                return Err(FormatError::Truncated {
+                    need: keys_end,
+                    got: map.len(),
+                });
+            }
+            keys_end
+        };
+        let mut at = keys_end;
+        for _ in 0..count {
+            let Some(size_bytes) = map.get(at..at + 4) else {
+                return Err(FormatError::Truncated {
+                    need: at + 4,
+                    got: map.len(),
+                });
+            };
+            let bitmap_size = i32::from_le_bytes(size_bytes.try_into().unwrap());
+            if bitmap_size < 8 {
+                return Err(FormatError::Io(format!(
+                    "{}: invalid low-cardinality bitmap size {bitmap_size}",
+                    path.display()
+                )));
+            }
+            let bitmap_size = bitmap_size as usize;
+            let next = at
+                .checked_add(4)
+                .and_then(|v| v.checked_add(bitmap_size))
+                .ok_or(FormatError::Truncated {
+                    need: usize::MAX,
+                    got: map.len(),
+                })?;
+            if next > map.len() {
+                return Err(FormatError::Truncated {
+                    need: next,
+                    got: map.len(),
+                });
+            }
+            let record = &map[at + 4..next];
+            let portable_len = i32::from_le_bytes(record[4..8].try_into().unwrap());
+            if portable_len < 0 || (portable_len as usize) + 8 != bitmap_size {
+                return Err(FormatError::Io(format!(
+                    "{}: mismatched low-cardinality bitmap length {portable_len} vs {bitmap_size}",
+                    path.display()
+                )));
+            }
+            let mut portable = &record[8..8 + portable_len as usize];
+            RoaringBitmap::deserialize_from(&mut portable).map_err(|e| {
+                FormatError::Io(format!(
+                    "{}: invalid low-cardinality roaring bitmap: {e}",
+                    path.display()
+                ))
+            })?;
+            if !portable.is_empty() {
+                return Err(FormatError::Io(format!(
+                    "{}: trailing bytes in low-cardinality roaring bitmap",
+                    path.display()
+                )));
+            }
+            at = next;
         }
-        Ok(Self {
+        if at != map.len() {
+            return Err(FormatError::Io(format!(
+                "{}: trailing bytes after low-cardinality bitmaps ({at} != {})",
+                path.display(),
+                map.len()
+            )));
+        }
+        let reader = Self {
             map,
             count,
             kind,
             key_offsets,
-        })
+        };
+        if count > 1 {
+            let mut prev = reader.key_at(0).expect("count > 1");
+            for i in 1..count {
+                let next = reader.key_at(i).expect("i < count");
+                if prev.compare(&next) == std::cmp::Ordering::Greater {
+                    return Err(FormatError::Io(format!(
+                        "{}: unsorted low-cardinality keys",
+                        path.display()
+                    )));
+                }
+                prev = next;
+            }
+        }
+        Ok(reader)
     }
 
     pub fn len(&self) -> usize {
@@ -426,6 +520,16 @@ impl LowCardReader {
         out
     }
 
+    /// Streams every `(key, offsets)` entry in one linear pass over the bitmap
+    /// section.
+    pub fn iter_entries(&self) -> impl Iterator<Item = (LowCardKey, Vec<u32>)> + '_ {
+        self.bitmaps().enumerate().filter_map(|(i, bytes)| {
+            let key = self.key_at(i)?;
+            let offsets = decode_bitmap(bytes).unwrap_or_default();
+            Some((key, offsets))
+        })
+    }
+
     fn bitmap_at(&self, i: usize) -> Vec<u32> {
         self.bitmaps()
             .nth(i)
@@ -548,14 +652,15 @@ mod tests {
 
         // A run-optimised image (a shape only CRoaring's `RunOptimize` emits)
         // must decode as well.
+        let run_path = dir.path().join("cpp_run.idx");
         let mut chunk = Vec::new();
         chunk.extend_from_slice(&1u32.to_le_bytes());
         chunk.extend_from_slice(&key.to_le_bytes());
         chunk.extend_from_slice(&23i32.to_le_bytes());
         chunk.extend_from_slice(CPP_WRITE_ADV_RUN);
-        std::fs::write(&path, &chunk).unwrap();
+        std::fs::write(&run_path, &chunk).unwrap();
 
-        let reader = LowCardReader::open(&path).unwrap();
+        let reader = LowCardReader::open(&run_path).unwrap();
         assert_eq!(reader.lookup(key), (0..10000).collect::<Vec<u32>>());
     }
 
@@ -908,5 +1013,58 @@ mod tests {
         assert_eq!(reader.lookup(Key::I8(-3)), vec![0, 1]);
         assert_eq!(reader.lookup(Key::I8(7)), vec![2]);
         assert_eq!(reader.range(Key::I8(-10), Key::I8(0)), vec![0, 1]);
+    }
+
+    #[test]
+    fn open_with_kind_rejects_pgm_and_corrupt_chunks() {
+        use crate::secondary_segment::write_secondary_segment_typed;
+
+        let dir = tempfile::tempdir().unwrap();
+        let pgm_i32 = dir.path().join("pgm_i32.idx");
+        write_secondary_segment_typed(
+            &pgm_i32,
+            KeyKind::I32,
+            &[
+                (Key::I32(0), 0),
+                (Key::I32(1), 1),
+                (Key::I32(1), 3),
+                (Key::I32(2), 2),
+            ],
+        )
+        .unwrap();
+        assert!(LowCardReader::open_with_kind(&pgm_i32, KeyKind::I32).is_err());
+
+        let pgm_u64 = dir.path().join("pgm_u64.idx");
+        write_secondary_segment_typed(
+            &pgm_u64,
+            KeyKind::U64,
+            &[(Key::U64(1), 0), (Key::U64(2), 1)],
+        )
+        .unwrap();
+        assert!(LowCardReader::open_with_kind(&pgm_u64, KeyKind::U64).is_err());
+
+        let valid = dir.path().join("valid.idx");
+        write_lowcard_segment_typed(&valid, &[(LowCardKey::Fixed(Key::I32(1)), vec![0, 2])])
+            .unwrap();
+        let mut bytes = std::fs::read(&valid).unwrap();
+        let truncated = dir.path().join("truncated.idx");
+        std::fs::write(&truncated, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(LowCardReader::open_with_kind(&truncated, KeyKind::I32).is_err());
+
+        bytes.push(0);
+        let trailing = dir.path().join("trailing.idx");
+        std::fs::write(&trailing, &bytes).unwrap();
+        assert!(LowCardReader::open_with_kind(&trailing, KeyKind::I32).is_err());
+
+        let unsorted = dir.path().join("unsorted.idx");
+        write_lowcard_segment_typed(
+            &unsorted,
+            &[
+                (LowCardKey::Fixed(Key::I32(10)), vec![0]),
+                (LowCardKey::Fixed(Key::I32(2)), vec![1]),
+            ],
+        )
+        .unwrap();
+        assert!(LowCardReader::open_with_kind(&unsorted, KeyKind::I32).is_err());
     }
 }

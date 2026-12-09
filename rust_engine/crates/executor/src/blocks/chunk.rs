@@ -62,28 +62,30 @@ pub(crate) fn publish_secondary_chunks_from_dir(
             continue;
         };
         let path = entry.path();
-        let Ok(bytes) = storage::chunk_store::read_file(&path) else {
+        let (n, min_offset) = if matches!(
+            kind,
+            storage::secondary_segment::KeyKind::Bytes | storage::secondary_segment::KeyKind::Bool
+        ) {
+            let Ok(reader) = storage::secondary_lowcard::LowCardReader::open_with_kind(&path, kind)
+            else {
+                continue;
+            };
+            let offsets = reader.offsets();
+            let min = offsets.iter().copied().min().unwrap_or(0);
+            (offsets.len(), min)
+        } else if let Ok(reader) = SecondarySegmentReader::open_with_kind(&path, kind) {
+            let offsets = reader.offsets();
+            (reader.row_count(), offsets.into_iter().min().unwrap_or(0))
+        } else if let Ok(reader) =
+            storage::secondary_lowcard::LowCardReader::open_with_kind(&path, kind)
+        {
+            let offsets = reader.offsets();
+            let min = offsets.iter().copied().min().unwrap_or(0);
+            (offsets.len(), min)
+        } else {
             continue;
         };
-        let Ok(reader) = SecondarySegmentReader::open_with_kind(&path, kind) else {
-            continue;
-        };
-        let width = kind.key_width();
-        let stride = width + 4;
-        let n = reader.row_count();
-        if bytes.len() < n * stride {
-            continue;
-        }
-        let mut base_row_id = u64::from(segment) << 32;
-        let mut min_offset = u32::MAX;
-        for i in 0..n {
-            let at = n * width + i * 4;
-            let offset = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-            min_offset = min_offset.min(offset);
-        }
-        if min_offset != u32::MAX {
-            base_row_id |= u64::from(min_offset);
-        }
+        let base_row_id = (u64::from(segment) << 32) | u64::from(min_offset);
         chunks.push(IndexChunk {
             chunk_id: id,
             base_name: String::new(),
