@@ -89,8 +89,17 @@ func TestKill9Soak(t *testing.T) {
 	}
 	run := &Run{Cfg: cfg, T: t, soak: soak}
 	run.Execute()
+	close(stop)
+	err = <-done
+	supervisorDone = true
+	if err != nil {
+		t.Fatalf("kill9 supervisor: %v", err)
+	}
 	if soak.generation.Load() == 0 {
 		t.Fatal("no scheduled kill occurred before the workload finished")
+	}
+	if getenvInt("LT_KILL9_AT_ROWS_2", 0) > 0 && soak.generation.Load() < 2 {
+		t.Error("workload finished before the requested second row-triggered kill")
 	}
 	// A run that hit a cap is **not** a completed acceptance: the workload was
 	// left to finish after the killing stopped, so the phases a kill was meant
@@ -166,15 +175,32 @@ func (s *kill9Soak) noteInflight(delta int64) { s.inflight.Add(delta) }
 // checkpoint) and returns how long it took. Used by the persistence experiment:
 // the same chunk that is invisible after a plain kill must be mountable once a
 // flush has made its record durable.
-func flushCatalog(httpAddr string) (time.Duration, error) {
+func flushCatalog(httpAddr string, stop <-chan struct{}) (time.Duration, error) {
 	body := strings.NewReader(`{"sql":"FLUSH CATALOG"}`)
 	start := time.Now()
-	resp, err := http.Post("http://"+httpAddr+"/query", "application/json", body)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	go func() {
+		select {
+		case <-stop:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+httpAddr+"/query", body)
+	if err != nil {
+		return time.Since(start), err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return time.Since(start), err
 	}
 	defer resp.Body.Close()
-	payload, _ := io.ReadAll(resp.Body)
+	payload, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return time.Since(start), err
+	}
 	if resp.StatusCode != http.StatusOK {
 		return time.Since(start), fmt.Errorf("status %d: %s", resp.StatusCode, string(payload))
 	}
@@ -483,7 +509,7 @@ func (s *kill9Soak) supervise(t *testing.T, bin, dir, address, httpAddress strin
 	//     lost" are distinguishable;
 	//   - `LT_KILL9_AT_ROWS` is the observation cap: reaching it without a
 	//     publish is recorded as "no publish observed at this progress" and
-	//     kills anyway, so a run cannot hang.
+	//     fails the targeted run.
 	// With no watch it degrades to the row trigger the earlier comparison used.
 	targetRows := int64(getenvInt("LT_KILL9_AT_ROWS", 0))
 	// The same condition for the **second** kill, so the loop's round 2 (the
@@ -514,21 +540,16 @@ func (s *kill9Soak) supervise(t *testing.T, bin, dir, address, httpAddress strin
 				}
 				if targetRows > 0 && s.confirmed.Load() >= targetRows {
 					if watcher != nil {
-						t.Errorf("kill9 round 1: watch target %v never published by the %d-row cap",
-							watchNames, targetRows)
-					} else {
-						t.Logf("kill9 round 1: NO PUBLISH OBSERVED by the %d-row cap", targetRows)
+						tick.Stop()
+						stopKill9Server(cmd, exited)
+						return fmt.Errorf("round 1: watch target %v never published by the %d-row cap", watchNames, targetRows)
 					}
 					break
 				}
 				if time.Now().After(deadline) {
-					if watcher != nil {
-						t.Errorf("kill9 round 1: watch target %v never published within 5m (%d rows confirmed)",
-							watchNames, s.confirmed.Load())
-					} else {
-						t.Logf("kill9 round 1: NO PUBLISH OBSERVED within 5m (%d rows confirmed)", s.confirmed.Load())
-					}
-					break
+					tick.Stop()
+					stopKill9Server(cmd, exited)
+					return fmt.Errorf("round 1: requested trigger not reached within 5m (%d rows confirmed, row target %d, watch %v)", s.confirmed.Load(), targetRows, watchNames)
 				}
 				select {
 				case <-stop:
@@ -544,7 +565,13 @@ func (s *kill9Soak) supervise(t *testing.T, bin, dir, address, httpAddress strin
 			tick.Stop()
 			confirmed, inflight, over, minRows, maxRows := s.rowProgress(512)
 			if observed != "" && os.Getenv("LT_KILL9_FLUSH") != "" {
-				taken, err := flushCatalog(httpAddress)
+				taken, err := flushCatalog(httpAddress, stop)
+				select {
+				case <-stop:
+					stopKill9Server(cmd, exited)
+					return fmt.Errorf("workload stopped before the requested publish-triggered kill")
+				default:
+				}
 				if err != nil {
 					t.Errorf("kill9 round 1: FLUSH CATALOG failed after %s: %v", taken.Round(time.Millisecond), err)
 				} else {
@@ -564,9 +591,9 @@ func (s *kill9Soak) supervise(t *testing.T, bin, dir, address, httpAddress strin
 			tick := time.NewTicker(5 * time.Millisecond)
 			for s.confirmed.Load() < targetRows2 {
 				if time.Now().After(deadline) {
-					t.Logf("kill9 round 2: row target %d not reached in 5m (%d confirmed), killing anyway",
-						targetRows2, s.confirmed.Load())
-					break
+					tick.Stop()
+					stopKill9Server(cmd, exited)
+					return fmt.Errorf("round 2: row target %d not reached within 5m (%d confirmed)", targetRows2, s.confirmed.Load())
 				}
 				select {
 				case <-stop:
