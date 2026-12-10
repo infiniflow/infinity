@@ -839,6 +839,7 @@ impl Engine {
             .with_catalog_store(catalog.store().clone());
         let engine = Self {
             storage: Storage {
+                wal_enabled: options.wal_enabled,
                 catalog,
                 flush_lock: tokio::sync::RwLock::new(()),
                 checkpoint_lock: tokio::sync::Mutex::new(()),

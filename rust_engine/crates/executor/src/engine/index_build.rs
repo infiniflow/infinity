@@ -3440,6 +3440,10 @@ impl Engine {
     }
 
     pub(crate) async fn flush_published_text_chunks(&self, wrote: usize) {
+        // A no-WAL catalog flush clears the checkpoint rollback journal.
+        if !self.storage.wal_enabled {
+            return;
+        }
         // Batch persistence experiment: when a publish happened, flush the
         // catalog store at most once per window. Those records are WAL-less,
         // so this is what makes them durable at all.

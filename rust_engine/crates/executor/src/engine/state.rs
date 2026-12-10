@@ -5424,6 +5424,7 @@ pub(crate) type DerivedDumpGates = Mutex<HashMap<(u64, u64), DerivedDumpGate>>;
 /// C++: `Storage` (`src/storage/storage.cppm`) — the owner of databases,
 /// tables and their metadata. The `Engine` composes it.
 pub struct Storage {
+    pub(crate) wal_enabled: bool,
     pub(crate) catalog: Catalog,
     /// Serializes checkpoints against index dumps: the block mirror rewrites
     /// `seg_0` and the index chunks, so two checkpoints would race on their
