@@ -2717,7 +2717,7 @@ impl Engine {
     /// rebuilds or reloads it from the chunks the dump just wrote.
     /// [`Self::invalidate_multivector_index`] by index name, for a test that
     /// drives the same window a dump leaves.
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     pub fn invalidate_multivector_index_for_test(&self, table: &str, index: &str) {
         let id = self
             .storage

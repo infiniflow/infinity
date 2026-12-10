@@ -493,11 +493,11 @@ impl Engine {
                     });
                     let take = (batch.len() - start).min(room);
                     let (range, next_cursor) = match current {
-                        Some(cursor) => self.reserve_import_rows(table, take, cursor).await?,
+                        Some(cursor) => self.reserve_import_rows(table, take, cursor),
                         None => {
                             let opened = self.begin_import(table).await?;
                             staging.note_segment(opened.segment);
-                            self.reserve_import_rows(table, take, opened).await?
+                            self.reserve_import_rows(table, take, opened)
                         }
                     };
                     let base = range.base;
@@ -753,7 +753,7 @@ impl Engine {
             if !segments.contains(&opened.segment) {
                 segments.push(opened.segment);
             }
-            let (range, _cursor) = self.reserve_import_rows(table, rest.len(), opened).await?;
+            let (range, _cursor) = self.reserve_import_rows(table, rest.len(), opened);
             let base = range.base;
             let segment = (base >> 32) as u32;
             staging.note_segment(segment);
@@ -769,7 +769,7 @@ impl Engine {
         }
         let mut t = self.txn.begin();
         t.set_op(TxnOp::Import {
-            table: table.to_string(),
+            table: self.table_key(table),
         });
         t.set_typed_commands(cmds);
         let t_encode = t1.elapsed();
@@ -969,11 +969,11 @@ impl Engine {
             });
             let take = (batch.len() - done).min(room);
             let (range, next_cursor) = match current {
-                Some(cursor) => self.reserve_import_rows(table, take, cursor).await?,
+                Some(cursor) => self.reserve_import_rows(table, take, cursor),
                 None => {
                     let opened = self.begin_import(table).await?;
                     staging.note_segment(opened.segment);
-                    self.reserve_import_rows(table, take, opened).await?
+                    self.reserve_import_rows(table, take, opened)
                 }
             };
             let base = range.base;

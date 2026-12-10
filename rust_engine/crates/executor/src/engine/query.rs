@@ -451,6 +451,10 @@ impl Engine {
     /// `DropTable` handler goes straight to its executor; measured on a
     /// 1000-table directory that was 0.27 ms against the reference's 0.07.
     pub async fn drop_table_direct(&self, name: &str, if_exists: bool) -> Result<QueryResult> {
+        // A compaction owns its output segment by table name through publication.
+        // Do not let DROP and a same-name CREATE replace that allocator meanwhile.
+        let compact = self.compact_lock(name);
+        let _compact = compact.lock().await;
         // The reference rolls the transaction back on a failing DDL, and a
         // rollback spends no timestamp: reject before the DDL transaction is
         // opened.
@@ -861,7 +865,8 @@ impl Engine {
             .query_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _query = self.begin_query(statement, text);
-        let _read = ReadTsGuard::enter(self.txn.current_ts() + 1);
+        let snapshot = self.txn.pin_read();
+        let _read = ReadTsGuard::enter(snapshot.ts);
         // A predicate the secondary index can answer already names its rows:
         // decoding the whole table first made every indexed lookup cost the
         // same as a full scan. An equality probes the key, a conjunction of
@@ -1206,7 +1211,10 @@ impl Engine {
         // A task-local scope, not a guard: the statement is resumed on whichever
         // runtime worker is free, so a thread-local set here would not be the
         // value the rest of the statement reads.
-        let read_ts = self.txn.current_ts() + 1;
+        let snapshot = matches!(stmt, Statement::Select { .. }).then(|| self.txn.pin_read());
+        let read_ts = snapshot
+            .as_ref()
+            .map_or_else(|| self.txn.current_ts() + 1, |s| s.ts);
         // Boxed: `execute_stmt_inner` is the huge match, and inlining it here
         // leaves its whole state machine in the frame of every caller up the
         // chain - `execute` already boxes the two choke points above, and a
@@ -1784,7 +1792,7 @@ impl Engine {
         // Acquire `compact_lock` and `batch_gate` for both `table` and `new_name`
         // in canonical `table_key` order so concurrent `RENAME A TO B` /
         // `RENAME B TO A` cannot deadlock and no concurrent `INSERT INTO new_name`
-        // can race `after_commit` between `apply_split` and `build_index_of`.
+        // can race the entry move immediately after `apply_split`.
         let (first_tbl, second_tbl) = if old_tkey == new_tkey {
             (table, None)
         } else if old_tkey < new_tkey {
@@ -1820,25 +1828,16 @@ impl Engine {
                 if self.storage.catalog.get_table_by_name(new_name)?.is_some() {
                     return Err(Error::Invalid(format!("table '{new_name}' already exists")));
                 }
-                let pairs: Vec<(String, u64)> = self
-                    .storage
-                    .catalog
-                    .indexes_of_table(table)?
-                    .into_iter()
-                    .filter(|i| is_secondary_kind(&i.index_type))
-                    .map(|i| (i.column, i.id))
-                    .collect();
                 *rename_cmd.lock().unwrap() = self.rename_table_command(table, new_name)?;
                 // The reference's rename writes the new name's record
                 // and the old name's marker only: an index record is
                 // keyed by the **table id**, which a rename keeps, so it
                 // needs neither a drop nor a re-create (doing that
                 // stamped it with a new ts and made the catalog differ).
-                self.storage.catalog.rename_table(table, new_name)?;
-                Ok(pairs)
+                self.storage.catalog.rename_table(table, new_name)
             },
             |_| rename_cmd.lock().unwrap().take(),
-            |pairs| {
+            |_| {
                 if old_tkey != new_tkey {
                     let mut tables = self.tables.lock().unwrap();
                     if let Some(entry) = tables.remove(&old_tkey) {
@@ -1848,11 +1847,6 @@ impl Engine {
                 if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(new_name) {
                     self.register_table_ids(&meta);
                 }
-                crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
-                    for (column, id) in pairs {
-                        let _ = self.build_index_of(new_name, column, *id);
-                    }
-                });
             },
         )
         .await?;
@@ -2912,11 +2906,12 @@ impl Engine {
         };
         // A WHERE clause must be a predicate: `DELETE FROM t WHERE c1` on
         // a non-boolean column is rejected by the reference.
+        let t = self.txn.begin_after_history().await;
         if let Some(p) = where_pred.as_ref() {
             self.validate_where_predicate(table, p)?;
         }
-        let (t, where_pred, rows) = self
-            .begin_with_matching_rows(table, where_pred.as_ref())
+        let (where_pred, rows) = self
+            .matching_rows_at(table, where_pred.as_ref(), t.history_read_ts())
             .await?;
         let schema = self.table_schema(table)?;
         let pred = match &where_pred {
@@ -2962,17 +2957,22 @@ impl Engine {
                 "syntax: UPDATE requires a WHERE clause".into(),
             ));
         }
+        // Bind column positions after all preceding DDL has published. A
+        // schema change after this begin is checked by the UPDATE conflict rule.
+        #[cfg(test)]
+        crate::engine::statements::park_compaction(table, "before_history").await?;
+        let t = self.txn.begin_after_history().await;
         if let Some(p) = where_pred.as_ref() {
             self.validate_where_predicate(table, p)?;
         }
-        let schema = self.table_schema(table)?;
-        let types = self.column_types(table)?;
-        let not_nulls = self
+        let meta = self
             .storage
             .catalog
             .get_table_by_name(table)?
-            .map(|m| m.not_nulls)
-            .unwrap_or_default();
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let schema = meta.columns;
+        let types = meta.types;
+        let not_nulls = meta.not_nulls;
         let mut asg = Vec::new();
         for (c, e) in assignments {
             let idx = planner::resolve_column(&schema, c)?;
@@ -3022,8 +3022,8 @@ impl Engine {
             }
             asg.push((idx, planner::compile_expr(e, &schema)?));
         }
-        let (t, where_pred, rows) = self
-            .begin_with_matching_rows(table, where_pred.as_ref())
+        let (where_pred, rows) = self
+            .matching_rows_at(table, where_pred.as_ref(), t.history_read_ts())
             .await?;
         let pred = match &where_pred {
             Some(p) => Some(planner::predicate_expr(p, &schema)?),
@@ -3068,7 +3068,6 @@ impl Engine {
                 .map(|r| r.iter().map(|v| value_to_literal(v.clone())).collect())
                 .collect();
             let delete_ids = to_del.clone();
-            let types = types.clone();
             let block = typed_append_block(&literals, &types);
             let table_name = table.to_string();
             let table_ident = self.table_ident(table)?;
@@ -3143,6 +3142,13 @@ impl Engine {
 
     /// `Statement::Select`; split out of `execute_stmt_inner`.
     async fn stmt_select(&self, stmt: &Statement) -> Result<QueryResult> {
+        #[cfg(test)]
+        if let Statement::Select {
+            from: Some(table), ..
+        } = stmt
+        {
+            crate::engine::statements::park_compaction(table, "select_pinned").await?;
+        }
         // The rows stay `Value`s: rendering every cell to text here only
         // for the protocol layer to parse it back was ~40% of a scan's
         // server time (`docs/SELECT_CHAIN.md`).

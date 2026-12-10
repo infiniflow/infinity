@@ -277,6 +277,7 @@ impl Engine {
         let key = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(key).or_default();
+        entry.live_rows_epoch = entry.live_rows_epoch.wrapping_add(1);
         if let Some(live) = entry.live_rows {
             entry.live_rows = Some(if delta >= 0 {
                 live.saturating_add(delta as usize)
@@ -894,11 +895,11 @@ impl Engine {
         // store types, so an append meets a schema or index change on the table.
         t.set_op(if new_segment {
             TxnOp::Import {
-                table: table.to_string(),
+                table: self.table_key(table),
             }
         } else {
             TxnOp::Append {
-                table: table.to_string(),
+                table: self.table_key(table),
             }
         });
         // Emit the reference `WalCmdAppendV2` (real typed columns) when the
@@ -1063,6 +1064,12 @@ impl Engine {
                     // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
                     |_, _| Ok(()),
                 )?;
+                #[cfg(test)]
+                crate::engine::statements::park_compaction(
+                    &bottom_table,
+                    "after_publish_before_live_rows",
+                )
+                .await?;
                 // Update `live_rows` only after the rows are in `pending_rows`
                 // so a concurrent index loader reading `live_rows` never sets
                 // `scanned_rows` past the rows present in the buffer.
@@ -1241,7 +1248,7 @@ impl Engine {
         // `NewTxn::Delete`: row level against other deletes and updates, table
         // level against a compaction.
         txn.set_op(TxnOp::Delete {
-            table: table.to_string(),
+            table: self.table_key(table),
             rows: deletes.iter().map(|seq| *seq as u64).collect(),
         });
         let turn = self.txn.reserve_commit_ts();
@@ -1343,7 +1350,7 @@ impl Engine {
         segments.sort_unstable();
         segments.dedup();
         txn.set_op(TxnOp::Update {
-            table: table.to_string(),
+            table: self.table_key(table),
             rows: deletes.iter().map(|seq| *seq as u64).collect(),
             segments,
         });
@@ -3334,7 +3341,7 @@ impl Engine {
             t.set_typed_commands(cmds);
         }
         t.set_op(TxnOp::Import {
-            table: table.to_string(),
+            table: self.table_key(table),
         });
         // `PrepareCommitImport` -> `CommitBottomAppend`: the blocks and the
         // `create` boundaries they carry belong to the transaction, so they are

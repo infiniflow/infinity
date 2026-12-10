@@ -238,6 +238,23 @@ impl Txn {
     }
 }
 
+/// A read timestamp registered with the storage reclamation horizon.
+pub struct ReadSnapshot<'a> {
+    manager: &'a TxnManager,
+    pub ts: TxnTimeStamp,
+}
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        let mut readers = self.manager.readers.lock().unwrap();
+        let count = readers.get_mut(&self.ts).expect("registered snapshot");
+        *count -= 1;
+        if *count == 0 {
+            readers.remove(&self.ts);
+        }
+    }
+}
+
 impl Drop for Txn {
     fn drop(&mut self) {
         if let Ok(mut active) = self.active.lock() {
@@ -396,6 +413,8 @@ pub struct TxnManager {
     write_ts: Mutex<HashMap<Vec<u8>, TxnTimeStamp>>,
     /// C++ `NewTxnManager::txn_map_`: the live transactions, in begin order for
     /// `SHOW TRANSACTIONS`.
+    /// SELECT snapshots with outstanding storage reads, counted by timestamp.
+    readers: Mutex<std::collections::BTreeMap<TxnTimeStamp, usize>>,
     active: Arc<Mutex<HashMap<u64, TxnInfo>>>,
     /// C++ `NewTxnManager::last_kv_commit_ts_` / `last_commit_ts_`: the pair a
     /// transaction freezes at begin ([`Txn::last_system_kv_commit_ts`]). The KV
@@ -615,6 +634,7 @@ impl TxnManager {
             total_committed: AtomicU64::new(0),
             total_rolled_back: AtomicU64::new(0),
             write_ts: Mutex::new(write_ts),
+            readers: Mutex::default(),
             active: Arc::new(Mutex::new(HashMap::new())),
             kv_clock: Mutex::new((0, 0)),
             candidates: Mutex::new(std::collections::BTreeMap::new()),
@@ -1509,6 +1529,33 @@ impl TxnManager {
             .map(|info| info.begin_ts)
             .min()
             .unwrap_or(0)
+    }
+
+    /// Pins the published snapshot without allocating another statement ID.
+    pub fn pin_read(&self) -> ReadSnapshot<'_> {
+        let mut readers = self.readers.lock().unwrap();
+        let ts = self.current_ts() + 1;
+        *readers.entry(ts).or_default() += 1;
+        ReadSnapshot { manager: self, ts }
+    }
+
+    /// Last retirement whose files can be removed. Sampling the visible clock
+    /// under the registration lock also protects readers that start during the sweep.
+    pub fn reclaim_through(&self, checkpoint: TxnTimeStamp) -> TxnTimeStamp {
+        let readers = self.readers.lock().unwrap();
+        let mut through = self.current_ts();
+        if let Some((&first, _)) = readers.first_key_value() {
+            through = through.min(first);
+        }
+        drop(readers);
+        let oldest = self.oldest_alive_ts();
+        if oldest != 0 {
+            through = through.min(oldest);
+        }
+        if checkpoint != 0 {
+            through = through.min(checkpoint);
+        }
+        through
     }
 
     /// C++: `NewTxnManager::total_committed_txn_count`.

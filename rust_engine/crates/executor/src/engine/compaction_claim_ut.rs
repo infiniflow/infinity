@@ -25,7 +25,12 @@
 
 use super::*;
 use std::sync::Arc;
-use tempfile::tempdir;
+
+fn tempdir() -> std::io::Result<tempfile::TempDir> {
+    let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+    std::fs::create_dir_all(&scratch)?;
+    tempfile::tempdir_in(scratch)
+}
 
 const ROWS: usize = 99;
 
@@ -2336,6 +2341,234 @@ async fn partial_checkpoint_of_multi_block_insert_above_claim_replays_tail() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn select_snapshot_pins_retired_blocks_through_compaction_flush_cleanup() {
+    const TABLE: &str = "claim_snapshot_lifecycle";
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    for title in ["source0", "source1", "source2", "source3"] {
+        e.execute(&copy_sql(files.path(), TABLE, title))
+            .await
+            .unwrap();
+    }
+
+    // Park after execute_stmt has pinned its READ_TS but before run_select
+    // reaches storage. Compaction and reclamation can now finish while this
+    // reader still owns its old snapshot.
+    let stops = Stops::install(TABLE, &["select_pinned"]);
+    let selected = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move { e.execute(&format!("SELECT title FROM {TABLE};")).await })
+    };
+    stops.reached("select_pinned").await;
+    e.compact_table(TABLE).await.unwrap();
+    e.flush().await.unwrap();
+    e.cleanup().await.unwrap();
+    let qualified = e.qualified_table(TABLE);
+    let db_id = e.database_id_of(&qualified);
+    let table_id = e
+        .storage
+        .catalog
+        .get_table_by_name(&qualified)
+        .unwrap()
+        .unwrap()
+        .id;
+    let source_block = dir
+        .path()
+        .join("data")
+        .join(storage::definition::format::block_dir(
+            db_id, table_id, 0, 0,
+        ));
+    assert!(
+        source_block.exists(),
+        "pinned SELECT must retain retired source blocks"
+    );
+    stops.release("select_pinned");
+    let selected = selected.await.unwrap().unwrap();
+    let rows = selected
+        .iter()
+        .find(|r| matches!(r, QueryResult::Rows { .. }))
+        .unwrap()
+        .rows_text();
+    assert_eq!(rows.len(), 4 * ROWS);
+    e.cleanup().await.unwrap();
+    assert!(
+        !source_block.exists(),
+        "retired source blocks should reclaim after reader exits"
+    );
+    drop(stops);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn drop_create_waits_for_compaction_owner_of_old_table() {
+    const TABLE: &str = "claim_drop_create_owner";
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    for title in ["source0", "source1", "source2", "source3"] {
+        e.execute(&copy_sql(files.path(), TABLE, title))
+            .await
+            .unwrap();
+    }
+    let stops = Stops::install(TABLE, &["claimed"]);
+    let compacting = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move { e.compact_table(TABLE).await })
+    };
+    stops.reached("claimed").await;
+    // The catalog and compaction hold the lock; another strong reference
+    // proves DROP reached the lock wait before compaction is released.
+    let compact_lock = e.compact_lock(TABLE);
+    let holders = Arc::strong_count(&compact_lock);
+    let replacing = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move {
+            e.execute(&format!("DROP TABLE {TABLE};")).await.unwrap();
+            e.execute(&format!(
+                "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+            ))
+            .await
+            .unwrap();
+        })
+    };
+    wait_for(&e, "DROP at the compaction lock", |_| {
+        Arc::strong_count(&compact_lock) > holders || replacing.is_finished()
+    })
+    .await;
+    assert!(
+        !replacing.is_finished(),
+        "DROP/CREATE should wait for the compaction owner"
+    );
+    drop(compact_lock);
+    stops.release("claimed");
+    compacting.await.unwrap().unwrap();
+    replacing.await.unwrap();
+    assert_eq!(
+        count(&e, &format!("SELECT COUNT(*) FROM {TABLE};")).await,
+        0
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn update_binds_assignments_after_prior_column_drop() {
+    const TABLE: &str = "update_drop_history";
+    let dir = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.execute("CREATE TABLE update_drop_history (id INT, obsolete INT, target INT, keep INT);")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO update_drop_history VALUES (1, 20, 30, 40);")
+        .await
+        .unwrap();
+    let stops = Stops::install(TABLE, &["before_history"]);
+    let writer = Arc::clone(&e);
+    let update = tokio::spawn(async move {
+        writer
+            .execute("UPDATE update_drop_history SET target = target + 1 WHERE id = 1;")
+            .await
+    });
+    stops.reached("before_history").await;
+    e.execute("ALTER TABLE update_drop_history DROP COLUMN obsolete;")
+        .await
+        .unwrap();
+    stops.release("before_history");
+    let result = update.await.unwrap().unwrap();
+    assert!(matches!(
+        result.as_slice(),
+        [QueryResult::Updated { count: 1 }]
+    ));
+    let result = e
+        .execute("SELECT target, keep FROM update_drop_history;")
+        .await
+        .unwrap();
+    assert_eq!(result[0].rows_text(), vec![vec!["31", "40"]]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn historical_row_count_scan_does_not_replace_current_live_row_cache() {
+    let dir = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.execute("CREATE TABLE live_count_snapshot (id INT);")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO live_count_snapshot VALUES (1);")
+        .await
+        .unwrap();
+    let old_read_ts = e.txn.current_ts() + 1;
+    e.execute("INSERT INTO live_count_snapshot VALUES (2);")
+        .await
+        .unwrap();
+    assert_eq!(e.live_row_count("live_count_snapshot").unwrap(), 2);
+
+    let historical = crate::engine::state::with_read_ts_override_sync(old_read_ts, || {
+        e.row_count("live_count_snapshot").unwrap()
+    });
+    assert_eq!(historical, 1);
+    assert_eq!(e.live_row_count("live_count_snapshot").unwrap(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn row_count_scan_does_not_cache_published_rows_before_writer_delta() {
+    const TABLE: &str = "live_count_publish_window";
+    let dir = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.execute(&format!("CREATE TABLE {TABLE} (id INT);"))
+        .await
+        .unwrap();
+    e.execute(&format!("INSERT INTO {TABLE} VALUES (1);"))
+        .await
+        .unwrap();
+    assert_eq!(e.live_row_count(TABLE).unwrap(), 1);
+
+    let stops = Stops::install(TABLE, &["after_publish_before_live_rows"]);
+    let writer = Arc::clone(&e);
+    let insert = tokio::spawn(async move {
+        writer
+            .execute(&format!("INSERT INTO {TABLE} VALUES (2);"))
+            .await
+    });
+    stops.reached("after_publish_before_live_rows").await;
+    // The row is already in the shared pending buffer, but the writer has not
+    // applied its incremental live-row delta yet. This scan must not seed 2;
+    // doing so would make the writer's following +1 leave a cached count of 3.
+    assert_eq!(e.row_count(TABLE).unwrap(), 2);
+    assert_eq!(e.live_row_count(TABLE).unwrap(), 1);
+    stops.release("after_publish_before_live_rows");
+    insert.await.unwrap().unwrap();
+    assert_eq!(e.live_row_count(TABLE).unwrap(), 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_and_update_subquery_and_scan_share_one_snapshot() {
     for is_delete in [true, false] {
         let table = if is_delete {
@@ -3312,7 +3545,7 @@ async fn append_view_handles_out_of_order_copy_and_insert_segments() {
     // Stage a COPY claiming seg_1 (uncommitted) while a concurrent INSERT allocates seg_2.
     let cursor = e.begin_import(TABLE).await.unwrap();
     assert_eq!(cursor.segment, 1);
-    let (_copy_range, _cursor) = e.reserve_import_rows(TABLE, 99, cursor).await.unwrap();
+    let (_copy_range, _cursor) = e.reserve_import_rows(TABLE, 99, cursor);
 
     e.execute(&format!("INSERT INTO {TABLE} VALUES (2);"))
         .await
@@ -3371,7 +3604,7 @@ async fn rollback_import_segments_clears_aborted_import_so_checkpoints_succeed()
 
     let opened = e.begin_import(TABLE).await.unwrap();
     let seg = opened.segment;
-    let _ = e.reserve_import_rows(TABLE, 50, opened).await.unwrap();
+    let _ = e.reserve_import_rows(TABLE, 50, opened);
     e.rollback_import_segments(TABLE, &[seg]);
 
     assert_eq!(e.segment_row_counts(TABLE), before_segments);
@@ -3959,6 +4192,7 @@ async fn legacy_cleanup_without_retired_marker_does_not_replay_compacted_segment
 /// Cancelling `RENAME TABLE` after `apply_split` has applied the catalog rename
 /// but while `flush_after_commit` is still awaiting WAL fsync must keep the
 /// moved `TableEntry` (and its buffered rows) under the new table name.
+#[cfg(debug_assertions)] // The txn dependency's WAL pause hook is debug-only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn rename_table_cancelled_during_wal_fsync_keeps_buffered_rows() {
     let dir = tempdir().unwrap();
@@ -4141,6 +4375,7 @@ async fn plaid_reload_under_older_read_ts_preserves_newer_published_batch() {
 
     // Batch 2 commits above `stale_read_ts`. Invalidate `entry.mv` and reload
     // the shared cache under `stale_read_ts` (the concurrent writer window).
+    e.set_memindex_capacity(0);
     e.execute(&make_insert(48, 48)).await.unwrap();
     e.invalidate_multivector_index_for_test(TABLE, "idx_plaid");
     let index_id = e
@@ -4166,6 +4401,11 @@ async fn plaid_reload_under_older_read_ts_preserves_newer_published_batch() {
             .iter()
             .flat_map(|c| c.row_ids.iter().copied())
             .collect();
+        assert_eq!(
+            covered,
+            (0..48).collect(),
+            "only the first batch was dumped"
+        );
         covered.extend(guard.tail.keys().copied());
         assert_eq!(
             covered.len(),
@@ -4243,4 +4483,220 @@ async fn rename_table_under_older_read_ts_keeps_secondary_index_for_newer_rows()
         vec![vec!["2".to_string()]],
         "secondary index on renamed table must include rows committed after caller's initial READ_TS"
     );
+}
+
+/// A row that wins the live top-N but is newer than the query snapshot must
+/// not consume a slot and hide the older visible full-text hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fulltext_topn_filters_newer_winner_before_truncating_old_snapshot() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE snap_ft (id INT, body VARCHAR);")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX snap_ft_body ON snap_ft (body) USING FULLTEXT;")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO snap_ft VALUES (1, 'needle');")
+        .await
+        .unwrap();
+    let old_ts = e.txn.current_ts();
+    e.execute("INSERT INTO snap_ft VALUES (2, 'needle needle needle needle needle');")
+        .await
+        .unwrap();
+    let query = "SELECT id FROM snap_ft SEARCH MATCH TEXT (body, 'needle', 1);";
+    let live = e
+        .execute(query)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| matches!(r, QueryResult::Rows { .. }))
+        .unwrap()
+        .rows_text();
+    assert_eq!(live, vec![vec!["2".to_string()]]);
+
+    let rows = crate::engine::state::with_read_ts_override_async(old_ts, async {
+        e.execute(query).await.unwrap()
+    })
+    .await
+    .into_iter()
+    .find(|r| matches!(r, QueryResult::Rows { .. }))
+    .unwrap()
+    .rows_text();
+    assert_eq!(rows, vec![vec!["1".to_string()]]);
+}
+
+/// BMP top-N is evaluated against the statement snapshot before its candidate
+/// list is truncated, so a newer exact match cannot replace an older hit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn bmp_topn_filters_newer_winner_before_truncating_old_snapshot() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE snap_bmp (id INT, v SPARSE(FLOAT,100));")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX snap_bmp_v ON snap_bmp (v) USING BMP;")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO snap_bmp VALUES (1, [1:1.0]);")
+        .await
+        .unwrap();
+    let old_ts = e.txn.current_ts();
+    e.execute("INSERT INTO snap_bmp VALUES (2, [1:100.0]);")
+        .await
+        .unwrap();
+    let query = "SELECT id FROM snap_bmp SEARCH MATCH SPARSE (v, [1:1.0], 'ip', 1);";
+    let live = e
+        .execute(query)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| matches!(r, QueryResult::Rows { .. }))
+        .unwrap()
+        .rows_text();
+    assert_eq!(live, vec![vec!["2".to_string()]]);
+
+    let rows = crate::engine::state::with_read_ts_override_async(old_ts, async {
+        e.execute(query).await.unwrap()
+    })
+    .await
+    .into_iter()
+    .find(|r| matches!(r, QueryResult::Rows { .. }))
+    .unwrap()
+    .rows_text();
+    assert_eq!(rows, vec![vec!["1".to_string()]]);
+}
+
+/// Tensor search must likewise apply visibility before top-N selection.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tensor_topn_filters_newer_winner_before_truncating_old_snapshot() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE snap_tensor (id INT, v TENSOR(FLOAT,2));")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO snap_tensor VALUES (1, [[0.5,0.0]]);")
+        .await
+        .unwrap();
+    let old_ts = e.txn.current_ts();
+    e.execute("INSERT INTO snap_tensor VALUES (2, [[1.0,0.0]]);")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX snap_tensor_v ON snap_tensor (v) USING PLAID WITH (n_centroids = 8);")
+        .await
+        .unwrap();
+    let query = "SELECT id FROM snap_tensor SEARCH MATCH TENSOR (v, [[1.0,0.0]], 'float', 'maxsim', 'topn=1;plaid_centroid_score_threshold=0;plaid_n_full_scores=2');";
+    let live = e
+        .execute(query)
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|r| matches!(r, QueryResult::Rows { .. }))
+        .unwrap()
+        .rows_text();
+    assert_eq!(live, vec![vec!["2".to_string()]]);
+
+    let rows = crate::engine::state::with_read_ts_override_async(old_ts, async {
+        e.execute(query).await.unwrap()
+    })
+    .await
+    .into_iter()
+    .find(|r| matches!(r, QueryResult::Rows { .. }))
+    .unwrap()
+    .rows_text();
+    assert_eq!(rows, vec![vec!["1".to_string()]]);
+}
+
+/// If `begin_import` is canceled after the allocator has reserved its initial
+/// segment but before the future consumes the reply, dropping that reply must
+/// release the empty segment claim.
+#[tokio::test(flavor = "current_thread")]
+async fn a_canceled_queued_copy_initial_claim_releases_its_segment() {
+    const TABLE: &str = "copy_claim_cancel";
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.install_engine_handle();
+    e.execute(&format!(
+        "CREATE TABLE {TABLE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+
+    // Hold the allocator's FIFO queue so the unpolled caller future can queue
+    // its claim. The marker later proves the claim job has replied before we
+    // drop the future that owns the oneshot receiver.
+    let allocator = e.allocator().expect("an allocator");
+    let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let started_in_job = Arc::clone(&started);
+    let (unblock, blocked) = std::sync::mpsc::channel::<()>();
+    allocator
+        .jobs
+        .send(Box::new(move |_| {
+            started_in_job.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = blocked.recv();
+        }))
+        .await
+        .unwrap();
+    wait_for(&e, "the allocator hold", |_| {
+        started.load(std::sync::atomic::Ordering::SeqCst)
+    })
+    .await;
+
+    // Poll exactly once: it queues the allocator job, then waits for its reply.
+    // Keep this future local and never poll it again after the allocator runs.
+    let mut begin = Box::pin(e.begin_import(TABLE));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(matches!(
+        std::future::Future::poll(begin.as_mut(), &mut cx),
+        std::task::Poll::Pending
+    ));
+
+    unblock.send(()).unwrap();
+    let (ran, marker) = tokio::sync::oneshot::channel::<()>();
+    allocator
+        .jobs
+        .send(Box::new(move |_| {
+            let _ = ran.send(());
+        }))
+        .await
+        .unwrap();
+    bounded("the allocator's FIFO queue", async {
+        marker.await.unwrap();
+    })
+    .await;
+
+    // The reply was sent, but `begin` has not consumed it; dropping the future
+    // drops the reply payload and its SegmentClaim guard.
+    drop(begin);
+    assert!(
+        e.segment_row_counts(TABLE).is_empty(),
+        "a canceled initial COPY claim left an empty segment: {:?}",
+        e.segment_row_counts(TABLE)
+    );
+
+    // The allocator counter may retain the canceled id, but subsequent writes
+    // must allocate fresh ids and publish their rows normally.
+    e.execute(&format!(
+        "INSERT INTO {TABLE} VALUES ('inserted', 'inserted row');"
+    ))
+    .await
+    .unwrap();
+    e.execute(&copy_sql(files.path(), TABLE, "copied"))
+        .await
+        .unwrap();
+    let (total, by_title, layout) = snapshot(&e, TABLE, &["inserted", "copied"]).await;
+    assert_eq!(total, ROWS + 1);
+    assert_eq!(by_title, vec![1, ROWS]);
+    assert!(layout.iter().all(|(_, rows)| *rows > 0), "{layout:?}");
 }

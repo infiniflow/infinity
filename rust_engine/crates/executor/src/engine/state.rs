@@ -5728,6 +5728,7 @@ impl Default for TableEntry {
             spann_mem: Default::default(),
             block_index: None,
             live_rows: None,
+            live_rows_epoch: 0,
             mirror_dirty: false,
             mirror_epoch: 0,
             mirror_rows: None,
@@ -6524,6 +6525,9 @@ pub(crate) struct TableEntry {
     /// Live row count, maintained incrementally so the per-batch mirror check
     /// does not rescan every key. `None` means "recompute on demand".
     pub(crate) live_rows: Option<usize>,
+    /// Changes whenever the cached live-row count is adjusted or invalidated.
+    /// A block scan may only seed the cache if no writer changed it mid-scan.
+    pub(crate) live_rows_epoch: u64,
     /// The block mirror is **behind** these rows: a commit appended or deleted
     /// something since the files were written.
     ///
@@ -8772,7 +8776,7 @@ impl Default for EngineOptions {
     }
 }
 
-pub(crate) type AllocJob = Box<dyn FnOnce(&Engine) + Send>;
+pub(crate) type AllocJob = Box<dyn FnOnce(&Arc<Engine>) + Send>;
 
 /// Depth of the row allocator's queue.
 ///
@@ -8878,8 +8882,8 @@ pub(crate) struct RebasedAppends {
 /// `main` too (`(segment, 0, sealed)`, segment not listed): the next `INSERT`
 /// opens a segment after it and the next `COPY` may take it, so the id is
 /// either reused once or left as a gap - never handed out twice.
-pub(crate) struct SegmentClaim<'a> {
-    pub(crate) engine: &'a Engine,
+pub(crate) struct SegmentClaim<E: std::borrow::Borrow<Engine>> {
+    pub(crate) engine: E,
     pub(crate) key: String,
     pub(crate) segment: u32,
     /// Set by the compaction's commit, under the table lock, when it records
@@ -8889,7 +8893,7 @@ pub(crate) struct SegmentClaim<'a> {
     pub(crate) committed: std::sync::atomic::AtomicBool,
 }
 
-impl SegmentClaim<'_> {
+impl<E: std::borrow::Borrow<Engine>> SegmentClaim<E> {
     /// Hands the segment to the commit; the caller holds the table lock.
     pub(crate) fn commit(&self) {
         self.committed
@@ -8897,14 +8901,14 @@ impl SegmentClaim<'_> {
     }
 }
 
-impl Drop for SegmentClaim<'_> {
+impl<E: std::borrow::Borrow<Engine>> Drop for SegmentClaim<E> {
     fn drop(&mut self) {
         if self.committed.load(std::sync::atomic::Ordering::Relaxed) {
             return;
         }
         // Never panic in a drop: a poisoned lock leaves the claim listed, and a
         // listed empty segment only costs an id.
-        let Ok(mut tables) = self.engine.tables.lock() else {
+        let Ok(mut tables) = self.engine.borrow().tables.lock() else {
             return;
         };
         if let Some(entry) = tables.get_mut(&self.key) {
