@@ -31,7 +31,7 @@ on:
   # The "create tags" trigger is specifically focused on the creation of new tags, while the "push tags" trigger is activated when tags are pushed, including both new tag creations and updates to existing tags.
   push:
     tags:
-      - 'v*.*.*'                  # normal release
+      - 'v*.*.*'                  # stable and prerelease tags
 
 permissions:
   contents: write
@@ -61,7 +61,7 @@ jobs:
         run: |
           if [[ ${GITHUB_EVENT_NAME} != 'schedule' ]]; then
             RELEASE_TAG=${GITHUB_REF#refs/tags/}
-            if [[ ${RELEASE_TAG} == v* ]]; then
+            if [[ ${RELEASE_TAG} =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
               PRERELEASE=false
             else
               PRERELEASE=true
@@ -83,7 +83,7 @@ jobs:
   # --clobber merges rather than replaces), so no arch waits for another.
   packages:
     needs: prepare
-    name: packages (${{ matrix.arch }}${{ matrix.target_cpu && format('-{0}', matrix.target_cpu) || '' }})
+    name: packages (${{ matrix.os }}-${{ matrix.arch }}${{ matrix.target_cpu && format('-{0}', matrix.target_cpu) || '' }})
     strategy:
       fail-fast: false
       matrix:
@@ -370,7 +370,7 @@ jobs:
 
   infinity-sdk:
     needs: [prepare, release]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.prepare.outputs.prerelease == 'false'
     runs-on: ubuntu-latest
     steps:
       - name: Check out code

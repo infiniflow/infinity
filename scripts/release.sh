@@ -86,13 +86,7 @@ if [[ ! "$RELEASE_TAG" =~ ^[a-zA-Z][a-zA-Z0-9._-]*$ ]]; then
     echo "Examples: v0.7.0, 0.7.0-dev1, test-0.7.0"
     exit 1
 fi
-if [[ "$RELEASE_TAG" =~ ^v ]]; then
-    PRERELEASE=false
-else
-    PRERELEASE=true
-fi
 GITHUB_SHA=$(git rev-parse HEAD)
-REMOTE_NAME=$(git remote -v | awk '/github\.com[/:]infiniflow\/infinity/ && $3 == "(fetch)" {print $1; exit}')
 RELEASE_DATETIME=$(date --rfc-3339=seconds)
 WORKSPACE="$(git rev-parse --show-toplevel)"
 RUST_DIR="$WORKSPACE/rust_engine"
@@ -119,7 +113,7 @@ die()     { echo -e "${C_RED}Error: $1${C_RESET}" >&2; exit 1; }
 
 function git_retag() {
     if [[ "$RELEASE_TAG" =~ ^v ]]; then
-        # For official releases (tags starting with 'v'), check if current commit has the tag
+        # Versioned releases must already have their tag on the current commit.
         CURRENT_TAGS=$(git tag --points-at HEAD)
         if echo "$CURRENT_TAGS" | grep -qx "$RELEASE_TAG"; then
             echo "Current commit already has tag $RELEASE_TAG, skipping retag."
@@ -135,9 +129,12 @@ function git_retag() {
             exit 1
         fi
     else
-        # For prereleases, allow retagging
-        git tag -f $RELEASE_TAG HEAD
-        git push -f $REMOTE_NAME $RELEASE_TAG:refs/tags/$RELEASE_TAG
+        # The nightly tag follows the current commit.
+        local remote_name
+        remote_name=$(git remote -v | awk '$2 ~ /github\.com(\/|:)infiniflow\/infinity(\.git)?$/ && $3 == "(fetch)" && !found { print $1; found = 1 }')
+        [[ -n "$remote_name" ]] || die "no Git remote for infiniflow/infinity"
+        git tag -f "$RELEASE_TAG" HEAD
+        git push -f "$remote_name" "$RELEASE_TAG:refs/tags/$RELEASE_TAG"
     fi
 }
 
@@ -176,6 +173,10 @@ function version_fields() {
 
 function set_versions() {
     version_fields
+    PRERELEASE=true
+    if [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+        PRERELEASE=false
+    fi
     if [[ -n "$RAW_SUFFIX" ]]; then
         # A version tag with a suffix sorts below its corresponding release.
         RELEASE_VERSION="${V_MAJOR}.${V_MINOR}.${V_PATCH}~${RAW_SUFFIX}"
@@ -327,14 +328,14 @@ function build_rust() {
     if [[ "$HOST_OS" == linux ]]; then
         linker="$(libstdcpp_static_linker || true)"
     fi
-    local -a envs=()
+    local -a build_env=(env)
     if [[ "$HOST_OS" == linux ]]; then
         # An inherited encoded value takes precedence over RUSTFLAGS.
-        envs+=(-u CARGO_ENCODED_RUSTFLAGS)
+        build_env+=(-u CARGO_ENCODED_RUSTFLAGS)
     fi
     if [[ -n "$linker" ]]; then
-        envs+=("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$linker")
-        envs+=("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$linker")
+        build_env+=("CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$linker")
+        build_env+=("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=$linker")
         ok "static libstdc++: no libstdc++.so.6 dependency"
     fi
     # Pin the instruction set here too, not only in the workflow: a manual run
@@ -343,26 +344,26 @@ function build_rust() {
     if [[ "$HOST_OS" == linux ]]; then
         case "$HOST_ARCH" in
             amd64)
-                envs+=("RUSTFLAGS=-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3")
+                build_env+=("RUSTFLAGS=-C link-arg=-fuse-ld=mold -C target-cpu=x86-64-v3")
                 # RocksDB's C side; `-mpclmul` because no x86-64-vN level defines
                 # `__PCLMUL__` and `crc32c.cc` needs it.
-                envs+=("CFLAGS_x86_64_unknown_linux_gnu=-march=x86-64-v3 -mpclmul")
-                envs+=("CXXFLAGS_x86_64_unknown_linux_gnu=-march=x86-64-v3 -mpclmul")
+                build_env+=("CFLAGS_x86_64_unknown_linux_gnu=-march=x86-64-v3 -mpclmul")
+                build_env+=("CXXFLAGS_x86_64_unknown_linux_gnu=-march=x86-64-v3 -mpclmul")
                 ;;
             arm64)
                 # Keep the C++ release's ARMv8-A baseline. Use RUSTFLAGS to
                 # replace the workspace's native CPU flag because RocksDB's
                 # build script reads the first target-cpu option.
-                envs+=("RUSTFLAGS=-C link-arg=-fuse-ld=mold -C target-cpu=generic")
-                envs+=("CFLAGS_aarch64_unknown_linux_gnu=-march=armv8-a")
-                envs+=("CXXFLAGS_aarch64_unknown_linux_gnu=-march=armv8-a")
+                build_env+=("RUSTFLAGS=-C link-arg=-fuse-ld=mold -C target-cpu=generic")
+                build_env+=("CFLAGS_aarch64_unknown_linux_gnu=-march=armv8-a")
+                build_env+=("CXXFLAGS_aarch64_unknown_linux_gnu=-march=armv8-a")
                 ;;
         esac
     fi
     # `RUSTC_WRAPPER` is cleared so a sccache binary that is not installed does
     # not fail the build; the release job installs the pinned toolchain itself.
     ( cd "$RUST_DIR" \
-        && env "${envs[@]}" RUSTC_WRAPPER="${RUSTC_WRAPPER:-}" \
+        && "${build_env[@]}" RUSTC_WRAPPER="${RUSTC_WRAPPER:-}" \
              cargo build --release -p cli -p embedded-ffi -p analyzer-ffi )
     local exe="$RUST_DIR/target/release/infinity"
     [[ -x "$exe" ]] || die "cargo produced no binary at $exe"
@@ -885,7 +886,7 @@ function publish_sdk() {
             UV_PUBLISH_TOKEN="$PYPI_API_TOKEN" uv publish "$sdk_dist"/*.whl "$sdk_dist"/*.tar.gz
         )
     else
-        echo "Skipping twine upload because $RELEASE_TAG is a prerelease."
+        echo "Skipping Python SDK publishing for prerelease $RELEASE_TAG."
     fi
 }
 
