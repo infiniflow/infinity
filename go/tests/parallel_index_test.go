@@ -48,9 +48,10 @@ import (
 func TestParallelFulltextIndexReadWrite(t *testing.T) {
 	window := window(t)
 	const (
-		tableName = "test_parallel_fulltext_rw"
-		indexName = "body_index"
-		readers   = 1
+		tableName   = "test_parallel_fulltext_rw"
+		indexName   = "body_index"
+		readers     = 1
+		seedImports = 4 // Four sealed segments let compaction run even after a short window.
 	)
 	// Four writers match the Python case; the knob is here because a lost batch
 	// is a rare interleaving, and chasing one needs a way to raise the rate
@@ -83,12 +84,15 @@ func TestParallelFulltextIndexReadWrite(t *testing.T) {
 		{Name: "body", DataType: "varchar"},
 	})
 	t.Cleanup(func() { requireDropTable(t, conn, tableName) })
-	_, err = table.ImportData(csvPath, &infinity.ImportOption{
+	importOptions := &infinity.ImportOption{
 		HasHeader:    false,
 		Delimiter:    '\t',
 		CopyFileType: infinity.CopyFileTypeCSV,
-	})
-	requireOK(t, err, "initial import")
+	}
+	for range seedImports {
+		_, err = table.ImportData(csvPath, importOptions)
+		requireOK(t, err, "seed a sealed segment")
+	}
 	_, err = table.CreateIndex(indexName,
 		infinity.NewIndexInfo("body", infinity.IndexTypeFullText, nil),
 		infinity.ConflictTypeError, "")
@@ -126,11 +130,7 @@ func TestParallelFulltextIndexReadWrite(t *testing.T) {
 					inserts.Add(int64(len(rows)))
 					continue
 				}
-				if _, err := tb.ImportData(csvPath, &infinity.ImportOption{
-					HasHeader:    false,
-					Delimiter:    '\t',
-					CopyFileType: infinity.CopyFileTypeCSV,
-				}); err != nil {
+				if _, err := tb.ImportData(csvPath, importOptions); err != nil {
 					return fmt.Errorf("writer %d import: %w", worker, err)
 				}
 				imports.Add(1)
@@ -158,10 +158,9 @@ func TestParallelFulltextIndexReadWrite(t *testing.T) {
 	t.Logf("%.0fs window: %d rows inserted, %d imports, %d queries",
 		window.Seconds(), inserts.Load(), imports.Load(), queries.Load())
 
-	// A concurrent window must not lose a row: the count is the baseline
-	// import plus everything the writers inserted. Every `ImportData` writes
-	// the whole file again, so that is one baseline per import.
-	want := base + imports.Load()*base + inserts.Load()
+	// Each import writes the whole fixture. Every successful write must be visible.
+	seedRows := seedImports * base
+	want := seedRows + imports.Load()*base + inserts.Load()
 	// A count taken while a block write or a checkpoint is in flight can come
 	// back short and settle a moment later; a batch that was lost never
 	// settles. Polling is what tells the two apart, and both readings go into
@@ -187,11 +186,24 @@ func TestParallelFulltextIndexReadWrite(t *testing.T) {
 			"want %d (%d baseline + %d imports x %d + %d inserted) - a count that does not settle "+
 			"means a batch was lost, not delayed, with %d writers over %v",
 			got, first, time.Since(began).Round(time.Millisecond),
-			want, base, imports.Load(), base, inserts.Load(), writers, window)
+			want, seedRows, imports.Load(), base, inserts.Load(), writers, window)
 	}
 
+	segmentCount := func() int {
+		segments, err := table.ShowSegments()
+		requireOK(t, err, "show full-text table segments")
+		result, ok := segments.(*infinity.QueryResult)
+		if !ok {
+			t.Fatalf("show segments returned %T, want *infinity.QueryResult", segments)
+		}
+		return len(requireRows(t, result, "id", "show full-text table segments"))
+	}
+	before := segmentCount()
 	_, err = table.Compact()
 	requireOK(t, err, "compact full-text table after the writers finish")
+	if after := segmentCount(); after >= before {
+		t.Fatalf("compaction left %d segments, want fewer than %d", after, before)
+	}
 	requireRowCount(t, table, want, "row count after compaction")
 
 	// The index still answers after compaction rewrites the rows.
