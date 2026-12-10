@@ -2408,6 +2408,71 @@ async fn select_snapshot_pins_retired_blocks_through_compaction_flush_cleanup() 
     drop(stops);
 }
 
+/// `INSERT ... SELECT` must keep its source snapshot alive while DELETE,
+/// compaction and cleanup retire the blocks the SELECT still needs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn insert_select_snapshot_pins_source_through_compaction_flush_cleanup() {
+    const SOURCE: &str = "claim_insert_select_snapshot";
+    let dir = tempdir().unwrap();
+    let files = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.execute(&format!(
+        "CREATE TABLE {SOURCE} (title VARCHAR, body VARCHAR);"
+    ))
+    .await
+    .unwrap();
+    for title in ["source0", "source1", "source2", "source3"] {
+        e.execute(&copy_sql(files.path(), SOURCE, title))
+            .await
+            .unwrap();
+    }
+    e.execute("CREATE TABLE insert_select_dst (value INT);")
+        .await
+        .unwrap();
+
+    // Park the statement at its source read, delete the matching source rows,
+    // then compact and clean up before the SELECT fetches those rows.
+    let stops = Stops::install(SOURCE, &["select_pinned"]);
+    let inserting = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move {
+            e.execute(&format!(
+                "INSERT INTO insert_select_dst SELECT 7 FROM {SOURCE} WHERE title = 'source0';"
+            ))
+            .await
+        })
+    };
+    stops.reached("select_pinned").await;
+    e.execute(&format!("DELETE FROM {SOURCE} WHERE title = 'source0';"))
+        .await
+        .unwrap();
+    e.compact_table(SOURCE).await.unwrap();
+    e.flush().await.unwrap();
+    e.cleanup().await.unwrap();
+    stops.release("select_pinned");
+    assert_eq!(
+        inserting.await.unwrap().unwrap(),
+        vec![QueryResult::Inserted { count: ROWS }]
+    );
+    assert_eq!(
+        count(&e, "SELECT COUNT(*) FROM insert_select_dst;").await,
+        ROWS
+    );
+    assert_eq!(
+        count(
+            &e,
+            &format!("SELECT COUNT(*) FROM {SOURCE} WHERE title = 'source0';")
+        )
+        .await,
+        0
+    );
+    drop(stops);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn drop_create_waits_for_compaction_owner_of_old_table() {
     const TABLE: &str = "claim_drop_create_owner";

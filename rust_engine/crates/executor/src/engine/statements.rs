@@ -3671,7 +3671,16 @@ impl Engine {
     pub(crate) fn run_select<'a>(&'a self, stmt: &'a Statement) -> SelectFuture<'a> {
         // `WITH` makes this mutually recursive with `run_select_with_ctes`, so
         // the future is boxed rather than named.
-        Box::pin(async move { self.run_select_with_ctes(stmt, &HashMap::new()).await })
+        Box::pin(async move {
+            #[cfg(test)]
+            if let Statement::Select {
+                from: Some(table), ..
+            } = stmt
+            {
+                crate::engine::statements::park_compaction(table, "select_pinned").await?;
+            }
+            self.run_select_with_ctes(stmt, &HashMap::new()).await
+        })
     }
 
     /// [`Self::run_select`] with the CTEs bound by an enclosing `WITH` clause.

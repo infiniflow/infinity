@@ -1211,7 +1211,11 @@ impl Engine {
         // A task-local scope, not a guard: the statement is resumed on whichever
         // runtime worker is free, so a thread-local set here would not be the
         // value the rest of the statement reads.
-        let snapshot = matches!(stmt, Statement::Select { .. }).then(|| self.txn.pin_read());
+        let snapshot = matches!(
+            stmt,
+            Statement::Select { .. } | Statement::InsertSelect { .. }
+        )
+        .then(|| self.txn.pin_read());
         let read_ts = snapshot
             .as_ref()
             .map_or_else(|| self.txn.current_ts() + 1, |s| s.ts);
@@ -3142,13 +3146,6 @@ impl Engine {
 
     /// `Statement::Select`; split out of `execute_stmt_inner`.
     async fn stmt_select(&self, stmt: &Statement) -> Result<QueryResult> {
-        #[cfg(test)]
-        if let Statement::Select {
-            from: Some(table), ..
-        } = stmt
-        {
-            crate::engine::statements::park_compaction(table, "select_pinned").await?;
-        }
         // The rows stay `Value`s: rendering every cell to text here only
         // for the protocol layer to parse it back was ~40% of a scan's
         // server time (`docs/SELECT_CHAIN.md`).
