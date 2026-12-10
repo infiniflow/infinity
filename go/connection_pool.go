@@ -305,8 +305,14 @@ func (p *ConnectionPool) Put(conn *InfinityConnection) error {
 
 	// Check if connection is still valid
 	if !conn.IsConnected() {
-		p.releaseLocked(pooledConn)
+		detached := p.releaseLocked(pooledConn)
 		p.mu.Unlock()
+		if detached != nil {
+			detached.Disconnect()
+			p.mu.Lock()
+			p.releaseSlot()
+			p.mu.Unlock()
+		}
 		return NewInfinityException(int(ErrorCodeClientClose), "Connection is dead, removed from pool")
 	}
 
