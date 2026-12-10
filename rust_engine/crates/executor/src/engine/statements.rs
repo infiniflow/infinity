@@ -13997,6 +13997,7 @@ impl Engine {
             for (key, interval) in [
                 ("checkpoint_interval", checkpoint_interval),
                 ("cleanup_interval", cleanup_interval),
+                ("compact_interval", compact_interval),
                 ("optimize_interval", optimize_interval),
             ] {
                 if interval.subsec_nanos() == 0 {

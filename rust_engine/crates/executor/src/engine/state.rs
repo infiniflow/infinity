@@ -1130,9 +1130,9 @@ pub(crate) fn invalid_config_value(key: &str, value: &str) -> Option<String> {
         },
         "CHECKPOINT_INTERVAL" | "CLEANUP_INTERVAL" | "COMPACT_INTERVAL" | "OPTIMIZE_INTERVAL" => {
             match value.parse::<u64>() {
-                Ok(_) => None,
-                Err(_) => Some(format!(
-                    "invalid value '{value}' for {} (expected a non-negative integer)",
+                Ok(seconds) if i64::try_from(seconds).is_ok() => None,
+                _ => Some(format!(
+                    "invalid value '{value}' for {} (expected non-negative seconds within BIGINT range)",
                     key.to_ascii_uppercase()
                 )),
             }

@@ -925,10 +925,9 @@ pub(crate) fn config_is_numeric(name: &str) -> bool {
 }
 
 fn config_value_json(name: &str, value: &str) -> String {
-    if config_is_numeric(name) {
-        value.trim().to_string()
-    } else {
-        format!("\"{}\"", json_escape(value))
+    match (config_is_numeric(name), value.trim().parse::<u64>()) {
+        (true, Ok(number)) => number.to_string(),
+        _ => format!("\"{}\"", json_escape(value)),
     }
 }
 
@@ -4369,6 +4368,15 @@ mod tests {
         let (s, b) = (route(&engine, &peer, "GET", "/configs/log_level", "")).await;
         assert_eq!(s, 200, "{b}");
         assert_eq!(b, "{\"log_level\":\"info\",\"error_code\":0}");
+
+        for (value, status) in [("+1", 200), ("9223372036854775808", 500)] {
+            let body = format!(r#"{{"compact_interval":"{value}"}}"#);
+            let (s, b) = route(&engine, &peer, "POST", "/configs", &body).await;
+            assert_eq!(s, status, "{b}");
+            let (s, b) = route(&engine, &peer, "GET", "/configs/compact_interval", "").await;
+            assert_eq!(s, 200, "{b}");
+            assert_eq!(b, "{\"compact_interval\":1,\"error_code\":0}");
+        }
 
         let (s, b) = (route(
             &engine,
