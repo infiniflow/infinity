@@ -901,7 +901,7 @@ fn not_supported(route: &str, needs: &str) -> (u16, String) {
 /// query front end may also be used on a bare engine (`cargo test`, the
 /// embedded FFI), where no file was read. It is the executor's own list rather
 /// than a copy here, so a knob cannot be queryable in one front end only.
-const CONFIG_KEYS: [&str; 6] = executor::QUERYABLE_CONFIG_KEYS;
+const CONFIG_KEYS: &[&str] = &executor::QUERYABLE_CONFIG_KEYS;
 
 /// `ShowConfigsHandler`: `{"<config>": "<value>", …, "error_code": 0}`.
 /// The reference's `IntegerOption`s are rendered as JSON numbers (the SDK
@@ -911,6 +911,7 @@ pub(crate) fn config_is_numeric(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "cleanup_interval"
             | "checkpoint_interval"
+            | "compact_interval"
             | "optimize_interval"
             | "cache_result_capacity"
             | "mem_index_capacity"
@@ -933,7 +934,7 @@ fn config_value_json(name: &str, value: &str) -> String {
 
 fn configs_json(engine: &Engine) -> String {
     let mut pairs: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    for key in CONFIG_KEYS {
+    for &key in CONFIG_KEYS {
         if let Some(v) = engine.config_get(key) {
             pairs.insert(key.to_string(), v);
         }

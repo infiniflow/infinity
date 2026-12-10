@@ -740,6 +740,7 @@ impl Config {
                     "cache_result_capacity" => self.cache_result_capacity.to_string(),
                     "checkpoint_interval" => self.checkpoint_interval.to_string(),
                     "cleanup_interval" => self.cleanup_interval.to_string(),
+                    "compact_interval" => self.compact_interval.to_string(),
                     "log_level" => self.log_level.as_str().to_string(),
                     "optimize_interval" => self.optimize_index_interval().to_string(),
                     "result_cache" => self.result_cache.clone(),

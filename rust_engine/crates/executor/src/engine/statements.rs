@@ -9339,6 +9339,7 @@ impl Engine {
             "cache_result_capacity" => "10000",
             "checkpoint_interval" => "10",
             "cleanup_interval" => "60",
+            "compact_interval" => "10",
             "log_level" => "info",
             "optimize_interval" => "30",
             "result_cache" => "off",
