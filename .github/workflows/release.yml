@@ -23,8 +23,6 @@ name: release
 # `-latest` would silently raise that floor when GitHub moves it.
 
 on:
-  schedule:
-    - cron: '0 13 * * *'  # This schedule runs every 13:00:00Z(21:00:00+08:00)
   # https://github.com/orgs/community/discussions/26286?utm_source=chatgpt.com#discussioncomment-3251208
   # "The create event does not support branch filter and tag filter."
   # The "create tags" trigger is specifically focused on the creation of new tags, while the "push tags" trigger is activated when tags are pushed, including both new tag creations and updates to existing tags.
@@ -58,19 +56,13 @@ jobs:
       - name: Prepare release info
         id: prepare
         run: |
-          if [[ ${GITHUB_EVENT_NAME} != 'schedule' ]]; then
-            RELEASE_TAG=${GITHUB_REF#refs/tags/}
-            if [[ ${RELEASE_TAG} =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-              PRERELEASE=false
-            else
-              PRERELEASE=true
-            fi
-            echo "Workflow triggered by push tag: ${RELEASE_TAG}"
+          RELEASE_TAG=${GITHUB_REF#refs/tags/}
+          if [[ ${RELEASE_TAG} =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            PRERELEASE=false
           else
-            RELEASE_TAG=nightly
             PRERELEASE=true
-            echo "Workflow triggered by schedule"
           fi
+          echo "Workflow triggered by push tag: ${RELEASE_TAG}"
           echo "release_tag=${RELEASE_TAG}" >> ${GITHUB_OUTPUT}
           echo "prerelease=${PRERELEASE}" >> ${GITHUB_OUTPUT}
 
@@ -324,7 +316,7 @@ jobs:
             printf 'Release %s created from %s at %s\n\n' \
               "${RELEASE_TAG}" "${GITHUB_SHA}" "${RELEASE_DATETIME}"
             cat <<'BODY'
-          Each architecture ships one package set. Tagged builds use the tag's version. Scheduled builds use the next patch version with the `~dev.<date>` suffix.
+          Each architecture ships one package set using the version from the release tag.
 
           | Package | Contents |
           |---|---|
@@ -350,23 +342,6 @@ jobs:
           body_path: release_body.md
           files: |
             dist/*
-
-  tag:
-    needs: [prepare, release]
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check out code
-        uses: actions/checkout@v6
-        with:
-          fetch-tags: true
-
-      - name: Create mutable tag
-        env:
-          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
-        run: |
-          git tag -f ${RELEASE_TAG} ${GITHUB_SHA}
-          git push -f origin ${RELEASE_TAG}:refs/tags/${RELEASE_TAG}
 
   infinity-sdk:
     needs: [prepare, release]
