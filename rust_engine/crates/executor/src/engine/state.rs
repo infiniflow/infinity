@@ -5858,25 +5858,9 @@ impl TableEntry {
     }
 
     /// Drops the buffered rows `keep` rejects.
-    pub(crate) fn retain_buffered(&mut self, mut keep: impl FnMut(&(usize, Vec<Value>)) -> bool) {
-        // The predicate is stated over rows, which the columnar buffer builds
-        // on demand: a table's buffer is small enough (checkpoint-bounded) for
-        // that to be cheaper than a second row-ordered copy.
-        // The predicate only decides *whether* a row stays, so the order the
-        // row is materialised in does not matter: the buffer's own is enough.
-        let order: Vec<u64> = self.pending_rows.all_ids();
-        let mut keeps_ids: Vec<usize> = Vec::new();
-        for k in 0..self.pending_rows.len() {
-            let seq = self.pending_rows.row_id(k);
-            if let Some(row) = self.pending_rows.row_or_null(k, &order) {
-                if keep(&(seq, row)) {
-                    keeps_ids.push(seq);
-                }
-            }
-        }
-        let wanted: std::collections::HashSet<usize> = keeps_ids.into_iter().collect();
+    pub(crate) fn retain_buffered(&mut self, keep: impl FnMut(usize) -> bool) {
         let before = self.pending_rows.bytes();
-        self.pending_rows.retain(|seq| wanted.contains(&seq));
+        self.pending_rows.retain(keep);
         self.pending_bytes = self
             .pending_bytes
             .saturating_sub(before.saturating_sub(self.pending_rows.bytes()));
@@ -6513,6 +6497,7 @@ impl PendingRows {
     }
 
     /// Every column id this buffer holds, ascending.
+    #[cfg(test)]
     pub(crate) fn all_ids(&self) -> Vec<u64> {
         self.columns.keys().copied().collect()
     }

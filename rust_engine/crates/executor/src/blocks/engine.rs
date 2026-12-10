@@ -1720,7 +1720,7 @@ impl Engine {
         // stays buffered for the next checkpoint. Clearing by the *input* set
         // would drop a row whose window was short; clearing the whole buffer
         // would drop the rows a concurrent commit added meanwhile.
-        entry.retain_buffered(|(seq, _)| !written_ids.contains(seq));
+        entry.retain_buffered(|seq| !written_ids.contains(&seq));
         // This write covered every row at or before its bound, so a column
         // retired at or before that bound will never be needed again: every
         // later checkpoint has a bound at least as large (`bound_ts` is

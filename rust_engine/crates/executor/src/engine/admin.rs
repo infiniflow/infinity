@@ -929,7 +929,7 @@ impl Engine {
                     let tkey = self.table_key(table);
                     let mut tables = self.tables.lock().unwrap();
                     if let Some(entry) = tables.get_mut(&tkey) {
-                        entry.retain_buffered(|(seq, _)| !sources.contains(&((*seq >> 32) as u32)));
+                        entry.retain_buffered(|seq| !sources.contains(&((seq >> 32) as u32)));
                     }
                 }
                 let merged: Vec<(usize, Vec<u8>)> = rows

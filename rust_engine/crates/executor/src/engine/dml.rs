@@ -3248,7 +3248,7 @@ impl Engine {
         let Some(entry) = tables.get_mut(&key) else {
             return;
         };
-        entry.retain_buffered(|(seq, _)| !drop.contains(seq));
+        entry.retain_buffered(|seq| !drop.contains(&seq));
         entry.pending_bytes = entry.pending_rows.bytes();
     }
 
