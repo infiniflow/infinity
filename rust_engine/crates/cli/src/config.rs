@@ -740,6 +740,7 @@ impl Config {
                     "cache_result_capacity" => self.cache_result_capacity.to_string(),
                     "checkpoint_interval" => self.checkpoint_interval.to_string(),
                     "cleanup_interval" => self.cleanup_interval.to_string(),
+                    "compact_interval" => self.compact_interval.to_string(),
                     "log_level" => self.log_level.as_str().to_string(),
                     "optimize_interval" => self.optimize_index_interval().to_string(),
                     "result_cache" => self.result_cache.clone(),
@@ -957,6 +958,7 @@ fn parse_time_info(text: &str) -> Result<u64, ConfigError> {
     let number: u64 = number.parse().map_err(|_| ConfigError::InvalidTimeInfo)?;
     number
         .checked_mul(factor)
+        .filter(|&seconds| i64::try_from(seconds).is_ok())
         .ok_or(ConfigError::InvalidTimeInfo)
 }
 
@@ -1075,6 +1077,12 @@ mod tests {
         assert!(parse_time_info("s").is_err());
         assert!(parse_time_info("abc").is_err());
         assert!(parse_time_info("1.5m").is_err());
+        assert_eq!(
+            parse_time_info("9223372036854775807s").unwrap(),
+            i64::MAX as u64
+        );
+        assert!(parse_time_info("9223372036854775808s").is_err());
+        assert!(parse_time_info("153722867280912931m").is_err());
 
         let mut config = Config::default();
         config

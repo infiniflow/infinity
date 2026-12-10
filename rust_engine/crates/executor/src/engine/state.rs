@@ -1097,10 +1097,11 @@ pub(crate) fn render_column_default(def: Option<&String>, type_text: &str) -> St
 /// CLI's `Config::config_values` both derive from it, so a knob cannot be
 /// settable in one place and invisible in the other. The order is the
 /// reference's alphabetical one, which is also what `BTreeMap` renders.
-pub const QUERYABLE_CONFIG_KEYS: [&str; 6] = [
+pub const QUERYABLE_CONFIG_KEYS: [&str; 7] = [
     "cache_result_capacity",
     "checkpoint_interval",
     "cleanup_interval",
+    "compact_interval",
     "log_level",
     "result_cache",
     "wal_flush",
@@ -1127,11 +1128,11 @@ pub(crate) fn invalid_config_value(key: &str, value: &str) -> Option<String> {
                 "invalid value '{value}' for cache_result_capacity (expected a positive integer)"
             )),
         },
-        "CHECKPOINT_INTERVAL" | "CLEANUP_INTERVAL" | "OPTIMIZE_INTERVAL" => {
+        "CHECKPOINT_INTERVAL" | "CLEANUP_INTERVAL" | "COMPACT_INTERVAL" | "OPTIMIZE_INTERVAL" => {
             match value.parse::<u64>() {
-                Ok(_) => None,
-                Err(_) => Some(format!(
-                    "invalid value '{value}' for {} (expected a non-negative integer)",
+                Ok(seconds) if i64::try_from(seconds).is_ok() => None,
+                _ => Some(format!(
+                    "invalid value '{value}' for {} (expected non-negative seconds within BIGINT range)",
                     key.to_ascii_uppercase()
                 )),
             }

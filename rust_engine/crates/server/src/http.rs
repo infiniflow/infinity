@@ -901,7 +901,7 @@ fn not_supported(route: &str, needs: &str) -> (u16, String) {
 /// query front end may also be used on a bare engine (`cargo test`, the
 /// embedded FFI), where no file was read. It is the executor's own list rather
 /// than a copy here, so a knob cannot be queryable in one front end only.
-const CONFIG_KEYS: [&str; 6] = executor::QUERYABLE_CONFIG_KEYS;
+const CONFIG_KEYS: &[&str] = &executor::QUERYABLE_CONFIG_KEYS;
 
 /// `ShowConfigsHandler`: `{"<config>": "<value>", …, "error_code": 0}`.
 /// The reference's `IntegerOption`s are rendered as JSON numbers (the SDK
@@ -911,6 +911,7 @@ pub(crate) fn config_is_numeric(name: &str) -> bool {
         name.to_ascii_lowercase().as_str(),
         "cleanup_interval"
             | "checkpoint_interval"
+            | "compact_interval"
             | "optimize_interval"
             | "cache_result_capacity"
             | "mem_index_capacity"
@@ -924,16 +925,15 @@ pub(crate) fn config_is_numeric(name: &str) -> bool {
 }
 
 fn config_value_json(name: &str, value: &str) -> String {
-    if config_is_numeric(name) {
-        value.trim().to_string()
-    } else {
-        format!("\"{}\"", json_escape(value))
+    match (config_is_numeric(name), value.trim().parse::<u64>()) {
+        (true, Ok(number)) => number.to_string(),
+        _ => format!("\"{}\"", json_escape(value)),
     }
 }
 
 fn configs_json(engine: &Engine) -> String {
     let mut pairs: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
-    for key in CONFIG_KEYS {
+    for &key in CONFIG_KEYS {
         if let Some(v) = engine.config_get(key) {
             pairs.insert(key.to_string(), v);
         }
@@ -4368,6 +4368,15 @@ mod tests {
         let (s, b) = (route(&engine, &peer, "GET", "/configs/log_level", "")).await;
         assert_eq!(s, 200, "{b}");
         assert_eq!(b, "{\"log_level\":\"info\",\"error_code\":0}");
+
+        for (value, status) in [("+1", 200), ("9223372036854775808", 500)] {
+            let body = format!(r#"{{"compact_interval":"{value}"}}"#);
+            let (s, b) = route(&engine, &peer, "POST", "/configs", &body).await;
+            assert_eq!(s, status, "{b}");
+            let (s, b) = route(&engine, &peer, "GET", "/configs/compact_interval", "").await;
+            assert_eq!(s, 200, "{b}");
+            assert_eq!(b, "{\"compact_interval\":1,\"error_code\":0}");
+        }
 
         let (s, b) = (route(
             &engine,

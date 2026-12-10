@@ -9339,6 +9339,7 @@ impl Engine {
             "cache_result_capacity" => "10000",
             "checkpoint_interval" => "10",
             "cleanup_interval" => "60",
+            "compact_interval" => "10",
             "log_level" => "info",
             "optimize_interval" => "30",
             "result_cache" => "off",
@@ -13996,6 +13997,7 @@ impl Engine {
             for (key, interval) in [
                 ("checkpoint_interval", checkpoint_interval),
                 ("cleanup_interval", cleanup_interval),
+                ("compact_interval", compact_interval),
                 ("optimize_interval", optimize_interval),
             ] {
                 if interval.subsec_nanos() == 0 {

@@ -208,6 +208,11 @@ func TestIsNullIsNotNull(t *testing.T) {
 		{"name IS NOT NULL", 2},
 		{"score IS NULL", 2},
 		{"score IS NOT NULL", 1},
+		{"score + 1 IS NULL", 2},
+		{"score + 1 IS NOT NULL", 1},
+		{"CAST(score AS INT) IS NULL", 2},
+		{"CAST(score AS INT) IN (99, 100)", 1},
+		{"CAST(name AS VARCHAR) LIKE 'A%'", 1},
 	}
 	for _, c := range cases {
 		got := columnOf(t, table, "id", c.filter, "id")

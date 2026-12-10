@@ -542,10 +542,12 @@ fn as_show_config(arm: ArmResponse) -> Result<vg::ShowConfigResponse, ServerErro
             config_value: value.map(|v| {
                 // The reference's `IntegerOption`s answer with `int_value`;
                 // everything else carries a string.
-                if crate::http::config_is_numeric(&name) {
-                    vg::ConfigValue::IntValue(v.parse().unwrap_or(0))
-                } else {
-                    vg::ConfigValue::StringValue(v.into())
+                match (
+                    crate::http::config_is_numeric(&name),
+                    v.trim().parse::<i64>(),
+                ) {
+                    (true, Ok(number)) => vg::ConfigValue::IntValue(number),
+                    _ => vg::ConfigValue::StringValue(v.into()),
                 }
             }),
             config_name: Some(name.into()),

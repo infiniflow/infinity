@@ -122,6 +122,7 @@ const TICK: std::time::Duration = std::time::Duration::from_secs(1);
 /// reported the 120 s it could not parse.
 pub(crate) fn interval_secs(value: &str) -> Option<u64> {
     let value = value.trim();
+    let value = value.strip_prefix('+').unwrap_or(value);
     let (digits, unit) = match value.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
         Some((at, _)) => value.split_at(at),
         None => (value, ""),
@@ -390,6 +391,7 @@ mod tests {
     fn config_intervals_are_read_in_both_spellings() {
         assert_eq!(interval_secs("120s"), Some(120));
         assert_eq!(interval_secs("120"), Some(120));
+        assert_eq!(interval_secs("+120"), Some(120));
         assert_eq!(interval_secs("2m"), Some(120));
         assert_eq!(interval_secs("1h"), Some(3600));
         assert_eq!(interval_secs(" 30 "), Some(30));
