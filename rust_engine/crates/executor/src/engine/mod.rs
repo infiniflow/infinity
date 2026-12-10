@@ -64,6 +64,12 @@ pub(crate) mod dml;
 mod float_secondary_ut;
 #[cfg(test)]
 mod fulltext_big_ut;
+
+#[cfg(test)]
+mod bad_tail_ut;
+#[cfg(test)]
+mod index_gap_ut;
+
 #[cfg(test)]
 mod integer_key_order_ut;
 pub(crate) mod statements;
@@ -71,6 +77,8 @@ pub(crate) mod statements;
 mod tests_ut;
 #[cfg(test)]
 mod varchar_readback_ut;
+#[cfg(test)]
+mod vector_gap_ut;
 
 pub(crate) mod export;
 pub(crate) mod import;

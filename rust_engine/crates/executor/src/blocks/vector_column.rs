@@ -298,6 +298,10 @@ impl Engine {
         let sealed = ids.len();
         let mut buffered: Vec<Vec<f32>> = Vec::new();
         if rows != Rows::Sealed && buffered_rows > 0 {
+            // A row a replay delivered typed is read as f32 from the buffer's
+            // side map, so an index build over a recovered table never renders
+            // a vector to text.
+            let typed = self.pending_vectors_of(&table, column);
             for (seq, values) in self.pending_rows_of(&table) {
                 let seq = seq as u64;
                 if segments.is_some_and(|set| !set.contains(&((seq >> 32) as u32))) {
@@ -310,17 +314,28 @@ impl Engine {
                 // block body of a NULL slot is zeroed), so it is one here too -
                 // a row that dropped out of the build would leave the chunk's
                 // row count short and rebuild forever.
-                let vector = match values.get(column) {
-                    Some(Value::Null) | None => vec![0.0; dim],
-                    Some(Value::Str(text)) => {
-                        let parsed = crate::parse_vec_f32(text);
-                        if parsed.len() != dim {
+                let vector = match typed.get(&(seq as usize)) {
+                    // Typed: the side map holds the payload, and `values` has
+                    // only the placeholder.
+                    Some(vector) => {
+                        if vector.len() != dim {
                             return None;
                         }
-                        parsed
+                        vector.clone()
                     }
-                    // An embedding column only ever reaches the buffer as text.
-                    Some(_) => return None,
+                    None => match values.get(column) {
+                        Some(Value::Null) | None => vec![0.0; dim],
+                        Some(Value::Str(text)) => {
+                            let parsed = crate::parse_vec_f32(text);
+                            if parsed.len() != dim {
+                                return None;
+                            }
+                            parsed
+                        }
+                        // An embedding column only ever reaches the buffer as
+                        // text or through the typed side map.
+                        Some(_) => return None,
+                    },
                 };
                 seen.insert(seq);
                 ids.push(seq);

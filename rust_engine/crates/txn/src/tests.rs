@@ -263,7 +263,14 @@ async fn append_is_a_typed_command_and_replays_the_same_rows() {
         .await
         .unwrap();
     assert!(deletes.is_empty());
-    let rows: Vec<(u64, String)> = appends.iter().flat_map(|a| a.rows.clone()).collect();
+    let rows: Vec<(u64, String)> = appends
+        .iter()
+        .flat_map(|a| match &a.rows {
+            // The frame this engine writes carries the stored text itself.
+            ReplayedRows::Text(rows) => rows.clone(),
+            ReplayedRows::Typed { .. } => Vec::new(),
+        })
+        .collect();
     assert_eq!(rows.len(), expected.len());
     for ((seq, text), (key, value)) in rows.iter().zip(expected.iter()) {
         assert_eq!(&row("default_db.t", *seq), key);

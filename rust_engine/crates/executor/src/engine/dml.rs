@@ -2902,7 +2902,8 @@ impl Engine {
                     continue;
                 }
                 // Phase 2, one lock acquisition for the run.
-                let capacity = self.memindex_capacity();
+                let capacity = Self::early_seal_rows(column.as_str())
+                    .unwrap_or_else(|| self.memindex_capacity());
                 let mut index = shared.write().await;
                 if index.unsealed_segment().is_some_and(|held| held != segment) {
                     // Crossed into the next `ROW_ID` segment: seal the old
@@ -2934,6 +2935,13 @@ impl Engine {
                 // ticket's `Drop` would re-enter the lock.)
                 index.finish_publish(first_row);
                 let seal = index.should_seal(capacity);
+                if crate::engine::ft_trace_enabled("FT seal-check") {
+                    common::log_info!(
+                        "[FT] seal-check source=insert_capacity table={table} idx={index_id} prepared={} total_docs={} capacity={capacity} seal={seal}",
+                        prepared.len(),
+                        index.total_docs()
+                    );
+                }
                 drop(index);
                 // The chunk above may already have been sealed inside the
                 // index, but the rows are unsealed from this loop's point of
@@ -2963,7 +2971,7 @@ impl Engine {
                     // deadlock and was not. A skipped seal is harmless: the
                     // tail stays in memory, readers merge it, and the next
                     // write or checkpoint seals the same rows.
-                    if let Some(_serial) = Self::try_text_dir_gate(&shared).await {
+                    if let Some(serial) = Self::try_text_dir_gate(&shared).await {
                         crate::engine::state::seal_text_index_gated(&shared).await;
                         // Only this index's own chunks. The recorder is reached
                         // under this index's gate, but a column-wide record
@@ -2971,8 +2979,11 @@ impl Engine {
                         // that catalog write would then run under the wrong
                         // gate, and the sibling could release its gate and be
                         // rebuilt from a catalog missing a finished chunk.
-                        self.record_sealed_text_chunks_of_at(table, index_id, None)
+                        let wrote = self
+                            .record_sealed_text_chunks_of_at(table, index_id, None)
                             .await;
+                        drop(serial);
+                        self.flush_published_text_chunks(wrote).await;
                     }
                 }
                 drop(ticket);
@@ -3611,6 +3622,35 @@ impl Engine {
     /// Sets `[storage] mem_index_capacity` (rows). The reference dumps an
     /// in-memory index as soon as it holds this many rows; `0` disables the
     /// row trigger.
+    /// A per-column seal threshold for the earlier-sealing experiment
+    /// (`INF_FT_EARLY_SEAL_COLUMNS=content` + `INF_FT_EARLY_SEAL_ROWS=128`).
+    /// Every other column keeps `[storage] mem_index_capacity`, so the
+    /// experiment moves exactly one column's chunk boundaries.
+    fn early_seal_rows(column: &str) -> Option<usize> {
+        use std::sync::OnceLock;
+        static CFG: OnceLock<Option<(Vec<String>, usize)>> = OnceLock::new();
+        let cfg = CFG.get_or_init(|| {
+            let rows = std::env::var("INF_FT_EARLY_SEAL_ROWS")
+                .ok()?
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n > 0)?;
+            let cols: Vec<String> = std::env::var("INF_FT_EARLY_SEAL_COLUMNS")
+                .ok()?
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            if cols.is_empty() {
+                return None;
+            }
+            Some((cols, rows))
+        });
+        cfg.as_ref()
+            .filter(|(cols, _)| cols.iter().any(|c| c == column))
+            .map(|(_, rows)| *rows)
+    }
+
     pub fn set_memindex_capacity(&self, rows: usize) {
         self.context
             .memindex_capacity

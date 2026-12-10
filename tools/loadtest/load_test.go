@@ -282,6 +282,18 @@ type Run struct {
 	phaseTable           int
 	phaseDumpIndexOffset int
 	mixedRemaining       time.Duration
+	// The query phase's resume state: which spec indexes have completed, and
+	// how many generations it has taken so far.
+	//
+	// A **set**, not a watermark. Several Thrift clients run the pool, so query
+	// 12 can succeed while 11 is still in flight; a watermark pushed to 13
+	// would skip 11 after a restart and the phase would report 200/200 having
+	// never run it. The set is initialized when a query phase is entered and
+	// kept across the retries of that phase; the next query kind gets a fresh
+	// one.
+	queryDone []bool
+	queryKind string
+	queryGens int
 }
 
 func (r *Run) trackCreated(name string) {
@@ -770,7 +782,14 @@ func (r *Run) ingestTable(eng *loadClient, tbl *infinity.Table, idx, batchSize i
 		if err != nil {
 			return fmt.Errorf("embed table %s: %w", r.alloc.Names[idx], err)
 		}
-		if err := ingestWithBackpressure(eng, tbl, rowBatch, vectors, r.alloc.Names[idx]); err != nil {
+		if r.soak != nil {
+			r.soak.noteInflight(1)
+		}
+		err = ingestWithBackpressure(eng, tbl, rowBatch, vectors, r.alloc.Names[idx])
+		if r.soak != nil {
+			r.soak.noteInflight(-1)
+		}
+		if err != nil {
 			if r.interrupted(err) {
 				// The server may have committed this batch before losing the reply.
 				r.ingestProgress[idx] += len(rowBatch)
@@ -779,6 +798,7 @@ func (r *Run) ingestTable(eng *loadClient, tbl *infinity.Table, idx, batchSize i
 		}
 		if r.soak != nil {
 			r.ingestProgress[idx] += len(rowBatch)
+			r.soak.noteBatch(idx, len(rowBatch))
 		}
 		inserted.Add(int64(len(rowBatch)))
 		rowBatch = rowBatch[:0]
@@ -933,19 +953,42 @@ func (r *Run) phaseQueries(kind string, specs []QuerySpec) {
 		// Resolve a real id per table so the point lookup is not a miss.
 		specs = r.pointSpecs(specs)
 	}
+	// One set of completed indexes for the whole phase, kept across the retries
+	// a SIGKILL causes and replaced only when the phase itself changes. A later
+	// kind therefore starts from zero instead of inheriting the previous kind's
+	// indexes. Kill9-only: a plain load test runs every query once and keeps
+	// the original per-phase reporting.
+	if r.soak != nil && (r.queryDone == nil || len(r.queryDone) != len(specs) || r.queryKind != kind) {
+		r.queryDone = make([]bool, len(specs))
+		r.queryKind = kind
+		r.queryGens = 0
+	}
+	r.queryGens++
 	ctx := context.Background()
 	start := time.Now()
 	timings := r.runQueries(ctx, specs)
 	dur := time.Since(start)
+	// Publish the completed-set size for the supervisor's no-progress check,
+	// including on the interrupted path below.
+	if r.soak != nil {
+		r.soak.setQueryUnique("query "+kind, r.doneCount())
+	}
 
 	errs := 0
 	rows := 0
 	lats := make([]time.Duration, 0, len(timings))
+	var interruptedErr error
 	for _, tm := range timings {
 		if tm.Err != nil {
 			if r.interrupted(tm.Err) {
-				r.phaseErr = tm.Err
-				return
+				// The successes of this generation are already merged into
+				// `queryDone` by `runQueries`, so the retry resumes after
+				// them. Keep scanning: a real query error received before
+				// the cut must still be reported.
+				if interruptedErr == nil {
+					interruptedErr = tm.Err
+				}
+				continue
 			}
 			errs++
 			continue
@@ -953,12 +996,59 @@ func (r *Run) phaseQueries(kind string, specs []QuerySpec) {
 		lats = append(lats, tm.Latency)
 		rows += tm.Rows
 	}
+	if interruptedErr != nil {
+		r.T.Logf("Q(%s): generation %d interrupted after %d/%d unique queries; %d sample(s) this generation",
+			kind, r.queryGens, r.doneCount(), len(specs), len(lats))
+		r.phaseErr = interruptedErr
+	}
 	if errs > 0 {
 		r.T.Errorf("Q(%s): %d/%d queries failed; first error: %v", kind, errs, len(timings), firstErr(timings))
 	}
-	p50, p99 := percentiles(lats)
-	r.record("Q "+kind, dur, rows, fmt.Sprintf("%d queries, p50 %s p99 %s, %d errors",
-		len(timings), p50.Round(time.Microsecond), p99.Round(time.Microsecond), errs))
+	if interruptedErr != nil {
+		return
+	}
+	// Latency is reported **per generation**: merging samples taken either side
+	// of a restart would mix a warm pool with a cold one. The sample count says
+	// how much of the distribution this generation actually carries.
+	if r.soak != nil && len(lats) > 0 {
+		p50, p99 := percentiles(lats)
+		r.T.Logf("Q(%s): generation %d latency p50 %s p99 %s over %d sample(s), %d unique queries so far",
+			kind, r.queryGens, p50.Round(time.Microsecond), p99.Round(time.Microsecond),
+			len(lats), r.doneCount())
+	}
+	// The completed-set only exists on the kill9 path; a plain load test
+	// reports what it ran.
+	done := len(specs)
+	if r.soak != nil {
+		done = r.doneCount()
+		r.record("Q "+kind, dur, rows, fmt.Sprintf("%d/%d unique queries over %d generation(s), this generation %d sample(s), %d errors",
+			done, len(specs), r.queryGens, len(timings), errs))
+		if done < len(specs) {
+			r.T.Logf("Q(%s): phase ended with %d/%d unique queries completed", kind, done, len(specs))
+		}
+	} else {
+		// Plain load test: the original per-phase summary (query count and
+		// latency percentiles), computed from this run's samples.
+		if len(lats) > 0 {
+			p50, p99 := percentiles(lats)
+			r.record("Q "+kind, dur, rows, fmt.Sprintf("%d queries, p50 %s p99 %s, %d errors",
+				len(timings), p50.Round(time.Microsecond), p99.Round(time.Microsecond), errs))
+		} else {
+			r.record("Q "+kind, dur, rows, fmt.Sprintf("%d queries, %d errors",
+				len(timings), errs))
+		}
+	}
+}
+
+// doneCount is how many spec indexes this query phase has completed.
+func (r *Run) doneCount() int {
+	n := 0
+	for _, ok := range r.queryDone {
+		if ok {
+			n++
+		}
+	}
+	return n
 }
 
 // pointSpecs resolves a real doc_id or kb_id for each point query, so both

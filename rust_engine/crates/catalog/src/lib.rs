@@ -1094,6 +1094,45 @@ impl Catalog {
         index: &crate::layout::IndexSegment,
         chunk: &crate::layout::IndexChunk,
     ) -> Result<usize> {
+        // Overlap watch (`INF_FT_OVERLAP_WATCH`): a record whose row range
+        // collides with a sibling makes `chunk_prefix` reject the segment on
+        // the next recovery, which silently skips the index (queries then
+        // answer "index not loaded"). Logging here names the writer regardless
+        // of which of the append sites produced it.
+        static WATCH: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if *WATCH.get_or_init(|| std::env::var_os("INF_FT_OVERLAP_WATCH").is_some()) {
+            let existing = crate::layout::read_index_chunks(
+                self.store.as_ref(),
+                &set.db_id,
+                &set.table_id,
+                &index.index_id.to_string(),
+            )
+            .unwrap_or_default();
+            let hit = existing
+                .iter()
+                .flat_map(|(_, chunks)| chunks)
+                .find(|(_, info)| {
+                    info.base_name != chunk.base_name
+                        && chunk.base_row_id < info.base_row_id + info.row_count as u64
+                        && info.base_row_id < chunk.base_row_id + chunk.row_count as u64
+                });
+            if let Some((id, info)) = hit {
+                common::log_error!(
+                    "[FT] OVERLAPPING chunk write: db={} tbl={} index={} segment={} new                      [base={}, len={}] name={}; collides with chunk_id={} [base={}, len={}]                      name={}",
+                    set.db_id,
+                    set.table_id,
+                    index.index_id,
+                    index.segment_id,
+                    chunk.base_row_id,
+                    chunk.row_count,
+                    chunk.base_name,
+                    id,
+                    info.base_row_id,
+                    info.row_count,
+                    info.base_name
+                );
+            }
+        }
         crate::layout::append_index_chunk(self.store.as_ref(), set, index, chunk)
     }
 

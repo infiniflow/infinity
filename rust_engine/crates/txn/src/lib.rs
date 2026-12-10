@@ -1463,6 +1463,17 @@ impl TxnManager {
         appends: &mut Vec<ReplayedAppend>,
         deletes: &mut Vec<ReplayedDelete>,
     ) -> Result<usize> {
+        let profile = std::env::var_os("INFINITY_PROFILE_OPEN").is_some();
+        let t_all = std::time::Instant::now();
+        let mut scan_us: u64 = 0;
+        let mut entry_us: u64 = 0;
+        let mut rows_us: u64 = 0;
+        let mut segments: u64 = 0;
+        let mut entries_read: u64 = 0;
+        let mut entries_skipped: u64 = 0;
+        let mut appends_pushed: u64 = 0;
+        let mut appends_skipped: u64 = 0;
+        let mut rows_applied: u64 = 0;
         let table_floor = |table: &str| -> TxnTimeStamp {
             block_floors
                 .get(table)
@@ -1501,21 +1512,33 @@ impl TxnManager {
             if covered.contains(&path) {
                 continue;
             }
+            let t_scan = std::time::Instant::now();
             let mut iter = WalEntryIterator::make(&path, false).await?;
+            scan_us += t_scan.elapsed().as_micros() as u64;
+            segments += 1;
             while iter.has_next() {
-                let Some(entry) = iter.next() else {
+                let t_entry = std::time::Instant::now();
+                let next = iter.next();
+                entry_us += t_entry.elapsed().as_micros() as u64;
+                let Some(mut entry) = next else {
                     break; // torn / corrupt tail
                 };
+                entries_read += 1;
                 // Per record: the row commands name their table, so the block
                 // floor is looked up there. The entry-level skip below only
                 // takes the cheap way out when *no* table can still need it.
                 let for_kv = entry.commit_ts > checkpoint_ts;
                 let for_any_blocks = entry.commit_ts > floor;
                 if !for_kv && !for_any_blocks {
+                    entries_skipped += 1;
                     continue;
                 }
                 let mut writes = Vec::new();
-                for cmd in &entry.cmds {
+                // By value: a typed frame's block is **moved** into the replay
+                // list instead of being copied, and the packed columns are what
+                // the apply step decodes - one frame at a time - so the peak is
+                // the log's own bytes, not a decoded block per row.
+                for cmd in std::mem::take(&mut entry.cmds) {
                     match cmd {
                         WalCmd::Append {
                             db_name,
@@ -1526,13 +1549,20 @@ impl TxnManager {
                             ..
                         } => {
                             // Rows live in the block, never in a `row:` key.
-                            if entry.commit_ts > table_floor(&join_table(db_name, table_name)) {
+                            if entry.commit_ts > table_floor(&join_table(&db_name, &table_name)) {
+                                let t_rows = std::time::Instant::now();
+                                let rows = append_rows(&row_ranges, block)?;
+                                rows_us += t_rows.elapsed().as_micros() as u64;
+                                rows_applied += rows.len() as u64;
+                                appends_pushed += 1;
                                 appends.push(ReplayedAppend {
-                                    table: join_table(db_name, table_name),
+                                    table: join_table(&db_name, &table_name),
                                     table_id: table_id.parse().unwrap_or(u64::MAX),
                                     commit_ts: entry.commit_ts,
-                                    rows: append_rows(db_name, table_name, row_ranges, block)?,
+                                    rows,
                                 });
+                            } else {
+                                appends_skipped += 1;
                             }
                         }
                         WalCmd::Delete {
@@ -1544,9 +1574,9 @@ impl TxnManager {
                         } => {
                             // The tombstone is the block's `version`; the KV
                             // keeps no `del:` key.
-                            if entry.commit_ts > table_floor(&join_table(db_name, table_name)) {
+                            if entry.commit_ts > table_floor(&join_table(&db_name, &table_name)) {
                                 deletes.push(ReplayedDelete {
-                                    table: join_table(db_name, table_name),
+                                    table: join_table(&db_name, &table_name),
                                     table_id: table_id.parse().unwrap_or(u64::MAX),
                                     commit_ts: entry.commit_ts,
                                     row_ids: row_ids.iter().map(|id| id.to_u64()).collect(),
@@ -1593,6 +1623,14 @@ impl TxnManager {
                     .fetch_max(entry.commit_ts, Ordering::SeqCst);
                 applied += 1;
             }
+        }
+        if profile {
+            let all = t_all.elapsed().as_micros() as u64;
+            let accounted = scan_us + entry_us + rows_us;
+            eprintln!(
+                "recover_into.wal segments={segments} entries={entries_read}                  entries_skipped={entries_skipped} appends_pushed={appends_pushed}                  appends_skipped={appends_skipped} rows_applied={rows_applied}                  scan_us={scan_us} entry_us={entry_us} rows_us={rows_us}                  rest_us={}",
+                all.saturating_sub(accounted)
+            );
         }
         Ok(applied)
     }
@@ -2340,8 +2378,60 @@ pub struct ReplayedAppend {
     /// The transaction's commit ts, which is the `create` the block's
     /// `version` has to carry (`BlockVersion::Append`).
     pub commit_ts: TxnTimeStamp,
-    /// `(row id, stored row text)` per row of the frame's block.
-    pub rows: Vec<(u64, String)>,
+    /// The frame's rows, in the form its encoding hands over most cheaply.
+    pub rows: ReplayedRows,
+}
+
+/// The rows of one replayed append frame.
+///
+/// This engine's own frames (`build_append`) carry the row's **stored text** in
+/// one tagged column, so they decode straight to `(row id, text)`. The
+/// reference's `WalCmdAppendV2` carries the table's typed columns instead, and
+/// those are handed over **packed**: rendering every cell to text and splitting
+/// the text back in the apply step made a 80k-row replay pay one rendered row
+/// per row of the tail before it applied anything (L/100 sample: 7.4 s of
+/// decode, of which the join/split was ~0.5 s - the rest was the per-cell
+/// rendering the apply step now does for the rows it writes, once).
+#[derive(Debug, Clone)]
+pub enum ReplayedRows {
+    /// `(row id, stored row text)`, one per row the frame holds.
+    Text(Vec<(u64, String)>),
+    /// A typed block, **still packed**, plus the `(base, count)` row ranges it
+    /// covers. The apply step decodes it one frame at a time, so the tail the
+    /// replay holds is the log's own bytes rather than a decoded value per cell.
+    Typed {
+        block: Vec<storage::wal::block::BlockColumn>,
+        ranges: Vec<(u64, u64)>,
+    },
+}
+
+impl ReplayedRows {
+    /// The number of rows the frame names.
+    ///
+    /// For a typed frame this is the ranges' total, capped by the block's own
+    /// row count when it reports one (a column with no per-row scalar reports
+    /// none and keeps every range row). A frame whose columns this build cannot
+    /// decode at all still reports its ids here; the apply step writes none of
+    /// them, and the rows the frame described live in the block files.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Text(rows) => rows.len(),
+            Self::Typed { block, ranges } => {
+                let wanted = ranges
+                    .iter()
+                    .map(|(_, count)| *count as usize)
+                    .sum::<usize>();
+                match block.first().map(|column| column.rows()).unwrap_or(0) {
+                    0 => wanted,
+                    held => wanted.min(held),
+                }
+            }
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
 }
 
 /// A delete the WAL recorded that the block's `version` does not mark yet.
@@ -2354,27 +2444,53 @@ pub struct ReplayedDelete {
     pub row_ids: Vec<u64>,
 }
 
-/// Replay of [`WalCmd::Append`]: `(row id, stored row text)` per row, which the
-/// caller writes into the block (`AppendInBlock`).
+/// Replay of [`WalCmd::Append`]: the frame's rows in the form the apply step
+/// consumes cheapest (`AppendInBlock`).
+///
+/// A typed frame stays a typed block: the apply step converts only the rows it
+/// writes, and only their cells, instead of rendering every cell to text here
+/// and splitting it back there.
 fn append_rows(
-    _db_name: &str,
-    _table_name: &str,
     row_ranges: &[(WalRowId, u64)],
-    block: &[storage::wal::block::BlockColumn],
-) -> Result<Vec<(u64, String)>> {
-    // A block holding a column this build's `DataBlock` cannot represent (a
-    // multi-vector, a tensor) has no rows to hand back here: the rows live in
-    // the segment's block files, which the checkpoint wrote, and refusing the
-    // frame would make the directory unopenable.
+    block: Vec<storage::wal::block::BlockColumn>,
+) -> Result<ReplayedRows> {
     // Whether the frame's single column is the row's stored text (this engine,
     // `build_append`) or a typed column (the reference, and any one-column
     // table): the answer is a property of the frame, which the decoded block
     // does not keep, so it is read here.
-    let row_text_frame = storage::wal::block::is_row_text_frame(block);
-    let Some(block) = storage::wal::block::to_data_block(block) else {
-        return Ok(Vec::new());
+    let row_text_frame = storage::wal::block::is_row_text_frame(&block);
+    if !row_text_frame {
+        // Hand the **packed** frame over. Decoding it here would hold a decoded
+        // block (a `String`/vector per cell) for every frame of the tail until
+        // the apply step runs; the apply step decodes one frame at a time
+        // instead, and the peak stays the log's bytes.
+        let rows = ReplayedRows::Typed {
+            block,
+            ranges: row_ranges
+                .iter()
+                .map(|(base, count)| (base.to_u64(), *count))
+                .collect(),
+        };
+        if std::env::var_os("INFINITY_PROFILE_OPEN").is_some() {
+            eprintln!(
+                "append_rows rows={} block_decode_us=0 render_us=0              row_text_frame=false typed=true",
+                rows.len()
+            );
+        }
+        return Ok(rows);
+    }
+    let t_db = std::time::Instant::now();
+    let decoded = storage::wal::block::to_data_block(&block);
+    let db_us = t_db.elapsed().as_micros() as u64;
+    // A block holding a column this build's `DataBlock` cannot represent (a
+    // multi-vector, a tensor) has no rows to hand back here: the rows live in
+    // the segment's block files, which the checkpoint wrote, and refusing the
+    // frame would make the directory unopenable.
+    let Some(block) = decoded else {
+        return Ok(ReplayedRows::Text(Vec::new()));
     };
     let block = &block;
+    let t_render = std::time::Instant::now();
     let mut out = Vec::new();
     let mut row = 0usize;
     for (base, count) in row_ranges {
@@ -2392,7 +2508,14 @@ fn append_rows(
             row += 1;
         }
     }
-    Ok(out)
+    if std::env::var_os("INFINITY_PROFILE_OPEN").is_some() {
+        eprintln!(
+            "append_rows rows={} block_decode_us={db_us} render_us={}              row_text_frame={row_text_frame}",
+            out.len(),
+            t_render.elapsed().as_micros() as u64
+        );
+    }
+    Ok(ReplayedRows::Text(out))
 }
 
 /// The stored text of one block row: the columns' rendered values joined by
@@ -2445,7 +2568,11 @@ fn row_text(block: &DataBlock, row: usize, row_text_frame: bool) -> Option<Strin
 }
 
 /// `.slt`/storage text of one typed value (`Literal::to_slt_string`).
-fn cell_text(value: &BlockValue) -> String {
+///
+/// Public because the apply step needs the same rendering for the block values
+/// it does not convert directly: the value it buffers has to be the one the text
+/// path would have parsed, bit for bit.
+pub fn cell_text(value: &BlockValue) -> String {
     match value {
         BlockValue::Null => "null".to_string(),
         BlockValue::Bool(v) => v.to_string(),
@@ -2488,24 +2615,35 @@ fn cell_text(value: &BlockValue) -> String {
         ),
         BlockValue::Interval(v) => v.value.to_string(),
         BlockValue::Uuid(v) => v.iter().map(|b| format!("{b:02x}")).collect(),
-        BlockValue::Embedding(v) => format!(
-            "[{}]",
-            v.iter()
-                .map(|x| x.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
-        BlockValue::Array(v) => format!(
-            "[{}]",
-            v.iter()
-                .map(|x| x.to_string())
-                .collect::<Vec<_>>()
-                .join(",")
-        ),
+        // One buffer, no per-element `String`: a 1024-dimension embedding cell
+        // used to allocate a string per element and join them, and a replay
+        // renders one such cell per row - on the L/100 sample (80k rows, one
+        // 1024-wide vector column) that was 6.8 s of the 7.6 s apply.
+        BlockValue::Embedding(v) => join_numbers(v.iter()),
+        BlockValue::Array(v) => join_numbers(v.iter()),
         BlockValue::Mixed(v) => v.text(),
         BlockValue::Json(v) => v.compact(),
         BlockValue::RowId(v) => format!("{}:{}", v.segment_id, v.segment_offset),
     }
+}
+
+/// `[a,b,c]` of numbers, written into one buffer.
+///
+/// The rendering a vector cell needs is the one text form the engine stores
+/// (`[0.1,2,3]`), and a join over per-element strings built one allocation per
+/// element: 1024 of them per embedding row.
+fn join_numbers<T: std::fmt::Display>(values: impl Iterator<Item = T>) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::with_capacity(2 + 16 * values.size_hint().0);
+    out.push('[');
+    for (at, value) in values.enumerate() {
+        if at > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{value}");
+    }
+    out.push(']');
+    out
 }
 
 /// Keys a WAL entry wrote, used to rebuild the conflict state on open.

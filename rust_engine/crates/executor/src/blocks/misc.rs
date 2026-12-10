@@ -462,24 +462,31 @@ impl<'a> BlockCursor<'a> {
                 return Ok(());
             }
         }
-        // Rows a commit appended since the last checkpoint: text in the buffer,
-        // decoded here so the caller scores them the same way.
+        // Rows a commit appended since the last checkpoint. A row a replay
+        // delivered typed is read as f32 straight out of the buffer's side map;
+        // one the normal write path buffered keeps its text cell.
+        let typed = self.engine.pending_vectors_of(&self.table, col);
         for (seq, values) in self.engine.pending_rows_of(&self.table) {
             {
                 if self.dead.contains(seq as u64) {
                     continue;
                 }
-                let Some(Value::Str(text)) = values.get(col) else {
-                    continue;
-                };
-                let parsed: Vec<f32> = if element_type == 0 {
-                    crate::parse_bit_leaves(text)
-                        .into_iter()
-                        .flatten()
-                        .map(|bit| bit as f32)
-                        .collect()
-                } else {
-                    crate::parse_vec_f32(text)
+                let parsed: Vec<f32> = match typed.get(&seq) {
+                    Some(vector) => vector.clone(),
+                    None => {
+                        let Some(Value::Str(text)) = values.get(col) else {
+                            continue;
+                        };
+                        if element_type == 0 {
+                            crate::parse_bit_leaves(text)
+                                .into_iter()
+                                .flatten()
+                                .map(|bit| bit as f32)
+                                .collect()
+                        } else {
+                            crate::parse_vec_f32(text)
+                        }
+                    }
                 };
                 if parsed.len() != dim {
                     continue;
@@ -770,9 +777,18 @@ impl<'a> BlockCursor<'a> {
         if !buffered.is_empty() {
             let wanted: std::collections::HashSet<usize> =
                 buffered.iter().map(|s| *s as usize).collect();
+            // A row a replay delivered typed is read as f32 from the buffer's
+            // side map; one the normal write path buffered keeps its text cell.
+            let typed = self.engine.buffered_vectors_for(&self.table, col, &wanted);
             let pending = self.engine.buffered_rows_for(&self.table, &wanted);
             let mut batch: Vec<(u64, Vec<f32>)> = Vec::with_capacity(buffered.len());
             for seq in &buffered {
+                if let Some(vector) = typed.get(&(*seq as usize)) {
+                    if vector.len() == dim {
+                        batch.push((*seq, vector.clone()));
+                    }
+                    continue;
+                }
                 let Some(values) = pending.get(&(*seq as usize)) else {
                     continue;
                 };
@@ -827,8 +843,17 @@ impl<'a> BlockCursor<'a> {
                 .filter(|seq| !self.dead.contains(*seq as u64))
                 .collect();
             let mut pending = self.engine.buffered_rows_for(&self.table, &live);
+            // A row a replay delivered typed is read as f32 from the buffer's
+            // side map, never rendered to text.
+            let typed = self.engine.buffered_vectors_for(&self.table, col, &live);
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
+                if let Some(vector) = typed.get(seq) {
+                    if vector.len() == dim {
+                        out.push((*seq, vector.clone()));
+                    }
+                    continue;
+                }
                 if let Some(values) = pending.remove(seq) {
                     if let Some(Value::Str(text)) = values.get(col) {
                         // A row that is still in the append buffer is text, and a

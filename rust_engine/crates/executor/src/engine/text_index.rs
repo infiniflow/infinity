@@ -1419,6 +1419,7 @@ impl SealJob {
         let mem = &*self.tail;
         let realtime = mem.runs.is_empty() && mem.spilled.is_none();
         let docs = &self.docs;
+        let t_stream = std::time::Instant::now();
         let written = storage::invertedindex::disk_segment_reader::write_segment_index_streaming(
             &dir,
             &base_name,
@@ -1440,9 +1441,11 @@ impl SealJob {
             },
         )
         .await;
+        let stream_us = t_stream.elapsed().as_micros() as u64;
         if written.is_err() {
             return None;
         }
+        let t_open = std::time::Instant::now();
         let reader = storage::invertedindex::disk_segment_reader::SegmentIndexReader::open(
             &dir,
             &base_name,
@@ -1450,6 +1453,28 @@ impl SealJob {
             self.flags,
         )
         .ok()?;
+        // Seal-write forensics (`INF_FT_SEAL_TIMING`): where a seal's time goes
+        // — the streaming encode+write of the segment's files and the read-back
+        // that opens the chunk — plus the size it left on disk. Behind its own
+        // switch: two log lines per seal measurably slow the ingest, so a
+        // throughput run must not enable it.
+        if std::env::var_os("INF_FT_SEAL_TIMING").is_some() {
+            let mut bytes = 0u64;
+            for suffix in [".dic", ".pos", ".len"] {
+                if let Ok(md) = std::fs::metadata(
+                    std::path::Path::new(&dir).join(format!("{base_name}{suffix}")),
+                ) {
+                    bytes += md.len();
+                }
+            }
+            common::log_info!(
+                "[FT] seal-write dir={} base={} docs={} stream_us={stream_us} open_us={} bytes={bytes}",
+                dir,
+                base_name,
+                self.docs_span,
+                t_open.elapsed().as_micros()
+            );
+        }
         Some(SealedSegment {
             docs: self.docs_span,
             // `docs` was filtered of the rows deleted before the seal, so the
@@ -1817,6 +1842,16 @@ impl TextIndex {
             if let Some((_, last)) = reader.row_range() {
                 next = next.max(last + 1);
             }
+            if ft_trace_enabled("FT mount") {
+                common::log_info!(
+                    "[FT] mount dir={} base={} rows={}..{} docs={}",
+                    self.dir,
+                    chunk.base_name,
+                    base_row_id,
+                    base_row_id + docs as u64,
+                    docs
+                );
+            }
             segments.push(SealedSegment {
                 docs: docs as u32,
                 live_docs,
@@ -2001,6 +2036,7 @@ impl TextIndex {
         let started = std::time::Instant::now();
         let written = job.write().await;
         self.last_seal_us = started.elapsed().as_micros() as u64;
+
         match written {
             Some(segment) => {
                 self.complete_seal(job, segment);
@@ -2535,9 +2571,11 @@ impl TextIndex {
 
     /// Seals once the unsealed segment (runs included) reaches its size budget
     /// or the configured `mem_index_capacity` row count.
-    pub(crate) async fn maybe_seal(&mut self, capacity: usize) {
+    pub(crate) async fn maybe_seal(&mut self, capacity: usize) -> bool {
         if self.should_seal(capacity) {
-            self.seal().await;
+            self.seal().await
+        } else {
+            false
         }
     }
 

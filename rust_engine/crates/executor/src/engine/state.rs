@@ -6367,6 +6367,24 @@ type Schema = (Vec<u64>, Vec<Option<String>>);
 pub(crate) struct PendingRows {
     /// Column id -> one cell per row, ascending by id.
     columns: std::collections::BTreeMap<u64, Vec<Value>>,
+    /// Column id -> row id -> the row's vector, for the cells a WAL replay
+    /// delivered **typed**.
+    ///
+    /// A typed frame hands the replay an `BlockValue::Embedding(Vec<f32>)`, and
+    /// rendering that to `[a,b,c]` text (then parsing it back at every read)
+    /// was 4.4 s of a 5.8 s apply on the L/100 sample. The cell stays in
+    /// `columns` as `Value::Null` - every column vector has to keep `len()`
+    /// long - and this map is the **only** copy of the vector.
+    ///
+    /// Keyed by row id, not by row index: a row's index moves when a batch
+    /// merges behind the tail or a `retain` drops a subset, and the id does
+    /// not. `Self::vector` / `Self::row` / `Self::cell` consult it, so a
+    /// reader that does not know about it still sees the text it always saw;
+    /// the checkpoint encoder and the vector readers ask for the `f32`s.
+    vectors: std::collections::BTreeMap<u64, std::collections::BTreeMap<usize, Vec<f32>>>,
+    /// Bytes `vectors` holds, so the quota's running total covers the typed
+    /// cells too.
+    vector_bytes: usize,
     /// `retired_at` (the DROP's commit ts) -> the column ids it retired.
     ///
     /// Their cells stay in `columns`: a checkpoint whose bound is **before**
@@ -6402,7 +6420,88 @@ impl PendingRows {
 
     /// The bytes the cells hold, for the quota's running total.
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+        self.bytes + self.vector_bytes
+    }
+
+    /// The typed vector of row id `seq` in column `col_id`, when a replay
+    /// delivered that cell as `f32`s.
+    ///
+    /// This is the entry point the checkpoint encoder and the vector readers
+    /// use: it never renders the cell to text, which is the whole point of
+    /// keeping the vector typed.
+    pub(crate) fn vector(&self, col_id: u64, seq: usize) -> Option<&[f32]> {
+        self.vectors.get(&col_id)?.get(&seq).map(Vec::as_slice)
+    }
+
+    /// The typed vector at row index `k` (the positional form of
+    /// [`Self::vector`]).
+    pub(crate) fn vector_at(&self, k: usize, col_id: u64) -> Option<&[f32]> {
+        self.vector(col_id, *self.row_ids.get(k)?)
+    }
+
+    /// Whether `col_id` has any typed cell in this buffer.
+    pub(crate) fn has_vectors(&self, col_id: u64) -> bool {
+        self.vectors
+            .get(&col_id)
+            .is_some_and(|rows| !rows.is_empty())
+    }
+
+    /// Records the typed vectors a replay delivered, by row id.
+    ///
+    /// The cell itself is already in `columns` (as `Value::Null`): this map
+    /// is the only copy of the payload, so a caller must not also store the
+    /// text.
+    pub(crate) fn put_vectors(
+        &mut self,
+        col_id: u64,
+        rows: impl IntoIterator<Item = (usize, Vec<f32>)>,
+    ) {
+        let entry = self.vectors.entry(col_id).or_default();
+        for (seq, vector) in rows {
+            self.vector_bytes += vector.len() * std::mem::size_of::<f32>() + 24;
+            if let Some(old) = entry.insert(seq, vector) {
+                self.vector_bytes -= old.len() * std::mem::size_of::<f32>() + 24;
+            }
+        }
+        if entry.is_empty() {
+            self.vectors.remove(&col_id);
+        }
+    }
+
+    /// Drops the typed cell of `(col_id, seq)`, because a write path stored
+    /// that cell as a `Value` of its own.
+    ///
+    /// One cell must have one copy: a normal write (or a text frame) that
+    /// re-buffers a row id replaces whatever the typed map held for it.
+    fn forget_vector(&mut self, col_id: u64, seq: usize) {
+        if self.vectors.is_empty() {
+            return;
+        }
+        let Some(rows) = self.vectors.get_mut(&col_id) else {
+            return;
+        };
+        if let Some(old) = rows.remove(&seq) {
+            self.vector_bytes -= old.len() * std::mem::size_of::<f32>() + 24;
+        }
+        if rows.is_empty() {
+            self.vectors.remove(&col_id);
+        }
+    }
+
+    /// The text form of a typed vector, exactly what the render-then-parse
+    /// replay used to put in `columns` (`txn::cell_text` -> `Value::Str`).
+    pub(crate) fn vector_text(vector: &[f32]) -> Value {
+        use std::fmt::Write as _;
+        let mut out = String::with_capacity(2 + 16 * vector.len());
+        out.push('[');
+        for (at, value) in vector.iter().enumerate() {
+            if at > 0 {
+                out.push(',');
+            }
+            let _ = write!(out, "{value}");
+        }
+        out.push(']');
+        Value::Str(out)
     }
 
     /// How many columns this buffer holds (live plus not-yet-forgotten retired).
@@ -6418,6 +6517,31 @@ impl PendingRows {
     /// Row id of the row at index `k`.
     pub(crate) fn row_id(&self, k: usize) -> usize {
         self.row_ids[k]
+    }
+
+    /// Every buffered row id, ascending.
+    pub(crate) fn row_ids(&self) -> &[usize] {
+        &self.row_ids
+    }
+
+    /// One cell of the column `col_id` at row index `k`.
+    ///
+    /// The buffer is columnar; this is the accessor a single-column rebuild
+    /// wants (row() materialises the table's whole width per row).
+    ///
+    /// A cell a replay delivered typed comes back **rendered**, because the
+    /// `Value` in `columns` is only a placeholder: a caller that wants the
+    /// `f32`s must ask [`Self::vector_at`] instead. The `Cow` is what says
+    /// which one happened.
+    #[allow(dead_code)] // the column reader; kept for the walk that asks for one column
+    pub(crate) fn cell(&self, k: usize, col_id: u64) -> Option<std::borrow::Cow<'_, Value>> {
+        if let Some(vector) = self.vector_at(k, col_id) {
+            return Some(std::borrow::Cow::Owned(Self::vector_text(vector)));
+        }
+        self.columns
+            .get(&col_id)
+            .and_then(|cells| cells.get(k))
+            .map(std::borrow::Cow::Borrowed)
     }
 
     /// Index of row id `seq`, when it is buffered.
@@ -6445,6 +6569,11 @@ impl PendingRows {
                 .iter()
                 .enumerate()
                 .map(|(at, id)| {
+                    // A typed cell renders here, so a reader that does not know
+                    // about `vectors` still sees the text it always saw.
+                    if let Some(vector) = self.vector_at(k, *id) {
+                        return Self::vector_text(vector);
+                    }
                     self.columns
                         .get(id)
                         .and_then(|cells| cells.get(k))
@@ -6458,6 +6587,43 @@ impl PendingRows {
     /// [`Self::row`] with `null` for a column this buffer does not hold.
     pub(crate) fn row_or_null(&self, k: usize, order: &[u64]) -> Option<Vec<Value>> {
         self.row(k, order, &[])
+    }
+
+    /// [`Self::row`] for the **checkpoint encoder**: a typed cell stays
+    /// `Value::Null` in the row and comes back as `(position, f32s)` beside
+    /// it.
+    ///
+    /// [`Self::row`] renders a typed cell to `[a,b,c]` so that a reader which
+    /// knows nothing about the side map still sees what it always saw. The
+    /// encoder must not pay that: it writes the `f32`s straight into the
+    /// column file, and rendering them here would put the whole 4.4 s the
+    /// typed buffer just saved back into the checkpoint.
+    pub(crate) fn row_typed(
+        &self,
+        k: usize,
+        order: &[u64],
+        fill: &[Value],
+    ) -> Option<(Vec<Value>, Vec<(usize, Vec<f32>)>)> {
+        if k >= self.len() {
+            return None;
+        }
+        let mut typed = Vec::new();
+        let row = order
+            .iter()
+            .enumerate()
+            .map(|(at, id)| {
+                if let Some(vector) = self.vector_at(k, *id) {
+                    typed.push((at, vector.to_vec()));
+                    return Value::Null;
+                }
+                self.columns
+                    .get(id)
+                    .and_then(|cells| cells.get(k))
+                    .cloned()
+                    .unwrap_or_else(|| fill.get(at).cloned().unwrap_or(Value::Null))
+            })
+            .collect();
+        Some((row, typed))
     }
 
     /// Appends or merges a batch of rows, keeping the buffer ordered by row id.
@@ -6530,6 +6696,7 @@ impl PendingRows {
                 } else {
                     self.columns.get_mut(id).unwrap().insert(k, value);
                 }
+                self.forget_vector(*id, seq);
             }
         }
         debug_assert!(
@@ -6586,6 +6753,7 @@ impl PendingRows {
                 } else {
                     self.columns.get_mut(id).unwrap().insert(k, value);
                 }
+                self.forget_vector(*id, seq);
             }
         }
         debug_assert!(
@@ -6626,6 +6794,22 @@ impl PendingRows {
             .flat_map(|cells| cells.iter())
             .map(value_bytes)
             .sum();
+        // The typed cells of the rows that went: a vector whose row left the
+        // buffer must not stay readable, or a later row id would answer with
+        // it. Keyed by row id, so this is the same `keep` decision.
+        if !self.vectors.is_empty() {
+            let kept: std::collections::HashSet<usize> = self.row_ids.iter().copied().collect();
+            for rows in self.vectors.values_mut() {
+                rows.retain(|seq, _| kept.contains(seq));
+            }
+            self.vectors.retain(|_, rows| !rows.is_empty());
+            self.vector_bytes = self
+                .vectors
+                .values()
+                .flat_map(|rows| rows.values())
+                .map(|v| v.len() * std::mem::size_of::<f32>() + 24)
+                .sum();
+        }
         debug_assert!(
             self.columns.values().all(|c| c.len() == self.len()),
             "a column vector drifted from the row count"
@@ -6655,6 +6839,8 @@ impl PendingRows {
         }
         for id in &done {
             self.columns.remove(id);
+            // The typed cells of a column no checkpoint will write again.
+            self.vectors.remove(id);
         }
         self.retired.retain(|ts, _| *ts > bound);
         self.bytes = self
@@ -6662,6 +6848,12 @@ impl PendingRows {
             .values()
             .flat_map(|cells| cells.iter())
             .map(value_bytes)
+            .sum();
+        self.vector_bytes = self
+            .vectors
+            .values()
+            .flat_map(|rows| rows.values())
+            .map(|v| v.len() * std::mem::size_of::<f32>() + 24)
             .sum();
     }
 
@@ -8351,10 +8543,12 @@ pub(crate) async fn index_rows_prepared(shared: &SharedTextIndex, docs: &[Prepar
 pub(crate) async fn seal_text_index_gated(shared: &SharedTextIndex) {
     // Kept as a plain async fn on purpose: its only non-`Send` risk would be a
     // `std::sync` guard, and there is none - every lock here is tokio's.
+    let t_claim = std::time::Instant::now();
     let job = {
         let mut index = shared.write().await;
         index.claim_seal()
     };
+    let claim_us = t_claim.elapsed().as_micros() as u64;
     let Some(job) = job else {
         return;
     };
@@ -8362,11 +8556,18 @@ pub(crate) async fn seal_text_index_gated(shared: &SharedTextIndex) {
     let started = std::time::Instant::now();
     let written = job.write().await;
     let elapsed_us = started.elapsed().as_micros() as u64;
+    let t_complete = std::time::Instant::now();
     let mut index = shared.write().await;
     index.last_seal_us = elapsed_us;
     match written {
         Some(segment) => index.complete_seal(job, segment),
         None => index.abort_seal(job),
+    }
+    if std::env::var_os("INF_FT_SEAL_TIMING").is_some() {
+        common::log_info!(
+            "[FT] seal-time claim_us={claim_us} write_us={elapsed_us} complete_us={}",
+            t_complete.elapsed().as_micros()
+        );
     }
 }
 
