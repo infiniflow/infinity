@@ -89,9 +89,16 @@ async fn a_gap_row_is_answered_by_a_vector_query_after_a_replay_and_a_checkpoint
     let e = Engine::open_async(dir.path(), Default::default())
         .await
         .unwrap();
-    let typed = e.pending_vectors_of("hv", 1);
-    assert_eq!(typed.len(), 8, "the WAL tail must use the typed buffer");
-    assert!(typed.values().any(|v| v == &[15.0, 0.0, 0.0, 0.0]));
+    let cells = e.pending_vector_cells("hv", 1, None);
+    assert_eq!(cells.len(), 8, "expected eight replayed rows in the buffer");
+    let mut found = false;
+    for (_, cell) in cells {
+        let crate::blocks::engine::BufferedVectorCell::Typed(vector) = cell else {
+            panic!("the WAL tail must use the typed buffer");
+        };
+        found |= vector == [15.0, 0.0, 0.0, 0.0];
+    }
+    assert!(found);
     // The first vector query after the recovery: the graph is the one the
     // walk rebuilt, and the read path must serve it without rendering the
     // buffered vectors back to text.

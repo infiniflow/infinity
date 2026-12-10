@@ -113,6 +113,28 @@ pub(crate) enum RowCells<'a> {
     },
 }
 
+pub(crate) enum BufferedVectorCell {
+    Typed(Vec<f32>),
+    Stored(Value),
+}
+
+impl BufferedVectorCell {
+    pub(crate) fn into_vector(self, bit: bool) -> Option<Vec<f32>> {
+        match self {
+            Self::Typed(vector) => Some(vector),
+            Self::Stored(Value::Str(text)) if bit => Some(
+                crate::parse_bit_leaves(&text)
+                    .into_iter()
+                    .flatten()
+                    .map(|bit| bit as f32)
+                    .collect(),
+            ),
+            Self::Stored(Value::Str(text)) => Some(crate::parse_vec_f32(&text)),
+            Self::Stored(_) => None,
+        }
+    }
+}
+
 impl RowCells<'_> {
     /// One cell's stored text, rendered only for a row that is still `Value`s.
     fn cell_text(&self, col: usize) -> std::borrow::Cow<'_, str> {
@@ -5897,61 +5919,47 @@ impl Engine {
             .unwrap_or_default()
     }
 
-    /// The typed vectors the append buffer holds for the column at `idx`, by
-    /// row id. A vector search asks for these instead of materialising rows:
-    /// a typed cell is `Value::Null` in `columns` and its payload lives in
-    /// the side map, so `pending_rows_of` would render every vector to text
-    /// only for the caller to parse it back.
-    pub(crate) fn pending_vectors_of(
+    /// Snapshot one vector column from the buffer. Typed payloads and
+    /// text fallbacks come from the same lock acquisition and only the
+    /// requested column is cloned.
+    pub(crate) fn pending_vector_cells(
         &self,
         table: &str,
         idx: usize,
-    ) -> std::collections::HashMap<usize, Vec<f32>> {
+        ids: Option<&std::collections::HashSet<usize>>,
+    ) -> Vec<(usize, BufferedVectorCell)> {
         let key = self.table_key(table);
         let order = self.table_schema_ids(table).unwrap_or_default();
-        let Some(col_id) = order.get(idx).copied() else {
-            return Default::default();
+        let Some(&col_id) = order.get(idx) else {
+            return Vec::new();
         };
+        let fill = self.fill_values(table, &order);
         let tables = self.tables.lock().unwrap();
-        let Some(e) = tables.get(&key) else {
-            return Default::default();
+        let Some(entry) = tables.get(&key) else {
+            return Vec::new();
         };
-        if !e.pending_rows.has_vectors(col_id) {
-            return Default::default();
+        let rows = &entry.pending_rows;
+        let cell = |k| {
+            let seq = rows.row_id(k);
+            let value = match rows.vector(col_id, seq) {
+                Some(vector) => BufferedVectorCell::Typed(vector.to_vec()),
+                None => BufferedVectorCell::Stored(
+                    rows.cell(k, col_id)
+                        .map(std::borrow::Cow::into_owned)
+                        .or_else(|| fill.get(idx).cloned())
+                        .unwrap_or(Value::Null),
+                ),
+            };
+            (seq, value)
+        };
+        match ids {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|seq| rows.index_of(*seq))
+                .map(cell)
+                .collect(),
+            None => (0..rows.len()).map(cell).collect(),
         }
-        (0..e.pending_rows.len())
-            .filter_map(|k| {
-                let vector = e.pending_rows.vector_at(k, col_id)?;
-                Some((e.pending_rows.row_id(k), vector.to_vec()))
-            })
-            .collect()
-    }
-
-    /// [`Self::pending_vectors_of`] restricted to `ids`.
-    pub(crate) fn buffered_vectors_for(
-        &self,
-        table: &str,
-        idx: usize,
-        ids: &std::collections::HashSet<usize>,
-    ) -> std::collections::HashMap<usize, Vec<f32>> {
-        let key = self.table_key(table);
-        let order = self.table_schema_ids(table).unwrap_or_default();
-        let Some(col_id) = order.get(idx).copied() else {
-            return Default::default();
-        };
-        let tables = self.tables.lock().unwrap();
-        let Some(e) = tables.get(&key) else {
-            return Default::default();
-        };
-        if !e.pending_rows.has_vectors(col_id) {
-            return Default::default();
-        }
-        ids.iter()
-            .filter_map(|seq| {
-                let vector = e.pending_rows.vector(col_id, *seq)?;
-                Some((*seq, vector.to_vec()))
-            })
-            .collect()
     }
 
     /// The rows the commits since the last checkpoint appended, by row id

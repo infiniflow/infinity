@@ -6426,13 +6426,6 @@ impl PendingRows {
         self.vector(col_id, *self.row_ids.get(k)?)
     }
 
-    /// Whether `col_id` has any typed cell in this buffer.
-    pub(crate) fn has_vectors(&self, col_id: u64) -> bool {
-        self.vectors
-            .get(&col_id)
-            .is_some_and(|rows| !rows.is_empty())
-    }
-
     /// Records the typed vectors a replay delivered, by row id.
     ///
     /// The cell itself is already in `columns` (as `Value::Null`): this map
