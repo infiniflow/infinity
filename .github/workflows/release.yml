@@ -4,11 +4,10 @@ name: release
 # runner of that architecture, then publishes them to a single GitHub release.
 #
 # The script owns the packaging: it runs `cargo build --release`, assembles
-# `infinity` and `infinity-dev` with analyzer dictionaries at a dev version
-# and, for official tags, a release version. It links the static C++ runtime
-# on Linux. This workflow only
-# decides *which* arch runs where, and does the one thing the script cannot do
-# per-arch: the multi-arch Docker image.
+# `infinity` and `infinity-dev` with analyzer dictionaries at the package
+# version selected for this release. It links the static C++ runtime on Linux.
+# This workflow selects the runner for each architecture and builds the Docker
+# image in a separate job.
 #
 # Why one job per architecture rather than one job building all of them:
 #   - `release.sh` packages the host's own architecture only, deliberately. A
@@ -325,7 +324,7 @@ jobs:
             printf 'Release %s created from %s at %s\n\n' \
               "${RELEASE_TAG}" "${GITHUB_SHA}" "${RELEASE_DATETIME}"
             cat <<'BODY'
-          Each architecture ships a `<version>~dev.<date>` package set. Official tags also ship a `<version>` set.
+          Each architecture ships one package set. Tagged builds use the tag's version. Scheduled builds use the next patch version with the `~dev.<date>` suffix.
 
           | Package | Contents |
           |---|---|
