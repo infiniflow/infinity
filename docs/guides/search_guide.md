@@ -23,7 +23,7 @@ A full-text index must be built to perform a full-text search, and this index op
 
 ### Tokenizer
 
-When creating a full-text index, you are required to specify a tokenizer/analyzer, which will be used for future full-text searches on the same column(s). Infinity has many built-in tokenizers. Except for the Ngram analyzer, the sparse gram analyzer and the default standard analyzer, all other analyzers require dedicated resource files. Please download the appropriate files for your chosen analyzer from [this link](https://github.com/infiniflow/resource) and save it to the directory specified by `resource_dir` in the configuration file.
+When creating a full-text index, you are required to specify a tokenizer/analyzer, which will be used for future full-text searches on the same column(s). Infinity has many built-in tokenizers. Except for the Ngram analyzer, the sparse gram analyzer and the default standard analyzer, all other analyzers require dedicated resource files. The server release packages include these files. For a source installation, initialize the `resource` Git submodule and copy its dictionary files to the directory specified by `resource_dir` in the configuration file.
 
 ```yaml
 [resource]

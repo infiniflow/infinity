@@ -14,9 +14,9 @@
 #   ./install.sh --prefix ~/infinity       # install into a writable directory
 #   sudo ./install.sh --uninstall
 #
-# The dictionary tree is *not* in the tarball: it is ~250 MB and a host only
-# needs the languages it indexes. Point the engine at a copy with
-# INFINITY_RESOURCE_PATH, or install one under /usr/share/infinity/resource.
+# Dictionaries are installed below the same prefix as the rest of the package.
+# Set INFINITY_RESOURCE_PATH to the installed dictionary directory when using
+# a runtime outside /usr or the dictionaries bundled with infinity-dev.
 
 set -euo pipefail
 
@@ -112,7 +112,12 @@ if [[ "$PLATFORM" == Linux && -f "$TOP/usr/lib/systemd/system/infinity.service" 
     echo "Before starting the systemd service, ensure the infinity account exists"
     echo "and owns its writable working directory /var/infinity on the target host."
 fi
-echo
-echo "The engine reads its dictionaries from /usr/share/infinity/resource."
-echo "If they live elsewhere, export INFINITY_RESOURCE_PATH before starting it, or"
-echo "copy a resource tree to /usr/share/infinity/resource."
+if [[ -d "$TOP/usr/share/infinity/resource" ]]; then
+    echo "Analyzer dictionaries are installed in $PREFIX/share/infinity/resource."
+    if [[ "$PREFIX" != /usr ]]; then
+        echo "Run this before starting the engine:"
+        printf '  export INFINITY_RESOURCE_PATH=%q\n' "$PREFIX/share/infinity/resource"
+    fi
+elif [[ -d "$TOP/usr/share/infinity-dev/resource" ]]; then
+    echo "Analyzer dictionaries are installed in $PREFIX/share/infinity-dev/resource."
+fi
