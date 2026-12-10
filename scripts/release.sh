@@ -9,13 +9,12 @@
 #
 # Two kinds of package are produced, for two audiences:
 #
-#   runtime   `infinity` — the server binary, its systemd unit and its config.
+#   runtime   `infinity` — the server binary, its systemd unit, config and dictionaries.
 #             Installed by an operator onto a host that runs the database.
 #
-#   dev       `infinity-dev` — the libraries and headers a host process links:
-#             the embedded engine (`libinfinity_embedded.{a,so}`) and the text
-#             analyzer (`librag_analyzer.{a,so}`), with their C headers. This is
-#             what a Go/cgo build such as RAGFlow consumes.
+#   dev       `infinity-dev` — the embedded engine (`libinfinity_embedded.a`)
+#             and text analyzer (`librag_analyzer.a`), with their C headers and
+#             dictionaries. A Go/cgo build such as RAGFlow consumes these files.
 #
 # A tagged release produces both versions. A nightly run produces the dev
 # version only, using the engine version in the checkout as its base.
@@ -44,6 +43,7 @@
 # - DOCKERHUB_TOKEN (the hub.docker.com token shall be granted the read/write/delete permission)
 # - PYPI_API_TOKEN (the pypi api token)
 # - cargo, and the toolchain `rust_engine/rust-toolchain.toml` pins
+# - the dictionary submodule: `git submodule update --init resource`
 # - both dpkg-deb and rpmbuild on Linux: every run produces .deb and .rpm, so a
 #   host without one fails rather than publishing half a release
 #
@@ -384,14 +384,17 @@ function build_rust() {
 # inherited a file from the previous run is the kind of defect nobody notices
 # until an operator finds a stale unit file on the host.
 
-# The resource tree. It is ~250 MB and lives in the `resource` submodule, so a
-# checkout that never initialised it cannot produce a working runtime package.
-# The dev package does not carry it: a host that links the analyzer points it at
-# its own copy (RAGFLOW_DICT_PATH, /usr/share/infinity/resource).
+# Both packages need the dictionary tree from the resource submodule.
 function require_resource() {
     local dir="$WORKSPACE/resource"
-    [[ -f "$dir/rag/huqie.trie" ]] || die "resource/ is empty; run 'git submodule update --init resource'"
+    [[ -f "$dir/rag/huqie.trie" ]] || die "dictionary resources are missing. Run 'git submodule update --init resource'."
     printf '%s\n' "$dir"
+}
+
+function stage_resources() {
+    local source="$1" dest="$2"
+    mkdir -p "$dest"
+    tar -C "$source" --exclude=.git --exclude=.gitignore -cf - . | tar -C "$dest" -xf -
 }
 
 # stage_runtime <tree>
@@ -449,6 +452,7 @@ prefix=\${pcfiledir}/../..
 exec_prefix=\${prefix}
 libdir=\${prefix}/lib
 includedir=\${prefix}/include/infinity
+resourcedir=\${prefix}/share/infinity-dev/resource
 
 Name: infinity-embedded
 Description: The embedded Infinity document engine (Rust, static)
@@ -461,6 +465,7 @@ prefix=\${pcfiledir}/../..
 exec_prefix=\${prefix}
 libdir=\${prefix}/lib
 includedir=\${prefix}/include/infinity
+resourcedir=\${prefix}/share/infinity-dev/resource
 
 Name: infinity-analyzer
 Description: The Infinity text analyzers (Rust, static)
@@ -484,8 +489,14 @@ Or use the paths for your installation prefix directly, for example:
 
   cc app.c -I${prefix}/include/infinity ${prefix}/lib/librag_analyzer.a -lm -lpthread
 
-The analyzer reads its dictionaries from /usr/share/infinity/resource, or from
-INFINITY_RESOURCE_PATH when that is set.
+The development package installs dictionaries under ${prefix}/share/infinity-dev/resource.
+Pass the dictionary directory to RAGAnalyzer_Open or RAGAnalyzer_Create.
+The following command prints the installed directory.
+
+  pkg-config --variable=resourcedir infinity-analyzer
+
+For an embedded engine that uses the bundled dictionaries, set
+INFINITY_RESOURCE_PATH to that directory before starting the engine.
 EOF
 }
 
@@ -613,12 +624,12 @@ function rpm() {
     # `$( [[ ... ]] && ... )` under `set -e` turns "the condition is false" into
     # an aborted script, and the condition here is false for one of the two
     # packages.
-    local requires_line="" files_block scriptlets=""
+    local requires_line="" files_block install_extra="" scriptlets=""
     if [[ -n "$requires" ]]; then
         requires_line="Requires:       ${requires}"
     fi
     if [[ "$name" == "infinity" ]]; then
-        files_block=$'/usr/bin/infinity\n/usr/lib/systemd/system/infinity.service\n/usr/etc/infinity_conf.toml'
+        files_block=$'/usr/bin/infinity\n/usr/lib/systemd/system/infinity.service\n/usr/etc/infinity_conf.toml\n/usr/share/infinity'
         # The new package stops the unit before replacing files. Restore it
         # at the end of the transaction, after any old package's removal script.
         scriptlets=$(cat <<'SCRIPTLETS'
@@ -639,7 +650,18 @@ SCRIPTLETS
         )
         scriptlets+=$'\n'"$(cat "$WORKSPACE/conf/postinst")"
     else
-        files_block=$'/usr/lib/libinfinity_embedded.a\n/usr/lib/librag_analyzer.a\n/usr/include/infinity\n/usr/lib/pkgconfig\n/usr/share/doc/infinity-dev'
+        # The 64-bit RPM targets search lib64/pkgconfig. List only our .pc
+        # files so the system can own the directory with its own permissions.
+        local pkgconfig_dir=/usr/lib64/pkgconfig
+        install_extra="mkdir -p %{buildroot}${pkgconfig_dir}
+mv %{buildroot}/usr/lib/pkgconfig/*.pc %{buildroot}${pkgconfig_dir}/"
+        files_block="/usr/lib/libinfinity_embedded.a
+/usr/lib/librag_analyzer.a
+/usr/include/infinity
+${pkgconfig_dir}/infinity-embedded.pc
+${pkgconfig_dir}/infinity-analyzer.pc
+/usr/share/infinity-dev
+/usr/share/doc/infinity-dev"
     fi
 
     # RPM keeps the tilde below the release here too, but only in the Version
@@ -665,6 +687,7 @@ vector and full-text search.
 rm -rf %{buildroot}
 mkdir -p %{buildroot}
 cp -a ${tree}/usr %{buildroot}/usr
+${install_extra}
 
 %files
 ${files_block}
@@ -691,7 +714,8 @@ EOF
 function make_packages() {
     section "Assembling packages for ${PACKAGE_ARCH}"
     DIST_DIR="$DIST_DIR" mkdir -p "$DIST_DIR"
-    local rt_tree dv_tree
+    local rt_tree dv_tree resources
+    resources=$(require_resource)
     rt_tree="$(mktemp -d)"
     dv_tree="$(mktemp -d)"
     local prefix="infinity-${PACKAGE_ARCH}"
@@ -732,6 +756,10 @@ function make_packages() {
         dev_asset="${dev_prefix}-${ver}"
         stage_runtime "$rt_tree"
         stage_dev "$dv_tree" "$ver"
+        stage_resources "$resources" "$rt_tree/usr/share/infinity/resource"
+        # Keep ownership separate so runtime and development packages can
+        # ship their own dictionary versions and be installed independently.
+        stage_resources "$resources" "$dv_tree/usr/share/infinity-dev/resource"
 
         # tarball, for both platforms
         stage_tarball "$rt_tree" "$prefix" "$prefix" "$DIST_DIR/${runtime_asset}.tar.gz"
@@ -891,6 +919,7 @@ function publish_github() {
 # ---------------------------------------------------------------------------
 set_versions
 detect_host
+require_resource >/dev/null
 
 section "Release ${RELEASE_TAG}"
 echo "  package versions: ${PACKAGE_VERSIONS[*]}"

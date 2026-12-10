@@ -4,9 +4,9 @@ name: release
 # runner of that architecture, then publishes them to a single GitHub release.
 #
 # The script owns the packaging: it runs `cargo build --release`, assembles
-# `infinity` (binary + unit + config) and `infinity-dev` (static archives +
-# headers + pkg-config) at a dev version and, for official tags, a release
-# version. It links the static C++ runtime on Linux. This workflow only
+# `infinity` and `infinity-dev` with analyzer dictionaries at a dev version
+# and, for official tags, a release version. It links the static C++ runtime
+# on Linux. This workflow only
 # decides *which* arch runs where, and does the one thing the script cannot do
 # per-arch: the multi-arch Docker image.
 #
@@ -117,6 +117,8 @@ jobs:
     steps:
       - name: Check out code
         uses: actions/checkout@v6
+        with:
+          submodules: true
 
       # `release.sh` uses GNU `date --rfc-3339`, `tar`'s GNU options and
       # `sha256sum`; the macOS runner ships BSD versions. Install the GNU ones
@@ -327,8 +329,8 @@ jobs:
 
           | Package | Contents |
           |---|---|
-          | `infinity-<arch>` | the server binary, its systemd unit and its config |
-          | `infinity-dev-<arch>` | `libinfinity_embedded.a` and `librag_analyzer.a` with their C headers and pkg-config files |
+          | `infinity-<arch>` | The server binary, configuration, analyzer dictionaries, and the systemd unit on Linux |
+          | `infinity-dev-<arch>` | `libinfinity_embedded.a` and `librag_analyzer.a` with their C headers, pkg-config files, and analyzer dictionaries |
 
           Formats: `.deb` and `.rpm` for Linux, `.tar.gz` for Linux and macOS.
           The binaries do not depend on `libstdc++.so.6`; the only C library
