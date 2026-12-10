@@ -971,8 +971,6 @@ impl Engine {
         let floor_tables = floors.len() - usize::from(floors.contains_key(""));
         let mut mapped_tables = 0usize;
         let mut mapped_segments = 0usize;
-        engine.rebuild_indexes()?;
-        mark("rebuild_indexes");
         // `MetaTableObject::RestoreTableCache`: the allocator has no memory of
         // its own across a restart. The segment map, and the row id to continue
         // from, come from the catalog's segment/block layer and the blocks'
@@ -1009,6 +1007,8 @@ impl Engine {
             mapped_segments += entry.segments.len();
         }
         mark("segment_map");
+        engine.rebuild_indexes()?;
+        mark("rebuild_indexes");
         // The one line a restart should have: what it took from the WAL, what it
         // put back, and how much of the catalog it had to map to do it.
         //
@@ -5273,12 +5273,7 @@ impl Engine {
                 for (segment, _) in &segments {
                     entry.hnsw_mem.entry((im.id, *segment)).or_insert_with(|| {
                         Arc::new(tokio::sync::Mutex::new(
-                            crate::hnsw_mem::HnswIndexInMem::new_with(
-                                dims,
-                                &options,
-                                *segment,
-                                (*segment as u64) << 32,
-                            ),
+                            crate::hnsw_mem::HnswIndexInMem::new_with(dims, &options, *segment),
                         ))
                     });
                 }

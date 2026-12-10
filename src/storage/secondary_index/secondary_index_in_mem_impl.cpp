@@ -56,8 +56,7 @@ class SecondaryIndexInMemT final : public SecondaryIndexInMem {
     RcuMultiMap<KeyType, u32> in_mem_secondary_index_;
     std::atomic<size_t> json_key_bytes_{0};
 
-    // Track the number of data rows for JSON index only (one row → many entries).
-    // Non-JSON uses in_mem_secondary_index_.size() instead (one entry per row).
+    // Physical input slots, including NULLs. The file worker separately needs GetRowCount() to size the payload.
     std::atomic<u32> row_count_{0};
 
 protected:
@@ -94,6 +93,14 @@ public:
         }
     }
 
+    const ChunkIndexMetaInfo GetChunkIndexMetaInfo() const override {
+        const auto keys = GetRowCount();
+        const auto slots = row_count_.load(std::memory_order_relaxed);
+        // row_cnt sizes the existing secondary payload. Its otherwise unused
+        // term count carries physical coverage only when it differs.
+        return ChunkIndexMetaInfo{"", begin_row_id_, keys, slots == keys ? 0u : slots, 0};
+    }
+
     u32 GetEntryCount() const override {
         // Returns the number of index entries in the multimap.
         // RcuMultiMap is thread-safe, no lock needed
@@ -109,6 +116,7 @@ public:
         MemIndexInserterIter1<RawValueType> iter(block_offset, col, offset, row_count);
         const auto inserted_rows = InsertInner(iter);
         assert(inserted_rows <= row_count);
+        row_count_.fetch_add(row_count, std::memory_order_relaxed);
         IncreaseMemoryUsageBase(inserted_rows * MemoryCostOfEachRow());
     }
 

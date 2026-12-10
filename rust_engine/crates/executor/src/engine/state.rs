@@ -5705,6 +5705,7 @@ impl Default for TableEntry {
             column_index_analyzers: Default::default(),
             comments: Default::default(),
             hnsw_mem: Default::default(),
+            invalid_hnsw_coverage: Default::default(),
             hnsw_options: Default::default(),
             index_pending_bytes: Default::default(),
             hnsw_probed: false,
@@ -6263,6 +6264,8 @@ pub(crate) struct TableEntry {
     /// HNSW chunks loaded from the C++ block mirror, per index id (the
     /// reference's `TableIndexMeta` chain for the index, on-disk form).
     pub(crate) vector: HashMap<u64, Vec<Arc<crate::blocks::LoadedVectorIndex>>>,
+    /// HNSW indexes whose rejected chunk spans make a sum of labels unreliable.
+    pub(crate) invalid_hnsw_coverage: std::collections::HashSet<u64>,
     /// IVF chunks loaded from the C++ mirror, per index id.
     pub(crate) ivf: HashMap<u64, Vec<Arc<index::ivf::IvfSegment>>>,
     /// IVF memory segment per index id: rows written since the last mirror

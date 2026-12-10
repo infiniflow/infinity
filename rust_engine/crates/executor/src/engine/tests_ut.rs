@@ -16168,6 +16168,40 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn retrying_a_secondary_dump_only_publishes_the_failed_segment() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        e.execute("CREATE TABLE rt (v INT); CREATE INDEX hi ON rt(v); CREATE INDEX lo ON rt(v) WITH (cardinality='low');").await.unwrap();
+        let table = "default_db.rt";
+        for name in ["hi", "lo"] {
+            let id = e.index_position(table, name).unwrap() as u64;
+            let tail = e.tables.lock().unwrap()[&e.table_key(table)]
+                .secondary
+                .indexes[&id]
+                .clone();
+            let key = storage::secondary_segment::Key::I32(7).ordered_bytes();
+            tail.insert(&key, 0);
+            tail.insert(&key, 1 << 32);
+            // A file in place of seg_1's directory makes just that writer fail.
+            let blocked = e.index_segment_dir(table, id, 1);
+            tokio::fs::create_dir_all(blocked.parent().unwrap())
+                .await
+                .unwrap();
+            tokio::fs::write(&blocked, b"").await.unwrap();
+            e.seal_secondary_indexes_of(table, id);
+            let first = e.catalog_index_files(table, id);
+            assert_eq!(first.len(), 1);
+            assert_eq!(first[0].0, 0);
+            tokio::fs::remove_file(blocked).await.unwrap();
+            e.seal_secondary_indexes_of(table, id);
+            let final_files = e.catalog_index_files(table, id);
+            assert_eq!(final_files.len(), 2);
+            assert!(final_files.contains(&first[0]));
+            assert!(final_files.iter().any(|(seg, _, _)| *seg == 1));
+        }
+    }
+
     /// DDL accepts exactly the names `AnalyzerPool::GetAnalyzer` constructs:
     /// the family is case sensitive, `ngram` parses a numeric prefix, and
     /// `sparsegram` validates its window.
@@ -17860,6 +17894,262 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn reopen_recovers_only_unsealed_hnsw_rows() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE docs (id INT, vec EMBEDDING(FLOAT,2));")
+                .await
+                .unwrap();
+            e.execute("CREATE INDEX vec_idx ON docs (vec) USING HNSW WITH (metric = l2);")
+                .await
+                .unwrap();
+            // COPY seals the first segment. Later appends get their own graph.
+            let input = dir.path().join("docs.jsonl");
+            tokio::fs::write(&input, r#"{"id":1,"vec":[1,0]}"#)
+                .await
+                .unwrap();
+            e.execute(&format!(
+                "COPY docs FROM '{}' WITH (FORMAT JSONL);",
+                input.display()
+            ))
+            .await
+            .unwrap();
+            e.set_flush_dumps_mem_index(true);
+            Box::pin(e.flush()).await.unwrap();
+            // Leave the last batch in the WAL, past the persisted HNSW chunk.
+            e.execute("INSERT INTO docs VALUES (2,[0,2]), (3,[0,3]);")
+                .await
+                .unwrap();
+        }
+
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let graphs = e.hnsw_mem_segments("default_db.docs", "vec").unwrap();
+        assert_eq!(graphs.len(), 2);
+        for graph in graphs {
+            let graph = graph.lock().await;
+            if graph.segment == 0 {
+                assert!(graph.is_empty(), "the imported segment was fully dumped");
+            } else {
+                assert_eq!(graph.rows(), &[1 << 32, (1 << 32) + 1]);
+            }
+        }
+        e.set_flush_dumps_mem_index(true);
+        Box::pin(e.flush()).await.unwrap();
+        drop(e);
+        let e = Box::pin(Engine::open_default_async(dir.path()))
+            .await
+            .unwrap();
+        assert_eq!(hnsw_mem_rows(&e).await, 0, "the dump covers both segments");
+
+        // Leave a later chunk in segment 1, then remove its prefix. Even a
+        // WAL row past that later chunk must wait until the segment is repaired.
+        e.execute("INSERT INTO docs VALUES (4,[0,4]);")
+            .await
+            .unwrap();
+        e.set_flush_dumps_mem_index(true);
+        Box::pin(e.flush()).await.unwrap();
+        let chunk = e
+            .index_files("docs", "vec_idx")
+            .into_iter()
+            .find(|p| p.ends_with("seg_1/chunk_0.idx"))
+            .unwrap();
+        assert!(chunk.with_file_name("chunk_1.idx").exists());
+        e.execute("INSERT INTO docs VALUES (5,[0,5]);")
+            .await
+            .unwrap();
+        drop(e);
+        let first_segment_chunk = chunk
+            .parent()
+            .unwrap()
+            .with_file_name("seg_0")
+            .join("chunk_0.idx");
+        tokio::fs::remove_file(first_segment_chunk).await.unwrap();
+        tokio::fs::remove_file(chunk).await.unwrap();
+        let e = Box::pin(Engine::open_default_async(dir.path()))
+            .await
+            .unwrap();
+        for graph in e.hnsw_mem_segments("default_db.docs", "vec").unwrap() {
+            let graph = graph.lock().await;
+            if graph.segment == 0 {
+                assert_eq!(graph.rows(), &[0], "the independent segment recovers");
+            } else {
+                assert!(
+                    graph.is_empty(),
+                    "an invalid segment has no recoverable tail"
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn overlapping_hnsw_chunks_keep_exact_search_for_uncovered_rows() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        let table = "default_db.docs";
+        e.execute("CREATE TABLE docs (id INT, vec EMBEDDING(FLOAT,2)); CREATE INDEX vi ON docs(vec) USING HNSW WITH (metric=l2); INSERT INTO docs VALUES (0,[0,0]),(1,[1,0]);").await.unwrap();
+        e.dump_index_transaction(table, "vi").await.unwrap();
+        e.execute("INSERT INTO docs VALUES (2,[2,0]),(3,[3,0]);")
+            .await
+            .unwrap();
+        e.dump_index_transaction(table, "vi").await.unwrap();
+        e.flush().await.unwrap();
+        let id = e.index_position(table, "vi").unwrap() as u64;
+        let mut files = e.catalog_index_files(table, id);
+        files.sort();
+        assert_eq!(files.len(), 2);
+        tokio::fs::copy(&files[0].2, &files[1].2).await.unwrap();
+        let set = e.index_segment_set(table);
+        let overlap: Vec<_> = files
+            .iter()
+            .map(|(_, chunk_id, _)| catalog::layout::IndexChunk {
+                chunk_id: *chunk_id as u32,
+                base_name: String::new(),
+                base_row_id: 0,
+                row_count: 2,
+                term_count: 0,
+                index_size: 0,
+                commit_ts: e.current_ts(),
+            })
+            .collect();
+        e.storage
+            .catalog
+            .replace_segment_chunks(&set, id, 0, &overlap)
+            .unwrap();
+        e.recover_mem_index().await.unwrap();
+        e.tables
+            .lock()
+            .unwrap()
+            .get_mut(&e.table_key(table))
+            .unwrap()
+            .vector
+            .remove(&id);
+        e.reload_vector_indexes();
+        assert!(e.tables.lock().unwrap()[&e.table_key(table)]
+            .invalid_hnsw_coverage
+            .contains(&id));
+        assert_eq!(
+            rows(
+                &e,
+                "SELECT id FROM docs SEARCH MATCH VECTOR (vec,[3,0],'float','l2',1);"
+            )
+            .await,
+            vec![vec!["3".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn ivf_chunk_coverage_includes_null_slots() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        e.execute("CREATE TABLE docs (vec EMBEDDING(FLOAT,2)); INSERT INTO docs VALUES ([1,0]), (NULL), ([0,1]); CREATE INDEX vi ON docs(vec) USING IVF WITH (metric=l2);").await.unwrap();
+        e.flush().await.unwrap();
+        drop(e);
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        assert!(e.tables.lock().unwrap()[&e.table_key("docs")]
+            .ivf_mem
+            .values()
+            .all(Vec::is_empty));
+
+        // A legacy writer counted the two indexed vectors as two physical slots.
+        let table = "default_db.docs";
+        let index_id = e.index_position(table, "vi").unwrap() as u64;
+        let set = e.index_segment_set(table);
+        let legacy = catalog::layout::IndexChunk {
+            chunk_id: 0,
+            base_name: String::new(),
+            base_row_id: 0,
+            row_count: 2,
+            term_count: 0,
+            index_size: 0,
+            commit_ts: e.current_ts(),
+        };
+        e.storage
+            .catalog
+            .replace_segment_chunks(&set, index_id, 0, &[legacy])
+            .unwrap();
+        e.execute("INSERT INTO docs VALUES ([1,1]);").await.unwrap();
+        e.dump_index_transaction(table, "vi").await.unwrap();
+        assert_eq!(e.catalog_index_files(table, index_id).len(), 1);
+        let tables = e.tables.lock().unwrap();
+        assert_eq!(
+            tables[&e.table_key(table)].ivf_mem[&index_id],
+            [(3, vec![1., 1.])]
+        );
+    }
+
+    #[tokio::test]
+    async fn nullable_secondary_dumps_keep_physical_slots_and_payload_counts() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        e.execute("CREATE TABLE t (i INT, b BOOL); INSERT INTO t VALUES (NULL,NULL),(7,true),(9,false),(NULL,NULL); CREATE INDEX si ON t(i); CREATE INDEX sb ON t(b); CREATE INDEX sf ON t(abs(i));").await.unwrap();
+        e.execute("INSERT INTO t VALUES (NULL,NULL),(7,true),(NULL,NULL);")
+            .await
+            .unwrap();
+        let set = e.index_segment_set("default_db.t");
+        for name in ["si", "sb", "sf"] {
+            e.dump_index_transaction("t", name).await.unwrap();
+            let id = e.index_position("t", name).unwrap();
+            let chunks = catalog::layout::read_index_chunks(
+                e.storage.catalog.store().as_ref(),
+                &set.db_id,
+                &set.table_id,
+                &id.to_string(),
+            )
+            .unwrap();
+            let spans: Vec<_> = chunks[0]
+                .1
+                .iter()
+                .map(|(_, info)| (info.base_row_id, info.row_count, info.secondary_span()))
+                .collect();
+            assert_eq!(spans, [(0, 2, 4), (4, 1, 3)], "{name}");
+        }
+        e.flush().await.unwrap();
+        e.execute("INSERT INTO t VALUES (7,true);").await.unwrap();
+        drop(e);
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        for (column, key) in [
+            ("i", Literal::Int(7)),
+            ("b", Literal::Str("true".into())),
+            ("abs(i)", Literal::Int(7)),
+        ] {
+            let mut rows = e
+                .index_lookup("t", column, &key)
+                .unwrap_or_else(|| panic!("missing index on {column}"));
+            rows.sort_unstable();
+            assert_eq!(rows, [1, 5, 7], "{column}");
+        }
+    }
+
+    #[tokio::test]
+    async fn first_key_after_an_all_null_build_covers_the_initial_slots() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        e.execute("CREATE TABLE t (i INT); INSERT INTO t VALUES (NULL), (NULL); CREATE INDEX si ON t(i); INSERT INTO t VALUES (7);").await.unwrap();
+        e.dump_index_transaction("t", "si").await.unwrap();
+        let set = e.index_segment_set("default_db.t");
+        let id = e.index_position("t", "si").unwrap();
+        let chunks = catalog::layout::read_index_chunks(
+            e.storage.catalog.store().as_ref(),
+            &set.db_id,
+            &set.table_id,
+            &id.to_string(),
+        )
+        .unwrap();
+        let chunk = &chunks[0].1[0].1;
+        assert_eq!(
+            (chunk.base_row_id, chunk.row_count, chunk.secondary_span()),
+            (0, 1, 3)
+        );
+    }
+
     /// A reopened table's secondary index must keep indexing.
     ///
     /// The reload maps the published chunks and fills the gap into the memory
@@ -19026,6 +19316,53 @@ mod tests {
         assert_eq!(pending, 0, "the dump released the recovered tail");
     }
 
+    #[tokio::test]
+    async fn ivf_and_spann_recover_vectors_from_blocks_and_wal() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let chunk;
+        {
+            let e = Engine::open_default_async(dir.path()).await.unwrap();
+            e.execute("CREATE TABLE docs (bits EMBEDDING(BIT,8), vec EMBEDDING(FLOAT,2));")
+                .await
+                .unwrap();
+            e.execute("CREATE INDEX bits_idx ON docs (bits) USING IVF WITH (metric=l2);")
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE INDEX vec_idx ON docs (vec) USING SPANN WITH (min_rows=1, metric=l2);",
+            )
+            .await
+            .unwrap();
+            e.execute("INSERT INTO docs VALUES ([1,0,0,0,0,0,0,0],[1,0]);")
+                .await
+                .unwrap();
+            e.flush().await.unwrap();
+            chunk = e
+                .index_files("docs", "vec_idx")
+                .into_iter()
+                .find(|path| path.extension().is_some_and(|ext| ext == "idx"))
+                .unwrap();
+            e.execute("INSERT INTO docs VALUES ([0,1,0,0,0,0,0,0],[0,1]);")
+                .await
+                .unwrap();
+        }
+        // The block survives losing its SPANN chunk. The second row is WAL-only.
+        tokio::fs::remove_file(chunk).await.unwrap();
+        let e = Engine::open_default_async(dir.path()).await.unwrap();
+        let tables = e.tables.lock().unwrap();
+        let entry = &tables[&e.table_key("default_db.docs")];
+        assert_eq!(entry.spann_mem.values().next().unwrap().row_ids(), [0, 1]);
+        assert_eq!(
+            entry.ivf_mem.values().next().unwrap(),
+            &[
+                (0, vec![1., 0., 0., 0., 0., 0., 0., 0.]),
+                (1, vec![0., 1., 0., 0., 0., 0., 0., 0.]),
+            ]
+        );
+    }
+
     /// A tree the process already holds is **serialised** instead of being
     /// rebuilt (`docs/checkpoint.md` §5 item 3).
     ///
@@ -20031,20 +20368,8 @@ mod tests {
         );
     }
 
-    /// A restart is a **rebuild**, not a loss (§9.2/§9.7): the mem index itself is
-    /// never persisted, and what covers the gap afterwards depends on where the
-    /// rows were when the process stopped.
-    ///
-    /// * Rows that only lived in the WAL are replayed into the append buffer, and
-    ///   the same hook that registered them at insert time
-    ///   (`refresh_block_mirror_extra`) registers their vectors again - so the mem
-    ///   index comes back for them and the query answers them as candidates.
-    /// * Rows already in a block file but never folded into a chunk (a crash
-    ///   between the block write and the chunk publish) are **not** re-buffered,
-    ///   so the mem index stays empty for them and the query has to fall back to
-    ///   `uncovered`: an exact scan of exactly those row ids, not of the table.
-    ///
-    /// Both cases must answer the row.
+    /// A restart fills the SPANN tail from the append buffer and from blocks
+    /// written after the last index dump. A later dump seals both kinds of rows.
     #[tokio::test]
     async fn a_restart_answers_the_rows_written_after_the_last_dump() {
         let vector = |i: usize| -> String {
@@ -20106,7 +20431,7 @@ mod tests {
         assert_eq!(
             pending(&reopened),
             1,
-            "replay re-registers the vectors of the rows it re-buffers"
+            "recovery indexes the row restored from the WAL"
         );
         let got = rows(
             &reopened,
@@ -20144,8 +20469,8 @@ mod tests {
             .unwrap();
         assert_eq!(
             pending(&again),
-            0,
-            "a row replayed off disk is not re-registered, so the mem index is empty"
+            2,
+            "recovery indexes both block rows beyond the last chunk"
         );
         let got = rows(
             &again,
@@ -20155,7 +20480,7 @@ mod tests {
         assert_eq!(
             got.first().map(|r| r[0].clone()),
             Some("41".to_string()),
-            "the uncovered-row fallback must answer a row the chunk does not hold: {got:?}"
+            "the recovered tail must answer a row the chunk does not hold: {got:?}"
         );
         assert_eq!(
             covered(&again),
@@ -20163,7 +20488,7 @@ mod tests {
             "the chunk does not hold either new row"
         );
 
-        // The next dump folds both into the tree, so the fallback is temporary.
+        // The next dump folds both recovered rows into the tree.
         again.flush().await.unwrap();
         assert_eq!(covered(&again), Some(42), "the dump covers both rows");
         assert_eq!(pending(&again), 0);
@@ -20560,6 +20885,38 @@ mod tests {
                 .contains("spann_compaction_backlog = 1"),
             "{}",
             info.other_parameters
+        );
+
+        // Older writers recorded the cumulative chain size on the delta.
+        // OPTIMIZE must rebuild before retiring the base it still depends on.
+        let table = "default_db.co";
+        let index_id = e.index_position(table, "co_i").unwrap() as u64;
+        let legacy = catalog::layout::IndexChunk {
+            chunk_id: *after.iter().max().unwrap() as u32,
+            base_name: String::new(),
+            base_row_id: 0,
+            row_count: 42,
+            term_count: 0,
+            index_size: 0,
+            commit_ts: e.current_ts(),
+        };
+        let layer = catalog::layout::IndexSegment {
+            index_id,
+            segment_id: 0,
+            chunks: vec![legacy.clone()],
+        };
+        e.storage
+            .catalog
+            .append_index_chunk(&e.index_segment_set(table), &layer, &legacy)
+            .unwrap();
+        Box::pin(e.optimize_spann_indexes(e.current_ts()))
+            .await
+            .unwrap();
+        let rebuilt = chunks(&e);
+        assert_eq!(rebuilt.len(), 1);
+        assert!(
+            !after.contains(&rebuilt[0]),
+            "a new full snapshot owns all rows"
         );
     }
 
