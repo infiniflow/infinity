@@ -328,10 +328,11 @@ jobs:
 
           | Package | Contents |
           |---|---|
-          | `infinity-<arch>` | The server binary, configuration, analyzer dictionaries, and the systemd unit on Linux |
-          | `infinity-dev-<arch>` | `libinfinity_embedded.a` and `librag_analyzer.a` with their C headers, pkg-config files, and analyzer dictionaries |
+          | `infinity-<os>-<arch>-<version>` | The server binary, configuration, analyzer dictionaries, and the systemd unit on Linux |
+          | `infinity-dev-<os>-<arch>-<version>` | `libinfinity_embedded.a` and `librag_analyzer.a` with their C headers, pkg-config files, and analyzer dictionaries |
 
           Formats: `.deb` and `.rpm` for Linux, `.tar.gz` for Linux and macOS.
+          Asset names use `linux` or `macos` and write prerelease versions with a hyphen, such as `0.7.6-dev2`.
           The binaries do not depend on `libstdc++.so.6`; the only C library
           requirement is glibc, pinned in the packages to what the build needs.
           BODY

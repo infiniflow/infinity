@@ -205,9 +205,6 @@ function detect_host() {
         arm64|aarch64)  HOST_ARCH=arm64 ;;
         *)              die "unsupported host arch: $(uname -m)" ;;
     esac
-    # Package naming follows the C++ pipeline, so the C++ release's asset names
-    # and these stay recognisable to the same operator.
-    #
     # Only the x86-64-v3 baseline ships. It is the AVX2 level (Haswell, 2013)
     # and the one the Rust workspace's SIMD kernels are compiled against; v2
     # gives up the 256-bit registers they rely on, and v4 excludes every CPU
@@ -748,9 +745,12 @@ function make_packages() {
     fi
 
     PACKAGE_ASSETS=()
-    local ver="$PACKAGE_VERSION" runtime_asset dev_asset
-    runtime_asset="${prefix}-${ver}"
-    dev_asset="${dev_prefix}-${ver}"
+    local ver="$PACKAGE_VERSION"
+    local asset_platform="${HOST_OS/darwin/macos}-${PACKAGE_ARCH/aarch64/arm64}"
+    # GitHub normalizes tildes in asset filenames. Keep them in package metadata.
+    local asset_version="${ver/\~/-}"
+    local runtime_asset="infinity-${asset_platform}-${asset_version}"
+    local dev_asset="infinity-dev-${asset_platform}-${asset_version}"
     stage_runtime "$rt_tree"
     stage_dev "$dv_tree" "$ver"
     stage_resources "$resources" "$rt_tree/usr/share/infinity/resource"
