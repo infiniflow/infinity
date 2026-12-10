@@ -501,6 +501,7 @@ func TestParseExprError(t *testing.T) {
 	}{
 		{"empty expression", ""},
 		{"invalid expression", "@#$"},
+		{"unexpected text after cast", "CAST(a AS INT) extra"},
 	}
 
 	for _, tt := range tests {
@@ -871,6 +872,15 @@ func TestCondition(t *testing.T) {
 		{"chained subtraction in condition", "c1 - c2 - c3 > 0", ">(-(-(c1, c2), c3), 0)"},
 		{"multiplication in condition", "c1 * 2 < 100", "<(*(c1, 2), 100)"},
 		{"complex arithmetic", "(c1 + c2) * c3 > 100", ">(*(+(c1, c2), c3), 100)"},
+		// NULL predicates bind between comparisons and arithmetic.
+		{"addition is null", "a + 1 IS NULL", "is_null(+(a, 1))"},
+		{"subtraction is null", "a - 1 IS NULL", "is_null(-(a, 1))"},
+		{"multiplication is null", "a * 2 IS NULL", "is_null(*(a, 2))"},
+		{"column on right is null", "1 + a IS NULL", "is_null(+(1, a))"},
+		{"arithmetic is not null", "a + 1 IS NOT NULL", "is_not_null(+(a, 1))"},
+		{"comparison with null predicate", "a = 1 IS NULL", "=(a, is_null(1))"},
+		{"like with null predicate", "a LIKE b IS NULL", "like(a, is_null(b), '\\')"},
+		{"between with null predicate", "a BETWEEN 1 AND b IS NULL", "between(a, 1, is_null(b))"},
 		// String comparisons
 		{"string equal", "name = 'test'", "=(name, 'test')"},
 		{"string not equal", "name != 'test'", "!=(name, 'test')"},
@@ -885,6 +895,17 @@ func TestCondition(t *testing.T) {
 		{"cast in condition", "CAST(c1 AS INTEGER) = 1", "=(CAST(c1 AS INTEGER), 1)"},
 		{"cast with arithmetic", "CAST(c1 + 1 AS FLOAT) > 0.5", ">(CAST(+(c1, 1) AS FLOAT), 0.500000)"},
 		{"cast standalone", "CAST(c1 AS VARCHAR)", "CAST(c1 AS VARCHAR)"},
+		{"cast is null", "CAST(a AS INT) IS NULL", "is_null(CAST(a AS INTEGER))"},
+		{"cast is not null", "CAST(a AS INT) IS NOT NULL", "is_not_null(CAST(a AS INTEGER))"},
+		{"cast in list", "CAST(a AS INT) IN (1, 2)", "CAST(a AS INTEGER) IN (1, 2)"},
+		{"cast not in list", "CAST(a AS INT) NOT IN (1, 2)", "CAST(a AS INTEGER) NOT IN (1, 2)"},
+		{"cast between", "CAST(a AS INT) BETWEEN 1 AND 5", "between(CAST(a AS INTEGER), 1, 5)"},
+		{"cast like", "CAST(a AS VARCHAR) LIKE '1%'", "like(CAST(a AS VARCHAR), '1%', '\\')"},
+		{"cast not like", "CAST(a AS VARCHAR) NOT LIKE '1%'", "not_like(CAST(a AS VARCHAR), '1%', '\\')"},
+		{"cast and comparison", "CAST(a AS BOOLEAN) AND b = 1", "and(CAST(a AS BOOLEAN), =(b, 1))"},
+		{"cast or comparison", "CAST(a AS BOOLEAN) OR b = 1", "or(CAST(a AS BOOLEAN), =(b, 1))"},
+		{"cast with quoted parentheses and keywords", "CAST(') AS text NOT IN (1)' AS VARCHAR) IN ('x')", "CAST(') AS text NOT IN (1)' AS VARCHAR) IN ('x')"},
+		{"nested cast is null", "CAST(CAST(a AS INT) AS BIGINT) IS NULL", "is_null(CAST(CAST(a AS INTEGER) AS BIGINT))"},
 	}
 
 	for _, tt := range tests {

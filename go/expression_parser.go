@@ -99,9 +99,8 @@ func parseExpressionInternal(expr string) (*Expression, error) {
 		return &Expression{Type: ExprTypeStar, IsStar: true}, nil
 	}
 
-	// Check for CAST expression - only if it's the complete expression (not part of comparison)
-	// We check this by verifying the CAST ends properly and is not followed by operators
-	if strings.HasPrefix(strings.ToUpper(expr), "CAST(") && isCompleteCastExpression(expr) {
+	// A standalone CAST ends at the closing parenthesis of its argument.
+	if strings.HasPrefix(strings.ToUpper(expr), "CAST(") && findTopLevelOperator(expr, ")") == len(expr)-1 {
 		return parseCastExpression(expr)
 	}
 
@@ -175,6 +174,25 @@ func parseExpressionInternal(expr string) (*Expression, error) {
 		}
 	}
 
+	// Parse predicates whose operands can include NULL checks and arithmetic.
+	if inExpr := parseInExpression(expr); inExpr != nil {
+		return inExpr, nil
+	}
+
+	if betweenExpr := parseBetweenExpression(expr); betweenExpr != nil {
+		return betweenExpr, nil
+	}
+
+	if likeExpr := parseLikeExpression(expr); likeExpr != nil {
+		return likeExpr, nil
+	}
+
+	// IS NULL and IS NOT NULL bind more tightly than comparisons and less
+	// tightly than arithmetic, so a + 1 IS NULL tests the sum.
+	if isExpr := parseIsNullExpression(expr); isExpr != nil {
+		return isExpr, nil
+	}
+
 	// Check for arithmetic operators, lowest precedence group first. Operators
 	// of equal precedence are left associative, so "c1 - c2 - c3" is
 	// "(c1 - c2) - c3": split at the rightmost operator of the group.
@@ -187,28 +205,6 @@ func parseExpressionInternal(expr string) (*Expression, error) {
 				Right:    right,
 			}, nil
 		}
-	}
-
-	// Check for IN expression (after binary operators to allow AND/OR to work)
-	if inExpr := parseInExpression(expr); inExpr != nil {
-		return inExpr, nil
-	}
-
-	// Check for BETWEEN expression (after binary operators to allow AND to work)
-	if betweenExpr := parseBetweenExpression(expr); betweenExpr != nil {
-		return betweenExpr, nil
-	}
-
-	// Check for IS NULL / IS NOT NULL. The predicate is a function of one
-	// column on the server (`is_null` / `is_not_null`), exactly as the Python
-	// SDK encodes it.
-	if isExpr := parseIsNullExpression(expr); isExpr != nil {
-		return isExpr, nil
-	}
-
-	// Check for LIKE / NOT LIKE expression (after binary operators to allow AND to work)
-	if likeExpr := parseLikeExpression(expr); likeExpr != nil {
-		return likeExpr, nil
 	}
 
 	// Check for unary minus
@@ -251,8 +247,8 @@ func parseCastExpression(expr string) (*Expression, error) {
 	// CAST(expr AS type)
 	expr = strings.TrimSpace(expr[5 : len(expr)-1]) // Remove "CAST(" and ")"
 
-	// Find AS keyword
-	asIdx := strings.Index(strings.ToUpper(expr), " AS ")
+	// Find the AS keyword outside nested expressions and string literals.
+	asIdx := findTopLevelOperator(expr, " AS ")
 	if asIdx == -1 {
 		return nil, NewInfinityException(int(ErrorCodeInvalidExpression), "Invalid CAST expression, missing AS keyword")
 	}
@@ -388,10 +384,8 @@ func parseCaseWhenExpression(expr string) (*Expression, error) {
 
 // parseInExpression parses an IN or NOT IN expression
 func parseInExpression(expr string) *Expression {
-	exprUpper := strings.ToUpper(expr)
-
 	// Check for NOT IN
-	notInIdx := strings.Index(exprUpper, " NOT IN ")
+	notInIdx := findTopLevelOperator(expr, " NOT IN ")
 	if notInIdx != -1 {
 		leftExpr := strings.TrimSpace(expr[:notInIdx])
 		valuesStr := strings.TrimSpace(expr[notInIdx+8:])
@@ -412,7 +406,7 @@ func parseInExpression(expr string) *Expression {
 	}
 
 	// Check for IN
-	inIdx := strings.Index(exprUpper, " IN ")
+	inIdx := findTopLevelOperator(expr, " IN ")
 	if inIdx != -1 {
 		leftExpr := strings.TrimSpace(expr[:inIdx])
 		valuesStr := strings.TrimSpace(expr[inIdx+4:])
@@ -457,38 +451,35 @@ func parseInValues(valuesStr string) []*Expression {
 
 // parseBetweenExpression parses a BETWEEN expression
 func parseBetweenExpression(expr string) *Expression {
-	exprUpper := strings.ToUpper(expr)
-
-	betweenIdx := strings.Index(exprUpper, " BETWEEN ")
-	andIdx := strings.LastIndex(exprUpper, " AND ")
-
-	if betweenIdx != -1 && andIdx != -1 && andIdx > betweenIdx {
-		valueExpr := strings.TrimSpace(expr[:betweenIdx])
-		lowerExpr := strings.TrimSpace(expr[betweenIdx+9 : andIdx])
-		upperExpr := strings.TrimSpace(expr[andIdx+5:])
-
-		value, err1 := parseExpressionInternal(valueExpr)
-		lower, err2 := parseExpressionInternal(lowerExpr)
-		upper, err3 := parseExpressionInternal(upperExpr)
-
-		if err1 == nil && err2 == nil && err3 == nil {
-			return &Expression{
-				Type:      ExprTypeBetween,
-				Left:      value,
-				Arguments: []*Expression{lower, upper},
-			}
-		}
+	betweenIdx := findTopLevelOperator(expr, " BETWEEN ")
+	if betweenIdx == -1 {
+		return nil
 	}
 
-	return nil
+	bounds := expr[betweenIdx+len(" BETWEEN "):]
+	andIdx := findTopLevelOperator(bounds, " AND ")
+	if andIdx == -1 {
+		return nil
+	}
+
+	value, err1 := parseExpressionInternal(expr[:betweenIdx])
+	lower, err2 := parseExpressionInternal(bounds[:andIdx])
+	upper, err3 := parseExpressionInternal(bounds[andIdx+len(" AND "):])
+	if err1 != nil || err2 != nil || err3 != nil {
+		return nil
+	}
+
+	return &Expression{
+		Type:      ExprTypeBetween,
+		Left:      value,
+		Arguments: []*Expression{lower, upper},
+	}
 }
 
 // parseLikeExpression parses a LIKE or NOT LIKE expression
 func parseLikeExpression(expr string) *Expression {
-	exprUpper := strings.ToUpper(expr)
-
 	// Check for NOT LIKE first (must come before LIKE)
-	notLikeIdx := findTopLevelOperator(exprUpper, " NOT LIKE ")
+	notLikeIdx := findTopLevelOperator(expr, " NOT LIKE ")
 	if notLikeIdx != -1 {
 		leftExpr := strings.TrimSpace(expr[:notLikeIdx])
 		patternExpr := strings.TrimSpace(expr[notLikeIdx+10:])
@@ -504,7 +495,7 @@ func parseLikeExpression(expr string) *Expression {
 	}
 
 	// Check for LIKE
-	likeIdx := findTopLevelOperator(exprUpper, " LIKE ")
+	likeIdx := findTopLevelOperator(expr, " LIKE ")
 	if likeIdx != -1 {
 		leftExpr := strings.TrimSpace(expr[:likeIdx])
 		patternExpr := strings.TrimSpace(expr[likeIdx+6:])
@@ -1070,54 +1061,6 @@ func splitByComma(expr string) []string {
 // isAlphaNum checks if a character is alphanumeric
 func isAlphaNum(ch byte) bool {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
-}
-
-// isCompleteCastExpression checks if the expression is a complete CAST expression
-// and not part of a larger expression like "CAST(c1 AS INTEGER) = 1"
-func isCompleteCastExpression(expr string) bool {
-	// Check if this CAST expression is followed by any binary operator
-	// Find the matching closing parenthesis for CAST(
-	if !strings.HasPrefix(strings.ToUpper(expr), "CAST(") {
-		return false
-	}
-
-	// Find the position after the matching closing paren of CAST
-	parenCount := 0
-	castEnd := -1
-	for i, ch := range expr {
-		if ch == '(' {
-			parenCount++
-		} else if ch == ')' {
-			parenCount--
-			if parenCount == 0 {
-				castEnd = i
-				break
-			}
-		}
-	}
-
-	// If we didn't find a matching closing paren, it's not a complete CAST
-	if castEnd == -1 {
-		return false
-	}
-
-	// If there's more content after the CAST, check if it's an operator
-	if castEnd < len(expr)-1 {
-		remaining := strings.TrimSpace(expr[castEnd+1:])
-		// If remaining starts with a comparison or arithmetic operator,
-		// then this CAST is part of a larger expression
-		if len(remaining) > 0 {
-			// Check for operators: =, !=, <>, >, <, >=, <=, +, -, *, /, %
-			operators := []string{"!=", "<>", ">=", "<=", "=", ">", "<", "+", "-", "*", "/", "%"}
-			for _, op := range operators {
-				if strings.HasPrefix(remaining, op) {
-					return false
-				}
-			}
-		}
-	}
-
-	return true
 }
 
 // isBalancedParentheses checks if all parentheses in the expression are balanced
