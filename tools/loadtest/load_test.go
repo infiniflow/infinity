@@ -277,6 +277,7 @@ type Run struct {
 	phaseErr             error
 	clientGeneration     int64
 	ingestProgress       []int
+	ingestUncertain      []int
 	databaseOpened       bool
 	droppingDatabase     bool
 	phaseTable           int
@@ -400,6 +401,7 @@ func (r *Run) Execute() {
 	// ---- P1: ingest ------------------------------------------------------
 	if r.soak != nil {
 		r.ingestProgress = make([]int, len(r.alloc.Names))
+		r.ingestUncertain = make([]int, len(r.alloc.Names))
 	}
 	r.runPhase("ingest", r.phaseIngest)
 
@@ -702,7 +704,7 @@ func (r *Run) phaseIngest() {
 
 	dur := time.Since(start)
 	got := int(inserted.Load())
-	if r.soak == nil && got != totalRows {
+	if got != totalRows {
 		t.Errorf("ingested %d rows, want %d", got, totalRows)
 	}
 	r.record("P1 ingest", dur, got, fmt.Sprintf("%d rows into %d tables, %.0f rows/s, batch %d",
@@ -791,8 +793,9 @@ func (r *Run) ingestTable(eng *loadClient, tbl *infinity.Table, idx, batchSize i
 		}
 		if err != nil {
 			if r.interrupted(err) {
-				// The server may have committed this batch before losing the reply.
-				r.ingestProgress[idx] += len(rowBatch)
+				// Keep the uncertain batch separate until the next generation
+				// verifies whether its INSERT committed.
+				r.ingestUncertain[idx] = len(rowBatch)
 			}
 			return err
 		}
@@ -809,6 +812,26 @@ func (r *Run) ingestTable(eng *loadClient, tbl *infinity.Table, idx, batchSize i
 	resumeAt := 0
 	if r.soak != nil {
 		resumeAt = r.ingestProgress[idx]
+		if uncertain := r.ingestUncertain[idx]; uncertain != 0 {
+			// P1 starts with an empty table and assigns exactly one writer
+			// to it. An INSERT is atomic, so COUNT(*) distinguishes a lost
+			// reply from a batch that never committed, even with duplicate IDs.
+			df, err := tbl.Output([]string{"count(*)"}).ToDataFrame()
+			if err != nil {
+				return fmt.Errorf("reconcile %s after interrupted INSERT: %w", r.alloc.Names[idx], err)
+			}
+			if df.RowCount != 1 || len(df.Columns) != 1 || len(df.ColumnData[df.Columns[0]]) != 1 {
+				return fmt.Errorf("reconcile %s: expected one COUNT(*) value", r.alloc.Names[idx])
+			}
+			count, err := strconv.Atoi(fmt.Sprint(df.ColumnData[df.Columns[0]][0]))
+			if err != nil || (count != resumeAt && count != resumeAt+uncertain) {
+				return fmt.Errorf("reconcile %s: unexpected row count %v (confirmed %d, uncertain %d)", r.alloc.Names[idx], df.ColumnData[df.Columns[0]][0], resumeAt, uncertain)
+			}
+			inserted.Add(int64(count - resumeAt))
+			resumeAt = count
+			r.ingestProgress[idx] = count
+			r.ingestUncertain[idx] = 0
+		}
 	}
 	for i := 0; i < rows; i++ {
 		art, text := r.corpus.Sample(rng)
