@@ -528,6 +528,21 @@ func (s *kill9Soak) supervise(t *testing.T, bin, dir, address, httpAddress strin
 		}
 	}
 	for {
+		// A cap means the killing is over. Check it before any trigger is
+		// chosen: a row target for round 2 would otherwise wait for its rows
+		// and fire a second SIGKILL after `LT_KILL9_MAX_ROUNDS=1` had already
+		// capped the run. The server keeps running so the workload can finish,
+		// and an exit during that wait is still reported as an error.
+		if cap, _ := s.capHit.Load().(string); cap != "" {
+			select {
+			case <-stop:
+				stopKill9Server(cmd, exited)
+				return nil
+			case <-exited:
+				return fmt.Errorf("server exited after %s: %v", cap, cmd.ProcessState)
+			}
+		}
+
 		if (targetRows > 0 || len(watchNames) > 0) && round == 0 {
 			var watcher *publishWatch
 			if len(watchNames) > 0 {
@@ -730,11 +745,9 @@ func (s *kill9Soak) supervise(t *testing.T, bin, dir, address, httpAddress strin
 		case maxRounds > 0 && round >= maxRounds:
 			s.capHit.Store("LT_KILL9_MAX_ROUNDS")
 			t.Logf("kill9 round %d: ROUND CAP reached (%d) - stopping further kills; the workload finishes from here", round, maxRounds)
-			interval = 24 * time.Hour
 		case maxStalled > 0 && stalled >= maxStalled:
 			s.capHit.Store("LT_KILL9_MAX_STALLED_ROUNDS")
 			t.Logf("kill9 round %d: STALL CAP reached (%d rounds with no completed operation in phase %s) - stopping further kills", round, stalled, phase)
-			interval = 24 * time.Hour
 		}
 	}
 }

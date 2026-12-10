@@ -1228,24 +1228,30 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 				j++
 				st := time.Now()
 				if _, err := eng.RunQuery(phaseCtx, s); err != nil {
-					// A cancelled context is the phase ending, not a failure;
-					// the SDK surfaces it as an error like any other.
-					if phaseCtx.Err() == nil {
-						if r.interrupted(err) {
-							interruptedOnce.Do(func() { interruption = err })
-							stopPhase()
-							break
-						}
-						readErrs.Add(1)
-						firstReadErrOnce.Do(func() { firstReadErr = err })
-						// Back off on failure. Without this, a server that has
-						// gone away turns the reader loop into a busy spin: one
-						// run recorded 33,572,219 errors in 10 s and the error
-						// count said more about the loop than about the server.
-						select {
-						case <-phaseCtx.Done():
-						case <-time.After(50 * time.Millisecond):
-						}
+					// Only an error that *is* the cancellation ends the reader.
+					// The shared context being done is not enough: another
+					// reader can stop the phase just as this one gets a real
+					// server error back, and skipping that error would drop it
+					// from the rate. `RunQuery` returns the context error
+					// itself when the phase is already over.
+					if phaseCtx.Err() != nil &&
+						(errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+						break
+					}
+					if r.interrupted(err) {
+						interruptedOnce.Do(func() { interruption = err })
+						stopPhase()
+						break
+					}
+					readErrs.Add(1)
+					firstReadErrOnce.Do(func() { firstReadErr = err })
+					// Back off on failure. Without this, a server that has
+					// gone away turns the reader loop into a busy spin: one
+					// run recorded 33,572,219 errors in 10 s and the error
+					// count said more about the loop than about the server.
+					select {
+					case <-phaseCtx.Done():
+					case <-time.After(50 * time.Millisecond):
 					}
 					continue
 				}
