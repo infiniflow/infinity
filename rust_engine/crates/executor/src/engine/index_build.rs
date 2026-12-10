@@ -1162,7 +1162,7 @@ impl Engine {
             let mut split: Vec<_> = crate::engine::statements::take_walk_split()
                 .into_iter()
                 .collect();
-            split.sort_by(|a, b| b.1.rows.cmp(&a.1.rows));
+            split.sort_by_key(|(_, stats)| std::cmp::Reverse(stats.rows));
             let (mount_sum, hole_sum, fseal_sum, fetch_sum, prep_sum) =
                 split
                     .iter()
@@ -3329,7 +3329,7 @@ impl Engine {
         .into_iter()
         .flat_map(|(_, chunks)| chunks)
         .filter(|(_, info)| !info.base_name.is_empty())
-        .map(|(_, info)| (info.base_name, info.base_row_id, info.row_count as u64))
+        .map(|(_, info)| (info.base_name, info.base_row_id, info.row_count))
         .collect();
         let recorded: std::collections::HashSet<String> =
             existing.iter().map(|(name, _, _)| name.clone()).collect();
@@ -3402,7 +3402,7 @@ impl Engine {
                 && existing.iter().any(|(name, base, len)| {
                     record.base_name != *name
                         && record.base_row_id < base + len
-                        && *base < record.base_row_id + record.row_count as u64
+                        && *base < record.base_row_id + record.row_count
                 })
             {
                 common::log_error!(

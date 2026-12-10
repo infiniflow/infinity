@@ -6343,6 +6343,8 @@ pub(crate) struct SegmentEntry {
 /// One schema snapshot: the columns in order, and each column's default.
 type Schema = (Vec<u64>, Vec<Option<String>>);
 
+type TypedVectorCells = Vec<(usize, Vec<f32>)>;
+
 /// The rows a commit appended that the block **files** do not have yet - the
 /// reference's `BufferObject`, keyed by column id instead of by position.
 ///
@@ -6603,7 +6605,7 @@ impl PendingRows {
         k: usize,
         order: &[u64],
         fill: &[Value],
-    ) -> Option<(Vec<Value>, Vec<(usize, Vec<f32>)>)> {
+    ) -> Option<(Vec<Value>, TypedVectorCells)> {
         if k >= self.len() {
             return None;
         }

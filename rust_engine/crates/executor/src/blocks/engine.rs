@@ -5255,7 +5255,7 @@ impl Engine {
                                 .pending_rows
                                 .cell(k, *id)
                                 .map(|value| mirror_cell_text(value.as_ref()))
-                                .or_else(|| fill.get(col).map(|v| mirror_cell_text(v)))
+                                .or_else(|| fill.get(col).map(mirror_cell_text))
                                 .unwrap_or_default();
                             cells.push(text);
                         }

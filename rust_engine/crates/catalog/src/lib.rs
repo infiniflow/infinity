@@ -1113,8 +1113,8 @@ impl Catalog {
                 .flat_map(|(_, chunks)| chunks)
                 .find(|(_, info)| {
                     info.base_name != chunk.base_name
-                        && chunk.base_row_id < info.base_row_id + info.row_count as u64
-                        && info.base_row_id < chunk.base_row_id + chunk.row_count as u64
+                        && chunk.base_row_id < info.base_row_id + info.row_count
+                        && info.base_row_id < chunk.base_row_id + chunk.row_count
                 });
             if let Some((id, info)) = hit {
                 common::log_error!(
