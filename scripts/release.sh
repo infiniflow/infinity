@@ -16,16 +16,15 @@
 #             and text analyzer (`librag_analyzer.a`), with their C headers and
 #             dictionaries. A Go/cgo build such as RAGFlow consumes these files.
 #
-# A tagged release produces both versions. A nightly run produces the dev
-# version only, using the engine version in the checkout as its base.
+# Each run produces one package version, based on the tag or the engine version.
 #
 #   dev version   `<major>.<minor>.<patch+1>~dev.<YYYYMMDD>` — a nightly. Debian
 #                 and RPM both sort `~` below the release, so an installed
 #                 nightly is upgraded by the matching release, and a nightly
 #                 never shadows it. GitHub gets a prerelease.
 #
-#   release ver.  the tag itself (`v0.7.5` -> `0.7.5`), from a tag that starts
-#                 with `v`. GitHub gets a normal release.
+#   release ver.  derived from the tag (`v0.7.5` -> `0.7.5`,
+#                 `v0.7.6-dev2` -> `0.7.6~dev2`). A suffix marks a prerelease.
 #
 # Platforms:
 #
@@ -177,17 +176,15 @@ function set_versions() {
     if [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
         PRERELEASE=false
     fi
-    if [[ -n "$RAW_SUFFIX" ]]; then
+    if [[ "$RELEASE_TAG" == nightly ]]; then
+        local dev_date
+        dev_date=$(date -u +%Y%m%d)
+        PACKAGE_VERSION="${V_MAJOR}.${V_MINOR}.$((10#$V_PATCH + 1))~dev.${dev_date}"
+    elif [[ -n "$RAW_SUFFIX" ]]; then
         # A version tag with a suffix sorts below its corresponding release.
-        RELEASE_VERSION="${V_MAJOR}.${V_MINOR}.${V_PATCH}~${RAW_SUFFIX}"
+        PACKAGE_VERSION="${V_MAJOR}.${V_MINOR}.${V_PATCH}~${RAW_SUFFIX}"
     else
-        RELEASE_VERSION="${V_MAJOR}.${V_MINOR}.${V_PATCH}"
-    fi
-    DEV_DATE=$(date -u +%Y%m%d)
-    DEV_VERSION="${V_MAJOR}.${V_MINOR}.$((10#$V_PATCH + 1))~dev.${DEV_DATE}"
-    PACKAGE_VERSIONS=("$DEV_VERSION")
-    if [[ "$RELEASE_TAG" != nightly ]]; then
-        PACKAGE_VERSIONS+=("$RELEASE_VERSION")
+        PACKAGE_VERSION="${V_MAJOR}.${V_MINOR}.${V_PATCH}"
     fi
 }
 
@@ -711,7 +708,7 @@ EOF
 # ---------------------------------------------------------------------------
 # Package set
 # ---------------------------------------------------------------------------
-# Stage a runtime package and a dev package in each supported format per version.
+# Stage a runtime package and a dev package in each supported format.
 function make_packages() {
     section "Assembling packages for ${PACKAGE_ARCH}"
     DIST_DIR="$DIST_DIR" mkdir -p "$DIST_DIR"
@@ -751,74 +748,71 @@ function make_packages() {
     fi
 
     PACKAGE_ASSETS=()
-    local ver runtime_asset dev_asset
-    for ver in "${PACKAGE_VERSIONS[@]}"; do
-        runtime_asset="${prefix}-${ver}"
-        dev_asset="${dev_prefix}-${ver}"
-        stage_runtime "$rt_tree"
-        stage_dev "$dv_tree" "$ver"
-        stage_resources "$resources" "$rt_tree/usr/share/infinity/resource"
-        # Keep ownership separate so runtime and development packages can
-        # ship their own dictionary versions and be installed independently.
-        stage_resources "$resources" "$dv_tree/usr/share/infinity-dev/resource"
+    local ver="$PACKAGE_VERSION" runtime_asset dev_asset
+    runtime_asset="${prefix}-${ver}"
+    dev_asset="${dev_prefix}-${ver}"
+    stage_runtime "$rt_tree"
+    stage_dev "$dv_tree" "$ver"
+    stage_resources "$resources" "$rt_tree/usr/share/infinity/resource"
+    # Keep ownership separate so runtime and development packages can
+    # ship their own dictionary versions and be installed independently.
+    stage_resources "$resources" "$dv_tree/usr/share/infinity-dev/resource"
 
-        # tarball, for both platforms
-        stage_tarball "$rt_tree" "$prefix" "$prefix" "$DIST_DIR/${runtime_asset}.tar.gz"
-        stage_tarball "$dv_tree" "$dev_prefix" "$dev_prefix" "$DIST_DIR/${dev_asset}.tar.gz"
-        PACKAGE_ASSETS+=("${runtime_asset}.tar.gz" "${dev_asset}.tar.gz")
+    # tarball, for both platforms
+    stage_tarball "$rt_tree" "$prefix" "$prefix" "$DIST_DIR/${runtime_asset}.tar.gz"
+    stage_tarball "$dv_tree" "$dev_prefix" "$dev_prefix" "$DIST_DIR/${dev_asset}.tar.gz"
+    PACKAGE_ASSETS+=("${runtime_asset}.tar.gz" "${dev_asset}.tar.gz")
 
-        if [[ "$HOST_OS" == linux ]]; then
-            # Both packers are required. A host that had only one used to skip
-            # the other with a warning, which published a release missing half
-            # its assets - the failure shows up as a user's `apt install` that
-            # cannot find the package, long after the run went green. Failing
-            # here instead names the missing package while it is still cheap to
-            # install (`dpkg` on an rpm host, `rpm-build` on a dpkg host).
-            require_package_tools
+    if [[ "$HOST_OS" == linux ]]; then
+        # Both packers are required. A host that had only one used to skip
+        # the other with a warning, which published a release missing half
+        # its assets - the failure shows up as a user's `apt install` that
+        # cannot find the package, long after the run went green. Failing
+        # here instead names the missing package while it is still cheap to
+        # install (`dpkg` on an rpm host, `rpm-build` on a dpkg host).
+        require_package_tools
 
-            local deb_dep="systemd" rpm_dep="systemd"
-            if [[ -n "$glibc_ver" ]]; then
-                deb_dep="libc6 (>= ${glibc_ver}), ${deb_dep}"
-                rpm_dep="glibc >= ${glibc_ver}, ${rpm_dep}"
-            fi
-            # The C++ runtime is static, so no package may require it. Declared
-            # only if the binary still imports a GLIBCXX symbol, which would
-            # mean the static link did not take effect - and `build_rust` has
-            # already failed the run in that case. Kept as a guard rather than
-            # deleted so the requirement cannot silently go missing if the
-            # static link is ever reverted.
-            if [[ -n "$glibcxx_ver" ]]; then
-                warn "binary still imports GLIBCXX_${glibcxx_ver}; declaring the C++ runtime as a dependency"
-                deb_dep="libstdc++6, ${deb_dep}"
-                # RPM: the requirement must name the symbol, not the package
-                # version. `libstdc++ >= 3.4.32` would compare 3.4.32 against
-                # libstdc++6-16.2.1 and fail on every host; the generated
-                # Provides are `libstdc++.so.6(GLIBCXX_3.4.32)(64bit)`.
-                rpm_dep="libstdc++.so.6(GLIBCXX_${glibcxx_ver})(64bit), ${rpm_dep}"
-            fi
-
-            deb "$rt_tree" "$ver" infinity "$DEB_ARCH" "$deb_dep" \
-                "Infinity: the AI-native database for LLM applications" \
-                "$DIST_DIR/${runtime_asset}.deb"
-            rpm "$rt_tree" "$ver" infinity "$RPM_ARCH" "$rpm_dep" \
-                "Infinity: the AI-native database for LLM applications" \
-                "$DIST_DIR/${runtime_asset}.rpm"
-
-            # Dev: nothing is required at install time. The archives are
-            # self-contained; a host that links one already has a C++ runtime,
-            # and pinning a version here would refuse to install on a host whose
-            # toolchain is older than the one that built the archive.
-            deb "$dv_tree" "$ver" infinity-dev "$DEB_ARCH" "" \
-                "Infinity development files: the embedded engine and the text analyzer" \
-                "$DIST_DIR/${dev_asset}.deb"
-            rpm "$dv_tree" "$ver" infinity-dev "$RPM_ARCH" "" \
-                "Infinity development files: the embedded engine and the text analyzer" \
-                "$DIST_DIR/${dev_asset}.rpm"
-            PACKAGE_ASSETS+=("${runtime_asset}.deb" "${runtime_asset}.rpm"
-                             "${dev_asset}.deb" "${dev_asset}.rpm")
+        local deb_dep="systemd" rpm_dep="systemd"
+        if [[ -n "$glibc_ver" ]]; then
+            deb_dep="libc6 (>= ${glibc_ver}), ${deb_dep}"
+            rpm_dep="glibc >= ${glibc_ver}, ${rpm_dep}"
         fi
-    done
+        # The C++ runtime is static, so no package may require it. Declared
+        # only if the binary still imports a GLIBCXX symbol, which would
+        # mean the static link did not take effect - and `build_rust` has
+        # already failed the run in that case. Kept as a guard rather than
+        # deleted so the requirement cannot silently go missing if the
+        # static link is ever reverted.
+        if [[ -n "$glibcxx_ver" ]]; then
+            warn "binary still imports GLIBCXX_${glibcxx_ver}; declaring the C++ runtime as a dependency"
+            deb_dep="libstdc++6, ${deb_dep}"
+            # RPM: the requirement must name the symbol, not the package
+            # version. `libstdc++ >= 3.4.32` would compare 3.4.32 against
+            # libstdc++6-16.2.1 and fail on every host; the generated
+            # Provides are `libstdc++.so.6(GLIBCXX_3.4.32)(64bit)`.
+            rpm_dep="libstdc++.so.6(GLIBCXX_${glibcxx_ver})(64bit), ${rpm_dep}"
+        fi
 
+        deb "$rt_tree" "$ver" infinity "$DEB_ARCH" "$deb_dep" \
+            "Infinity: the AI-native database for LLM applications" \
+            "$DIST_DIR/${runtime_asset}.deb"
+        rpm "$rt_tree" "$ver" infinity "$RPM_ARCH" "$rpm_dep" \
+            "Infinity: the AI-native database for LLM applications" \
+            "$DIST_DIR/${runtime_asset}.rpm"
+
+        # Dev: nothing is required at install time. The archives are
+        # self-contained; a host that links one already has a C++ runtime,
+        # and pinning a version here would refuse to install on a host whose
+        # toolchain is older than the one that built the archive.
+        deb "$dv_tree" "$ver" infinity-dev "$DEB_ARCH" "" \
+            "Infinity development files: the embedded engine and the text analyzer" \
+            "$DIST_DIR/${dev_asset}.deb"
+        rpm "$dv_tree" "$ver" infinity-dev "$RPM_ARCH" "" \
+            "Infinity development files: the embedded engine and the text analyzer" \
+            "$DIST_DIR/${dev_asset}.rpm"
+        PACKAGE_ASSETS+=("${runtime_asset}.deb" "${runtime_asset}.rpm"
+                         "${dev_asset}.deb" "${dev_asset}.rpm")
+    fi
     rm -rf "$rt_tree" "$dv_tree"
 
     ( cd "$DIST_DIR" && sha256sum "${PACKAGE_ASSETS[@]}" > SHA256SUMS )
@@ -890,9 +884,6 @@ function publish_sdk() {
     fi
 }
 
-# The nightly assets and the release assets go to the same GitHub release, so a
-# file name has to say which it is: `~dev.` does that, and both versions of a
-# given arch are present for comparison.
 function publish_github() {
     section "Publishing to GitHub"
     gh auth login --with-token <<< $MY_GH_TOKEN
@@ -923,7 +914,7 @@ detect_host
 require_resource >/dev/null
 
 section "Release ${RELEASE_TAG}"
-echo "  package versions: ${PACKAGE_VERSIONS[*]}"
+echo "  package version: ${PACKAGE_VERSION}"
 echo "  prerelease:      ${PRERELEASE}"
 
 if [[ -n "$SKIP_RETAG" ]]; then
