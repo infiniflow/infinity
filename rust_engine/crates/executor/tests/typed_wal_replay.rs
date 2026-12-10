@@ -291,16 +291,14 @@ async fn a_typed_vector_survives_a_replay_a_search_and_a_second_crash() {
         assert_vector(&row[1], i, "the replayed vector differs");
     }
 
-    // A vector search over the replayed rows: the reader takes the `f32`s,
-    // never the text, so this is the path that would break first.
+    // Search the WAL tail directly with no vector index.
     let mut results = reopened
-        .execute(&format!("SELECT id FROM {table} ORDER BY id;"))
+        .execute(&format!(
+            "SELECT id FROM {table} SEARCH MATCH VECTOR (emb, [11.0, 12.0, -1.5, 0.25], 'float', 'l2', 1);"
+        ))
         .await
         .unwrap();
-    match results.remove(0) {
-        QueryResult::Rows { rows, .. } => assert_eq!(rows.rows().len(), ROWS),
-        other => panic!("expected rows, got {other:?}"),
-    }
+    assert_eq!(results.remove(0).rows_text(), vec![vec!["11".to_string()]]);
     drop(reopened);
 
     // Second crash: the checkpoint this reopen ran must not have dropped the
