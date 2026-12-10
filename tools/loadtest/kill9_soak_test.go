@@ -69,12 +69,17 @@ func TestKill9Soak(t *testing.T) {
 	go func() {
 		done <- soak.supervise(t, bin, dir, address, httpAddress, interval, recovery, ready, stop)
 	}()
+	stopSupervisor := func() {
+		soak.killMu.Lock()
+		close(stop)
+		soak.killMu.Unlock()
+	}
 	supervisorDone := false
 	defer func() {
 		if supervisorDone {
 			return
 		}
-		close(stop)
+		stopSupervisor()
 		if err := <-done; err != nil {
 			t.Errorf("kill9 supervisor: %v", err)
 		}
@@ -89,7 +94,7 @@ func TestKill9Soak(t *testing.T) {
 	}
 	run := &Run{Cfg: cfg, T: t, soak: soak}
 	run.Execute()
-	close(stop)
+	stopSupervisor()
 	err = <-done
 	supervisorDone = true
 	if err != nil {
@@ -112,6 +117,7 @@ func TestKill9Soak(t *testing.T) {
 }
 
 type kill9Soak struct {
+	killMu     sync.Mutex // orders workload shutdown against sending SIGKILL
 	mu         sync.Mutex // held while replacing the server and probing readiness
 	err        error
 	generation atomic.Int64
@@ -656,10 +662,21 @@ func (s *kill9Soak) supervise(t *testing.T, bin, dir, address, httpAddress strin
 			stalled = 0
 		}
 		prevOps, prevUnique, prevUniquePhase = ops, unique, phase
+		s.killMu.Lock()
+		select {
+		case <-stop:
+			s.killMu.Unlock()
+			s.mu.Unlock()
+			stopKill9Server(cmd, exited)
+			return nil
+		default:
+		}
 		started := time.Now()
 		s.current.Store(&kill9Round{number: int64(round), phase: phase, started: started, first: make(map[string]kill9RequestTiming)})
 		s.generation.Add(1)
-		if err := cmd.Process.Kill(); err != nil {
+		err = cmd.Process.Kill()
+		s.killMu.Unlock()
+		if err != nil {
 			s.err = err
 			s.mu.Unlock()
 			<-exited

@@ -3738,6 +3738,7 @@ impl Engine {
         if appends.is_empty() && deletes.is_empty() {
             return Ok(());
         }
+        let mut applied_rows = 0;
         let mut order: Vec<String> = Vec::new();
         let mut rows: std::collections::HashMap<String, Vec<(usize, Vec<Value>)>> =
             Default::default();
@@ -3930,6 +3931,7 @@ impl Engine {
                 }
             }
             // One `create` per append transaction, stamped with its commit ts.
+            applied_rows += attributed.len();
             let record = self.note_append(&table, attributed.len(), false, None);
             self.settle_append_at(&table, record, append.commit_ts);
             // Straight into the columnar buffer, with the attribution the frame
@@ -3963,7 +3965,7 @@ impl Engine {
         }
         common::log_info!(
             "recover_into.apply replay: rows={} typed_vec_cells={} text_rows={}",
-            rows.values().map(|rows| rows.len()).sum::<usize>(),
+            applied_rows,
             REPLAY_TYPED_VEC_CELLS.load(std::sync::atomic::Ordering::Relaxed),
             REPLAY_TEXT_ROWS.load(std::sync::atomic::Ordering::Relaxed)
         );
@@ -5983,6 +5985,23 @@ impl Engine {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    /// Identify the buffered rows in a batch without reading their cells.
+    pub(crate) fn buffered_row_ids_for(
+        &self,
+        table: &str,
+        ids: &std::collections::HashSet<usize>,
+    ) -> std::collections::HashSet<usize> {
+        let key = self.table_key(table);
+        let tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get(&key) else {
+            return Default::default();
+        };
+        ids.iter()
+            .copied()
+            .filter(|seq| entry.pending_rows.index_of(*seq).is_some())
+            .collect()
     }
 
     /// The buffered rows among `ids`, looked up once for the whole batch: the

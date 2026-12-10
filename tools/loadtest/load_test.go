@@ -19,6 +19,7 @@ package loadtest
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/rand"
 	"os"
@@ -506,8 +507,7 @@ func (r *Run) phaseCreate() {
 		}
 		wg.Wait()
 		close(errCh)
-		for err := range errCh {
-			r.failPhase(fmt.Errorf("create table: %w", err))
+		if r.finishWorkers("create table", errCh) {
 			return
 		}
 	}
@@ -548,8 +548,7 @@ func (r *Run) phaseCreate() {
 		}
 		wg.Wait()
 		close(errCh)
-		for err := range errCh {
-			r.failPhase(fmt.Errorf("create indexes: %w", err))
+		if r.finishWorkers("create indexes", errCh) {
 			return
 		}
 		indexDuration := time.Since(indexStart)
@@ -607,6 +606,29 @@ func tableNames(resp interface{}) []string {
 		return nil
 	}
 	return strings.Fields(rest[:j])
+}
+
+// finishWorkers drains a closed error channel before deciding whether the phase may retry.
+func (r *Run) finishWorkers(phase string, errs <-chan error) bool {
+	var failures []error
+	var interruption error
+	for err := range errs {
+		if r.interrupted(err) {
+			if interruption == nil {
+				interruption = err
+			}
+			continue
+		}
+		failures = append(failures, err)
+	}
+	if err := errors.Join(failures...); err != nil {
+		r.T.Fatalf("%s: %v", phase, err)
+	}
+	if interruption != nil {
+		r.phaseErr = fmt.Errorf("%s: %w", phase, interruption)
+		return true
+	}
+	return false
 }
 
 // phaseIngest runs P1: build rows, embed them, insert them.
@@ -697,8 +719,7 @@ func (r *Run) phaseIngest() {
 	}
 	wg.Wait()
 	close(errCh)
-	for err := range errCh {
-		r.failPhase(fmt.Errorf("ingest: %w", err))
+	if r.finishWorkers("ingest", errCh) {
 		return
 	}
 
@@ -1311,19 +1332,6 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 	if len(writerErrs) > 0 {
 		r.T.Errorf("P7: %d writer error(s); first: %v", len(writerErrs), writerErrs[0])
 	}
-	if interruption != nil {
-		r.phaseErr = interruption
-		return
-	}
-
-	var all []time.Duration
-	all = allReadLatencies(&readLats)
-	p50, p99 := percentiles(all)
-	if aborted.Load() {
-		r.T.Errorf("P7: server stopped answering; phase aborted after %s", dur)
-	} else if readers > 0 && len(all) == 0 {
-		r.T.Errorf("P7: %d readers configured, but 0 reads succeeded (first error: %v)", readers, firstReadErr)
-	}
 	// A half-dead server still answers a fraction of the reads, and the phase
 	// then runs its full window and reports a latency that says nothing about
 	// the server. Bound the error rate over everything the phase attempted.
@@ -1336,6 +1344,19 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 				rate*100, attempts, maxReadErrorRate*100, firstReadErr,
 			)
 		}
+	}
+	if interruption != nil {
+		r.phaseErr = interruption
+		return
+	}
+
+	var all []time.Duration
+	all = allReadLatencies(&readLats)
+	p50, p99 := percentiles(all)
+	if aborted.Load() {
+		r.T.Errorf("P7: server stopped answering; phase aborted after %s", dur)
+	} else if readers > 0 && len(all) == 0 {
+		r.T.Errorf("P7: %d readers configured, but 0 reads succeeded (first error: %v)", readers, firstReadErr)
 	}
 	detail := fmt.Sprintf("%d readers / %d writers for %s (%d fixed clients): %d reads, p50 %s p99 %s, %d read errors, %d rows written",
 		readers, writers, dur, len(r.clients), len(all), p50.Round(time.Microsecond), p99.Round(time.Microsecond),

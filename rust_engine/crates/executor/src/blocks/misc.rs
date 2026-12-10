@@ -706,10 +706,10 @@ impl<'a> BlockCursor<'a> {
             }
             // A row the append buffer holds has no block bytes; it is collected
             // for the final batch instead of being looked for in the block.
-            let pending = self.engine.buffered_rows_for(&self.table, &live);
+            let pending = self.engine.buffered_row_ids_for(&self.table, &live);
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
-                if pending.contains_key(seq) {
+                if pending.contains(seq) {
                     buffered.push(*seq as u64);
                 } else {
                     wanted.insert(*seq);

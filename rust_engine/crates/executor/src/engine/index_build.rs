@@ -17,14 +17,6 @@ use catalog::IndexMeta;
 use index::maintain::IndexMaintainer;
 use std::sync::atomic::AtomicU64;
 
-/// How long one index may spend in [`Engine::recover_mem_index`] before the
-/// startup log names it.
-///
-/// The walk is per index and the whole of it is worth a line only when it is
-/// slow: an index whose chunks cover every row costs a catalog read and stays
-/// quiet, and one that has to fill a gap says how many rows it filled and how
-/// long it took. Without a threshold a 40-table database would log 40 lines on
-/// every start to report that nothing happened.
 /// Table-level facts a secondary index's coverage check needs, computed once
 /// per table for one open.
 ///
@@ -68,6 +60,14 @@ static REBUILD_SPARSE_US: AtomicU64 = AtomicU64::new(0);
 /// Third group: the per-index catalog work both loops repeat.
 static WALK_TEXT_CALL_US: AtomicU64 = AtomicU64::new(0);
 
+/// How long one index may spend in [`Engine::recover_mem_index`] before the
+/// startup log names it.
+///
+/// The walk is per index and the whole of it is worth a line only when it is
+/// slow: an index whose chunks cover every row costs a catalog read and stays
+/// quiet, and one that has to fill a gap says how many rows it filled and how
+/// long it took. Without a threshold a 40-table database would log 40 lines on
+/// every start to report that nothing happened.
 const SLOW_INDEX_RECOVERY_MS: u128 = 20;
 
 /// End offset of the continuous chunk prefix. An invalid segment has no
@@ -173,9 +173,8 @@ impl Engine {
     }
 
     /// [`Self::rebuild_indexes`] for online maintenance: no shared snapshot
-    /// (a compaction may be mid-flight on another table), so every index's
-    /// facts are read fresh and row-count errors propagate instead of
-    /// degrading into a forced gap.
+    /// (a compaction may be mid-flight on another table), so each index
+    /// rereads the table facts.
     pub(crate) fn rebuild_indexes_uncached(&self) -> Result<()> {
         self.rebuild_indexes_inner(None)
     }
@@ -3473,10 +3472,27 @@ impl Engine {
                     // `synced` watermark, which the background WAL checkpoint
                     // reads to decide what it may declare recovered.
                     let store = self.storage.catalog.store().clone();
-                    let ok = crate::scheduler::scheduler()
-                        .spawn_blocking(move || store.flush().is_ok())
-                        .await;
-                    common::log_info!("[FT] flush window_ms={window_ms} ok={ok} written={wrote}");
+                    match crate::scheduler::scheduler()
+                        .spawn_blocking(move || store.flush())
+                        .await
+                    {
+                        Ok(()) => common::log_info!(
+                            "[FT] flush window_ms={window_ms} ok=true written={wrote}"
+                        ),
+                        Err(err) => {
+                            // Release this reservation only if a later flush
+                            // has not already claimed the throttle window.
+                            let _ = LAST_FT_FLUSH_MS.compare_exchange(
+                                now,
+                                last,
+                                std::sync::atomic::Ordering::Relaxed,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            common::log_error!(
+                                "[FT] flush window_ms={window_ms} ok=false written={wrote}: {err}"
+                            );
+                        }
+                    }
                 }
             }
         }
