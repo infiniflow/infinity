@@ -456,16 +456,15 @@ func parseBetweenExpression(expr string) *Expression {
 		return nil
 	}
 
-	bounds := expr[betweenIdx+len(" BETWEEN "):]
-	andIdx := findTopLevelOperator(bounds, " AND ")
-	if andIdx == -1 {
+	value, err := parseExpressionInternal(expr[:betweenIdx])
+	if err != nil {
 		return nil
 	}
 
-	value, err1 := parseExpressionInternal(expr[:betweenIdx])
-	lower, err2 := parseExpressionInternal(bounds[:andIdx])
-	upper, err3 := parseExpressionInternal(bounds[andIdx+len(" AND "):])
-	if err1 != nil || err2 != nil || err3 != nil {
+	// Both bounds must parse. An AND inside a CASE leaves an incomplete bound.
+	bounds := expr[betweenIdx+len(" BETWEEN "):]
+	lower, upper, found := splitByOperator(bounds, "AND")
+	if !found {
 		return nil
 	}
 

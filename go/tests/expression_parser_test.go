@@ -378,6 +378,8 @@ func TestParseExprBetween(t *testing.T) {
 	}{
 		{"between integers", "c1 BETWEEN 1 AND 10", "between(c1, 1, 10)"},
 		{"between floats", "c1 BETWEEN 0.5 AND 1.5", "between(c1, 0.500000, 1.500000)"},
+		{"case in lower bound", "a BETWEEN CASE WHEN b AND c THEN 1 ELSE 2 END AND 3", "between(a, case when and(b, c) then 1 else 2 end, 3)"},
+		{"case in upper bound", "a BETWEEN 1 AND case when b and c then 2 else 3 end", "between(a, 1, case when and(b, c) then 2 else 3 end)"},
 	}
 
 	for _, tt := range tests {
