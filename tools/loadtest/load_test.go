@@ -1137,6 +1137,8 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 	var readErrs atomic.Int64
 	var firstReadErrOnce sync.Once
 	var firstReadErr error
+	var interruptedOnce sync.Once
+	var interruption error
 	var aborted atomic.Bool // set once the server is gone; stops the phase
 	var wg sync.WaitGroup
 
@@ -1185,11 +1187,13 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 					// A cancelled context is the phase ending, not a failure;
 					// the SDK surfaces it as an error like any other.
 					if phaseCtx.Err() == nil {
+						if r.interrupted(err) {
+							interruptedOnce.Do(func() { interruption = err })
+							stopPhase()
+							break
+						}
 						readErrs.Add(1)
 						firstReadErrOnce.Do(func() { firstReadErr = err })
-						if r.interrupted(err) {
-							stopPhase()
-						}
 						// Back off on failure. Without this, a server that has
 						// gone away turns the reader loop into a busy spin: one
 						// run recorded 33,572,219 errors in 10 s and the error
@@ -1215,11 +1219,13 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 	var writerErrMu sync.Mutex
 	var writerErrs []error
 	recordWriterErr := func(err error) {
+		if r.interrupted(err) {
+			interruptedOnce.Do(func() { interruption = err })
+			stopPhase()
+			return
+		}
 		writerErrMu.Lock()
 		writerErrs = append(writerErrs, err)
-		if r.interrupted(err) {
-			stopPhase()
-		}
 		writerErrMu.Unlock()
 	}
 	// Per writer, not for the phase. A shared cap makes the writer count a
@@ -1279,11 +1285,12 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 		}(i)
 	}
 	wg.Wait()
-	for _, err := range append(writerErrs, firstReadErr) {
-		if r.interrupted(err) {
-			r.phaseErr = err
-			return
-		}
+	if len(writerErrs) > 0 {
+		r.T.Errorf("P7: %d writer error(s); first: %v", len(writerErrs), writerErrs[0])
+	}
+	if interruption != nil {
+		r.phaseErr = interruption
+		return
 	}
 
 	var all []time.Duration
@@ -1293,9 +1300,6 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 		r.T.Errorf("P7: server stopped answering; phase aborted after %s", dur)
 	} else if readers > 0 && len(all) == 0 {
 		r.T.Errorf("P7: %d readers configured, but 0 reads succeeded (first error: %v)", readers, firstReadErr)
-	}
-	if writers > 0 && len(writerErrs) > 0 {
-		r.T.Errorf("P7: %d writer error(s); first: %v", len(writerErrs), writerErrs[0])
 	}
 	// A half-dead server still answers a fraction of the reads, and the phase
 	// then runs its full window and reports a latency that says nothing about
