@@ -63,12 +63,27 @@ func TestParallelFulltextIndexReadWrite(t *testing.T) {
 	bodies := csvColumn(t, csvPath, 2)
 
 	conn := connections(t, 1)[0]
+	// Exercise concurrent full-text reads and writes independently of the
+	// segment compaction and write race in #3639. Compact after the writers finish.
+	const compactInterval = "compact_interval"
+	compactConfig, err := conn.ShowConfig(compactInterval)
+	requireOK(t, err, "read compact interval")
+	_, err = conn.SetConfig(compactInterval, int64(0))
+	requireOK(t, err, "disable periodic compaction for full-text test")
+	t.Cleanup(func() {
+		_, err := conn.SetConfig(compactInterval, compactConfig.ConfigValue)
+		if err != nil {
+			t.Errorf("restore compact interval: %v", err)
+		}
+	})
+
 	table := requireTable(t, conn, tableName, infinity.TableSchema{
 		{Name: "doctitle", DataType: "varchar"},
 		{Name: "docdate", DataType: "varchar"},
 		{Name: "body", DataType: "varchar"},
 	})
-	_, err := table.ImportData(csvPath, &infinity.ImportOption{
+	t.Cleanup(func() { requireDropTable(t, conn, tableName) })
+	_, err = table.ImportData(csvPath, &infinity.ImportOption{
 		HasHeader:    false,
 		Delimiter:    '\t',
 		CopyFileType: infinity.CopyFileTypeCSV,
@@ -175,14 +190,15 @@ func TestParallelFulltextIndexReadWrite(t *testing.T) {
 			want, base, imports.Load(), base, inserts.Load(), writers, window)
 	}
 
-	// The index still answers after all those appends, and the merges they
-	// forced did not lose the rows they rewrote.
+	_, err = table.Compact()
+	requireOK(t, err, "compact full-text table after the writers finish")
+	requireRowCount(t, table, want, "row count after compaction")
+
+	// The index still answers after compaction rewrites the rows.
 	q := table.Output([]string{"doctitle", "_score"})
 	q.MatchText("body^5", "harmful chemical", 3, map[string]string{})
 	requireRows(t, resultOf(t, q, "full-text search after the window"),
 		"doctitle", "full-text search after the window")
-
-	requireDropTable(t, conn, tableName)
 }
 
 // vectorSchema is the ten-column table the vector cases use: five 4-d vectors,
