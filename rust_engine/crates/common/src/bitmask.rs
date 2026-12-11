@@ -271,6 +271,10 @@ impl RowBitmap {
         self.rows.insert(row)
     }
 
+    pub fn insert_range(&mut self, range: std::ops::Range<u64>) {
+        self.rows.insert_range(range);
+    }
+
     pub fn remove(&mut self, row: u64) -> bool {
         self.rows.remove(row)
     }

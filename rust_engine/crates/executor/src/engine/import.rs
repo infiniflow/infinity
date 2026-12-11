@@ -220,6 +220,7 @@ impl Engine {
             key: self.table_key(table),
             table: self.qualified_table(table),
             staged: Vec::new(),
+            segments: Vec::new(),
             committed: false,
         }
     }
@@ -240,6 +241,12 @@ impl Engine {
         let result = self.copy_from_inner(table, path, opts).await;
         if result.is_ok() {
             self.settle_import_extent(table, &before);
+            // `copy_from_inner` has dropped `batch_gate` and `staging_imports`.
+            // Wait for already-synced commits (including this import) to become
+            // visible, then run sparse/PLAID capacity dumps so `write_plaid_index`
+            // sees the imported rows without holding `batch_gate`.
+            self.txn.wait_visible(self.txn.wal_appended_ts()).await;
+            Box::pin(self.dump_sparse_and_multivector_over_capacity(table)).await;
         }
         result
     }
@@ -486,13 +493,15 @@ impl Engine {
                     });
                     let take = (batch.len() - start).min(room);
                     let (range, next_cursor) = match current {
-                        Some(cursor) => self.reserve_import_rows(table, take, cursor).await?,
+                        Some(cursor) => self.reserve_import_rows(table, take, cursor),
                         None => {
                             let opened = self.begin_import(table).await?;
-                            self.reserve_import_rows(table, take, opened).await?
+                            staging.note_segment(opened.segment);
+                            self.reserve_import_rows(table, take, opened)
                         }
                     };
                     let base = range.base;
+                    staging.note_segment((base >> 32) as u32);
                     cursor = Some(next_cursor);
                     batches_all.push(take);
                     self.note_index_insert(table, take);
@@ -569,18 +578,14 @@ impl Engine {
             staged_rows.flush()?;
             // One `create` boundary per staged batch, across every segment this
             // statement opened.
-            self.commit_import_chunk(table, t, &segments, &staged_rows, &batches_all)
+            let (_ts, post_err) = self
+                .commit_import_chunk(table, t, &segments, &staged_rows, &batches_all, || {
+                    staging.committed();
+                })
                 .await?;
-            // `live_rows` is what the query path's cache freshness and index
-            // coverage gates compare against, and it adds a *delta* to a
-            // published count - so every write path has to report its rows.
-            // `INSERT` does (`note_live_rows` in the commit hook), `COPY` did
-            // not: a table loaded by `COPY` kept the count of whatever last
-            // published it (`row_count`, or a vector cache build over the rows
-            // of the time), which made a stale vector cache look fresh and let
-            // an index that covers part of the table pass the coverage gate.
-            self.note_live_rows(table, staged as isize);
-            staging.committed();
+            if let Some(err) = post_err {
+                return Err(err);
+            }
         } else {
             drop(t);
         }
@@ -735,6 +740,7 @@ impl Engine {
         // `ApplySegmentIDs`: stage every capacity-sized segment extent first so
         // the entire COPY commits in a single transaction, matching the CSV
         // path's one-transaction contract.
+        let mut staging = self.stage_import(table).await;
         let mut extents: Vec<(usize, Vec<Vec<Literal>>)> = Vec::new();
         let mut segments: Vec<u32> = Vec::new();
         let mut cmds = Vec::new();
@@ -743,13 +749,18 @@ impl Engine {
             let take = rest.len().min(Self::SEGMENT_CAPACITY);
             let tail = rest.split_off(take);
             let opened = self.begin_import(table).await?;
-            let (range, _cursor) = self.reserve_import_rows(table, rest.len(), opened).await?;
+            staging.note_segment(opened.segment);
+            if !segments.contains(&opened.segment) {
+                segments.push(opened.segment);
+            }
+            let (range, _cursor) = self.reserve_import_rows(table, rest.len(), opened);
             let base = range.base;
             let segment = (base >> 32) as u32;
-            cmds.push(self.import_command(table, segment)?);
+            staging.note_segment(segment);
             if !segments.contains(&segment) {
                 segments.push(segment);
             }
+            cmds.push(self.import_command(table, segment)?);
             extents.push((base, rest));
             rest = tail;
         }
@@ -758,7 +769,7 @@ impl Engine {
         }
         let mut t = self.txn.begin();
         t.set_op(TxnOp::Import {
-            table: table.to_string(),
+            table: self.table_key(table),
         });
         t.set_typed_commands(cmds);
         let t_encode = t1.elapsed();
@@ -768,19 +779,54 @@ impl Engine {
         // it commits - a statement that loses its commit leaves neither behind.
         let turn = self.txn.reserve_commit_ts();
         let ts = turn.ts();
-        let ts = self.txn.commit_at_deferred(t, ts).await?;
+        let tkey = self.table_key(table);
+        let rollback_state = std::sync::Mutex::new(None);
+        let append_record = std::sync::Mutex::new(usize::MAX);
+        let ts = self
+            .txn
+            .commit_at_deferred_no_sync_or_rollback(
+                t,
+                ts,
+                async |_txn| {
+                    self.ensure_journals_loaded(table);
+                    {
+                        let tables = self.tables.lock().unwrap();
+                        if let Some(entry) = tables.get(&tkey) {
+                            *rollback_state.lock().unwrap() = Some(entry.import_undo(&segments));
+                        }
+                    }
+                    let rec = self.note_append(table, total_rows, true, None);
+                    *append_record.lock().unwrap() = rec;
+                    for &segment in &segments {
+                        let imported = self.segment_rows(table, segment as usize) as u64;
+                        self.note_import_rows(table, segment, imported);
+                        self.note_import_ts(table, segment, ts);
+                        if imported > 0 {
+                            let mut tables = self.tables.lock().unwrap();
+                            let entry = tables.entry(tkey.clone()).or_default();
+                            std::sync::Arc::make_mut(&mut entry.seg_appends)
+                                .insert(segment, vec![(0, imported as u32, ts)]);
+                        }
+                    }
+                    Ok(())
+                },
+                || {
+                    // Only this statement's own record and segments: a whole-log
+                    // restore would also undo a concurrent statement's settle.
+                    if let Some(undo) = rollback_state.lock().unwrap().take() {
+                        let record = *append_record.lock().unwrap();
+                        let mut tables = self.tables.lock().unwrap();
+                        if let Some(entry) = tables.get_mut(&tkey) {
+                            entry.undo_import(undo, &[record]);
+                        }
+                    }
+                },
+            )
+            .await?;
+        staging.committed();
         let t_commit = t2.elapsed();
         let t3 = std::time::Instant::now();
         let _visible = BottomGuard::new(&self.txn, ts);
-        self.note_append(table, total_rows, true, Some(ts));
-        // The published live-row count, as `INSERT` reports it: the cache
-        // freshness and index coverage gates compare against it.
-        self.note_live_rows(table, total_rows as isize);
-        for &segment in &segments {
-            let imported = self.segment_rows(table, segment as usize) as u64;
-            self.note_import_rows(table, segment, imported);
-            self.note_import_ts(table, segment, ts);
-        }
         // The published rows and the block they land in are one step: a
         // checkpoint that ran between them would compute the block's bitmap
         // coverage from a journal that already had these rows but wrote the
@@ -790,12 +836,20 @@ impl Engine {
         let gate = self.bottom_gate(table);
         let _turn = gate.lock().await;
         let key = self.table_key(table);
+        let append_record = *append_record.lock().unwrap();
         // The gate is held for the whole block below, so this import *is* the
         // table's bottom for its duration: marked, so the block writer and the
         // index builders do not take the gate a second time.
         crate::engine::statements::HeldBottom::scope(&key, async {
             for (base, chunk) in &extents {
                 self.publish_rows(table, *base, chunk)?;
+            }
+            // The published live-row count, as `INSERT` reports it: update only
+            // after `publish_rows` so concurrent index loaders never set
+            // `scanned_rows` past the rows present in `pending_rows`.
+            self.note_live_rows(table, total_rows as isize);
+            if append_record != usize::MAX {
+                self.settle_append_at(table, append_record, ts);
             }
             // `AppendInBlock`: the import's block is readable as soon as the
             // statement commits, exactly like the CSV path.
@@ -847,7 +901,11 @@ impl Engine {
         })
         .await?;
         drop(_turn);
+        let sync_err = self.txn.flush_after_commit(ts).await.err();
         drop(_visible);
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
         // §9.2's row bound. `COPY` has a commit path of its own, and it is the
         // one statement that can put a whole segment into the spann mem index
         // at once - so it checks the bound too, here, with no gate held.
@@ -911,13 +969,15 @@ impl Engine {
             });
             let take = (batch.len() - done).min(room);
             let (range, next_cursor) = match current {
-                Some(cursor) => self.reserve_import_rows(table, take, cursor).await?,
+                Some(cursor) => self.reserve_import_rows(table, take, cursor),
                 None => {
                     let opened = self.begin_import(table).await?;
-                    self.reserve_import_rows(table, take, opened).await?
+                    staging.note_segment(opened.segment);
+                    self.reserve_import_rows(table, take, opened)
                 }
             };
             let base = range.base;
+            staging.note_segment((base >> 32) as u32);
             *cursor = Some(next_cursor);
             batches_all.push(take);
             self.note_index_insert(table, take);
@@ -975,6 +1035,7 @@ impl Engine {
             // One buffer call for the batch: the hook resolves the schema,
             // the coercions and the append log once per call, and paying that
             // per row made the staging loop's own bookkeeping quadratic.
+            staging.note((0..take).map(|k| base + k));
             if !published.is_empty() {
                 self.refresh_block_mirror_extra(table, &published)?;
             }
@@ -1012,7 +1073,6 @@ impl Engine {
             };
             let needs_texts = self.has_text_or_vector_indexes(table);
             let mut texts_by_row: Vec<(usize, Vec<String>)> = Vec::with_capacity(take);
-            staging.note((0..take).map(|k| base + k));
             for (k, row) in batch[done..done + take].iter().enumerate() {
                 self.insert_secondary_keys(&secondary_targets, base + k, row)?;
                 if needs_texts {
@@ -1122,10 +1182,14 @@ impl Engine {
             // nothing to replay; the `?` on the commit is also what makes a
             // failure surface here instead of being swallowed.
             let no_staged_text = StagedRows::new();
-            self.commit_import_chunk(table, t, &segments, &no_staged_text, &batches_all)
+            let (_ts, post_err) = self
+                .commit_import_chunk(table, t, &segments, &no_staged_text, &batches_all, || {
+                    staging.committed();
+                })
                 .await?;
-            self.note_live_rows(table, staged as isize);
-            staging.committed();
+            if let Some(err) = post_err {
+                return Err(err);
+            }
         } else {
             drop(t);
         }
@@ -1538,6 +1602,8 @@ struct ImportStaging<'a> {
     table: String,
     /// Rows the staging loop handed to the index hooks.
     staged: Vec<usize>,
+    /// Segments allocated by this import before commit; removed on abort.
+    segments: Vec<u32>,
     /// Set once the import has committed: its rows are real then.
     committed: bool,
 }
@@ -1548,6 +1614,12 @@ impl ImportStaging<'_> {
         self.staged.extend(seqs);
     }
 
+    fn note_segment(&mut self, seg: u32) {
+        if !self.segments.contains(&seg) {
+            self.segments.push(seg);
+        }
+    }
+
     /// The statement committed; its index entries must stay.
     fn committed(&mut self) {
         self.committed = true;
@@ -1556,12 +1628,45 @@ impl ImportStaging<'_> {
 
 impl Drop for ImportStaging<'_> {
     fn drop(&mut self) {
-        if !self.committed && !self.staged.is_empty() {
-            self.engine.rollback_index_rows(&self.table, &self.staged);
+        if !self.committed {
+            if !self.staged.is_empty() {
+                self.engine.rollback_index_rows(&self.table, &self.staged);
+            }
+            if !self.segments.is_empty() {
+                self.engine
+                    .rollback_import_segments(&self.table, &self.segments);
+            }
         }
         if let Some(entry) = self.engine.tables.lock().unwrap().get_mut(&self.key) {
             entry.staging_imports = entry.staging_imports.saturating_sub(1);
         }
+    }
+}
+
+impl Engine {
+    pub(crate) fn rollback_import_segments(&self, table: &str, segments: &[u32]) {
+        if segments.is_empty() {
+            return;
+        }
+        let key = self.table_key(table);
+        let seg_set: std::collections::HashSet<u32> = segments.iter().copied().collect();
+        let mut tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get_mut(&key) else {
+            return;
+        };
+        for &seg in segments {
+            entry.segments.remove(&seg);
+            if entry.seg_appends.contains_key(&seg) {
+                std::sync::Arc::make_mut(&mut entry.seg_appends).remove(&seg);
+            }
+            entry.staged_import_blocks.retain(|&(s, _), _| s != seg);
+        }
+        if let Some((cur_seg, cur_off, _)) = entry.row_counter {
+            if seg_set.contains(&cur_seg) {
+                entry.row_counter = Some((cur_seg, cur_off.max(1), true));
+            }
+        }
+        entry.retain_buffered(|(seq, _)| !seg_set.contains(&((*seq >> 32) as u32)));
     }
 }
 

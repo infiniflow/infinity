@@ -14,6 +14,17 @@
 
 use super::*;
 
+/// How the passes of [`Engine::compact_picked`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Compacted {
+    /// A pass committed a merge.
+    Merged,
+    /// The picker chose nothing.
+    NothingPicked,
+    /// Every pass found a segment it picked merged by another compaction.
+    Stale,
+}
+
 impl Engine {
     /// The upper bound a checkpoint writes at: the last commit whose bottom half
     /// finished (`NewTxnManager::current_ts_`, the checkpoint's `begin_ts`).
@@ -40,14 +51,37 @@ impl Engine {
     /// picks nothing the reference opens **no** transaction and leaves the
     /// directory untouched; merging anyway would move every row and spend a
     /// timestamp it never spends.
+    ///
+    /// A client's compaction (Thrift `Compact`, REST `PUT …/compact`) runs again
+    /// after a retryable conflict, picking and reading its segments afresh: a
+    /// `DELETE`, `UPDATE`, index or column change that commits while it reads,
+    /// another compaction of the table, or an optimize of one of its segments,
+    /// is a reason to read again, not an error for the caller. A conflict
+    /// reaches the client only when it is still there after
+    /// [`Self::COMPACT_ATTEMPTS`] passes. A compaction that began its
+    /// transaction after its read never reported one there, and lost the
+    /// change instead: the rows a `DELETE` removed came back, a column change
+    /// left the merged rows without it.
+    ///
+    /// Passes that all find their pick merged by another compaction return
+    /// `Ok`: the segments they picked are merged.
     pub async fn compact_table(&self, table: &str) -> Result<()> {
-        let candidates = self.compaction_candidates(table);
-        if candidates.is_empty() {
-            return Ok(());
-        }
-        let built: std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> =
-            Box::pin(self.compact_segments(table, &candidates));
-        built.await
+        self.compact_picked(table, Self::compaction_candidates, Self::COMPACT_ATTEMPTS)
+            .await
+            .map(|_| ())
+    }
+
+    /// How many passes a client's [`Self::compact_table`] makes before it
+    /// returns a retryable conflict. Each pass reads every source row again.
+    pub(crate) const COMPACT_ATTEMPTS: usize = 8;
+
+    /// One pass of [`Self::compact_table`]. The periodic task calls this and
+    /// leaves a failed pass to its next tick. `true` when the pass committed a
+    /// merge.
+    pub(crate) async fn compact_table_once(&self, table: &str) -> Result<bool> {
+        self.compact_picked(table, Self::compaction_candidates, 1)
+            .await
+            .map(|ended| ended == Compacted::Merged)
     }
 
     /// `NewTxn::Compact`: merge every segment of `table` into one new segment.
@@ -56,9 +90,69 @@ impl Engine {
     /// (`TestTxnCompact` calls `NewTxn::Compact` with explicit segment ids), so
     /// it merges unconditionally — even a single segment, which the manual and
     /// periodic tasks would never choose.
+    ///
+    /// Passes that all find a segment they picked merged by another
+    /// compaction leave more than one segment, so they return a retryable
+    /// conflict, as passes that all lose a conflict do.
     pub async fn compact_all_segments(&self, table: &str) -> Result<()> {
-        let all = self.segment_ids(table).await;
-        self.compact_segments(table, &all).await
+        // A table the catalog does not know is an error, not a table with
+        // nothing to merge: the allocator's counters outlive a `DROP`.
+        self.table_meta(&self.table_key(table))?;
+        match self
+            .compact_picked(table, Self::written_segments, Self::COMPACT_ATTEMPTS)
+            .await?
+        {
+            Compacted::Stale => Err(Error::TxnConflict(format!(
+                "every compaction pass of {table} found a segment it picked merged by another"
+            ))),
+            Compacted::Merged | Compacted::NothingPicked => Ok(()),
+        }
+    }
+
+    /// The segments [`Self::compact_all_segments`] merges: every one that holds
+    /// a row. An empty one is a claim its statement has not written yet
+    /// (`compaction_candidates` skips it for the same reason).
+    fn written_segments(&self, table: &str) -> Vec<u32> {
+        self.segment_row_counts(table)
+            .into_iter()
+            .filter(|(_, rows)| *rows > 0)
+            .map(|(segment, _)| segment)
+            .collect()
+    }
+
+    /// Up to `attempts` passes, each merging what `pick` chooses at its start.
+    ///
+    /// A pass ends without a merge in two ways that are reasons to pick again,
+    /// not results: a retryable conflict, and a stale pick - another compaction
+    /// merged a picked segment while this one waited for the table's gate
+    /// (`compact_segments` returns `false`). A conflict reaches the caller only
+    /// when it is still there after the last pass; a stale last pass is
+    /// [`Compacted::Stale`], and the caller says what that means for it.
+    /// The next pass reads only after the statement it lost to is published:
+    /// that statement's WAL record is in by then, and a pass waits for every
+    /// record appended before it began (`compact_segments`).
+    async fn compact_picked(
+        &self,
+        table: &str,
+        pick: fn(&Self, &str) -> Vec<u32>,
+        attempts: usize,
+    ) -> Result<Compacted> {
+        let mut attempt = 1;
+        loop {
+            let sources = pick(self, table);
+            if sources.is_empty() {
+                return Ok(Compacted::NothingPicked);
+            }
+            let pass: std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<bool>> + Send + '_>,
+            > = Box::pin(self.compact_segments(table, &sources));
+            match pass.await {
+                Ok(true) => return Ok(Compacted::Merged),
+                Ok(false) | Err(Error::TxnConflict(_)) if attempt < attempts => attempt += 1,
+                Ok(false) => return Ok(Compacted::Stale),
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     /// `NewTxn::OptimizeIndex` for the full-text indexes of `table`
@@ -459,7 +553,7 @@ impl Engine {
     async fn populate_merged_segment_indexes(
         &self,
         table: &str,
-        merged_segment: u32,
+        _merged_segment: u32,
         indexes: &[catalog::IndexMeta],
         compact_ts: u64,
     ) {
@@ -536,7 +630,6 @@ impl Engine {
             }
         })
         .await;
-        let _ = merged_segment;
         // The chunk files are new: reload the readers so the merged segment is
         // served from them instead of the exact scan.
         self.reload_vector_indexes();
@@ -649,16 +742,100 @@ impl Engine {
     /// segments keeps the rest: only the four become deprecated and the merged
     /// segment takes the next id after **every** segment, not after the picked
     /// ones (`SystemCache::ApplySegmentIDs`).
-    pub(crate) async fn compact_segments(&self, table: &str, sources: &[u32]) -> Result<()> {
+    ///
+    /// `true` when it committed a merge; `false` when a picked segment held no
+    /// row any more once it was this pass's turn: another compaction got there
+    /// first.
+    pub(crate) async fn compact_segments(&self, table: &str, sources: &[u32]) -> Result<bool> {
         // Compaction rewrites segments, so both the manual and the periodic
         // task require `kWritable` (`compaction_process_impl.cpp:270-295`).
         self.ensure_writable()?;
-        // One write batch at a time per table: a compaction moves every row it
-        // merges and drops the buffer entries of the segments it consumed, so
-        // it must not interleave with an import's commit or with its block
-        // write (a row the compaction cleared but never re-published left the
-        // mirror with an empty block).
+        #[cfg(test)]
+        crate::engine::statements::park_compaction(table, "picked").await?;
+        // One compaction at a time per table, serialized with `RENAME TABLE`
+        // too: `_compact` outlives `claim`, so a rename waits until the claim
+        // is either committed or dropped under the original name, and a second
+        // compaction never begins its transaction before the first finishes.
+        let compact_lock = self.compact_lock(table);
+        let _compact = compact_lock.lock().await;
+        // Phase 1: check that every picked segment still holds rows and claim
+        // the merged segment before beginning the transaction or holding the
+        // write gates across the history wait.
+        //
+        // Taking `batch_gate` across the claim excludes any in-flight `COPY`
+        // (which allocates its segment before committing and appends its log
+        // record afterwards). Running `claim_compaction_segment` inside
+        // `between_commits` (`commit_lock`) excludes any mid-commit `INSERT`
+        // and seals any unsealed segment:
+        // - every `INSERT` that reserved rows below `claim` has already
+        //   appended its WAL record (`ts <= last_appended_commit_ts`), and
+        // - every `INSERT` or `COPY` from here on allocates above `claim`.
+        //
+        // Dropping `batch_gate` before `begin_after_history` lets every
+        // earlier `INSERT` finish its bottom half and advance `visible_ts`.
         let gate = self.batch_gate(table);
+        let claim = {
+            let _batch = gate.lock().await;
+            // The segments were picked before the lock. Every compaction of
+            // this table passes `_compact`, so one that held it while this
+            // pass waited has committed, or let its claim go, by now. A picked
+            // segment that holds no row any more is the sign: that compaction
+            // merged it, or it was a claim nobody wrote - an id the allocator
+            // may hand out again, to this very pass's claim, which would then
+            // retire its own merged segment. Either way the pick is stale and
+            // another pass does the work: no commit, and no conflict with the
+            // compaction that went first.
+            let live: std::collections::HashSet<u32> = self
+                .segment_row_counts(table)
+                .into_iter()
+                .filter(|(_, rows)| *rows > 0)
+                .map(|(segment, _)| segment)
+                .collect();
+            if !sources.iter().all(|segment| live.contains(segment)) {
+                return Ok(false);
+            }
+            #[cfg(test)]
+            crate::engine::statements::park_compaction(table, "pre_claim").await?;
+            // The merged segment: one past every id the table has used,
+            // retired ones included, and **claimed** in the allocator before a
+            // source row is read. An `INSERT` allocates inside its own commit,
+            // without the gates this pass holds, so one that commits after
+            // this opens the segment after `claim` instead of writing into a
+            // source segment or at the merged segment's ids.
+            self.txn
+                .between_commits(async || self.claim_compaction_segment(table))
+                .await?
+        };
+        let next_seg = claim.segment;
+        let sources: std::collections::HashSet<u32> = sources.iter().copied().collect();
+        let mut source_ids: Vec<u32> = sources.iter().copied().collect();
+        source_ids.sort_unstable();
+        // Phase 2: begin the transaction **before** anything below reads a
+        // source row, and wait for every commit appended before it to finish
+        // its bottom half (no `batch_gate` or `bottom_gate` is held here).
+        //
+        // That guarantees two things at once:
+        // - every `INSERT` that reserved rows below `claim` (including into an
+        //   unsealed source segment) has published its rows and stamped its
+        //   append record before we read or rebase, and
+        // - every `DELETE`/`UPDATE` in our history has published its
+        //   tombstones, while any `DELETE`, `UPDATE` or column change that
+        //   commits from here on is concurrent and caught by conflict checks.
+        let mut t = self.txn.begin_after_history().await;
+        // `NewTxn::Compact`: exclusive per table against writes and index DDL.
+        // Named as every statement names the table (`db.t`): the rules match
+        // tables by name, so the bare name conflicted with nothing.
+        t.set_op(TxnOp::Compact {
+            table: self.qualified_table(table),
+            segments: source_ids.clone(),
+        });
+        #[cfg(test)]
+        crate::engine::statements::park_compaction(table, "begun").await?;
+        // Phase 3: one write batch at a time per table for the read + commit.
+        // A compaction moves every row it merges and drops the buffer entries
+        // of the segments it consumed, so it must not interleave with an
+        // import's commit or with its block write (a row the compaction
+        // cleared but never re-published left the mirror with an empty block).
         let _batch = gate.lock().await;
         // The table's **bottom** gate is taken here and held for the whole
         // pass, not just across the commit. Two steps below read and write the
@@ -670,14 +847,13 @@ impl Engine {
         // `batch_gate`, so the batch gate alone does not exclude them.
         let compact_gate = self.bottom_gate(table);
         let compact_turn = compact_gate.lock().await;
+        #[cfg(test)]
+        crate::engine::statements::park_compaction(table, "gated").await?;
         // Compaction moves rows between segments without changing how many are
         // live, so the counter survives even though the mirror's row-id
         // snapshot does not (it stops matching the moment the first row moves).
         let live_rows = self.live_row_count(table)?;
         self.invalidate_block_mirror(table);
-        let sources: std::collections::HashSet<u32> = sources.iter().copied().collect();
-        let mut source_ids: Vec<u32> = sources.iter().copied().collect();
-        source_ids.sort_unstable();
         // This pass moves rows by reading the **block files**. A segment the
         // append buffer still holds rows for has not got all of its rows there
         // yet, so those rows are written first - the reference reads rows out of
@@ -696,12 +872,31 @@ impl Engine {
             // so this writes them all.
             let _ = self.write_blocks_bounded_locked(table, u64::MAX);
         }
-        // The layout the row ids were allocated in, before anything moves:
-        // `next_seg` counts from every segment, and the append log is rebased
-        // against it.
-        let layout = self.segment_row_counts(table);
-        // One past every id the table has used, retired ones included.
-        let next_seg = self.next_segment_id(table);
+        #[cfg(test)]
+        crate::engine::statements::park_compaction(table, "claimed").await?;
+        // The layout the row ids were allocated in, before anything moves: the
+        // append log is rebased against it. Only the segments below the claim:
+        // every append made before the claim is in them, every later one is in
+        // a segment above it (`rebase_appends` keeps those after the merge).
+        let layout: Vec<(u32, u64)> = self
+            .segment_row_counts(table)
+            .into_iter()
+            .filter(|(segment, _)| *segment < next_seg)
+            .collect();
+        // Nothing reserves rows below the claim from here on. Every ordinary
+        // `INSERT` below the claim already published during Phase 2, so this
+        // safety check only trips if an uncommitted direct reservation (such
+        // as `EngineTxn::append`) is still open below the claim: retiring a
+        // source segment holding those rows would drop them, and a committed-
+        // prefix block write would stop short of the merged segment.
+        let below_claim: u64 = layout.iter().map(|(_, rows)| rows).sum();
+        let published = self.committed_rows(table, u64::MAX) as u64;
+        let reserved = self.append_totals(table).last().copied().unwrap_or(0);
+        if published < reserved && published < below_claim {
+            return Err(Error::TxnConflict(format!(
+                "an append into {table} has not published the rows it reserved below segment {next_seg}"
+            )));
+        }
         // Only the picked segments' rows move, read one block at a time: a row
         // id names its segment, block and slot, so the walk never materialises
         // the table (compaction moves every row of its sources, and a table
@@ -723,17 +918,26 @@ impl Engine {
                 }
             }
         }
+        // The commit ts each moved row was appended at, run-length encoded over
+        // the merged offsets: a statement still reading below this compaction
+        // is handed merged ids by the full-text caches and must see exactly
+        // the rows it saw in the sources (`MovedSegment`).
+        let moved_runs: Vec<(u32, u32, u64)> = {
+            let tables = self.tables.lock().unwrap();
+            let mut runs: Vec<(u32, u32, u64)> = Vec::new();
+            if let Some(entry) = tables.get(&self.table_key(table)) {
+                for (i, (seq, _)) in rows.iter().enumerate() {
+                    let origin = entry.origin_ts(*seq);
+                    match runs.last_mut() {
+                        Some((_, end, ts)) if *ts == origin && *end == i as u32 => *end += 1,
+                        _ => runs.push((i as u32, i as u32 + 1, origin)),
+                    }
+                }
+            }
+            runs
+        };
         // The new segment starts at its own row-id base (`segment_id << 32`).
         let base = (next_seg as usize) << 32;
-        // Renumber through the transaction so WAL replay reproduces the
-        // compacted state: a row moved from `old` to its destination also
-        // leaves a tombstone for `old`, otherwise replay would resurrect it.
-        let mut t = self.txn.begin();
-        // `NewTxn::Compact`: exclusive per table against writes and index DDL.
-        t.set_op(TxnOp::Compact {
-            table: table.to_string(),
-            segments: source_ids.clone(),
-        });
         // `CompactTxnStore::ToWalEntry`: one `CompactV2` command carrying the
         // merged segment and the deprecated ids, instead of the row moves
         // (`new_txn_data_impl.cpp:753`), followed by the compaction's own
@@ -745,6 +949,8 @@ impl Engine {
                 .await?,
         );
         t.set_typed_commands(cmds);
+        #[cfg(test)]
+        crate::engine::statements::park_compaction(table, "read").await?;
         // `NewTxnManager::CommitTxn`: conflict check -> `PrepareCommitCompact`
         // -> WAL append+fsync. The reference writes the merged rows into the
         // new blocks while the statement runs and the block `version` +
@@ -766,205 +972,350 @@ impl Engine {
         // every other writer of this table. The callback below is a synchronous
         // `FnOnce` on a runtime worker that already holds the commit turn and
         // `commit_lock`, so it can neither `.await` nor take the gate.
-        self.txn
-            .commit_at_deferred_with(t, compact_ts, async |_txn| {
-                // Drop every source position that no compacted row reuses. The
-                // destination positions are exactly `[base, base + rows.len())`; every
-                // other key inside a merged segment is an old copy (including rows
-                // deleted before the compaction that therefore never appear in `rows`)
-                // and must go, or a later scan would see it again. Rows of segments
-                // that were not merged stay where they are.
-                let key = self.table_key(table);
-                {
-                    let mut tables = self.tables.lock().unwrap();
-                    let entry = tables.entry(key).or_default();
-                    entry.row_counter = Some((next_seg, rows.len() as u32, true));
-                    entry.write_batches = 1;
-                    // The merged rows all live in the new segment; their source segment
-                    // metas are garbage collected with the old row keys, while the
-                    // segments this compaction did not pick keep theirs.
-                    entry.segments.retain(|id, _| !sources.contains(id));
-                    if !rows.is_empty() {
-                        entry.segments.insert(
-                            next_seg,
-                            SegmentEntry {
-                                id: next_seg,
-                                rows: rows.len() as u32,
-                            },
-                        );
+        let tkey = self.table_key(table);
+        let rollback_state = std::sync::Mutex::new(None);
+        let _compact_ts = self
+            .txn
+            .commit_at_deferred_no_sync_or_rollback(
+                t,
+                compact_ts,
+                async |_txn| {
+                    let store = self.storage.catalog.store();
+                    let id_log_keys = [
+                        appends_key(&tkey),
+                        append_ts_key(&tkey),
+                        append_copy_key(&tkey),
+                    ];
+                    let saved_id_logs: Vec<(Vec<u8>, Option<Vec<u8>>)> = id_log_keys
+                        .iter()
+                        .map(|k| Ok((k.clone(), store.get(k)?)))
+                        .collect::<Result<_>>()?;
+                    let mut saved_catalog: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+                    let db_id = self.database_id_of(table);
+                    let meta_id = self.storage.catalog.get_table_by_name(table)?.map(|m| m.id);
+                    if let Some(table_id) = meta_id {
+                        let unsealed_key = storage::catalog::catalog_format::catalog_table_tag_key(
+                            &db_id.to_string(),
+                            &table_id.to_string(),
+                            "unsealed_segment_id",
+                        )
+                        .into_bytes();
+                        // A failed read must stop the prepare before it mutates
+                        // anything: `None` here would make the rollback delete a
+                        // key that exists.
+                        saved_catalog.push((unsealed_key.clone(), store.get(&unsealed_key)?));
+                        if !source_ids.is_empty() {
+                            let index_ids: Vec<u64> = self
+                                .storage
+                                .catalog
+                                .list_indexes()?
+                                .iter()
+                                .filter(|im| {
+                                    im.table == table || im.table == self.qualified_table(table)
+                                })
+                                .map(|im| im.id)
+                                .collect();
+                            let db_s = db_id.to_string();
+                            let tbl_s = table_id.to_string();
+                            for &seg in &source_ids {
+                                for &idx_id in &index_ids {
+                                    let pair =
+                                        storage::catalog::catalog_format::catalog_index_segment_key(
+                                            &db_s,
+                                            &tbl_s,
+                                            &idx_id.to_string(),
+                                            seg,
+                                        );
+                                    if let Some(v) = store.get(pair.as_bytes())? {
+                                        saved_catalog.push((pair.as_bytes().to_vec(), Some(v)));
+                                    }
+                                    for (k, v) in
+                                        store.scan_prefix(format!("{pair}|").as_bytes())?
+                                    {
+                                        saved_catalog.push((k, Some(v)));
+                                    }
+                                }
+                            }
+                        }
                     }
-                    // Every structure keyed by a row id refers to the old ids now:
-                    // block-level indexes, the in-memory secondary tails, the full-text
-                    // inverted index, the sparse documents and the vector buffers.
-                    entry.secondary.indexes.clear();
-                    entry.secondary.declared_types.clear();
-                    entry.secondary.disk.clear();
-                    // The full-text caches stay. Dropping them handed the next
-                    // `MATCH` a full rebuild of the column, and a table that keeps
-                    // taking writes is compacted every couple of minutes: on tens
-                    // of thousands of rows that build outlives the next compaction,
-                    // so its publish was refused and the build retried - one query
-                    // blocked for the whole 20 minute gate
-                    // (`TestParallelFulltextIndexReadWrite`, on the query after
-                    // its writers stopped). `reindex_compacted_text` below adds
-                    // the rows this merge moved under their new ids and marks the
-                    // ids they left as overridden, which the sealed read paths
-                    // skip before the top-n cut.
-                    entry.text_epoch = entry.text_epoch.wrapping_add(1);
-                    // A build that is running right now read the ids this
-                    // compaction renumbers: publishing it later would leave the
-                    // table's `MATCH` postings pointing at segments the merge just
-                    // dropped, so the bump makes its publish a no-op. The caches
-                    // kept above are re-stamped on the new epoch: their postings
-                    // still name rows a reader below `compact_ts` can fetch, and
-                    // `reindex_compacted_text` moves them before this commit is
-                    // published.
-                    let epoch = entry.text_epoch;
-                    for built in entry.text_built.values_mut() {
-                        built.0 = epoch;
-                    }
-                    // The merge **renumbers** rows, so a watermark stated in the
-                    // old ids says nothing about the new layout - the ids it
-                    // names were retired and their rows now carry higher ones.
-                    // Clearing it makes the next write take its batch instead of
-                    // skipping it, which is what a renumbered table needs.
-                    entry.built_up_to = 0;
-                    entry.sparse.clear();
-                    entry.mv.clear();
-                    entry.hnsw_mem.clear();
-                    entry.vector.clear();
-                    entry.ivf.clear();
-                    entry.ivf_mem.clear();
-                    // A spann tree is keyed by row id, and the merge renumbers
-                    // every row: the handle is not "a few stale entries" but a
-                    // wrong answer. Drop it here; the rebuild right after the
-                    // commit (`rebuild_spann_in`) refills the tree from the
-                    // merged rows.
-                    entry.spann.clear();
-                    entry.spann_mem.clear();
-                    entry.block_index = None;
-                    entry.block_rows = None;
-                    entry.live_rows = Some(live_rows);
-                    // Every row moved to the merged segment: the files still describe
-                    // the source layout until the next checkpoint rewrites them.
-                    entry.mirror_dirty = true;
-                }
-                // The merged rows are one append of the compaction transaction: the
-                // reference writes every block of the new segment with that commit ts
-                // as its single `create`. The append log keeps the boundaries of the
-                // segments this compaction did not pick - the mirror lays them out in
-                // segment-id order and reads their block `version` files from the same
-                // log - and drops the merged segments' own boundaries.
-                if !rows.is_empty() {
-                    let totals = self.rebase_appends(
-                        table,
-                        &layout,
-                        &sources,
-                        rows.len() as u64,
-                        compact_ts,
-                    );
-                    let tkey = self.table_key(table);
-                    {
+                    let saved_entry = {
                         let mut tables = self.tables.lock().unwrap();
                         let entry = tables.entry(tkey.clone()).or_default();
-                        entry.append_totals = Some(totals.0.clone());
-                        entry.append_ts = Some(totals.1.clone());
-                        // A merge writes the new segment's blocks from the merged rows
-                        // in one go, like an import: the null bitmap covers exactly
-                        // those rows (tail bits of the last byte stay clear).
-                        entry.append_copy = Some(totals.2.clone());
+                        let snap = (
+                            entry.row_counter,
+                            entry.write_batches,
+                            entry.segments.clone(),
+                            entry.block_rows.clone(),
+                            entry.mirror_rows,
+                            entry.live_rows,
+                            entry.mirror_dirty,
+                            entry.append_totals.clone(),
+                            entry.append_ts.clone(),
+                            entry.append_copy.clone(),
+                            entry.open_appends.clone(),
+                            entry.seg_appends.clone(),
+                            entry.imports.clone(),
+                            entry.pending_rows.clone(),
+                            entry.pending_bytes,
+                            std::sync::Arc::clone(&entry.moved_segments),
+                        );
+                        // A writer that allocated after the claim opened a segment
+                        // past the merged one and owns the counter now; moving it back
+                        // would hand that writer's next rows a new segment for nothing.
+                        if !entry
+                            .row_counter
+                            .is_some_and(|(segment, _, _)| segment > next_seg)
+                        {
+                            entry.row_counter = Some((next_seg, rows.len() as u32, true));
+                        }
+                        entry.write_batches = 1;
+                        // The merged rows all live in the new segment; their source segment
+                        // metas are garbage collected with the old row keys, while the
+                        // segments this compaction did not pick keep theirs.
+                        entry.segments.retain(|id, _| !sources.contains(id));
+                        let seg_appends = std::sync::Arc::make_mut(&mut entry.seg_appends);
+                        seg_appends.retain(|id, _| !sources.contains(id));
+                        let moved = std::sync::Arc::make_mut(&mut entry.moved_segments);
+                        moved.retain(|id, _| !sources.contains(id));
+                        if rows.is_empty() {
+                            // Nothing to merge: the claimed segment stays empty and is
+                            // not listed, as no compaction ever wrote it.
+                            entry.segments.remove(&next_seg);
+                            seg_appends.remove(&next_seg);
+                            moved.remove(&next_seg);
+                        } else {
+                            entry.segments.insert(
+                                next_seg,
+                                SegmentEntry {
+                                    id: next_seg,
+                                    rows: rows.len() as u32,
+                                },
+                            );
+                            seg_appends.insert(next_seg, vec![(0, rows.len() as u32, compact_ts)]);
+                            moved.insert(
+                                next_seg,
+                                crate::blocks::MovedSegment {
+                                    compact_ts,
+                                    runs: moved_runs.clone(),
+                                },
+                            );
+                        }
+                        entry.block_index = None;
+                        entry.block_rows = None;
+                        entry.live_rows = Some(live_rows);
+                        // Every row moved to the merged segment: the files still describe
+                        // the source layout until the next checkpoint rewrites them.
+                        entry.mirror_dirty = true;
+                        snap
+                    };
+                    *rollback_state.lock().unwrap() =
+                        Some((saved_entry, saved_id_logs, saved_catalog));
+                    // The merged rows are one append of the compaction transaction: the
+                    // reference writes every block of the new segment with that commit ts
+                    // as its single `create`. The append log keeps the boundaries of the
+                    // segments this compaction did not pick - the mirror lays them out in
+                    // segment-id order and reads their block `version` files from the same
+                    // log - and drops the merged segments' own boundaries.
+                    if !sources.is_empty() {
+                        // Read and rewritten under one lock, so a record stamped
+                        // meanwhile is not written back unstamped.
+                        let rebased = self.with_journals_mut(table, |entry| {
+                            let rebased = Self::rebase_append_logs(
+                                entry.append_totals.as_deref().unwrap_or(&[]),
+                                entry.append_ts.as_deref().unwrap_or(&[]),
+                                entry.append_copy.as_deref().unwrap_or(&[]),
+                                &layout,
+                                &sources,
+                                rows.len() as u64,
+                                compact_ts,
+                            );
+                            entry.append_totals = Some(rebased.totals.clone());
+                            entry.append_ts = Some(rebased.ts.clone());
+                            // A merge writes the new segment's blocks from the merged rows
+                            // in one go, like an import: the null bitmap covers exactly
+                            // those rows (tail bits of the last byte stay clear).
+                            entry.append_copy = Some(rebased.copy.clone());
+                            // The statements still waiting to stamp their record
+                            // (behind this pass's gates) find it where it is now.
+                            for index in entry.open_appends.values_mut() {
+                                *index = rebased.moved.get(*index).copied().unwrap_or(usize::MAX);
+                            }
+                            rebased
+                        });
+                        let _ = self.write_id_log(&appends_key(&tkey), &rebased.totals);
+                        let _ = self.write_id_log(&append_ts_key(&tkey), &rebased.ts);
+                        let _ = self.write_id_log(&append_copy_key(&tkey), &rebased.copy);
+                        if !rows.is_empty() {
+                            // `PopulateIndex` runs inside the compaction transaction too, so the
+                            // new segment's chunks carry its ts and cover the whole segment.
+                            self.note_import_ts(table, next_seg, compact_ts);
+                            self.note_import_rows(table, next_seg, rows.len() as u64);
+                        }
                     }
-                    let _ = self.write_id_log(&appends_key(&tkey), &totals.0);
-                    let _ = self.write_id_log(&append_ts_key(&tkey), &totals.1);
-                    let _ = self.write_id_log(&append_copy_key(&tkey), &totals.2);
-                    // `PopulateIndex` runs inside the compaction transaction too, so the
-                    // new segment's chunks carry its ts and cover the whole segment.
-                    self.note_import_ts(table, next_seg, compact_ts);
-                    self.note_import_rows(table, next_seg, rows.len() as u64);
-                }
-                // `drop|seg|…` / `drop|idx_seg|…` at the compaction's ts: the source
-                // segments stay on disk until `Cleanup`, and a reader at a later ts
-                // ignores them because of these records.
-                if !source_ids.is_empty() {
-                    let db_id = self.database_id_of(table);
-                    let table_id = self
-                        .storage
-                        .catalog
-                        .get_table_by_name(table)?
-                        .map(|m| m.id)
-                        .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-                    let index_ids: Vec<u64> = self
-                        .storage
-                        .catalog
-                        .list_indexes()?
+                    // `drop|seg|…` / `drop|idx_seg|…` at the compaction's ts: the source
+                    // segments stay on disk until `Cleanup`, and a reader at a later ts
+                    // ignores them because of these records.
+                    if !source_ids.is_empty() {
+                        let table_id =
+                            meta_id.ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+                        let index_ids: Vec<u64> = self
+                            .storage
+                            .catalog
+                            .list_indexes()?
+                            .iter()
+                            .filter(|im| {
+                                im.table == table || im.table == self.qualified_table(table)
+                            })
+                            .map(|im| im.id)
+                            .collect();
+                        self.storage.catalog.drop_segments(
+                            &catalog::layout::SegmentSet {
+                                db_id: db_id.to_string(),
+                                table_id: table_id.to_string(),
+                                segments: Vec::new(),
+                            },
+                            &index_ids,
+                            &source_ids,
+                            compact_ts,
+                        )?;
+                    }
+                    // The merged segments' rows are gone with them (they are re-published
+                    // under the new segment's ids below); the rows of segments this
+                    // compaction did not pick stay in the buffer - clearing all of them
+                    // dropped the rows of an import that had committed but whose mirror
+                    // write had not run yet, and the next write then found an empty block.
+                    {
+                        let mut tables = self.tables.lock().unwrap();
+                        if let Some(entry) = tables.get_mut(&tkey) {
+                            entry.retain_buffered(|(seq, _)| {
+                                !sources.contains(&((*seq >> 32) as u32))
+                            });
+                        }
+                    }
+                    let merged: Vec<(usize, Vec<u8>)> = rows
                         .iter()
-                        .filter(|im| im.table == table || im.table == self.qualified_table(table))
-                        .map(|im| im.id)
+                        .enumerate()
+                        .map(|(i, (_, text))| (base + i, text.clone()))
                         .collect();
-                    self.storage.catalog.drop_segments(
-                        &catalog::layout::SegmentSet {
-                            db_id: db_id.to_string(),
-                            table_id: table_id.to_string(),
-                            segments: Vec::new(),
-                        },
-                        &index_ids,
-                        &source_ids,
-                        compact_ts,
-                    )?;
-                }
-                // The merged rows are the new segment's blocks: the compaction is the
-                // one commit whose rows move, so they are handed to the block writer
-                // after `drop|seg|…` - before it, the rewrite would delete the source
-                // segment directories the reference keeps until `Cleanup`.
-                // The merge renumbers every row: whatever the append buffer held for
-                // the source segments is gone with them.
-                // The merged segments' rows are gone with them (they are re-published
-                // under the new segment's ids below); the rows of segments this
-                // compaction did not pick stay in the buffer - clearing all of them
-                // dropped the rows of an import that had committed but whose mirror
-                // write had not run yet, and the next write then found an empty block.
-                {
-                    let tkey = self.table_key(table);
-                    let mut tables = self.tables.lock().unwrap();
-                    if let Some(entry) = tables.get_mut(&tkey) {
-                        entry.retain_buffered(|(seq, _)| !sources.contains(&((*seq >> 32) as u32)));
+                    // Same rule as an import: the published rows and the block they
+                    // land in are one step, or a checkpoint between them writes a block
+                    // whose bitmap coverage came from a journal without these rows.
+                    let _held = crate::engine::statements::HeldBottom::enter(&tkey);
+                    self.publish_encoded_rows_buffered_only(table, &merged)?;
+                    // `PrepareCommitCompact`: the merged segment's blocks and
+                    // records belong to the compaction transaction; writing them here
+                    // (before the frame) is what makes a kill harmless - the
+                    // `drop|seg|…` markers above are in the same pre-frame phase, so
+                    // a replay either sees the merged blocks or none of it.
+                    if !rows.is_empty() && self.has_block_layout(table) {
+                        self.write_blocks_bounded_locked(table, compact_ts)?;
                     }
-                }
-                let merged: Vec<(usize, Vec<u8>)> = rows
-                    .iter()
-                    .enumerate()
-                    .map(|(i, (_, text))| (base + i, text.clone()))
-                    .collect();
-                // Same rule as an import: the published rows and the block they
-                // land in are one step, or a checkpoint between them writes a block
-                // whose bitmap coverage came from a journal without these rows.
-                let _held = crate::engine::statements::HeldBottom::enter(&self.table_key(table));
-                self.publish_encoded_rows(table, &merged)?;
-                // The moved rows are published under their new ids now: add them
-                // to the full-text caches the merge kept (see the note where the
-                // caches are no longer dropped).
-                // Inside the commit callback: no `.await` is allowed here, so
-                // the thread-local form is the one that applies.
-                self.reindex_compacted_text(table, &rows, base, compact_ts)
-                    .await;
-                // `PrepareCommitCompact`: the merged segment's blocks and
-                // records belong to the compaction transaction; writing them here
-                // (before the frame) is what makes a kill harmless - the
-                // `drop|seg|…` markers above are in the same pre-frame phase, so
-                // a replay either sees the merged blocks or none of it.
-                if !rows.is_empty() && self.has_block_layout(table) {
-                    self.write_blocks_bounded_locked(table, compact_ts)?;
-                }
-                drop(_held);
-                Ok(())
-            })
+                    drop(_held);
+                    #[cfg(test)]
+                    crate::engine::statements::park_compaction(table, "blocks").await?;
+                    Ok(())
+                },
+                || {
+                    if let Some((saved_entry, saved_id_logs, saved_catalog)) =
+                        rollback_state.lock().unwrap().take()
+                    {
+                        {
+                            let mut tables = self.tables.lock().unwrap();
+                            let entry = tables.entry(tkey.clone()).or_default();
+                            entry.row_counter = saved_entry.0;
+                            entry.write_batches = saved_entry.1;
+                            entry.segments = saved_entry.2;
+                            entry.block_rows = saved_entry.3;
+                            entry.mirror_rows = saved_entry.4;
+                            entry.live_rows = saved_entry.5;
+                            entry.mirror_dirty = saved_entry.6;
+                            entry.append_totals = saved_entry.7;
+                            entry.append_ts = saved_entry.8;
+                            entry.append_copy = saved_entry.9;
+                            entry.open_appends = saved_entry.10;
+                            entry.seg_appends = saved_entry.11;
+                            entry.imports = saved_entry.12;
+                            entry.pending_rows = saved_entry.13;
+                            entry.pending_bytes = saved_entry.14;
+                            entry.moved_segments = saved_entry.15;
+                            entry.block_index = None;
+                        }
+                        let store = self.storage.catalog.store();
+                        for (k, v) in saved_id_logs {
+                            match v {
+                                Some(bytes) => {
+                                    let _ = store.put(k.as_slice(), bytes.as_slice());
+                                }
+                                None => {
+                                    let _ = store.delete(k.as_slice());
+                                }
+                            }
+                        }
+                        for (k, v) in saved_catalog {
+                            match v {
+                                Some(bytes) => {
+                                    let _ = store.put(k.as_slice(), bytes.as_slice());
+                                }
+                                None => {
+                                    let _ = store.delete(k.as_slice());
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(table) {
+                        let db_id = self.database_id_of(table);
+                        let seg_dir = self
+                            .blocks_root()
+                            .join(format!("db_{db_id}/tbl_{}/seg_{next_seg}", meta.id));
+                        storage::chunk_store::remove_tree(&seg_dir);
+                        let _ = self
+                            .prune_catalog_entries_for_ts(Some((db_id, meta.id, next_seg)), |ts| {
+                                ts == compact_ts
+                            });
+                    }
+                },
+            )
             .await?;
-        drop(compact_turn);
         // `CommitBottomCompact`: the merged rows are visible only once their
         // index entries are in place, so the commit stays unpublished until the
-        // rebuild below finishes - `commit_at_deferred_with` leaves
-        // `finish_bottom` to the caller.
+        // rebuild below finishes - `commit_at_deferred_or_rollback` leaves
+        // `finish_bottom` to the caller, and the guard is that call, armed the
+        // moment the commit is accepted.
         let _visible = BottomGuard::new(&self.txn, compact_ts);
+        {
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(tkey.clone()).or_default();
+            claim.commit();
+            // Every structure keyed by a row id refers to the old ids now:
+            // block-level indexes, the in-memory secondary tails, the full-text
+            // inverted index, the sparse documents and the vector buffers.
+            entry.secondary.indexes.clear();
+            entry.secondary.declared_types.clear();
+            entry.secondary.disk.clear();
+            // The full-text caches stay; `reindex_compacted_text` below adds
+            // the rows this merge moved under their new ids and marks the
+            // ids they left as overridden, which the sealed read paths
+            // skip before the top-n cut.
+            entry.text_epoch = entry.text_epoch.wrapping_add(1);
+            let epoch = entry.text_epoch;
+            for built in entry.text_built.values_mut() {
+                built.0 = epoch;
+            }
+            entry.built_up_to = 0;
+            entry.sparse.clear();
+            entry.mv.clear();
+            entry.hnsw_mem.clear();
+            entry.vector.clear();
+            entry.ivf.clear();
+            entry.ivf_mem.clear();
+            entry.spann.clear();
+            entry.spann_mem.clear();
+        }
+        self.reindex_compacted_text(table, &rows, base, compact_ts)
+            .await;
+        #[cfg(test)]
+        crate::engine::statements::park_compaction(table, "committed").await?;
+        drop(compact_turn);
         // The merge renumbered every row, so every index posting now points at
         // a dead row id. Rebuild the declared indexes from the merged rows.
         self.rebuild_indexes()?;
@@ -981,12 +1332,15 @@ impl Engine {
             .filter(|segment| !sources.contains(segment))
             .chain(std::iter::once(next_seg))
             .collect();
-        self.rebuild_spann_in(table, Some(&live_segments))?;
-        if crate::engine::text_index::ft_trace_enabled(&self.table_key(table)) {
+        crate::engine::state::with_read_ts_override_async(compact_ts, async {
+            self.rebuild_spann_in(table, Some(&live_segments))
+        })
+        .await?;
+        if crate::engine::text_index::ft_trace_enabled(&tkey) {
             let (segments, live_rows) = {
                 let tables = self.tables.lock().unwrap();
                 tables
-                    .get(&self.table_key(table))
+                    .get(&tkey)
                     .map(|e| (e.segments.keys().copied().collect::<Vec<_>>(), e.live_rows))
                     .unwrap_or_default()
             };
@@ -1033,9 +1387,8 @@ impl Engine {
         // still read the pre-merge rows (`TestParallelFulltextIndexReadWrite`,
         // `column "doctitle" is empty`).
         {
-            let tkey = self.table_key(table);
             let mut tables = self.tables.lock().unwrap();
-            let entry = tables.entry(tkey).or_default();
+            let entry = tables.entry(tkey.clone()).or_default();
             entry.text_min_ts = entry.text_min_ts.max(compact_ts);
             let stale: Vec<u64> = entry
                 .text_built
@@ -1066,43 +1419,48 @@ impl Engine {
         // this pass dropped: a cache the process never had (a table whose first
         // statement after open is a compaction, a load that failed) needs the
         // same answer.
-        let Ok(list) = self
+        if let Ok(list) = self
             .storage
             .catalog
             .indexes_of_table(&self.qualified_table(table))
-        else {
-            return Ok(());
-        };
-        let tkey = self.table_key(table);
-        for im in list
-            .iter()
-            .filter(|im| im.index_type.eq_ignore_ascii_case("FULLTEXT"))
         {
-            let cached = {
-                let tables = self.tables.lock().unwrap();
-                tables.get(&tkey).is_some_and(|entry| {
-                    entry.text.get(&im.id).is_some_and(|_| {
-                        entry
-                            .text_built
-                            .get(&im.id)
-                            .is_some_and(|(built_epoch, built_ts)| {
-                                *built_epoch == entry.text_epoch && *built_ts >= entry.text_min_ts
-                            })
+            for im in list
+                .iter()
+                .filter(|im| im.index_type.eq_ignore_ascii_case("FULLTEXT"))
+            {
+                let cached = {
+                    let tables = self.tables.lock().unwrap();
+                    tables.get(&tkey).is_some_and(|entry| {
+                        entry.text.get(&im.id).is_some_and(|_| {
+                            entry
+                                .text_built
+                                .get(&im.id)
+                                .is_some_and(|(built_epoch, built_ts)| {
+                                    *built_epoch == entry.text_epoch
+                                        && *built_ts >= entry.text_min_ts
+                                })
+                        })
                     })
-                })
-            };
-            if cached {
-                continue;
+                };
+                if cached {
+                    continue;
+                }
+                let tokenizer = self.index_tokenizer(table, &im.column);
+                // Best effort: a build that fails here leaves the column on the
+                // exact scan, which is the state a failed index is in everywhere
+                // else too.
+                let _ = self
+                    .text_index_build(table, im.id, &im.column, tokenizer)
+                    .await;
             }
-            let tokenizer = self.index_tokenizer(table, &im.column);
-            // Best effort: a build that fails here leaves the column on the
-            // exact scan, which is the state a failed index is in everywhere
-            // else too.
-            let _ = self
-                .text_index_build(table, im.id, &im.column, tokenizer)
-                .await;
         }
-        Ok(())
+        drop(_batch);
+        let sync_err = self.txn.flush_after_commit(compact_ts).await.err();
+        drop(_visible);
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
+        Ok(true)
     }
 
     /// `WalCmdCompactV2` for a merge of `sources` into `next_seg`

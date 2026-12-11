@@ -137,6 +137,55 @@ pub(crate) fn run_compaction_window_hook(table: &str, at: &str) {
     }
 }
 
+/// What a [`CompactionParkHook`] hands back for a compaction it parks: the
+/// compaction awaits it, and an `Err` fails the compaction at that point.
+#[cfg(test)]
+pub(crate) type ParkedCompaction =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+
+/// Parks a compaction at one of the named points: the argument is the point,
+/// and `None` lets it run on.
+#[cfg(test)]
+pub(crate) type CompactionParkHook = Box<dyn Fn(&str) -> Option<ParkedCompaction> + Send>;
+
+/// [`COMPACTION_WINDOW_HOOK`] for a test that has to run **statements** while
+/// a compaction waits: the parked compaction awaits a future instead of
+/// sleeping on its worker, so the statements it waits for can run on any
+/// worker. Keyed by the table's bare name: the tests of one binary run in
+/// parallel, and one hook for all of them let a test replace another's.
+#[cfg(test)]
+static COMPACTION_PARK_HOOKS: std::sync::Mutex<
+    Option<std::collections::HashMap<String, CompactionParkHook>>,
+> = std::sync::Mutex::new(None);
+
+/// Installs `table`'s park hook; `None` removes it.
+#[cfg(test)]
+pub(crate) fn set_compaction_park_hook(table: &str, hook: Option<CompactionParkHook>) {
+    let mut hooks = COMPACTION_PARK_HOOKS.lock().unwrap();
+    let hooks = hooks.get_or_insert_with(Default::default);
+    match hook {
+        Some(hook) => hooks.insert(table.to_string(), hook),
+        None => hooks.remove(table),
+    };
+}
+
+#[cfg(test)]
+pub(crate) async fn park_compaction(table: &str, at: &str) -> Result<()> {
+    // Taken out of the lock before it is awaited: the guard may not cross an
+    // `.await`.
+    let bare = table.rsplit('.').next().unwrap_or(table);
+    let parked = COMPACTION_PARK_HOOKS
+        .lock()
+        .unwrap()
+        .as_ref()
+        .and_then(|hooks| hooks.get(bare))
+        .and_then(|hook| hook(at));
+    match parked {
+        Some(parked) => parked.await,
+        None => Ok(()),
+    }
+}
+
 /// What [`Engine::publish_text_index`] did with a freshly built index.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextPublish {
@@ -870,6 +919,7 @@ impl Engine {
             self_weak: Mutex::new(std::sync::Weak::new()),
             spann_builds_inflight: Mutex::new(std::collections::HashSet::new()),
             batch_locks: Mutex::new(HashMap::new()),
+            compact_locks: Mutex::new(HashMap::new()),
             bottom_gates: Mutex::new(HashMap::new()),
             bottom_queues: Mutex::new(BottomQueues::default()),
             allocator: Mutex::new(None),
@@ -911,6 +961,7 @@ impl Engine {
         // nowhere, so "the row count is wrong after a kill -9" could only be
         // investigated by reproducing it.
         let mut replayed_commands = 0usize;
+        let mut wal_committed: std::collections::HashSet<u64> = Default::default();
         if wal_enabled {
             // The async replay: a replayed restore awaits the DDL turn and an
             // index publish awaits its chunk write, so the loop is a future.
@@ -920,6 +971,7 @@ impl Engine {
             replayed_commands = engine
                 .txn
                 .replay_commands(applied, async |cmd: &storage::WalCmd, ts| {
+                    wal_committed.insert(ts);
                     crate::wal_bridge::replay_async(&engine, cmd, ts).await
                 })
                 .await?;
@@ -932,6 +984,9 @@ impl Engine {
             engine.reload_all_analyzers();
         }
         mark("replay_commands");
+        if wal_enabled {
+            engine.prune_uncommitted_blocks(applied, engine.txn.current_ts(), &wal_committed)?;
+        }
         // The blocks next, then the WAL's rows on top: what the files carry is
         // already applied, so the replay starts above the newest timestamp they
         // hold (the reference's checkpoint record gives it the same floor).
@@ -940,13 +995,13 @@ impl Engine {
         // checkpoint raised it above another table's rows that were still only
         // in the append buffer, and the replay then skipped their tail
         // (`ix_08: 238 rows after restart, expected 325`).
-        let floors = engine.recover_block_floors()?;
+        let floors = engine.recover_segment_block_floors()?;
         mark("recover_blocks");
         // Two floors, because the two halves of a commit reach the disk in
         // sequence: the KV batch is written first, the block in `CommitBottom`
         // after. A record above `applied` (the newest checkpoint frame) still
-        // has KV work to do; a record above its table's floor still has to reach
-        // a block.
+        // has KV work to do; a record above its segment's floor still has to
+        // reach a block.
         let mut restored_rows = 0usize;
         let mut restored_deletes = 0usize;
         if wal_enabled {
@@ -954,7 +1009,7 @@ impl Engine {
             let mut replayed_deletes = Vec::new();
             engine
                 .txn
-                .recover_into_floors(
+                .recover_into_segment_floors(
                     applied,
                     &floors,
                     &mut replayed_appends,
@@ -980,31 +1035,8 @@ impl Engine {
         // directories of the segments it did not produce - which is how a
         // replayed import lost the rows of every earlier segment.
         for meta in engine.storage.catalog.list_tables().unwrap_or_default() {
-            let key = engine.table_key(&meta.name);
-            let counts = engine.block_segment_row_counts(&key);
-            // The rows the replay put back sit **above** the rows the files
-            // hold, and the map has to cover them: it is what the mirror sizes
-            // each block's window from, so a map that stops at the on-disk
-            // extent left every replayed row in the append buffer while the
-            // checkpoint still raised the floor `CLEANUP` prunes the WAL by -
-            // and the next restart found only the rows the files had.
-            let buffered = engine.buffered_segment_extents(&meta.name);
-            let next = engine.next_row_seq(&key).unwrap_or(0);
-            let mut tables = engine.tables.lock().unwrap();
-            let entry = tables.entry(key).or_default();
-            for (id, rows) in counts.into_iter().chain(buffered) {
-                let segment = entry
-                    .segments
-                    .entry(id)
-                    .or_insert(SegmentEntry { id, rows: 0 });
-                segment.rows = segment.rows.max(rows.min(u32::MAX as u64) as u32);
-            }
-            if next > 0 {
-                entry.row_counter = Some(((next >> 32) as u32, (next & 0xffff_ffff) as u32, false));
-            }
-            entry.write_batches = entry.segments.len();
             mapped_tables += 1;
-            mapped_segments += entry.segments.len();
+            mapped_segments += engine.restore_table_cache(&meta.name, false);
         }
         mark("segment_map");
         engine.rebuild_indexes()?;
@@ -1082,6 +1114,51 @@ impl Engine {
             registration.disarm();
         }
         Ok(engine)
+    }
+
+    /// `MetaTableObject::RestoreTableCache`: maps `table`'s segments, and the
+    /// row id to continue from, into the allocator. They come from the
+    /// catalog's segment/block layer and the blocks' `version` files
+    /// (`GetSegmentRowCount` / `GetCurrentSegmentRowCount`). Returns how many
+    /// segments the map holds.
+    ///
+    /// Once the map holds a segment it is the table's layout, so a table whose
+    /// rows reached the directory without the allocator - a restart, a
+    /// snapshot restore - is mapped before anything allocates. Otherwise the
+    /// first allocation leaves a map of its own segment alone: the next
+    /// checkpoint mirrors only that segment and deletes the directories of the
+    /// others (a replayed import lost the rows of every earlier segment), and a
+    /// compaction reads none of its sources.
+    ///
+    /// `sealed` says whether the last segment is closed to `INSERT`s. A restart
+    /// leaves it open; a snapshot restore closes every segment it brings back
+    /// (`AddNewTableCache` with no unsealed segment, then `ApplySegmentIDs`
+    /// past the last one), so the next `INSERT` opens a segment of its own.
+    pub(crate) fn restore_table_cache(&self, table: &str, sealed: bool) -> usize {
+        let key = self.table_key(table);
+        let counts = self.block_segment_row_counts(&key);
+        // The rows the replay put back sit **above** the rows the files hold,
+        // and the map has to cover them: it is what the mirror sizes each
+        // block's window from, so a map that stops at the on-disk extent left
+        // every replayed row in the append buffer while the checkpoint still
+        // raised the floor `CLEANUP` prunes the WAL by - and the next restart
+        // found only the rows the files had.
+        let buffered = self.buffered_segment_extents(table);
+        let next = self.next_row_seq(&key).unwrap_or(0);
+        let mut tables = self.tables.lock().unwrap();
+        let entry = tables.entry(key).or_default();
+        for (id, rows) in counts.into_iter().chain(buffered) {
+            let segment = entry
+                .segments
+                .entry(id)
+                .or_insert(SegmentEntry { id, rows: 0 });
+            segment.rows = segment.rows.max(rows.min(u32::MAX as u64) as u32);
+        }
+        if next > 0 {
+            entry.row_counter = Some(((next >> 32) as u32, (next & 0xffff_ffff) as u32, sealed));
+        }
+        entry.write_batches = entry.segments.len();
+        entry.segments.len()
     }
 
     /// Best-effort database id for a (possibly qualified) table name.
@@ -1801,6 +1878,26 @@ impl Engine {
         Arc::clone(gates.entry(key).or_default())
     }
 
+    /// The per-table compaction lock (see [`Self::compact_locks`]).
+    ///
+    /// **Lock order.** `compact_lock` sits above both `ddl_lock` and the write
+    /// gates:
+    /// - `compact_segments`: `compact_lock` → `batch_gate` → `bottom_gate` →
+    ///   `WriteTurn` → `commit_lock`.
+    /// - `RENAME TABLE`: `compact_lock(old, new)` (canonical order) →
+    ///   `batch_gate(old, new)` (canonical order) → `ddl_lock` → `WriteTurn` → `commit_lock`.
+    ///
+    /// - `DROP TABLE`: `compact_lock` → `ddl_lock` → `WriteTurn` → `commit_lock`.
+    ///
+    /// Writers (`INSERT`, `COPY`, `DELETE`, `UPDATE`) never take
+    /// `compact_lock`, so holding it across `begin_after_history` cannot block
+    /// any commit's bottom half.
+    pub(crate) fn compact_lock(&self, table: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let key = self.table_key(table);
+        let mut locks = self.compact_locks.lock().unwrap();
+        Arc::clone(locks.entry(key).or_default())
+    }
+
     /// The live-row count, using the incremental counter when available.
     pub(crate) fn live_row_count(&self, table: &str) -> Result<usize> {
         let key = self.table_key(table);
@@ -1813,14 +1910,7 @@ impl Engine {
         {
             return Ok(live);
         }
-        let live = self.row_count(table)?;
-        self.tables
-            .lock()
-            .unwrap()
-            .entry(key)
-            .or_default()
-            .live_rows = Some(live);
-        Ok(live)
+        self.row_count(table)
     }
 
     /// Marks the C++ block mirror stale after a schema or row-id rewrite.
@@ -1842,6 +1932,7 @@ impl Engine {
             entry.block_rows = None;
             entry.block_index = None;
             entry.live_rows = None;
+            entry.live_rows_epoch = entry.live_rows_epoch.wrapping_add(1);
             entry.note_write();
         }
         // The files this engine mapped no longer describe the table: drop the
@@ -2074,6 +2165,37 @@ impl Engine {
         Some(shared)
     }
 
+    /// Runs `f` on the table's entry with its journals loaded, under **one**
+    /// `tables` lock.
+    ///
+    /// A journal update has to be a single step: reading a copy through
+    /// [`Self::ensure_journals`], changing it and storing it back lets two
+    /// writers (an import's record and an insert's settle) each store a copy
+    /// without the other's change - a lost stamp leaves its record unsettled
+    /// forever, and every checkpoint and compaction after it stops there.
+    pub(crate) fn with_journals_mut<T>(
+        &self,
+        table: &str,
+        f: impl FnOnce(&mut crate::engine::state::TableEntry) -> T,
+    ) -> T {
+        let tkey = self.table_key(table);
+        loop {
+            {
+                let mut tables = self.tables.lock().unwrap();
+                let entry = tables.entry(tkey.clone()).or_default();
+                if entry.journals_loaded() {
+                    return f(entry);
+                }
+            }
+            let _ = self.ensure_journals(table);
+        }
+    }
+
+    /// Whether the table's journals are loaded, without copying them.
+    pub(crate) fn ensure_journals_loaded(&self, table: &str) {
+        self.with_journals_mut(table, |_| ());
+    }
+
     /// The append/delete/import journals, rebuilt from the block files on the
     /// first use in this process.
     ///
@@ -2107,15 +2229,19 @@ impl Engine {
             self.journals_from_blocks(&tkey);
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
-        entry.append_totals = Some(appends);
-        entry.append_ts = Some(append_ts);
-        entry.append_copy = Some(append_copy);
-        entry.deleted_ids = Some(deletes);
-        // The journal was just rebuilt: a set built from the old one no longer
-        // describes it.
-        entry.deleted_set = None;
-        entry.delete_ts = Some(delete_ts);
-        entry.imports = Some(imports);
+        // Another thread may have loaded (and since updated) the journals while
+        // this one read the blocks: its copy is the live one.
+        if !entry.journals_loaded() {
+            entry.append_totals = Some(appends);
+            entry.append_ts = Some(append_ts);
+            entry.append_copy = Some(append_copy);
+            entry.deleted_ids = Some(deletes);
+            // The journal was just rebuilt: a set built from the old one no
+            // longer describes it.
+            entry.deleted_set = None;
+            entry.delete_ts = Some(delete_ts);
+            entry.imports = Some(imports);
+        }
         Journals {
             appends: entry.append_totals.clone().unwrap_or_default(),
             append_ts: entry.append_ts.clone().unwrap_or_default(),
@@ -2134,19 +2260,23 @@ impl Engine {
     /// and no other definition can be right: a positional "the last n records"
     /// form cannot tell a row count from a record count.
     pub(crate) fn settle_append_at(&self, table: &str, index: usize, ts: u64) {
-        if index == usize::MAX {
-            return;
-        }
-        let n = self.append_totals(table).len();
-        if n == 0 || index >= n {
-            return;
-        }
-        let mut log = self.append_ts(table);
-        log.resize(n, 0);
-        log[index] = ts;
-        let tkey = self.table_key(table);
-        let mut tables = self.tables.lock().unwrap();
-        tables.entry(tkey).or_default().append_ts = Some(log);
+        // A record `reserve_rows_at` made is found by its ts: a compaction that
+        // committed since may have moved it, or merged it away (`usize::MAX`).
+        // The lookup and the stamp are one step under the lock, so a record a
+        // concurrent writer appends keeps its own slot.
+        self.with_journals_mut(table, |entry| {
+            let index = entry.open_appends.remove(&ts).unwrap_or(index);
+            if index == usize::MAX {
+                return;
+            }
+            let n = entry.append_totals.as_ref().map_or(0, Vec::len);
+            if n == 0 || index >= n {
+                return;
+            }
+            let log = entry.append_ts.get_or_insert_with(Vec::new);
+            log.resize(n, 0);
+            log[index] = ts;
+        });
     }
 
     /// Rewrites the append log after a compaction merged `sources` into a new
@@ -2157,11 +2287,17 @@ impl Engine {
     /// merged segments' rows and appends the new segment's, so every boundary
     /// after a removed segment shifts down by the rows removed before it, the
     /// boundaries *inside* a removed segment disappear, and the new segment's
-    /// single append goes last. A merge of every segment therefore leaves one
-    /// entry, and a partial merge keeps the untouched segments' `version`
-    /// batches exactly as they were.
+    /// single append follows the segments `layout` lists. A merge of every
+    /// segment therefore leaves one entry, and a partial merge keeps the
+    /// untouched segments' `version` batches exactly as they were.
     ///
-    /// Returns `(totals, ts, copy)` in the shape the three logs are stored in.
+    /// `layout` is every segment below the merged one. The appends past its end
+    /// were made while the compaction ran, into segments opened after its claim
+    /// (`claim_compaction_segment`): they stay, after the merged append, with
+    /// their batches unchanged. Dropping them left the log short of rows the
+    /// table holds - a checkpoint then never wrote those rows, and a restart
+    /// lost them.
+    #[cfg(test)]
     pub(crate) fn rebase_appends(
         &self,
         table: &str,
@@ -2169,11 +2305,44 @@ impl Engine {
         sources: &std::collections::HashSet<u32>,
         new_rows: u64,
         new_ts: u64,
-    ) -> (Vec<u64>, Vec<u64>, Vec<u64>) {
+    ) -> RebasedAppends {
         let old_totals = self.append_totals(table);
         let old_ts = self.append_ts(table);
         let old_copy = self.append_copy(table);
-        let mut out = (Vec::new(), Vec::new(), Vec::new());
+        Self::rebase_append_logs(
+            &old_totals,
+            &old_ts,
+            &old_copy,
+            layout,
+            sources,
+            new_rows,
+            new_ts,
+        )
+    }
+
+    /// [`Self::rebase_appends`] over logs the caller already holds, so it can
+    /// rewrite them under the same lock it read them in.
+    pub(crate) fn rebase_append_logs(
+        old_totals: &[u64],
+        old_ts: &[u64],
+        old_copy: &[u64],
+        layout: &[(u32, u64)],
+        sources: &std::collections::HashSet<u32>,
+        new_rows: u64,
+        new_ts: u64,
+    ) -> RebasedAppends {
+        let mut out = RebasedAppends {
+            totals: Vec::new(),
+            ts: Vec::new(),
+            copy: Vec::new(),
+            moved: vec![usize::MAX; old_totals.len()],
+        };
+        let keep = |out: &mut RebasedAppends, i: usize, total: u64| {
+            out.moved[i] = out.totals.len();
+            out.totals.push(total);
+            out.ts.push(old_ts.get(i).copied().unwrap_or(0));
+            out.copy.push(old_copy.get(i).copied().unwrap_or(0));
+        };
         // Walk the old boundaries next to the layout that produced them, so a
         // boundary is dropped exactly when its segment was merged away.
         let mut segment_start = 0u64;
@@ -2186,23 +2355,33 @@ impl Engine {
                 let total = old_totals[i];
                 if !merged && total > segment_start {
                     let shifted = total - removed;
-                    if out.0.last().is_none_or(|last| *last < shifted) {
-                        out.0.push(shifted);
-                        out.1.push(old_ts.get(i).copied().unwrap_or(0));
-                        out.2.push(old_copy.get(i).copied().unwrap_or(0));
+                    if out.totals.last().is_none_or(|last| *last < shifted) {
+                        keep(&mut out, i, shifted);
                     }
                 }
                 i += 1;
+            }
+            if !merged && i < old_totals.len() && old_totals[i] > segment_end {
+                let shifted = segment_end - removed;
+                if out.totals.last().is_none_or(|last| *last < shifted) {
+                    keep(&mut out, i, shifted);
+                }
             }
             if merged {
                 removed += rows;
             }
             segment_start = segment_end;
         }
-        let base = out.0.last().copied().unwrap_or(0);
-        out.0.push(base + new_rows);
-        out.1.push(new_ts);
-        out.2.push(1);
+        let base = out.totals.last().copied().unwrap_or(0) + new_rows;
+        if new_rows > 0 {
+            out.totals.push(base);
+            out.ts.push(new_ts);
+            out.copy.push(1);
+        }
+        let walked = segment_start;
+        for (j, total) in old_totals.iter().enumerate().skip(i) {
+            keep(&mut out, j, base + total.saturating_sub(walked));
+        }
         out
     }
 
@@ -2236,26 +2415,41 @@ impl Engine {
 
     /// How many rows the append log says were committed at or before `bound`.
     ///
-    /// The records are cumulative and in row-id order, so the committed ones are
-    /// a prefix of the table's ids - which is what lets a checkpoint write a
-    /// block without a hole. A record with no timestamp yet belongs to a
-    /// transaction that has not finished (`reserve_rows` without the ts, settled
-    /// by its bottom half), and the count stops there.
+    /// The records are cumulative and in row-id order, so a checkpoint writes
+    /// a dense prefix of the table's ids with no hole. A record with no
+    /// timestamp yet belongs to a transaction that has not finished
+    /// (`reserve_rows` without the ts, settled by its bottom half), and the
+    /// scan stops there.
+    ///
+    /// Timestamps are **not** strictly monotonic once a compaction rebases a
+    /// concurrent `INSERT`: the merged segment sits below the `INSERT`'s
+    /// segment (in segment-id order) with a newer `compact_ts > insert_ts`.
+    /// Breaking on the first `stamp > bound` would skip the older `INSERT`
+    /// after it, letting a checkpoint at `bound = insert_ts` advance the
+    /// replay floor past that `INSERT` without writing its block. Every entry
+    /// before `0` is already committed and settled (the compaction wrote its
+    /// merged segment's blocks inside its commit), so the prefix extends
+    /// through the last entry whose timestamp is at or before `bound`.
     pub(crate) fn committed_rows(&self, table: &str, bound: u64) -> usize {
         let totals = self.append_totals(table);
         let ts = self.append_ts(table);
         let mut prev = 0u64;
-        let mut rows = 0usize;
+        let mut prefix = 0usize;
+        let mut covered = 0usize;
         for (i, total) in totals.iter().enumerate() {
             let batch = total.saturating_sub(prev);
             prev = *total;
             match ts.get(i).copied().unwrap_or(0) {
                 0 => break,
-                stamp if stamp > bound => break,
-                _ => rows += batch as usize,
+                stamp => {
+                    prefix += batch as usize;
+                    if stamp <= bound {
+                        covered = prefix;
+                    }
+                }
             }
         }
-        rows
+        covered
     }
 
     /// The imported extent of `segment`, when it still holds exactly the rows a
@@ -2349,35 +2543,31 @@ impl Engine {
         if count == 0 || first == usize::MAX {
             return;
         }
-        // One journal load for both halves: a second call would clone the
-        // whole cached journal again.
-        let (ids, mut log) = self.load_deletes(table);
-        let n = ids.len();
-        if first >= n {
-            return;
-        }
-        log.resize(n, 0);
-        for value in &mut log[first..(first + count).min(n)] {
-            *value = ts;
-        }
-        let tkey = self.table_key(table);
-        let mut tables = self.tables.lock().unwrap();
-        tables.entry(tkey).or_default().delete_ts = Some(log);
+        self.with_journals_mut(table, |entry| {
+            let n = entry.deleted_ids.as_ref().map_or(0, Vec::len);
+            if first >= n {
+                return;
+            }
+            let log = entry.delete_ts.get_or_insert_with(Vec::new);
+            log.resize(n, 0);
+            for value in &mut log[first..(first + count).min(n)] {
+                *value = ts;
+            }
+        });
     }
 
     /// Stamps the last `count` deletes with the commit timestamp their
     /// transaction got (`BlockVersion::Delete(row_id, commit_ts)`).
     pub(crate) fn settle_delete_ts(&self, table: &str, count: usize, ts: u64) {
-        let (ids, mut log) = self.load_deletes(table);
-        let n = ids.len();
-        if count == 0 || n == 0 {
-            return;
-        }
-        log.resize(n - count.min(n), 0);
-        log.resize(n, ts);
-        let tkey = self.table_key(table);
-        let mut tables = self.tables.lock().unwrap();
-        tables.entry(tkey).or_default().delete_ts = Some(log);
+        self.with_journals_mut(table, |entry| {
+            let n = entry.deleted_ids.as_ref().map_or(0, Vec::len);
+            if count == 0 || n == 0 {
+                return;
+            }
+            let log = entry.delete_ts.get_or_insert_with(Vec::new);
+            log.resize(n - count.min(n), 0);
+            log.resize(n, ts);
+        });
     }
 
     /// Test-only: the production paths call [`Self::reserve_rows_from`].
@@ -2421,8 +2611,73 @@ impl Engine {
         // `committed_rows` count rows that are still in flight. The caller
         // settles it with `settle_append_at` once they are published, which is
         // where the reference's block keeps `created_` and its data together.
-        let _ = ts;
-        self.reserve_rows_inline(table, n, new_segment, new_segment, None)
+        let range = self.reserve_rows_inline(table, n, new_segment, new_segment, None)?;
+        // `ts` names the record until then: the bottom half may wait behind a
+        // compaction that moves the record (see `TableEntry::open_appends`).
+        // Both run inside a commit callback, so no compaction commits between
+        // the record's creation and this line.
+        if range.append != usize::MAX {
+            let key = self.table_key(table);
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(key).or_default();
+            entry.open_appends.insert(ts, range.append);
+            for &(base, count) in range.ranges() {
+                if count > 0 {
+                    let seg = (base >> 32) as u32;
+                    let start = (base & 0xffff_ffff) as u32;
+                    entry.record_seg_append(seg, start, start + count as u32, ts);
+                }
+            }
+        }
+        Ok(range)
+    }
+
+    /// Releases a reservation from [`Self::reserve_rows_at`] when the enclosing
+    /// commit fails before the bottom half can settle it.
+    pub(crate) fn abandon_append_at(&self, table: &str, range: RowRange, ts: u64) {
+        let key = self.table_key(table);
+        let mut tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get_mut(&key) else {
+            return;
+        };
+        let Some(index) = entry.open_appends.remove(&ts) else {
+            return;
+        };
+        if index != usize::MAX {
+            entry.remove_append_record(index);
+        }
+        for &(base, count) in range.ranges().iter().rev() {
+            if count == 0 {
+                continue;
+            }
+            let seg = (base >> 32) as u32;
+            let start_off = (base & 0xffff_ffff) as u32;
+            let end_off = start_off + count as u32;
+            if entry.seg_appends.contains_key(&seg) {
+                let seg_appends = Arc::make_mut(&mut entry.seg_appends);
+                if let Some(runs) = seg_appends.get_mut(&seg) {
+                    if let Some(pos) = runs.iter().rposition(|&r| r == (start_off, end_off, ts)) {
+                        runs.remove(pos);
+                    }
+                    if runs.is_empty() {
+                        seg_appends.remove(&seg);
+                    }
+                }
+            }
+            if entry.segments.get(&seg).is_some_and(|s| s.rows == end_off) {
+                if start_off == 0 {
+                    entry.segments.remove(&seg);
+                } else if let Some(s) = entry.segments.get_mut(&seg) {
+                    s.rows = start_off;
+                }
+                if entry
+                    .row_counter
+                    .is_some_and(|(rc_seg, rc_off, _)| rc_seg == seg && rc_off == end_off)
+                {
+                    entry.row_counter = Some((seg, start_off, false));
+                }
+            }
+        }
     }
 
     /// [`Self::reserve_rows`] with the append's provenance stated separately:
@@ -2445,20 +2700,42 @@ impl Engine {
             return self.reserve_rows_inline(table, n, new_segment, copy, ts);
         };
         let (reply, answer) = tokio::sync::oneshot::channel();
-        let table = table.to_string();
+        // Resolve the caller's session database before crossing onto the
+        // allocator task, which runs outside the session task-local.
+        let table = self.table_key(table);
         // The job body runs on the allocator task and only touches memory, so
         // sending it is a bounded queue push and awaiting the reply is a
         // `oneshot` - neither holds a thread.
         allocator
             .jobs
             .send(Box::new(move |engine| {
-                let _ = reply.send(engine.reserve_rows_inline(&table, n, new_segment, copy, ts));
+                if reply.is_closed() {
+                    return;
+                }
+                let result = engine
+                    .reserve_rows_inline(&table, n, new_segment, copy, ts)
+                    .map(|range| {
+                        // The reply owns an empty COPY segment until ImportStaging
+                        // takes over. Dropping an unread reply releases the claim.
+                        let claim = (new_segment && copy && n == 0).then(|| SegmentClaim {
+                            engine: Arc::clone(engine),
+                            key: table,
+                            segment: (range.base >> 32) as u32,
+                            committed: false.into(),
+                        });
+                        (range, claim)
+                    });
+                let _ = reply.send(result);
             }))
             .await
             .map_err(|_| Error::Txn("the row allocator stopped".into()))?;
-        answer
+        let (range, claim) = answer
             .await
-            .map_err(|_| Error::Txn("the row allocator stopped".into()))?
+            .map_err(|_| Error::Txn("the row allocator stopped".into()))??;
+        if let Some(claim) = claim {
+            claim.commit();
+        }
+        Ok(range)
     }
 
     /// The allocation itself, run on the allocator thread (`TxnAllocator::
@@ -2635,35 +2912,40 @@ impl Engine {
         })
     }
 
+    /// The segment a compaction merges into, claimed **before** it reads a
+    /// source row (`SystemCache::ApplySegmentIDs`, the same zero-row claim
+    /// [`Self::begin_import`] makes).
+    ///
+    /// An `INSERT` allocates inside its own commit and only then waits for the
+    /// table's batch gate, so it can take ids while a compaction holds that
+    /// gate. Computing the merged segment's id on the side, and listing it
+    /// only in the compaction's commit, let such an `INSERT` open the very same
+    /// segment: both wrote `next_seg << 32 | 0..`, and one batch of rows was
+    /// lost. Listed here, the segment is taken, and every later allocation
+    /// opens one after it.
+    ///
+    /// Allocated in place, like the reference's `ApplySegmentIDs` call, not
+    /// through the allocator queue: the claim and the guard that releases it
+    /// are one step. A compaction dropped while its job waited in the queue
+    /// left the job to list the segment with no guard to release it, and the
+    /// job resolved a bare name outside the caller's session, where the
+    /// guard's key did not.
+    pub(crate) fn claim_compaction_segment(&self, table: &str) -> Result<SegmentClaim<&Engine>> {
+        let range = self.reserve_rows_inline(table, 0, true, true, None)?;
+        Ok(SegmentClaim {
+            engine: self,
+            key: self.table_key(table),
+            segment: (range.base >> 32) as u32,
+            committed: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
     /// The import's next batch: continues **its own** segment.
     ///
     /// The table's `row_counter` is shared by every writer, so a concurrent
     /// `INSERT` moves it on; the import must not read it again or its blocks
     /// would start at another writer's offset.
-    pub(crate) async fn reserve_import_rows(
-        &self,
-        table: &str,
-        n: usize,
-        cursor: ImportCursor,
-    ) -> Result<(RowRange, ImportCursor)> {
-        let Some(allocator) = self.allocator() else {
-            return Ok(self.reserve_import_rows_inline(table, n, cursor));
-        };
-        let (reply, answer) = tokio::sync::oneshot::channel();
-        let table = table.to_string();
-        allocator
-            .jobs
-            .send(Box::new(move |engine| {
-                let _ = reply.send(engine.reserve_import_rows_inline(&table, n, cursor));
-            }))
-            .await
-            .map_err(|_| Error::Txn("the row allocator stopped".into()))?;
-        answer
-            .await
-            .map_err(|_| Error::Txn("the row allocator stopped".into()))
-    }
-
-    pub(crate) fn reserve_import_rows_inline(
+    pub(crate) fn reserve_import_rows(
         &self,
         table: &str,
         n: usize,
@@ -2683,6 +2965,11 @@ impl Engine {
                     id: cursor.segment,
                     rows: offset,
                 });
+            if !entry.seg_appends.contains_key(&cursor.segment) {
+                Arc::make_mut(&mut entry.seg_appends)
+                    .entry(cursor.segment)
+                    .or_default();
+            }
             entry.note_write();
         }
         let mut batches = cursor.batches.clone();
@@ -2881,49 +3168,24 @@ impl Engine {
         self.refresh_block_mirror_extra(table, &published)
     }
 
-    /// [`Self::publish_rows`] from the stored text form.
-    ///
-    /// An import streams its batches through one transaction, so it keeps the
-    /// encoded `(row id, text)` pairs rather than a second copy of the parsed
-    /// rows; they are decoded here, once the commit has finished with them.
-    pub(crate) fn publish_encoded_rows<T: AsRef<[u8]>>(
+    /// Decodes `(row id, stored text)` pairs into the table's append buffer
+    /// without mutating `spann_mem` / `unsealed_marks` (used by compaction's
+    /// pre-WAL phase so rollback never leaves stale SPANN vectors).
+    pub(crate) fn publish_encoded_rows_buffered_only<T: AsRef<[u8]>>(
         &self,
         table: &str,
         rows: &[(usize, T)],
     ) -> Result<()> {
-        self.publish_encoded_rows_with(table, rows, |_, _| Ok(()))
-    }
-
-    /// [`Self::publish_encoded_rows`], handing each parsed batch to `also`.
-    ///
-    /// The caller that also maintains the decoded-row cache passes a closure
-    /// here: it gets the `Vec<Value>` this parse produced instead of parsing the
-    /// same text a second time (`append_row_cache` used to).
-    pub(crate) fn publish_encoded_rows_with<T, F>(
-        &self,
-        table: &str,
-        rows: &[(usize, T)],
-        mut also: F,
-    ) -> Result<()>
-    where
-        T: AsRef<[u8]>,
-        F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
-    {
         if rows.is_empty() {
             return Ok(());
         }
         let defaults = self.table_defaults(table).unwrap_or_default();
         let types = self.column_types(table).unwrap_or_default();
-        // Batch by batch: holding the parsed values of the whole file next to
-        // its stored text doubled the peak (4.6 GB resident for a 326 MB
-        // import). Each batch is parsed, appended to the buffer and dropped.
         const CHUNK: usize = 8192;
         let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(CHUNK.min(rows.len()));
         for (seq, text) in rows {
             match self.parse_stored_row(table, &defaults, &types, text.as_ref()) {
                 Ok(values) => published.push((*seq, values)),
-                // Never drop a row because its text form would not parse: the
-                // cells are simply that text, which is what the writer stores.
                 Err(_) => {
                     let raw = String::from_utf8_lossy(text.as_ref()).into_owned();
                     let cells: Vec<Value> = common::row_text::split(&raw)
@@ -2934,14 +3196,12 @@ impl Engine {
                 }
             }
             if published.len() >= CHUNK {
-                also(table, &published)?;
-                self.refresh_block_mirror_extra(table, &published)?;
+                self.refresh_block_mirror_rows_buffered_only(table, &published)?;
                 published.clear();
             }
         }
         if !published.is_empty() {
-            also(table, &published)?;
-            self.refresh_block_mirror_extra(table, &published)?;
+            self.refresh_block_mirror_rows_buffered_only(table, &published)?;
         }
         Ok(())
     }
@@ -3258,21 +3518,47 @@ impl Engine {
         // hands the batch back for the WAL and the commit), so the cache has to
         // be dropped again here: a reader between the two would otherwise
         // repopulate it with the pre-commit schema.
-        let committed = self.txn.commit_at(txn, commit_ts).await;
-        if let Some(tbl) = invalidate_table_name.as_deref() {
-            if index_only {
-                self.storage.catalog.invalidate_table_indexes(tbl);
+        let invalidate = || {
+            if let Some(tbl) = invalidate_table_name.as_deref() {
+                if index_only {
+                    self.storage.catalog.invalidate_table_indexes(tbl);
+                } else {
+                    self.storage.catalog.invalidate_table(tbl);
+                }
             } else {
-                self.storage.catalog.invalidate_table(tbl);
+                self.storage.catalog.invalidate_tables();
             }
-        } else {
-            self.storage.catalog.invalidate_tables();
-        }
-        committed?;
-        // Still under `ddl_guard` (a `DropDatabase` never releases it early):
-        // the post-commit work runs while no other DDL can interleave.
-        if let Some(after) = after_commit {
-            after(&out);
+        };
+        let committed_ts = match Box::pin(self.txn.commit_at_deferred_no_sync_with_applied(
+            txn,
+            commit_ts,
+            async |_| Ok(()),
+            || {},
+            || {
+                // Runs synchronously under `commit_lock` and the commit turn
+                // (and still under `ddl_guard` for non-early-release ops like
+                // `RenameTable` and `DropDatabase`), right after `apply_split`
+                // and before any later writer can enter `commit_deferred_locked`
+                // or reserve row IDs under the renamed table.
+                invalidate();
+                if let Some(after) = after_commit {
+                    after(&out);
+                }
+            },
+        ))
+        .await
+        {
+            Ok(ts) => ts,
+            Err(err) => {
+                invalidate();
+                return Err(err);
+            }
+        };
+        let visible = BottomGuard::new(&self.txn, committed_ts);
+        let sync_err = self.txn.flush_after_commit(committed_ts).await.err();
+        drop(visible);
+        if let Some(err) = sync_err {
+            return Err(err);
         }
         // The catalog records this DDL wrote are made durable by the commit
         // (`apply_split` flushes the store the moment it takes a batch without
@@ -3325,9 +3611,15 @@ impl Engine {
         if let Some(cmd) = typed {
             txn.set_typed_commands(vec![cmd]);
         }
-        let committed = self.txn.commit_at_deferred(txn, commit_ts).await;
+        let committed = self
+            .txn
+            .commit_at_deferred_no_sync_or_rollback(txn, commit_ts, async |_| Ok(()), || {})
+            .await;
         self.storage.catalog.invalidate_tables();
         let ts = committed?;
+        // Armed before the first await: a statement dropped inside its effects
+        // or WAL fsync still publishes the ts it owns.
+        let visible = crate::engine::state::BottomGuard::new(&self.txn, ts);
         // The commit stays invisible until its data is in place; the publish
         // runs even when the effects fail, or the commit barrier would wait for
         // a transaction that already owns a timestamp.
@@ -3335,8 +3627,12 @@ impl Engine {
         // safe to drop once a checkpoint has passed me" needs a finite value,
         // and `u64::MAX` is one no checkpoint ever reaches.
         let effect_result = effects(plan, commit_ts).await;
-        self.txn.finish_bottom(ts);
+        let sync_err = self.txn.flush_after_commit(ts).await.err();
+        drop(visible);
         effect_result?;
+        if let Some(err) = sync_err {
+            return Err(err);
+        }
         Ok(out)
     }
 
@@ -3375,7 +3671,16 @@ impl Engine {
     pub(crate) fn run_select<'a>(&'a self, stmt: &'a Statement) -> SelectFuture<'a> {
         // `WITH` makes this mutually recursive with `run_select_with_ctes`, so
         // the future is boxed rather than named.
-        Box::pin(async move { self.run_select_with_ctes(stmt, &HashMap::new()).await })
+        Box::pin(async move {
+            #[cfg(test)]
+            if let Statement::Select {
+                from: Some(table), ..
+            } = stmt
+            {
+                crate::engine::statements::park_compaction(table, "select_pinned").await?;
+            }
+            self.run_select_with_ctes(stmt, &HashMap::new()).await
+        })
     }
 
     /// [`Self::run_select`] with the CTEs bound by an enclosing `WITH` clause.
@@ -4564,9 +4869,10 @@ impl Engine {
         if let Some(rows) = self.try_rows(table).await? {
             return Ok(rows);
         }
-        let deleted = self.tombstone_set_at(table, crate::read_ts())?;
+        let read_ts = crate::read_ts();
+        let deleted = self.tombstone_set_at(table, read_ts)?;
         Ok(self
-            .pending_rows_of(table)
+            .pending_rows_at(table, read_ts)
             .into_iter()
             .filter(|(seq, _)| !deleted.contains(*seq as u64))
             .collect())
@@ -4640,7 +4946,7 @@ impl Engine {
             .collect();
         let seen: std::collections::HashSet<usize> = rows.iter().map(|(seq, _)| *seq).collect();
         rows.extend(
-            self.pending_rows_of(&name)
+            self.pending_rows_at(&name, crate::read_ts())
                 .into_iter()
                 .filter(|(seq, _)| *seq >= first && !seen.contains(seq)),
         );
@@ -4767,7 +5073,7 @@ impl Engine {
             // `snapshot` counts the rows the *files* hold; the append buffer
             // adds the ones the commits since the checkpoint wrote, so only a
             // short read means the mirror was rewritten under us.
-            if prune.is_empty() && rows.len() < snapshot.len() {
+            if crate::read_ts() == u64::MAX && prune.is_empty() && rows.len() < snapshot.len() {
                 return Ok(None);
             }
         }
@@ -4790,7 +5096,7 @@ impl Engine {
         // holds that the blocks do not, minus the ones deleted since.
         let have: std::collections::HashSet<usize> = out.iter().map(|(seq, _)| *seq).collect();
         out.extend(
-            self.pending_rows_of(table)
+            self.pending_rows_at(table, crate::read_ts())
                 .into_iter()
                 .filter(|(seq, _)| !hidden.contains(*seq as u64) && !have.contains(seq)),
         );
@@ -4844,7 +5150,7 @@ impl Engine {
         // buffer already holds.
         if !self.wide_text_columns(table) {
             if let Some(rows) = self.buffered_rows_values(table, Some(&wanted)) {
-                let deleted = self.tombstone_set(table)?;
+                let deleted = self.tombstone_set_at(table, crate::read_ts())?;
                 let kept: Vec<Vec<Value>> = rows
                     .into_iter()
                     .filter(|(seq, _)| !deleted.contains(*seq as u64))
@@ -4863,7 +5169,9 @@ impl Engine {
         // The files alone hold `snapshot.len()` rows; the append buffer adds
         // the ones the commits since the checkpoint wrote. Fewer than the
         // snapshot means the mirror was rewritten under us.
-        if snapshot.as_ref().is_some_and(|s| batch.row_count < s.len()) {
+        if crate::read_ts() == u64::MAX
+            && snapshot.as_ref().is_some_and(|s| batch.row_count < s.len())
+        {
             return Ok(None);
         }
         Ok(Some(batch))
@@ -4950,7 +5258,6 @@ impl Engine {
     /// for it directly instead of going through a `Vec<Value>`.
     pub(crate) fn row_texts(&self, table: &str, ids: &[u64]) -> Result<Vec<(usize, Vec<u8>)>> {
         let mut out = Vec::with_capacity(ids.len());
-        let mut __fk = 0usize;
         if let Ok(mut cursor) = self.block_cursor(table) {
             for &id in ids {
                 let seq = id as usize;
@@ -5530,7 +5837,7 @@ impl Engine {
     /// but retired** (`overridden`), or it is there and the row could not be
     /// fetched (the block side, not this index). The counts alone cannot say
     /// which: `total_docs` is what decides whether the cache is reused at all.
-    #[cfg(debug_assertions)]
+    #[cfg(any(debug_assertions, test))]
     pub(crate) fn text_index_state(&self, table: &str, index_id: u64, probe: &[u64]) -> String {
         let tkey = self.table_key(table);
         let (shared, live_rows, epoch, built) = {
@@ -6015,18 +6322,7 @@ impl Engine {
         // counter with what they say.
         let reserved = match reserved {
             Some(n) if n > 0 => n,
-            _ => {
-                let published = self.row_count(table).unwrap_or(0);
-                if published > 0 {
-                    self.tables
-                        .lock()
-                        .unwrap()
-                        .entry(tkey.clone())
-                        .or_default()
-                        .live_rows = Some(published);
-                }
-                published
-            }
+            _ => self.row_count(table).unwrap_or(0),
         };
         let (cached, epoch) = self
             .usable_text_index(&key, &tkey, index_id, reserved)
@@ -6679,7 +6975,9 @@ impl Engine {
                 Some(n) => n,
                 None => {
                     drop(tables);
-                    self.row_count(table).unwrap_or(0)
+                    crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+                        self.row_count(table).unwrap_or(0)
+                    })
                 }
             }
         };
@@ -6770,46 +7068,59 @@ impl Engine {
                         // - stay in the tail, where the search scores them
                         // exactly. Only those rows are decoded: reading every
                         // row to find them re-rendered the whole tensor column.
-                        if let Some(all) = self.tensor_row_ids(table, ci) {
-                            let set: std::collections::HashSet<usize> = all
-                                .into_iter()
-                                .filter(|seq| !known.contains(seq))
-                                .map(|seq| seq as usize)
-                                .collect();
-                            if !set.is_empty() {
-                                for (seq, cells) in self
-                                    .read_blocks_candidates_values(table, &[ci], &set)
-                                    .await?
-                                    .1
-                                {
-                                    let Some(cell) = cells.get(ci) else {
-                                        continue;
-                                    };
-                                    let text = match cell {
-                                        Value::Str(s) => s.clone(),
-                                        other => other.to_slt_string(),
-                                    };
-                                    if let Some(doc) = parse_multivector_doc(&text, dims) {
-                                        index.insert(seq as u64, doc);
+                        //
+                        // Run at `u64::MAX` (matching `reserved`, `pending_rows_of`,
+                        // and `fetch_rows_with_ids_projected_all`): `entry.mv` is a
+                        // shared engine-wide cache whose search results are filtered
+                        // against the reader's `read_ts`, so building it under a
+                        // caller's older `READ_TS` would omit newer published rows
+                        // while marking `scanned_rows = reserved`.
+                        Box::pin(crate::engine::state::with_read_ts_override_async(
+                            u64::MAX,
+                            async {
+                                if let Some(all) = self.tensor_row_ids(table, ci) {
+                                    let set: std::collections::HashSet<usize> = all
+                                        .into_iter()
+                                        .filter(|seq| !known.contains(seq))
+                                        .map(|seq| seq as usize)
+                                        .collect();
+                                    if !set.is_empty() {
+                                        for (seq, cells) in self
+                                            .read_blocks_candidates_values(table, &[ci], &set)
+                                            .await?
+                                            .1
+                                        {
+                                            let Some(cell) = cells.get(ci) else {
+                                                continue;
+                                            };
+                                            let text = match cell {
+                                                Value::Str(s) => s.clone(),
+                                                other => other.to_slt_string(),
+                                            };
+                                            if let Some(doc) = parse_multivector_doc(&text, dims) {
+                                                index.insert(seq as u64, doc);
+                                            }
+                                        }
+                                        for (seq, values) in self.pending_rows_of(table) {
+                                            if !set.contains(&seq) {
+                                                continue;
+                                            }
+                                            let Some(Value::Str(text)) = values.get(ci) else {
+                                                continue;
+                                            };
+                                            if let Some(doc) = parse_multivector_doc(text, dims) {
+                                                index.insert(seq as u64, doc);
+                                            }
+                                        }
                                     }
                                 }
-                                for (seq, values) in self.pending_rows_of(table) {
-                                    if !set.contains(&seq) {
-                                        continue;
-                                    }
-                                    let Some(Value::Str(text)) = values.get(ci) else {
-                                        continue;
-                                    };
-                                    if let Some(doc) = parse_multivector_doc(text, dims) {
-                                        index.insert(seq as u64, doc);
-                                    }
-                                }
-                            }
-                        }
+                                Ok::<(), Error>(())
+                            },
+                        ))
+                        .await?;
                         // Rows written since the last dump live in the registered
-                        // index's tail; they are buffered here too, or replacing
-                        // the registration without this dropped them from every
-                        // answer.
+                        // index's tail; copy them *before* taking `self.tables`
+                        // to preserve the `index -> tables` lock order.
                         if let Some(previous) = cached.as_ref() {
                             let rows = previous.read().map(|p| p.tail_rows()).unwrap_or_default();
                             for (seq, doc) in rows {
@@ -6843,7 +7154,11 @@ impl Engine {
                         if docs == reserved as usize && self.deleted_set(table).is_empty() {
                             (0..docs as u64).collect()
                         } else {
-                            self.multivector_row_ids(table, ci, dims).await?
+                            crate::engine::state::with_read_ts_override_async(
+                                u64::MAX,
+                                self.multivector_row_ids(table, ci, dims),
+                            )
+                            .await?
                         };
                     // A mirror that covers a **prefix** of the rows is usable: the
                     // next dump appends the rows past the ones already mirrored, so
@@ -6897,7 +7212,11 @@ impl Engine {
                         // `insert` finds no memory index and keeps them in the tail,
                         // where the search scores them exactly.
                         if docs < seqs.len() {
-                            for (seq, cells) in self.fetch_rows_with_ids_projected_all(table, ci)? {
+                            let rows =
+                                crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+                                    self.fetch_rows_with_ids_projected_all(table, ci)
+                                })?;
+                            for (seq, cells) in rows {
                                 if seq < docs {
                                     continue;
                                 }
@@ -6915,8 +7234,8 @@ impl Engine {
                             index.scanned_rows = reserved;
                         }
                         // Rows written since the last dump live in the registered
-                        // index's tail; they are buffered here too, or replacing the
-                        // registration without this dropped them from every answer.
+                        // index's tail; copy them *before* taking `self.tables`
+                        // to preserve the `index -> tables` lock order.
                         if let Some(previous) = cached.as_ref() {
                             let rows = previous.read().map(|p| p.tail_rows()).unwrap_or_default();
                             for (seq, doc) in rows {
@@ -6973,7 +7292,10 @@ impl Engine {
             self.mv_emvb_config(table, &index_name),
         );
         let mut scanned = 0usize;
-        for (seq, cells) in self.fetch_rows_with_ids_projected_all(table, ci)? {
+        let all_rows = crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+            self.fetch_rows_with_ids_projected_all(table, ci)
+        })?;
+        for (seq, cells) in all_rows {
             scanned += 1;
             let text = match cells.get(ci) {
                 Some(Value::Str(s)) => s.clone(),
@@ -7009,7 +7331,12 @@ impl Engine {
         // the fast path compares the chunk's document count with the rows it can
         // read and falls back to a rebuild when they disagree.
         if record.index_type.eq_ignore_ascii_case("PLAID") {
-            let _ = self.write_plaid_index(table, &index_name).await;
+            let dump_read_ts = self.txn.current_ts();
+            let _ = Box::pin(crate::engine::state::with_read_ts_override_async(
+                dump_read_ts,
+                Box::pin(self.write_plaid_index(table, &index_name)),
+            ))
+            .await;
         }
         Ok(shared)
     }
@@ -7853,7 +8180,9 @@ impl Engine {
                 Some(n) => n,
                 None => {
                     drop(tables);
-                    self.row_count(table).unwrap_or(0)
+                    crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+                        self.row_count(table).unwrap_or(0)
+                    })
                 }
             }
         };
@@ -8009,7 +8338,10 @@ impl Engine {
             return Ok(shared);
         }
         let mut scanned = 0usize;
-        for (seq, cells) in self.fetch_rows_with_ids_projected_all(table, ci)? {
+        let all_rows = crate::engine::state::with_read_ts_override_sync(u64::MAX, || {
+            self.fetch_rows_with_ids_projected_all(table, ci)
+        })?;
+        for (seq, cells) in all_rows {
             scanned += 1;
             // A NULL sparse cell has no postings; only stored values are indexed.
             let Some(Value::Str(text)) = cells.get(ci) else {
@@ -8092,6 +8424,46 @@ impl Engine {
         }
         dead.run_optimize();
         Ok(Arc::new(dead))
+    }
+
+    /// Adds rows created after this query's snapshot to an index scorer's
+    /// exclusion mask. Take this after acquiring the index readers, so rows
+    /// published while acquiring them cannot displace a visible top-N hit.
+    fn exclude_newer_hits(
+        &self,
+        table: &str,
+        mut dead: Arc<common::RowBitmap>,
+    ) -> Arc<common::RowBitmap> {
+        let ts = crate::read_ts();
+        if self.txn.wal_appended_ts() <= ts {
+            return dead;
+        }
+        let (segments, moved) = {
+            let tables = self.tables.lock().unwrap();
+            let Some(entry) = tables.get(&self.table_key(table)) else {
+                return dead;
+            };
+            (
+                Arc::clone(&entry.seg_appends),
+                Arc::clone(&entry.moved_segments),
+            )
+        };
+        for (&segment, runs) in segments.iter() {
+            // A retagged posting points into the merged segment, but a reader
+            // below the compaction still sees the source row's creation time.
+            let runs = moved
+                .get(&segment)
+                .filter(|m| ts < m.compact_ts)
+                .map_or(runs.as_slice(), |m| m.runs.as_slice());
+            let base = u64::from(segment) << 32;
+            for &(start, end, created) in runs {
+                if created > ts {
+                    Arc::make_mut(&mut dead)
+                        .insert_range(base + u64::from(start)..base + u64::from(end));
+                }
+            }
+        }
+        dead
     }
 
     /// Several columns with only `idxs` parsed: the shape a predicate needs, and
@@ -8179,10 +8551,41 @@ impl Engine {
             .collect())
     }
 
-    /// Rows matched by an equality on an indexed column, or the whole table
+    /// The rows changed by a `DELETE` or `UPDATE`:
+    /// those matched by an equality on an indexed column, or the whole table
     /// when no such index applies. Point deletes/updates over a big table must
     /// not materialise every row.
-    pub(crate) async fn rows_for_predicate(
+    ///
+    /// The transaction begins **before** the read, and the read is at the
+    /// snapshot that holds all of its history ([`Txn::history_read_ts`]), not
+    /// at the read ts the statement pinned when it started. The conflict check
+    /// skips every commit appended before the begin; a statement that read
+    /// below one - a compaction appended but not yet published - wrote by the
+    /// ids that commit had retired, and nothing failed it: the `DELETE`'s
+    /// tombstones and the `UPDATE`'s deletes hit dead ids, and the rows stayed.
+    /// A commit appended after the begin is concurrent, and conflicts.
+    pub(crate) async fn matching_rows_at(
+        &self,
+        table: &str,
+        where_pred: Option<&Predicate>,
+        read_ts: TxnTimeStamp,
+    ) -> Result<(Option<Predicate>, Vec<(usize, Vec<Value>)>)> {
+        let read = async {
+            let where_pred = match where_pred {
+                Some(p) => Some(self.resolve_subquery_pred(p, &HashMap::new(), &[]).await?),
+                None => None,
+            };
+            #[cfg(test)]
+            park_compaction(table, "subquery").await?;
+            let rows = self
+                .matching_rows_for_predicate(table, where_pred.as_ref())
+                .await?;
+            Ok::<_, Error>((where_pred, rows))
+        };
+        crate::engine::state::with_read_ts(read_ts, read).await
+    }
+
+    async fn matching_rows_for_predicate(
         &self,
         table: &str,
         where_pred: Option<&Predicate>,
@@ -8192,10 +8595,6 @@ impl Engine {
                 return self.fetch_some_rows_with_ids(table, &ids);
             }
         }
-        // No index answered, but the predicate still names its rows: a
-        // comparison on one column is checked against the block's bytes, so
-        // only the matching rows are ever decoded (this is the scan half of an
-        // `UPDATE`/`DELETE`, which materialised the whole table before).
         if let Some(bounds) = where_pred.and_then(|p| {
             let schema = self.table_schema(table).ok()?;
             crate::blocks::ColumnBounds::from_predicate(&schema, p)
@@ -8454,13 +8853,14 @@ impl Engine {
             .ok()
             .flatten()
             .and_then(|meta| {
-                self.storage
-                    .catalog
-                    .dropped_segments(
-                        &self.database_id_of(&qualified).to_string(),
-                        &meta.id.to_string(),
-                    )
-                    .ok()
+                // Retired ids included: one `Cleanup` kept a record for must
+                // never name a new segment, or the record would hide that
+                // segment's writes from a replay.
+                self.retired_segments(
+                    &self.database_id_of(&qualified).to_string(),
+                    &meta.id.to_string(),
+                )
+                .ok()
             })
             .unwrap_or_default()
             .into_iter()
@@ -8705,7 +9105,7 @@ impl Engine {
             if self.compaction_candidates(&target).is_empty() {
                 continue;
             }
-            if self.compact_table(&target).await.is_ok() {
+            if let Ok(true) = self.compact_table_once(&target).await {
                 compacted += 1;
             }
         }
@@ -8742,7 +9142,10 @@ impl Engine {
             .map(|(segment, _, _)| segment);
         let mut layers: std::collections::BTreeMap<i32, Vec<(u32, u64)>> = Default::default();
         for (segment, rows) in self.segment_row_counts(table) {
-            if Some(segment) == unsealed {
+            // A segment without a row is a claim its statement - an import, a
+            // compaction - has not written yet. The reference lists a segment
+            // only once that statement commits, so it never merges one.
+            if Some(segment) == unsealed || rows == 0 {
                 continue;
             }
             // `DBTConfig::CalculateLayer`: `log(row_cnt / s_) / log(c)` with
@@ -8809,6 +9212,67 @@ impl Engine {
         }
     }
 
+    /// `retired|seg|{db}/{table}/{segment}`: the record `Cleanup` leaves for a
+    /// segment a compaction retired, once it has removed the `drop|seg|` marker
+    /// and the segment's files.
+    ///
+    /// The marker is the only evidence a restart has that the segment's rows
+    /// moved: the original `INSERT`'s `Append` can still be in the WAL, and
+    /// without the record a replay could not tell it from a committed write
+    /// whose segment simply has no block yet.
+    pub(crate) fn retired_segment_key(db_id: &str, table_id: &str, segment: u32) -> String {
+        format!("retired|seg|{db_id}/{table_id}/{segment}")
+    }
+
+    /// Every segment of the table a compaction retired, paired with the commit
+    /// ts at which it was retired: the live `drop|seg|` markers plus the records
+    /// `Cleanup` kept ([`Self::retired_segment_key`]).
+    pub(crate) fn retired_segments_with_ts(
+        &self,
+        db_id: &str,
+        table_id: &str,
+    ) -> Result<Vec<(u32, u64)>> {
+        let mut by_seg: std::collections::BTreeMap<u32, u64> = self
+            .storage
+            .catalog
+            .dropped_segments_with_ts(db_id, table_id)?
+            .into_iter()
+            .collect();
+        let prefix = format!("retired|seg|{db_id}/{table_id}/");
+        for (key, value) in self
+            .storage
+            .catalog
+            .store()
+            .scan_prefix(prefix.as_bytes())?
+        {
+            let key = String::from_utf8_lossy(&key);
+            if let Some(segment) = key
+                .strip_prefix(prefix.as_str())
+                .and_then(|rest| rest.parse::<u32>().ok())
+            {
+                let ts = String::from_utf8_lossy(&value)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                by_seg
+                    .entry(segment)
+                    .and_modify(|existing| *existing = (*existing).min(ts))
+                    .or_insert(ts);
+            }
+        }
+        Ok(by_seg.into_iter().collect())
+    }
+
+    /// Every segment of the table a compaction retired: the live `drop|seg|`
+    /// markers plus the records `Cleanup` kept ([`Self::retired_segment_key`]).
+    pub(crate) fn retired_segments(&self, db_id: &str, table_id: &str) -> Result<Vec<u32>> {
+        Ok(self
+            .retired_segments_with_ts(db_id, table_id)?
+            .into_iter()
+            .map(|(segment, _)| segment)
+            .collect())
+    }
+
     /// `Cleanup` reclaims the segments a compaction deprecated.
     ///
     /// `NewTxn::Compact` only marks them (`drop|seg|…`); `NewCatalog::
@@ -8817,15 +9281,17 @@ impl Engine {
     /// the table is merely compacted (`write_blocks`) and drops them here.
     pub(crate) fn reclaim_deprecated_segments(&self, checkpoint: TxnTimeStamp) -> Result<()> {
         self.reclaim_dropped_entities(checkpoint)?;
+        let horizon = self.txn.reclaim_through(checkpoint);
+        let reclaimable_ts = |ts: u64| ts != 0 && ts <= horizon;
+        let store = self.storage.catalog.store().clone();
+        let root = self.blocks_root();
+        type ReclaimEntry = (u64, u64, Vec<u64>, Vec<(u32, u64)>);
+        let mut to_reclaim: Vec<ReclaimEntry> = Vec::new();
+        let mut leftover_retired_dirs: Vec<std::path::PathBuf> = Vec::new();
         for meta in self.storage.catalog.list_tables()? {
             let db_id = self.database_id_of(&meta.name);
-            let dropped = self
-                .storage
-                .catalog
-                .dropped_segments(&db_id.to_string(), &meta.id.to_string())?;
-            if dropped.is_empty() {
-                continue;
-            }
+            let db_s = db_id.to_string();
+            let tbl_s = meta.id.to_string();
             let index_ids: Vec<u64> = self
                 .storage
                 .catalog
@@ -8833,59 +9299,125 @@ impl Engine {
                 .iter()
                 .map(|im| im.id)
                 .collect();
-            // The records being reclaimed live in the C++ key space, i.e. the
-            // catalog store, not in the row store.
-            let store = self.storage.catalog.store().clone();
-            let root = self.blocks_root();
-            for segment in &dropped {
-                for prefix in [
-                    format!("catalog|blk|{db_id}|{}|{segment}|", meta.id),
-                    format!("seg|{db_id}|{}|{segment}|", meta.id),
-                    format!("blk|{db_id}|{}|{segment}|", meta.id),
-                ] {
-                    for (k, _) in store.scan_prefix(prefix.as_bytes())? {
-                        store.delete(&k)?;
+            // Sweep any on-disk segment directory left behind by a previous
+            // cleanup that crashed after persisting `retired|seg|`.
+            let retired_prefix = format!("retired|seg|{db_s}/{tbl_s}/");
+            for (key, value) in store.scan_prefix(retired_prefix.as_bytes())? {
+                let ts = String::from_utf8_lossy(&value)
+                    .trim()
+                    .parse::<u64>()
+                    .unwrap_or(0);
+                if !reclaimable_ts(ts) {
+                    continue;
+                }
+                let key = String::from_utf8_lossy(&key);
+                if let Some(segment) = key
+                    .strip_prefix(retired_prefix.as_str())
+                    .and_then(|rest| rest.parse::<u32>().ok())
+                {
+                    let seg_dir = root.join(format!("db_{db_id}/tbl_{}/seg_{segment}", meta.id));
+                    if seg_dir.exists() {
+                        leftover_retired_dirs.push(seg_dir);
+                    }
+                    for index_id in &index_ids {
+                        let idx_dir = root.join(format!(
+                            "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
+                            meta.id
+                        ));
+                        if idx_dir.exists() {
+                            leftover_retired_dirs.push(idx_dir);
+                        }
                     }
                 }
-                store.delete(
-                    storage::catalog_format::catalog_segment_key(
-                        &db_id.to_string(),
-                        &meta.id.to_string(),
-                        *segment,
-                    )
-                    .as_bytes(),
-                )?;
-                for index_id in &index_ids {
-                    let prefix = format!("idx_chunk|{db_id}|{}|{index_id}|{segment}|", meta.id);
-                    for (k, _) in store.scan_prefix(prefix.as_bytes())? {
-                        store.delete(&k)?;
+            }
+            let dropped: Vec<(u32, u64)> = self
+                .storage
+                .catalog
+                .dropped_segments_with_ts(&db_s, &tbl_s)?
+                .into_iter()
+                .filter(|&(_, ts)| reclaimable_ts(ts))
+                .collect();
+            if dropped.is_empty() {
+                continue;
+            }
+            to_reclaim.push((db_id, meta.id, index_ids, dropped));
+        }
+        for dir in leftover_retired_dirs {
+            storage::chunk_store::remove_tree(dir);
+        }
+        if !to_reclaim.is_empty() {
+            // Phase 1: persist `retired|seg|` records while `drop|seg|` is
+            // still intact and flush RocksDB to SST. If we crash before Phase 2
+            // finishes, both markers survive so readers keep hiding the segment
+            // and the next cleanup finishes unlinking it.
+            let mut retired_puts: Vec<(Vec<u8>, Option<Vec<u8>>)> = Vec::new();
+            for (db_id, table_id, _, dropped) in &to_reclaim {
+                let db_s = db_id.to_string();
+                let tbl_s = table_id.to_string();
+                for (segment, drop_ts) in dropped {
+                    retired_puts.push((
+                        Self::retired_segment_key(&db_s, &tbl_s, *segment).into_bytes(),
+                        Some(drop_ts.to_string().into_bytes()),
+                    ));
+                }
+            }
+            store.atomic_batch(&retired_puts)?;
+            store.flush()?;
+
+            // Phase 2: remove the on-disk segment and index-chunk directories
+            // *before* deleting `drop|seg|`, so a crash after Phase 3 never
+            // leaves a `seg_*` directory on disk without its `drop|seg|` mark.
+            for (db_id, table_id, index_ids, dropped) in &to_reclaim {
+                for (segment, _) in dropped {
+                    for index_id in index_ids {
+                        storage::chunk_store::remove_tree(root.join(format!(
+                            "db_{db_id}/tbl_{table_id}/idx_{index_id}/seg_{segment}"
+                        )));
+                    }
+                    storage::chunk_store::remove_tree(
+                        root.join(format!("db_{db_id}/tbl_{table_id}/seg_{segment}")),
+                    );
+                }
+            }
+
+            // Phase 3: delete the reclaimed catalog keys and `drop|seg|`
+            // markers, then flush to SST so `retired|seg|` is the sole durable
+            // retirement evidence.
+            for (db_id, table_id, index_ids, dropped) in &to_reclaim {
+                let db_s = db_id.to_string();
+                let tbl_s = table_id.to_string();
+                for (segment, _) in dropped {
+                    for prefix in [
+                        format!("catalog|blk|{db_id}|{table_id}|{segment}|"),
+                        format!("seg|{db_id}|{table_id}|{segment}|"),
+                        format!("blk|{db_id}|{table_id}|{segment}|"),
+                    ] {
+                        for (k, _) in store.scan_prefix(prefix.as_bytes())? {
+                            store.delete(&k)?;
+                        }
                     }
                     store.delete(
-                        catalog::layout::dropped_index_segment_key(
-                            &db_id.to_string(),
-                            &meta.id.to_string(),
-                            *index_id,
-                            *segment,
-                        )
-                        .as_bytes(),
+                        storage::catalog_format::catalog_segment_key(&db_s, &tbl_s, *segment)
+                            .as_bytes(),
                     )?;
-                    storage::chunk_store::remove_tree(root.join(format!(
-                        "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
-                        meta.id
-                    )));
+                    for index_id in index_ids {
+                        let prefix = format!("idx_chunk|{db_id}|{table_id}|{index_id}|{segment}|");
+                        for (k, _) in store.scan_prefix(prefix.as_bytes())? {
+                            store.delete(&k)?;
+                        }
+                        store.delete(
+                            catalog::layout::dropped_index_segment_key(
+                                &db_s, &tbl_s, *index_id, *segment,
+                            )
+                            .as_bytes(),
+                        )?;
+                    }
+                    store.delete(
+                        catalog::layout::dropped_segment_key(&db_s, &tbl_s, *segment).as_bytes(),
+                    )?;
                 }
-                store.delete(
-                    catalog::layout::dropped_segment_key(
-                        &db_id.to_string(),
-                        &meta.id.to_string(),
-                        *segment,
-                    )
-                    .as_bytes(),
-                )?;
-                storage::chunk_store::remove_tree(
-                    root.join(format!("db_{db_id}/tbl_{}/seg_{segment}", meta.id)),
-                );
             }
+            store.flush()?;
         }
         // Directories of tables that no longer exist at all: `DROP TABLE` /
         // `DROP DATABASE` removes the catalog records, so the loop above never
@@ -8902,16 +9434,6 @@ impl Engine {
         // sweep has to honour the same one, so a `tbl_N` is only unreferenced
         // **and** eligible, not merely unreferenced. A table dropped before the
         // checkpoint is removed by its marker there, so nothing leaks.
-        let (oldest, checkpoint_bound) = (self.txn.oldest_alive_ts(), checkpoint);
-        let reclaimable_ts = |ts: u64| -> bool {
-            let horizon = match (oldest, checkpoint_bound) {
-                (0, 0) => u64::MAX,
-                (0, c) => c,
-                (o, 0) => o,
-                (o, c) => o.min(c),
-            };
-            ts != 0 && ts <= horizon
-        };
         let live: std::collections::HashSet<(String, String)> = self
             .storage
             .catalog
@@ -9072,16 +9594,7 @@ impl Engine {
         //   no-WAL mode, and `Cleanup` would already have deleted the files the
         //   restored table needs. Using `current_ts()` here was wrong for the
         //   same reason - it names the newest commit, not the newest checkpoint.
-        let oldest = self.txn.oldest_alive_ts();
-        // No checkpoint yet (`0`): nothing can be undone, so the checkpoint term
-        // imposes no constraint. `oldest == 0` likewise means no transaction is
-        // open. Both zero means "reclaim everything the markers name".
-        let visible_ts = match (oldest, checkpoint) {
-            (0, 0) => u64::MAX,
-            (0, c) => c,
-            (o, 0) => o,
-            (o, c) => o.min(c),
-        };
+        let visible_ts = self.txn.reclaim_through(checkpoint);
         let reclaimable = |value: &[u8]| -> bool {
             let ts = String::from_utf8_lossy(value).parse::<u64>().unwrap_or(0);
             // A marker whose value is not a timestamp (`0` from the parse
@@ -9226,6 +9739,7 @@ impl Engine {
             format!("drop|idx_seg|{db_id}/{table_id}/"),
             format!("drop|blk_col|{db_id}/{table_id}/"),
             format!("drop|tbl_col|{db_id}/{table_id}/"),
+            format!("retired|seg|{db_id}/{table_id}/"),
         ] {
             keys.extend(
                 store
@@ -10107,7 +10621,7 @@ impl Engine {
             let rank_features = self.parse_rank_features(table, &schema, &params)?;
             // The predicate / `filter=` / `IN (…)` narrow the candidates before
             // the tree ranks and truncates, exactly like the WAND path.
-            let dead = self.tombstone_set(table)?;
+            let dead = self.tombstone_set_at(table, crate::read_ts())?;
             let allowed = self
                 .allowed_rows(table, pred, in_filter.as_ref(), opt_filter.as_ref(), &dead)
                 .await?;
@@ -10242,7 +10756,7 @@ impl Engine {
             //
             // Tombstones still feed the corpus statistics (as the reference's
             // segments do until compaction) but never rank.
-            let dead = self.tombstone_set(table)?;
+            let dead = self.tombstone_set_at(table, crate::read_ts())?;
             // A filter removes documents before ranking. Its answer is a row list
             // the iterator can seek with (`DocFilter`), which is what turns a
             // rejected candidate from "decode the block bound, score, drop" into
@@ -10264,6 +10778,7 @@ impl Engine {
             let held =
                 super::text_query::LockedTextIndexes::read(indexes.iter().map(|(_, index)| index))
                     .await;
+            let dead = self.exclude_newer_hits(table, dead);
             let mut fields: Vec<WandField<'_>> = Vec::with_capacity(indexes.len());
             for (boost, index) in &indexes {
                 let text = held.get(index);
@@ -10510,7 +11025,7 @@ impl Engine {
         };
         // Deleted rows keep contributing to the corpus statistics (as the
         // reference's segments do until compaction) but never rank.
-        let dead = self.tombstone_set(table)?;
+        let dead = self.tombstone_set_at(table, crate::read_ts())?;
         // The filters are evaluated once, into the row list the cursors seek
         // with; only `rank_features` still needs a row per candidate.
         //
@@ -10539,6 +11054,7 @@ impl Engine {
         let held =
             super::text_query::LockedTextIndexes::read(indexes.iter().map(|(_, index)| index))
                 .await;
+        let dead = self.exclude_newer_hits(table, dead);
         let mut field_texts: Vec<&TextIndex> = Vec::with_capacity(indexes.len());
         let mut field_cursors: Vec<Vec<MergeCursor<'_>>> = Vec::with_capacity(indexes.len());
         let mut field_stats: Vec<(usize, f64)> = Vec::with_capacity(indexes.len());
@@ -10984,13 +11500,14 @@ impl Engine {
             let index = self.cached_text_index_of_id(&qualified, id, column).await?;
             lookup.insert(field, index);
         }
-        let dead = self.tombstone_set(table)?;
+        let dead = self.tombstone_set_at(table, crate::read_ts())?;
         let schema = self.table_schema(table)?;
         let rank_scores = self
             .rank_feature_scores(table, &schema, rank_features)
             .await?;
         let reader =
             super::text_query::TextTermLookup::new(&lookup, delta_term, delta_phrase, bm25).await;
+        let dead = self.exclude_newer_hits(table, dead);
         if let Some(msm) =
             minimum_should_match.filter(|_| lookup.len() > 1 && rank_features.is_empty())
         {
@@ -11302,7 +11819,7 @@ impl Engine {
         // them are still live.
         let wanted: Option<std::collections::HashSet<u64>> =
             candidates.as_ref().map(|ids| ids.iter().copied().collect());
-        let dead = self.tombstone_set(table)?;
+        let dead = self.tombstone_set_at(table, crate::read_ts())?;
         let scan: Vec<(usize, Vec<Value>)> = self
             .fetch_rows_including_deleted(table)?
             .into_iter()
@@ -12531,7 +13048,7 @@ impl Engine {
                             })
                             .unwrap_or(false);
                         if let Some(index) = index.filter(|_| usable) {
-                            let dead = self.tombstone_set(table)?;
+                            let dead = self.tombstone_set_at(table, crate::read_ts())?;
                             let mut rank = |seqs: &[u64]| -> Vec<(u64, f32)> {
                                 self.tensor_scores(table, &column, dims, &query, seqs)
                                     .unwrap_or_default()
@@ -12553,7 +13070,7 @@ impl Engine {
                             let hits = index.read().unwrap().search(
                                 &query,
                                 topn.max(1),
-                                &dead,
+                                &self.exclude_newer_hits(table, dead),
                                 Some(&mut rank),
                                 &plaid_options,
                                 allowed.as_ref(),
@@ -12625,7 +13142,7 @@ impl Engine {
                             .cloned()
                     });
                     if let Some(index) = index {
-                        let dead = self.tombstone_set(table)?;
+                        let dead = self.tombstone_set_at(table, crate::read_ts())?;
                         // The index names the candidates; their score is the
                         // column's. One batch per query, so the blocks are
                         // mapped once instead of once per candidate.
@@ -12653,7 +13170,7 @@ impl Engine {
                             .search(
                                 &query,
                                 topn.max(1),
-                                &dead,
+                                &self.exclude_newer_hits(table, dead),
                                 Some(&mut rank),
                                 &plaid_options,
                                 allowed.as_ref(),
@@ -12784,13 +13301,12 @@ impl Engine {
                     .unwrap_or_default();
                 let index = self.sparse_index_for(table, &column, width).ok();
                 if let Some(index) = index {
-                    let empty_dead = common::RowBitmap::new();
-                    let dead = tombstones.as_deref().unwrap_or(&empty_dead);
+                    let dead = tombstones.unwrap_or_default();
                     let bmp_options = parse_bmp_search_options(with_opts, &params);
                     let hits = index.read().unwrap().search(
                         &qv,
                         topn.max(1),
-                        dead,
+                        &self.exclude_newer_hits(table, dead),
                         bmp_options,
                         allowed.as_ref(),
                     );
@@ -13636,36 +14152,51 @@ impl Engine {
         // `visible_range_state` has no rows), so this stays a count rather
         // than an error.
         let key = self.table_key(&name);
-        let dirty = self
+        let read_ts = crate::read_ts();
+        let visible_before = self.txn.current_ts();
+        let appended_before = self.txn.wal_appended_ts();
+        let (dirty, live_rows_epoch) = self
             .tables
             .lock()
             .unwrap()
             .get(&key)
-            .map(|entry| entry.mirror_dirty)
-            .unwrap_or(false);
+            .map(|entry| (entry.mirror_dirty, entry.live_rows_epoch))
+            .unwrap_or((false, 0));
+        // This count belongs to the caller's MVCC snapshot. Only seed the
+        // process-wide counter if that snapshot is still current and no writer
+        // adjusted or invalidated the count while the block scan ran.
+        let cache_if_current = |rows: usize| {
+            let visible_after = self.txn.current_ts();
+            let appended_after = self.txn.wal_appended_ts();
+            let snapshot_is_current =
+                read_ts == u64::MAX || read_ts == visible_before.saturating_add(1);
+            if !snapshot_is_current
+                || appended_before > visible_before
+                || visible_after != visible_before
+                || appended_after != appended_before
+                || appended_after > visible_after
+            {
+                return;
+            }
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(key.clone()).or_default();
+            if entry.live_rows_epoch == live_rows_epoch {
+                entry.live_rows = Some(rows);
+            }
+        };
         // The blocks are the table when a mirror exists and nothing has touched
         // it since it was written; counted from the same `version` files a scan
         // reads (an incremental counter misses an UPDATE's re-inserted rows).
         if !dirty && self.has_block_mirror(&name) {
             let rows = self.block_visible_row_count(&name);
-            self.tables
-                .lock()
-                .unwrap()
-                .entry(key)
-                .or_default()
-                .live_rows = Some(rows);
+            cache_if_current(rows);
             return Ok(rows);
         }
         // A table the block format covers is counted from the blocks: they are
         // the only row copy there is.
         if self.has_block_layout(&name) {
             let rows = self.block_visible_row_count(&name);
-            self.tables
-                .lock()
-                .unwrap()
-                .entry(key)
-                .or_default()
-                .live_rows = Some(rows);
+            cache_if_current(rows);
             return Ok(rows);
         }
         // No block layout means no row files either; the count is nothing.

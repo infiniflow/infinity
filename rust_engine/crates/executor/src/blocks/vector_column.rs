@@ -298,6 +298,10 @@ impl Engine {
         let sealed = ids.len();
         let mut buffered: Vec<Vec<f32>> = Vec::new();
         if rows != Rows::Sealed && buffered_rows > 0 {
+            // A chunk covers every slot the buffer holds: the buffer only ever
+            // receives published rows, and a build that dropped the ones above
+            // the caller's snapshot (an INSERT's own rows, which its spann dump
+            // releases) would publish a tree short of the segment's count.
             for (seq, values) in self.pending_rows_of(&table) {
                 let seq = seq as u64;
                 if segments.is_some_and(|set| !set.contains(&((seq >> 32) as u32))) {

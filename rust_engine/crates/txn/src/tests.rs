@@ -713,6 +713,414 @@ async fn a_segment_is_skipped_only_when_both_floors_cover_it() {
         "both floors cover every record, so the skip is right: {} row(s) replayed",
         appends.iter().map(|a| a.rows.len()).sum::<usize>()
     );
+    // With per-segment floors, `segments = { 4 => frame }` and segment 0 known
+    // only through the retirement record `Cleanup` keeps (post-CLEANUP) still
+    // must not skip a sealed WAL segment at the file level: if an absent higher
+    // segment (e.g. segment 5) sat in that sealed file, `needs_segment` must be
+    // reached, while retired segment 0 stays covered.
+    let mut seg_floors = std::collections::HashMap::new();
+    seg_floors.insert(
+        "default_db.t".to_string(),
+        TableBlockFloor {
+            segments: [(4, frame)].into_iter().collect(),
+            blocks: Default::default(),
+            dropped_segments: [0].into_iter().collect(),
+            default_floor: 0,
+        },
+    );
+    seg_floors.insert(
+        "default_db.t2".to_string(),
+        TableBlockFloor {
+            segments: [(0, frame)].into_iter().collect(),
+            blocks: Default::default(),
+            dropped_segments: Default::default(),
+            default_floor: 0,
+        },
+    );
+    assert_eq!(seg_floors["default_db.t"].sealed_segment_floor(), 0);
+    assert!(!seg_floors["default_db.t"].needs_segment(0, frame));
+    assert!(seg_floors["default_db.t"].needs_segment(5, 1));
+    let mut seg_appends = Vec::new();
+    let mut seg_deletes = Vec::new();
+    m.recover_into_segment_floors(frame, &seg_floors, &mut seg_appends, &mut seg_deletes)
+        .await
+        .unwrap();
+    assert!(
+        seg_appends.is_empty(),
+        "retired segment 0 below merged segment 4 stays covered: {seg_appends:?}"
+    );
+    // Without a retirement record, a lower segment with no block is a WAL-only
+    // write: the higher segment's newer floor says nothing about it.
+    let unretired = TableBlockFloor {
+        segments: [(4, frame)].into_iter().collect(),
+        blocks: Default::default(),
+        dropped_segments: Default::default(),
+        default_floor: 0,
+    };
+    assert!(unretired.needs_segment(0, 1));
+    assert!(unretired.needs_append_range(0, 0, 3, 1));
+    assert!(unretired.needs_append_row(0, 2, 1));
+    let mut seg_floors = std::collections::HashMap::new();
+    seg_floors.insert("default_db.t".to_string(), unretired);
+    let mut seg_appends = Vec::new();
+    let mut seg_deletes = Vec::new();
+    m.recover_into_segment_floors(frame, &seg_floors, &mut seg_appends, &mut seg_deletes)
+        .await
+        .unwrap();
+    assert_eq!(
+        seg_appends
+            .iter()
+            .filter(|a| a.table == "default_db.t")
+            .map(|a| a.rows.len())
+            .sum::<usize>(),
+        2,
+        "a WAL-only append into lower segment 0 is replayed: {seg_appends:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_sealed_segment_replays_an_absent_higher_segment_after_cleanup() {
+    use storage::wal::block::{BlockColumn, ColumnValues};
+    use storage::wal::ddl_def::{DataType, LogicalType};
+    const SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+    let dir = tempdir().unwrap();
+    {
+        let store: Arc<dyn MetaStore> =
+            Arc::new(RocksMetaStore::open(dir.path().join("kv")).unwrap());
+        let m = TxnManager::open(dir.path().join("wal.log"), store)
+            .await
+            .unwrap();
+        // Segment 5 append committed before the compaction/checkpoint frame,
+        // sealed into a rotated WAL segment alongside a large filler.
+        let mut t = m.begin();
+        t.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "1".to_string(),
+            row_ranges: vec![(WalRowId::new(5, 0), 2)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&[Some("0\trow-0"), Some("1\trow-1")]),
+            )],
+        }]);
+        m.commit(t).await.unwrap();
+        let mut filler = m.begin();
+        filler.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t2".to_string(),
+            table_id: "2".to_string(),
+            row_ranges: vec![(WalRowId::new(0, 0), 1)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&[Some(&"x".repeat(SEGMENT_BYTES))]),
+            )],
+        }]);
+        m.commit(filler).await.unwrap();
+        m.flush().unwrap();
+        m.append_checkpoint_flushed().await.unwrap();
+        m.rotate_wal_if_large().await.unwrap();
+    }
+    assert!(
+        !sealed_segments(&dir.path().join("wal.log"))
+            .unwrap()
+            .is_empty(),
+        "the test needs a sealed segment"
+    );
+    let m = TxnManager::open(
+        dir.path().join("wal.log"),
+        Arc::new(RocksMetaStore::open(dir.path().join("kv2")).unwrap()) as Arc<dyn MetaStore>,
+    )
+    .await
+    .unwrap();
+    let frame = m.applied_ts().await.unwrap();
+    // Simulate post-CLEANUP on-disk state: merged segment 4 is on disk at
+    // `frame`, `dropped_segments` is empty (reclaimed by CLEANUP), and segment
+    // 5 has no block on disk yet.
+    let mut floors = std::collections::HashMap::new();
+    floors.insert(
+        "default_db.t".to_string(),
+        TableBlockFloor {
+            segments: [(4, frame)].into_iter().collect(),
+            blocks: Default::default(),
+            dropped_segments: Default::default(),
+            default_floor: 0,
+        },
+    );
+    floors.insert(
+        "default_db.t2".to_string(),
+        TableBlockFloor {
+            segments: [(0, frame)].into_iter().collect(),
+            blocks: Default::default(),
+            dropped_segments: Default::default(),
+            default_floor: 0,
+        },
+    );
+    let mut appends = Vec::new();
+    let mut deletes = Vec::new();
+    m.recover_into_segment_floors(frame, &floors, &mut appends, &mut deletes)
+        .await
+        .unwrap();
+    assert_eq!(
+        appends.len(),
+        1,
+        "segment 5 must replay from the sealed WAL segment (and t2 segment 0 must stay skipped): {appends:?}"
+    );
+    assert_eq!(appends[0].table, "default_db.t");
+    assert_eq!(appends[0].rows.len(), 2);
+}
+
+#[tokio::test]
+async fn partial_block_checkpoint_replays_only_missing_blocks() {
+    use storage::wal::block::{BlockColumn, ColumnValues};
+    use storage::wal::ddl_def::{DataType, LogicalType};
+    let dir = tempdir().unwrap();
+    let (append_ts, delete_ts) = {
+        let store: Arc<dyn MetaStore> =
+            Arc::new(RocksMetaStore::open(dir.path().join("kv")).unwrap());
+        let m = TxnManager::open(dir.path().join("wal.log"), store)
+            .await
+            .unwrap();
+        let mut t = m.begin();
+        let vals: Vec<String> = (0..9000).map(|i| format!("row-{i}")).collect();
+        let refs: Vec<Option<&str>> = vals.iter().map(|s| Some(s.as_str())).collect();
+        t.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "1".to_string(),
+            row_ranges: vec![(WalRowId::new(5, 0), 9000)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&refs),
+            )],
+        }]);
+        let append_ts = m.commit(t).await.unwrap();
+        let mut d = m.begin();
+        d.set_typed_commands(vec![WalCmd::Delete {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "1".to_string(),
+            row_ids: vec![WalRowId::new(5, 10), WalRowId::new(5, 8500)],
+        }]);
+        let delete_ts = m.commit(d).await.unwrap();
+        (append_ts, delete_ts)
+    };
+    let m = TxnManager::open(
+        dir.path().join("wal.log"),
+        Arc::new(RocksMetaStore::open(dir.path().join("kv2")).unwrap()) as Arc<dyn MetaStore>,
+    )
+    .await
+    .unwrap();
+    let mut floors = std::collections::HashMap::new();
+    floors.insert(
+        "default_db.t".to_string(),
+        TableBlockFloor {
+            segments: [(5, delete_ts)].into_iter().collect(),
+            blocks: [(
+                (5, 0),
+                BlockFloor {
+                    row_count: storage::DEFAULT_BLOCK_CAPACITY as u32,
+                    create_ts: append_ts,
+                    delete_ts,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            dropped_segments: Default::default(),
+            default_floor: 0,
+        },
+    );
+    let mut appends = Vec::new();
+    let mut deletes = Vec::new();
+    m.recover_into_segment_floors(0, &floors, &mut appends, &mut deletes)
+        .await
+        .unwrap();
+    assert_eq!(appends.len(), 1);
+    assert_eq!(
+        appends[0].rows.len(),
+        9000 - storage::DEFAULT_BLOCK_CAPACITY,
+        "only block 1's 808 missing rows should replay"
+    );
+    assert_eq!(
+        appends[0].rows[0].0,
+        (5u64 << 32) | storage::DEFAULT_BLOCK_CAPACITY as u64
+    );
+    assert_eq!(deletes.len(), 1);
+    assert_eq!(deletes[0].row_ids, vec![(5u64 << 32) | 8500]);
+}
+
+#[tokio::test]
+async fn checkpoint_covered_compact_wal_suppresses_legacy_retired_segment_replay() {
+    use storage::wal::block::{BlockColumn, ColumnValues};
+    use storage::wal::ddl_def::{DataType, LogicalType};
+    let dir = tempdir().unwrap();
+    let (compact_ts, recreated_ts, post_compact_ts) = {
+        let store: Arc<dyn MetaStore> =
+            Arc::new(RocksMetaStore::open(dir.path().join("kv")).unwrap());
+        let m = TxnManager::open(dir.path().join("wal.log"), store)
+            .await
+            .unwrap();
+        // Old table (table_id = "10"): append into seg 0, delete a row in seg 0,
+        // then compact seg 0 -> merged seg 4.
+        let mut a = m.begin();
+        a.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "10".to_string(),
+            row_ranges: vec![(WalRowId::new(0, 0), 2)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&[Some("a"), Some("b")]),
+            )],
+        }]);
+        m.commit(a).await.unwrap();
+
+        let mut d = m.begin();
+        d.set_typed_commands(vec![WalCmd::Delete {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "10".to_string(),
+            row_ids: vec![WalRowId::new(0, 1)],
+        }]);
+        m.commit(d).await.unwrap();
+
+        let mut c = m.begin();
+        c.set_typed_commands(vec![WalCmd::Compact {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "10".to_string(),
+            index_names: Vec::new(),
+            index_ids: Vec::new(),
+            new_segment_infos: Vec::new(),
+            deprecated_segment_ids: vec![0],
+        }]);
+        let compact_ts = m.commit(c).await.unwrap();
+
+        // A newer table with the same name (`table_id = "11"`) appending to seg 0
+        // must NOT be suppressed by table_id "10"'s compaction.
+        let mut a2 = m.begin();
+        a2.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "11".to_string(),
+            row_ranges: vec![(WalRowId::new(0, 0), 1)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&[Some("new-table")]),
+            )],
+        }]);
+        let recreated_ts = m.commit(a2).await.unwrap();
+
+        // An append to seg 0 AFTER compact_ts on table_id "10" must also NOT be
+        // suppressed (suppression is bounded by compact_ts).
+        let mut a3 = m.begin();
+        a3.set_typed_commands(vec![WalCmd::Append {
+            db_name: "default_db".to_string(),
+            db_id: "1".to_string(),
+            table_name: "t".to_string(),
+            table_id: "10".to_string(),
+            row_ranges: vec![(WalRowId::new(0, 0), 1)],
+            block: vec![BlockColumn::new(
+                DataType::new(LogicalType::Varchar),
+                ColumnValues::varchars(&[Some("after-compact")]),
+            )],
+        }]);
+        let post_compact_ts = m.commit(a3).await.unwrap();
+        (compact_ts, recreated_ts, post_compact_ts)
+    };
+    let m = TxnManager::open(
+        dir.path().join("wal.log"),
+        Arc::new(RocksMetaStore::open(dir.path().join("kv2")).unwrap()) as Arc<dyn MetaStore>,
+    )
+    .await
+    .unwrap();
+    // Simulate a legacy CLEANUP: merged seg 4 is on disk, seg 0 is absent,
+    // and neither `drop|seg|` nor `retired|seg|` exists (`dropped_segments` empty).
+    let mut floors = std::collections::HashMap::new();
+    floors.insert(
+        "default_db.t".to_string(),
+        TableBlockFloor {
+            segments: [(4, compact_ts)].into_iter().collect(),
+            blocks: [(
+                (4, 0),
+                BlockFloor {
+                    row_count: 1,
+                    create_ts: compact_ts,
+                    delete_ts: 0,
+                },
+            )]
+            .into_iter()
+            .collect(),
+            dropped_segments: Default::default(),
+            default_floor: 0,
+        },
+    );
+    let mut appends = Vec::new();
+    let mut deletes = Vec::new();
+    m.recover_into_segment_floors(compact_ts + 1, &floors, &mut appends, &mut deletes)
+        .await
+        .unwrap();
+    assert!(
+        deletes.is_empty(),
+        "delete against legacy-retired seg 0 must be suppressed: {deletes:?}"
+    );
+    assert_eq!(
+        appends.len(),
+        2,
+        "only recreated table and post-compact append replay"
+    );
+    assert_eq!(appends[0].table_id, 11);
+    assert_eq!(appends[0].commit_ts, recreated_ts);
+    assert_eq!(appends[1].table_id, 10);
+    assert_eq!(appends[1].commit_ts, post_compact_ts);
+}
+
+#[tokio::test]
+async fn rename_retries_against_in_flight_append_bottom_even_after_wal_append() {
+    let dir = tempdir().unwrap();
+    let m = manager(dir.path()).await;
+
+    // Append commits its WAL record (`last_appended` advances), but its bottom
+    // half has not called `finish_bottom` yet.
+    let mut append = m.begin();
+    append.set_op(TxnOp::Append {
+        table: "default_db.t".into(),
+    });
+    append.put(row("default_db.t", 1), b"v1".to_vec());
+    let append_ts = m.commit_deferred(append).await.unwrap();
+
+    // `RenameTable` begins *after* `append` wrote WAL (`last_appended_commit_ts >= append_ts`),
+    // while `append`'s bottom half is still in flight. It must get a retryable conflict.
+    let mut rename1 = m.begin();
+    rename1.set_op(TxnOp::RenameTable {
+        db: "default_db".into(),
+        old: "default_db.t".into(),
+        new: "default_db.t2".into(),
+    });
+    rename1.put(b"cat:rename".to_vec(), b"1".to_vec());
+    let err = m.commit(rename1).await.unwrap_err();
+    assert!(
+        matches!(err, common::Error::TxnConflict(_)),
+        "expected retryable conflict while append bottom half is in flight, got {err:?}"
+    );
+
+    // Once `append` finishes its bottom half, `RenameTable` succeeds cleanly.
+    m.finish_bottom(append_ts);
+    let mut rename2 = m.begin();
+    rename2.set_op(TxnOp::RenameTable {
+        db: "default_db".into(),
+        old: "default_db.t".into(),
+        new: "default_db.t2".into(),
+    });
+    rename2.put(b"cat:rename".to_vec(), b"1".to_vec());
+    m.commit(rename2).await.unwrap();
 }
 
 #[tokio::test]
@@ -1122,4 +1530,133 @@ async fn the_statement_id_rides_on_the_task() {
         m.ensure_statement_id() > again,
         "a new statement must take a fresh id, not reuse the finished one"
     );
+}
+
+#[tokio::test]
+async fn append_cleanup_respects_reserved_write_turn() {
+    let dir = tempdir().unwrap();
+    let mgr = manager(dir.path()).await;
+
+    let mut t0 = mgr.begin();
+    t0.put(b"k0".to_vec(), b"v0".to_vec());
+    let ts0 = mgr.commit(t0).await.unwrap();
+    assert_eq!(mgr.current_ts(), ts0);
+
+    let turn = mgr.reserve_commit_ts();
+    let reserved_ts = turn.ts();
+    assert!(reserved_ts > ts0);
+
+    mgr.append_cleanup().await.unwrap();
+    let cleanup_ts = mgr.wal_appended_ts();
+    assert!(cleanup_ts > reserved_ts);
+    assert!(
+        mgr.current_ts() < reserved_ts,
+        "append_cleanup must not advance current_ts past a reserved WriteTurn"
+    );
+
+    drop(turn);
+    assert!(
+        mgr.current_ts() >= cleanup_ts,
+        "dropping the WriteTurn must release the buffered cleanup timestamp"
+    );
+}
+
+/// A commit dropped after its prepare and before its WAL append (here inside
+/// `before_wal`, the same as waiting for the WAL guard) undoes the prepare,
+/// hands its turn on and lets the visibility clock pass it.
+#[tokio::test]
+async fn a_commit_dropped_before_its_wal_append_runs_its_rollback() {
+    let dir = tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let rolled_back = std::sync::atomic::AtomicBool::new(false);
+    let prepared = std::sync::atomic::AtomicBool::new(false);
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 1), b"v1".to_vec());
+    let commit = m.commit_at_deferred_or_rollback(
+        t,
+        ts,
+        async |_| {
+            prepared.store(true, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+            Ok(())
+        },
+        || rolled_back.store(true, Ordering::SeqCst),
+    );
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), commit)
+            .await
+            .is_err(),
+        "the commit must still be inside its prepare"
+    );
+    drop(turn);
+    assert!(prepared.load(Ordering::SeqCst));
+    assert!(
+        rolled_back.load(Ordering::SeqCst),
+        "a cancelled prepare must be undone"
+    );
+    let mut t = m.begin();
+    t.put(row("default_db.t", 2), b"v2".to_vec());
+    let next = tokio::time::timeout(std::time::Duration::from_secs(5), m.commit(t))
+        .await
+        .expect("the turn was handed on")
+        .unwrap();
+    assert!(m.current_ts() >= next, "the clock passed the abandoned ts");
+}
+
+/// A commit that reached the log keeps its prepare: its rollback never runs.
+#[tokio::test]
+async fn a_committed_transaction_never_runs_its_rollback() {
+    let dir = tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let rolled_back = std::sync::atomic::AtomicBool::new(false);
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 1), b"v1".to_vec());
+    let (committed, sync_err) = m
+        .commit_at_deferred_or_rollback(
+            t,
+            ts,
+            async |_| Ok(()),
+            || rolled_back.store(true, Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+    drop(turn);
+    assert!(sync_err.is_none());
+    m.finish_bottom(committed);
+    assert!(!rolled_back.load(Ordering::SeqCst));
+    assert!(m.current_ts() >= committed);
+}
+
+#[tokio::test]
+async fn commit_no_sync_lets_caller_finish_bottom_before_wal_flush() {
+    let dir = tempdir().unwrap();
+    let m = manager(dir.path()).await;
+    let rolled_back = std::sync::atomic::AtomicBool::new(false);
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 1), b"v1".to_vec());
+    let committed = m
+        .commit_at_deferred_no_sync_or_rollback(
+            t,
+            ts,
+            async |_| Ok(()),
+            || rolled_back.store(true, Ordering::SeqCst),
+        )
+        .await
+        .unwrap();
+    drop(turn);
+    assert_eq!(committed, ts);
+    assert!(!rolled_back.load(Ordering::SeqCst));
+    // Visibility clock stays below `ts` while the caller owns the bottom half
+    // and awaits `flush_after_commit(ts)`.
+    assert!(m.current_ts() < ts);
+    m.flush_after_commit(ts).await.unwrap();
+    assert!(m.current_ts() < ts);
+    m.finish_bottom(ts);
+    assert!(m.current_ts() >= ts);
 }

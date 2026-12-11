@@ -164,6 +164,27 @@ impl WalManager {
         &self.path
     }
 
+    /// Appends one entry synchronously into the OS page cache (no fsync) and
+    /// returns the byte offset it started at.
+    ///
+    /// Used on commit paths that cannot be cancelled mid-append: there is no
+    /// `.await` between writing the bytes and updating `file_size`/`appended_ts`.
+    pub fn append_sync(&mut self, entry: &WalEntry) -> Result<u64> {
+        use std::io::Write;
+        let mut buf = Vec::with_capacity(entry.size_in_bytes());
+        entry.write_adv(&mut buf);
+        let offset = self.file_size;
+        let len = buf.len() as u64;
+        if let Err(e) = (&*self.file).write_all(&buf) {
+            if let Ok(meta) = self.file.metadata() {
+                self.file_size = meta.len();
+            }
+            return Err(Error::io(&self.path, e));
+        }
+        self.record_appended(entry, len);
+        Ok(offset)
+    }
+
     /// Appends one entry and returns the byte offset it started at.
     pub async fn append(&mut self, entry: &WalEntry) -> Result<u64> {
         let mut buf = Vec::with_capacity(entry.size_in_bytes());
@@ -183,6 +204,16 @@ impl WalManager {
             }
             return Err(Error::io(&self.path, e));
         }
+        self.record_appended(entry, len);
+        // The write itself is not synced: `WalManager::NewFlush` owns that
+        // decision. Upstream ends every flush batch with
+        // `wal_handle_->Sync()` (#3534, replacing the old userspace
+        // `ofs_.flush()`), so `TxnManager::commit_at` calls
+        // [`WalManager::sync`] right after this append - one fsync per commit.
+        Ok(offset)
+    }
+
+    fn record_appended(&mut self, entry: &WalEntry, len: u64) {
         self.file_size += len;
         self.appended_ts = self.appended_ts.max(entry.commit_ts);
         if entry.cmds.iter().any(|cmd| match cmd {
@@ -198,12 +229,6 @@ impl WalManager {
         }) {
             self.filesystem_sync_ts = self.filesystem_sync_ts.max(entry.commit_ts);
         }
-        // The write itself is not synced: `WalManager::NewFlush` owns that
-        // decision. Upstream ends every flush batch with
-        // `wal_handle_->Sync()` (#3534, replacing the old userspace
-        // `ofs_.flush()`), so `TxnManager::commit_at` calls
-        // [`WalManager::sync`] right after this append - one fsync per commit.
-        Ok(offset)
     }
 
     /// The commit ts of the newest entry written to the file. A sync covers

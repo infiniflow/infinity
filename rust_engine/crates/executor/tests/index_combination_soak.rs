@@ -572,6 +572,7 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64, slot: usize) -> 
         // cannot say whether the row was never indexed, was retired, or its
         // chunk is short of it, and the three have different causes. Only a
         // miss that survived `exact_hit`'s retries is printed.
+        #[cfg(debug_assertions)]
         if failure.is_some() {
             if let Some(state) = engine.text_index_state_of(table, &[id as u64]) {
                 eprintln!("[FT-MISS] {table} row{id}\n{state}");
@@ -598,6 +599,7 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64, slot: usize) -> 
             // the graph or merely unreachable from its entry point, and
             // whether the probe's coverage count is inflated by a chunk that
             // re-labels rows another chunk already holds.
+            #[cfg(debug_assertions)]
             if let Some(state) = engine.hnsw_state_of(table, "v", &[id as u64]) {
                 eprintln!("[HNSW-MISS] {table} row{id}\n{state}");
             }
@@ -628,6 +630,7 @@ async fn probe(engine: &Engine, table: &str, mask: u8, id: i64, slot: usize) -> 
             vector_sv(id)
         );
         let failure = self_hit(engine, &sql, id, "SPANN", table).await;
+        #[cfg(debug_assertions)]
         if failure.is_some() {
             // Same reason as `[FT-MISS]`: "answered [14, 2810, …]" cannot say
             // whether the row is absent from the tree or merely not reachable

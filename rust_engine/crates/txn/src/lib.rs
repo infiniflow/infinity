@@ -179,6 +179,15 @@ pub struct Txn {
 }
 
 impl Txn {
+    /// The read timestamp that sees every commit the conflict check counts as
+    /// this transaction's history: one past the last commit appended before it
+    /// began, never below `begin_ts`. Every commit at or below it is published
+    /// once [`TxnManager::begin_after_history`] returns.
+    pub fn history_read_ts(&self) -> TxnTimeStamp {
+        self.begin_ts
+            .max(self.last_appended_commit_ts.saturating_add(1))
+    }
+
     pub fn put(&mut self, key: impl Into<Vec<u8>>, value: impl Into<Vec<u8>>) {
         self.writes.push((key.into(), value.into()));
     }
@@ -226,6 +235,23 @@ impl Txn {
     }
     pub fn is_empty(&self) -> bool {
         self.writes.is_empty() && self.deletes.is_empty() && self.typed_commands.is_empty()
+    }
+}
+
+/// A read timestamp registered with the storage reclamation horizon.
+pub struct ReadSnapshot<'a> {
+    manager: &'a TxnManager,
+    pub ts: TxnTimeStamp,
+}
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        let mut readers = self.manager.readers.lock().unwrap();
+        let count = readers.get_mut(&self.ts).expect("registered snapshot");
+        *count -= 1;
+        if *count == 0 {
+            readers.remove(&self.ts);
+        }
     }
 }
 
@@ -387,6 +413,8 @@ pub struct TxnManager {
     write_ts: Mutex<HashMap<Vec<u8>, TxnTimeStamp>>,
     /// C++ `NewTxnManager::txn_map_`: the live transactions, in begin order for
     /// `SHOW TRANSACTIONS`.
+    /// SELECT snapshots with outstanding storage reads, counted by timestamp.
+    readers: Mutex<std::collections::BTreeMap<TxnTimeStamp, usize>>,
     active: Arc<Mutex<HashMap<u64, TxnInfo>>>,
     /// C++ `NewTxnManager::last_kv_commit_ts_` / `last_commit_ts_`: the pair a
     /// transaction freezes at begin ([`Txn::last_system_kv_commit_ts`]). The KV
@@ -483,6 +511,53 @@ impl Drop for CommitRelease<'_> {
     }
 }
 
+/// Runs a commit's undo unless disarmed after the WAL append succeeded.
+///
+/// Declared after `_commit` and `wal`, so if `before_wal` errors or is
+/// cancelled at any `.await`, the undo runs synchronously while `commit_lock`
+/// is still held. Once `before_wal` finishes, the WAL append runs synchronously
+/// with no `.await`, so cancellation cannot tear the append or skip rollback.
+struct PrepareUndo<R: FnOnce()> {
+    undo: Option<R>,
+}
+
+impl<R: FnOnce()> PrepareUndo<R> {
+    fn run(&mut self) {
+        if let Some(undo) = self.undo.take() {
+            undo();
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.undo = None;
+    }
+}
+
+impl<R: FnOnce()> Drop for PrepareUndo<R> {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
+/// Publishes a committed transaction whose caller never took over its bottom.
+///
+/// [`TxnManager::commit_at_deferred_or_rollback`] awaits the WAL sync after the
+/// commit; a caller dropped there never creates the guard that finishes its
+/// bottom, and the pending entry would hold the visibility clock forever.
+struct PendingBottom<'a> {
+    manager: &'a TxnManager,
+    ts: TxnTimeStamp,
+    armed: bool,
+}
+
+impl Drop for PendingBottom<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.manager.finish_bottom(self.ts);
+        }
+    }
+}
+
 impl TxnManager {
     /// Opens the manager, seeding counters from any existing WAL (recovery)
     /// and rebuilding the conflict state from it.
@@ -559,6 +634,7 @@ impl TxnManager {
             total_committed: AtomicU64::new(0),
             total_rolled_back: AtomicU64::new(0),
             write_ts: Mutex::new(write_ts),
+            readers: Mutex::default(),
             active: Arc::new(Mutex::new(HashMap::new())),
             kv_clock: Mutex::new((0, 0)),
             candidates: Mutex::new(std::collections::BTreeMap::new()),
@@ -586,6 +662,34 @@ impl TxnManager {
 
     pub fn begin(&self) -> Txn {
         self.begin_with_text("")
+    }
+
+    /// [`Self::begin`] for a statement that reads rows and then writes by the
+    /// ids it read (`DELETE`, `UPDATE`, a compaction): returns once every
+    /// commit the conflict check counts as this transaction's history is
+    /// visible, so a read at [`Txn::history_read_ts`] sees all of it.
+    ///
+    /// The conflict check skips every commit whose WAL record was appended
+    /// before the begin (`last_appended_commit_ts`), published or not. Read
+    /// below such a commit, the statement saw rows that commit had already
+    /// deleted or moved, and nothing failed it: a `DELETE` marked ids a
+    /// compaction had retired, an `UPDATE` re-added rows it had rewritten, and
+    /// a compaction copied rows a `DELETE` had removed. A commit appended after
+    /// the begin is concurrent, and the conflict rules judge it.
+    pub async fn begin_after_history(&self) -> Txn {
+        let txn = self.begin();
+        self.wait_visible(txn.last_appended_commit_ts).await;
+        txn
+    }
+
+    /// Runs `f` between two commits, holding `commit_lock`: a commit's
+    /// `before_wal` callback, its WAL append and its catalog batch all run
+    /// either before `f` starts or after it returns.
+    ///
+    /// `f` must not wait on anything a commit holds: every commit waits for it.
+    pub async fn between_commits<R>(&self, f: impl AsyncFnOnce() -> R) -> R {
+        let _commit = self.commit_lock.lock().await;
+        f().await
     }
 
     /// Takes the id the reference's `BeginTxnShared` takes for one statement.
@@ -718,12 +822,31 @@ impl TxnManager {
     /// - `other_kv > last_kv`: the batch appeared after this transaction began -
     ///   conflict.
     fn matrix_conflict(&self, txn: &Txn, commit_ts: TxnTimeStamp) -> Option<(Conflict, String)> {
+        let needs_bottom_done = matches!(
+            txn.op,
+            TxnOp::RenameTable { .. } | TxnOp::AddColumn { .. } | TxnOp::DropColumn { .. }
+        );
+        // Snapshot in-flight bottom halves *before* locking `candidates` (no
+        // nested locks): a DML whose WAL entry was appended before this DDL
+        // began (`*ts <= last_appended_commit_ts`) is still NOT finished
+        // history while its `BottomGuard` is armed (`done == false`), because
+        // its bottom half will still write under the old table name or schema.
+        let in_flight_bottom: Vec<TxnTimeStamp> = if needs_bottom_done {
+            self.bottom_txns
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|(&ts, &done)| (!done && ts != commit_ts).then_some(ts))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let candidates = self.candidates.lock().unwrap();
         for (ts, candidate) in candidates.iter() {
             if candidate.txn_id == txn.id {
                 continue;
             }
-            if *ts <= txn.last_appended_commit_ts {
+            if *ts <= txn.last_appended_commit_ts && in_flight_bottom.binary_search(ts).is_err() {
                 // Its WAL record was appended before this transaction began, so
                 // it is committed history rather than a concurrent writer.
                 //
@@ -916,20 +1039,26 @@ impl TxnManager {
     }
 
     /// C++ `NewTxnManager::CommitBottom`: mark this transaction's bottom done
-    /// and let the clock move past every finished transaction from the front.
-    /// Visibility therefore advances in commit-ts order even when the bottoms
-    /// themselves finished the other way round.
+    /// and let the clock move past every finished transaction from the front
+    /// that is strictly below every still-reserved [`WriteTurn`].
     pub fn finish_bottom(&self, commit_ts: TxnTimeStamp) {
+        let turns = self.turns.lock().unwrap();
+        let min_turn = turns.first().copied().unwrap_or(u64::MAX);
         let mut bottom = self.bottom_txns.lock().unwrap();
         if let Some(done) = bottom.get_mut(&commit_ts) {
             *done = true;
         }
-        while bottom.iter().next().is_some_and(|(_, done)| *done) {
+        while bottom
+            .iter()
+            .next()
+            .is_some_and(|(ts, done)| *done && *ts < min_turn)
+        {
             let front = *bottom.keys().next().unwrap();
             bottom.remove(&front);
             self.current_ts.fetch_max(front, Ordering::SeqCst);
         }
         drop(bottom);
+        drop(turns);
         self.bottom_notify.notify_waiters();
     }
 
@@ -988,8 +1117,10 @@ impl TxnManager {
     /// order; holding it until the commit (or dropping it, if the statement
     /// fails first) is what keeps every later commit behind this one.
     pub fn reserve_commit_ts(&self) -> WriteTurn<'_> {
+        let mut turns = self.turns.lock().unwrap();
         let ts = self.prepare_commit_ts.fetch_add(2, Ordering::SeqCst) + 2;
-        self.turns.lock().unwrap().insert(ts);
+        turns.insert(ts);
+        drop(turns);
         WriteTurn { manager: self, ts }
     }
 
@@ -1037,8 +1168,26 @@ impl TxnManager {
     fn turn_done(&self, commit_ts: TxnTimeStamp) {
         let mut turns = self.turns.lock().unwrap();
         if turns.remove(&commit_ts) {
+            let min_turn = turns.first().copied().unwrap_or(u64::MAX);
+            let mut advanced = false;
+            {
+                let mut bottom = self.bottom_txns.lock().unwrap();
+                while bottom
+                    .iter()
+                    .next()
+                    .is_some_and(|(ts, done)| *done && *ts < min_turn)
+                {
+                    let front = *bottom.keys().next().unwrap();
+                    bottom.remove(&front);
+                    self.current_ts.fetch_max(front, Ordering::SeqCst);
+                    advanced = true;
+                }
+            }
             drop(turns);
             self.turn_notify.notify_waiters();
+            if advanced {
+                self.bottom_notify.notify_waiters();
+            }
         }
     }
 
@@ -1100,41 +1249,108 @@ impl TxnManager {
     where
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
     {
-        let ts = self
-            .commit_deferred_locked(txn, commit_ts, before_wal)
+        let (ts, sync_err) = self
+            .commit_at_deferred_or_rollback(txn, commit_ts, before_wal, || {})
             .await?;
-        // The entry is appended inside the commit-ts turn; the fsync happens
-        // here, after the turn is released, so commits that arrive together
-        // share one `Sync()` - `WalManager::NewFlush` syncs a whole batch from
-        // its own thread for the same reason. The turn orders the append, not
-        // the durability.
-        //
-        // A failed fsync (an `EMFILE` from `sync_handle`'s `try_clone`, a disk
-        // error) must not leave the entry unfinished. The commit already owns a
-        // timestamp and is registered in `bottom_txns`; `finish_bottom` only
-        // advances the clock from the *front* of that queue, so an entry left
-        // pending stalls every later commit on every table until a restart.
-        // The caller still sees the error - the row may not have survived a
-        // crash - but the barrier moves on, and the entry is on disk before the
-        // error returns in the common case (`try_clone` is what fails, not the
-        // write).
-        if let Err(err) = self.flush_after_commit(ts).await {
+        if let Some(err) = sync_err {
             self.finish_bottom(ts);
             return Err(err);
         }
         Ok(ts)
     }
 
+    /// Commits a deferred transaction without awaiting WAL fsync, invoking
+    /// `on_rollback` synchronously under `commit_lock` if `before_wal` or
+    /// `wal.append_sync` fails (or if cancelled before `append_sync`).
+    ///
+    /// Returns `Ok(ts)` with zero `.await` points after `append_sync` succeeds
+    /// so the caller can arm its `BottomGuard`, mark staging/claims committed,
+    /// run its in-memory bottom half, and then await [`Self::flush_after_commit`]
+    /// while still holding `BottomGuard`.
+    pub async fn commit_at_deferred_no_sync_or_rollback<F, R>(
+        &self,
+        txn: Txn,
+        commit_ts: TxnTimeStamp,
+        before_wal: F,
+        on_rollback: R,
+    ) -> Result<TxnTimeStamp>
+    where
+        F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: FnOnce(),
+    {
+        self.commit_deferred_locked(txn, commit_ts, before_wal, on_rollback, || {})
+            .await
+    }
+
+    /// [`Self::commit_at_deferred_no_sync_or_rollback`] with an `on_applied`
+    /// hook that runs synchronously **under `commit_lock` and the commit turn**,
+    /// immediately after `apply_split` succeeds and before any later writer can
+    /// enter `commit_deferred_locked` (e.g. to move in-memory table registries
+    /// atomically with a catalog rename before `INSERT INTO new_name` can
+    /// reserve row IDs).
+    pub async fn commit_at_deferred_no_sync_with_applied<F, R, A>(
+        &self,
+        txn: Txn,
+        commit_ts: TxnTimeStamp,
+        before_wal: F,
+        on_rollback: R,
+        on_applied: A,
+    ) -> Result<TxnTimeStamp>
+    where
+        F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: FnOnce(),
+        A: FnOnce(),
+    {
+        self.commit_deferred_locked(txn, commit_ts, before_wal, on_rollback, on_applied)
+            .await
+    }
+
+    /// Commits a deferred transaction, invoking `on_rollback` synchronously
+    /// under `commit_lock` if `before_wal` or `wal.append` fails.
+    ///
+    /// Returns `Ok((ts, sync_err))` once the WAL entry is appended: `finish_bottom(ts)`
+    /// stays owned by the caller even when `sync_err` is `Some`, so the caller
+    /// can finish its bottom half before publishing `ts` and propagating the error.
+    pub async fn commit_at_deferred_or_rollback<F, R>(
+        &self,
+        txn: Txn,
+        commit_ts: TxnTimeStamp,
+        before_wal: F,
+        on_rollback: R,
+    ) -> Result<(TxnTimeStamp, Option<Error>)>
+    where
+        F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: FnOnce(),
+    {
+        let ts = self
+            .commit_deferred_locked(txn, commit_ts, before_wal, on_rollback, || {})
+            .await?;
+        // Ownership of the bottom passes to the caller when this returns: every
+        // caller arms its own guard before its next await.
+        let mut pending = PendingBottom {
+            manager: self,
+            ts,
+            armed: true,
+        };
+        let sync_err = self.flush_after_commit(ts).await.err();
+        pending.armed = false;
+        Ok((ts, sync_err))
+    }
+
     /// The commit proper: ordered by commit ts, holding `commit_lock` and the
     /// turn until the entry is written and the catalog batch applied.
-    async fn commit_deferred_locked<F>(
+    async fn commit_deferred_locked<F, R, A>(
         &self,
         mut txn: Txn,
         commit_ts: TxnTimeStamp,
         before_wal: F,
+        on_rollback: R,
+        on_applied: A,
     ) -> Result<TxnTimeStamp>
     where
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: FnOnce(),
+        A: FnOnce(),
     {
         // `GetWriteCommitTS` -> `wait_conflict_ck_`: only the smallest commit ts
         // may write its entry, so the log (and everything the entry decides:
@@ -1173,7 +1389,21 @@ impl TxnManager {
                 });
             }
         }
-        before_wal(&mut txn).await?;
+        // Acquire the WAL guard *before* `before_wal` mutates any state so
+        // there is no suspension point between `before_wal` and `append_sync`.
+        // Canonical lock order: `commit_lock -> wal.wal` (neither `before_wal`
+        // nor any holder of `wal.wal` acquires the other).
+        let mut wal = self.wal.wal.lock().await;
+        // Declared after `_release` and `wal`, so a cancelled or failed prepare
+        // undoes its work while it still holds `commit_lock`, before the turn
+        // is handed on.
+        let mut undo = PrepareUndo {
+            undo: Some(on_rollback),
+        };
+        if let Err(err) = before_wal(&mut txn).await {
+            undo.run();
+            return Err(err);
+        }
         let entry = WalEntry::new(
             txn.id as i64,
             commit_ts,
@@ -1186,12 +1416,22 @@ impl TxnManager {
         );
         // `WalManager::NewFlush` appends a batch of transactions and then fsyncs
         // once (`wal_handle_->Sync()`, #3534). The append happens here, under
-        // the commit-ts turn, so the log stays in commit order; the fsync runs
-        // in the caller, after the turn is released, so commits that arrive
-        // together share one `Sync()`.
-        self.wal
-            .run(async move |wal| wal.append(&entry).await.map(|_| ()))
-            .await?;
+        // the commit-ts turn, synchronously (page-cache write only, no fsync)
+        // so async cancellation cannot tear the WAL file or skip rollback; the
+        // fsync runs in the caller after the turn is released so concurrent
+        // commits share one `Sync()`.
+        let append_res = match tokio::runtime::Handle::try_current() {
+            Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
+                tokio::task::block_in_place(|| wal.append_sync(&entry))
+            }
+            _ => wal.append_sync(&entry),
+        };
+        if let Err(err) = append_res {
+            undo.run();
+            return Err(err);
+        }
+        undo.disarm();
+        drop(wal);
         self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
         let mut writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = txn
             .writes
@@ -1243,6 +1483,7 @@ impl TxnManager {
         // sees a commit that is still being applied.
         self.total_committed.fetch_add(1, Ordering::Relaxed);
         self.finish_candidate(commit_ts, true);
+        on_applied();
         committed.store(true, Ordering::SeqCst);
         Ok(commit_ts)
     }
@@ -1288,6 +1529,33 @@ impl TxnManager {
             .map(|info| info.begin_ts)
             .min()
             .unwrap_or(0)
+    }
+
+    /// Pins the published snapshot without allocating another statement ID.
+    pub fn pin_read(&self) -> ReadSnapshot<'_> {
+        let mut readers = self.readers.lock().unwrap();
+        let ts = self.current_ts() + 1;
+        *readers.entry(ts).or_default() += 1;
+        ReadSnapshot { manager: self, ts }
+    }
+
+    /// Last retirement whose files can be removed. Sampling the visible clock
+    /// under the registration lock also protects readers that start during the sweep.
+    pub fn reclaim_through(&self, checkpoint: TxnTimeStamp) -> TxnTimeStamp {
+        let readers = self.readers.lock().unwrap();
+        let mut through = self.current_ts();
+        if let Some((&first, _)) = readers.first_key_value() {
+            through = through.min(first);
+        }
+        drop(readers);
+        let oldest = self.oldest_alive_ts();
+        if oldest != 0 {
+            through = through.min(oldest);
+        }
+        if checkpoint != 0 {
+            through = through.min(checkpoint);
+        }
+        through
     }
 
     /// C++: `NewTxnManager::total_committed_txn_count`.
@@ -1463,13 +1731,59 @@ impl TxnManager {
         appends: &mut Vec<ReplayedAppend>,
         deletes: &mut Vec<ReplayedDelete>,
     ) -> Result<usize> {
-        let table_floor = |table: &str| -> TxnTimeStamp {
-            block_floors
-                .get(table)
-                .copied()
-                .unwrap_or_else(|| block_floors.get("").copied().unwrap_or(0))
-        };
+        let segment_floors: std::collections::HashMap<String, TableBlockFloor> = block_floors
+            .iter()
+            .map(|(table, floor)| (table.clone(), TableBlockFloor::scalar(*floor)))
+            .collect();
+        self.recover_into_segment_floors(checkpoint_ts, &segment_floors, appends, deletes)
+            .await
+    }
+
+    /// [`Self::recover_into`] with a per-segment floor for every table.
+    ///
+    /// A compaction writes its merged segment directly at `compact_ts` while a
+    /// concurrent `INSERT` into a higher segment may have committed earlier
+    /// (`insert_ts < compact_ts`) and only reached the WAL before a crash.
+    /// Checking each command against its own segment's on-disk floor replays
+    /// that `INSERT` instead of skipping it behind the merged segment's
+    /// timestamp. A segment with no block on disk takes the table's default
+    /// floor - its rows may live only in the WAL - unless the catalog has
+    /// evidence that a compaction retired it ([`TableBlockFloor::dropped_segments`],
+    /// which includes the retirement records `Cleanup` leaves behind).
+    pub async fn recover_into_segment_floors(
+        &self,
+        checkpoint_ts: TxnTimeStamp,
+        block_floors: &std::collections::HashMap<String, TableBlockFloor>,
+        appends: &mut Vec<ReplayedAppend>,
+        deletes: &mut Vec<ReplayedDelete>,
+    ) -> Result<usize> {
+        let fallback = block_floors.get("").cloned().unwrap_or_default();
+        let table_floor =
+            |table: &str| -> &TableBlockFloor { block_floors.get(table).unwrap_or(&fallback) };
+        let all_scalar = block_floors
+            .values()
+            .all(|f| f.segments.is_empty() && f.blocks.is_empty() && f.dropped_segments.is_empty());
         let mut applied = 0;
+        let appends_start = appends.len();
+        let deletes_start = deletes.len();
+        let mut append_keys: Vec<(String, String)> = Vec::new();
+        let mut delete_keys: Vec<(String, String)> = Vec::new();
+        // Upgrade compatibility: older engines removed `drop|seg|` on `CLEANUP`
+        // without persisting `retired|seg|`. Recover retirement evidence from
+        // retained, checkpoint-covered `Compact` WAL commands keyed by
+        // `(db_id, table_id)` and cap suppression at the compaction's commit ts
+        // so rows from retired segments are never replayed on top of the merged
+        // segment while unrelated or newer tables sharing the name are untouched.
+        let mut compact_retired: std::collections::HashMap<
+            (String, String),
+            std::collections::HashMap<u32, TxnTimeStamp>,
+        > = std::collections::HashMap::new();
+        // Fallback keyed by qualified table name, used only when a legacy
+        // `Append`/`Delete` WAL record lacks `table_id`.
+        let mut compact_retired_by_name: std::collections::HashMap<
+            String,
+            std::collections::HashMap<u32, TxnTimeStamp>,
+        > = std::collections::HashMap::new();
         // A sealed segment's name carries the timestamp it was sealed at, and
         // every record inside it is at or below that, so a segment both floors
         // already cover can be skipped **without being read**: the loop below
@@ -1488,9 +1802,15 @@ impl TxnManager {
         // that held them was sealed with a ts the frame covers, and their blocks
         // were never written (`test_insert_checkpoint`: one 8192-row batch lost
         // on the restart after each checkpoint).
-        // The *lowest* table floor, so a segment is only skipped when every
-        // table's files really do cover its records.
-        let floor = checkpoint_ts.min(block_floors.values().copied().min().unwrap_or(0));
+        // The *lowest* conservative table floor, so a segment is only skipped
+        // when every table's files really do cover its records.
+        let floor = checkpoint_ts.min(
+            block_floors
+                .values()
+                .map(TableBlockFloor::sealed_segment_floor)
+                .min()
+                .unwrap_or(0),
+        );
         let covered: std::collections::HashSet<std::path::PathBuf> =
             sealed_segments(&self.wal_path)?
                 .into_iter()
@@ -1506,11 +1826,12 @@ impl TxnManager {
                 let Some(entry) = iter.next() else {
                     break; // torn / corrupt tail
                 };
-                // Per record: the row commands name their table, so the block
-                // floor is looked up there. The entry-level skip below only
-                // takes the cheap way out when *no* table can still need it.
+                // Per record: the row commands name their table and segments,
+                // so per-segment floors are checked inside the loop below. The
+                // entry-level skip only runs when every table uses a scalar
+                // floor (or no segment can still need this commit).
                 let for_kv = entry.commit_ts > checkpoint_ts;
-                let for_any_blocks = entry.commit_ts > floor;
+                let for_any_blocks = !all_scalar || entry.commit_ts > floor;
                 if !for_kv && !for_any_blocks {
                     continue;
                 }
@@ -1518,6 +1839,7 @@ impl TxnManager {
                 for cmd in &entry.cmds {
                     match cmd {
                         WalCmd::Append {
+                            db_id,
                             db_name,
                             table_name,
                             table_id,
@@ -1526,16 +1848,50 @@ impl TxnManager {
                             ..
                         } => {
                             // Rows live in the block, never in a `row:` key.
-                            if entry.commit_ts > table_floor(&join_table(db_name, table_name)) {
-                                appends.push(ReplayedAppend {
-                                    table: join_table(db_name, table_name),
-                                    table_id: table_id.parse().unwrap_or(u64::MAX),
-                                    commit_ts: entry.commit_ts,
-                                    rows: append_rows(db_name, table_name, row_ranges, block)?,
-                                });
+                            let table = join_table(db_name, table_name);
+                            let tf = table_floor(&table);
+                            let needs = if row_ranges.is_empty() {
+                                entry.commit_ts > tf.default_floor
+                            } else {
+                                row_ranges.iter().any(|(start, count)| {
+                                    tf.needs_append_range(
+                                        start.segment_id,
+                                        start.segment_offset,
+                                        *count,
+                                        entry.commit_ts,
+                                    )
+                                })
+                            };
+                            if needs {
+                                let mut absent_cache: std::collections::HashMap<u32, TxnTimeStamp> =
+                                    std::collections::HashMap::new();
+                                let rows: Vec<(u64, String)> =
+                                    append_rows(db_name, table_name, row_ranges, block)?
+                                        .into_iter()
+                                        .filter(|(seq, _)| {
+                                            let seg = (*seq >> 32) as u32;
+                                            let offset = *seq as u32;
+                                            tf.needs_append_row_cached(
+                                                seg,
+                                                offset,
+                                                entry.commit_ts,
+                                                &mut absent_cache,
+                                            )
+                                        })
+                                        .collect();
+                                if !rows.is_empty() {
+                                    append_keys.push((db_id.clone(), table_id.clone()));
+                                    appends.push(ReplayedAppend {
+                                        table,
+                                        table_id: table_id.parse().unwrap_or(u64::MAX),
+                                        commit_ts: entry.commit_ts,
+                                        rows,
+                                    });
+                                }
                             }
                         }
                         WalCmd::Delete {
+                            db_id,
                             db_name,
                             table_name,
                             table_id,
@@ -1544,13 +1900,59 @@ impl TxnManager {
                         } => {
                             // The tombstone is the block's `version`; the KV
                             // keeps no `del:` key.
-                            if entry.commit_ts > table_floor(&join_table(db_name, table_name)) {
+                            let table = join_table(db_name, table_name);
+                            let tf = table_floor(&table);
+                            let mut absent_cache: std::collections::HashMap<u32, TxnTimeStamp> =
+                                std::collections::HashMap::new();
+                            let filtered: Vec<u64> = row_ids
+                                .iter()
+                                .filter(|id| {
+                                    tf.needs_delete_row_cached(
+                                        id.segment_id,
+                                        id.segment_offset,
+                                        entry.commit_ts,
+                                        &mut absent_cache,
+                                    )
+                                })
+                                .map(|id| id.to_u64())
+                                .collect();
+                            if !filtered.is_empty() {
+                                delete_keys.push((db_id.clone(), table_id.clone()));
                                 deletes.push(ReplayedDelete {
-                                    table: join_table(db_name, table_name),
+                                    table,
                                     table_id: table_id.parse().unwrap_or(u64::MAX),
                                     commit_ts: entry.commit_ts,
-                                    row_ids: row_ids.iter().map(|id| id.to_u64()).collect(),
+                                    row_ids: filtered,
                                 });
+                            }
+                        }
+                        WalCmd::Compact {
+                            db_id,
+                            db_name,
+                            table_name,
+                            table_id,
+                            deprecated_segment_ids,
+                            ..
+                        } => {
+                            if entry.commit_ts <= checkpoint_ts {
+                                if !table_id.is_empty() {
+                                    let segs = compact_retired
+                                        .entry((db_id.clone(), table_id.clone()))
+                                        .or_default();
+                                    for &seg_id in deprecated_segment_ids {
+                                        segs.entry(seg_id)
+                                            .and_modify(|ts| *ts = (*ts).max(entry.commit_ts))
+                                            .or_insert(entry.commit_ts);
+                                    }
+                                }
+                                let table = join_table(db_name, table_name);
+                                let by_name = compact_retired_by_name.entry(table).or_default();
+                                for &seg_id in deprecated_segment_ids {
+                                    by_name
+                                        .entry(seg_id)
+                                        .and_modify(|ts| *ts = (*ts).max(entry.commit_ts))
+                                        .or_insert(entry.commit_ts);
+                                }
                             }
                         }
                         WalCmd::KvBatch {
@@ -1593,6 +1995,58 @@ impl TxnManager {
                     .fetch_max(entry.commit_ts, Ordering::SeqCst);
                 applied += 1;
             }
+        }
+        if !compact_retired.is_empty() || !compact_retired_by_name.is_empty() {
+            let mut key_iter = append_keys.into_iter();
+            let mut idx = 0usize;
+            appends.retain_mut(|append| {
+                let keep = if idx < appends_start {
+                    true
+                } else {
+                    let key = key_iter.next().unwrap_or_default();
+                    let segs = if !key.1.is_empty() {
+                        compact_retired.get(&key)
+                    } else {
+                        compact_retired_by_name.get(&append.table)
+                    };
+                    if let Some(segs) = segs {
+                        append.rows.retain(|(seq, _)| {
+                            let seg = (*seq >> 32) as u32;
+                            !segs
+                                .get(&seg)
+                                .is_some_and(|&compact_ts| append.commit_ts <= compact_ts)
+                        });
+                    }
+                    !append.rows.is_empty()
+                };
+                idx += 1;
+                keep
+            });
+            let mut key_iter = delete_keys.into_iter();
+            let mut idx = 0usize;
+            deletes.retain_mut(|delete| {
+                let keep = if idx < deletes_start {
+                    true
+                } else {
+                    let key = key_iter.next().unwrap_or_default();
+                    let segs = if !key.1.is_empty() {
+                        compact_retired.get(&key)
+                    } else {
+                        compact_retired_by_name.get(&delete.table)
+                    };
+                    if let Some(segs) = segs {
+                        delete.row_ids.retain(|seq| {
+                            let seg = (*seq >> 32) as u32;
+                            !segs
+                                .get(&seg)
+                                .is_some_and(|&compact_ts| delete.commit_ts <= compact_ts)
+                        });
+                    }
+                    !delete.row_ids.is_empty()
+                };
+                idx += 1;
+                keep
+            });
         }
         Ok(applied)
     }
@@ -1767,12 +2221,19 @@ impl TxnManager {
             .run(async move |wal| wal.append(&entry).await.map(|_| ()))
             .await?;
         self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
-        self.sync_wal_grouped(commit_ts).await?;
         self.note_standalone(TxnOp::Cleanup, commit_ts);
         // Published in commit-ts order, like any other commit: see
-        // [`Self::write_checkpoint`].
+        // [`Self::write_checkpoint`]. Complete the timestamp even if the fsync
+        // fails so waiters in `begin_after_history` never stall indefinitely.
         self.register_bottom(commit_ts);
-        self.finish_bottom(commit_ts);
+        let _pending = PendingBottom {
+            manager: self,
+            ts: commit_ts,
+            armed: true,
+        };
+        let sync = self.sync_wal_grouped(commit_ts).await;
+        drop(_pending);
+        sync?;
         Ok(())
     }
 
@@ -1916,7 +2377,7 @@ impl TxnManager {
     }
 
     /// The commit path's durability step, per `[wal] wal_flush`.
-    async fn flush_after_commit(&self, target_ts: TxnTimeStamp) -> Result<()> {
+    pub async fn flush_after_commit(&self, target_ts: TxnTimeStamp) -> Result<()> {
         match self.wal_flush() {
             // `flush_at_once`: the entry is on disk when the commit returns.
             WalFlush::FlushAtOnce => self.sync_wal_grouped(target_ts).await,
@@ -2035,6 +2496,20 @@ impl TxnManager {
                 return Ok(());
             }
         }
+    }
+
+    /// Holds the WAL group-commit sync leader slot so a test can observe or
+    /// cancel a statement suspended inside [`Self::flush_after_commit`].
+    #[cfg(debug_assertions)]
+    pub fn pause_wal_sync_for_test(&self) -> WalSyncPauseGuard<'_> {
+        while self
+            .sync_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            std::thread::yield_now();
+        }
+        WalSyncPauseGuard(self)
     }
 
     /// Highest commit timestamp the checkpoint has put into an SST.
@@ -2328,6 +2803,188 @@ fn build_append(
     }
 }
 
+/// On-disk coverage of a single block `(segment_id, block_id)` read from its
+/// `version` file during recovery.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BlockFloor {
+    /// Persisted rows in this block (`created.last().cumulative_row_count`).
+    pub row_count: u32,
+    /// Newest create timestamp persisted in this block.
+    pub create_ts: TxnTimeStamp,
+    /// Newest delete timestamp persisted in this block (`0` if none).
+    pub delete_ts: TxnTimeStamp,
+}
+
+/// Per-segment and per-block WAL replay floors for one table.
+#[derive(Debug, Clone, Default)]
+pub struct TableBlockFloor {
+    /// Newest create/delete timestamp on disk for each live segment id.
+    pub segments: std::collections::HashMap<u32, TxnTimeStamp>,
+    /// Per-block `(segment_id, block_id)` coverage read from on-disk `version` files.
+    pub blocks: std::collections::HashMap<(u32, u16), BlockFloor>,
+    /// Segment ids a compaction retired: the catalog's `drop|seg|` markers and
+    /// the retirement records `Cleanup` keeps once it has removed a marker.
+    /// A command for one of them is never replayed.
+    pub dropped_segments: std::collections::HashSet<u32>,
+    /// Fallback scalar floor used when a caller has no per-segment breakdown
+    /// (e.g. [`TxnManager::recover_into`] tests) or for empty-segment commands.
+    pub default_floor: TxnTimeStamp,
+}
+
+impl TableBlockFloor {
+    const BLOCK_CAPACITY: u32 = storage::DEFAULT_BLOCK_CAPACITY as u32;
+
+    pub fn scalar(floor: TxnTimeStamp) -> Self {
+        Self {
+            segments: Default::default(),
+            blocks: Default::default(),
+            dropped_segments: Default::default(),
+            default_floor: floor,
+        }
+    }
+
+    /// The floor of a segment that has no block on disk and no retirement
+    /// record.
+    ///
+    /// Nothing on disk covers its rows, so every committed command above the
+    /// default floor is replayed: a WAL-only `INSERT` into a lower segment is
+    /// not covered by a higher (merged) segment's newer floor. A segment a
+    /// compaction retired never gets here - its retirement record survives
+    /// `Cleanup` and lands in `dropped_segments`.
+    fn absent_segment_floor(&self, _segment: u32) -> TxnTimeStamp {
+        self.default_floor
+    }
+
+    /// Whether a WAL row command at `commit_ts` touching `segment` still needs
+    /// to be replayed at the segment level (used when per-block coverage is absent).
+    pub fn needs_segment(&self, segment: u32, commit_ts: TxnTimeStamp) -> bool {
+        if self.dropped_segments.contains(&segment) {
+            return false;
+        }
+        let seg_floor = self
+            .segments
+            .get(&segment)
+            .copied()
+            .unwrap_or_else(|| self.absent_segment_floor(segment));
+        commit_ts > seg_floor
+    }
+
+    /// Whether any row in `(segment, start_offset..start_offset + row_count)`
+    /// at `commit_ts` is missing from the on-disk blocks.
+    pub fn needs_append_range(
+        &self,
+        segment: u32,
+        start_offset: u32,
+        row_count: u64,
+        commit_ts: TxnTimeStamp,
+    ) -> bool {
+        if self.dropped_segments.contains(&segment) || row_count == 0 {
+            return false;
+        }
+        let Some(&seg_floor) = self.segments.get(&segment) else {
+            return commit_ts > self.absent_segment_floor(segment);
+        };
+        if self.blocks.is_empty() {
+            return commit_ts > seg_floor;
+        }
+        let end_offset = start_offset.saturating_add((row_count - 1).min(u32::MAX as u64) as u32);
+        let first_block = (start_offset / Self::BLOCK_CAPACITY) as u16;
+        let last_block = (end_offset / Self::BLOCK_CAPACITY) as u16;
+        for blk in first_block..=last_block {
+            let max_slot = if blk == last_block {
+                end_offset % Self::BLOCK_CAPACITY
+            } else {
+                Self::BLOCK_CAPACITY - 1
+            };
+            match self.blocks.get(&(segment, blk)) {
+                None => return true,
+                Some(bf) if max_slot >= bf.row_count || commit_ts > bf.create_ts => return true,
+                Some(_) => {}
+            }
+        }
+        false
+    }
+
+    /// Whether a single appended row `(segment, offset)` at `commit_ts` is
+    /// missing from the on-disk blocks.
+    pub fn needs_append_row(&self, segment: u32, offset: u32, commit_ts: TxnTimeStamp) -> bool {
+        let mut cache = std::collections::HashMap::new();
+        self.needs_row_cached(segment, offset, commit_ts, false, &mut cache)
+    }
+
+    /// Whether a delete of `(segment, offset)` at `commit_ts` is missing from
+    /// the on-disk blocks.
+    pub fn needs_delete_row(&self, segment: u32, offset: u32, commit_ts: TxnTimeStamp) -> bool {
+        let mut cache = std::collections::HashMap::new();
+        self.needs_row_cached(segment, offset, commit_ts, true, &mut cache)
+    }
+
+    fn needs_append_row_cached(
+        &self,
+        segment: u32,
+        offset: u32,
+        commit_ts: TxnTimeStamp,
+        absent_cache: &mut std::collections::HashMap<u32, TxnTimeStamp>,
+    ) -> bool {
+        self.needs_row_cached(segment, offset, commit_ts, false, absent_cache)
+    }
+
+    fn needs_delete_row_cached(
+        &self,
+        segment: u32,
+        offset: u32,
+        commit_ts: TxnTimeStamp,
+        absent_cache: &mut std::collections::HashMap<u32, TxnTimeStamp>,
+    ) -> bool {
+        self.needs_row_cached(segment, offset, commit_ts, true, absent_cache)
+    }
+
+    fn needs_row_cached(
+        &self,
+        segment: u32,
+        offset: u32,
+        commit_ts: TxnTimeStamp,
+        is_delete: bool,
+        absent_cache: &mut std::collections::HashMap<u32, TxnTimeStamp>,
+    ) -> bool {
+        if self.dropped_segments.contains(&segment) {
+            return false;
+        }
+        let Some(&seg_floor) = self.segments.get(&segment) else {
+            let floor = *absent_cache
+                .entry(segment)
+                .or_insert_with(|| self.absent_segment_floor(segment));
+            return commit_ts > floor;
+        };
+        if self.blocks.is_empty() {
+            return commit_ts > seg_floor;
+        }
+        let blk = (offset / Self::BLOCK_CAPACITY) as u16;
+        let slot = offset % Self::BLOCK_CAPACITY;
+        match self.blocks.get(&(segment, blk)) {
+            None => true,
+            Some(bf) => {
+                let ts = if is_delete {
+                    bf.delete_ts
+                } else {
+                    bf.create_ts
+                };
+                slot >= bf.row_count || commit_ts > ts
+            }
+        }
+    }
+
+    /// Conservative lower bound below which no segment of this table can still
+    /// need WAL replay (used for skipping whole sealed WAL segments).
+    pub fn sealed_segment_floor(&self) -> TxnTimeStamp {
+        if self.segments.is_empty() && self.blocks.is_empty() {
+            self.default_floor
+        } else {
+            0
+        }
+    }
+}
+
 /// An append the WAL recorded but the block files do not have yet.
 #[derive(Debug, Clone)]
 pub struct ReplayedAppend {
@@ -2601,6 +3258,17 @@ async fn read_all_segments(wal_path: &std::path::Path) -> Result<Vec<WalEntry>> 
         out.extend(WalManager::read_all(&path).await?);
     }
     Ok(out)
+}
+
+#[cfg(debug_assertions)]
+pub struct WalSyncPauseGuard<'a>(&'a TxnManager);
+
+#[cfg(debug_assertions)]
+impl Drop for WalSyncPauseGuard<'_> {
+    fn drop(&mut self) {
+        self.0.sync_in_flight.store(false, Ordering::Release);
+        self.0.sync_notify.notify_waiters();
+    }
 }
 
 #[cfg(test)]
