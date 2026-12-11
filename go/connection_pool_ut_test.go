@@ -15,15 +15,58 @@
 package infinity
 
 import (
+	"context"
 	"net"
 	"sync"
-
 	"testing"
 	"time"
 
 	"github.com/apache/thrift/lib/go/thrift"
 	thriftapi "github.com/infiniflow/infinity-go-sdk/internal/thrift"
 )
+
+func TestPutDeadConnectionReturnsSlot(t *testing.T) {
+	first := silentPeer(t)
+	replacement := silentPeer(t)
+	connections := []*InfinityConnection{first, replacement}
+	pool, err := NewConnectionPool(ConnectionPoolConfig{MaxOpen: 1, MaxIdle: 1}, func(URI) (*InfinityConnection, error) {
+		conn := connections[0]
+		connections = connections[1:]
+		return conn, nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = first.transport.Close()
+		_ = replacement.transport.Close()
+		first.IsConnected()
+		replacement.IsConnected()
+		_ = pool.Close()
+	})
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	conn, err := pool.GetContext(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.transport.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Put(conn); err == nil {
+		t.Fatal("Put accepted a dead connection")
+	}
+	if got := pool.Stats().TotalConnections; got != 0 {
+		t.Fatalf("the dead connection still occupies a slot: total = %d", got)
+	}
+	conn, err = pool.GetContext(ctx)
+	if err != nil {
+		t.Fatalf("checkout after returning a dead connection: %v", err)
+	}
+	if conn != replacement {
+		t.Fatal("checkout did not get the replacement connection")
+	}
+}
 
 // silentPeer accepts the TCP connection and then never answers, which is the
 // peer that used to hold `Disconnect` - and the pool's lock under it - for
