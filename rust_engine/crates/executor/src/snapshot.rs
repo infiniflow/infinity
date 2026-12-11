@@ -94,9 +94,20 @@ pub(crate) struct SnapshotDir {
 }
 
 impl SnapshotDir {
-    /// Keeps the directory: the snapshot is complete and logged.
-    fn keep(&self) {
-        self.keep.store(true, Ordering::Relaxed);
+    /// Keeps a committed snapshot. On a returned error, finishes cleanup
+    /// before returning so the same name can be retried immediately.
+    pub(crate) async fn finish(self: Arc<Self>, result: Result<()>) -> Result<()> {
+        if result.is_ok() {
+            self.keep.store(true, Ordering::Relaxed);
+            return result;
+        }
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                remove_partial_snapshot(&self.path);
+                self.keep.store(true, Ordering::Relaxed);
+            })
+            .await;
+        result
     }
 }
 
@@ -111,7 +122,24 @@ impl std::ops::Deref for SnapshotDir {
 impl Drop for SnapshotDir {
     fn drop(&mut self) {
         if !self.keep.load(Ordering::Relaxed) {
-            let _ = std::fs::remove_dir_all(&self.path);
+            // Cancellation can drop the last guard on an async worker. The
+            // directory still reserves the name until this cleanup removes it.
+            let path = self.path.clone();
+            crate::scheduler::scheduler().spawn_task(async move {
+                crate::scheduler::scheduler()
+                    .spawn_blocking(move || {
+                        remove_partial_snapshot(&path);
+                    })
+                    .await;
+            });
+        }
+    }
+}
+
+fn remove_partial_snapshot(path: &Path) {
+    if let Err(error) = std::fs::remove_dir_all(path) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            common::log_error!("snapshot cleanup {}: {error}", path.display());
         }
     }
 }
@@ -248,19 +276,22 @@ impl Engine {
         // metadata and the WAL command carry the same number.
         let snapshot_ts = self.begin_ts();
         let dir = self.prepare_snapshot_dir(name).await?;
-        let json = self
-            .write_table_snapshot(&dir, name, db_id, &meta, snapshot_ts)
+        let result = async {
+            let json = self
+                .write_table_snapshot(&dir, name, db_id, &meta, snapshot_ts)
+                .await?;
+            self.write_snapshot_json(&dir, name, &json).await?;
+            self.log_snapshot(WalCmd::CreateTableSnapshot {
+                db_name,
+                table_name,
+                snapshot_name: name.to_string(),
+                max_commit_ts: snapshot_ts,
+            })
             .await?;
-        self.write_snapshot_json(&dir, name, &json).await?;
-        self.log_snapshot(WalCmd::CreateTableSnapshot {
-            db_name,
-            table_name,
-            snapshot_name: name.to_string(),
-            max_commit_ts: snapshot_ts,
-        })
-        .await?;
-        dir.keep();
-        Ok(())
+            Ok(())
+        }
+        .await;
+        dir.finish(result).await
     }
 
     /// `CREATE SNAPSHOT <name> ON DATABASE <db>`: every table of `db`, under
@@ -269,53 +300,7 @@ impl Engine {
         let db_id = self.database_id(db);
         let snapshot_ts = self.begin_ts();
         let dir = self.prepare_snapshot_dir(name).await?;
-        let mut table_snapshots = Vec::new();
-        for meta in self.storage.catalog.list_tables()? {
-            let (meta_db, _) = split_qualified(&meta.name);
-            if !meta_db.eq_ignore_ascii_case(db) {
-                continue;
-            }
-            table_snapshots.push(
-                self.write_table_snapshot(&dir, name, db_id, &meta, snapshot_ts)
-                    .await?,
-            );
-        }
-        let json = Json::Obj(vec![
-            ("database_name".into(), Json::Str(db.to_string())),
-            ("db_comment".into(), Json::Str(String::new())),
-            ("db_id_str".into(), Json::Str(db_id.to_string())),
-            (
-                "db_next_table_id_str".into(),
-                Json::Str(self.next_table_id_str(db)),
-            ),
-            ("max_commit_ts".into(), Json::Int(snapshot_ts as i64)),
-            ("snapshot_name".into(), Json::Str(name.to_string())),
-            ("snapshot_scope".into(), Json::Int(SCOPE_DATABASE)),
-            ("table_snapshots".into(), Json::Arr(table_snapshots)),
-            ("version".into(), Json::Int(1)),
-        ]);
-        self.write_snapshot_json(&dir, name, &json).await?;
-        self.log_snapshot(WalCmd::CreateDbSnapshot {
-            db_name: db.to_string(),
-            snapshot_name: name.to_string(),
-            max_commit_ts: snapshot_ts,
-        })
-        .await?;
-        dir.keep();
-        Ok(())
-    }
-
-    /// `CREATE SNAPSHOT <name> ON SYSTEM`: every table of every database,
-    /// logged as `CREATE_SYSTEM_SNAPSHOT`.
-    pub async fn create_system_snapshot(&self, name: &str) -> Result<()> {
-        let databases = self.storage.catalog.list_databases()?;
-        let mut db_snapshots = Vec::new();
-        let snapshot_ts = self.begin_ts();
-        // The whole snapshot has to be refused before anything is written when
-        // the name is taken, so the directory is created first.
-        let dir = self.prepare_snapshot_dir(name).await?;
-        for db in &databases {
-            let db_id = self.database_id(db);
+        let result = async {
             let mut table_snapshots = Vec::new();
             for meta in self.storage.catalog.list_tables()? {
                 let (meta_db, _) = split_qualified(&meta.name);
@@ -327,8 +312,8 @@ impl Engine {
                         .await?,
                 );
             }
-            db_snapshots.push(Json::Obj(vec![
-                ("database_name".into(), Json::Str(db.clone())),
+            let json = Json::Obj(vec![
+                ("database_name".into(), Json::Str(db.to_string())),
                 ("db_comment".into(), Json::Str(String::new())),
                 ("db_id_str".into(), Json::Str(db_id.to_string())),
                 (
@@ -340,23 +325,75 @@ impl Engine {
                 ("snapshot_scope".into(), Json::Int(SCOPE_DATABASE)),
                 ("table_snapshots".into(), Json::Arr(table_snapshots)),
                 ("version".into(), Json::Int(1)),
-            ]));
+            ]);
+            self.write_snapshot_json(&dir, name, &json).await?;
+            self.log_snapshot(WalCmd::CreateDbSnapshot {
+                db_name: db.to_string(),
+                snapshot_name: name.to_string(),
+                max_commit_ts: snapshot_ts,
+            })
+            .await?;
+            Ok(())
         }
-        let json = Json::Obj(vec![
-            ("database_snapshots".into(), Json::Arr(db_snapshots)),
-            ("max_commit_ts".into(), Json::Int(snapshot_ts as i64)),
-            ("snapshot_name".into(), Json::Str(name.to_string())),
-            ("snapshot_scope".into(), Json::Int(SCOPE_SYSTEM)),
-            ("version".into(), Json::Int(1)),
-        ]);
-        self.write_snapshot_json(&dir, name, &json).await?;
-        self.log_snapshot(WalCmd::CreateSystemSnapshot {
-            snapshot_name: name.to_string(),
-            max_commit_ts: snapshot_ts,
-        })
-        .await?;
-        dir.keep();
-        Ok(())
+        .await;
+        dir.finish(result).await
+    }
+
+    /// `CREATE SNAPSHOT <name> ON SYSTEM`: every table of every database,
+    /// logged as `CREATE_SYSTEM_SNAPSHOT`.
+    pub async fn create_system_snapshot(&self, name: &str) -> Result<()> {
+        let databases = self.storage.catalog.list_databases()?;
+        let mut db_snapshots = Vec::new();
+        let snapshot_ts = self.begin_ts();
+        // The whole snapshot has to be refused before anything is written when
+        // the name is taken, so the directory is created first.
+        let dir = self.prepare_snapshot_dir(name).await?;
+        let result = async {
+            for db in &databases {
+                let db_id = self.database_id(db);
+                let mut table_snapshots = Vec::new();
+                for meta in self.storage.catalog.list_tables()? {
+                    let (meta_db, _) = split_qualified(&meta.name);
+                    if !meta_db.eq_ignore_ascii_case(db) {
+                        continue;
+                    }
+                    table_snapshots.push(
+                        self.write_table_snapshot(&dir, name, db_id, &meta, snapshot_ts)
+                            .await?,
+                    );
+                }
+                db_snapshots.push(Json::Obj(vec![
+                    ("database_name".into(), Json::Str(db.clone())),
+                    ("db_comment".into(), Json::Str(String::new())),
+                    ("db_id_str".into(), Json::Str(db_id.to_string())),
+                    (
+                        "db_next_table_id_str".into(),
+                        Json::Str(self.next_table_id_str(db)),
+                    ),
+                    ("max_commit_ts".into(), Json::Int(snapshot_ts as i64)),
+                    ("snapshot_name".into(), Json::Str(name.to_string())),
+                    ("snapshot_scope".into(), Json::Int(SCOPE_DATABASE)),
+                    ("table_snapshots".into(), Json::Arr(table_snapshots)),
+                    ("version".into(), Json::Int(1)),
+                ]));
+            }
+            let json = Json::Obj(vec![
+                ("database_snapshots".into(), Json::Arr(db_snapshots)),
+                ("max_commit_ts".into(), Json::Int(snapshot_ts as i64)),
+                ("snapshot_name".into(), Json::Str(name.to_string())),
+                ("snapshot_scope".into(), Json::Int(SCOPE_SYSTEM)),
+                ("version".into(), Json::Int(1)),
+            ]);
+            self.write_snapshot_json(&dir, name, &json).await?;
+            self.log_snapshot(WalCmd::CreateSystemSnapshot {
+                snapshot_name: name.to_string(),
+                max_commit_ts: snapshot_ts,
+            })
+            .await?;
+            Ok(())
+        }
+        .await;
+        dir.finish(result).await
     }
 
     /// `DROP SNAPSHOT <name>`: the reference renames the directory to
@@ -399,7 +436,7 @@ impl Engine {
     ) -> Result<WalCmd> {
         let json = self.read_snapshot_json(name)?;
         let table = json_table(&json, name)?;
-        let (table_id, files) = self.restore_table(table, skip_existing).await?;
+        let (table_id, files, _) = self.restore_table(table, skip_existing).await?;
         let db_id: u64 = json_str(&json, "db_id_str").parse().unwrap_or(0);
         Ok(WalCmd::RestoreTableSnapshot {
             db_name: json_str(&json, "database_name"),
@@ -429,30 +466,11 @@ impl Engine {
         skip_existing: bool,
     ) -> Result<WalCmd> {
         let json = self.read_snapshot_json(name)?;
-        let db_name = json_str(&json, "database_name");
-        let db_id = json_str(&json, "db_id_str");
-        let mut table_cmds = Vec::new();
-        for table in json_arr(&json, "table_snapshots") {
-            let (table_id, files) = self.restore_table(&table, skip_existing).await?;
-            table_cmds.push(WalCmd::RestoreTableSnapshot {
-                db_name: db_name.clone(),
-                db_id: db_id.clone(),
-                table_name: json_str(&table, "table_name"),
-                table_id: table_id.to_string(),
-                snapshot_name: name.to_string(),
-                table_def: table_def_of(&table),
-                segment_infos: Vec::new(),
-                index_cmds: Vec::new(),
-                files,
-            });
-        }
-        Ok(WalCmd::RestoreDatabaseSnapshot {
-            db_name,
-            db_id,
-            db_comment: json_str(&json, "db_comment"),
-            snapshot_name: name.to_string(),
-            table_cmds,
-        })
+        let mut restored = Vec::new();
+        let result = self
+            .restore_snapshot_database(&json, name, skip_existing, &mut restored)
+            .await;
+        self.finish_database_restore(result, &restored).await
     }
 
     /// `RESTORE SYSTEM SNAPSHOT <name>`, logged as `RESTORE_SYSTEM_SNAPSHOT`
@@ -470,37 +488,84 @@ impl Engine {
         skip_existing: bool,
     ) -> Result<WalCmd> {
         let json = self.read_snapshot_json(name)?;
-        let mut db_cmds = Vec::new();
-        for db in json_arr(&json, "database_snapshots") {
-            let db_name = json_str(&db, "database_name");
-            let db_id = json_str(&db, "db_id_str");
-            let mut table_cmds = Vec::new();
-            for table in json_arr(&db, "table_snapshots") {
-                let (table_id, files) = self.restore_table(&table, skip_existing).await?;
-                table_cmds.push(WalCmd::RestoreTableSnapshot {
-                    db_name: db_name.clone(),
-                    db_id: db_id.clone(),
-                    table_name: json_str(&table, "table_name"),
-                    table_id: table_id.to_string(),
-                    snapshot_name: name.to_string(),
-                    table_def: table_def_of(&table),
-                    segment_infos: Vec::new(),
-                    index_cmds: Vec::new(),
-                    files,
-                });
+        let mut restored = Vec::new();
+        let result = async {
+            let mut db_cmds = Vec::new();
+            for db in json_arr(&json, "database_snapshots") {
+                db_cmds.push(
+                    self.restore_snapshot_database(&db, name, skip_existing, &mut restored)
+                        .await?,
+                );
             }
-            db_cmds.push(WalCmd::RestoreDatabaseSnapshot {
-                db_name,
-                db_id,
-                db_comment: json_str(&db, "db_comment"),
-                snapshot_name: name.to_string(),
-                table_cmds,
+            Ok(WalCmd::RestoreSystemSnapshot {
+                snapshot_name: name.to_owned(),
+                db_cmds,
+            })
+        }
+        .await;
+        self.finish_database_restore(result, &restored).await
+    }
+
+    async fn restore_snapshot_database(
+        &self,
+        db: &Json,
+        snapshot_name: &str,
+        skip_existing: bool,
+        restored: &mut Vec<(String, u64)>,
+    ) -> Result<WalCmd> {
+        let db_name = json_str(db, "database_name");
+        let db_id = json_str(db, "db_id_str");
+        let mut table_cmds = Vec::new();
+        for table in json_arr(db, "table_snapshots") {
+            let table_name = json_str(&table, "table_name");
+            let (table_id, files, created) = self.restore_table(&table, skip_existing).await?;
+            if created {
+                restored.push((format!("{db_name}.{table_name}"), table_id));
+            }
+            table_cmds.push(WalCmd::RestoreTableSnapshot {
+                db_name: db_name.clone(),
+                db_id: db_id.clone(),
+                table_name,
+                table_id: table_id.to_string(),
+                snapshot_name: snapshot_name.to_owned(),
+                table_def: table_def_of(&table),
+                segment_infos: Vec::new(),
+                index_cmds: Vec::new(),
+                files,
             });
         }
-        Ok(WalCmd::RestoreSystemSnapshot {
-            snapshot_name: name.to_string(),
-            db_cmds,
+        Ok(WalCmd::RestoreDatabaseSnapshot {
+            db_name,
+            db_id,
+            db_comment: json_str(db, "db_comment"),
+            snapshot_name: snapshot_name.to_owned(),
+            table_cmds,
         })
+    }
+
+    async fn finish_database_restore(
+        &self,
+        result: Result<WalCmd>,
+        restored: &[(String, u64)],
+    ) -> Result<WalCmd> {
+        if result.is_err() && !restored.is_empty() {
+            let _ddl = self.ddl_lock.lock().await;
+            for (name, id) in restored.iter().rev() {
+                let _bottom = self.bottom_gate(name).lock_owned().await;
+                match self.storage.catalog.get_table_by_name(name) {
+                    Ok(Some(meta)) if meta.id == *id => {
+                        if let Err(error) = self.storage.catalog.drop_table_meta(name, Some(&meta))
+                        {
+                            common::log_error!("snapshot restore rollback {name}: {error}");
+                        }
+                        self.invalidate_block_mirror(name);
+                    }
+                    Err(error) => common::log_error!("snapshot restore rollback {name}: {error}"),
+                    _ => {}
+                }
+            }
+        }
+        result
     }
 
     // ------------------------------------------------------------------
@@ -769,7 +834,11 @@ impl Engine {
     /// Recreates one table from its snapshot metadata and copies its files back
     /// into the data directory under the new table id, returning the files the
     /// restore wrote (`WalCmdRestoreTableSnapshot::files_`).
-    async fn restore_table(&self, table: &Json, skip_existing: bool) -> Result<(u64, Vec<String>)> {
+    async fn restore_table(
+        &self,
+        table: &Json,
+        skip_existing: bool,
+    ) -> Result<(u64, Vec<String>, bool)> {
         // Serialize against a create of the same name (and against the orphan
         // sweep), as `NewTxn::RestoreTableSnapshot` does through the catalog.
         //
@@ -804,7 +873,7 @@ impl Engine {
                     .get_table_by_name(&name)?
                     .map(|meta| meta.id)
                     .unwrap_or(0);
-                return Ok((id, Vec::new()));
+                return Ok((id, Vec::new(), false));
             }
             return Err(Error::Invalid(format!("table '{name}' already exists")));
         }
@@ -888,7 +957,7 @@ impl Engine {
         // different one. Replay then rebuilds the table under the new id, so a
         // stale id would point the reopened table at the dumped table's blocks
         // (`a_snapshot_restore_replays_under_the_id_it_was_given`).
-        Ok((meta.id, out))
+        Ok((meta.id, out, true))
     }
 
     /// `SnapshotInfo::RestoreSnapshotFiles` (`snapshot_info_impl.cpp:498`):
