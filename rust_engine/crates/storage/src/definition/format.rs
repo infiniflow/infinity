@@ -1165,32 +1165,81 @@ fn publish_file<T>(
 
 /// Creates the directory and syncs the parent of each new component.
 pub fn create_dir_all_synced(dir: &Path) -> std::io::Result<()> {
-    // A concurrent writer can use a new directory only after its creator has
-    // synced the entry in the parent. Existing directories need no barrier.
-    static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _create = CREATE.lock().unwrap();
-    create_dir_synced(dir)
-}
-
-fn create_dir_synced(dir: &Path) -> std::io::Result<()> {
-    if dir.as_os_str().is_empty() || dir.is_dir() {
+    if dir.as_os_str().is_empty() {
         return Ok(());
     }
-    if let Some(parent) = dir.parent() {
-        create_dir_synced(parent)?;
-    }
-    let created = match std::fs::create_dir(dir) {
-        Ok(()) => true,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => false,
+    create_dir_synced(dir, &sync_parent).map(|_| ())
+}
+
+fn create_dir_synced(
+    dir: &Path,
+    sync: &impl Fn(&Path) -> std::io::Result<()>,
+) -> std::io::Result<PathBuf> {
+    use std::collections::HashMap;
+    use std::io::ErrorKind;
+    use std::sync::{Arc, LazyLock, Mutex};
+
+    // Each entry's bool tracks whether the directory still needs its parent
+    // barrier. Keep failed entries so a retry cannot mistake one for a
+    // directory that is already durable.
+    type PendingDirectories = HashMap<PathBuf, Arc<Mutex<bool>>>;
+    static PENDING: LazyLock<Mutex<PendingDirectories>> = LazyLock::new(Mutex::default);
+
+    // Canonical names make different spellings, including symlinked parents,
+    // coordinate on the same entry. A new child can only be created after its
+    // parent is durable, so a writer finding an existing directory only needs
+    // to check that directory's gate.
+    let dir = match dir.canonicalize() {
+        Ok(path) => path,
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            let Some((parent, name)) = dir.parent().zip(dir.file_name()) else {
+                return Err(error);
+            };
+            let parent = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+            create_dir_synced(parent, sync)?.join(name)
+        }
         Err(error) => return Err(error),
     };
-    if let Err(error) = sync_parent(dir) {
-        if created {
-            let _ = std::fs::remove_dir(dir);
+
+    let pending = PENDING
+        .lock()
+        .unwrap()
+        .entry(dir.clone())
+        .or_default()
+        .clone();
+    let mut needs_sync = pending.lock().unwrap();
+    let result = (|| {
+        if !dir.is_dir() {
+            match std::fs::create_dir(&dir) {
+                Ok(()) => *needs_sync = true,
+                Err(error) if error.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {
+                    *needs_sync = true;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        return Err(error);
+        if *needs_sync {
+            sync(&dir)?;
+            *needs_sync = false;
+        }
+        Ok(())
+    })();
+    if !*needs_sync {
+        let mut entries = PENDING.lock().unwrap();
+        // A waiter can still use this gate after we release it. If a previous
+        // holder already removed it, leave any new entry alone.
+        if entries
+            .get(&dir)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &pending))
+        {
+            entries.remove(&dir);
+        }
     }
-    Ok(())
+    result.map(|()| dir)
 }
 
 /// `fsync`s the directory holding `path`, so a rename (or an unlink) in it is
@@ -1855,6 +1904,55 @@ pub fn pack_column_with_coverage(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn directory_sync_does_not_hold_up_unrelated_creates() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = tempfile::tempdir().unwrap();
+        let parent = root.path().join("parent");
+        let child = parent.join("child");
+        let sibling = root.path().join("sibling");
+        std::thread::scope(|scope| {
+            let (syncing, started) = mpsc::channel();
+            let (release, resume) = mpsc::channel();
+            let parent_writer = scope.spawn(|| {
+                create_dir_synced(&parent, &move |_| {
+                    syncing.send(()).unwrap();
+                    resume.recv().unwrap();
+                    Ok(())
+                })
+            });
+            started.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (created, done) = mpsc::channel();
+            let sibling = &sibling;
+            scope.spawn(move || created.send(create_dir_all_synced(sibling)).unwrap());
+            let sibling_result = done.recv_timeout(Duration::from_secs(5));
+            let (created, done) = mpsc::channel();
+            let child = &child;
+            scope.spawn(move || created.send(create_dir_all_synced(child)).unwrap());
+            let child_result = done.recv_timeout(Duration::from_millis(100));
+            release.send(()).unwrap();
+
+            parent_writer.join().unwrap().unwrap();
+            sibling_result.unwrap().unwrap();
+            assert!(matches!(child_result, Err(mpsc::RecvTimeoutError::Timeout)));
+            done.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+        });
+    }
+
+    #[test]
+    fn directory_sync_is_retried_after_failure() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("parent");
+        let fail_sync = |_: &Path| Err(std::io::Error::other("directory sync failed"));
+        assert!(create_dir_synced(&path, &fail_sync).is_err());
+        assert!(path.is_dir());
+        assert!(create_dir_synced(&path.join("child"), &fail_sync).is_err());
+        assert!(!path.join("child").exists());
+        create_dir_all_synced(&path.join("child")).unwrap();
+    }
 
     #[test]
     fn data_file_header_and_trailer() {
