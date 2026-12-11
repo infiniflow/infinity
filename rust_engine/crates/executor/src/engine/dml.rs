@@ -195,7 +195,7 @@ impl Engine {
                 continue;
             };
             let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
-            if std::fs::create_dir_all(&seg_dir).is_err() {
+            if storage::format::create_dir_all_synced(&seg_dir).is_err() {
                 continue;
             }
             let path = seg_dir.join(format!("chunk_{next}.idx"));
@@ -2530,7 +2530,8 @@ impl Engine {
             self.dump_hnsw_over_capacity(index_table).await;
             self.dump_sparse_and_multivector_over_capacity(index_table)
                 .await;
-            self.dump_secondary_over_capacity_blocking(index_table);
+            self.dump_secondary_over_capacity_after_commit(index_table)
+                .await;
         }
         // This batch's index growth, folded into the engine-wide total (plan
         // 4.2): one table's delta, not a scan of every table. It belongs here,
@@ -3050,7 +3051,7 @@ impl Engine {
     ///
     /// `done` is the batch position `slots` starts at, `take` how many rows of
     /// that batch this run covers, and `base` the row id of `slots[done]`.
-    pub(crate) fn stage_complete_slot_blocks(
+    pub(crate) async fn stage_complete_slot_blocks(
         &self,
         table: &str,
         done: usize,
@@ -3116,7 +3117,8 @@ impl Engine {
                     }
                 }
             }
-            self.write_import_block(table, root, segment, block, &rows)?;
+            self.write_import_block(table, root, segment, block, &rows)
+                .await?;
             let mut tables = self.tables.lock().unwrap();
             tables
                 .entry(self.table_key(table))
@@ -3139,7 +3141,7 @@ impl Engine {
         Ok(written)
     }
 
-    pub(crate) fn stage_complete_import_blocks_with<F>(
+    pub(crate) async fn stage_complete_import_blocks_with<F>(
         &self,
         table: &str,
         rows: &[(usize, Vec<Value>)],
@@ -3204,7 +3206,8 @@ impl Engine {
                         )
                     })
                     .collect::<Vec<_>>(),
-            )?;
+            )
+            .await?;
             let mut tables = self.tables.lock().unwrap();
             tables
                 .entry(self.table_key(table))
@@ -3266,6 +3269,61 @@ impl Engine {
         })
     }
 
+    /// Discards an import whose block preparation failed before WAL append.
+    /// The table's bottom gate keeps the journal tail and the reserved segments
+    /// exclusive until the rollback is complete.
+    pub(crate) async fn rollback_import_prepare(
+        &self,
+        table: &str,
+        segments: &[u32],
+        journal_len: usize,
+    ) {
+        {
+            let key = self.table_key(table);
+            let mut tables = self.tables.lock().unwrap();
+            if let Some(entry) = tables.get_mut(&key) {
+                for log in [
+                    &mut entry.append_totals,
+                    &mut entry.append_ts,
+                    &mut entry.append_copy,
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    log.truncate(journal_len);
+                }
+                entry
+                    .segments
+                    .retain(|segment, _| !segments.contains(segment));
+                if let Some(imports) = &mut entry.imports {
+                    imports.retain(|(segment, _, _)| !segments.contains(segment));
+                }
+                entry.retain_buffered(|(seq, _)| !segments.contains(&((*seq >> 32) as u32)));
+                entry.pending_bytes = entry.pending_rows.bytes();
+                entry.staged_import_blocks.clear();
+                entry.block_index = None;
+                entry.note_write();
+            }
+        }
+        let table = table.to_owned();
+        let segments = segments.to_vec();
+        if let Err(error) = self
+            .flush_leaf(move |engine| {
+                let Some((db, id, _)) = engine.storage.catalog.table_record_cached(&table)? else {
+                    return Ok(0);
+                };
+                let dir = engine.blocks_root().join(format!("db_{db}/tbl_{id}"));
+                for segment in segments {
+                    storage::chunk_store::remove_tree(dir.join(format!("seg_{segment}")));
+                }
+                Ok(0)
+            })
+            .await
+        {
+            common::log_error!("import block rollback: {error}");
+        }
+    }
+
     /// Commits one `COPY` transaction: `ImportV2` per segment it wrote
     /// (`ImportTxnStore::ToWalEntry`, `base_txn_store_impl.cpp:378`), never the
     /// rows, which are already in the blocks the import wrote.
@@ -3275,7 +3333,6 @@ impl Engine {
         mut t: Txn,
         segments: &[u32],
         staged_rows: &crate::engine::import::StagedRows,
-
         batches: &[usize],
     ) -> Result<u64> {
         let mut cmds = Vec::new();
@@ -3298,178 +3355,71 @@ impl Engine {
         t.set_op(TxnOp::Import {
             table: table.to_string(),
         });
-        // `PrepareCommitImport` -> `CommitBottomAppend`: the blocks and the
-        // `create` boundaries they carry belong to the transaction, so they are
-        // written **after** it commits - a statement that loses its commit
-        // leaves no rows, no extent and no `version` boundary behind (the
-        // reference deletes the segment directory in `PostRollback`).
+        // Take the table's bottom gate before reserving a commit turn. The
+        // Import frames name block extents, so the blocks must be durable
+        // before any WAL flush can cover those frames.
+        let gate = self.bottom_gate(table);
+        let bottom = gate.lock().await;
         let turn = self.txn.reserve_commit_ts();
         let ts = turn.ts();
-        // `NewTxnManager::CommitTxn`: conflict check -> `PrepareCommitImport`
-        // -> WAL append+fsync -> `CommitBottom`. The prepare phase is where the
-        // reference writes the segment/block records and the block `version`
-        // (`CommitSegmentVersion`, `new_txn_data_impl.cpp:2154`), i.e. the
-        // bytes the frame names are on disk **before** the frame. The port wrote
-        // them afterwards, so a kill in between left a segment record naming
-        // blocks that never got written and that slice's rows were gone.
-        let segments_owned: Vec<u32> = segments.to_vec();
-        let batches_owned: Vec<usize> = batches.to_vec();
-        let table_owned = table.to_string();
         let txn_id = t.id;
-        // The append records are created here (the WAL frame names them) but
-        // **stamped after the rows are published**. The reference keeps a
-        // block's `created_` fields and its rows in one object, so a reader
-        // that sees the ts also sees the data; here the record would otherwise
-        // carry a commit ts while its rows were still in flight, and a
-        // checkpoint in that window sized a block from ids that held nothing
-        // ("block 3.0 holds 0 of the 99 rows committed at ts 22").
-        let mut records_owned: Vec<usize> = Vec::with_capacity(batches_owned.len());
+        let key = self.table_key(table);
         let ts = self
             .txn
             .commit_at_deferred_with(t, ts, async |_txn| {
-                let table = table_owned.as_str();
-                for rows in &batches_owned {
-                    records_owned.push(self.note_append(table, *rows, true, None));
+                let journal_len = self.append_totals(table).len();
+                let prepare = async {
+                    let records: Vec<_> = batches
+                        .iter()
+                        .map(|rows| self.note_append(table, *rows, true, None))
+                        .collect();
+                    for segment in segments {
+                        let rows = self.segment_rows(table, *segment as usize) as u64;
+                        self.note_import_rows(table, *segment, rows);
+                        self.note_import_ts(table, *segment, ts);
+                    }
+                    self.publish_staged_rows(table, staged_rows, batches, |_batch| Ok(()))?;
+                    for record in records {
+                        self.settle_append_at(table, record, ts);
+                    }
+                    if self.has_block_layout(table) {
+                        let staging = self.import_staging_root(txn_id);
+                        let table = table.to_owned();
+                        self.flush_leaf(move |engine| {
+                            engine
+                                .adopt_import_staging(&staging)
+                                .map_err(|e| Error::io(&staging, e))?;
+                            engine.write_blocks_import(&table, ts)
+                        })
+                        .await?;
+                    }
+                    Ok(())
                 }
-                for segment in &segments_owned {
-                    // The extent is what marks the segment sealed, and a sealed
-                    // segment is the only one whose blocks (and segment) get a fast
-                    // rough filter - so it has to be recorded **before** the block
-                    // write.
-                    let rows = self.segment_rows(table, *segment as usize) as u64;
-                    self.note_import_rows(table, *segment, rows);
-                    self.note_import_ts(table, *segment, ts);
+                .await;
+                if let Err(error) = prepare {
+                    self.rollback_import_prepare(table, segments, journal_len)
+                        .await;
+                    let _ = tokio::fs::remove_dir_all(self.import_staging_root(txn_id)).await;
+                    return Err(error);
                 }
+                self.forget_staged_import_blocks(table);
+                crate::engine::statements::HeldBottom::scope(&key, async {
+                    crate::engine::state::with_read_ts_override_async(u64::MAX, async {
+                        let populate: std::pin::Pin<
+                            Box<dyn std::future::Future<Output = ()> + Send + '_>,
+                        > = Box::pin(self.populate_import_indexes(table, segments, ts));
+                        populate.await;
+                    })
+                    .await;
+                })
+                .await;
                 Ok(())
             })
             .await?;
-        // The published rows and the block they land in are one step: the
-        // block's bitmap coverage comes from the append journal, so a
-        // checkpoint between them would see a journal that already had these
-        // rows while writing a block from the buffer before them (one row
-        // off).
-        //
-        // This runs **after** the commit and **before** `BottomGuard` (which
-        // is what publishes), so the block is still written before the
-        // transaction is visible - the reference's `CommitBottomAppend` order.
-        //
-        // **Every exit after the commit must finish the bottom**, success or
-        // failure. The commit registered `ts` in `bottom_txns` (pending), and
-        // `finish_bottom` only advances the visible clock from the *front* of
-        // that queue - so a `?` here (the block write, a cancelled index
-        // populate) would leave the entry pending forever and stall visibility
-        // for every later commit on every table, not just this one. The effects
-        // are therefore a block: its result is applied after `finish_bottom`,
-        // the same shape `run_commit_bottom`'s statement path uses ("the
-        // publish runs even when the effects fail, or the commit barrier would
-        // wait for a transaction that already owns a timestamp").
-        //
-        // The order is what keeps that honest: `finish_bottom` runs only after
-        // the block write and the index population have returned, so a row
-        // whose block never made it on disk is not published by this call -
-        // it stays unreachable, which is what it was before the statement
-        // started.
-        // It is outside `before_wal` because the gate has to be awaited: inside
-        // that callback (a synchronous `FnOnce` running on a runtime worker
-        // that already holds the commit turn and `commit_lock`) acquiring it
-        // would have to bridge with `block_on`, parking a worker that holds a
-        // `tokio::sync::Mutex` guard.
-        // A guard for the *cancellation* path only. The `effects` block below
-        // covers a returned error, but a dropped future (the statement is
-        // cancelled while the block write or the index populate runs) leaves no
-        // chance to run code after it - and that entry would block the visible
-        // clock just the same. `BottomGuard` finishes on `Drop`, so the wait
-        // cannot outlive the future.
-        //
-        // It does **not** publish early: `finish_bottom` only advances the
-        // clock past a transaction when every earlier one is done, and the
-        // block write and the index populate complete before the guard is
-        // armed again below (`mem::forget` keeps the drop from firing a second
-        // time there - harmless, since `finish_bottom` is idempotent, but it
-        // keeps the intent readable).
-        let bottom_guard = BottomGuard::new(&self.txn, ts);
-        let effects: Result<()> = async {
-            let gate = self.bottom_gate(table);
-            let _turn = gate.lock().await;
-            let _held = crate::engine::statements::HeldBottom::enter(&self.table_key(table));
-            // The rows are replayed from the staged set a batch at a time (the
-            // text may be on disk), but the block write still happens once, for
-            // the whole statement: the block's `created` boundaries come from
-            // the append journal, which carries every batch of this transaction,
-            // so a write that saw only one batch would size a block from rows it
-            // was never handed ("block 0.0 holds 8191 of the 8192 rows committed
-            // at ts 10").
-            self.publish_staged_rows(table, staged_rows, &batches_owned, |_batch| Ok(()))?;
-            // The rows are readable now, so the records may carry this
-            // transaction's ts (`BlockVersion::Append(commit_ts, …)`).
-            for record in &records_owned {
-                self.settle_append_at(table, *record, ts);
-            }
-            // `AppendInBlock` / `CommitBottomAppend`: the reference writes each
-            // block inside the import transaction, so a `COPY` leaves readable
-            // block files (and `SHOW BLOCKS` sees them) without a checkpoint. A
-            // table whose columns the block format cannot express has no mirror
-            // - it keeps its rows in the store.
-            if self.has_block_layout(table) {
-                // Blocks this statement completed while it ran are staged;
-                // moving them in is what makes them readable, and the buffer
-                // only holds the incomplete tail.
-                let staging = self.import_staging_root(txn_id);
-                if let Err(err) = self.adopt_import_staging(&staging) {
-                    // Falling back to writing the remaining rows keeps the
-                    // statement correct: the buffered tail is written below,
-                    // and a staging directory that could not be moved is
-                    // recovered on the next open from the WAL extent.
-                    common::log_error!("import: adopting staged blocks failed: {err}");
-                }
-                self.write_blocks_import(table, ts)?;
-            }
-            // The staged blocks are blocks of the table now; the commit's own
-            // write above has given them their catalog records.
-            self.forget_staged_import_blocks(table);
-            // Async: the staging root can hold every block a large `COPY`
-            // spilled, and removing it synchronously would hold the worker
-            // (§7.2).
-            let _ = tokio::fs::remove_dir_all(self.import_staging_root(txn_id)).await;
-            // `PopulateIndex(…, DumpIndexCause::kImport)` for every index and
-            // every segment this statement wrote - inside the transaction, with
-            // the import's own ts, exactly as `NewTxn::Import` does before it
-            // returns. Without this each index is chunked by whichever *append*
-            // trigger fires first (the row capacity, or the memory quota's
-            // watermark, which reads every tail in the engine), so a 150k-row
-            // `COPY` ends up with the chunks of whatever batch boundaries the
-            // writer happened to reach - not the reference's one per segment.
-            //
-            // **Unbounded read**: the builders scan the rows, and a statement's
-            // own `read_ts` does not include the rows this commit just wrote
-            // (they were published into the buffer under `ts`, which is at or
-            // above the statement's snapshot). The reference's `PopulateIndex`
-            // reads the segment's blocks directly and has no such bound, so the
-            // populate runs at `u64::MAX` - the same visibility the index
-            // maintenance paths use. The table's gate is held, so no other
-            // writer can publish into the window this opens.
-            crate::engine::state::with_read_ts_override_async(u64::MAX, async {
-                // Boxed: `populate_import_indexes` awaits a full seal per index,
-                // and inlining it into `commit_import_chunk` - itself inlined
-                // into the statement chain - overflowed the worker's stack
-                // (AGENTS.md §7.7).
-                let populated: std::pin::Pin<
-                    Box<dyn std::future::Future<Output = ()> + Send + '_>,
-                > = Box::pin(self.populate_import_indexes(table, &segments_owned, ts));
-                populated.await;
-            })
-            .await;
-            Ok(())
-        }
-        .await;
-        // The block write and the populate have returned, so the rows are on
-        // disk: finishing here (rather than before them) is what keeps a
-        // half-written row out of a reader's view. `effects?` then decides
-        // whether the statement reports success.
-        std::mem::forget(bottom_guard);
-        self.txn.finish_bottom(ts);
-        effects?;
-        let _visible = BottomGuard::new(&self.txn, ts);
+        let visible = BottomGuard::new(&self.txn, ts);
+        drop(bottom);
+        let _ = tokio::fs::remove_dir_all(self.import_staging_root(txn_id)).await;
+        drop(visible);
         // `CommitBottomAppend` for the imported segments on the table's worker.
         let bottom_table = table.to_string();
         let shard_key = bottom_table.clone();
@@ -3479,7 +3429,9 @@ impl Engine {
                 engine
                     .dump_sparse_and_multivector_over_capacity(&bottom_table)
                     .await;
-                engine.dump_secondary_over_capacity_blocking(&bottom_table);
+                engine
+                    .dump_secondary_over_capacity_after_commit(&bottom_table)
+                    .await;
                 Ok(())
             })
         })

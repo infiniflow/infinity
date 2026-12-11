@@ -1419,7 +1419,7 @@ impl Engine {
                     parser::ast::FlushKind::Data => self.flush().await?,
                     parser::ast::FlushKind::Catalog => {
                         self.ensure_writable()?;
-                        self.txn.flush()?;
+                        self.txn.flush().await?;
                     }
                     parser::ast::FlushKind::Log => {
                         return Err(Error::NotSupport("Flush log".into()))
@@ -2679,10 +2679,13 @@ impl Engine {
             // already carry another secondary index, and rebuilding that
             // one would scan the rows again, append a second chunk set
             // and leave its rows covered twice.
-            match created_index_id {
-                Some(id) => self.build_index_of(table, column, id)?,
-                None => self.build_index(table, column)?,
-            }
+            let table = table.to_owned();
+            let column = column.to_owned();
+            self.flush_leaf(move |engine| match created_index_id {
+                Some(id) => engine.build_index_of(&table, &column, id),
+                None => engine.build_index(&table, &column),
+            })
+            .await?;
         }
         // C++ `IndexBuilder`: a full-text or HNSW index is materialised
         // by `CREATE INDEX`, not by the first query. Building lazily

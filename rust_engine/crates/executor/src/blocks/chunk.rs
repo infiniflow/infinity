@@ -121,7 +121,7 @@ pub(crate) fn publish_bmp_chunks(
         if *chunk_segment != u64::from(segment) {
             continue;
         }
-        if std::fs::create_dir_all(seg_dir).is_err() {
+        if storage::format::create_dir_all_synced(seg_dir).is_err() {
             // Keep the image: the caller's queue was drained before this ran,
             // and a chunk it never wrote has no record - the documents would be
             // gone at the next restart. It is returned to the caller so the next
@@ -441,7 +441,7 @@ pub(crate) fn publish_bmp_chunks_from_rows(
 ) -> Vec<IndexChunk> {
     let mut chunks = Vec::new();
     for (block, mut docs) in by_block {
-        if std::fs::create_dir_all(seg_dir).is_err() {
+        if storage::format::create_dir_all_synced(seg_dir).is_err() {
             break;
         }
         docs.sort_by_key(|(row, _)| *row);

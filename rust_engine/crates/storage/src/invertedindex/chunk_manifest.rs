@@ -186,7 +186,8 @@ impl ChunkManifest {
         // The sidecar tree is not created by the chunk writer, which only knows
         // `data/`; the marker makes its own parent on the way in.
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|error| FormatError::Io(error.to_string()))?;
+            crate::format::create_dir_all_synced(parent)
+                .map_err(|error| FormatError::Io(error.to_string()))?;
         }
         crate::chunk_store::chunk_store()
             .write_dedicated(&path, &bytes)

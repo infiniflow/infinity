@@ -565,9 +565,9 @@ pub fn restore_tree(
             continue;
         };
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+            crate::format::create_dir_all_synced(parent).map_err(|e| Error::io(parent, e))?;
         }
-        std::fs::write(&path, body).map_err(|e| Error::io(&path, e))?;
+        crate::format::write_synced_direct(&path, &body).map_err(|e| Error::io(&path, e))?;
         restored += 1;
     }
     Ok(restored)

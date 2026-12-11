@@ -450,7 +450,10 @@ impl Engine {
         let kind = kind.trim();
         if crate::engine::types::is_secondary_kind(kind) {
             // The chunk chain + the gap rows; `build_index` is this path.
-            let _ = self.build_index(&table, column);
+            let column = column.to_owned();
+            let _ = self
+                .flush_leaf(move |engine| engine.build_index(&table, &column))
+                .await;
             return;
         }
         if kind.eq_ignore_ascii_case("BMP") || kind.eq_ignore_ascii_case("SPARSE") {
@@ -2227,15 +2230,6 @@ impl Engine {
                     .publish_index_chunks(&table, meta.id, (index, ts))
                     .await;
             }
-            // The record this dump writes becomes durable with the frame
-            // appended below; the bytes it names must be durable **first**.
-            // Chunk writers go through `write_parts(.., false)`, so before this
-            // the data sat in the page cache and the rename in a journal: a
-            // power cut after the frame left a record whose file reads as zeros,
-            // which the open path cannot detect ("unreadable" is the only signal
-            // and the file does open). See `docs/checkpoint.md` §7.4.
-            self.sync_index_chunk_files(&table, version.index.id)
-                .await?;
             // The chunk this dump wrote is what a reader must now map: reload
             // the HNSW/IVF/SPANN reader for this index so the next query reads
             // the chunk instead of a stale in-memory build. Skip eager reload
@@ -2289,65 +2283,6 @@ impl Engine {
         })
         .await?;
         self.fold_dumped_mirror(&table, index).await
-    }
-
-    /// `fsync`s one index's chunk files and the segment directories that name
-    /// them, before a dump's record is committed.
-    ///
-    /// Every chunk writer here goes through `write_parts(path, parts, false)`:
-    /// the bytes reach the page cache and the rename reaches the directory
-    /// entry, but neither is on the disk. The record that names the chunk
-    /// becomes durable with the `DumpIndex` frame appended right after this, so
-    /// without the barrier a power cut separates the two - and that is the one
-    /// state the open path cannot recognise, because the file still opens (its
-    /// length and magic survive, its pages read as zeros). See
-    /// `docs/checkpoint.md` §7.4.
-    ///
-    /// Runs on the blocking pool: one dump writes a handful of files, while the
-    /// filesystem-wide `syncfs` would stall unrelated writes for its duration.
-    async fn sync_index_chunk_files(&self, table: &str, index_id: u64) -> Result<()> {
-        let Some(meta) = self.storage.catalog.get_table_by_name(table)? else {
-            return Ok(());
-        };
-        let root = self.blocks_root().join(format!(
-            "db_{}/tbl_{}/idx_{}",
-            self.database_id_of(table),
-            meta.id,
-            index_id
-        ));
-        let dir = root.clone();
-        // A pure filesystem barrier: no session, no read timestamp, so the
-        // scheduler's carrier adds nothing and would serialise the call.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "pure fsync of index chunk files: reads no session state or read_ts"
-        )]
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            let Ok(entries) = std::fs::read_dir(&root) else {
-                // No directory yet: the dump published nothing to sync.
-                return Ok(());
-            };
-            for entry in entries.flatten() {
-                let seg = entry.path();
-                if !seg.is_dir() {
-                    continue;
-                }
-                for file in std::fs::read_dir(&seg)?.flatten() {
-                    let file = file.path();
-                    if file.is_file() {
-                        std::fs::File::open(&file)?.sync_all()?;
-                    }
-                }
-                // The rename's durability belongs to the **directory**: a file
-                // synced before its entry leaves the entry able to vanish.
-                storage::definition::format::sync_dir(&seg)?;
-            }
-            storage::definition::format::sync_dir(&root)?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| common::Error::Unrecoverable(format!("chunk fsync join: {e}")))?
-        .map_err(|e| common::Error::io(&dir, e))
     }
 
     /// Folds a PLAID mirror this dump grew past `max_open_chunks_per_index`.
@@ -2567,10 +2502,18 @@ impl Engine {
             // `PopulateSecondaryIndexInner` is handed one `SegmentMeta` and
             // builds only that segment's blocks (`new_txn_data_impl.cpp:376`),
             // so an import chunks exactly the segments it wrote.
-            for segment in segments {
-                self.build_index_of_segment(table, &im.column, im.id, Some(*segment))?;
-            }
-            return Ok(());
+            let table = table.to_owned();
+            let column = im.column.clone();
+            let index_id = im.id;
+            let segments = segments.to_vec();
+            return self
+                .flush_leaf(move |engine| {
+                    for segment in segments {
+                        engine.build_index_of_segment(&table, &column, index_id, Some(segment))?;
+                    }
+                    Ok(())
+                })
+                .await;
         }
         if im.index_type.eq_ignore_ascii_case("FULLTEXT") {
             // The text seal queues its chunks; recording them here (rather than
@@ -2600,7 +2543,14 @@ impl Engine {
         if is_secondary_kind(&meta.index_type) {
             // The dump transaction already holds `flush_lock`, so this takes the
             // body directly instead of re-locking.
-            self.seal_secondary_indexes_of(&table, meta.id);
+            let table = table.clone();
+            let id = meta.id;
+            let _ = self
+                .flush_leaf(move |engine| {
+                    engine.seal_secondary_indexes_of(&table, id);
+                    Ok(())
+                })
+                .await;
         } else if meta.index_type.eq_ignore_ascii_case("FULLTEXT") {
             self.seal_text_index(&table, meta.id).await;
         } else if meta.index_type.eq_ignore_ascii_case("BMP") {
@@ -3429,7 +3379,7 @@ impl Engine {
                         continue;
                     };
                     let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
-                    if std::fs::create_dir_all(&seg_dir).is_err() {
+                    if storage::format::create_dir_all_synced(&seg_dir).is_err() {
                         all_written = false;
                         continue;
                     }
@@ -3950,7 +3900,7 @@ impl Engine {
                 continue;
             };
             let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
-            if std::fs::create_dir_all(&seg_dir).is_err() {
+            if storage::format::create_dir_all_synced(&seg_dir).is_err() {
                 all_written = false;
                 continue;
             }
@@ -4113,10 +4063,16 @@ impl Engine {
             if !is_secondary_kind(&im.index_type) {
                 continue;
             }
-            if let Err(error) = self.merge_secondary_chunks_of(&im.table, &im.column, im.id) {
+            let column = im.column.clone();
+            let result = self
+                .flush_leaf(move |engine| {
+                    engine.merge_secondary_chunks_of(&im.table, &im.column, im.id)
+                })
+                .await;
+            if let Err(error) = result {
                 common::log_error!(
                     "optimize: merging the secondary chunks of {} failed: {error}",
-                    im.column
+                    column
                 );
             }
         }
@@ -4280,7 +4236,7 @@ impl Engine {
                 continue;
             };
             let seg_dir = self.index_segment_dir(table, index_id, segment);
-            if std::fs::create_dir_all(&seg_dir).is_err() {
+            if storage::format::create_dir_all_synced(&seg_dir).is_err() {
                 continue;
             }
             let path = seg_dir.join(format!("chunk_{next}.idx"));
@@ -4440,7 +4396,7 @@ impl Engine {
                 continue;
             };
             let seg_dir = self.index_segment_dir(table, index_id, segment);
-            if std::fs::create_dir_all(&seg_dir).is_err() {
+            if storage::format::create_dir_all_synced(&seg_dir).is_err() {
                 continue;
             }
             let path = seg_dir.join(format!("chunk_{next}.idx"));
@@ -6520,11 +6476,7 @@ impl Engine {
     /// tail that reached `mem_index_capacity` rows. This is the row bound the
     /// reference applies at the end of the batch (the sibling of
     /// [`Self::dump_hnsw_over_capacity`]).
-    /// The synchronous form, for a commit's bottom half (a `run_commit_bottom`
-    /// callback), which is not an async context: the one lock it may take is
-    /// bridged with `blocking_read`, which is legal there because that thread
-    /// is a blocking-pool thread, not a runtime worker.
-    pub(crate) fn dump_secondary_over_capacity_blocking(&self, table: &str) {
+    pub(crate) async fn dump_secondary_over_capacity_after_commit(&self, table: &str) {
         let full = self.secondary_columns_over_capacity(table);
         if full.is_empty() {
             return;
@@ -6545,13 +6497,16 @@ impl Engine {
         // Only this table's full columns: sealing every table's every index
         // made one insert's dump cost the whole catalog, and a suite with a
         // thousand tables spent the run inside `list_indexes`.
-        for id in full {
-            self.seal_secondary_indexes_of(table, id);
-        }
-        // The keys and the sealed chunk are transient; hand them back here so
-        // the batch that sealed does not leave its peak resident (see
-        // `dump_hnsw_over_capacity`).
-        storage::trim_allocator();
+        let table = table.to_owned();
+        let _ = self
+            .flush_leaf(move |engine| {
+                for id in full {
+                    engine.seal_secondary_indexes_of(&table, id);
+                }
+                storage::trim_allocator();
+                Ok(())
+            })
+            .await;
     }
 
     /// The secondary-index columns of `table` whose memory tail reached the
@@ -6764,15 +6719,10 @@ fn other_params_of(
 /// under `TxnState::kStarted` stores the value the transaction resolves at
 /// commit instead. [`with_chunk_ts`] is how the import states its ts.
 pub(crate) fn chunk_commit_ts(engine: &Engine) -> u64 {
-    // The task-local wins: an async span may have resumed on another worker,
-    // where the thread-local of the original thread says nothing.
     if let Ok(ts) = CHUNK_TS_ASYNC.try_with(|ts| *ts) {
         return ts.max(1);
     }
-    CHUNK_TS
-        .with(|cell| cell.get())
-        .unwrap_or_else(|| engine.txn.current_ts())
-        .max(1)
+    engine.txn.current_ts().max(1)
 }
 
 tokio::task_local! {
@@ -6786,11 +6736,16 @@ tokio::task_local! {
     static CHUNK_TS_ASYNC: u64;
 }
 
-thread_local! {
-    /// See [`chunk_commit_ts`]. The **synchronous** form, for spans that await
-    /// nothing and therefore cannot be entered by a task-local scope (a
-    /// closure under a `std::sync::Mutex`, a commit callback).
-    static CHUNK_TS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+/// Carries the transaction's chunk timestamp into a blocking publication job.
+pub(crate) fn carry_chunk_ts<F, T>(f: F) -> impl FnOnce() -> T
+where
+    F: FnOnce() -> T,
+{
+    let ts = CHUNK_TS_ASYNC.try_get().ok();
+    move || match ts {
+        Some(ts) => CHUNK_TS_ASYNC.sync_scope(ts, f),
+        None => f(),
+    }
 }
 
 /// Runs `future` with [`chunk_commit_ts`] pinned to `ts`.

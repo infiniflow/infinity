@@ -959,8 +959,7 @@ impl BlockColumns for [RawBlockColumn] {
 /// Files are created in the C++ order: every column's `{id}.col` (followed by
 /// its `col_{id}_out` when present), and the `version` file **last**.
 ///
-/// Files are published by rename. The checkpoint syncs the filesystem before
-/// advancing its durable WAL position.
+/// Each file is synced before its rename is made durable.
 pub fn write_block(
     root: &Path,
     id: BlockId,
@@ -980,9 +979,9 @@ pub fn write_block_synced(
     use_chunk_store: bool,
 ) -> std::io::Result<PathBuf> {
     let dir = root.join(block_dir(id.db_id, id.table_id, id.segment_id, id.block_id));
-    std::fs::create_dir_all(&dir)?;
+    create_dir_all_synced(&dir)?;
     for col in columns {
-        write_block_column_synced(root, id, col, use_chunk_store)?;
+        write_block_column_in(&dir, col, use_chunk_store)?;
     }
     let version_bytes = version.encode();
     if use_chunk_store {
@@ -1013,7 +1012,16 @@ pub fn write_block_column_synced(
     use_chunk_store: bool,
 ) -> std::io::Result<PathBuf> {
     let dir = root.join(block_dir(id.db_id, id.table_id, id.segment_id, id.block_id));
-    std::fs::create_dir_all(&dir)?;
+    create_dir_all_synced(&dir)?;
+    write_block_column_in(&dir, col, use_chunk_store)?;
+    Ok(dir)
+}
+
+fn write_block_column_in(
+    dir: &Path,
+    col: &BlockColumn,
+    use_chunk_store: bool,
+) -> std::io::Result<()> {
     // The header and the body go out in one write: encoding the file into a
     // second `Vec` copied the whole block (8192 rows spread over the columns)
     // a second time before `write_synced` copied it again.
@@ -1035,7 +1043,7 @@ pub fn write_block_column_synced(
             publish_parts(&target, &[&col.outline])?;
         }
     }
-    Ok(dir)
+    Ok(())
 }
 
 /// Publishes one data file: [`write_synced_direct`] plus, on a persistence
@@ -1051,9 +1059,7 @@ pub fn write_synced(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 }
 
 /// `VirtualStore::Open` + `Append` + atomic rename: write the file to a
-/// sibling temp file and rename it over `path` before returning. Durability is
-/// enforced in batch by `WalManager::sync_dir_fs` before a compaction or
-/// checkpoint commits/advances `synced`.
+/// sibling temp file, sync its data, then rename it and sync the directory.
 ///
 /// This is the raw primitive that bypasses the chunk store: [`write_synced`]
 /// publishes through the store and both of its backends bottom out here, so a
@@ -1084,40 +1090,21 @@ pub fn write_synced_direct(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 /// A spann chunk is one segment's tree - tens of MB at 1536d - and
 /// `knn_index::spann::writer::write_to` streams it precisely so it never has to
 /// be resident: buffering it here just to hand the store a slice would undo
-/// that. The durability rule is the buffered form's, unchanged: a sibling temp
-/// file and an atomic rename over `path`, with durability flushed in batch by
-/// `WalManager::sync_dir_fs` before a compaction or checkpoint advances.
+/// that. Like the buffered writer, it syncs the completed file before rename.
 pub fn write_synced_stream(
     path: &Path,
     produce: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>,
 ) -> std::io::Result<u64> {
     use std::io::Write;
-    use std::sync::atomic::{AtomicU64, Ordering};
-    static SEQ: AtomicU64 = AtomicU64::new(0);
-    let tmp = path.with_file_name(format!(
-        ".{}.tmp{}-{}",
-        path.file_name().unwrap_or_default().to_string_lossy(),
-        std::process::id(),
-        SEQ.fetch_add(1, Ordering::Relaxed)
-    ));
-    let run = |produce: &mut dyn FnMut(&mut dyn Write) -> std::io::Result<()>| {
-        let file = std::fs::File::create(&tmp)?;
+    publish_file(path, |file| {
         let mut out = ByteCount {
             inner: std::io::BufWriter::with_capacity(1 << 20, file),
             written: 0,
         };
         produce(&mut out)?;
-        let ByteCount { inner, written } = out;
-        let _file = inner.into_inner().map_err(|e| e.into_error())?;
-        // Atomic publish via rename; durability is handled in batch by WalManager.
-        std::fs::rename(&tmp, path)?;
-        Ok(written)
-    };
-    let out = run(produce);
-    if out.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    out
+        out.flush()?;
+        Ok(out.written)
+    })
 }
 
 /// A sink that counts what passed through it.
@@ -1138,15 +1125,21 @@ impl<W: std::io::Write> std::io::Write for ByteCount<W> {
     }
 }
 
-/// Publishes `parts` as one file: a sibling temp file and an atomic rename.
-///
-/// **No `fsync`**, by design: durability for these files is enforced in batch
-/// by `WalManager::sync_dir_fs` before a checkpoint or compaction advances
-/// `synced`. The parameter that used to select a per-file sync everywhere was
-/// always passed `false`, so the branch was dead and the callers' names
-/// (`write_synced_*`) promised something the code never did.
+/// Writes and syncs `parts` before publishing them as one file.
 pub fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
     use std::io::Write;
+    publish_file(path, |mut file| {
+        for part in parts {
+            file.write_all(part)?;
+        }
+        Ok(())
+    })
+}
+
+fn publish_file<T>(
+    path: &Path,
+    write: impl FnOnce(&std::fs::File) -> std::io::Result<T>,
+) -> std::io::Result<T> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let tmp = path.with_file_name(format!(
@@ -1155,19 +1148,49 @@ pub fn publish_parts(path: &Path, parts: &[&[u8]]) -> std::io::Result<()> {
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    let write = || -> std::io::Result<()> {
-        let mut file = std::fs::File::create(&tmp)?;
-        for part in parts {
-            file.write_all(part)?;
-        }
+    let publish = || -> std::io::Result<T> {
+        let file = std::fs::File::create(&tmp)?;
+        let result = write(&file)?;
+        file.sync_data()?;
         std::fs::rename(&tmp, path)?;
-        Ok(())
+        sync_parent(path)?;
+        Ok(result)
     };
-    let out = write();
-    if out.is_err() {
+    let result = publish();
+    if result.is_err() {
         let _ = std::fs::remove_file(&tmp);
     }
-    out
+    result
+}
+
+/// Creates the directory and syncs the parent of each new component.
+pub fn create_dir_all_synced(dir: &Path) -> std::io::Result<()> {
+    // A concurrent writer can use a new directory only after its creator has
+    // synced the entry in the parent. Existing directories need no barrier.
+    static CREATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _create = CREATE.lock().unwrap();
+    create_dir_synced(dir)
+}
+
+fn create_dir_synced(dir: &Path) -> std::io::Result<()> {
+    if dir.as_os_str().is_empty() || dir.is_dir() {
+        return Ok(());
+    }
+    if let Some(parent) = dir.parent() {
+        create_dir_synced(parent)?;
+    }
+    let created = match std::fs::create_dir(dir) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && dir.is_dir() => false,
+        Err(error) => return Err(error),
+    };
+    if let Err(error) = sync_parent(dir) {
+        if created {
+            let _ = std::fs::remove_dir(dir);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// `fsync`s the directory holding `path`, so a rename (or an unlink) in it is
@@ -1867,6 +1890,24 @@ mod tests {
             .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
             .collect();
         assert_eq!(names, vec!["0.col".to_string()]);
+    }
+
+    #[test]
+    fn a_failed_stream_keeps_the_published_chunk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunk_0.idx");
+        write_synced_direct(&path, b"original").unwrap();
+
+        let error = write_synced_stream(&path, &mut |out| {
+            out.write_all(b"partial replacement")?;
+            out.flush()?;
+            Err(std::io::Error::other("chunk encoder failed"))
+        })
+        .unwrap_err();
+
+        assert_eq!(error.to_string(), "chunk encoder failed");
+        assert_eq!(std::fs::read(path).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 
     #[test]

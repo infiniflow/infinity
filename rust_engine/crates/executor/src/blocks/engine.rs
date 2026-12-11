@@ -443,7 +443,9 @@ impl Engine {
         let gate = self.bottom_gate(table);
         let _turn =
             crate::engine::statements::lock_or_report(&gate, "block write: bottom gate").await;
-        self.write_blocks_mode(table, &[], false, bound_ts)
+        let table = table.to_owned();
+        self.flush_leaf(move |engine| engine.write_blocks_bounded_locked(&table, bound_ts))
+            .await
     }
 
     /// [`Self::write_blocks`] with the checkpoint's upper bound spelled out.
@@ -516,11 +518,7 @@ impl Engine {
         self.write_blocks_mode(table, &[], false, ts)
     }
 
-    /// [`Self::write_blocks_commit`] for an **import**, whose blocks the
-    /// reference keeps in memory: the files are written (so `SHOW BLOCKS` and a
-    /// reader see them) but not fsynced, and the next checkpoint is what makes
-    /// them durable. Matches `WalCmdImportV2`, which carries the extent and
-    /// no rows.
+    /// Writes the import's blocks, keeping its staging layout and store routing.
     pub(crate) fn write_blocks_import(&self, table: &str, ts: u64) -> Result<usize> {
         self.write_blocks_mode_with(table, &[], false, ts, false)
     }
@@ -538,10 +536,8 @@ impl Engine {
         let mut moved = 0usize;
         let mut stack = vec![root.to_path_buf()];
         while let Some(dir) = stack.pop() {
-            let Ok(entries) = std::fs::read_dir(&dir) else {
-                continue;
-            };
-            for entry in entries.flatten() {
+            for entry in std::fs::read_dir(&dir)? {
+                let entry = entry?;
                 let path = entry.path();
                 let name = entry.file_name().to_string_lossy().to_string();
                 // The leaf is a `blk_` directory: its parent chain is the
@@ -550,12 +546,13 @@ impl Engine {
                     let rel = path.strip_prefix(root).expect("walk starts at root");
                     let target = data.join(rel);
                     if let Some(parent) = target.parent() {
-                        let _ = std::fs::create_dir_all(parent);
+                        storage::format::create_dir_all_synced(parent)?;
                     }
                     if target.exists() {
-                        let _ = std::fs::remove_dir_all(&target);
+                        std::fs::remove_dir_all(&target)?;
                     }
                     std::fs::rename(&path, &target)?;
+                    storage::format::sync_parent(&target)?;
                     moved += 1;
                 } else if path.is_dir() {
                     stack.push(path);
@@ -576,7 +573,7 @@ impl Engine {
     /// Nothing is published: no `catalog|blk|…` record and no fast rough
     /// filter, so a staged block is invisible to a reader until the commit
     /// adopts the directory and publishes the segment.
-    pub(crate) fn write_import_block(
+    pub(crate) async fn write_import_block(
         &self,
         table: &str,
         root: &std::path::Path,
@@ -632,31 +629,32 @@ impl Engine {
             id.segment_id,
             id.block_id,
         ));
-        std::fs::create_dir_all(&dir).map_err(|e| Error::Io {
-            path: dir.clone(),
-            source: e,
-        })?;
-        for col in &columns {
-            storage::definition::format::write_block_column_synced(root, id, col, false).map_err(
-                |e| Error::Io {
-                    path: dir.clone(),
-                    source: e,
-                },
-            )?;
-        }
-        // The reference opens an outline file for every variable-length column
-        // and aborts the read when it is missing, even when it is empty.
-        for (i, ty) in types.iter().enumerate() {
-            if is_var_buffer_type(*ty) {
-                let path = dir.join(storage::definition::format::column_outline_file(
-                    meta.ids[i],
-                ));
-                if !path.exists() {
-                    let _ = storage::definition::format::write_synced(&path, b"");
+        let outlines: Vec<_> = types
+            .iter()
+            .zip(meta.ids.iter())
+            .filter(|(ty, _)| is_var_buffer_type(**ty))
+            .map(|(_, id)| storage::format::column_outline_file(*id))
+            .collect();
+        let root = root.to_owned();
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                storage::format::create_dir_all_synced(&dir).map_err(|e| Error::io(&dir, e))?;
+                for col in &columns {
+                    storage::format::write_block_column_synced(&root, id, col, false)
+                        .map_err(|e| Error::io(&dir, e))?;
                 }
-            }
-        }
-        Ok(())
+                // Variable-length columns always have an outline, including when
+                // all values are inline and the outline is empty.
+                for name in outlines {
+                    let path = dir.join(name);
+                    if !path.exists() {
+                        storage::format::write_synced(&path, b"")
+                            .map_err(|e| Error::io(&path, e))?;
+                    }
+                }
+                Ok(())
+            })
+            .await
     }
 
     /// One block's fast rough filter, read out of the block and never written
@@ -714,12 +712,8 @@ impl Engine {
         self.write_blocks_mode_with(table, extra, full, bound_ts, true)
     }
 
-    /// [`Self::write_blocks_mode`] with control over the file sync.
+    /// Writes through the chunk store when `use_chunk_store` is set.
     ///
-    /// A commit that is an import passes `false`: the reference leaves those
-    /// blocks in memory and its `IMPORT_V2` frame carries only the extent, so
-    /// the checkpoint is what puts them on disk. Every other caller - a
-    /// checkpoint, a compaction, a column rewrite - passes `true`.
     /// The visibility bound of this write: only rows and deletes stamped at or
     /// before it are written.
     ///
@@ -741,7 +735,7 @@ impl Engine {
         extra: &[(usize, Vec<Value>)],
         full: bool,
         bound_ts: u64,
-        sync_files: bool,
+        use_chunk_store: bool,
     ) -> Result<usize> {
         // The block writer runs under the **table's bottom gate**: the reference
         // writes a block's rows inside the table's bottom half (`AppendInBlock`),
@@ -1462,7 +1456,7 @@ impl Engine {
                     id,
                     &block_columns,
                     &version,
-                    sync_files,
+                    use_chunk_store,
                 )
                 .map_err(|e| Error::Io {
                     path: root.join(&block_dir),
@@ -1489,7 +1483,8 @@ impl Engine {
                             storage::definition::format::column_outline_file(encode_meta.ids[i]),
                         );
                         if !path.exists() {
-                            let _ = storage::definition::format::write_synced(&path, b"");
+                            storage::definition::format::write_synced(&path, b"")
+                                .map_err(|e| Error::io(&path, e))?;
                         }
                     }
                 }
@@ -2165,24 +2160,39 @@ impl Engine {
         Ok(packable)
     }
 
-    /// Runs one file write of a checkpoint on the blocking pool.
+    /// Runs a block or chunk write on the blocking pool.
     ///
     /// `write` is exactly one table's block mirror or exactly one index's
     /// chunk write - the granularity a blocking thread should hold. When the
     /// engine has no `Arc` handle (a bare `Engine` in a unit test) the write
     /// runs in place; it is the same call either way.
-    async fn flush_leaf<F>(&self, write: F) -> Result<usize>
+    pub(crate) async fn flush_leaf<F, T>(&self, write: F) -> Result<T>
     where
-        F: FnOnce(&Engine) -> Result<usize> + Send + 'static,
+        F: FnOnce(&Engine) -> Result<T> + Send + 'static,
+        T: Send + 'static,
     {
         match self.engine_handle() {
             Some(handle) => {
                 crate::scheduler::scheduler()
-                    .spawn_blocking(move || write(&handle))
+                    .spawn_blocking(crate::engine::index_build::carry_chunk_ts(move || {
+                        write(&handle)
+                    }))
                     .await
             }
             None => write(self),
         }
+    }
+
+    /// Writes the encoded chunk and its directory entries on the blocking pool.
+    async fn publish_chunk_file(path: PathBuf, bytes: Vec<u8>) -> Result<()> {
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                if let Some(dir) = path.parent() {
+                    storage::format::create_dir_all_synced(dir).map_err(|e| Error::io(dir, e))?;
+                }
+                storage::format::write_synced(&path, &bytes).map_err(|e| Error::io(path, e))
+            })
+            .await
     }
 
     /// Mirrors each index's sealed chunk into `idx_{id}/seg_0/chunk_0.idx` and
@@ -2469,8 +2479,8 @@ impl Engine {
         // index per call, so draining every index's list here left the merged
         // segment's segment with nothing to write on the second call and it fell
         // back to the block-by-block rebuild.
-        let bmp_pending: std::collections::HashMap<u64, Vec<PendingSparseChunk>> = {
-            let mut by_index: std::collections::HashMap<u64, Vec<PendingSparseChunk>> =
+        let bmp_pending: std::collections::HashMap<u64, Arc<Vec<PendingSparseChunk>>> = {
+            let mut by_index: std::collections::HashMap<u64, Arc<Vec<PendingSparseChunk>>> =
                 Default::default();
             let tables = self.tables.lock().unwrap();
             if let Some(entry) = tables.get(&self.table_key(table)) {
@@ -2488,7 +2498,7 @@ impl Engine {
                     if guard.pending.is_empty() {
                         continue;
                     }
-                    by_index.insert(im.id, std::mem::take(&mut guard.pending));
+                    by_index.insert(im.id, Arc::new(std::mem::take(&mut guard.pending)));
                 }
             }
             by_index
@@ -2577,10 +2587,7 @@ impl Engine {
                     // reference's chunk **is** that image
                     // (`BMPHandler::SaveToPtr`), so nothing is rebuilt from the
                     // rows here.
-                    let pending: &[PendingSparseChunk] = bmp_pending
-                        .get(&(index_id as u64))
-                        .map(Vec::as_slice)
-                        .unwrap_or(&[]);
+                    let pending = bmp_pending.get(&(index_id as u64));
                     // A seal is the **only** source of a BMP chunk: its bytes
                     // are `BMPHandler::SaveToPtr`'s image, which is what the
                     // reference's chunk holds. So nothing to publish means
@@ -2602,36 +2609,25 @@ impl Engine {
                             name.starts_with("chunk_") && name.ends_with(".idx")
                         })
                     });
-                    if pending.is_empty() && (has_chunk_files || !existing_chunks.is_empty()) {
+                    if pending.is_none_or(|chunks| chunks.is_empty())
+                        && (has_chunk_files || !existing_chunks.is_empty())
+                    {
                         continue;
                     }
-                    if pending.is_empty() {
-                        // A **checkpoint** mirrors the index without sealing it
-                        // (`NewTxn::CheckpointTable` never touches an index), so
-                        // there is no fresh image and the chunks are derived
-                        // from the rows.
-                        let by_segment = self
-                            .sparse_rows_by_block(table, &im.column, crate::index_block_size(im))
-                            .remove(segment)
-                            .unwrap_or_default();
-                        publish_bmp_chunks_from_rows(
-                            &seg_dir,
-                            by_segment,
-                            *segment,
-                            crate::sparse_declared_bound(&declared).unwrap_or(0),
-                            crate::sparse_idx_width(&declared),
-                            crate::index_block_size(im),
-                            &existing_chunks,
-                            &mut next_id,
-                        )
-                    } else {
-                        let (chunks, failed) = publish_bmp_chunks(
-                            &seg_dir,
-                            pending,
-                            *segment,
-                            &existing_chunks,
-                            &mut next_id,
-                        );
+                    if let Some(pending) = pending.filter(|chunks| !chunks.is_empty()).cloned() {
+                        let segment = *segment;
+                        let existing = existing_chunks.clone();
+                        let (chunks, failed) = crate::scheduler::scheduler()
+                            .spawn_blocking(move || {
+                                publish_bmp_chunks(
+                                    &seg_dir,
+                                    &pending,
+                                    segment,
+                                    &existing,
+                                    &mut next_id,
+                                )
+                            })
+                            .await;
                         if !failed.is_empty() {
                             // Put the images nothing could write back at the
                             // **front** of the index's queue, so the next seal
@@ -2654,6 +2650,30 @@ impl Engine {
                             }
                         }
                         chunks
+                    } else {
+                        let by_segment = self
+                            .sparse_rows_by_block(table, &im.column, crate::index_block_size(im))
+                            .remove(segment)
+                            .unwrap_or_default();
+                        let segment = *segment;
+                        let bound = crate::sparse_declared_bound(&declared).unwrap_or(0);
+                        let width = crate::sparse_idx_width(&declared);
+                        let block_size = crate::index_block_size(im);
+                        let existing = existing_chunks.clone();
+                        crate::scheduler::scheduler()
+                            .spawn_blocking(move || {
+                                publish_bmp_chunks_from_rows(
+                                    &seg_dir,
+                                    by_segment,
+                                    segment,
+                                    bound,
+                                    width,
+                                    block_size,
+                                    &existing,
+                                    &mut next_id,
+                                )
+                            })
+                            .await
                     }
                 } else if im.index_type.eq_ignore_ascii_case("FULLTEXT") {
                     // Written in place by the seal; its files are named after
@@ -2680,7 +2700,6 @@ impl Engine {
                     // the record names. `write_plaid_index` appends only the
                     // rows past the chunks already on disk, so the create-index
                     // publish writes the first chunk and a later dump the rest.
-                    std::fs::create_dir_all(&seg_dir).ok();
                     let before = catalog::layout::read_index_chunks(
                         self.storage.catalog.store().as_ref(),
                         &db_id.to_string(),
@@ -2746,12 +2765,13 @@ impl Engine {
                         index_id as u64,
                         *segment,
                     )?;
-                    if std::fs::create_dir_all(&seg_dir).is_err()
-                        || storage::definition::format::write_synced(
-                            &seg_dir.join(format!("chunk_{chunk_id}.idx")),
-                            &bytes,
-                        )
-                        .is_err()
+                    let index_size = bytes.len() as u64;
+                    if Self::publish_chunk_file(
+                        seg_dir.join(format!("chunk_{chunk_id}.idx")),
+                        bytes,
+                    )
+                    .await
+                    .is_err()
                     {
                         continue;
                     }
@@ -2761,7 +2781,7 @@ impl Engine {
                         base_row_id: u64::from(*segment) << 32,
                         row_count: *seg_rows,
                         term_count: 0,
-                        index_size: bytes.len() as u64,
+                        index_size,
                         commit_ts: chunk_ts,
                     }]
                 } else if im.index_type.eq_ignore_ascii_case("SPANN") {
@@ -2898,9 +2918,6 @@ impl Engine {
                         index_id as u64,
                         *segment,
                     )?;
-                    if std::fs::create_dir_all(&seg_dir).is_err() {
-                        continue;
-                    }
                     let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
                     // The snapshots this rebuild replaces. They keep their bytes
                     // until `cleanup_index_chunks` runs, and going through
@@ -2971,10 +2988,20 @@ impl Engine {
                         // stuck build is what makes a cancel useful.
                         let stats = self.spann_stats(index_id as u64);
                         stats.set_build_progress(1);
-                        let built =
-                            self.spann_chunk(table, &im.column, &im.options, *segment, &path);
+                        let table = table.to_owned();
+                        let column = im.column.clone();
+                        let options = im.options.clone();
+                        let segment = *segment;
+                        let path = path.clone();
+                        let built = self
+                            .flush_leaf(move |engine| {
+                                storage::format::create_dir_all_synced(&seg_dir)
+                                    .map_err(|e| Error::io(&seg_dir, e))?;
+                                Ok(engine.spann_chunk(&table, &column, &options, segment, &path))
+                            })
+                            .await;
                         stats.set_build_progress(0);
-                        let Some(size) = built else {
+                        let Ok(Some(size)) = built else {
                             continue;
                         };
                         (0, *seg_rows, size)
@@ -3050,82 +3077,97 @@ impl Engine {
                         // dropped again under the byte budget, so a checkpoint
                         // of a few thousand rows into a 62k-partition segment
                         // allocates its own working set and not the directory.
-                        let mut tree = match index::spann::page_tree::PageTree::new(
-                            dim,
-                            opts.clone(),
-                            index::spann::quantize::Rotation::new(dim, opts.seed),
-                            chain.as_ref(),
-                            u64::from(chain.root()),
-                            chain.max_key() + 1,
-                            self.spann_page_budget(),
-                            self.spann_dirty_budget(),
-                        ) {
-                            Ok(tree) => tree,
-                            Err(_) => continue,
-                        };
-                        let Ok(cursor) = self.block_cursor(table) else {
-                            continue;
-                        };
-                        // `vectors` returns **owned** `f32` vectors, so asking it
-                        // for a whole segment is `dim x 4` per row of peak heap -
-                        // 6 KB at 1536d, six gigabytes at a million rows. Batches
-                        // bound that to one batch, and the fixups read their rows
-                        // back one at a time instead of keeping the segment.
-                        const INSERT_BATCH: usize = 2048;
-                        let cursor = std::cell::RefCell::new(cursor);
-                        let lookup = |id: u64| -> Option<Vec<f32>> {
-                            let mut cursor = cursor.borrow_mut();
-                            cursor
-                                .vectors(ci, dim, element_type, &[id])
-                                .ok()?
-                                .pop()
-                                .map(|(_, vector)| vector)
-                        };
-                        let mut moved = 0u64;
-                        let mut pending = ids.iter().copied().peekable();
-                        let mut refused = false;
-                        // The catalog counts physical slots. Read the entire proposed
-                        // range, including live vectors absent from the tail snapshot.
-                        'insert: for first in (prefix..end_offset).step_by(INSERT_BATCH) {
-                            let stop = (first + INSERT_BATCH as u64).min(end_offset);
-                            let batch: Vec<_> =
-                                (segment_base + first..segment_base + stop).collect();
-                            let Ok(rows) =
-                                cursor.borrow_mut().vectors(ci, dim, element_type, &batch)
-                            else {
-                                refused = true;
-                                break;
+                        let (delta, dirty, moved) = {
+                            let mut tree = match index::spann::page_tree::PageTree::new(
+                                dim,
+                                opts.clone(),
+                                index::spann::quantize::Rotation::new(dim, opts.seed),
+                                chain.as_ref(),
+                                u64::from(chain.root()),
+                                chain.max_key() + 1,
+                                self.spann_page_budget(),
+                                self.spann_dirty_budget(),
+                            ) {
+                                Ok(tree) => tree,
+                                Err(_) => continue,
                             };
-                            for (seq, vector) in rows {
-                                let id = seq as u64;
-                                if tree.insert(id, &vector).is_err() {
+                            let Ok(cursor) = self.block_cursor(table) else {
+                                continue;
+                            };
+                            // `vectors` returns **owned** `f32` vectors, so asking it
+                            // for a whole segment is `dim x 4` per row of peak heap -
+                            // 6 KB at 1536d, six gigabytes at a million rows. Batches
+                            // bound that to one batch, and the fixups read their rows
+                            // back one at a time instead of keeping the segment.
+                            const INSERT_BATCH: usize = 2048;
+                            let cursor = std::cell::RefCell::new(cursor);
+                            let lookup = |id: u64| -> Option<Vec<f32>> {
+                                let mut cursor = cursor.borrow_mut();
+                                cursor
+                                    .vectors(ci, dim, element_type, &[id])
+                                    .ok()?
+                                    .pop()
+                                    .map(|(_, vector)| vector)
+                            };
+                            let mut moved = 0u64;
+                            let mut pending = ids.iter().copied().peekable();
+                            let mut refused = false;
+                            // The catalog counts physical slots. Read the entire proposed
+                            // range, including live vectors absent from the tail snapshot.
+                            'insert: for first in (prefix..end_offset).step_by(INSERT_BATCH) {
+                                let stop = (first + INSERT_BATCH as u64).min(end_offset);
+                                let batch: Vec<_> =
+                                    (segment_base + first..segment_base + stop).collect();
+                                let Ok(rows) =
+                                    cursor.borrow_mut().vectors(ci, dim, element_type, &batch)
+                                else {
                                     refused = true;
-                                    break 'insert;
+                                    break;
+                                };
+                                for (seq, vector) in rows {
+                                    let id = seq as u64;
+                                    if tree.insert(id, &vector).is_err() {
+                                        refused = true;
+                                        break 'insert;
+                                    }
+                                    pending.next_if_eq(&id);
+                                    moved += 1;
                                 }
-                                pending.next_if_eq(&id);
-                                moved += 1;
+                                tree.run_fixups(Some(&lookup), 8);
                             }
-                            tree.run_fixups(Some(&lookup), 8);
-                        }
-                        // A refused delta leaves every pending row available for retry.
-                        if refused || pending.peek().is_some() {
-                            continue;
-                        }
-                        // Drain the fixups the last batch queued, then take the
-                        // delta. `to_spann_delta` moves the slot columns out, so
-                        // the peak here is one delta and not two.
-                        tree.run_fixups(Some(&lookup), usize::MAX);
-                        if !tree.is_dirty() {
-                            continue;
-                        }
-                        let dirty: Vec<u32> =
-                            tree.dirty_keys().iter().map(|key| *key as u32).collect();
-                        let Some(delta) = tree.to_spann_delta() else {
-                            continue;
+                            // A refused delta leaves every pending row available for retry.
+                            if refused || pending.peek().is_some() {
+                                continue;
+                            }
+                            // Drain the fixups the last batch queued, then take the
+                            // delta. `to_spann_delta` moves the slot columns out, so
+                            // the peak here is one delta and not two.
+                            tree.run_fixups(Some(&lookup), usize::MAX);
+                            if !tree.is_dirty() {
+                                continue;
+                            }
+                            let dirty: Vec<u32> =
+                                tree.dirty_keys().iter().map(|key| *key as u32).collect();
+                            let Some(delta) = tree.to_spann_delta() else {
+                                continue;
+                            };
+                            (delta, dirty, moved)
                         };
-                        let Ok(size) = storage::knn_index::spann::write_dirty_to(
-                            &delta, &path, *segment, &dirty,
-                        ) else {
+                        let delta_path = path.clone();
+                        let delta_segment = *segment;
+                        let result = crate::scheduler::scheduler()
+                            .spawn_blocking(move || {
+                                storage::format::create_dir_all_synced(&seg_dir)?;
+                                storage::knn_index::spann::write_dirty_to(
+                                    &delta,
+                                    &delta_path,
+                                    delta_segment,
+                                    &dirty,
+                                )
+                                .map_err(std::io::Error::other)
+                            })
+                            .await;
+                        let Ok(size) = result else {
                             // The rows stay in the column, so the coverage check
                             // answers them through `uncovered` until the next
                             // checkpoint. Losing the tree is not losing the rows.
@@ -3924,7 +3966,10 @@ impl Engine {
             Some(turn) => Some(turn.await),
             None => None,
         };
-        self.add_column_files_inner(table, first, blocks)
+        let table = table.to_owned();
+        let blocks = blocks.to_vec();
+        self.flush_leaf(move |engine| engine.add_column_files_inner(&table, first, &blocks))
+            .await
     }
 
     fn add_column_files_inner(
@@ -4066,7 +4111,8 @@ impl Engine {
                             meta.ids[i],
                         ));
                         if !path.exists() {
-                            let _ = storage::definition::format::write_synced(&path, b"");
+                            storage::definition::format::write_synced(&path, b"")
+                                .map_err(|e| Error::io(&path, e))?;
                         }
                     }
                 }
@@ -7056,10 +7102,6 @@ impl Engine {
                 "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
                 meta.id
             ));
-            std::fs::create_dir_all(&dir).map_err(|e| Error::Io {
-                path: dir.clone(),
-                source: e,
-            })?;
             // The chunk family is the catalog's (`GetChunkIDs1`), not the
             // directory's: a file whose record `Cleanup` removed must not raise
             // the next id, and an id a record already names must never be
@@ -7126,13 +7168,8 @@ impl Engine {
                 index_id as u64,
                 *segment,
             )?;
-            let name = format!("chunk_{chunk_id}.idx");
-            storage::definition::format::write_synced(&dir.join(name), &chunk).map_err(|e| {
-                Error::Io {
-                    path: dir.clone(),
-                    source: e,
-                }
-            })?;
+            let index_size = chunk.len() as u64;
+            Self::publish_chunk_file(dir.join(format!("chunk_{chunk_id}.idx")), chunk).await?;
             // `AddNewChunkIndex1`: the reader enumerates this record, not the
             // directory, so the dump publishes the chunk it just wrote.
             self.record_chunk(
@@ -7143,7 +7180,7 @@ impl Engine {
                     segment: *segment,
                     base_row_id,
                     row_count: span,
-                    index_size: chunk.len() as u64,
+                    index_size,
                 },
             );
             written += count;
@@ -7320,7 +7357,12 @@ impl Engine {
     ) -> Result<()> {
         for im in self.storage.catalog.list_indexes()? {
             if im.index_type.eq_ignore_ascii_case("PLAID") {
-                if let Some(rewrite) = self.merge_plaid_index(&im.table, &im.name)? {
+                let table = im.table.clone();
+                let index = im.name.clone();
+                let rewrite = self
+                    .flush_leaf(move |engine| engine.merge_plaid_index(&table, &index))
+                    .await?;
+                if let Some(rewrite) = rewrite {
                     entries.push(self.optimize_entry(&im.table, &im.name, &rewrite));
                 }
                 continue;
@@ -7934,7 +7976,7 @@ impl Engine {
                 "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
                 meta.id
             ));
-            std::fs::create_dir_all(&dir).map_err(|e| Error::Io {
+            storage::format::create_dir_all_synced(&dir).map_err(|e| Error::Io {
                 path: dir.clone(),
                 source: e,
             })?;
@@ -8823,10 +8865,6 @@ impl Engine {
                 "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
                 meta.id
             ));
-            std::fs::create_dir_all(&dir).map_err(|e| Error::Io {
-                path: dir.clone(),
-                source: e,
-            })?;
             // `GetAndSetNextChunkID`: the counter, never a literal `chunk_0`.
             // **Allocated atomically** (`take_next_chunk_id` takes a lock and
             // bumps the tag in the same batch), so two seals of one segment
@@ -8840,13 +8878,7 @@ impl Engine {
                 index_id as u64,
                 segment,
             )?;
-            let name = format!("chunk_{chunk_id}.idx");
-            storage::definition::format::write_synced(&dir.join(&name), &chunk).map_err(|e| {
-                Error::Io {
-                    path: dir.join(&name),
-                    source: e,
-                }
-            })?;
+            Self::publish_chunk_file(dir.join(format!("chunk_{chunk_id}.idx")), chunk).await?;
             // `AddNewChunkIndex1`: the reader enumerates this record, not the
             // directory.
             // `index_size` is 0 in the record: `PopulateIvfIndexInner` passes
@@ -9915,7 +9947,10 @@ impl Engine {
         }
         // Whatever did not fill the buffer waits for the next dump.
         if let Some(dir) = dir {
-            Self::save_plaid_outliers(dir, &outliers)?;
+            let dir = dir.to_owned();
+            crate::scheduler::scheduler()
+                .spawn_blocking(move || Self::save_plaid_outliers(&dir, &outliers))
+                .await?;
         }
         Ok(Some((
             docs,
@@ -10654,10 +10689,12 @@ impl Engine {
             ));
         }
         let options = self.plaid_options(&table, index_name);
-        std::fs::create_dir_all(&mirror.dir).map_err(|e| Error::Io {
-            path: mirror.dir.clone(),
-            source: e,
-        })?;
+        let dir = mirror.dir.clone();
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                storage::format::create_dir_all_synced(&dir).map_err(|e| Error::io(dir, e))
+            })
+            .await?;
         let chunks = self.read_plaid_chunks(&table, index_name)?;
         if chunks.is_empty() {
             let col = self
@@ -10702,9 +10739,19 @@ impl Engine {
                 self.storage
                     .catalog
                     .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
-            let path = mirror.dir.join(format!("chunk_{chunk_id}.idx"));
-            let written = Self::write_plaid_chunk_file(&path, &index)?;
-            Self::write_plaid_chunk_rows(&mirror.dir, u64::from(chunk_id), &rows)?;
+            let dir = mirror.dir;
+            let written = crate::scheduler::scheduler()
+                .spawn_blocking(move || {
+                    let path = dir.join(format!("chunk_{chunk_id}.idx"));
+                    let written = Self::write_plaid_chunk_file(&path, &index)?;
+                    Self::write_plaid_chunk_rows(&dir, u64::from(chunk_id), &rows)?;
+                    // The reference reader opens this sidecar alongside the chunk.
+                    let path = dir.join("plaid_centroids.bin");
+                    storage::format::write_synced(&path, &index.save_plaid_centroids())
+                        .map_err(|e| Error::io(path, e))?;
+                    Ok::<_, Error>(written)
+                })
+                .await?;
             // `row_cnt_` is the **document** count (`ChunkIndexMetaInfo`), which
             // is what the chunk covers; `count` here is the token total.
             self.record_chunk(
@@ -10718,20 +10765,6 @@ impl Engine {
                     index_size: written,
                 },
             );
-            // `SegmentIndexMeta::SavePlaidGlobalCentroids`: the trained
-            // centroids and their quantizer live in a sidecar next to the
-            // chunk, and a reference reader needs it to open the segment. The
-            // bytes come from the index this pass just built - re-reading the
-            // chunk off the disk mapped the whole file again for a header.
-            let centroids_path = mirror.dir.join("plaid_centroids.bin");
-            storage::definition::format::write_synced(
-                &centroids_path,
-                &index.save_plaid_centroids(),
-            )
-            .map_err(|e| Error::Io {
-                path: centroids_path.clone(),
-                source: e,
-            })?;
             return Ok(count);
         }
         // The mirrored rows are the concatenation of the chunks, so a new dump
@@ -10843,17 +10876,7 @@ impl Engine {
         // An expansion during this build has to outlive it: the sidecar is what
         // the next dump encodes against, and what a reference reader opens the
         // segment with.
-        if index.n_centroids() > codec_centroids {
-            let centroids_path = mirror.dir.join("plaid_centroids.bin");
-            storage::definition::format::write_synced(
-                &centroids_path,
-                &index.save_plaid_centroids(),
-            )
-            .map_err(|e| Error::Io {
-                path: centroids_path,
-                source: e,
-            })?;
-        }
+        let update_centroids = index.n_centroids() > codec_centroids;
         // `GetAndSetNextChunkID`: the counter, not "one past the newest file".
         let set = self.index_segment_set(&table);
         let index_id = self.index_position(&table, index_name)? as u64;
@@ -10867,9 +10890,20 @@ impl Engine {
             self.storage
                 .catalog
                 .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
-        let path = mirror.dir.join(format!("chunk_{next}.idx"));
-        let written = Self::write_plaid_chunk_file(&path, &index)?;
-        Self::write_plaid_chunk_rows(&mirror.dir, u64::from(next), &rows)?;
+        let dir = mirror.dir;
+        let written = crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                if update_centroids {
+                    let path = dir.join("plaid_centroids.bin");
+                    storage::format::write_synced(&path, &index.save_plaid_centroids())
+                        .map_err(|e| Error::io(path, e))?;
+                }
+                let path = dir.join(format!("chunk_{next}.idx"));
+                let written = Self::write_plaid_chunk_file(&path, &index)?;
+                Self::write_plaid_chunk_rows(&dir, u64::from(next), &rows)?;
+                Ok::<_, Error>(written)
+            })
+            .await?;
         // The record's `row_cnt_` is the document count, not the token total,
         // and `base_row_id` is the document offset this chunk starts at - what
         // the next dump reads back as its watermark. A rewrite starts at 0.

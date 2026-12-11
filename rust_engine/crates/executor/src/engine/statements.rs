@@ -156,19 +156,6 @@ pub(crate) enum TextPublish {
     Superseded,
 }
 
-thread_local! {
-    /// Tables whose bottom this **thread** is running for a synchronous span.
-    ///
-    /// The synchronous counterpart of [`BOTTOM_HELD`]: a commit's `before_wal`
-    /// callback is a plain `FnOnce` (it runs on a runtime worker that already
-    /// holds the commit turn, so it must not await), and it publishes rows and
-    /// rewrites blocks - all synchronous. Such a span cannot open a
-    /// `task_local` scope, and does not need to: it never yields, so the thread
-    /// it starts on is the thread it ends on.
-    static BOTTOM_HELD_SYNC: std::cell::RefCell<std::collections::HashSet<String>> =
-        std::cell::RefCell::new(std::collections::HashSet::new());
-}
-
 /// A `SELECT`'s result, as a boxed `Send` future that borrows the engine.
 ///
 /// Named because the chain is recursive (`WITH` nests) and therefore boxed, and
@@ -440,41 +427,15 @@ where
     guard
 }
 
-/// Marks one table's bottom as running for as long as it lives.
-///
-/// Two forms, because the bottom has two callers:
-///
-/// * [`Self::scope`] for the **async** bottom (the drain task): the mark is a
-///   task local, so it survives the task being resumed on another worker;
-/// * [`Self::enter`] for a **synchronous** span that holds the gate and never
-///   awaits (`ALTER`/`compact` commit callbacks): a thread local guard.
-///
-/// `holds` consults both, so a synchronous helper reached from either shape
-/// sees the mark and does not take the gate a second time.
-pub(crate) struct HeldBottom(Option<String>);
+/// Marks one table's bottom for the duration of its task-local scope.
+pub(crate) struct HeldBottom;
 
 impl HeldBottom {
-    /// Whether this thread or task already runs the table's bottom half.
-    ///
-    /// Both lookups are `try_`-shaped: outside a `BOTTOM_HELD` scope and off a
-    /// marked thread the answer is "no", which is what every caller that is
-    /// not the bottom must get.
+    /// Whether the current task already holds the table's bottom gate.
     pub(crate) fn holds(table: &str) -> bool {
-        if BOTTOM_HELD
+        BOTTOM_HELD
             .try_with(|held| held.borrow().contains(table))
             .unwrap_or(false)
-        {
-            return true;
-        }
-        BOTTOM_HELD_SYNC.with(|held| held.borrow().contains(table))
-    }
-
-    /// Marks `table` for the rest of this synchronous span; cleared on drop.
-    pub(crate) fn enter(table: &str) -> Self {
-        BOTTOM_HELD_SYNC.with(|held| {
-            held.borrow_mut().insert(table.to_string());
-        });
-        Self(Some(table.to_string()))
     }
 
     /// Runs `body` as the table's bottom, marking the table for its duration.
@@ -489,16 +450,6 @@ impl HeldBottom {
         let mut held = std::collections::HashSet::new();
         held.insert(table.to_string());
         BOTTOM_HELD.scope(std::cell::RefCell::new(held), body).await
-    }
-}
-
-impl Drop for HeldBottom {
-    fn drop(&mut self) {
-        if let Some(table) = &self.0 {
-            BOTTOM_HELD_SYNC.with(|held| {
-                held.borrow_mut().remove(table);
-            });
-        }
     }
 }
 
@@ -719,7 +670,10 @@ impl Engine {
             .catalog_dir
             .clone()
             .unwrap_or_else(|| dir.join("catalog"));
-        let catalog_store: Arc<dyn MetaStore> = storage::open_store(&catalog_dir)?;
+        let path = catalog_dir.clone();
+        let catalog_store = crate::scheduler::scheduler()
+            .spawn_blocking(move || storage::open_store(&path))
+            .await?;
         // A no-WAL open first undoes whatever the previous process wrote after
         // its last checkpoint, then wraps the store so this process's writes
         // are journaled too. Doing the rollback in both modes is defensive: a
@@ -742,13 +696,21 @@ impl Engine {
         // `pm|object|`; open the `data/` tree before anything reads a block.
         let persistence = match options.object_dir.as_ref() {
             Some(object_dir) => {
-                let pm = storage::persistence::PersistenceManager::with_catalog(
-                    catalog.store().clone(),
-                    object_dir,
-                    dir.join("data"),
-                    storage::persistence::DEFAULT_OBJECT_SIZE_LIMIT,
-                )?;
-                pm.restore_missing_files()?;
+                let object_dir = object_dir.clone();
+                let data_dir = dir.join("data");
+                let store = catalog.store().clone();
+                let pm = crate::scheduler::scheduler()
+                    .spawn_blocking(move || {
+                        let pm = storage::persistence::PersistenceManager::with_catalog(
+                            store,
+                            object_dir,
+                            data_dir,
+                            storage::persistence::DEFAULT_OBJECT_SIZE_LIMIT,
+                        )?;
+                        pm.restore_missing_files()?;
+                        Ok::<_, Error>(pm)
+                    })
+                    .await?;
                 Some(Arc::new(pm))
             }
             None => None,
@@ -785,10 +747,6 @@ impl Engine {
         }
         // The row/meta store, on the same substrate as the catalog.
         let wal_dir = dir.join("wal");
-        std::fs::create_dir_all(&wal_dir).map_err(|e| Error::Io {
-            path: wal_dir.clone(),
-            source: e,
-        })?;
         let txn = TxnManager::open(wal_dir.join("wal.log"), catalog.store().clone())
             .await?
             .with_catalog_store(catalog.store().clone());
@@ -1007,7 +965,12 @@ impl Engine {
             mapped_segments += entry.segments.len();
         }
         mark("segment_map");
-        engine.rebuild_indexes()?;
+        let engine = crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                engine.rebuild_indexes()?;
+                Ok::<_, Error>(engine)
+            })
+            .await?;
         mark("rebuild_indexes");
         // The one line a restart should have: what it took from the WAL, what it
         // put back, and how much of the catalog it had to map to do it.
@@ -1039,7 +1002,7 @@ impl Engine {
         // Through the transaction manager, not the store alone: the flush also
         // records how far the SST goes (`synced`), which is what a WAL-only
         // checkpoint frame is allowed to claim.
-        engine.txn.flush()?;
+        engine.txn.flush().await?;
         engine.txn.append_checkpoint_flushed().await?;
         // The frame is appended unsynced (the commit path syncs in batches, as
         // NewFlush does); the startup checkpoint is its own batch, so sync it

@@ -253,7 +253,7 @@ impl Drop for Txn {
 ///
 /// `append` only hands bytes to the kernel (a `write` on an already-open
 /// file), so it runs under the guard. The fsync does not: a second handle on
-/// the same inode is cloned under the guard and `sync_all`-ed on the blocking
+/// the same inode is cloned under the guard and `sync_data`-ed on the blocking
 /// pool, so a slow disk never occupies a runtime worker.
 struct WalLog {
     wal: tokio::sync::Mutex<WalManager>,
@@ -282,22 +282,14 @@ impl WalLog {
         f(&mut wal).await
     }
 
-    /// Syncs everything appended so far, including files needed by a WAL batch
-    /// that cannot be replayed from the log alone.
-    ///
-    /// The handle is cloned under the guard, so it covers at least the bytes
-    /// this point in the commit order has written. The sync runs on the
-    /// blocking pool after the guard is released (`AGENTS.md` §7.10).
-    async fn sync(&self, synced_ts: TxnTimeStamp) -> Result<TxnTimeStamp> {
-        let (handle, appended, filesystem) = {
+    /// Syncs the current WAL inode through at least the captured commit ts.
+    /// The write lock is released while the file sync runs on the blocking pool.
+    async fn sync(&self) -> Result<TxnTimeStamp> {
+        let (handle, appended) = {
             let wal = self.wal.lock().await;
-            (
-                wal.sync_handle(),
-                wal.appended_ts(),
-                wal.needs_filesystem_sync(synced_ts),
-            )
+            (wal.sync_handle(), wal.appended_ts())
         };
-        WalManager::sync_handle_to_disk(handle, filesystem).await?;
+        WalManager::sync_handle_to_disk(handle).await?;
         Ok(appended)
     }
 }
@@ -1881,12 +1873,19 @@ impl TxnManager {
     /// `max_applied`: the clock only passes a commit once its bottom half (the
     /// block mirror, the index entries) is in place, so `synced` names a ts
     /// whose writes of every kind the flush covered.
-    pub fn flush(&self) -> Result<()> {
+    pub async fn flush(&self) -> Result<()> {
         // Read the clock *before* the flush: a commit that lands while RocksDB
         // writes the SST is in the next one, so `synced` never names a batch
         // this flush did not cover.
         let covered = self.current_ts.load(Ordering::SeqCst);
-        self.store.flush()?;
+        let store = self.store.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "txn store I/O without executor state"
+        )]
+        tokio::task::spawn_blocking(move || store.flush())
+            .await
+            .map_err(|e| Error::Unrecoverable(format!("checkpoint store flush join: {e}")))??;
         self.synced.fetch_max(covered, Ordering::SeqCst);
         Ok(())
     }
@@ -1901,10 +1900,7 @@ impl TxnManager {
     pub async fn sync_wal(&self) -> Result<()> {
         // The ts is read under the same guard the fsync was taken from, so it
         // names exactly the entries that fsync covers.
-        let covered = self
-            .wal
-            .sync(self.wal_synced.load(Ordering::SeqCst))
-            .await?;
+        let covered = self.wal.sync().await?;
         self.wal_synced.fetch_max(covered, Ordering::SeqCst);
         Ok(())
     }

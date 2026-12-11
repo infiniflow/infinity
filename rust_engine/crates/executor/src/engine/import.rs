@@ -763,45 +763,48 @@ impl Engine {
         t.set_typed_commands(cmds);
         let t_encode = t1.elapsed();
         let t2 = std::time::Instant::now();
-        // `PrepareCommitImport` -> `CommitBottomAppend`: the block and the
-        // `create` boundary belong to the transaction, so they are written once
-        // it commits - a statement that loses its commit leaves neither behind.
+        // An Import frame describes the segment but carries none of its rows.
+        // Keep the bottom gate through the block write and the WAL append.
+        let gate = self.bottom_gate(table);
+        let bottom = gate.lock().await;
         let turn = self.txn.reserve_commit_ts();
         let ts = turn.ts();
-        let ts = self.txn.commit_at_deferred(t, ts).await?;
+        let ts = self
+            .txn
+            .commit_at_deferred_with(t, ts, async |_txn| {
+                let journal_len = self.append_totals(table).len();
+                let prepare = async {
+                    self.note_append(table, total_rows, true, Some(ts));
+                    for &segment in &segments {
+                        let imported = self.segment_rows(table, segment as usize) as u64;
+                        self.note_import_rows(table, segment, imported);
+                        self.note_import_ts(table, segment, ts);
+                    }
+                    for (base, chunk) in &extents {
+                        self.publish_rows(table, *base, chunk)?;
+                    }
+                    if self.has_block_layout(table) {
+                        let table = table.to_owned();
+                        self.flush_leaf(move |engine| engine.write_blocks_commit(&table, ts))
+                            .await?;
+                    }
+                    Ok(())
+                }
+                .await;
+                if let Err(error) = prepare {
+                    self.rollback_import_prepare(table, &segments, journal_len)
+                        .await;
+                    return Err(error);
+                }
+                Ok(())
+            })
+            .await?;
         let t_commit = t2.elapsed();
         let t3 = std::time::Instant::now();
         let _visible = BottomGuard::new(&self.txn, ts);
-        self.note_append(table, total_rows, true, Some(ts));
-        // The published live-row count, as `INSERT` reports it: the cache
-        // freshness and index coverage gates compare against it.
         self.note_live_rows(table, total_rows as isize);
-        for &segment in &segments {
-            let imported = self.segment_rows(table, segment as usize) as u64;
-            self.note_import_rows(table, segment, imported);
-            self.note_import_ts(table, segment, ts);
-        }
-        // The published rows and the block they land in are one step: a
-        // checkpoint that ran between them would compute the block's bitmap
-        // coverage from a journal that already had these rows but wrote the
-        // block from the buffer before it - one row off. Take the table's
-        // bottom gate (and mark the thread as its bottom, so the block writer
-        // does not re-enter it).
-        let gate = self.bottom_gate(table);
-        let _turn = gate.lock().await;
         let key = self.table_key(table);
-        // The gate is held for the whole block below, so this import *is* the
-        // table's bottom for its duration: marked, so the block writer and the
-        // index builders do not take the gate a second time.
         crate::engine::statements::HeldBottom::scope(&key, async {
-            for (base, chunk) in &extents {
-                self.publish_rows(table, *base, chunk)?;
-            }
-            // `AppendInBlock`: the import's block is readable as soon as the
-            // statement commits, exactly like the CSV path.
-            if self.has_block_layout(table) {
-                self.write_blocks_commit(table, ts)?;
-            }
             // Feed secondary, full-text, HNSW and IVF memory indexes before
             // `populate_import_indexes` seals their tails (mirrors the CSV
             // staging loop so JSONL/JSON/CSR/Parquet imports populate
@@ -846,7 +849,7 @@ impl Engine {
             Ok::<(), ::common::Error>(())
         })
         .await?;
-        drop(_turn);
+        drop(bottom);
         drop(_visible);
         // §9.2's row bound. `COPY` has a commit path of its own, and it is the
         // one statement that can put a whole segment into the spann mem index
@@ -936,8 +939,9 @@ impl Engine {
             // slots first: no text, no `Value`, and their rows never enter the
             // append buffer. Only what is left (a block still filling, the
             // statement's tail) is published through text.
-            let slot_staged =
-                self.stage_complete_slot_blocks(table, done, take, base, slots, staging_root)?;
+            let slot_staged = self
+                .stage_complete_slot_blocks(table, done, take, base, slots, staging_root)
+                .await?;
             let mut staged_all = slot_staged.clone();
             let slot_staged: std::collections::HashSet<usize> = slot_staged.into_iter().collect();
             let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(take);
@@ -994,8 +998,9 @@ impl Engine {
             // would have taken is skipped. `slots` is indexed by batch position
             // while `published` is keyed by row id, and a run can span a segment
             // boundary, hence the `seq - base` hop.
-            let flushed =
-                self.stage_complete_import_blocks_with(table, &published, staging_root, |_| None)?;
+            let flushed = self
+                .stage_complete_import_blocks_with(table, &published, staging_root, |_| None)
+                .await?;
             staged_all.extend(flushed.iter().copied());
             buffered.extend(staged_all.iter().copied());
             let segment = (base >> 32) as u32;

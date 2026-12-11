@@ -242,7 +242,7 @@ impl PersistenceManager {
         object_size_limit: usize,
     ) -> Result<Self> {
         let workspace = workspace.as_ref().to_path_buf();
-        fs::create_dir_all(&workspace).map_err(|e| Error::io(&workspace, e))?;
+        crate::format::create_dir_all_synced(&workspace).map_err(|e| Error::io(&workspace, e))?;
         let local_data_dir = data_dir.as_ref().to_path_buf();
         let manager = Self {
             store: None,
@@ -720,7 +720,7 @@ impl PersistenceManager {
                 .expect("failed to open composed object for the footer");
             out.write_all(&1u32.to_le_bytes())
                 .expect("failed to write composed object footer");
-            let _ = out.sync_all();
+            let _ = out.sync_data();
         }
         let stat = ObjStat::new(
             inner.current_object_size,
@@ -850,10 +850,11 @@ impl PersistenceManager {
                 continue;
             }
             if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+                crate::format::create_dir_all_synced(parent).map_err(|e| Error::io(parent, e))?;
             }
             if addr.obj_key == KEY_EMPTY || addr.part_size == 0 {
-                fs::write(&target, b"").map_err(|e| Error::io(&target, e))?;
+                crate::format::write_synced_direct(&target, b"")
+                    .map_err(|e| Error::io(&target, e))?;
                 restored += 1;
                 continue;
             }
@@ -870,7 +871,8 @@ impl PersistenceManager {
                     addr.obj_key
                 )));
             }
-            fs::write(&target, &blob[start..end]).map_err(|e| Error::io(&target, e))?;
+            crate::format::write_synced_direct(&target, &blob[start..end])
+                .map_err(|e| Error::io(&target, e))?;
             restored += 1;
         }
         Ok(restored)
@@ -1029,7 +1031,7 @@ fn sync_file(path: &Path) -> Result<()> {
         .write(true)
         .open(path)
         .map_err(|e| Error::io(path, e))?;
-    file.sync_all().map_err(|e| Error::io(path, e))
+    file.sync_data().map_err(|e| Error::io(path, e))
 }
 
 /// A unique object key. The reference uses a UUID; a process-local counter is

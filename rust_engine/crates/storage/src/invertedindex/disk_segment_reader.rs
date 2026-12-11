@@ -62,7 +62,6 @@
 //! `PositionListEncoder` (see `docs/CPP_FORMAT_SPEC.md` §9.3.5).
 
 use std::collections::BTreeMap;
-use std::fs;
 
 use crate::invertedindex::chunk_manifest::{ChunkManifest, LiveStats};
 use crate::mapped::MappedFile;
@@ -401,7 +400,6 @@ pub async fn write_segment_index_streaming_with_live(
     for_each_term: &mut (dyn FnMut(&mut TermSink<'_>) + Send),
 ) -> Result<(), FormatError> {
     let batch_terms = batch_terms.max(1);
-    fs::create_dir_all(index_dir).map_err(|e| FormatError::Io(e.to_string()))?;
 
     // A segment covers the **contiguous** row-id range `base_row_id..base_row_id
     // + doc_count`, exactly like the reference's `ChunkIndexMetaInfo`: a posting's
@@ -529,30 +527,45 @@ pub async fn write_segment_index_streaming_with_live(
     // like the reference's full-text writer): a persistence profile publishes it
     // as an object of its own at the same moment, instead of a checkpoint-time
     // sweep finding it later.
-    let store = crate::chunk_store::chunk_store();
-    let write = |suffix: &str, bytes: &[u8]| -> Result<(), FormatError> {
-        let path = fulltext_chunk_file(index_dir, base_name, suffix);
-        store
-            .write_dedicated(std::path::Path::new(&path), bytes)
-            .map_err(|e| FormatError::Io(e.to_string()))
-    };
-    write(FULLTEXT_DICT_SUFFIX, &dic)?;
-    write(FULLTEXT_POSTING_SUFFIX, &pos)?;
-    write(FULLTEXT_LENGTH_SUFFIX, &len_bytes)?;
     // The publish marker goes last: it is what makes "all three files are on
     // the disk at these sizes" a fact the loader can check. Without it a crash
     // between the writes above leaves a `.dic` that `load_sealed` would find
     // beside the previous generation's `.pos`/`.len`.
     let live = live.unwrap_or_else(|| LiveStats::of(docs));
-    ChunkManifest {
+    let manifest = ChunkManifest {
         span_docs: doc_count,
         live_docs: live.docs.min(doc_count),
         total_len: live.total_len,
         dic_len: dic.len() as u64,
         pos_len: pos.len() as u64,
         len_len: len_bytes.len() as u64,
-    }
-    .write(index_dir, base_name)?;
+    };
+    // Tokio's blocking pool runs the file publication without parking the
+    // executor. This storage leaf carries no session or read timestamp.
+    let index_dir = index_dir.to_owned();
+    let base_name = base_name.to_owned();
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "storage file publication without executor state"
+    )]
+    tokio::task::spawn_blocking(move || {
+        crate::format::create_dir_all_synced(std::path::Path::new(&index_dir))
+            .map_err(|e| FormatError::Io(e.to_string()))?;
+        let store = crate::chunk_store::chunk_store();
+        for (suffix, bytes) in [
+            (FULLTEXT_DICT_SUFFIX, dic),
+            (FULLTEXT_POSTING_SUFFIX, pos),
+            (FULLTEXT_LENGTH_SUFFIX, len_bytes),
+        ] {
+            let path = fulltext_chunk_file(&index_dir, &base_name, suffix);
+            store
+                .write_dedicated(std::path::Path::new(&path), &bytes)
+                .map_err(|e| FormatError::Io(e.to_string()))?;
+        }
+        manifest.write(&index_dir, &base_name)
+    })
+    .await
+    .map_err(|e| FormatError::Io(e.to_string()))??;
     Ok(())
 }
 

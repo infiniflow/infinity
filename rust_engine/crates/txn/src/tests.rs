@@ -109,7 +109,7 @@ async fn concurrent_commits_are_serialized_and_durable() {
         for h in handles {
             h.await.unwrap();
         }
-        mgr.flush().unwrap();
+        mgr.flush().await.unwrap();
     }
     // all rows are durable in KV
     let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path().join("kv")).unwrap());
@@ -672,7 +672,7 @@ async fn a_segment_is_skipped_only_when_both_floors_cover_it() {
             )],
         }]);
         (m.commit(filler)).await.unwrap();
-        m.flush().unwrap();
+        m.flush().await.unwrap();
         m.append_checkpoint_flushed().await.unwrap();
         m.rotate_wal_if_large().await.unwrap();
     }
@@ -771,7 +771,7 @@ async fn a_wal_only_checkpoint_claims_only_the_flushed_commits() {
         "the frame names ts {floor}, which hides the commit at {committed} from the replay"
     );
     // Once the store is flushed the frame may claim it.
-    m.flush().unwrap();
+    m.flush().await.unwrap();
     (m.append_checkpoint_flushed()).await.unwrap();
     assert!(m.applied_ts().await.unwrap() > committed);
 }
@@ -922,7 +922,7 @@ async fn a_writer_job_error_reaches_the_caller() {
         "unexpected error: {error}"
     );
     // And the writer is still usable afterwards.
-    m.flush().unwrap();
+    m.flush().await.unwrap();
 }
 
 /// The replay hands the commands out in commit order, counts them, and

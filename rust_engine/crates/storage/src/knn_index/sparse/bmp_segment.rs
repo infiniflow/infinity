@@ -109,7 +109,7 @@ pub fn write_bmp_segment(
     out[index_offset_at..index_offset_at + 8].copy_from_slice(&term_index_offset.to_le_bytes());
 
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        crate::format::create_dir_all_synced(parent)
             .map_err(|e| FormatError::Io(format!("{}: {e}", parent.display())))?;
     }
     crate::format::write_synced(path, &out)
