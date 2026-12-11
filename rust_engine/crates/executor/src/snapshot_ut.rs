@@ -398,6 +398,38 @@ async fn a_restored_table_keeps_its_rows() {
 }
 
 #[tokio::test]
+async fn restore_waits_for_a_checkpoint_before_publishing_its_table() {
+    let (_dir, e) = engine().await;
+    e.execute("CREATE TABLE restore_gate (id INT);")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO restore_gate VALUES (42);")
+        .await
+        .unwrap();
+    e.execute("CREATE SNAPSHOT gated ON TABLE restore_gate;")
+        .await
+        .unwrap();
+    e.execute("DROP TABLE restore_gate;").await.unwrap();
+
+    let checkpoint = e.bottom_gate("restore_gate").lock_owned().await;
+    let restore = e.restore_table_snapshot("gated");
+    tokio::pin!(restore);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut restore)
+            .await
+            .is_err()
+    );
+    assert!(!e.table_exists("restore_gate"));
+    drop(checkpoint);
+
+    restore.await.unwrap();
+    assert_eq!(
+        result(&e, "SELECT id FROM restore_gate;").await,
+        vec![vec!["42"]]
+    );
+}
+
+#[tokio::test]
 async fn restore_file_error_leaves_the_table_available_for_retry() {
     let (_dir, e) = engine().await;
     e.execute("CREATE TABLE broken (id INT);").await.unwrap();

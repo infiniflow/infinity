@@ -808,6 +808,10 @@ impl Engine {
             }
             return Err(Error::Invalid(format!("table '{name}' already exists")));
         }
+        // The table is listed as soon as its catalog entry is created. Keep a
+        // checkpoint from treating its partially copied blocks as an empty
+        // table and sweeping their directories before the version file lands.
+        let bottom = Arc::new(self.bottom_gate(&name).lock_owned().await);
         let (columns, defaults, not_nulls, types) = schema_of(table)?;
         let meta = self.storage.catalog.create_table_typed(
             &name,
@@ -819,7 +823,7 @@ impl Engine {
         )?;
         let db_id = self.database_id_of(&name);
         let out = match self
-            .copy_files_back(table, db_id, meta.id, &column_id_map(table))
+            .copy_files_back(table, db_id, meta.id, &column_id_map(table), &bottom)
             .await
         {
             Ok(files) => files,
@@ -833,7 +837,9 @@ impl Engine {
         // serves the restored table straight from the files it copied.
         // The rows ride in the copied block columns; the journal is rebuilt
         // from them (the same path a restart takes, `restore_blocks`).
+        self.invalidate_block_mirror(&name);
         self.restore_blocks(&name)?;
+        drop(bottom);
         // The index declarations come back too; the chunks are rebuilt, which
         // is what the reference does when a snapshot's index files are missing.
         for index in json_arr(table, "table_indexes") {
@@ -894,6 +900,7 @@ impl Engine {
         db_id: u64,
         table_id: u64,
         columns: &[(u64, u64)],
+        bottom: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Vec<String>> {
         let name = json_str(snapshot, "snapshot_name");
         let root = self.snapshot_dir().join(&name);
@@ -907,10 +914,15 @@ impl Engine {
                 columns,
             );
             let dst = data.join(&dst_relative);
-            // The reference tolerates a missing source, including absent
-            // index chunks reconstructed from the restored rows.
+            // Missing index chunks can be reconstructed from the restored
+            // rows. A block without one of its files cannot be restored.
+            let skip_missing = file.split('/').any(|part| part.starts_with("idx_"));
+            let copying = Arc::clone(bottom);
             if crate::scheduler::scheduler()
-                .spawn_blocking(move || copy_synced_file(&src, &dst, true))
+                .spawn_blocking(move || {
+                    let _copying = copying;
+                    copy_synced_file(&src, &dst, skip_missing)
+                })
                 .await?
             {
                 out.push(dst_relative);
