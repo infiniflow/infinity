@@ -366,6 +366,7 @@ impl Engine {
                 entry.secondary.low.remove(id);
                 entry.secondary.sealing.remove(id);
                 entry.secondary.chunk_meta.remove(id);
+                entry.secondary.loaded_by_id.remove(id);
                 entry.secondary.disk_backed.remove(id);
                 entry.secondary.declared_types.remove(id);
             }

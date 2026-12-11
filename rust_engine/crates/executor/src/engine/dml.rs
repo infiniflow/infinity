@@ -161,7 +161,8 @@ impl Engine {
         kind: storage::secondary_segment::KeyKind,
         by_segment: HashMap<u64, Vec<(storage::secondary_segment::Key, u32)>>,
         spans: &std::collections::BTreeMap<u64, (u32, u32)>,
-    ) {
+        preserve_existing: bool,
+    ) -> (std::collections::HashSet<u64>, Vec<(Vec<u8>, u64)>) {
         use storage::secondary_segment::write_secondary_segment_typed;
         // A rebuild writes straight into the segment's own directory under the
         // id the catalog hands out, so the records can be read back from there
@@ -178,9 +179,28 @@ impl Engine {
         // segment-relative (`TrunkReaderT::OutPut`,
         // `index_filter_evaluators_impl.cpp:912`), but the persisted catalog no
         // longer matches the reference.
-        let mut readers = Vec::new();
-        let mut meta: Vec<(u64, usize)> = Vec::new();
+        let mut written_readers = Vec::new();
+        let mut written_meta: Vec<(u64, usize)> = Vec::new();
+        let mut written_by_id: HashMap<SecondaryChunkKey, SecondaryChunkReader> = HashMap::new();
+        let mut covered_segments = std::collections::HashSet::new();
+        let mut failed_entries: Vec<(Vec<u8>, u64)> = Vec::new();
+        let mut record_failed =
+            |segment: u64, entries: &[(storage::secondary_segment::Key, u32)]| {
+                if !preserve_existing {
+                    for (key, offset) in entries {
+                        failed_entries
+                            .push((key.ordered_bytes(), (segment << 32) | u64::from(*offset)));
+                    }
+                }
+            };
         for (segment, mut entries) in by_segment {
+            if entries.is_empty() {
+                continue;
+            }
+            let Some(&(first, last)) = spans.get(&segment) else {
+                record_failed(segment, &entries);
+                continue;
+            };
             // `Key::cmp` is the chunk's own order: u64 for integers and hashed
             // text, the float order for a FLOAT/DOUBLE column.
             entries.sort_by(|a, b| a.0.order(&b.0));
@@ -192,14 +212,18 @@ impl Engine {
                 index_id,
                 segment as u32,
             ) else {
+                record_failed(segment, &entries);
                 continue;
             };
             let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
             if std::fs::create_dir_all(&seg_dir).is_err() {
+                record_failed(segment, &entries);
                 continue;
             }
             let path = seg_dir.join(format!("chunk_{next}.idx"));
             if write_secondary_segment_typed(&path, kind, &entries).is_err() {
+                let _ = storage::chunk_store::remove_file(&path);
+                record_failed(segment, &entries);
                 continue;
             }
             // `ChunkIndexMetaInfo::row_count_` counts **data rows**, not
@@ -214,7 +238,6 @@ impl Engine {
             // `ChunkIndexMetaInfo::base_row_id_` names the chunk's **first
             // row**: a segment dumped twice has two chunks, and the second
             // starts where the first ended rather than at the segment's base.
-            let (first, last) = spans[&segment];
             let record = catalog::layout::IndexChunk {
                 chunk_id: next,
                 base_name: String::new(),
@@ -232,19 +255,39 @@ impl Engine {
                 segment_id: segment as u32,
                 chunks: vec![record.clone()],
             };
-            let _ = self
+            let Ok(reader) =
+                storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
+            else {
+                let _ = storage::chunk_store::remove_file(&path);
+                record_failed(segment, &entries);
+                continue;
+            };
+            if let Err(error) = self
                 .storage
                 .catalog
-                .append_index_chunk(&set, &index, &record);
-            if let Ok(reader) =
-                storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
+                .append_index_chunk(&set, &index, &record)
             {
-                // The chunk's offsets are already segment-relative, so the base
-                // is the segment alone; its `ChunkIndexMetaInfo` covers every
-                // row the segment holds.
-                meta.push((segment << 32, row_count));
-                readers.push((segment << 32, Arc::new(reader)));
+                common::log_error!(
+                    "secondary dump: {table} index {index_id} segment {segment}: {error}"
+                );
+                let _ = storage::chunk_store::remove_file(&path);
+                record_failed(segment, &entries);
+                continue;
             }
+            covered_segments.insert(segment);
+            let reader = Arc::new(reader);
+            written_meta.push((record.base_row_id, record.row_count as usize));
+            written_by_id.insert(
+                (
+                    segment as u32,
+                    u64::from(next),
+                    record.base_row_id,
+                    record.row_count,
+                    record.term_count,
+                ),
+                SecondaryChunkReader::Pgm(Arc::clone(&reader)),
+            );
+            written_readers.push((segment << 32, reader));
         }
         let tkey = self.table_key(table);
         // The readers are the **catalog's** chunk list, not this call's: a
@@ -252,24 +295,43 @@ impl Engine {
         // what an import does) writes one record, and replacing the list with
         // just that one dropped every other segment's chunk from the in-memory
         // reader set - a query then answered for the imported rows only.
-        let readers: Vec<(u64, Arc<storage::secondary_segment::SecondarySegmentReader>)> = self
-            .catalog_index_files(table, index_id)
-            .into_iter()
-            .filter_map(|(segment, _, path)| {
-                let reader =
-                    storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
-                        .ok()?;
-                Some(((segment as u64) << 32, Arc::new(reader)))
-            })
-            .collect();
-        let meta: Vec<(u64, usize)> = readers
-            .iter()
-            .map(|(base, reader)| (*base, reader.row_count()))
-            .collect();
-        let mut tables = self.tables.lock().unwrap();
-        let entry = tables.entry(tkey).or_default();
-        entry.secondary.disk.insert(index_id, readers);
-        entry.secondary.chunk_meta.insert(index_id, meta);
+        match self.load_secondary_chunks(table, index_id, kind, false, &written_by_id) {
+            Some(loaded) => {
+                let mut tables = self.tables.lock().unwrap();
+                let entry = tables.entry(tkey).or_default();
+                Self::install_secondary_chunks(entry, index_id, false, loaded);
+            }
+            None => {
+                let mut tables = self.tables.lock().unwrap();
+                let entry = tables.entry(tkey).or_default();
+                if preserve_existing {
+                    entry
+                        .secondary
+                        .disk
+                        .entry(index_id)
+                        .or_default()
+                        .extend(written_readers);
+                    entry
+                        .secondary
+                        .chunk_meta
+                        .entry(index_id)
+                        .or_default()
+                        .extend(written_meta);
+                    entry
+                        .secondary
+                        .loaded_by_id
+                        .entry(index_id)
+                        .or_default()
+                        .extend(written_by_id);
+                } else {
+                    entry.secondary.disk.insert(index_id, written_readers);
+                    entry.secondary.low.remove(&index_id);
+                    entry.secondary.chunk_meta.insert(index_id, written_meta);
+                    entry.secondary.loaded_by_id.insert(index_id, written_by_id);
+                }
+            }
+        }
+        (covered_segments, failed_entries)
     }
 
     /// Applies `delta` to the cached live-row count of `table`.

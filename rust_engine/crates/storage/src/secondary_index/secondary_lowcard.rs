@@ -117,7 +117,7 @@ impl LowCardKey {
     fn compare(&self, other: &LowCardKey) -> std::cmp::Ordering {
         match (self, other) {
             (LowCardKey::Bytes(a), LowCardKey::Bytes(b)) => a.cmp(b),
-            (LowCardKey::Fixed(a), LowCardKey::Fixed(b)) => a.order(b),
+            (LowCardKey::Fixed(a), LowCardKey::Fixed(b)) => a.chunk_order(b),
             // A caller that mixes the two is comparing across key domains; keep
             // the order total so a binary search still terminates.
             (LowCardKey::Fixed(_), LowCardKey::Bytes(_)) => std::cmp::Ordering::Less,
@@ -207,10 +207,11 @@ pub fn write_lowcard_segment(path: &Path, entries: &[(u64, Vec<u32>)]) -> Result
 pub struct LowCardReader {
     map: MappedFile,
     count: usize,
+    row_count: usize,
     kind: KeyKind,
     /// Start byte of each key plus one past the last, for a variable-length
     /// (`Bytes`) key array; empty for a fixed-width one.
-    key_offsets: Vec<u32>,
+    key_offsets: Vec<usize>,
 }
 
 impl LowCardReader {
@@ -233,11 +234,11 @@ impl LowCardReader {
         }
         let count = u32::from_le_bytes(map[0..4].try_into().unwrap()) as usize;
         let mut key_offsets = Vec::new();
-        if kind == KeyKind::Bytes {
+        let keys_end = if kind == KeyKind::Bytes {
             // A term array is `[u32 len][bytes]…`, so the only way to index it
             // is a prefix pass; it runs once, at open.
-            key_offsets.reserve(count + 1);
-            key_offsets.push(4u32);
+            key_offsets.reserve(count.min(map.len() / 4) + 1);
+            key_offsets.push(4usize);
             let mut at = 4usize;
             for _ in 0..count {
                 if at + 4 > map.len() {
@@ -247,22 +248,119 @@ impl LowCardReader {
                     });
                 }
                 let len = u32::from_le_bytes(map[at..at + 4].try_into().unwrap()) as usize;
-                at += 4 + len;
+                at = at.checked_add(4).and_then(|v| v.checked_add(len)).ok_or(
+                    FormatError::Truncated {
+                        need: usize::MAX,
+                        got: map.len(),
+                    },
+                )?;
                 if at > map.len() {
                     return Err(FormatError::Truncated {
                         need: at,
                         got: map.len(),
                     });
                 }
-                key_offsets.push(at as u32);
+                key_offsets.push(at);
             }
+            at
+        } else {
+            let keys_end = count
+                .checked_mul(kind.key_width())
+                .and_then(|n| n.checked_add(4))
+                .ok_or(FormatError::Truncated {
+                    need: usize::MAX,
+                    got: map.len(),
+                })?;
+            if keys_end > map.len() {
+                return Err(FormatError::Truncated {
+                    need: keys_end,
+                    got: map.len(),
+                });
+            }
+            keys_end
+        };
+        let mut at = keys_end;
+        let mut all_offsets = RoaringBitmap::new();
+        for _ in 0..count {
+            let Some(size_bytes) = map.get(at..at + 4) else {
+                return Err(FormatError::Truncated {
+                    need: at + 4,
+                    got: map.len(),
+                });
+            };
+            let bitmap_size = i32::from_le_bytes(size_bytes.try_into().unwrap());
+            if bitmap_size < 8 {
+                return Err(FormatError::Io(format!(
+                    "{}: invalid low-cardinality bitmap size {bitmap_size}",
+                    path.display()
+                )));
+            }
+            let bitmap_size = bitmap_size as usize;
+            let next = at
+                .checked_add(4)
+                .and_then(|v| v.checked_add(bitmap_size))
+                .ok_or(FormatError::Truncated {
+                    need: usize::MAX,
+                    got: map.len(),
+                })?;
+            if next > map.len() {
+                return Err(FormatError::Truncated {
+                    need: next,
+                    got: map.len(),
+                });
+            }
+            let record = &map[at + 4..next];
+            let portable_len = i32::from_le_bytes(record[4..8].try_into().unwrap());
+            if portable_len < 0 || (portable_len as usize) + 8 != bitmap_size {
+                return Err(FormatError::Io(format!(
+                    "{}: mismatched low-cardinality bitmap length {portable_len} vs {bitmap_size}",
+                    path.display()
+                )));
+            }
+            let mut portable = &record[8..8 + portable_len as usize];
+            let bitmap = RoaringBitmap::deserialize_from(&mut portable).map_err(|e| {
+                FormatError::Io(format!(
+                    "{}: invalid low-cardinality roaring bitmap: {e}",
+                    path.display()
+                ))
+            })?;
+            if !portable.is_empty() {
+                return Err(FormatError::Io(format!(
+                    "{}: trailing bytes in low-cardinality roaring bitmap",
+                    path.display()
+                )));
+            }
+            all_offsets |= bitmap;
+            at = next;
         }
-        Ok(Self {
+        if at != map.len() {
+            return Err(FormatError::Io(format!(
+                "{}: trailing bytes after low-cardinality bitmaps ({at} != {})",
+                path.display(),
+                map.len()
+            )));
+        }
+        let reader = Self {
             map,
             count,
+            row_count: all_offsets.len() as usize,
             kind,
             key_offsets,
-        })
+        };
+        if count > 1 {
+            let mut prev = reader.key_at(0).expect("count > 1");
+            for i in 1..count {
+                let next = reader.key_at(i).expect("i < count");
+                if prev.compare(&next) == std::cmp::Ordering::Greater {
+                    return Err(FormatError::Io(format!(
+                        "{}: unsorted low-cardinality keys",
+                        path.display()
+                    )));
+                }
+                prev = next;
+            }
+        }
+        Ok(reader)
     }
 
     pub fn len(&self) -> usize {
@@ -273,6 +371,11 @@ impl LowCardReader {
         self.count == 0
     }
 
+    /// Distinct segment offsets covered by this chunk, computed once at open.
+    pub fn row_count(&self) -> usize {
+        self.row_count
+    }
+
     /// The kind this chunk was opened with.
     pub fn kind(&self) -> KeyKind {
         self.kind
@@ -281,11 +384,7 @@ impl LowCardReader {
     /// Bytes taken by the key array, after the four-byte count.
     fn keys_len(&self) -> usize {
         match self.kind {
-            KeyKind::Bytes => self
-                .key_offsets
-                .last()
-                .map(|end| *end as usize - 4)
-                .unwrap_or(0),
+            KeyKind::Bytes => self.key_offsets.last().map(|end| *end - 4).unwrap_or(0),
             kind => self.count * kind.key_width(),
         }
     }
@@ -310,8 +409,8 @@ impl LowCardReader {
     }
 
     fn bytes_key(&self, i: usize) -> &[u8] {
-        let start = self.key_offsets[i] as usize + 4;
-        let end = self.key_offsets[i + 1] as usize;
+        let start = self.key_offsets[i] + 4;
+        let end = self.key_offsets[i + 1];
         &self.map[start..end]
     }
 
@@ -332,7 +431,7 @@ impl LowCardReader {
             // Cross-domain probe: keep the order total so the search ends.
             (KeyKind::Bytes, LowCardKey::Fixed(_)) => std::cmp::Ordering::Greater,
             (_, LowCardKey::Bytes(_)) => std::cmp::Ordering::Less,
-            (_, LowCardKey::Fixed(want)) => self.fixed_key(i).order(want),
+            (_, LowCardKey::Fixed(want)) => self.fixed_key(i).chunk_order(want),
         }
     }
 
@@ -394,10 +493,22 @@ impl LowCardReader {
     pub fn lookup(&self, key: impl Into<LowCardKey>) -> Vec<u32> {
         let key = key.into();
         let lo = self.lower_bound(&key);
-        if lo >= self.count || self.compare_at(lo, &key) != std::cmp::Ordering::Equal {
+        let hi = self.upper_bound(&key);
+        if lo >= hi {
             return Vec::new();
         }
-        self.bitmap_at(lo)
+        if hi - lo == 1 {
+            return self.bitmap_at(lo);
+        }
+        let mut out: Vec<u32> = self
+            .bitmaps()
+            .skip(lo)
+            .take(hi - lo)
+            .flat_map(|bytes| decode_bitmap(bytes).unwrap_or_default())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// All offsets whose key lies in the inclusive range `[lo, hi]`.
@@ -424,6 +535,16 @@ impl LowCardReader {
         out.sort_unstable();
         out.dedup();
         out
+    }
+
+    /// Streams every `(key, offsets)` entry in one linear pass over the bitmap
+    /// section.
+    pub fn iter_entries(&self) -> impl Iterator<Item = (LowCardKey, Vec<u32>)> + '_ {
+        self.bitmaps().enumerate().filter_map(|(i, bytes)| {
+            let key = self.key_at(i)?;
+            let offsets = decode_bitmap(bytes).unwrap_or_default();
+            Some((key, offsets))
+        })
     }
 
     fn bitmap_at(&self, i: usize) -> Vec<u32> {
@@ -548,14 +669,15 @@ mod tests {
 
         // A run-optimised image (a shape only CRoaring's `RunOptimize` emits)
         // must decode as well.
+        let run_path = dir.path().join("cpp_run.idx");
         let mut chunk = Vec::new();
         chunk.extend_from_slice(&1u32.to_le_bytes());
         chunk.extend_from_slice(&key.to_le_bytes());
         chunk.extend_from_slice(&23i32.to_le_bytes());
         chunk.extend_from_slice(CPP_WRITE_ADV_RUN);
-        std::fs::write(&path, &chunk).unwrap();
+        std::fs::write(&run_path, &chunk).unwrap();
 
-        let reader = LowCardReader::open(&path).unwrap();
+        let reader = LowCardReader::open(&run_path).unwrap();
         assert_eq!(reader.lookup(key), (0..10000).collect::<Vec<u32>>());
     }
 
@@ -908,5 +1030,103 @@ mod tests {
         assert_eq!(reader.lookup(Key::I8(-3)), vec![0, 1]);
         assert_eq!(reader.lookup(Key::I8(7)), vec![2]);
         assert_eq!(reader.range(Key::I8(-10), Key::I8(0)), vec![0, 1]);
+    }
+
+    fn scratch_dir() -> tempfile::TempDir {
+        let scratch = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        tempfile::tempdir_in(scratch).unwrap()
+    }
+
+    #[test]
+    fn open_with_kind_rejects_pgm_and_corrupt_chunks() {
+        use crate::secondary_segment::write_secondary_segment_typed;
+
+        let dir = scratch_dir();
+        let pgm_i32 = dir.path().join("pgm_i32.idx");
+        write_secondary_segment_typed(
+            &pgm_i32,
+            KeyKind::I32,
+            &[
+                (Key::I32(0), 0),
+                (Key::I32(1), 1),
+                (Key::I32(1), 3),
+                (Key::I32(2), 2),
+            ],
+        )
+        .unwrap();
+        assert!(LowCardReader::open_with_kind(&pgm_i32, KeyKind::I32).is_err());
+
+        let pgm_u64 = dir.path().join("pgm_u64.idx");
+        write_secondary_segment_typed(
+            &pgm_u64,
+            KeyKind::U64,
+            &[(Key::U64(1), 0), (Key::U64(2), 1)],
+        )
+        .unwrap();
+        assert!(LowCardReader::open_with_kind(&pgm_u64, KeyKind::U64).is_err());
+
+        let valid = dir.path().join("valid.idx");
+        write_lowcard_segment_typed(&valid, &[(LowCardKey::Fixed(Key::I32(1)), vec![0, 2])])
+            .unwrap();
+        let mut bytes = std::fs::read(&valid).unwrap();
+        let truncated = dir.path().join("truncated.idx");
+        std::fs::write(&truncated, &bytes[..bytes.len() - 1]).unwrap();
+        assert!(LowCardReader::open_with_kind(&truncated, KeyKind::I32).is_err());
+
+        bytes.push(0);
+        let trailing = dir.path().join("trailing.idx");
+        std::fs::write(&trailing, &bytes).unwrap();
+        assert!(LowCardReader::open_with_kind(&trailing, KeyKind::I32).is_err());
+
+        let unsorted = dir.path().join("unsorted.idx");
+        write_lowcard_segment_typed(
+            &unsorted,
+            &[
+                (LowCardKey::Fixed(Key::I32(10)), vec![0]),
+                (LowCardKey::Fixed(Key::I32(2)), vec![1]),
+            ],
+        )
+        .unwrap();
+        assert!(LowCardReader::open_with_kind(&unsorted, KeyKind::I32).is_err());
+    }
+
+    #[test]
+    fn lowcard_row_count_and_signed_zero_lookup() {
+        let dir = scratch_dir();
+
+        // Overlapping offsets across keys (like JSON terms) must deduplicate
+        // into the exact distinct row count without decoding bitmaps on query.
+        let json_path = dir.path().join("json_terms.idx");
+        write_lowcard_segment_typed(
+            &json_path,
+            &[
+                (LowCardKey::bytes(b"alpha".to_vec()), vec![0, 2]),
+                (LowCardKey::bytes(b"beta".to_vec()), vec![1, 2]),
+            ],
+        )
+        .unwrap();
+        let json_reader = LowCardReader::open_with_kind(&json_path, KeyKind::Bytes).unwrap();
+        assert_eq!(json_reader.row_count(), 3);
+        assert_eq!(json_reader.row_count(), json_reader.offsets().len());
+
+        // Signed zeros (-0.0 and +0.0) compare equal in chunk_order: both must
+        // open in either order and return all matching offsets for 0.0 / -0.0.
+        let zero_path = dir.path().join("signed_zero.idx");
+        write_lowcard_segment_typed(
+            &zero_path,
+            &[
+                (LowCardKey::Fixed(Key::F64(-1.0)), vec![0]),
+                (LowCardKey::Fixed(Key::F64(0.0)), vec![1]),
+                (LowCardKey::Fixed(Key::F64(-0.0)), vec![2]),
+                (LowCardKey::Fixed(Key::F64(1.0)), vec![3]),
+            ],
+        )
+        .unwrap();
+        let zero_reader = LowCardReader::open_with_kind(&zero_path, KeyKind::F64).unwrap();
+        assert_eq!(zero_reader.row_count(), 4);
+        assert_eq!(zero_reader.lookup(Key::F64(0.0)), vec![1, 2]);
+        assert_eq!(zero_reader.lookup(Key::F64(-0.0)), vec![1, 2]);
+        assert_eq!(zero_reader.range(Key::F64(0.0), Key::F64(0.0)), vec![1, 2]);
     }
 }

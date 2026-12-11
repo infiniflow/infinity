@@ -25310,4 +25310,177 @@ mod tests {
             "in-memory registry must clear id2 ({id2}), not stale id1 ({id1})"
         );
     }
+
+    #[tokio::test]
+    async fn sequential_copy_reuses_validated_secondary_chunk_readers() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+
+        for low_card in [true, false] {
+            let layout = if low_card { "low" } else { "default" };
+            let dir = tempfile::tempdir_in(&scratch).unwrap();
+            let csv_dir = tempfile::tempdir_in(&scratch).unwrap();
+            let engine = Engine::open_default_async(dir.path()).await.unwrap();
+            engine
+                .execute("CREATE TABLE t (id INT, v INT);")
+                .await
+                .unwrap();
+            let create_idx = if low_card {
+                "CREATE INDEX a ON t (v) WITH (cardinality = 'low');"
+            } else {
+                "CREATE INDEX a ON t (v);"
+            };
+            engine.execute(create_idx).await.unwrap();
+
+            let table = "default_db.t";
+            let index_id = engine.index_position(table, "a").unwrap() as u64;
+            let tkey = engine.table_key(table);
+            let mut seen_ptrs: Vec<usize> = Vec::new();
+
+            for batch in 0..20usize {
+                let csv = csv_dir.path().join(format!("batch_{batch}.csv"));
+                let base = batch * 4;
+                std::fs::write(
+                    &csv,
+                    format!(
+                        "{},1\n{},2\n{},1\n{},3\n",
+                        base,
+                        base + 1,
+                        base + 2,
+                        base + 3
+                    ),
+                )
+                .unwrap();
+                let quoted = csv.display().to_string().replace('\'', "''");
+                engine
+                    .execute(&format!(
+                        "COPY t FROM '{quoted}' WITH (DELIMITER ',', FORMAT CSV);"
+                    ))
+                    .await
+                    .unwrap();
+
+                let cur_ptrs: Vec<usize> = {
+                    let tables = engine.tables.lock().unwrap();
+                    let sec = &tables[&tkey].secondary;
+                    if low_card {
+                        sec.low[&index_id]
+                            .iter()
+                            .map(|(_, r)| Arc::as_ptr(r) as usize)
+                            .collect()
+                    } else {
+                        sec.disk[&index_id]
+                            .iter()
+                            .map(|(_, r)| Arc::as_ptr(r) as usize)
+                            .collect()
+                    }
+                };
+                assert_eq!(
+                    cur_ptrs.len(),
+                    batch + 1,
+                    "[{layout}] batch {batch} must mount one reader per imported segment"
+                );
+                for (i, &prev_ptr) in seen_ptrs.iter().enumerate() {
+                    assert_eq!(
+                        cur_ptrs[i], prev_ptr,
+                        "[{layout}] batch {batch} must reuse already-validated reader for segment {i}"
+                    );
+                }
+                seen_ptrs.push(*cur_ptrs.last().unwrap());
+            }
+
+            let count = rows(&engine, "SELECT id FROM t WHERE v = 1;").await.len();
+            assert_eq!(
+                count, 40,
+                "[{layout}] all 20 sequential COPY segments visible"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn optimize_retires_covered_duplicate_chunk_preserving_null_span() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        std::fs::create_dir_all(&scratch).unwrap();
+        let dir = tempfile::tempdir_in(&scratch).unwrap();
+        let engine = Engine::open_default_async(dir.path()).await.unwrap();
+        engine
+            .execute("CREATE TABLE t (id INT, v INT);")
+            .await
+            .unwrap();
+        engine.execute("CREATE INDEX a ON t (v);").await.unwrap();
+        engine
+            .execute("INSERT INTO t VALUES (0, NULL), (1, 10), (2, NULL), (3, 10);")
+            .await
+            .unwrap();
+        engine.dump_index("t", "a").await.unwrap();
+
+        let table = "default_db.t";
+        let index_id = engine.index_position(table, "a").unwrap() as u64;
+        let set = engine.index_segment_set(table);
+        let before = catalog::layout::read_index_chunks(
+            engine.storage.catalog.store().as_ref(),
+            &set.db_id,
+            &set.table_id,
+            &index_id.to_string(),
+        )
+        .unwrap();
+        assert_eq!(before.len(), 1);
+        assert_eq!(before[0].1.len(), 1);
+        let (orig_id, orig_info) = &before[0].1[0];
+        assert_eq!(orig_info.base_row_id, 0);
+        assert_eq!(orig_info.row_count, 2);
+        assert_eq!(orig_info.term_count, 4);
+
+        // Inject a dangling duplicate catalog record with the exact same span
+        // [0, 4) whose chunk file does not exist on disk.
+        let orig_chunk = catalog::layout::IndexChunk {
+            chunk_id: *orig_id as u32,
+            base_name: orig_info.base_name.clone(),
+            base_row_id: orig_info.base_row_id,
+            row_count: orig_info.row_count,
+            term_count: orig_info.term_count,
+            index_size: orig_info.index_size,
+            commit_ts: engine.current_ts(),
+        };
+        let dup_chunk = catalog::layout::IndexChunk {
+            chunk_id: *orig_id as u32 + 1,
+            ..orig_chunk.clone()
+        };
+        engine
+            .storage
+            .catalog
+            .replace_segment_chunks(&set, index_id, 0, &[orig_chunk, dup_chunk])
+            .unwrap();
+
+        engine.optimize_indexes_async().await.unwrap();
+
+        // The dangling duplicate must be retired while preserving chunk_0's
+        // exact recorded physical span (base_row_id=0, row_count=2, term_count=4).
+        let after = catalog::layout::read_index_chunks(
+            engine.storage.catalog.store().as_ref(),
+            &set.db_id,
+            &set.table_id,
+            &index_id.to_string(),
+        )
+        .unwrap();
+        assert_eq!(after.len(), 1);
+        assert_eq!(after[0].1.len(), 1);
+        let (_, kept) = &after[0].1[0];
+        assert_eq!(kept.base_row_id, 0);
+        assert_eq!(kept.row_count, 2);
+        assert_eq!(kept.term_count, 4);
+
+        engine.flush().await.unwrap();
+        drop(engine);
+
+        let reopened = Engine::open_default_async(dir.path()).await.unwrap();
+        let state = reopened.secondary_index_state("t", "v").unwrap();
+        assert_eq!(state.chunks.len(), 1);
+        assert!(state.tail.is_none());
+        let got: Vec<String> = rows(&reopened, "SELECT id FROM t WHERE v = 10;")
+            .await
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect();
+        assert_eq!(got, vec!["1", "3"]);
+    }
 }

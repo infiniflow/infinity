@@ -799,6 +799,9 @@ impl Engine {
                     entry.secondary.indexes.clear();
                     entry.secondary.declared_types.clear();
                     entry.secondary.disk.clear();
+                    entry.secondary.low.clear();
+                    entry.secondary.loaded_by_id.clear();
+                    entry.secondary.chunk_meta.clear();
                     // The full-text caches stay. Dropping them handed the next
                     // `MATCH` a full rebuild of the column, and a table that keeps
                     // taking writes is compacted every couple of minutes: on tens
