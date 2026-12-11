@@ -337,6 +337,38 @@ pub(crate) fn encode_value(
     encode_value_with_shape(type_text, embedding_shape(type_text), column_type, value)
 }
 
+/// One embedding cell's stored bytes, written **straight from the `f32`s** the
+/// buffer's side map holds.
+///
+/// The text route renders `[a,b,c]` and parses every element back, which for a
+/// 1024-dimension column is 1024 formats and 1024 parses per row - twice per
+/// checkpoint, once here and once in the parse. A cell that is already typed
+/// pays neither. The bytes are the ones `encode_value_with_shape` produces for
+/// the same vector: `dim` elements, zero-padded/truncated, raw little-endian,
+/// including the `BIT` packing.
+pub(crate) fn encode_embedding_f32(dim: usize, elem: i32, vector: &[f32]) -> Vec<u8> {
+    if elem == 0 {
+        // `BIT`: `ceil(dim/8)` bytes, value `j` at byte `j/8`, bit `j%8`,
+        // LSB-first - the same packing the text arm does.
+        let mut bytes = vec![0u8; embedding_size(elem, dim)];
+        for k in 0..dim.min(vector.len()) {
+            if vector[k] != 0.0 {
+                bytes[k / 8] |= 1 << (k % 8);
+            }
+        }
+        return bytes;
+    }
+    let mut bytes = Vec::with_capacity(embedding_size(elem, dim));
+    for k in 0..dim {
+        push_embedding_element(
+            &mut bytes,
+            elem,
+            vector.get(k).copied().unwrap_or(0.0) as f64,
+        );
+    }
+    bytes
+}
+
 /// [`encode_value`] with the column's embedding shape already resolved.
 ///
 /// `embedding_shape` upper-cases the whole type string, so calling it per cell

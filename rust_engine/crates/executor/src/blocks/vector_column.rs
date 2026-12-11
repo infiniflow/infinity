@@ -298,7 +298,8 @@ impl Engine {
         let sealed = ids.len();
         let mut buffered: Vec<Vec<f32>> = Vec::new();
         if rows != Rows::Sealed && buffered_rows > 0 {
-            for (seq, values) in self.pending_rows_of(&table) {
+            use crate::blocks::engine::BufferedVectorCell;
+            for (seq, cell) in self.pending_vector_cells(&table, column, None) {
                 let seq = seq as u64;
                 if segments.is_some_and(|set| !set.contains(&((seq >> 32) as u32))) {
                     continue;
@@ -310,18 +311,15 @@ impl Engine {
                 // block body of a NULL slot is zeroed), so it is one here too -
                 // a row that dropped out of the build would leave the chunk's
                 // row count short and rebuild forever.
-                let vector = match values.get(column) {
-                    Some(Value::Null) | None => vec![0.0; dim],
-                    Some(Value::Str(text)) => {
-                        let parsed = crate::parse_vec_f32(text);
-                        if parsed.len() != dim {
-                            return None;
-                        }
-                        parsed
-                    }
-                    // An embedding column only ever reaches the buffer as text.
-                    Some(_) => return None,
+                let vector = match cell {
+                    BufferedVectorCell::Typed(vector) => vector,
+                    BufferedVectorCell::Stored(Value::Null) => vec![0.0; dim],
+                    BufferedVectorCell::Stored(Value::Str(text)) => crate::parse_vec_f32(&text),
+                    BufferedVectorCell::Stored(_) => return None,
                 };
+                if vector.len() != dim {
+                    return None;
+                }
                 seen.insert(seq);
                 ids.push(seq);
                 buffered.push(vector);

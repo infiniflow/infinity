@@ -840,7 +840,14 @@ impl Engine {
             // read is unbounded so the builders see the rows this commit just
             // wrote (`with_read_ts_override`).
             crate::engine::state::with_read_ts_override_async(u64::MAX, async {
-                self.populate_import_indexes(table, &segments, ts).await;
+                // Boxed for the same reason as the INSERT path in `dml.rs`:
+                // `populate_import_indexes` awaits a full seal per index, and
+                // inlining it into the COPY statement chain overflowed the
+                // caller's stack (AGENTS.md §7.9).
+                let populated: std::pin::Pin<
+                    Box<dyn std::future::Future<Output = ()> + Send + '_>,
+                > = Box::pin(self.populate_import_indexes(table, &segments, ts));
+                populated.await;
             })
             .await;
             Ok::<(), ::common::Error>(())

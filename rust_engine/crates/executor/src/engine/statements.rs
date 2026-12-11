@@ -647,6 +647,51 @@ struct TextQueryArgs<'a> {
     naive_scan: bool,
 }
 
+/// Per-column split of the full-text recovery walk (`INF_FT_WALK_SPLIT`).
+#[derive(Default, Clone, Copy)]
+pub(crate) struct FtWalkSplitStat {
+    pub rows: u64,
+    pub fetch_us: u64,
+    pub mount_us: u64,
+    pub hole_us: u64,
+    pub final_seal_us: u64,
+    pub prep_us: u64,
+    pub seal_us: u64,
+    pub seals: u64,
+    pub bytes: u64,
+}
+
+static FT_WALK_SPLIT: std::sync::Mutex<Option<std::collections::HashMap<String, FtWalkSplitStat>>> =
+    std::sync::Mutex::new(None);
+pub(crate) static WALK_CATALOG_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WALK_PUBLISH_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub(crate) static WALK_GATE_WAIT_US: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
+pub(crate) fn record_walk_split(column: &str, s: FtWalkSplitStat) {
+    if std::env::var_os("INF_FT_WALK_SPLIT").is_none() {
+        return;
+    }
+    let mut guard = FT_WALK_SPLIT.lock().unwrap();
+    let map = guard.get_or_insert_with(Default::default);
+    let e = map.entry(column.to_string()).or_default();
+    e.rows += s.rows;
+    e.fetch_us += s.fetch_us;
+    e.mount_us += s.mount_us;
+    e.hole_us += s.hole_us;
+    e.final_seal_us += s.final_seal_us;
+    e.prep_us += s.prep_us;
+    e.seal_us += s.seal_us;
+    e.seals += s.seals;
+    e.bytes += s.bytes;
+}
+
+pub(crate) fn take_walk_split() -> std::collections::HashMap<String, FtWalkSplitStat> {
+    FT_WALK_SPLIT.lock().unwrap().take().unwrap_or_default()
+}
+
 impl Engine {
     /// Opens without a WAL: catalog writes are buffered behind an undo journal
     /// and survive a reopen only if a checkpoint ran after they committed.
@@ -794,6 +839,7 @@ impl Engine {
             .with_catalog_store(catalog.store().clone());
         let engine = Self {
             storage: Storage {
+                wal_enabled: options.wal_enabled,
                 catalog,
                 flush_lock: tokio::sync::RwLock::new(()),
                 checkpoint_lock: tokio::sync::Mutex::new(()),
@@ -4501,7 +4547,9 @@ impl Engine {
         for (id, rows) in self.block_segment_row_counts(table) {
             max = max.max(((id as usize) << 32) | rows as usize);
         }
-        for (seq, _) in self.pending_rows_of(table) {
+        // Ids only: materialising the rows here would render every typed
+        // vector to text for a maximum this reads none of.
+        for seq in self.pending_row_ids(table) {
             max = max.max(seq + 1);
         }
         if max == 0 {
@@ -4608,6 +4656,47 @@ impl Engine {
     /// every index built from these rows `'007'` as the integer 7 and `'1e3'`
     /// as the float 1000: a secondary index keyed the hash of `7`, a full-text
     /// index the token `7`, and neither found the row by its own text.
+    /// The append buffer's rows among `cols`, column-aligned like the block
+    /// half: only the named columns are materialised, the rest stay `Null`.
+    ///
+    /// `pending_rows_of` builds every cell of every row - a tensor column
+    /// float by float - which an index recovery that wants one column paid for
+    /// and then discarded.
+    pub(crate) fn pending_columns_from(
+        &self,
+        table: &str,
+        first: usize,
+        cols: &[usize],
+    ) -> Vec<(usize, Vec<Value>)> {
+        let key = self.table_key(table);
+        let order = self.table_schema_ids(table).unwrap_or_default();
+        let fill = self.fill_values(table, &order);
+        let tables = self.tables.lock().unwrap();
+        let Some(e) = tables.get(&key) else {
+            return Vec::new();
+        };
+        (0..e.pending_rows.len())
+            .filter_map(|k| {
+                let seq = e.pending_rows.row_id(k);
+                if seq < first {
+                    return None;
+                }
+                let values: Vec<Value> = (0..order.len())
+                    .map(|col| {
+                        if !cols.contains(&col) {
+                            return Value::Null;
+                        }
+                        order
+                            .get(col)
+                            .and_then(|id| e.pending_rows.cell(k, *id))
+                            .map(|value| value.into_owned())
+                            .unwrap_or_else(|| fill.get(col).cloned().unwrap_or(Value::Null))
+                    })
+                    .collect();
+                Some((seq, values))
+            })
+            .collect()
+    }
     pub(crate) fn fetch_rows_including_deleted_wanted(
         &self,
         table: &str,
@@ -4638,14 +4727,45 @@ impl Engine {
                 (seq, row)
             })
             .collect();
+        // The block reader already returns the append buffer's rows; the second
+        // pass here re-materialised them only to be deduplicated away. It stays
+        // as a fallback (a table whose types cannot be mapped returns no block
+        // rows), but it reads the wanted columns when the caller named any.
         let seen: std::collections::HashSet<usize> = rows.iter().map(|(seq, _)| *seq).collect();
-        rows.extend(
-            self.pending_rows_of(&name)
-                .into_iter()
-                .filter(|(seq, _)| *seq >= first && !seen.contains(seq)),
-        );
+        match wanted {
+            Some(cols) => rows.extend(
+                self.pending_columns_from(&name, first, cols)
+                    .into_iter()
+                    .filter(|(seq, _)| !seen.contains(seq)),
+            ),
+            None => rows.extend(
+                self.pending_rows_of(&name)
+                    .into_iter()
+                    .filter(|(seq, _)| *seq >= first && !seen.contains(seq)),
+            ),
+        }
         rows.sort_by_key(|(seq, _)| *seq);
         Ok(rows)
+    }
+
+    /// One column's `(row id, value)` for every row of `table` at or above
+    /// `first`, tombstones included.
+    ///
+    /// The full-text walk only tokenises one column, so it must not decode the
+    /// other 92: the block half decodes the named column and the append buffer
+    /// half materialises only it. De-duplication, ordering, NULL and default
+    /// values are exactly `fetch_rows_including_deleted_wanted`'s.
+    pub(crate) fn fetch_column_from(
+        &self,
+        table: &str,
+        idx: usize,
+        first: usize,
+    ) -> Result<Vec<(usize, Value)>> {
+        Ok(self
+            .fetch_rows_including_deleted_wanted(table, first, Some(&[idx]))?
+            .into_iter()
+            .map(|(seq, cells)| (seq, cells.get(idx).cloned().unwrap_or(Value::Null)))
+            .collect())
     }
 
     /// Every row id the table holds, tombstoned slots included, ascending.
@@ -5976,6 +6096,7 @@ impl Engine {
         tokenizer: TextTokenizer,
     ) -> Result<SharedTextIndex> {
         let key = mem_index_key(table, index_id);
+        let mut split = FtWalkSplitStat::default();
         let tkey = self.table_key(table);
         // A bulk load that bypasses the DML hooks would leave the index short of
         // rows; compare against the published row count and rebuild. Prefer the
@@ -6045,9 +6166,14 @@ impl Engine {
         // reference's `ColumnIndexReader` walks `SegmentIndexIDs -> ChunkIDs`
         // and never lists a directory, which is what makes a compaction's
         // deprecated segments unreachable the moment their ids are dropped.
+        let t_catalog = std::time::Instant::now();
         let catalog_chunks = self
             .fulltext_catalog_chunks_of(table, index_id)
             .unwrap_or_default();
+        WALK_CATALOG_US.fetch_add(
+            t_catalog.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // A chunk is readable only while its `ROW_ID` segment is, and the layout
         // - not the record set - is what says so: a compaction retires the source
         // segments' chunk records in a step of its own, after the merged postings
@@ -6093,7 +6219,15 @@ impl Engine {
         // exists, so no index lock is held while waiting, and released before the
         // publish takes `tables`.
         let gate = crate::engine::text_index::dir_gate(&dir);
+        // Gate-wait split (`INF_FT_WALK_SPLIT`): the unattributed residue of
+        // the full-text walk was suspected to be this lock - 2,726 builds
+        // queueing on one directory gate. The delta names it either way.
+        let t_gate = std::time::Instant::now();
         let _serial = lock_or_report(&gate, &format!("text build: dir gate {dir}")).await;
+        WALK_GATE_WAIT_US.fetch_add(
+            t_gate.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
         // A build that lost the race for the gate would otherwise rebuild the
         // same column from scratch right after the winner published - six
         // readers that all missed the cache meant six sequential rebuilds.
@@ -6107,7 +6241,9 @@ impl Engine {
         // Map the chunks a previous process sealed instead of re-indexing the
         // rows they already cover: a reopened engine pays for the unsealed tail
         // only, not for the whole table.
+        let t_mount = std::time::Instant::now();
         let mut first = index.load_sealed_scoped(&catalog_chunks) as usize;
+        split.mount_us += t_mount.elapsed().as_micros() as u64;
         if ft_trace_enabled(&key) {
             common::log_info!(
                 "[FT] {key} build dir={build_dir} segs_loaded={} first={first} catalog_chunks={}",
@@ -6131,6 +6267,7 @@ impl Engine {
         // when the chunks are *also* short of the table's live rows. Then the
         // chunks at and after the hole are dropped and those rows are rebuilt
         // from the blocks, which keeps the count exact.
+        let t_hole = std::time::Instant::now();
         let covered = index.covered_rows();
         if covered < reserved {
             if let Some(hole) = index.first_coverage_hole() {
@@ -6144,18 +6281,51 @@ impl Engine {
                 first = hole as usize;
             }
         }
+        split.hole_us += t_hole.elapsed().as_micros() as u64;
         // The build's `TextIndex` is not shared yet, so its rows go in
         // directly: `index_row_prepared`'s spill-await needs the handle, and
         // this loop still holds `index` by value.
-        for (seq, cells) in self.fetch_rows_with_ids_projected_from(table, col, first)? {
-            let text = match cells.get(col) {
-                Some(Value::Str(s)) => s.clone(),
-                Some(other) => other.to_slt_string(),
-                None => String::new(),
+        // One column, straight from the block and buffer halves: the walk used
+        // to take the whole row (`fetch_rows_with_ids_projected_from`) and keep
+        // only this cell.
+        let trace = std::env::var_os("INF_FT_TOKEN_TRACE").is_some();
+        let mut trace_hash = 1469598103934665603u64;
+        let mut trace_rows = 0usize;
+        let mut trace_bytes = 0usize;
+        let t_fetch = std::time::Instant::now();
+        let fetched = self.fetch_column_from(table, col, first)?;
+        split.fetch_us = t_fetch.elapsed().as_micros() as u64;
+        for (seq, value) in fetched {
+            let text = match value {
+                Value::Str(s) => s,
+                other => other.to_slt_string(),
             };
+            if trace {
+                trace_rows += 1;
+                trace_bytes += text.len();
+                trace_hash ^= seq as u64;
+                trace_hash = trace_hash.wrapping_mul(1099511628211);
+                for b in text.as_bytes() {
+                    trace_hash ^= *b as u64;
+                    trace_hash = trace_hash.wrapping_mul(1099511628211);
+                }
+            }
+            let t_prep = std::time::Instant::now();
             let doc = crate::engine::text_index::prepare_doc(seq as u64, &text, &index.tokenizer);
             crate::engine::state::index_row_direct(&mut index, &doc);
-            index.maybe_seal(self.memindex_capacity()).await;
+            split.prep_us += t_prep.elapsed().as_micros() as u64;
+            let t_seal = std::time::Instant::now();
+            if index.maybe_seal(self.memindex_capacity()).await {
+                split.seals += 1;
+            }
+            split.seal_us += t_seal.elapsed().as_micros() as u64;
+            split.rows += 1;
+            split.bytes += text.len() as u64;
+        }
+        if trace {
+            common::log_info!(
+                "[FT trace] key={key} rows={trace_rows} text_bytes={trace_bytes} hash={trace_hash:016x}"
+            );
         }
         // The final chunk: `PopulateIndex` calls `DumpSegmentMemIndex` after
         // `PopulateFtIndexInner` returns (`new_txn_index_impl.cpp:1162-1175`), so
@@ -6166,7 +6336,10 @@ impl Engine {
         //
         // `index` is still local (the seal below runs before the publish), so
         // this is the in-place seal rather than `seal_text_index_at`.
+        let t_seal = std::time::Instant::now();
         index.seal().await;
+        split.final_seal_us += t_seal.elapsed().as_micros() as u64;
+        record_walk_split(column, split);
         // **No table-wide watermark here.** This build covers one column's
         // index; the other indexes of the table may still be behind, and
         // `built_up_to` is a promise about all of them. The walk that does know
@@ -6178,10 +6351,15 @@ impl Engine {
         let shared = Arc::new(tokio::sync::RwLock::new(index));
         #[cfg(test)]
         run_text_build_hook().await;
-        match self
+        let t_publish = std::time::Instant::now();
+        let published = self
             .publish_text_index(&tkey, index_id, epoch, shared.clone())
-            .await
-        {
+            .await;
+        WALK_PUBLISH_US.fetch_add(
+            t_publish.elapsed().as_micros() as u64,
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        match published {
             TextPublish::Cached => Ok(shared),
             // A compaction committed after the build's read. The build still
             // describes exactly the rows this statement sees (one read, one
@@ -6458,7 +6636,7 @@ impl Engine {
                     .unsealed_segment()
                     .is_some_and(|held| held != segment)
             {
-                Self::with_text_dir_gate(shared, async {
+                let wrote = Self::with_text_dir_gate(shared, async {
                     crate::engine::state::seal_text_index_gated(shared).await;
                     // `built_ts` is the merge's commit ts, and the chunks this
                     // seal writes belong to that transaction
@@ -6466,11 +6644,12 @@ impl Engine {
                     // `current_ts()` (the previous commit) made the merged
                     // segment's chunk claim a ts the reference never uses.
                     crate::engine::with_chunk_ts(built_ts, async {
-                        self.record_sealed_text_chunks(table, column).await;
+                        self.record_sealed_text_chunks(table, column).await
                     })
-                    .await;
+                    .await
                 })
                 .await;
+                self.flush_published_text_chunks(wrote).await;
             }
             crate::engine::state::index_rows_prepared(shared, &prepared).await;
             {
@@ -6509,11 +6688,12 @@ impl Engine {
             // the retired segments are gone from the catalog. Files and record
             // under one gate, or a build loading the list in between re-indexes
             // and rewrites the same chunk name (`Engine::with_text_dir_gate`).
-            Self::with_text_dir_gate(shared, async {
+            let wrote = Self::with_text_dir_gate(shared, async {
                 crate::engine::state::seal_text_index_gated(shared).await;
-                self.record_sealed_text_chunks(table, column).await;
+                self.record_sealed_text_chunks(table, column).await
             })
             .await;
+            self.flush_published_text_chunks(wrote).await;
             if ft_trace_enabled(&self.table_key(table)) {
                 let g = shared.read().await;
                 // The failure this trace exists for: a row is in the tail (so it

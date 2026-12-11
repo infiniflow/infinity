@@ -428,8 +428,10 @@ impl Engine {
             // because `current_ts()` is still the previous commit while the
             // compaction transaction is open (`AddChunkIndexID1` under
             // `kStarted` stores what the commit resolves).
-            self.record_sealed_text_chunks_at(&qualified, &im.column, Some(compact_ts))
+            let wrote = self
+                .record_sealed_text_chunks_at(&qualified, &im.column, Some(compact_ts))
                 .await;
+            self.flush_published_text_chunks(wrote).await;
             // `reindex_compacted_text` already sealed and recorded the merged
             // chunk, under `current_ts()`; a record that exists keeps the ts it
             // was written with, so the merged segment's id is restamped here.
@@ -927,7 +929,7 @@ impl Engine {
                     let tkey = self.table_key(table);
                     let mut tables = self.tables.lock().unwrap();
                     if let Some(entry) = tables.get_mut(&tkey) {
-                        entry.retain_buffered(|(seq, _)| !sources.contains(&((*seq >> 32) as u32)));
+                        entry.retain_buffered(|seq| !sources.contains(&((seq >> 32) as u32)));
                     }
                 }
                 let merged: Vec<(usize, Vec<u8>)> = rows
@@ -967,7 +969,7 @@ impl Engine {
         let _visible = BottomGuard::new(&self.txn, compact_ts);
         // The merge renumbered every row, so every index posting now points at
         // a dead row id. Rebuild the declared indexes from the merged rows.
-        self.rebuild_indexes()?;
+        self.rebuild_indexes_uncached()?;
         // The spann tree is row-id keyed, so the merge invalidated it above.
         // Rebuild it from the merged rows now, inside the compaction's bottom
         // half: the commit stays unpublished until it is done, so no query can

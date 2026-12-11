@@ -462,31 +462,15 @@ impl<'a> BlockCursor<'a> {
                 return Ok(());
             }
         }
-        // Rows a commit appended since the last checkpoint: text in the buffer,
-        // decoded here so the caller scores them the same way.
-        for (seq, values) in self.engine.pending_rows_of(&self.table) {
-            {
-                if self.dead.contains(seq as u64) {
-                    continue;
-                }
-                let Some(Value::Str(text)) = values.get(col) else {
-                    continue;
-                };
-                let parsed: Vec<f32> = if element_type == 0 {
-                    crate::parse_bit_leaves(text)
-                        .into_iter()
-                        .flatten()
-                        .map(|bit| bit as f32)
-                        .collect()
-                } else {
-                    crate::parse_vec_f32(text)
-                };
-                if parsed.len() != dim {
-                    continue;
-                }
-                if !each_block(seq, &parsed, &[0]) {
-                    return Ok(());
-                }
+        for (seq, cell) in self.engine.pending_vector_cells(&self.table, col, None) {
+            if self.dead.contains(seq as u64) {
+                continue;
+            }
+            let Some(vector) = cell.into_vector(element_type == 0) else {
+                continue;
+            };
+            if vector.len() == dim && !each_block(seq, &vector, &[0]) {
+                return Ok(());
             }
         }
         Ok(())
@@ -722,10 +706,10 @@ impl<'a> BlockCursor<'a> {
             }
             // A row the append buffer holds has no block bytes; it is collected
             // for the final batch instead of being looked for in the block.
-            let pending = self.engine.buffered_rows_for(&self.table, &live);
+            let pending = self.engine.buffered_row_ids_for(&self.table, &live);
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
-                if pending.contains_key(seq) {
+                if pending.contains(seq) {
                     buffered.push(*seq as u64);
                 } else {
                     wanted.insert(*seq);
@@ -770,20 +754,15 @@ impl<'a> BlockCursor<'a> {
         if !buffered.is_empty() {
             let wanted: std::collections::HashSet<usize> =
                 buffered.iter().map(|s| *s as usize).collect();
-            let pending = self.engine.buffered_rows_for(&self.table, &wanted);
-            let mut batch: Vec<(u64, Vec<f32>)> = Vec::with_capacity(buffered.len());
-            for seq in &buffered {
-                let Some(values) = pending.get(&(*seq as usize)) else {
-                    continue;
-                };
-                let Some(Value::Str(text)) = values.get(col) else {
-                    continue;
-                };
-                let parsed = crate::parse_vec_f32(text);
-                if parsed.len() == dim {
-                    batch.push((*seq, parsed));
-                }
-            }
+            let mut batch: Vec<_> = self
+                .engine
+                .pending_vector_cells(&self.table, col, Some(&wanted))
+                .into_iter()
+                .filter_map(|(seq, cell)| {
+                    let vector = cell.into_vector(false)?;
+                    (vector.len() == dim).then_some((seq as u64, vector))
+                })
+                .collect();
             batch.sort_by_key(|(seq, _)| *seq);
             if !batch.is_empty() {
                 each(&batch);
@@ -826,34 +805,17 @@ impl<'a> BlockCursor<'a> {
                 .copied()
                 .filter(|seq| !self.dead.contains(*seq as u64))
                 .collect();
-            let mut pending = self.engine.buffered_rows_for(&self.table, &live);
-            let mut wanted: std::collections::HashSet<usize> = Default::default();
-            for seq in &live {
-                if let Some(values) = pending.remove(seq) {
-                    if let Some(Value::Str(text)) = values.get(col) {
-                        // A row that is still in the append buffer is text, and a
-                        // `BIT` cell's text is a bit string (`[0100…]`): the
-                        // numeric reader turns that into one number, so the row
-                        // was dropped and a query over a table nobody had
-                        // checkpointed scored nothing (`test_knn_binary_hamming`).
-                        // Read it as bits, the same way the block body is
-                        // decoded (`decode_embedding_f32`).
-                        let parsed: Vec<f32> = if element_type == 0 {
-                            crate::parse_bit_leaves(text)
-                                .into_iter()
-                                .flatten()
-                                .map(|bit| bit as f32)
-                                .collect()
-                        } else {
-                            crate::parse_vec_f32(text)
-                        };
-                        if parsed.len() == dim {
-                            out.push((*seq, parsed));
-                        }
+            let mut wanted = live;
+            for (seq, cell) in self
+                .engine
+                .pending_vector_cells(&self.table, col, Some(&wanted))
+            {
+                wanted.remove(&seq);
+                if let Some(vector) = cell.into_vector(element_type == 0) {
+                    if vector.len() == dim {
+                        out.push((seq, vector));
                     }
-                    continue;
                 }
-                wanted.insert(*seq);
             }
             if wanted.is_empty() {
                 continue;

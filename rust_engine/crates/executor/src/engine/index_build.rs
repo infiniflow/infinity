@@ -15,6 +15,50 @@
 use super::*;
 use catalog::IndexMeta;
 use index::maintain::IndexMaintainer;
+use std::sync::atomic::AtomicU64;
+
+/// Table-level facts a secondary index's coverage check needs, computed once
+/// per table for one open.
+///
+/// Every secondary index of a table asked for them for itself:
+/// `segment_row_counts` reads each segment's block `version`, and `row_count`
+/// walks the same files again. The table cannot change while `rebuild_indexes`
+/// runs (it is before either front end accepts a query), so one answer per
+/// table is exact - and each index still judges coverage against its **own**
+/// chunk offsets (`chunk_prefix`).
+#[derive(Default)]
+struct SecondaryFacts {
+    extents: std::collections::HashMap<u32, u64>,
+    reserved: u64,
+    rows: usize,
+}
+
+type SecondaryFactsCache = std::collections::HashMap<String, SecondaryFacts>;
+
+static SEC_FACTS_COMPUTED: AtomicU64 = AtomicU64::new(0);
+static SEC_FACTS_REUSED: AtomicU64 = AtomicU64::new(0);
+static SEC_COVERAGE_CHECKS: AtomicU64 = AtomicU64::new(0);
+static SEC_GAP_FETCH_US: AtomicU64 = AtomicU64::new(0);
+static SEC_GAP_ROWS: AtomicU64 = AtomicU64::new(0);
+/// Last catalog flush by the batch experiment (`INF_FT_FLUSH_WINDOW_MS`), in
+/// epoch milliseconds; one process-wide value so publishes coalesce.
+static LAST_FT_FLUSH_MS: AtomicU64 = AtomicU64::new(0);
+/// Vector-index recovery, split by phase (the two groups never overlap).
+static VEC_COVER_US: AtomicU64 = AtomicU64::new(0);
+static VEC_FETCH_US: AtomicU64 = AtomicU64::new(0);
+static VEC_INSERT_US: AtomicU64 = AtomicU64::new(0);
+static VEC_HNSW_GAP: AtomicU64 = AtomicU64::new(0);
+static VEC_HNSW_FILLED: AtomicU64 = AtomicU64::new(0);
+static VEC_SPANN_GAP: AtomicU64 = AtomicU64::new(0);
+static VEC_SPANN_FILLED: AtomicU64 = AtomicU64::new(0);
+static VEC_IVF_GAP: AtomicU64 = AtomicU64::new(0);
+static VEC_IVF_FILLED: AtomicU64 = AtomicU64::new(0);
+/// rebuild_indexes, split by index type and by chunk open vs load.
+static REBUILD_HNSW_US: AtomicU64 = AtomicU64::new(0);
+static REBUILD_IVF_US: AtomicU64 = AtomicU64::new(0);
+static REBUILD_SPARSE_US: AtomicU64 = AtomicU64::new(0);
+/// Third group: the per-index catalog work both loops repeat.
+static WALK_TEXT_CALL_US: AtomicU64 = AtomicU64::new(0);
 
 /// How long one index may spend in [`Engine::recover_mem_index`] before the
 /// startup log names it.
@@ -119,7 +163,23 @@ pub(crate) fn fail_analyzer_reads(count: u32) {
 
 impl Engine {
     /// Rebuilds all declared indexes from stored rows (called on open).
+    ///
+    /// Startup recovery owns a stable snapshot of every table (no front end is
+    /// up yet), so the per-table facts are computed once and shared across the
+    /// sweep. Online maintenance must use [`Self::rebuild_indexes_uncached`].
     pub(crate) fn rebuild_indexes(&self) -> Result<()> {
+        let mut facts: SecondaryFactsCache = Default::default();
+        self.rebuild_indexes_inner(Some(&mut facts))
+    }
+
+    /// [`Self::rebuild_indexes`] for online maintenance: no shared snapshot
+    /// (a compaction may be mid-flight on another table), so each index
+    /// rereads the table facts.
+    pub(crate) fn rebuild_indexes_uncached(&self) -> Result<()> {
+        self.rebuild_indexes_inner(None)
+    }
+
+    fn rebuild_indexes_inner(&self, mut facts: Option<&mut SecondaryFactsCache>) -> Result<()> {
         // A new index may have appeared since the last write.
         for e in self.tables.lock().unwrap().values_mut() {
             e.hnsw_topup = true;
@@ -129,6 +189,9 @@ impl Engine {
             e.ivf_mem.clear();
         }
         let profile = std::env::var_os("INFINITY_PROFILE_OPEN").is_some();
+        let rebuild_started = std::time::Instant::now();
+        // One set of table-level facts for the whole rebuild: every secondary
+        // index of a table needs the same segment extents and row count.
         for im in self.storage.catalog.list_indexes()? {
             let started = std::time::Instant::now();
             if (im.index_type.eq_ignore_ascii_case("BMP")
@@ -148,13 +211,18 @@ impl Engine {
                         &function.returns,
                     );
                 }
-                self.load_secondary_index(&im, function.as_ref())?;
+                self.load_secondary_index(&im, function.as_ref(), facts.as_deref_mut())?;
             }
             // A vector index's persisted HNSW graph, loaded so the search path
             // can walk it (best-effort: a table without a mirror just brute
             // forces).
             if im.index_type.eq_ignore_ascii_case("HNSW") {
+                let t_load = std::time::Instant::now();
                 let segments = self.load_vector_indexes(&im.table, &im.name);
+                REBUILD_HNSW_US.fetch_add(
+                    t_load.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 if !segments.is_empty() {
                     let tkey = self.table_key(&im.table);
                     self.tables
@@ -186,11 +254,21 @@ impl Engine {
                     .and_then(|i| self.column_types(&im.table).ok()?.get(i).cloned())
                     .map(|ty| sparse_idx_width(&ty));
                 if let Some(width) = width {
+                    let t_sparse = std::time::Instant::now();
                     let _ = self.sparse_index_by_id(&im.table, &im.column, im.id, width);
+                    REBUILD_SPARSE_US.fetch_add(
+                        t_sparse.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
                 }
             }
             if im.index_type.eq_ignore_ascii_case("IVF") {
+                let t_load = std::time::Instant::now();
                 let segments = self.load_ivf_indexes(&im.table, &im.name);
+                REBUILD_IVF_US.fetch_add(
+                    t_load.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 let tkey = self.table_key(&im.table);
                 let mut tables = self.tables.lock().unwrap();
                 let entry = tables.entry(tkey).or_default();
@@ -211,6 +289,17 @@ impl Engine {
                 );
             }
         }
+        if profile {
+            common::log_info!(
+                "secondary rebuild split: facts_computed={} facts_reused={} coverage_checks={} gap_rows={} gap_fetch_us={} rebuild_ms={}",
+                SEC_FACTS_COMPUTED.load(std::sync::atomic::Ordering::Relaxed),
+                SEC_FACTS_REUSED.load(std::sync::atomic::Ordering::Relaxed),
+                SEC_COVERAGE_CHECKS.load(std::sync::atomic::Ordering::Relaxed),
+                SEC_GAP_ROWS.load(std::sync::atomic::Ordering::Relaxed),
+                SEC_GAP_FETCH_US.load(std::sync::atomic::Ordering::Relaxed),
+                rebuild_started.elapsed().as_millis()
+            );
+        }
         Ok(())
     }
 
@@ -225,9 +314,11 @@ impl Engine {
         &self,
         im: &IndexMeta,
         function: Option<&FunctionalIndex>,
+        facts: Option<&mut SecondaryFactsCache>,
     ) -> Result<()> {
         let table = self.qualified_table(&im.table);
-        let Some(meta) = self.storage.catalog.get_table_by_name(&table)? else {
+        let meta = self.storage.catalog.get_table_by_name(&table)?;
+        let Some(meta) = meta else {
             return Ok(());
         };
         let column = function.map_or(&im.column, |f| &f.base);
@@ -259,7 +350,44 @@ impl Engine {
         let mut disk = Vec::new();
         let mut low = Vec::new();
         let mut chunk_meta = Vec::new();
-        let extents: HashMap<_, _> = self.segment_row_counts(&table).into_iter().collect();
+        // Table-level facts. The startup path shares one computation per table
+        // across the whole sweep; the online path reads fresh and propagates
+        // row-count errors (a compaction mid-flight on another table means no
+        // table can be assumed to share this one's snapshot).
+        let local: SecondaryFacts;
+        let facts: &SecondaryFacts = match facts {
+            Some(cache) => match cache.entry(table.clone()) {
+                std::collections::hash_map::Entry::Occupied(entry) => {
+                    SEC_FACTS_REUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    entry.into_mut()
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    SEC_FACTS_COMPUTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let extents: HashMap<u32, u64> =
+                        self.segment_row_counts(&table).into_iter().collect();
+                    let reserved = extents.values().copied().sum();
+                    let rows = self.row_count(&table)?;
+                    entry.insert(SecondaryFacts {
+                        extents,
+                        reserved,
+                        rows,
+                    })
+                }
+            },
+            None => {
+                SEC_FACTS_COMPUTED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let extents: HashMap<u32, u64> =
+                    self.segment_row_counts(&table).into_iter().collect();
+                let reserved = extents.values().copied().sum();
+                let rows = self.row_count(&table)?;
+                local = SecondaryFacts {
+                    extents,
+                    reserved,
+                    rows,
+                };
+                &local
+            }
+        };
         let mut prefixes = HashMap::new();
         for (segment, entries) in chunks {
             let mut readable = Vec::new();
@@ -313,7 +441,7 @@ impl Engine {
             let end = match chunk_prefix(
                 segment,
                 &mut readable,
-                extents.get(&segment).copied().unwrap_or(0),
+                facts.extents.get(&segment).copied().unwrap_or(0),
             ) {
                 Ok(end) => Some(end),
                 Err(reason) => {
@@ -359,8 +487,9 @@ impl Engine {
         // `segment_row_counts`: that one counts what the **blocks** hold, and a
         // row appended after the last checkpoint lives only in the append
         // buffer - it is exactly the "gap" this has to index.
-        if self.row_count(&table)? as u64 > extents.values().sum::<u64>()
-            || extents.iter().any(|(segment, rows)| {
+        let live = facts.rows as u64;
+        if live > facts.reserved
+            || facts.extents.iter().any(|(segment, rows)| {
                 prefixes.get(segment).copied().flatten().unwrap_or(0) < *rows
             })
         {
@@ -370,6 +499,11 @@ impl Engine {
     }
 
     /// Index only rows beyond the validated physical prefix of their segment.
+    ///
+    /// A plain index reads **one column** for the gap (`fetch_column_from`);
+    /// only a functional index needs the whole row to evaluate its expression.
+    /// The covered set is still judged per index: `prefixes` comes from this
+    /// index's own chunks.
     fn index_secondary_gap(
         &self,
         table: &str,
@@ -379,9 +513,6 @@ impl Engine {
         function: Option<&FunctionalIndex>,
     ) {
         let tkey = self.table_key(table);
-        let Ok(rows) = self.fetch_rows_with_ids_projected_all(table, ci) else {
-            return;
-        };
         let declared = {
             let tables = self.tables.lock().unwrap();
             tables
@@ -390,42 +521,79 @@ impl Engine {
                 .unwrap_or_default()
         };
         let tail_keys = TailKeys::new(&declared);
-        for (seq, row) in rows {
+        let covered = |seq: usize| -> bool {
             let segment = (seq as u64 >> 32) as u32;
             let offset = seq as u64 & 0xffff_ffff;
-            if prefixes
+            prefixes
                 .get(&segment)
                 .is_some_and(|end| end.is_none_or(|end| offset < end))
-            {
-                continue;
-            }
-            let computed;
-            let value = if let Some(f) = function {
-                computed = functional_value(&f.func, ci, &row).unwrap_or(Value::Null);
-                &computed
-            } else {
-                let Some(value) = row.get(ci) else { continue };
-                value
+        };
+        let mut gaps = 0u64;
+        if let Some(f) = function {
+            let t_fetch = std::time::Instant::now();
+            let Ok(fetched) = self.fetch_rows_with_ids_projected_all(table, ci) else {
+                return;
             };
-            // The key is the **ordered** encoding of the value
-            // (`ConvertToOrderedType`), the same one the per-row hook writes:
-            // a raw text key would never match a key the query encodes.
-            let mut tables = self.tables.lock().unwrap();
-            let Some(entry) = tables.get_mut(&tkey) else {
-                continue;
-            };
-            let Some(index) = entry.secondary.indexes.get(&index_id) else {
-                continue;
-            };
-            let index = Arc::clone(index);
-            drop(tables);
-            let keys = tail_keys.of(value);
-            if keys.is_empty() {
-                index.note_unindexed(seq as u64);
+            SEC_GAP_FETCH_US.fetch_add(
+                t_fetch.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            for (seq, row) in fetched {
+                if covered(seq) {
+                    continue;
+                }
+                let computed = functional_value(&f.func, ci, &row).unwrap_or(Value::Null);
+                self.insert_gap_row(&tkey, index_id, seq, &computed, &tail_keys);
+                gaps += 1;
             }
-            for key in keys {
-                index.insert(&key, seq as u64);
+        } else {
+            let t_fetch = std::time::Instant::now();
+            let Ok(fetched) = self.fetch_column_from(table, ci, 0) else {
+                return;
+            };
+            SEC_GAP_FETCH_US.fetch_add(
+                t_fetch.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            for (seq, value) in fetched {
+                if covered(seq) {
+                    continue;
+                }
+                self.insert_gap_row(&tkey, index_id, seq, &value, &tail_keys);
+                gaps += 1;
             }
+        }
+        SEC_GAP_ROWS.fetch_add(gaps, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// One row of a secondary gap into the index it belongs to.
+    ///
+    /// The key is the **ordered** encoding of the value
+    /// (`ConvertToOrderedType`), the same one the per-row hook writes: a raw
+    /// text key would never match a key the query encodes.
+    fn insert_gap_row(
+        &self,
+        tkey: &str,
+        index_id: u64,
+        seq: usize,
+        value: &Value,
+        tail_keys: &TailKeys,
+    ) {
+        let mut tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get_mut(tkey) else {
+            return;
+        };
+        let Some(index) = entry.secondary.indexes.get(&index_id) else {
+            return;
+        };
+        let index = Arc::clone(index);
+        drop(tables);
+        let keys = tail_keys.of(value);
+        if keys.is_empty() {
+            index.note_unindexed(seq as u64);
+        }
+        for key in keys {
+            index.insert(&key, seq as u64);
         }
     }
 
@@ -675,8 +843,13 @@ impl Engine {
                     continue;
                 }
                 let tokenizer = self.index_tokenizer(&table, &meta.column);
+                let t_text = std::time::Instant::now();
                 self.text_index_with_tokenizer_of_id(&table, meta.id, &meta.column, tokenizer)
                     .await?;
+                WALK_TEXT_CALL_US.fetch_add(
+                    t_text.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
                 mounted += 1;
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
@@ -690,6 +863,7 @@ impl Engine {
                 continue;
             }
             let prefixes = self.recovery_prefixes(&meta, &table_meta, true)?;
+            let t_cover = std::time::Instant::now();
             let valid = prefixes.values().all(Option::is_some);
             if kind.eq_ignore_ascii_case("HNSW") {
                 let mut tables = self.tables.lock().unwrap();
@@ -719,6 +893,10 @@ impl Engine {
                     prefix.is_some_and(|end| u64::from(row as u32) >= end)
                 })
                 .collect();
+            VEC_COVER_US.fetch_add(
+                t_cover.elapsed().as_micros() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
             if gap.is_empty() {
                 // Delta empty: the chunks already hold every block row, so this
                 // index covers the table. It counts towards the table-wide
@@ -766,6 +944,7 @@ impl Engine {
                 // awaited on the blocking pool). Collect first, insert after -
                 // the same shape `build_hnsw_segment` uses.
                 let mut batches: Vec<Vec<(u64, Vec<f32>)>> = Vec::new();
+                let t_fetch = std::time::Instant::now();
                 // `only_rows` bounds the walk to the gap: without it the cursor
                 // reads every block of the column and the filter below throws all
                 // but the missing rows away (see `vectors_by_block_of_wanted`).
@@ -788,6 +967,11 @@ impl Engine {
                         true
                     },
                 )?;
+                VEC_FETCH_US.fetch_add(
+                    t_fetch.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                let t_insert = std::time::Instant::now();
                 for rows in batches {
                     for mem in &segments {
                         let (segment, dims) = {
@@ -809,6 +993,12 @@ impl Engine {
                         }
                     }
                 }
+                VEC_INSERT_US.fetch_add(
+                    t_insert.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                VEC_HNSW_GAP.fetch_add(gap.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                VEC_HNSW_FILLED.fetch_add(filled as u64, std::sync::atomic::Ordering::Relaxed);
                 mounted += 1;
                 filled_rows += filled;
                 walked.entry(table.clone()).or_default().1 += usize::from(valid);
@@ -821,7 +1011,13 @@ impl Engine {
                     );
                 }
             } else if kind.eq_ignore_ascii_case("IVF") {
+                let t_fetch = std::time::Instant::now();
                 let recovered = self.read_vector_gap(&table, ci, declared, &gap)?;
+                VEC_FETCH_US.fetch_add(
+                    t_fetch.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                VEC_IVF_GAP.fetch_add(gap.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 if !recovered.is_empty() {
                     let recovered_rows = recovered.len() as u64;
                     let mut tables = self.tables.lock().unwrap();
@@ -831,8 +1027,14 @@ impl Engine {
                     // sweep skips this table (empty append buffer, every mark
                     // zero) and the rows stay in memory outside the quota until
                     // the table is written again.
+                    let t_insert = std::time::Instant::now();
                     entry.bump_unsealed(meta.id, recovered_rows);
                     entry.ivf_mem.entry(meta.id).or_default().extend(recovered);
+                    VEC_INSERT_US.fetch_add(
+                        t_insert.elapsed().as_micros() as u64,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    VEC_IVF_FILLED.fetch_add(recovered_rows, std::sync::atomic::Ordering::Relaxed);
                     mounted += 1;
                     filled_rows += recovered_rows as usize;
                     walked.entry(table.clone()).or_default().1 += usize::from(valid);
@@ -890,7 +1092,13 @@ impl Engine {
                     walked.entry(table.clone()).or_default().1 += usize::from(valid);
                     continue;
                 };
+                let t_fetch = std::time::Instant::now();
                 let recovered = self.read_vector_gap(&table, ci, declared, &gap)?;
+                VEC_FETCH_US.fetch_add(
+                    t_fetch.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                VEC_SPANN_GAP.fetch_add(gap.len() as u64, std::sync::atomic::Ordering::Relaxed);
                 if recovered.is_empty() {
                     common::log_warn!(
                         "mem index recovery: {table}.{} (SPANN) read no vector for the \
@@ -912,11 +1120,17 @@ impl Engine {
                         .expect("a tail over a validated dimension")
                 });
                 let mut held = 0u64;
+                let t_insert = std::time::Instant::now();
                 for (seq, vector) in &recovered {
                     if tail.insert(*seq, vector).is_ok() {
                         held += 1;
                     }
                 }
+                VEC_INSERT_US.fetch_add(
+                    t_insert.elapsed().as_micros() as u64,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                VEC_SPANN_FILLED.fetch_add(held, std::sync::atomic::Ordering::Relaxed);
                 // Same reason as IVF's mark: these rows are an index tail with
                 // no write behind them, and an empty mark would keep the table
                 // out of the sweep's candidate set.
@@ -939,6 +1153,70 @@ impl Engine {
                 "mem index recovery: {mounted} index(es), {filled_rows} uncovered row(s) \
                  filled, {:?} in this walk",
                 started.elapsed()
+            );
+        }
+        if std::env::var_os("INF_FT_WALK_SPLIT").is_some()
+            || std::env::var_os("INFINITY_PROFILE_OPEN").is_some()
+        {
+            let mut split: Vec<_> = crate::engine::statements::take_walk_split()
+                .into_iter()
+                .collect();
+            split.sort_by_key(|(_, stats)| std::cmp::Reverse(stats.rows));
+            let (mount_sum, hole_sum, fseal_sum, fetch_sum, prep_sum) =
+                split
+                    .iter()
+                    .fold((0u64, 0u64, 0u64, 0u64, 0u64), |(a, b, c, d, e), (_, s)| {
+                        (
+                            a + s.mount_us,
+                            b + s.hole_us,
+                            c + s.final_seal_us,
+                            d + s.fetch_us,
+                            e + s.prep_us,
+                        )
+                    });
+            let mut line = String::new();
+            for (col, s) in split.iter().take(10) {
+                line.push_str(&format!(
+                    " {col}:rows={} fetch_ms={} mount_ms={} hole_ms={} fseal_ms={} prep_ms={} seal_ms={} seals={} text_mb={:.1}",
+                    s.rows,
+                    s.fetch_us / 1000,
+                    s.mount_us / 1000,
+                    s.hole_us / 1000,
+                    s.final_seal_us / 1000,
+                    s.prep_us / 1000,
+                    s.seal_us / 1000,
+                    s.seals,
+                    s.bytes as f64 / 1048576.0
+                ));
+            }
+            common::log_info!(
+                "vector recovery split: cover_ms={} fetch_ms={} insert_ms={} hnsw_gap={} hnsw_filled={} spann_gap={} spann_filled={} ivf_gap={} ivf_filled={}",
+                VEC_COVER_US.load(std::sync::atomic::Ordering::Relaxed) / 1000,
+                VEC_FETCH_US.load(std::sync::atomic::Ordering::Relaxed) / 1000,
+                VEC_INSERT_US.load(std::sync::atomic::Ordering::Relaxed) / 1000,
+                VEC_HNSW_GAP.load(std::sync::atomic::Ordering::Relaxed),
+                VEC_HNSW_FILLED.load(std::sync::atomic::Ordering::Relaxed),
+                VEC_SPANN_GAP.load(std::sync::atomic::Ordering::Relaxed),
+                VEC_SPANN_FILLED.load(std::sync::atomic::Ordering::Relaxed),
+                VEC_IVF_GAP.load(std::sync::atomic::Ordering::Relaxed),
+                VEC_IVF_FILLED.load(std::sync::atomic::Ordering::Relaxed)
+            );
+            common::log_info!(
+                "[FT walk split]{line} mount_ms={mount_ms} hole_ms={hole_ms} fseal_ms={fseal_ms} catalog_ms={catalog_ms} publish_ms={publish_ms} gate_wait_ms={gate_ms} fetch_all_ms={fetch_ms} prep_all_ms={prep_ms}",
+                mount_ms = mount_sum / 1000,
+                hole_ms = hole_sum / 1000,
+                fseal_ms = fseal_sum / 1000,
+                catalog_ms = crate::engine::statements::WALK_CATALOG_US
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    / 1000,
+                publish_ms = crate::engine::statements::WALK_PUBLISH_US
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    / 1000,
+                gate_ms = crate::engine::statements::WALK_GATE_WAIT_US
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                    / 1000,
+                fetch_ms = fetch_sum / 1000,
+                prep_ms = prep_sum / 1000
             );
         }
         // One promise per table, written only where every index this walk saw
@@ -1024,6 +1302,9 @@ impl Engine {
         };
         let extents: HashMap<_, _> = self.segment_row_counts(&index.table).into_iter().collect();
         let mut prefixes = HashMap::new();
+        // Counts coverage validations, gap path or not: a zero here means "no
+        // secondary index was validated at all", not "no gap was found".
+        SEC_COVERAGE_CHECKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         for (segment, mut entries) in self.readable_chunks(&index.table, index.id, chunks) {
             if is_secondary_kind(&index.index_type) {
                 for (_, info) in &mut entries {
@@ -1079,6 +1360,13 @@ impl Engine {
                 Ok(end) => Some(end),
                 Err(reason) => {
                     common::log_error!("mem index recovery: {}.{} ({}) segment {segment}: {reason}; skipping segment", index.table, index.name, index.index_type);
+                    // The original contract is read-only here: this function is
+                    // called from online maintenance too (HNSW dump, IVF write,
+                    // secondary merge, admin optimize), and rewriting catalog
+                    // records from a checker would race those writers. A broken
+                    // list skips the index for this run; the durable repair
+                    // belongs to the write path (chunk recording), which is
+                    // ordered by the index's own write gate.
                     None
                 }
             };
@@ -2802,12 +3090,13 @@ impl Engine {
         if let Some(shared) = shared {
             // Files and record together, or a build in between sees the chunks
             // without the record and writes over them (`with_text_dir_gate`).
-            Self::with_text_dir_gate(&shared, async {
+            let wrote = Self::with_text_dir_gate(&shared, async {
                 crate::engine::state::seal_text_index_gated(&shared).await;
                 self.record_sealed_text_chunks_of_at(table, index_id, ts)
-                    .await;
+                    .await
             })
             .await;
+            self.flush_published_text_chunks(wrote).await;
         }
     }
 
@@ -2923,10 +3212,10 @@ impl Engine {
     /// catalog handle, so `TextIndex::complete_seal` queues the chunk and this
     /// turns it into a record. The chunk id is the one the catalog says comes
     /// next (`SegmentIndexMeta::GetAndSetNextChunkID`), never a count of files.
-    pub(crate) async fn record_sealed_text_chunks(&self, table: &str, column: &str) {
+    pub(crate) async fn record_sealed_text_chunks(&self, table: &str, column: &str) -> usize {
         // No explicit ts: `record_sealed_text_chunks_of_at` falls back to
         // `chunk_commit_ts`, which honours an enclosing `with_chunk_ts`.
-        self.record_sealed_text_chunks_at(table, column, None).await;
+        self.record_sealed_text_chunks_at(table, column, None).await
     }
 
     /// [`Self::record_sealed_text_chunks`] with an explicit chunk ts.
@@ -2940,11 +3229,14 @@ impl Engine {
         table: &str,
         column: &str,
         ts: Option<u64>,
-    ) {
+    ) -> usize {
+        let mut wrote = 0;
         for index_id in self.fulltext_index_ids(table, column) {
-            self.record_sealed_text_chunks_of_at(table, index_id, ts)
+            wrote += self
+                .record_sealed_text_chunks_of_at(table, index_id, ts)
                 .await;
         }
+        wrote
     }
 
     /// Every full-text index id on `column`.
@@ -2968,7 +3260,7 @@ impl Engine {
         table: &str,
         index_id: u64,
         ts: Option<u64>,
-    ) {
+    ) -> usize {
         let key = self.table_key(table);
         let shared = self
             .tables
@@ -2977,18 +3269,38 @@ impl Engine {
             .get(&key)
             .and_then(|entry| entry.text.get(&index_id).cloned());
         let Some(shared) = shared else {
-            return;
+            if crate::engine::ft_trace_enabled("FT record") {
+                common::log_info!("[FT] record-skip table={table} idx={index_id} reason=no-cache");
+            }
+            return 0;
         };
         let sealed: Vec<crate::engine::text_index::SealedChunk> = {
             let mut index = shared.write().await;
             std::mem::take(&mut index.unrecorded)
         };
         if sealed.is_empty() {
-            return;
+            return 0;
         }
         let qualified = self.qualified_table(table);
         let Ok(Some(table_meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
-            return;
+            return 0;
+        };
+        // `LT_KILL9_WATCH` matches the publish line by the index NAME its
+        // config carries (`ft_content_rag_coarse`, …); the numeric id rides
+        // along for reconciliation against the catalog. Both the name lookup
+        // and the per-chunk lines sit behind the trace switch: a plain insert
+        // path must not pay an extra catalog query per batch.
+        let trace_record = crate::engine::ft_trace_enabled("FT record");
+        let index_name = if trace_record {
+            self.storage
+                .catalog
+                .indexes_of_table(&qualified)
+                .ok()
+                .and_then(|list| list.into_iter().find(|im| im.id == index_id))
+                .map(|im| im.name)
+                .unwrap_or_else(|| format!("{index_id}"))
+        } else {
+            String::new()
         };
         let set = catalog::layout::SegmentSet {
             db_id: self.database_id_of(&qualified).to_string(),
@@ -3006,7 +3318,7 @@ impl Engine {
         // short one document passes the guard and `MATCH` answers short for good,
         // with nothing on disk looking wrong. `republish_text_chunks` already
         // resolves a name to its existing id for the same reason.
-        let recorded: std::collections::HashSet<String> = catalog::layout::read_index_chunks(
+        let existing: Vec<(String, u64, u64)> = catalog::layout::read_index_chunks(
             self.storage.catalog.store().as_ref(),
             &set.db_id,
             &set.table_id,
@@ -3016,14 +3328,36 @@ impl Engine {
         .into_iter()
         .flat_map(|(_, chunks)| chunks)
         .filter(|(_, info)| !info.base_name.is_empty())
-        .map(|(_, info)| info.base_name)
+        .map(|(_, info)| (info.base_name, info.base_row_id, info.row_count))
         .collect();
+        let recorded: std::collections::HashSet<String> =
+            existing.iter().map(|(name, _, _)| name.clone()).collect();
+        let watch_overlap = std::env::var_os("INF_FT_OVERLAP_WATCH").is_some();
         // The `TextIndex` *is* this index's `MemIndex` (the registry is keyed
         // by index id), so its queue holds exactly the chunks it sealed - no
         // second index's records are written, and no files are copied into
         // another directory.
+        let mut wrote = 0usize;
+        if crate::engine::ft_trace_enabled("FT record") {
+            let bases: Vec<&str> = sealed
+                .iter()
+                .map(|chunk| chunk.base_name.as_str())
+                .collect();
+            common::log_info!(
+                "[FT] record-pending table={qualified} idx={index_id} n={} bases={:?}",
+                sealed.len(),
+                bases
+            );
+        }
         for chunk in &sealed {
             if recorded.contains(&chunk.base_name) {
+                if crate::engine::ft_trace_enabled("FT record") {
+                    common::log_info!(
+                        "[FT] record-skip table={qualified} idx={index_id} base={} \
+                         reason=already-recorded",
+                        chunk.base_name
+                    );
+                }
                 continue;
             }
             // Take the id **and** raise the counter in one batch: reading it
@@ -3058,10 +3392,109 @@ impl Engine {
                 segment_id: chunk.segment,
                 chunks: vec![record.clone()],
             };
-            let _ = self
+            // Overlap watch (`INF_FT_OVERLAP_WATCH`): a record whose row range
+            // collides with an existing one makes `chunk_prefix` reject the
+            // segment on the next recovery, which silently skips the index
+            // (queries then answer "index not loaded"). Logging at the write
+            // site is what names the producer.
+            if watch_overlap
+                && existing.iter().any(|(name, base, len)| {
+                    record.base_name != *name
+                        && record.base_row_id < base + len
+                        && *base < record.base_row_id + record.row_count
+                })
+            {
+                common::log_error!(
+                    "[FT] OVERLAPPING chunk write: {qualified}#{index_id} base={} len={}                      name={}; collides with {:?}",
+                    record.base_row_id,
+                    record.row_count,
+                    record.base_name,
+                    existing
+                );
+            }
+            if self
                 .storage
                 .catalog
-                .append_index_chunk(&set, &index, &record);
+                .append_index_chunk(&set, &index, &record)
+                .is_ok()
+            {
+                wrote += 1;
+                // Chunk-publish forensics: `LT_KILL9_WATCH` fires its kill the
+                // moment this line appears, so the field order must stay what
+                // its parser expects. Behind the trace switch — a plain insert
+                // must not pay a log line per chunk.
+                if trace_record {
+                    common::log_info!(
+                        "[FT] published source=record table={qualified} index={} base={} rows={} chunk_id={} id={}",
+                        index_name,
+                        record.base_name,
+                        record.row_count,
+                        record.chunk_id,
+                        index_id
+                    );
+                }
+            }
+        }
+        wrote
+    }
+
+    pub(crate) async fn flush_published_text_chunks(&self, wrote: usize) {
+        // A no-WAL catalog flush clears the checkpoint rollback journal.
+        if !self.storage.wal_enabled {
+            return;
+        }
+        // Batch persistence experiment: when a publish happened, flush the
+        // catalog store at most once per window. Those records are WAL-less,
+        // so this is what makes them durable at all.
+        if wrote > 0 {
+            if let Some(window_ms) = std::env::var("INF_FT_FLUSH_WINDOW_MS")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|w| *w > 0)
+            {
+                let now = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as u64)
+                    .unwrap_or(0);
+                let last = LAST_FT_FLUSH_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if now.saturating_sub(last) >= window_ms
+                    && LAST_FT_FLUSH_MS
+                        .compare_exchange(
+                            last,
+                            now,
+                            std::sync::atomic::Ordering::Relaxed,
+                            std::sync::atomic::Ordering::Relaxed,
+                        )
+                        .is_ok()
+                {
+                    // Catalog-store flush only: this keeps the chunk records
+                    // durable without touching the transaction layer's
+                    // `synced` watermark, which the background WAL checkpoint
+                    // reads to decide what it may declare recovered.
+                    let store = self.storage.catalog.store().clone();
+                    match crate::scheduler::scheduler()
+                        .spawn_blocking(move || store.flush())
+                        .await
+                    {
+                        Ok(()) => common::log_info!(
+                            "[FT] flush window_ms={window_ms} ok=true written={wrote}"
+                        ),
+                        Err(err) => {
+                            // Release this reservation only if a later flush
+                            // has not already claimed the throttle window.
+                            let _ = LAST_FT_FLUSH_MS.compare_exchange(
+                                now,
+                                last,
+                                std::sync::atomic::Ordering::Relaxed,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            common::log_error!(
+                                "[FT] flush window_ms={window_ms} ok=false written={wrote}: {err}"
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 
