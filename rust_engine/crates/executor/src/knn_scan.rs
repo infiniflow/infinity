@@ -90,6 +90,7 @@ use std::collections::{HashMap, HashSet};
 
 use expression::Value;
 
+use crate::engine::pg_compat::materialization;
 use crate::Engine;
 
 /// The candidate phase of a KNN scan: probe the IVF/HNSW indexes and return
@@ -151,10 +152,10 @@ pub(crate) struct KnnProbe {
 impl KnnProbe {
     /// Candidates and uncovered rows in one set: every row the exact rescoring
     /// has to look at.
-    pub(crate) fn rows(&self) -> HashSet<usize> {
-        let mut out = self.candidates.clone();
-        out.extend(self.uncovered.iter().copied());
-        out
+    pub(crate) fn into_rows(mut self) -> crate::Result<HashSet<usize>> {
+        materialization::reserve_elements::<usize>(self.uncovered.len())?;
+        self.candidates.extend(self.uncovered);
+        Ok(self.candidates)
     }
 }
 
@@ -242,22 +243,33 @@ impl Engine {
     /// The ids come from the block versions - the same walk `count(*)` does -
     /// and never from a decode, so a partly covered index costs a version pass
     /// where it used to cost the whole table.
-    fn uncovered_rows(&self, q: &KnnCandidateScan<'_>, covered: &HashSet<usize>) -> Vec<usize> {
+    fn uncovered_rows(
+        &self,
+        q: &KnnCandidateScan<'_>,
+        covered: &HashSet<usize>,
+    ) -> Option<Vec<usize>> {
         let allowed = |seq: usize| q.allowed.is_none_or(|mask| mask.contains(seq as u64));
+        let mut out = Vec::new();
+        let mut push = |seq: usize| -> Option<()> {
+            if !covered.contains(&seq) && allowed(seq) {
+                materialization::reserve_elements::<usize>(1).ok()?;
+                out.push(seq);
+            }
+            Some(())
+        };
         if let Some(live) = q.live_rows {
-            return live
-                .iter()
-                .copied()
-                .filter(|seq| !covered.contains(seq) && allowed(*seq))
-                .collect();
+            for &seq in live {
+                push(seq)?;
+            }
+        } else {
+            let live = self.live_row_ids(q.table);
+            materialization::check_active().ok()?;
+            for seq in live {
+                push(seq)?;
+            }
+            out.sort_unstable();
         }
-        let mut out: Vec<usize> = self
-            .live_row_ids(q.table)
-            .into_iter()
-            .filter(|seq| !covered.contains(seq) && allowed(*seq))
-            .collect();
-        out.sort_unstable();
-        out
+        Some(out)
     }
 
     /// The candidate budget for one probe: `topn * 4` (at least 64), widened by
@@ -381,6 +393,8 @@ impl Engine {
                 }
                 _ => (width, budget),
             };
+            materialization::reserve_elements::<(u64, f32)>(budget.saturating_mul(2)).ok()?;
+            materialization::reserve_elements::<usize>(budget.saturating_mul(3)).ok()?;
             let hits = match q.allowed {
                 Some(allowed) => {
                     index
@@ -435,6 +449,7 @@ impl Engine {
             // exact scan: a scan of the pending rows (`max_partition_size × 64`
             // at most), never of the table.
             if all_covered(q, members) {
+                materialization::reserve_elements::<usize>(mem_len.saturating_mul(2)).ok()?;
                 let pending: Vec<usize> = match &tail {
                     Some(tail) => tail
                         .row_ids()
@@ -450,23 +465,41 @@ impl Engine {
             // rows it holds, and the rest are scored by the exact scan. The tail
             // is covered only for the rows its descent answered; the rest fall
             // into `uncovered` on their own.
+            materialization::reserve_elements::<usize>(members.saturating_mul(2)).ok()?;
             let mut covered: HashSet<usize> =
                 index.row_ids().into_iter().map(|id| id as usize).collect();
             covered.extend(tail_answered);
-            let uncovered = self.uncovered_rows(q, &covered);
+            let uncovered = self.uncovered_rows(q, &covered)?;
             return answered(candidates, uncovered);
         }
-        let mut ivf = {
+        let snapshot_ivf = || {
             let tables = self.tables.lock().unwrap();
-            tables.get(&tkey).and_then(|e| {
-                (e.ivf.contains_key(&index_id) || e.ivf_mem.contains_key(&index_id)).then(|| {
-                    (
-                        e.ivf.get(&index_id).cloned().unwrap_or_default(),
-                        e.ivf_mem.get(&index_id).cloned().unwrap_or_default(),
-                    )
-                })
-            })
+            let entry = tables.get(&tkey)?;
+            let segments = entry
+                .ivf
+                .get(&index_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            let mem = entry
+                .ivf_mem
+                .get(&index_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            if segments.is_empty() && mem.is_empty() {
+                return None;
+            }
+            materialization::reserve_elements::<std::sync::Arc<index::ivf::IvfSegment>>(
+                segments.len(),
+            )
+            .ok()?;
+            materialization::reserve_elements::<u64>(mem.len()).ok()?;
+            // The tail only provides candidate identities. Exact rescoring
+            // reads their vectors by id after the probe.
+            let mem: Vec<u64> = mem.iter().map(|(seq, _)| *seq).collect();
+            Some((segments.to_vec(), mem))
         };
+        let mut ivf = snapshot_ivf();
+        materialization::check_active().ok()?;
         if ivf.as_ref().is_none_or(|(segs, _)| segs.is_empty()) {
             let has_loaded_hnsw = {
                 let tables = self.tables.lock().unwrap();
@@ -481,19 +514,18 @@ impl Engine {
                         if im.index_type.eq_ignore_ascii_case("IVF")
                             || im.index_type.eq_ignore_ascii_case("HNSW")
                         {
-                            self.reload_vector_index_for(&im);
-                            if im.index_type.eq_ignore_ascii_case("IVF") {
-                                let tables = self.tables.lock().unwrap();
-                                ivf = tables.get(&tkey).and_then(|e| {
-                                    (e.ivf.contains_key(&index_id)
-                                        || e.ivf_mem.contains_key(&index_id))
-                                    .then(|| {
-                                        (
-                                            e.ivf.get(&index_id).cloned().unwrap_or_default(),
-                                            e.ivf_mem.get(&index_id).cloned().unwrap_or_default(),
-                                        )
-                                    })
-                                });
+                            let reload_ivf = im.index_type.eq_ignore_ascii_case("IVF");
+                            if let Some(engine) = self.engine_handle() {
+                                crate::scheduler()
+                                    .spawn_blocking(move || engine.reload_vector_index_for(&im))
+                                    .await;
+                            } else {
+                                self.reload_vector_index_for(&im);
+                            }
+                            materialization::check_active().ok()?;
+                            if reload_ivf {
+                                ivf = snapshot_ivf();
+                                materialization::check_active().ok()?;
                             }
                         }
                     }
@@ -501,19 +533,20 @@ impl Engine {
             }
         }
         if let Some((segments, mem)) = ivf {
-            if segments.is_empty() && mem.is_empty() {
-                return None;
-            }
             let nprobe = q.options.nprobe.unwrap_or(1);
             let budget = self.candidate_budget(q);
+            materialization::reserve_elements::<usize>(mem.len().saturating_mul(2)).ok()?;
             let mut covered: std::collections::HashSet<usize> = Default::default();
             let mut candidates: std::collections::HashSet<usize> = Default::default();
             // The memory segment: q.rows written since the last mirror dump.
-            for (seq, _) in &mem {
-                covered.insert(*seq as usize);
-                candidates.insert(*seq as usize);
+            for seq in mem {
+                covered.insert(seq as usize);
+                candidates.insert(seq as usize);
             }
             for seg in &segments {
+                let rows = seg.row_count();
+                materialization::reserve_elements::<(usize, u32, f32)>(rows).ok()?;
+                materialization::reserve_elements::<usize>(budget.min(rows)).ok()?;
                 for offset in seg.offsets() {
                     covered.insert(offset as usize);
                 }
@@ -531,7 +564,7 @@ impl Engine {
             if covers_set(q, &covered) {
                 return answered(candidates, Vec::new());
             }
-            let uncovered = self.uncovered_rows(q, &covered);
+            let uncovered = self.uncovered_rows(q, &covered)?;
             return answered(candidates, uncovered);
         }
         // Sealed segments. `CREATE INDEX` builds the graph into the memory
@@ -629,6 +662,13 @@ impl Engine {
             }
             labelled = seg.labels.len();
             let seg_k = k.min(seg.labels.len().max(1));
+            materialization::reserve(
+                seg.index
+                    .index()
+                    .search_workspace_bytes(seg_k, q.options.ef),
+            )
+            .ok()?;
+            materialization::reserve_elements::<(usize, f64, f64)>(seg_k.saturating_mul(2)).ok()?;
             let raw: Vec<(usize, f32)> = match q.allowed {
                 Some(allowed) => {
                     seg.index
@@ -662,11 +702,13 @@ impl Engine {
                     .collect();
                 return answered_scored(candidates, Vec::new(), Some(scored));
             }
+            materialization::reserve_elements::<usize>(labelled).ok()?;
             let mut covered: HashSet<usize> = HashSet::with_capacity(labelled);
             covered.extend(seg.labels.iter().map(|label| *label as usize));
-            let uncovered = self.uncovered_rows(q, &covered);
+            let uncovered = self.uncovered_rows(q, &covered)?;
             return answered(candidates, uncovered);
         }
+        materialization::reserve_elements::<(usize, f64, f64)>(k.saturating_mul(2)).ok()?;
         let mut merge = index::merge_knn::MergeKnn::new(1, k, index::merge_knn::Compare::Max, None);
         merge.begin();
         for seg in &segments {
@@ -675,6 +717,13 @@ impl Engine {
             }
             labelled += seg.labels.len();
             let seg_k = k.min(seg.labels.len().max(1));
+            materialization::reserve(
+                seg.index
+                    .index()
+                    .search_workspace_bytes(seg_k, q.options.ef),
+            )
+            .ok()?;
+            materialization::reserve_elements::<(usize, f32)>(seg_k.saturating_mul(2)).ok()?;
             // The filter is pushed into the traversal (`hnsw_alg.cppm:133-148`):
             // a vertex the mask rejects is still walked through and only kept
             // out of the result heap, so the graph stays connected.
@@ -710,6 +759,8 @@ impl Engine {
                 // the hits made every indexed query declare itself incomplete and
                 // fall back to the exact scan.
                 labelled += mem.rows().len();
+                materialization::reserve(idx.search_workspace_bytes(k, q.options.ef)).ok()?;
+                materialization::reserve_elements::<(usize, f32)>(k.min(mem.rows().len())).ok()?;
                 let hits = match q.allowed {
                     Some(allowed) => {
                         mem.search_filtered_with_ef(q.query, k, q.options.ef, &|row| {
@@ -737,6 +788,7 @@ impl Engine {
         // the labels themselves: a delete leaves its row in the graph (the
         // segments stay append-only until compaction), which makes `labelled`
         // exceed the live count for a graph that still covers every live row.
+        materialization::reserve_elements::<usize>(labelled).ok()?;
         let mut covered: HashSet<usize> = HashSet::with_capacity(labelled);
         for seg in &segments {
             covered.extend(seg.labels.iter().map(|label| *label as usize));
@@ -746,7 +798,7 @@ impl Engine {
                 covered.extend(mem.rows().iter().map(|row| *row as usize));
             }
         }
-        let uncovered = self.uncovered_rows(q, &covered);
+        let uncovered = self.uncovered_rows(q, &covered)?;
         answered(candidates, uncovered)
     }
 }
@@ -813,6 +865,7 @@ impl PhysicalKnnScan<'_> {
         mv_scores: &HashMap<usize, f64>,
     ) -> crate::Result<KnnScanOperatorState> {
         let mut scored: Vec<(usize, f64, f64)> = Vec::new();
+        materialization::reserve_elements::<(usize, f64, f64)>(self.rows.len())?;
         for (seq, row) in self.rows {
             // The WHERE/filter predicates prune candidates before ranking.
             if !keep(row) {
@@ -1134,6 +1187,23 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn topn_reserves_before_retaining_a_score() {
+        let memory = std::sync::Arc::new(std::sync::Mutex::new(
+            materialization::Materialization::new(2 * size_of::<(usize, f64, f64)>()),
+        ));
+        materialization::scope(memory, async {
+            let mut top = scan("l2", None).topn_collector();
+            top.push((1, 1.0, 0.0)).unwrap();
+            assert!(matches!(
+                top.push((2, 0.5, 1.0)),
+                Err(crate::Error::ResourceLimit(_))
+            ));
+            assert_eq!(top.into_rows(), vec![(1, 1.0, 0.0)]);
+        })
+        .await;
+    }
+
     /// C++ `PhysicalKnnScan::Execute` finish: similarity metrics rank
     /// descending, distance metrics ascending; equal scores keep the lower
     /// row id; `threshold` and `topn` apply after ordering.
@@ -1194,7 +1264,7 @@ mod tests {
             let mut got = {
                 let mut top = scan.topn_collector();
                 for row in scored.iter().copied() {
-                    top.push(row);
+                    top.push(row).unwrap();
                 }
                 top.into_rows()
             };
@@ -1302,22 +1372,24 @@ impl TopN {
     }
 
     /// Offers one scored row. Cheap when the set is full and the row loses.
-    pub(crate) fn push(&mut self, row: (usize, f64, f64)) {
+    pub(crate) fn push(&mut self, row: (usize, f64, f64)) -> crate::Result<()> {
         if self.threshold.is_some() && !self.passes_threshold(&row) {
-            return;
+            return Ok(());
         }
         if !self.admits(&row) {
-            return;
+            return Ok(());
         }
         if self.rows.len() < self.topn {
+            materialization::reserve_elements::<(usize, f64, f64)>(1)?;
             self.rows.push(row);
             if self.rows.len() == self.topn {
                 self.refresh();
             }
-            return;
+            return Ok(());
         }
         self.rows[self.worst] = row;
         self.refresh();
+        Ok(())
     }
 
     fn passes_threshold(&self, row: &(usize, f64, f64)) -> bool {

@@ -13,6 +13,18 @@
 // limitations under the License.
 
 use super::*;
+use crate::engine::pg_compat::materialization;
+
+fn reserve_display_row(columns: usize, text: usize) -> Result<()> {
+    // The values and the columnar result both need room for the text.
+    // Each fixed-width field also has room for a formatted integer or label.
+    materialization::reserve(
+        size_of::<Vec<Value>>()
+            .saturating_add(columns.saturating_mul(size_of::<Value>() + 32))
+            .saturating_add(text)
+            .saturating_mul(2),
+    )
+}
 
 impl Engine {
     /// The upper bound a checkpoint writes at: the last commit whose bottom half
@@ -1626,22 +1638,31 @@ impl Engine {
 
     /// `SHOW DATABASES`: `<database, dir, comment>`, as
     /// `PhysicalShow::ExecuteShowDatabases` (`physical_show_databases_impl.cpp`).
-    pub(crate) fn show_databases(&self) -> Result<QueryResult> {
-        let names = self.storage.catalog.list_databases()?;
-        let rows = names
-            .iter()
-            .map(|name| {
-                // `DatabaseInfo::db_entry_dir_` is the directory's name under
-                // the data root, not its path, and it carries the database's
-                // own id: `default_db` is created at startup, so it is `db_1`
-                // even though `db1` sorts before it.
-                vec![
-                    name.clone(),
-                    format!("db_{}", self.database_id(name)),
-                    String::new(),
-                ]
-            })
-            .collect();
+    pub(crate) async fn show_databases(&self) -> Result<QueryResult> {
+        let databases = if let Some(mut databases) = self
+            .read_bounded_display_catalog(catalog::layout::read_databases)
+            .await?
+        {
+            if databases.iter().all(|(_, name)| name != "default_db") {
+                databases.push((1, "default_db".into()));
+            }
+            databases.sort_unstable_by(|a, b| a.1.cmp(&b.1));
+            databases
+        } else {
+            self.storage
+                .catalog
+                .list_databases()?
+                .into_iter()
+                .map(|name| (self.database_id(&name), name))
+                .collect()
+        };
+        let mut rows = Vec::new();
+        for (id, name) in databases {
+            reserve_display_row(3, name.len())?;
+            // The directory includes the database's own id, even when its
+            // name sorts before `default_db`.
+            rows.push(vec![name, format!("db_{id}"), String::new()]);
+        }
         Ok(QueryResult::values(
             vec![
                 "database".to_string(),
@@ -1655,33 +1676,48 @@ impl Engine {
     /// `SHOW TABLES [FROM <db>]`: the reference's eight columns
     /// (`physical_show_tables_impl.cpp`). The Rust catalog tracks neither a
     /// create timestamp nor per-table block counts, so those report `0`.
-    pub(crate) fn show_tables(&self, db: Option<&str>) -> Result<QueryResult> {
-        let db = db
-            .map(str::to_string)
-            .unwrap_or_else(|| self.current_db.lock().unwrap().clone());
-        let mut rows: Vec<Vec<String>> = self
-            .storage
-            .catalog
-            .list_tables()?
-            .into_iter()
-            .filter(|t| t.name.starts_with(&format!("{db}.")))
-            .map(|t| {
-                vec![
-                    db.clone(),
-                    t.name
-                        .split_once('.')
-                        .map(|(_, n)| n)
-                        .unwrap_or(&t.name)
-                        .to_string(),
-                    t.id.to_string(),
-                    t.columns.len().to_string(),
-                    "0".to_string(),
-                    "0".to_string(),
-                    "0".to_string(),
-                    String::new(),
-                ]
+    pub(crate) async fn show_tables(&self, db: Option<&str>) -> Result<QueryResult> {
+        let db = db.map(str::to_string).unwrap_or_else(|| {
+            if materialization::active() {
+                self.db()
+            } else {
+                self.current_db.lock().unwrap().clone()
+            }
+        });
+        let target = db.clone();
+        let tables = self
+            .read_bounded_display_catalog(move |store| {
+                catalog::layout::read_tables_of_db(store, &target)
             })
-            .collect();
+            .await?;
+        let mut rows = Vec::new();
+        let mut push = |name: &str, id: u64, column_count: usize| -> Result<()> {
+            reserve_display_row(8, db.len().saturating_add(name.len()))?;
+            rows.push(vec![
+                db.clone(),
+                name.to_string(),
+                id.to_string(),
+                column_count.to_string(),
+                "0".to_string(),
+                "0".to_string(),
+                "0".to_string(),
+                String::new(),
+            ]);
+            Ok(())
+        };
+        if let Some(tables) = tables {
+            for t in tables {
+                push(&t.table_name, t.table_id, t.columns.len())?;
+            }
+        } else {
+            let prefix = format!("{db}.");
+            for t in self.storage.catalog.list_tables()? {
+                if t.name.starts_with(&prefix) {
+                    let name = t.name.split_once('.').map_or(t.name.as_str(), |(_, n)| n);
+                    push(name, t.id, t.columns.len())?;
+                }
+            }
+        }
         rows.sort_by(|a, b| a[1].cmp(&b[1]));
         Ok(QueryResult::values(
             vec![
@@ -1696,6 +1732,73 @@ impl Engine {
             ],
             text_rows(rows),
         ))
+    }
+
+    pub(crate) async fn display_table_meta(&self, table: &str) -> Result<catalog::TableMeta> {
+        let db = self.db();
+        let (db, name) = table.split_once('.').unwrap_or((&db, table));
+        let (db, name) = (db.to_owned(), name.to_owned());
+        let meta = match self
+            .read_bounded_display_catalog(move |store| {
+                catalog::layout::read_table(store, &db, &name)
+            })
+            .await?
+        {
+            Some(layout) => layout.as_ref().map(catalog::layout::table_meta_of),
+            None => self.storage.catalog.get_table_by_name(table)?,
+        };
+        meta.ok_or_else(|| Error::NotFound(format!("table '{table}'")))
+    }
+
+    pub(crate) async fn table_column_display_rows(&self, table: &str) -> Result<Vec<Vec<Value>>> {
+        let meta = self.display_table_meta(table).await?;
+        let mut rows = Vec::new();
+        for (i, name) in meta.columns.into_iter().enumerate() {
+            let ty = meta.types.get(i).map_or("", String::as_str);
+            let default = meta.defaults.get(i).and_then(Option::as_ref);
+            let comment = meta.comments.get(i).and_then(Option::as_ref);
+            if materialization::active() {
+                let default_bytes = default.map_or(0, |text| {
+                    if is_sparse_type(ty) {
+                        // Formatting sparse float pairs can expand abbreviated numbers.
+                        text.len()
+                            .saturating_add(text.split(',').count().saturating_mul(384))
+                    } else {
+                        text.len()
+                    }
+                });
+                reserve_display_row(
+                    4,
+                    name.len()
+                        .saturating_add(ty.len())
+                        .saturating_add(default_bytes)
+                        .saturating_add(comment.map_or(0, String::len)),
+                )?;
+            }
+            rows.push(vec![
+                Value::Str(name),
+                Value::Str(describe_type(ty)),
+                Value::Str(render_column_default(default, ty)),
+                Value::Str(comment.cloned().unwrap_or_else(|| "(empty)".to_string())),
+            ]);
+        }
+        Ok(rows)
+    }
+
+    async fn read_bounded_display_catalog<T: Send + 'static>(
+        &self,
+        read: impl FnOnce(&dyn storage::MetaStore) -> Result<T> + Send + 'static,
+    ) -> Result<Option<T>> {
+        if !materialization::active() {
+            return Ok(None);
+        }
+        let bytes = materialization::CATALOG_BYTES;
+        materialization::reserve(bytes)?;
+        let store = Arc::clone(self.storage.catalog.store());
+        crate::scheduler()
+            .spawn_blocking(move || read(store.read_snapshot(bytes)?.as_ref()))
+            .await
+            .map(Some)
     }
 
     /// Rotates and prunes the WAL without touching the KV store. Called by the

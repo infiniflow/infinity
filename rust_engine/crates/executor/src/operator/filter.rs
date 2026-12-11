@@ -127,7 +127,8 @@ mod tests {
                 vec![Value::Int(2), Value::Int(12)],
                 vec![Value::Int(3), Value::Int(13)],
             ],
-        );
+        )
+        .unwrap();
         let (rows, empty) = run(blocks, false);
         assert_eq!(
             rows,
@@ -141,7 +142,7 @@ mod tests {
 
     #[test]
     fn keeps_the_column_count_of_a_fully_filtered_chunk() {
-        let blocks = DataChunk::from_rows(2, vec![vec![Value::Int(0), Value::Int(10)]]);
+        let blocks = DataChunk::from_rows(2, vec![vec![Value::Int(0), Value::Int(10)]]).unwrap();
         let (rows, _) = run(blocks, false);
         assert!(rows.is_empty());
     }

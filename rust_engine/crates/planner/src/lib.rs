@@ -23,6 +23,7 @@ pub mod column;
 pub mod column_binding;
 pub mod index_scan;
 pub mod optimizer;
+pub mod postgres;
 pub use optimizer as optimize;
 pub mod cached_node;
 pub mod subquery;

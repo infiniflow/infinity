@@ -164,7 +164,8 @@ mod tests {
                 vec![Value::Int(1), Value::Int(10)],
                 vec![Value::Int(2), Value::Int(20)],
             ],
-        );
+        )
+        .unwrap();
         let projection = Projection::new(
             vec![Expr::Binary(
                 Box::new(expr_column(0)),
@@ -187,7 +188,7 @@ mod tests {
 
     #[test]
     fn the_identity_projection_hands_the_chunk_on() {
-        let blocks = DataChunk::from_rows(2, vec![vec![Value::Int(1), Value::Int(2)]]);
+        let blocks = DataChunk::from_rows(2, vec![vec![Value::Int(1), Value::Int(2)]]).unwrap();
         let projection = Projection::new(
             vec![expr_column(0), expr_column(1)],
             vec!["a".into(), "b".into()],

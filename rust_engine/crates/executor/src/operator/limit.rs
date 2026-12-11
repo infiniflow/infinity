@@ -170,7 +170,7 @@ impl PhysicalOperator for Limit {
                 }
                 let append_count = (block.row_count() - offset).min(limit);
                 let mut chunk = DataChunk::with_capacity(block.column_count(), block.capacity());
-                chunk.append_with(block, offset, append_count);
+                chunk.append_with(block, offset, append_count)?;
                 chunk.finalize();
                 output.push(chunk);
                 offset = 0;

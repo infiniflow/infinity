@@ -285,6 +285,34 @@ impl SmveIndex {
         Ok(())
     }
 
+    /// Workspace for the query projection, BMP probe, and scored ids.
+    pub fn search_workspace_bytes(
+        &self,
+        query_tokens: usize,
+        top_k: usize,
+        overfetch: usize,
+    ) -> usize {
+        let width = self.width as usize;
+        let candidates = top_k.saturating_mul(overfetch.max(1));
+        let transform = query_tokens
+            .saturating_mul((self.embedding_dim as usize).saturating_add(width))
+            .saturating_mul(2 * size_of::<f32>())
+            .saturating_add(width.saturating_mul(8 * size_of::<(f32, u32)>()));
+        transform
+            .saturating_add(self.labels.len())
+            .saturating_add(crate::sparse::search_workspace_bytes(
+                width,
+                candidates,
+                self.labels.len(),
+                crate::sparse::BMP_BLOCK_SIZE,
+            ))
+            .saturating_add(
+                candidates
+                    .min(self.labels.len())
+                    .saturating_mul(4 * size_of::<(f32, u32)>()),
+            )
+    }
+
     /// C++: `SMVEIndexInMem::Search`.
     ///
     /// The query transform is sum-pooled; BMP returns `top_k * overfetch`

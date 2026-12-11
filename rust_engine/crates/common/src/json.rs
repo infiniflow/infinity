@@ -121,22 +121,67 @@ fn escape(s: &str) -> String {
 
 /// Parses a JSON document, returning `None` on malformed input.
 pub fn parse(text: &str) -> Option<Json> {
+    parse_document(text, usize::MAX, |_| Ok(())).expect("unmetered JSON accepts all allocations")
+}
+
+/// Parses JSON with admission before growing the parser's owned buffers.
+/// Malformed documents return `Ok(None)`, and reservation failures propagate
+/// separately so a caller can report quota exhaustion.
+pub fn parse_bounded(
+    text: &str,
+    reserve: impl FnMut(usize) -> crate::Result<()>,
+) -> crate::Result<Option<Json>> {
+    // The parser recurses through containers. Bounded callers also limit
+    // nesting so even a small document has bounded parser stack usage.
+    parse_document(text, 128, reserve)
+}
+
+fn parse_document<R: FnMut(usize) -> crate::Result<()>>(
+    text: &str,
+    depth_limit: usize,
+    mut reserve: R,
+) -> crate::Result<Option<Json>> {
+    reserve(text.len().saturating_mul(2 * size_of::<char>()))?;
     let mut p = Parser {
         chars: text.chars().collect(),
         pos: 0,
+        depth_limit,
+        reserve,
+        error: None,
     };
     p.skip_ws();
-    let v = p.value()?;
+    let parsed = p.value(0);
     p.skip_ws();
-    Some(v)
+    match p.error {
+        Some(error) => Err(error),
+        None => Ok(parsed),
+    }
 }
 
-struct Parser {
+struct Parser<R> {
     chars: Vec<char>,
     pos: usize,
+    depth_limit: usize,
+    reserve: R,
+    error: Option<crate::Error>,
 }
 
-impl Parser {
+impl<R: FnMut(usize) -> crate::Result<()>> Parser<R> {
+    fn reserve(&mut self, bytes: usize) -> Option<()> {
+        if let Err(error) = (self.reserve)(bytes) {
+            self.error = Some(error);
+            return None;
+        }
+        Some(())
+    }
+
+    fn reserve_slot<T>(&mut self, items: &Vec<T>) -> Option<()> {
+        if items.len() == items.capacity() {
+            self.reserve(items.capacity().max(4).saturating_mul(2 * size_of::<T>()))?;
+        }
+        Some(())
+    }
+
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
@@ -152,18 +197,24 @@ impl Parser {
             self.pos += 1;
         }
     }
-    fn value(&mut self) -> Option<Json> {
+    fn value(&mut self, depth: usize) -> Option<Json> {
         self.skip_ws();
         match self.peek()? {
-            '{' => self.object(),
-            '[' => self.array(),
+            '{' | '[' if depth >= self.depth_limit => {
+                self.error = Some(crate::Error::ResourceLimit(
+                    "JSON nesting limit exceeded".into(),
+                ));
+                None
+            }
+            '{' => self.object(depth + 1),
+            '[' => self.array(depth + 1),
             '"' => self.string().map(Json::Str),
             't' | 'f' => self.boolean(),
             'n' => self.null(),
             _ => self.number(),
         }
     }
-    fn object(&mut self) -> Option<Json> {
+    fn object(&mut self, depth: usize) -> Option<Json> {
         self.bump(); // {
         let mut entries = Vec::new();
         self.skip_ws();
@@ -178,7 +229,8 @@ impl Parser {
             if self.bump() != Some(':') {
                 return None;
             }
-            let val = self.value()?;
+            let val = self.value(depth)?;
+            self.reserve_slot(&entries)?;
             entries.push((key, val));
             self.skip_ws();
             match self.bump() {
@@ -189,7 +241,7 @@ impl Parser {
         }
         Some(Json::Obj(entries))
     }
-    fn array(&mut self) -> Option<Json> {
+    fn array(&mut self, depth: usize) -> Option<Json> {
         self.bump(); // [
         let mut items = Vec::new();
         self.skip_ws();
@@ -198,7 +250,9 @@ impl Parser {
             return Some(Json::Arr(items));
         }
         loop {
-            items.push(self.value()?);
+            let value = self.value(depth)?;
+            self.reserve_slot(&items)?;
+            items.push(value);
             self.skip_ws();
             match self.bump() {
                 Some(',') => continue,
@@ -214,30 +268,32 @@ impl Parser {
         }
         let mut s = String::new();
         loop {
-            let c = self.bump()?;
-            match c {
+            let c = match self.bump()? {
                 '"' => break,
                 '\\' => match self.bump()? {
-                    '"' => s.push('"'),
-                    '\\' => s.push('\\'),
-                    '/' => s.push('/'),
-                    'n' => s.push('\n'),
-                    't' => s.push('\t'),
-                    'r' => s.push('\r'),
-                    'b' => s.push('\u{8}'),
-                    'f' => s.push('\u{c}'),
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    'b' => '\u{8}',
+                    'f' => '\u{c}',
                     'u' => {
+                        self.reserve(16)?;
                         let hex: String = (0..4).filter_map(|_| self.bump()).collect();
-                        if let Ok(cp) = u32::from_str_radix(&hex, 16) {
-                            if let Some(ch) = char::from_u32(cp) {
-                                s.push(ch);
-                            }
-                        }
+                        let Some(ch) = u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                        else {
+                            continue;
+                        };
+                        ch
                     }
-                    other => s.push(other),
+                    other => other,
                 },
-                other => s.push(other),
+                other => other,
+            };
+            let required = s.len().saturating_add(c.len_utf8());
+            if required > s.capacity() {
+                self.reserve(required.max(s.capacity().saturating_mul(2)).max(8))?;
             }
+            s.push(c);
         }
         Some(s)
     }
@@ -266,6 +322,7 @@ impl Parser {
         {
             self.pos += 1;
         }
+        self.reserve((self.pos - start).saturating_mul(2))?;
         let text: String = self.chars[start..self.pos].iter().collect();
         if text.is_empty() {
             return None;

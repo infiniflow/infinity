@@ -39,7 +39,9 @@ use expression::json::Json;
 use storage::block_index::BlockIndex;
 use storage::wal::ddl_def::{ColumnDef, ConstantExpr, TableDef};
 use storage::wal_entry::WalCmd;
+use tokio::io::AsyncReadExt;
 
+use crate::engine::pg_compat::materialization;
 use crate::Engine;
 
 /// `SnapshotScope` (`src/parser/statement/command_statement.h:235`).
@@ -66,6 +68,32 @@ pub struct SnapshotBrief {
 }
 
 impl SnapshotBrief {
+    fn new(
+        name: String,
+        scope: &str,
+        commit_ts: u64,
+        metadata: Option<std::fs::Metadata>,
+        size: u64,
+    ) -> Self {
+        let create_time = metadata
+            .and_then(|m| m.created().or(m.modified()).ok())
+            .map(|time| {
+                let secs = time
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs() as i64)
+                    .unwrap_or(0);
+                format_time(secs)
+            })
+            .unwrap_or_default();
+        Self {
+            name,
+            scope: scope.to_string(),
+            create_time,
+            commit_ts,
+            size,
+        }
+    }
+
     /// C++ `Utility::FormatByteSize` (`src/common/utility/utility_impl.cpp:40`).
     pub fn format_size(bytes: u64) -> String {
         const SUFFIXES: [&str; 9] = ["B", "KB", "MB", "GB", "TB", "PB", "EB", "ZB", "YB"];
@@ -163,7 +191,7 @@ impl Engine {
             let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
-            if name.starts_with("deleted_") || name.starts_with("tmp_") {
+            if !is_snapshot_name(name) {
                 continue;
             }
             let json_path = path.join(format!("{name}.json"));
@@ -176,33 +204,78 @@ impl Engine {
             let Some(json) = expression::json::parse(&text) else {
                 continue;
             };
-            let scope = match json_int_of(&json, "snapshot_scope") {
-                SCOPE_DATABASE => "Database",
-                SCOPE_SYSTEM => "System",
-                _ => "Table",
-            };
-            let created = entry
-                .metadata()
-                .ok()
-                .and_then(|m| m.created().or(m.modified()).ok())
-                .map(|t| {
-                    let secs = t
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .map(|d| d.as_secs() as i64)
-                        .unwrap_or(0);
-                    format_time(secs)
-                })
-                .unwrap_or_default();
-            out.push(SnapshotBrief {
-                name: name.to_string(),
-                scope: scope.to_string(),
-                create_time: created,
-                commit_ts: snapshot_commit_ts(&json),
-                size: dir_size(&path),
-            });
+            out.push(SnapshotBrief::new(
+                name.to_string(),
+                snapshot_scope(&json),
+                snapshot_commit_ts(&json),
+                entry.metadata().ok(),
+                dir_size(&path),
+            ));
         }
         out.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(out)
+    }
+
+    /// Reads snapshot metadata for a SQL request on the engine runtime.
+    /// A named request opens only the matching manifest.
+    pub(crate) async fn show_snapshot_briefs(
+        &self,
+        name: Option<&str>,
+    ) -> Result<Vec<SnapshotBrief>> {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.snapshot_dir).await else {
+            return Ok(Vec::new());
+        };
+        let mut briefs = Vec::new();
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            materialization::check_active()?;
+            let file_name = entry.file_name();
+            let Some(file_name) = file_name.to_str() else {
+                continue;
+            };
+            if !is_snapshot_name(file_name) || name.is_some_and(|wanted| wanted != file_name) {
+                continue;
+            }
+            let path = entry.path();
+            if !tokio::fs::metadata(&path)
+                .await
+                .is_ok_and(|metadata| metadata.is_dir())
+            {
+                continue;
+            }
+            let manifest = path.join(format!("{file_name}.json"));
+            let Some(text) = read_snapshot_manifest(&manifest).await? else {
+                continue;
+            };
+            // The read above is async. Only the CPU work of parsing the
+            // admitted manifest runs on the blocking pool.
+            let summary = crate::scheduler()
+                .spawn_blocking(move || {
+                    let json = if materialization::active() {
+                        common::json::parse_bounded(&text, materialization::reserve)?
+                    } else {
+                        expression::json::parse(&text)
+                    };
+                    Ok::<_, Error>(
+                        json.map(|json| (snapshot_scope(&json), snapshot_commit_ts(&json))),
+                    )
+                })
+                .await?;
+            let Some((scope, commit_ts)) = summary else {
+                continue;
+            };
+            let size = snapshot_dir_size(path).await?;
+            materialization::reserve_elements::<SnapshotBrief>(1)?;
+            materialization::reserve_elements::<u8>(file_name.len().saturating_add(32))?;
+            briefs.push(SnapshotBrief::new(
+                file_name.to_owned(),
+                scope,
+                commit_ts,
+                entry.metadata().await.ok(),
+                size,
+            ));
+        }
+        briefs.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(briefs)
     }
 
     /// The next table id a database would hand out
@@ -1611,6 +1684,43 @@ fn snapshot_commit_ts(json: &Json) -> u64 {
     json_int_of(json, "max_commit_ts").max(0) as u64
 }
 
+fn snapshot_scope(json: &Json) -> &'static str {
+    match json_int_of(json, "snapshot_scope") {
+        SCOPE_DATABASE => "Database",
+        SCOPE_SYSTEM => "System",
+        _ => "Table",
+    }
+}
+
+fn is_snapshot_name(name: &str) -> bool {
+    !name.starts_with("deleted_") && !name.starts_with("tmp_")
+}
+
+async fn read_snapshot_manifest(path: &Path) -> Result<Option<String>> {
+    if !materialization::active() {
+        return Ok(tokio::fs::read_to_string(path).await.ok());
+    }
+    let Ok(file) = tokio::fs::File::open(path).await else {
+        return Ok(None);
+    };
+    let Ok(metadata) = file.metadata().await else {
+        return Ok(None);
+    };
+    if !metadata.is_file() {
+        return Ok(None);
+    }
+    let limit = metadata.len().saturating_add(1);
+    let capacity = usize::try_from(limit).map_err(|_| materialization::limit_error())?;
+    materialization::reserve_elements::<u8>(capacity)?;
+    let mut text = String::with_capacity(capacity);
+    let Ok(read) = file.take(limit).read_to_string(&mut text).await else {
+        return Ok(None);
+    };
+    // A concurrent change must not make a bounded read grow beyond what was
+    // admitted. Publication will make a complete manifest visible next time.
+    Ok((read < capacity).then_some(text))
+}
+
 /// `%Y-%m-%d %H:%M:%S` in local time (C++ `std::strftime` with
 /// `std::localtime`).
 fn format_time(secs: i64) -> String {
@@ -1651,4 +1761,33 @@ fn dir_size(dir: &Path) -> u64 {
         }
     }
     total
+}
+
+async fn snapshot_dir_size(root: PathBuf) -> Result<u64> {
+    let mut dirs = vec![root];
+    let mut size = 0u64;
+    while let Some(dir) = dirs.pop() {
+        let Ok(mut entries) = tokio::fs::read_dir(&dir).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            materialization::check_active()?;
+            let Ok(metadata) = entry.metadata().await else {
+                continue;
+            };
+            if metadata.is_dir() {
+                materialization::reserve_elements::<PathBuf>(1)?;
+                materialization::reserve_elements::<u8>(
+                    dir.as_os_str()
+                        .len()
+                        .saturating_add(entry.file_name().len())
+                        .saturating_add(1),
+                )?;
+                dirs.push(entry.path());
+            } else {
+                size = size.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(size)
 }

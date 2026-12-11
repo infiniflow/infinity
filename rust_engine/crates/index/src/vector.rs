@@ -2489,6 +2489,20 @@ impl HnswIndex {
         self.ef_search
     }
 
+    /// Bounds traversal storage before a request enters the graph. A filter
+    /// can admit fewer than `ef` results while leaving every visited vertex
+    /// eligible for the frontier, so the frontier bound uses the node count.
+    pub fn search_workspace_bytes(&self, k: usize, ef: Option<usize>) -> usize {
+        let nodes = self.len().max(4);
+        let results = ef.unwrap_or(self.ef_search).max(k).max(4).min(nodes);
+        let traversal = nodes.saturating_mul(size_of::<(u16, Cand, usize)>());
+        let scored = results.saturating_mul(size_of::<(Cand, (f32, usize), (usize, f32))>());
+        traversal
+            .saturating_add(scored)
+            .saturating_add(self.dims().saturating_mul(size_of::<[f32; 4]>()))
+            .saturating_mul(2)
+    }
+
     /// C++ `KnnSearchSorted` with a non-zero `ef_`: the bottom layer returns
     /// up to `ef` candidates and the reference does **not** truncate them to
     /// `k` (`hnsw_alg.cppm:448-456`, which returns every `result_n`). The

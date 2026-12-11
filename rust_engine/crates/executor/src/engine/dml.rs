@@ -900,7 +900,6 @@ impl Engine {
         // before these rows join it.
         let gate = self.batch_gate(table);
         let phase = std::time::Instant::now();
-        self.note_index_insert(table, rows.len());
         // one transaction -> one WAL record + one KV batch (batched durability)
         let mut t = self.txn.begin();
         // `NewTxn::Append` / `NewTxn::Import`: the conflict matrix compares the
@@ -986,6 +985,7 @@ impl Engine {
                 Ok(())
             })
             .await?;
+        self.note_index_insert(table, rows.len());
         let committed = phase.elapsed();
         let bottom_started = std::time::Instant::now();
         let range = *allocated.lock().unwrap();
@@ -1224,7 +1224,6 @@ impl Engine {
         // cached `SELECT` results too.
         self.result_cache.lock().unwrap().clear();
         self.plan_cache.clear();
-        self.note_live_rows(table, -(deletes.len() as isize));
         // The block mirror keeps its snapshot: deleted row ids are hidden by
         // the tombstones written here, and rows an UPDATE re-inserted arrive
         // with fresh ids that the journal serves. The mirror still has to mark
@@ -1241,6 +1240,7 @@ impl Engine {
             rows: deletes.iter().map(|seq| *seq as u64).collect(),
         });
         let ts = self.txn.commit_deferred(txn).await?;
+        self.note_live_rows(table, -(deletes.len() as isize));
         let _visible = BottomGuard::new(&self.txn, ts);
         // `CommitBottomDelete` on the table's worker: the block's `version`
         // records the delete ts. A `DELETE` stages no append - passing a count
@@ -1318,7 +1318,6 @@ impl Engine {
     {
         self.result_cache.lock().unwrap().clear();
         self.plan_cache.clear();
-        self.note_live_rows(table, -(deletes.len() as isize));
         let mut txn = txn;
         for seq in deletes {
             txn.delete_deferred(wal_delete_key(table, *seq));
@@ -1353,6 +1352,7 @@ impl Engine {
                 prepare(txn, range)
             })
             .await?;
+        self.note_live_rows(table, -(deletes.len() as isize));
         let range = *allocated.lock().unwrap();
         let visible = BottomGuard::new(&self.txn, ts);
         // One copy of the rewritten rows: the block buffer takes them as

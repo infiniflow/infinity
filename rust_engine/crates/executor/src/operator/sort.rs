@@ -66,25 +66,25 @@ impl Sort {
     }
 
     /// Sorts every accumulated block, returns the merged blocks.
-    fn sort_blocks(&self, blocks: Vec<DataChunk>, width: usize) -> Vec<DataChunk> {
+    fn sort_blocks(&self, blocks: Vec<DataChunk>, width: usize) -> Result<Vec<DataChunk>> {
         // One run per input chunk, sorted in place; the chunk is dropped as soon
         // as its rows have been converted.
         let mut runs: Vec<std::vec::IntoIter<Vec<Value>>> = blocks
             .into_iter()
             .filter(|block| block.row_count() > 0)
             .map(|block| {
-                let mut rows = block.into_rows();
+                let mut rows = block.into_rows_checked()?;
                 rows.sort_by(|a, b| crate::compare_rows(a, b, &self.keys));
-                rows.into_iter()
+                Ok(rows.into_iter())
             })
-            .collect();
+            .collect::<Result<_>>()?;
         #[cfg(test)]
         LAST_RUNS.with(|count| count.set(runs.len()));
 
         if runs.is_empty() {
             let mut block = DataChunk::new(width);
             block.finalize();
-            return vec![block];
+            return Ok(vec![block]);
         }
         if runs.len() == 1 {
             // Everything fit in one block: no merge needed.
@@ -131,14 +131,13 @@ impl Sort {
                     DataChunk::with_capacity(width, self.run_capacity),
                 ));
             }
-            // `push_row` cannot fail: the row comes from the same relation.
-            let _ = block.push_row(&row);
+            block.push_row(&row)?;
         }
         if block.row_count() > 0 || merged.is_empty() {
             block.finalize();
             merged.push(block);
         }
-        merged
+        Ok(merged)
     }
 }
 
@@ -171,7 +170,7 @@ impl PhysicalOperator for Sort {
             return Ok(false);
         }
         let blocks = std::mem::take(&mut state.data_blocks);
-        state.data_blocks = self.sort_blocks(blocks, width);
+        state.data_blocks = self.sort_blocks(blocks, width)?;
         state.set_complete();
         Ok(true)
     }

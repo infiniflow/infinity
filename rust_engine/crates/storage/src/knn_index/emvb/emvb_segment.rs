@@ -394,12 +394,56 @@ impl EmvbData {
     }
 }
 
+fn default_subspaces(dims: usize) -> usize {
+    if dims.is_multiple_of(8) {
+        8
+    } else {
+        1
+    }
+}
+
+fn coarse_centroid_count(tokens: usize) -> usize {
+    let sqrt = (tokens as f64).sqrt() as usize;
+    (sqrt.min(tokens / 32).saturating_add(7) & !7).max(8)
+}
+
+/// Workspace for building an inferred EMVB index during a query, including
+/// the finished index while its residuals and training tables are still live.
+pub fn build_emvb_workspace_bytes(dims: usize, documents: usize, tokens: usize) -> usize {
+    let subspaces = default_subspaces(dims);
+    let codewords = 256usize;
+    let centroids = coarse_centroid_count(tokens);
+    let per_token = dims
+        .saturating_mul(size_of::<f32>())
+        // Residual header, borrowed input and training sample, coarse postings,
+        // and the per-embedding and flattened PQ codes.
+        .saturating_add(4 * size_of::<Vec<f32>>())
+        .saturating_add(4 * size_of::<u32>())
+        .saturating_add(2 * subspaces);
+    let per_doc = size_of::<[u64; 8]>();
+    let coarse = centroids
+        .saturating_mul(dims)
+        .saturating_mul(2 * size_of::<f32>())
+        .saturating_add(centroids.saturating_mul(2 * size_of::<Vec<u32>>()));
+    let pq = codewords
+        .saturating_mul(dims.saturating_add(subspaces))
+        .saturating_mul(4 * size_of::<f32>());
+    tokens
+        .saturating_mul(per_token)
+        .saturating_add(documents.saturating_mul(per_doc))
+        .saturating_add(coarse)
+        .saturating_add(pq)
+        .saturating_add(OpqRotation::training_workspace_bytes(
+            dims, subspaces, codewords, tokens,
+        ))
+}
+
 /// Builds the EMVB arrays for one segment (`EMVBIndex::Train` + `AddOneDocEmbeddings`).
 pub fn build_emvb(dims: usize, start_segment_offset: u32, docs: &[(u32, &[Vec<f32>])]) -> EmvbData {
     // The reference has no defaults (`CREATE INDEX … USING EMVB` must name
     // both), so the inference below only serves callers without an index
     // definition.
-    let subspace_num = if dims.is_multiple_of(8) { 8 } else { 1 };
+    let subspace_num = default_subspaces(dims);
     build_emvb_with(dims, start_segment_offset, docs, subspace_num, 8)
 }
 
@@ -418,14 +462,7 @@ pub fn build_emvb_with(
         .collect();
     // `EMVBIndex::BuildEMVBIndex`: `min(sqrt(n), n / 32)` rounded **up** to a
     // multiple of 8 (`emvb_index_impl.cpp:152-157`).
-    let n_centroids = {
-        let sqrt = (tokens.len() as f64).sqrt() as usize;
-        let before_8 = sqrt.min(tokens.len() / 32);
-        // The reference rejects a training set this small
-        // (`ExpectLeastTrainingDataNum`), so the floor only keeps the port's
-        // own small-data tests working.
-        ((before_8 + 7) & !7).max(8)
-    };
+    let n_centroids = coarse_centroid_count(tokens.len());
     let centroids = coarse_centroids(dims, &tokens, n_centroids);
     let mut centroid_norms = Vec::with_capacity(n_centroids);
     for c in 0..n_centroids {

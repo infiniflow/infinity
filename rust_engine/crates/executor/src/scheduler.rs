@@ -363,11 +363,18 @@ impl TaskScheduler {
         // exist on a pool thread, and `read_ts()` would fall back to `u64::MAX`
         // there - every row would look visible, deleted ones included.
         let read_ts = crate::engine::state::read_ts();
+        use crate::engine::pg_compat::{cancellation, materialization};
+        let memory = materialization::current();
+        let cancellation = cancellation::current();
         self.handle
             .spawn_blocking(move || {
                 ON_A_BLOCKING_JOB.with(|flag| flag.set(true));
                 let out = crate::engine::statements::with_pool_session(session, || {
-                    crate::engine::state::with_pool_read_ts(read_ts, f)
+                    crate::engine::state::with_pool_read_ts(read_ts, || {
+                        materialization::sync_scope(memory, || {
+                            cancellation::sync_scope(cancellation, f)
+                        })
+                    })
                 });
                 ON_A_BLOCKING_JOB.with(|flag| flag.set(false));
                 out

@@ -785,21 +785,39 @@ impl<'a> BlockMaxWandIterator<'a> {
     /// Drives the reference's Next() loop until the cursors are exhausted or the
     /// remaining upper bound cannot beat the k-th score.
     pub fn run(mut self) -> Vec<(u64, f64)> {
-        self.drive();
+        self.drive(|_| Ok(()))
+            .expect("unmetered WAND does not reject result allocations");
         self.best
+    }
+
+    pub(crate) fn run_bounded(mut self) -> common::Result<Vec<(u64, f64)>> {
+        self.drive(crate::engine::pg_compat::materialization::reserve)?;
+        Ok(self.best)
+    }
+
+    pub(crate) fn reserve_workspace(fields: &[WandField<'_>]) -> common::Result<()> {
+        let units = fields.iter().map(|field| field.units.len()).sum::<usize>();
+        crate::engine::pg_compat::materialization::reserve_elements::<(
+            Cursor<'_>,
+            f64,
+            [u128; 2],
+            (u64, f64, usize),
+            usize,
+        )>(units)
     }
 
     /// The reference's driver: Next(doc_id + 1) until exhaustion, offering each
     /// surviving candidate to the top-k.
-    fn drive(&mut self) {
+    fn drive(&mut self, reserve: impl Fn(usize) -> common::Result<()>) -> common::Result<()> {
         if self.k == 0 || self.fields == 0 || self.cursors.is_empty() {
-            return;
+            return reserve(0);
         }
         let mut target = None;
         while self.next(target) {
+            reserve(0)?;
             let doc_id = self.doc_id.expect("Next() sets doc_id");
             let score = self.candidate_score;
-            self.offer(doc_id, score);
+            self.offer(doc_id, score, &reserve)?;
             target = Some(doc_id + 1);
         }
         // How much the pruning actually saved: exact score decodes against the
@@ -821,19 +839,20 @@ impl<'a> BlockMaxWandIterator<'a> {
                 df
             );
         }
+        reserve(0)
     }
 
     /// Test-only view of the pruning counters.
     #[cfg(test)]
     fn drive_with_stats(mut self) -> (Vec<(u64, f64)>, usize, u64) {
-        self.drive();
+        self.drive(|_| Ok(())).unwrap();
         (self.best, self.score_evaluations, self.max_scored_block)
     }
 
     /// [`Self::run`] plus the counters of the scan it just finished.
     #[cfg(test)]
     pub(crate) fn run_with_stats(mut self) -> (Vec<(u64, f64)>, WandStats) {
-        self.drive();
+        self.drive(|_| Ok(())).unwrap();
         let stats = self.stats();
         (self.best, stats)
     }
@@ -1038,9 +1057,14 @@ impl<'a> BlockMaxWandIterator<'a> {
 
     /// Keeps the candidate if it survives minimum_should_match, the tombstone
     /// filter and the k-th score (ties broken by the smaller doc id).
-    fn offer(&mut self, doc_id: u64, score: f64) {
+    fn offer(
+        &mut self,
+        doc_id: u64,
+        score: f64,
+        reserve: &impl Fn(usize) -> common::Result<()>,
+    ) -> common::Result<()> {
         if self.matched_units() < self.min_should.max(1) || self.dead.contains(doc_id) {
-            return;
+            return Ok(());
         }
         let better = if self.best.len() < self.k {
             true
@@ -1053,7 +1077,16 @@ impl<'a> BlockMaxWandIterator<'a> {
             }
         };
         if !better {
-            return;
+            return Ok(());
+        }
+        if self.best.len() == self.best.capacity() {
+            // Sorting and pushing one more candidate both need workspace.
+            reserve(
+                self.best
+                    .len()
+                    .max(4)
+                    .saturating_mul(2 * size_of::<(u64, f64)>()),
+            )?;
         }
         self.best.push((doc_id, score));
         self.best.sort_by(|a, b| {
@@ -1068,6 +1101,7 @@ impl<'a> BlockMaxWandIterator<'a> {
             // `threshold=` survives a weak k-th score.
             self.threshold = self.threshold.max(self.best[self.k - 1].1 as f32);
         }
+        Ok(())
     }
 
     /// BlockMaxWandIterator::Next(RowID) (blockmax_wand_iterator_impl.cpp:248):

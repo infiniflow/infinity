@@ -24,7 +24,7 @@
 //! pipeline uses, which is the C++ `CompareTwoRowAndPreferLeft` rule.
 
 use ::common::Result;
-use expression::{Expr, Value};
+use expression::Expr;
 
 use super::{OperatorContext, OperatorStates, PhysicalOperator, PhysicalOperatorType};
 use crate::chunk::DataChunk;
@@ -100,10 +100,7 @@ impl PhysicalOperator for Top {
             return Ok(false);
         }
 
-        let mut rows: Vec<Vec<Value>> = std::mem::take(&mut state.data_blocks)
-            .into_iter()
-            .flat_map(DataChunk::into_rows)
-            .collect();
+        let mut rows = DataChunk::collect_rows(std::mem::take(&mut state.data_blocks))?;
         crate::sort_rows(&mut rows, &self.keys);
         let start = (self.offset as usize).min(rows.len());
         let end = self
@@ -113,7 +110,7 @@ impl PhysicalOperator for Top {
         let end = end.max(start);
         rows.truncate(end);
         rows.drain(..start);
-        state.data_blocks = DataChunk::from_rows(width, rows);
+        state.data_blocks = DataChunk::from_rows(width, rows)?;
         state.set_complete();
         Ok(true)
     }

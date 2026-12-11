@@ -1,0 +1,23 @@
+[package]
+name = "infinity-dbx-contract"
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+publish = false
+
+[dependencies]
+dbx-driver-postgres = { git = "https://github.com/t8y2/dbx.git", rev = "94a57da4eb46242b57cc95c4db4fb0ed995136e1" }
+dbx-sql-data = { git = "https://github.com/t8y2/dbx.git", rev = "94a57da4eb46242b57cc95c4db4fb0ed995136e1" }
+serde = "1"
+serde_json = "1"
+sqlparser = "=0.62.0"
+tokio = { version = "1", features = ["macros", "rt", "time"] }
+tokio-postgres = "0.7"
+
+[patch.crates-io]
+tokio-postgres = { git = "https://github.com/t8y2/tokio-postgres-gaussdb.git", rev = "5aee0b0e8d211057fca72932e612efdf5aa2c125" }
+postgres-types = { git = "https://github.com/t8y2/tokio-postgres-gaussdb.git", rev = "5aee0b0e8d211057fca72932e612efdf5aa2c125" }
+postgres-protocol = { git = "https://github.com/t8y2/tokio-postgres-gaussdb.git", rev = "5aee0b0e8d211057fca72932e612efdf5aa2c125" }
+
+[profile.dev]
+debug = "line-tables-only"

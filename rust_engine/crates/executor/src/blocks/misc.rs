@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::engine::pg_compat::materialization;
 
 thread_local! {
     /// Blocks the prefilter skipped, so a test can prove the read happened.
@@ -277,7 +278,7 @@ impl<'a> BlockCursor<'a> {
                 .copied()
                 .filter(|seq| !self.dead.contains(*seq as u64))
                 .collect();
-            let mut pending = self.engine.buffered_rows_for(&self.table, &live);
+            let mut pending = self.engine.buffered_rows_for(&self.table, &live)?;
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
                 if let Some(mut values) = pending.remove(seq) {
@@ -339,6 +340,7 @@ impl<'a> BlockCursor<'a> {
                 None,
                 Some(&wanted),
             ) else {
+                crate::engine::pg_compat::materialization::check_active()?;
                 *complete = false;
                 continue;
             };
@@ -510,6 +512,9 @@ impl<'a> BlockCursor<'a> {
         if dim == 0 || ids.is_empty() {
             return Ok(());
         }
+        materialization::reserve_elements::<((u32, u16), Vec<(u64, usize)>)>(ids.len())?;
+        materialization::reserve_elements::<(u64, usize)>(ids.len())?;
+        materialization::reserve_elements::<u64>(ids.len())?;
         let tensor = crate::blocks::engine::TensorColumn {
             declared: &self.meta.types,
             storage: &self.types,
@@ -569,12 +574,15 @@ impl<'a> BlockCursor<'a> {
                 if count == 0 {
                     continue;
                 }
+                materialization::reserve_elements::<&[f32]>(count)?;
                 let score = match storage::definition::fixed_f32::tensor_rows_f32(
                     outline, offset, count, dim,
                 ) {
                     Some(tokens) => storage::simd::maxsim_f32_rows(query, &tokens),
                     None => {
                         // A misaligned outline: decode instead of borrowing.
+                        materialization::reserve_elements::<Vec<f32>>(count)?;
+                        materialization::reserve_elements::<f32>(count.saturating_mul(dim))?;
                         let Some(owned) = storage::definition::fixed_f32::copy_tensor_rows(
                             outline, offset, count, dim,
                         ) else {
@@ -591,22 +599,29 @@ impl<'a> BlockCursor<'a> {
         // Rows a commit appended since the last checkpoint have no block bytes:
         // their cell is parsed from the text it was written as, the same value
         // the seal will one day write into a block.
-        let missing: Vec<u64> = ids
+        materialization::reserve_elements::<usize>(ids.len())?;
+        let missing: std::collections::HashSet<usize> = ids
             .iter()
             .copied()
             .filter(|seq| !answered.contains(seq))
+            .map(|seq| seq as usize)
             .collect();
         if !missing.is_empty() {
-            let wanted: std::collections::HashSet<u64> = missing.into_iter().collect();
-            for (row, values) in self.engine.pending_rows_of(&self.table) {
+            materialization::reserve_elements::<(usize, Vec<Value>)>(missing.len())?;
+            let buffered = self.engine.buffered_rows_for(&self.table, &missing)?;
+            materialization::reserve_elements::<(usize, Vec<Value>)>(buffered.len())?;
+            let mut buffered: Vec<_> = buffered.into_iter().collect();
+            buffered.sort_unstable_by_key(|(seq, _)| *seq);
+            for (row, values) in buffered {
                 let seq = row as u64;
-                if !wanted.contains(&seq) || self.dead.contains(seq) {
+                if self.dead.contains(seq) {
                     continue;
                 }
                 let Some(Value::Str(text)) = values.get(col) else {
                     continue;
                 };
-                let Some(doc) = crate::engine::state::parse_multivector_doc(text, dim) else {
+                let Some(doc) = crate::engine::state::parse_multivector_query_doc(text, dim)?
+                else {
                     continue;
                 };
                 out.push((seq, storage::simd::maxsim_f32(query, &doc)));
@@ -722,7 +737,7 @@ impl<'a> BlockCursor<'a> {
             }
             // A row the append buffer holds has no block bytes; it is collected
             // for the final batch instead of being looked for in the block.
-            let pending = self.engine.buffered_rows_for(&self.table, &live);
+            let pending = self.engine.buffered_rows_for(&self.table, &live)?;
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
                 if pending.contains_key(seq) {
@@ -770,7 +785,7 @@ impl<'a> BlockCursor<'a> {
         if !buffered.is_empty() {
             let wanted: std::collections::HashSet<usize> =
                 buffered.iter().map(|s| *s as usize).collect();
-            let pending = self.engine.buffered_rows_for(&self.table, &wanted);
+            let pending = self.engine.buffered_rows_for(&self.table, &wanted)?;
             let mut batch: Vec<(u64, Vec<f32>)> = Vec::with_capacity(buffered.len());
             for seq in &buffered {
                 let Some(values) = pending.get(&(*seq as usize)) else {
@@ -826,7 +841,7 @@ impl<'a> BlockCursor<'a> {
                 .copied()
                 .filter(|seq| !self.dead.contains(*seq as u64))
                 .collect();
-            let mut pending = self.engine.buffered_rows_for(&self.table, &live);
+            let mut pending = self.engine.buffered_rows_for(&self.table, &live)?;
             let mut wanted: std::collections::HashSet<usize> = Default::default();
             for seq in &live {
                 if let Some(values) = pending.remove(seq) {

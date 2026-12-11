@@ -877,6 +877,16 @@ impl SegmentIndexReader {
     /// from the mmap. `postings()` above materialises the whole list; the query
     /// path uses this instead so a lookup costs `O(block)` and not `O(df)`.
     pub fn term_doc_cursor(&self, term: &str) -> Result<Option<TermDocCursor<'_>>, FormatError> {
+        self.term_doc_cursor_with_budget(term, |_| true)
+    }
+
+    /// Reserves the owned skip-list and reusable decode buffers before opening
+    /// the cursor. A caller that denies the reservation reports its own limit.
+    pub fn term_doc_cursor_with_budget(
+        &self,
+        term: &str,
+        reserve: impl FnOnce(usize) -> bool,
+    ) -> Result<Option<TermDocCursor<'_>>, FormatError> {
         let Some(meta) = self.lookup(term)? else {
             return Ok(None);
         };
@@ -901,7 +911,7 @@ impl SegmentIndexReader {
         // (`VInt pos_skip_len, VInt pos_list_len, pos_skip, pos_list`); take a
         // slice of it instead of decoding the whole list.
         let mut pos_bytes = None;
-        let mut pos_skiplist = None;
+        let mut pos_skip = None;
         let mut at = body + doc_list_len as usize;
         if let Ok((pos_skip_len, n3)) = crate::invertedindex::format::read_vint(&slice[at..]) {
             at += n3;
@@ -914,11 +924,7 @@ impl SegmentIndexReader {
                 // decoder seeks with (`InMemPositionListDecoder::skip_to`). It
                 // is what keeps a hop from replaying the whole prefix.
                 if pos_skip_len > 0 {
-                    if let Some(bytes) = slice.get(skip_start..list_start) {
-                        let mut reader = SkipListReader::new(&SkipListFormat::for_position());
-                        reader.load_byte_slice(bytes, 0, bytes.len());
-                        pos_skiplist = Some(Box::new(reader));
-                    }
+                    pos_skip = slice.get(skip_start..list_start);
                 }
                 if let Some(list) = slice.get(list_start..list_start + pos_list_len as usize) {
                     if !list.is_empty() {
@@ -931,15 +937,32 @@ impl SegmentIndexReader {
         // with the same format the writer used. `skip_to` turns a forward seek
         // into one block decode instead of one per block in between; a list
         // that never filled a block has no items and is left out.
-        let skiplist = (doc_skip_len > 0)
+        let doc_skip = (doc_skip_len > 0)
             .then(|| slice.get(n1 + n2..n1 + n2 + doc_skip_len as usize))
+            .flatten();
+        let skip_bytes = [doc_skip, pos_skip]
+            .into_iter()
             .flatten()
-            .map(|bytes| {
-                let option = DocListFormatOption::new(self.flags.option_flag());
-                let mut reader = SkipListReader::new(&option.skip_list_format());
-                reader.load_byte_slice(bytes, 0, bytes.len());
-                Box::new(reader)
+            .fold(0usize, |total, bytes| {
+                total
+                    .saturating_add(size_of::<SkipListReader>())
+                    .saturating_add(bytes.len())
             });
+        let decode_bytes = 2 * POSTING_MINI_BLOCK * size_of::<(u64, [u32; 4])>();
+        if !reserve(skip_bytes.saturating_add(decode_bytes)) {
+            return Ok(None);
+        }
+        let skip_reader = |bytes: &[u8], format: &SkipListFormat| {
+            let mut reader = SkipListReader::new(format);
+            reader.load_byte_slice(bytes, 0, bytes.len());
+            Box::new(reader)
+        };
+        let skiplist = doc_skip.map(|bytes| {
+            let option = DocListFormatOption::new(self.flags.option_flag());
+            skip_reader(bytes, &option.skip_list_format())
+        });
+        let pos_skiplist =
+            pos_skip.map(|bytes| skip_reader(bytes, &SkipListFormat::for_position()));
         Ok(Some(TermDocCursor {
             reader: self,
             doc_list,

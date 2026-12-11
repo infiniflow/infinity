@@ -27,10 +27,14 @@ use std::path::Path;
 use std::sync::Mutex;
 
 use ::common::{Error, Result};
-use rocksdb::{Options, WriteBatch, WriteOptions, DB};
+use rocksdb::{Options, Snapshot, WriteBatch, WriteOptions, DB};
 
 use crate::metastore::MetaStore;
 use crate::persistence::{PM_OBJECT_PREFIX, PM_OBJECT_STAT_PREFIX};
+
+/// Optional PostgreSQL compatibility keys. OID allocation is durable before
+/// a client observes its result, independently of regular catalog checkpoints.
+pub const PG_OID_PREFIX: &[u8] = b"pg_oid|";
 
 fn re(e: rocksdb::Error) -> Error {
     Error::Storage(format!("rocksdb: {e}"))
@@ -55,7 +59,7 @@ fn write_options(wal: bool) -> WriteOptions {
 /// the C++ engine's `catalog` directory).
 pub struct RocksMetaStore {
     db: DB,
-    /// Serialises the read-modify-write of [`MetaStore::merge`].
+    /// Serialises read-modify-write operations across this database handle.
     merge_lock: Mutex<()>,
 }
 
@@ -63,9 +67,9 @@ impl RocksMetaStore {
     /// Opens (creating if needed) a RocksDB database at `path`.
     ///
     /// `create_if_missing` mirrors the C++ open path. Like the reference's
-    /// `KVStore`, the handle keeps a WAL only for the object bookkeeping keys —
-    /// everything else is written with `disable_wal` and becomes durable at the
-    /// checkpoint's `Flush()` (see `keeps_wal`).
+    /// `KVStore`, the handle keeps a WAL for object bookkeeping keys. Batches
+    /// allocating PostgreSQL OIDs use a synced WAL. Other keys become durable
+    /// at the checkpoint's `Flush()`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         crate::format::create_dir_all_synced(path).map_err(|e| Error::io(path, e))?;
@@ -80,8 +84,19 @@ impl RocksMetaStore {
 }
 
 impl MetaStore for RocksMetaStore {
+    fn read_modify_write_lock(&self) -> &Mutex<()> {
+        &self.merge_lock
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
         self.db.get(key).map_err(re)
+    }
+
+    fn read_snapshot(&self, allowance: usize) -> Result<Box<dyn MetaStore + '_>> {
+        Ok(Box::new(ReadSnapshot {
+            snapshot: self.db.snapshot(),
+            remaining: Mutex::new(allowance),
+        }))
     }
 
     fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -112,9 +127,12 @@ impl MetaStore for RocksMetaStore {
                 None => batch.delete(key),
             }
         }
-        let wal = items.iter().any(|(key, _)| keeps_wal(key));
-        self.db.write_opt(batch, &write_options(wal)).map_err(re)?;
-        if wal {
+        let oid_allocation = items.iter().any(|(key, _)| key.starts_with(PG_OID_PREFIX));
+        let wal = oid_allocation || items.iter().any(|(key, _)| keeps_wal(key));
+        let mut options = write_options(wal);
+        options.set_sync(oid_allocation);
+        self.db.write_opt(batch, &options).map_err(re)?;
+        if wal && !oid_allocation {
             self.db.flush_wal(false).map_err(re)?;
         }
         Ok(())
@@ -166,6 +184,61 @@ impl MetaStore for RocksMetaStore {
         // because the catalog writes never entered one. The checkpoint is the
         // durability boundary, so that is all this step has to do.
         self.db.flush().map_err(re)
+    }
+}
+
+struct ReadSnapshot<'a> {
+    snapshot: Snapshot<'a>,
+    remaining: Mutex<usize>,
+}
+
+impl ReadSnapshot<'_> {
+    fn reserve(&self, bytes: usize) -> Result<()> {
+        let mut remaining = self.remaining.lock().unwrap();
+        // Include transient decoding and amortized allocation around each KV.
+        let bytes = (bytes.saturating_add(size_of::<(Vec<u8>, Vec<u8>)>())).saturating_mul(4);
+        *remaining = remaining.checked_sub(bytes).ok_or_else(|| {
+            Error::ResourceLimit("metadata snapshot read allowance exceeded".into())
+        })?;
+        Ok(())
+    }
+}
+
+impl MetaStore for ReadSnapshot<'_> {
+    fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        let Some(value) = self.snapshot.get_pinned(key).map_err(re)? else {
+            return Ok(None);
+        };
+        self.reserve(value.len())?;
+        Ok(Some(value.to_vec()))
+    }
+
+    fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut output = Vec::new();
+        let mut iter = self.snapshot.raw_iterator();
+        iter.seek(prefix);
+        while let Some((key, value)) = iter.item() {
+            if !key.starts_with(prefix) {
+                break;
+            }
+            self.reserve(key.len().saturating_add(value.len()))?;
+            output.push((key.to_vec(), value.to_vec()));
+            iter.next();
+        }
+        iter.status().map_err(re)?;
+        Ok(output)
+    }
+
+    fn put(&self, _key: &[u8], _value: &[u8]) -> Result<()> {
+        Err(Error::NotSupport("write to metadata snapshot".into()))
+    }
+
+    fn delete(&self, _key: &[u8]) -> Result<()> {
+        Err(Error::NotSupport("delete from metadata snapshot".into()))
+    }
+
+    fn flush(&self) -> Result<()> {
+        Err(Error::NotSupport("flush metadata snapshot".into()))
     }
 }
 

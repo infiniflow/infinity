@@ -19,6 +19,9 @@
 
 #![forbid(unsafe_code)]
 
+/// The Infinity product version shared by the server and configuration parser.
+pub const INFINITY_VERSION: &str = "0.7.5";
+
 pub mod bitmask;
 pub mod cast;
 pub mod datetime;

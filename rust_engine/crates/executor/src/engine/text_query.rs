@@ -30,10 +30,10 @@
 //! because the iterator tree outlives the index lock. That is a deviation in
 //! peak memory, not in results.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap};
 
-use crate::engine::state::SharedTextIndex;
+use crate::engine::{pg_compat::materialization, state::SharedTextIndex};
 use crate::query_builder::{
     DocIterator, FullTextQueryContext, PhraseDocIterator, PhrasePostings, QueryBuilder, QueryNode,
     TermDocIterator, TermLookup, INVALID_DOC_ID,
@@ -70,6 +70,26 @@ pub(crate) fn has_query_syntax(query: &str) -> bool {
         }
     }
     matches!(token.as_str(), "AND" | "OR" | "NOT") || token.contains(':')
+}
+
+/// Merges a term's live posting ids into the candidate union and returns the
+/// deduplicated document frequency. The cursor only retains its decode block.
+pub(crate) fn add_term_candidates(
+    index: &crate::TextIndex,
+    term: &str,
+    candidates: &mut BTreeSet<u64>,
+) -> common::Result<usize> {
+    let mut cursor = index.term_cursor(term);
+    let mut frequency = 0;
+    while let Some(doc) = cursor.doc() {
+        if !candidates.contains(&doc) {
+            materialization::reserve_elements::<u64>(2)?;
+            candidates.insert(doc);
+        }
+        frequency += 1;
+        cursor.advance(doc + 1);
+    }
+    Ok(frequency)
 }
 
 /// Acquire each physical index once, in the same order for every multi-field
@@ -139,10 +159,20 @@ impl TermLookup for TextTermLookup<'_> {
     /// statistics).
     fn lookup(&self, column: &str, term: &str, boost: f64) -> Option<Box<dyn DocIterator>> {
         let text = self.index(column)?;
-        // `TextIndex::merge` is the port's `ColumnIndexReader::Lookup`: every
-        // sealed segment plus the unsealed tail, with stale duplicates resolved.
-        let merged = text.merge(&[term.to_string()]);
-        let postings = merged.postings.get(term)?.clone();
+        let postings = if materialization::active() {
+            // The cursor resolves sealed and unsealed duplicates as it walks.
+            // A term leaf only needs one owned list of row ids and frequencies.
+            let mut cursor = text.term_cursor(term);
+            let mut postings = Vec::new();
+            while let Some((row, tf, _)) = cursor.posting() {
+                materialization::reserve_elements::<(u64, u32, u32)>(1).ok()?;
+                postings.push((row, tf));
+                cursor.advance(row + 1);
+            }
+            postings
+        } else {
+            text.merge(&[term.to_string()]).postings.remove(term)?
+        };
         if postings.is_empty() {
             return None;
         }
@@ -155,8 +185,8 @@ impl TermLookup for TextTermLookup<'_> {
                 term,
                 postings,
                 doc_lens,
-                merged.n_docs,
-                merged.total_len,
+                text.total_docs(),
+                text.corpus_len(),
                 boost,
                 self.delta_term,
             )
@@ -174,23 +204,37 @@ impl TermLookup for TextTermLookup<'_> {
         boost: f64,
     ) -> Option<Box<dyn DocIterator>> {
         let text = self.index(column)?;
+        materialization::reserve_elements::<PhrasePostings>(terms.len()).ok()?;
         let mut postings: Vec<PhrasePostings> = Vec::with_capacity(terms.len());
         let mut rows: HashSet<u64> = HashSet::new();
         for term in terms {
             // One arena per term (`PhrasePostings`): the positions are still
             // all in memory, but as two allocations instead of one per document.
             let mut list = PhrasePostings::default();
-            let mut stream = text.term_stream_capture(term, true);
-            while let Some(doc) = stream.doc() {
-                list.push(doc, stream.positions());
-                rows.insert(doc);
-                stream.advance(doc + 1);
+            if materialization::active() {
+                let mut cursor = text.term_cursor(term);
+                while let Some((doc, tf, _)) = cursor.posting() {
+                    materialization::reserve_elements::<(u64, u64, usize, usize)>(1).ok()?;
+                    materialization::reserve_elements::<u32>((tf as usize).saturating_mul(2))
+                        .ok()?;
+                    list.push(doc, cursor.positions());
+                    rows.insert(doc);
+                    cursor.advance(doc + 1);
+                }
+            } else {
+                let mut stream = text.term_stream_capture(term, true);
+                while let Some(doc) = stream.doc() {
+                    list.push(doc, stream.positions());
+                    rows.insert(doc);
+                    stream.advance(doc + 1);
+                }
             }
             if list.is_empty() {
                 return None;
             }
             postings.push(list);
         }
+        materialization::reserve_elements::<(u64, u32)>(rows.len()).ok()?;
         let doc_lens: HashMap<u64, u32> = rows
             .into_iter()
             .map(|row| (row, text.doc_len_opt(row).unwrap_or(1)))
@@ -251,19 +295,19 @@ pub(crate) fn flat_or_hits(
     bm25: (f64, f64),
     delta: f64,
     naive_scan: bool,
-) -> Option<Vec<(u64, f64)>> {
+) -> common::Result<Option<Vec<(u64, f64)>>> {
     use crate::engine::wand::{BlockMaxWandIterator, Bm25Ranker, WandMode};
     use crate::{WandField, WandStream, WandUnit};
 
-    let QueryNode::Or(leaves) = tree.clone().optimize().ok()? else {
-        return None;
+    let Ok(QueryNode::Or(leaves)) = tree.clone().optimize() else {
+        return Ok(None);
     };
     let minimum = super::state::minimum_should_match(msm, leaves.len());
     let mut groups = Vec::new();
     let mut positions = HashMap::new();
     for leaf in &leaves {
         let QueryNode::Term(term) = leaf else {
-            return None;
+            return Ok(None);
         };
         let i = *positions.entry(&term.column).or_insert_with(|| {
             groups.push((&term.column, Vec::new()));
@@ -273,7 +317,7 @@ pub(crate) fn flat_or_hits(
     }
 
     let ranker = Bm25Ranker::with_params(bm25.0 as f32, bm25.1 as f32, delta as f32);
-    let fields = groups
+    let Some(fields) = groups
         .into_iter()
         .map(|(column, terms)| {
             let text = lookup.index(column)?;
@@ -293,7 +337,11 @@ pub(crate) fn flat_or_hits(
                 units,
             })
         })
-        .collect::<Option<Vec<_>>>()?;
+        .collect::<Option<Vec<_>>>()
+    else {
+        return Ok(None);
+    };
+    BlockMaxWandIterator::reserve_workspace(&fields)?;
     let mut iter = BlockMaxWandIterator::new(
         fields,
         topn.max(1),
@@ -313,11 +361,11 @@ pub(crate) fn flat_or_hits(
     if let Some(threshold) = threshold {
         iter = iter.with_threshold(threshold as f32);
     }
-    let mut hits = iter.run();
+    let mut hits = iter.run_bounded()?;
     if let Some(threshold) = threshold {
         hits.retain(|(_, score)| *score > f64::from(threshold as f32));
     }
-    Some(hits)
+    Ok(Some(hits))
 }
 
 /// Runs a parsed query tree and returns the top `topn` `(row, score)` pairs,
@@ -345,17 +393,21 @@ pub(crate) fn run_query_tree(
     // count inside `QueryBuilder::create_search`.
     minimum_should_match: Option<&str>,
     rank_features: Option<&RankFeatureScores>,
-) -> Option<Vec<(u64, f64)>> {
-    let mut iterator = match QueryBuilder::new(&lookup).create_search(
+) -> common::Result<Option<Vec<(u64, f64)>>> {
+    let built = QueryBuilder::new(&lookup).create_search(
         FullTextQueryContext::new(root)
             .with_topn(topn)
             .with_minimum_should_match(minimum_should_match),
-    ) {
+    );
+    // TermLookup uses None for absent postings. A failed reservation while
+    // producing a leaf must propagate even when the builder drops that leaf.
+    materialization::check_active()?;
+    let mut iterator = match built {
         Ok(Some(iterator)) => iterator,
         // A tree that built but produced no iterator matches nothing.
-        Ok(None) => return Some(Vec::new()),
+        Ok(None) => return Ok(Some(Vec::new())),
         // A rejected tree keeps the caller's fallback.
-        Err(_) => return None,
+        Err(_) => return Ok(None),
     };
     drop(lookup); // Leaf iterators own their postings.
     let mut hits: Vec<(u64, f64)> = Vec::new();
@@ -376,6 +428,7 @@ pub(crate) fn run_query_tree(
         if threshold.is_some_and(|t| score <= t) {
             continue;
         }
+        materialization::reserve_elements::<(u64, f64)>(1)?;
         hits.push((doc, score));
     }
     hits.sort_by(|a, b| {
@@ -384,7 +437,7 @@ pub(crate) fn run_query_tree(
             .then(a.0.cmp(&b.0))
     });
     hits.truncate(topn.max(1));
-    Some(hits)
+    Ok(Some(hits))
 }
 
 #[cfg(test)]

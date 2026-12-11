@@ -22,11 +22,14 @@
 //! whitespace, so only the token stream — node names, attributes and their
 //! order — matters.
 
-use std::collections::HashMap;
+use std::{collections::HashMap, fmt};
 
 use parser::{ExprAst, Literal, MatchClause, Predicate, SearchClause, SelectItem};
 
-use crate::explain::{add_col, attr, expr_cols, header, render_expr};
+use crate::engine::pg_compat::materialization;
+use crate::explain::{
+    add_col, attr, explain_format, expr_cols, header, render_expr, JoinPlanParts,
+};
 
 /// A `SELECT … SEARCH MATCH …` reduced to what the printer needs.
 pub struct SearchPlan<'a> {
@@ -48,37 +51,38 @@ pub struct SearchPlan<'a> {
     pub multi: bool,
 }
 
-/// C++ `Embedding2String` / `%g`-style float rendering: shortest round-trip.
-fn norm_num(s: &str) -> String {
-    match s.trim().parse::<f64>() {
-        Ok(f) => format!("{f}"),
-        Err(_) => s.to_string(),
-    }
+/// Numeric literals write into the plan formatter without retaining a string
+/// for each component. Sparse values have six decimal places.
+struct VectorText<'a> {
+    values: &'a [String],
+    sparse: bool,
 }
 
-/// Renders an array literal as `[a,b,c]` (no spaces).
-fn vec_text(items: &[String]) -> String {
-    let parts: Vec<String> = items.iter().map(|s| norm_num(s)).collect();
-    format!("[{}]", parts.join(","))
-}
-
-/// Renders a sparse vector literal as `[i:v,i:v,…]` with 6-decimal values.
-fn sparse_vec_text(items: &[String]) -> String {
-    let parts: Vec<String> = items
-        .iter()
-        .map(|s| match s.split_once(':') {
-            Some((i, v)) => {
-                let f = v
-                    .trim()
-                    .parse::<f64>()
-                    .map(|f| format!("{f:.6}"))
-                    .unwrap_or_else(|_| v.to_string());
-                format!("{i}:{f}")
+impl fmt::Display for VectorText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[")?;
+        for (at, value) in self.values.iter().enumerate() {
+            if at > 0 {
+                f.write_str(",")?;
             }
-            None => s.clone(),
-        })
-        .collect();
-    format!("[{}]", parts.join(","))
+            if self.sparse {
+                if let Some((index, value)) = value.split_once(':') {
+                    match value.trim().parse::<f64>() {
+                        Ok(number) => write!(f, "{index}:{number:.6}")?,
+                        Err(_) => write!(f, "{index}:{value}")?,
+                    }
+                } else {
+                    f.write_str(value)?;
+                }
+            } else {
+                match value.trim().parse::<f64>() {
+                    Ok(number) => write!(f, "{number}")?,
+                    Err(_) => f.write_str(value)?,
+                }
+            }
+        }
+        f.write_str("]")
+    }
 }
 
 /// The lower-case element name of a `SPARSE(<elem>,<dim>)` type (`float`).
@@ -91,13 +95,51 @@ fn sparse_elem(type_text: &str) -> String {
         .unwrap_or_else(|| "float".to_string())
 }
 
-/// Renders a flat tensor literal as `[[row],[row],…]` with the given row width.
-fn tensor_text(items: &[String], dim: usize) -> String {
-    if dim == 0 || !items.len().is_multiple_of(dim) {
-        return vec_text(items);
+struct TensorText<'a>(&'a [String], usize);
+
+impl fmt::Display for TensorText<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let Self(items, dim) = *self;
+        if dim == 0 || !items.len().is_multiple_of(dim) {
+            return VectorText {
+                values: items,
+                sparse: false,
+            }
+            .fmt(f);
+        }
+        f.write_str("[")?;
+        for (at, row) in items.chunks(dim).enumerate() {
+            if at > 0 {
+                f.write_str(",")?;
+            }
+            VectorText {
+                values: row,
+                sparse: false,
+            }
+            .fmt(f)?;
+        }
+        f.write_str("]")
     }
-    let rows: Vec<String> = items.chunks(dim).map(vec_text).collect();
-    format!("[{}]", rows.join(","))
+}
+
+fn tensor_expression(
+    col: &str,
+    values: &[String],
+    dim: usize,
+    opts: &str,
+    filter: Option<&Predicate>,
+) -> String {
+    let tail = if let Some(filter) = filter {
+        explain_format!(", WHERE ({})", render_pred_plain(filter))
+    } else if !opts.is_empty() {
+        explain_format!(", '{opts}'")
+    } else {
+        String::new()
+    };
+    explain_format!(
+        "MATCH TENSOR ({col}, {}, MAX_SIM{tail})",
+        TensorText(values, dim)
+    )
 }
 
 fn element_type(t: &str) -> &'static str {
@@ -130,25 +172,25 @@ fn distance_type(t: &str) -> &'static str {
 fn render_pred_ids(p: &Predicate, annotate: &dyn Fn(&str) -> String) -> String {
     let operand = |e: &ExprAst| -> String {
         match e {
-            ExprAst::Column(c) => format!("CAST({} AS BigInt)", annotate(c)),
+            ExprAst::Column(c) => explain_format!("CAST({} AS BigInt)", annotate(c)),
             other => render_expr(other, &HashMap::new()),
         }
     };
     match p {
-        Predicate::Cmp(a, op, b) => format!(
+        Predicate::Cmp(a, op, b) => explain_format!(
             "{} {} {}",
             operand(a),
             crate::explain::cmp_text(*op),
             operand(b)
         ),
-        Predicate::Bool(a, op, b) => format!(
+        Predicate::Bool(a, op, b) => explain_format!(
             "({}) {} ({})",
             render_pred_ids(a, annotate),
             crate::explain::bool_text(*op),
             render_pred_ids(b, annotate)
         ),
-        Predicate::Not(a) => format!("NOT ({})", render_pred_ids(a, annotate)),
-        Predicate::IsNull(e, neg) => format!(
+        Predicate::Not(a) => explain_format!("NOT ({})", render_pred_ids(a, annotate)),
+        Predicate::IsNull(e, neg) => explain_format!(
             "{} IS {}NULL",
             render_expr(e, &HashMap::new()),
             if *neg { "NOT " } else { "" }
@@ -161,13 +203,13 @@ fn render_pred_ids(p: &Predicate, annotate: &dyn Fn(&str) -> String) -> String {
                 other => render_expr(other, &HashMap::new()),
             };
             let pat = match &args[1] {
-                ExprAst::Literal(Literal::Str(s)) => s.clone(),
+                ExprAst::Literal(Literal::Str(s)) => explain_format!("{s}"),
                 other => render_expr(other, &HashMap::new()),
             };
-            format!("{col} regex {pat}")
+            explain_format!("{col} regex {pat}")
         }
         Predicate::IsTrue(e) => render_expr(e, &HashMap::new()),
-        Predicate::Like(a, b, _, neg) => format!(
+        Predicate::Like(a, b, _, neg) => explain_format!(
             "{} {}LIKE {}",
             render_expr(a, &HashMap::new()),
             if *neg { "NOT " } else { "" },
@@ -178,11 +220,11 @@ fn render_pred_ids(p: &Predicate, annotate: &dyn Fn(&str) -> String) -> String {
                 .iter()
                 .map(|e| render_expr(e, &HashMap::new()))
                 .collect();
-            format!(
+            explain_format!(
                 "{} {}IN ({})",
                 render_expr(a, &HashMap::new()),
                 if *neg { "NOT " } else { "" },
-                items.join(", ")
+                items.join_plan_parts(", ")
             )
         }
     }
@@ -191,33 +233,33 @@ fn render_pred_ids(p: &Predicate, annotate: &dyn Fn(&str) -> String) -> String {
 /// A predicate rendered verbatim (no `CAST`), used inside a `MATCH … WHERE (…)`.
 fn render_pred_plain(p: &Predicate) -> String {
     match p {
-        Predicate::Cmp(a, op, b) => format!(
+        Predicate::Cmp(a, op, b) => explain_format!(
             "{} {} {}",
             render_expr(a, &HashMap::new()),
             crate::explain::cmp_text(*op),
             render_expr(b, &HashMap::new())
         ),
-        Predicate::Bool(a, op, b) => format!(
+        Predicate::Bool(a, op, b) => explain_format!(
             "{} {} {}",
             render_pred_plain(a),
             crate::explain::bool_text(*op),
             render_pred_plain(b)
         ),
-        Predicate::Not(a) => format!("NOT {}", render_pred_plain(a)),
+        Predicate::Not(a) => explain_format!("NOT {}", render_pred_plain(a)),
         other => render_pred_ids(other, &|c| c.to_string()),
     }
 }
 
-fn str_arg(e: &ExprAst) -> Option<String> {
+fn str_arg(e: &ExprAst) -> Option<&str> {
     match e {
-        ExprAst::Literal(Literal::Str(s)) => Some(s.clone()),
+        ExprAst::Literal(Literal::Str(s)) => Some(s),
         _ => None,
     }
 }
 
-fn arr_arg(e: &ExprAst) -> Option<Vec<String>> {
+fn arr_arg(e: &ExprAst) -> Option<&[String]> {
     match e {
-        ExprAst::Literal(Literal::Array(items)) => Some(items.clone()),
+        ExprAst::Literal(Literal::Array(items)) => Some(items),
         _ => None,
     }
 }
@@ -243,15 +285,15 @@ fn render_item(
 ) -> Option<String> {
     match it {
         SelectItem::Column(c) => Some(match ids.get(c) {
-            Some(i) => format!("{c} (#{i})"),
+            Some(i) => explain_format!("{c} (#{i})"),
             None => c.clone(),
         }),
         SelectItem::Func { name, args } => {
             let up = name.to_ascii_uppercase();
             match up.as_str() {
-                "DISTANCE" => Some(format!("DISTANCE (#{score_id})")),
-                "SCORE" => Some(format!("SCORE (#{score_id})")),
-                "ROW_ID" => Some(format!("ROW_ID (#{rowid_id})")),
+                "DISTANCE" => Some(explain_format!("DISTANCE (#{score_id})")),
+                "SCORE" => Some(explain_format!("SCORE (#{score_id})")),
+                "ROW_ID" => Some(explain_format!("ROW_ID (#{rowid_id})")),
                 "ROUND" => {
                     let inner = args
                         .first()
@@ -261,14 +303,14 @@ fn render_item(
                         .get(1)
                         .map(|a| render_expr(a, &HashMap::new()))
                         .unwrap_or_default();
-                    Some(format!("{inner} round {n}"))
+                    Some(explain_format!("{inner} round {n}"))
                 }
                 _ => {
                     let inner: Vec<String> = args
                         .iter()
                         .map(|a| render_item_expr(a, score_id, rowid_id))
                         .collect();
-                    Some(format!("{}({})", up, inner.join(", ")))
+                    Some(explain_format!("{}({})", up, inner.join_plan_parts(", ")))
                 }
             }
         }
@@ -282,15 +324,15 @@ fn render_item_expr(e: &ExprAst, score_id: usize, rowid_id: usize) -> String {
         ExprAst::Func { name, args } => {
             let up = name.to_ascii_uppercase();
             match up.as_str() {
-                "DISTANCE" => format!("DISTANCE (#{score_id})"),
-                "SCORE" => format!("SCORE (#{score_id})"),
-                "ROW_ID" => format!("ROW_ID (#{rowid_id})"),
+                "DISTANCE" => explain_format!("DISTANCE (#{score_id})"),
+                "SCORE" => explain_format!("SCORE (#{score_id})"),
+                "ROW_ID" => explain_format!("ROW_ID (#{rowid_id})"),
                 _ => {
                     let inner: Vec<String> = args
                         .iter()
                         .map(|a| render_item_expr(a, score_id, rowid_id))
                         .collect();
-                    format!("{}({})", up, inner.join(", "))
+                    explain_format!("{}({})", up, inner.join_plan_parts(", "))
                 }
             }
         }
@@ -370,14 +412,17 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
     let mut lines: Vec<String> = Vec::new();
     lines.push(header(0, "PROJECT", if has_limit { 4 } else { 3 }));
     lines.push(attr(0, "table index: #4"));
-    lines.push(attr(0, &format!("expressions: [{}]", proj.join(", "))));
+    lines.push(attr(
+        0,
+        &explain_format!("expressions: [{}]", proj.join_plan_parts(", ")),
+    ));
 
     let leaf_d = if has_limit {
         lines.push(header(1, "LIMIT", 3));
-        lines.push(attr(1, &format!("limit: {}", p.limit.unwrap_or(0))));
+        lines.push(attr(1, &explain_format!("limit: {}", p.limit.unwrap_or(0))));
         lines.push(attr(
             1,
-            &format!("output columns: [{}]", leaf_out.join(", ")),
+            &explain_format!("output columns: [{}]", leaf_out.join_plan_parts(", ")),
         ));
         2
     } else {
@@ -387,13 +432,13 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
     // index/leftover filter lines (shared by MATCH and MatchTensorScan).
     let idx_annotation = |c: &str| -> String {
         match p.schema.iter().position(|x| x == c) {
-            Some(i) => format!("{c} (#1.{i})"),
+            Some(i) => explain_format!("{c} (#1.{i})"),
             None => c.to_string(),
         }
     };
     let leaf_annotation = |c: &str| -> String {
         match ids.get(c) {
-            Some(i) => format!("{c} (#{i})"),
+            Some(i) => explain_format!("{c} (#{i})"),
             None => c.to_string(),
         }
     };
@@ -419,21 +464,21 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
             .and_then(|i| p.types.get(i))
             .and_then(|t| crate::type_dim_deep(t))
             .unwrap_or(vals.len());
-        let mut expr = format!("MATCH TENSOR ({col}, {}, MAX_SIM", tensor_text(&vals, dim));
-        if let Some(f) = m.filter.as_ref() {
-            expr.push_str(&format!(", WHERE ({})", render_pred_plain(f)));
-        } else if !opts.is_empty() {
-            expr.push_str(&format!(", '{opts}'"));
-        }
-        expr.push(')');
+        let expr = tensor_expression(&col, vals, dim, opts, m.filter.as_ref());
         lines.push(header(leaf_d, "MERGE MatchTensor", 5));
-        lines.push(attr(leaf_d, &format!("table name: {alias}({db}.{alias})")));
-        lines.push(attr(leaf_d, "table index: #1"));
-        lines.push(attr(leaf_d, &format!("MatchTensor expression: {expr}")));
-        lines.push(attr(leaf_d, &format!("Top N: {}", top_n_of(&opts))));
         lines.push(attr(
             leaf_d,
-            &format!("output columns: [{}]", leaf_out.join(", ")),
+            &explain_format!("table name: {alias}({db}.{alias})"),
+        ));
+        lines.push(attr(leaf_d, "table index: #1"));
+        lines.push(attr(
+            leaf_d,
+            &explain_format!("MatchTensor expression: {expr}"),
+        ));
+        lines.push(attr(leaf_d, &explain_format!("Top N: {}", top_n_of(opts))));
+        lines.push(attr(
+            leaf_d,
+            &explain_format!("output columns: [{}]", leaf_out.join_plan_parts(", ")),
         ));
     }
 
@@ -464,18 +509,24 @@ pub fn explain_search(p: &SearchPlan) -> Option<Vec<String>> {
             "ip" | "inner_product" => "INNER_PRODUCT".to_string(),
             other => other.to_ascii_uppercase(),
         };
-        let expr = format!(
+        let expr = explain_format!(
             "MATCH SPARSE ({col}, [Cast({} AS Sparse({elem},int8,{dim}))], {metric_name}, {topn}) WITH () USING INDEX ()",
-            sparse_vec_text(&vals)
+            VectorText { values: vals, sparse: true }
         );
         lines.push(header(leaf_d, "MERGE MatchSparse", 5));
-        lines.push(attr(leaf_d, &format!("table name: {alias}({db}.{alias})")));
-        lines.push(attr(leaf_d, "table index: #1"));
-        lines.push(attr(leaf_d, &format!("MatchSparse expression: {expr}")));
-        lines.push(attr(leaf_d, &format!("Top N: {topn}")));
         lines.push(attr(
             leaf_d,
-            &format!("output columns: [{}]", leaf_out.join(", ")),
+            &explain_format!("table name: {alias}({db}.{alias})"),
+        ));
+        lines.push(attr(leaf_d, "table index: #1"));
+        lines.push(attr(
+            leaf_d,
+            &explain_format!("MatchSparse expression: {expr}"),
+        ));
+        lines.push(attr(leaf_d, &explain_format!("Top N: {topn}")));
+        lines.push(attr(
+            leaf_d,
+            &explain_format!("output columns: [{}]", leaf_out.join_plan_parts(", ")),
         ));
     }
 
@@ -531,19 +582,37 @@ fn render_leaf(
             let etype = m.args.get(1).and_then(str_arg).unwrap_or_default();
             let dist = m.args.get(2).and_then(str_arg).unwrap_or_default();
             lines.push(header(d, "KNN SCAN", id));
-            lines.push(attr(d, &format!("table name: {alias}({db}.{alias})")));
+            lines.push(attr(
+                d,
+                &explain_format!("table name: {alias}({db}.{alias})"),
+            ));
             lines.push(attr(d, "table index: #4"));
-            lines.push(attr(d, &format!("embedding info: {col}")));
-            lines.push(attr(d, &format!("element type: {}", element_type(&etype))));
-            lines.push(attr(d, &format!("dimension: {}", vals.len())));
-            lines.push(attr(d, &format!("distance type: {}", distance_type(&dist))));
-            lines.push(attr(d, &format!("query embedding: {}", vec_text(&vals))));
+            lines.push(attr(d, &explain_format!("embedding info: {col}")));
+            lines.push(attr(
+                d,
+                &explain_format!("element type: {}", element_type(etype)),
+            ));
+            lines.push(attr(d, &explain_format!("dimension: {}", vals.len())));
+            lines.push(attr(
+                d,
+                &explain_format!("distance type: {}", distance_type(dist)),
+            ));
+            lines.push(attr(
+                d,
+                &explain_format!(
+                    "query embedding: {}",
+                    VectorText {
+                        values: vals,
+                        sparse: false
+                    }
+                ),
+            ));
             if let Some(f) = knn_filter {
-                lines.push(attr(d, &format!("filter: {f}")));
+                lines.push(attr(d, &explain_format!("filter: {f}")));
             }
             lines.push(attr(
                 d,
-                &format!("output columns: [{}]", leaf_out.join(", ")),
+                &explain_format!("output columns: [{}]", leaf_out.join_plan_parts(", ")),
             ));
         }
         "TENSOR" => {
@@ -556,23 +625,23 @@ fn render_leaf(
                 .and_then(|i| types.get(i))
                 .and_then(|t| crate::type_dim_deep(t))
                 .unwrap_or(vals.len());
-            let mut expr = format!("MATCH TENSOR ({col}, {}, MAX_SIM", tensor_text(&vals, dim));
-            if let Some(f) = m.filter.as_ref() {
-                expr.push_str(&format!(", WHERE ({})", render_pred_plain(f)));
-            } else if !opts.is_empty() {
-                expr.push_str(&format!(", '{opts}'"));
-            }
-            expr.push(')');
+            let expr = tensor_expression(&col, vals, dim, opts, m.filter.as_ref());
             lines.push(header(d, "MatchTensorScan", id));
-            lines.push(attr(d, &format!("table name: {alias}({db}.{alias})")));
-            lines.push(attr(d, "table index: #1"));
-            lines.push(attr(d, &format!("MatchTensor expression: {expr}")));
-            lines.push(attr(d, &format!("Top N: {}", top_n_of(&opts))));
-            lines.push(attr(d, &format!("index filter: {index_filter}")));
-            lines.push(attr(d, &format!("leftover filter: {leftover_filter}")));
             lines.push(attr(
                 d,
-                &format!("output columns: [{}]", leaf_out.join(", ")),
+                &explain_format!("table name: {alias}({db}.{alias})"),
+            ));
+            lines.push(attr(d, "table index: #1"));
+            lines.push(attr(d, &explain_format!("MatchTensor expression: {expr}")));
+            lines.push(attr(d, &explain_format!("Top N: {}", top_n_of(opts))));
+            lines.push(attr(d, &explain_format!("index filter: {index_filter}")));
+            lines.push(attr(
+                d,
+                &explain_format!("leftover filter: {leftover_filter}"),
+            ));
+            lines.push(attr(
+                d,
+                &explain_format!("output columns: [{}]", leaf_out.join_plan_parts(", ")),
             ));
         }
         "SPARSE" => {
@@ -580,7 +649,7 @@ fn render_leaf(
             lines.push(attr(d, "table index: #1"));
             lines.push(attr(
                 d,
-                &format!("output columns: [{}]", leaf_out.join(", ")),
+                &explain_format!("output columns: [{}]", leaf_out.join_plan_parts(", ")),
             ));
         }
         "TEXT" => {
@@ -588,17 +657,23 @@ fn render_leaf(
             let query = m.args.first().and_then(str_arg).unwrap_or_default();
             let opts = m.args.get(1).and_then(str_arg).unwrap_or_default();
             lines.push(header(d, "MATCH", id));
-            lines.push(attr(d, &format!("table name: {alias}({db}.{alias})")));
+            lines.push(attr(
+                d,
+                &explain_format!("table name: {alias}({db}.{alias})"),
+            ));
             lines.push(attr(d, "table index: #1"));
             lines.push(attr(
                 d,
-                &format!("match expression: MATCH TEXT ('{field}', '{query}', '{opts}')"),
+                &explain_format!("match expression: MATCH TEXT ('{field}', '{query}', '{opts}')"),
             ));
-            lines.push(attr(d, &format!("index filter: {index_filter}")));
-            lines.push(attr(d, &format!("leftover filter: {leftover_filter}")));
+            lines.push(attr(d, &explain_format!("index filter: {index_filter}")));
             lines.push(attr(
                 d,
-                &format!("output columns: [{}]", leaf_out.join(", ")),
+                &explain_format!("leftover filter: {leftover_filter}"),
+            ));
+            lines.push(attr(
+                d,
+                &explain_format!("output columns: [{}]", leaf_out.join_plan_parts(", ")),
             ));
         }
         _ => return false,
@@ -663,13 +738,13 @@ fn explain_fusion(p: &SearchPlan) -> Option<Vec<String>> {
 
     let idx_annotation = |c: &str| -> String {
         match p.schema.iter().position(|x| x == c) {
-            Some(i) => format!("{c} (#1.{i})"),
+            Some(i) => explain_format!("{c} (#1.{i})"),
             None => c.to_string(),
         }
     };
     let leaf_annotation = |c: &str| -> String {
         match ids.get(c) {
-            Some(i) => format!("{c} (#{i})"),
+            Some(i) => explain_format!("{c} (#{i})"),
             None => c.to_string(),
         }
     };
@@ -690,7 +765,7 @@ fn explain_fusion(p: &SearchPlan) -> Option<Vec<String>> {
         }
     });
 
-    let fusion_name = p.search.fusion.clone().unwrap_or_default();
+    let fusion_name = p.search.fusion.as_deref().unwrap_or_default();
     let fusion_params = canonical_fusion_params(p.search.fusion_params.as_deref().unwrap_or(""));
 
     let mut lines = Vec::new();
@@ -699,15 +774,18 @@ fn explain_fusion(p: &SearchPlan) -> Option<Vec<String>> {
     let n = matches.len() as u64;
     lines.push(header(0, "PROJECT", 3 + n));
     lines.push(attr(0, "table index: #4"));
-    lines.push(attr(0, &format!("expressions: [{}]", proj.join(", "))));
+    lines.push(attr(
+        0,
+        &explain_format!("expressions: [{}]", proj.join_plan_parts(", ")),
+    ));
     lines.push(header(1, "FUSION", 2 + n));
     lines.push(attr(
         1,
-        &format!("fusion: #FUSION('{fusion_name}', '{fusion_params}')"),
+        &explain_format!("fusion: #FUSION('{fusion_name}', '{fusion_params}')"),
     ));
     lines.push(attr(
         1,
-        &format!("output columns: [{}]", child_out.join(", ")),
+        &explain_format!("output columns: [{}]", child_out.join_plan_parts(", ")),
     ));
     for (i, m) in matches.iter().enumerate() {
         let kind = m.kind.to_ascii_uppercase();
@@ -740,17 +818,21 @@ fn canonical_fusion_params(params: &str) -> String {
     if params.is_empty() {
         return String::new();
     }
-    let parts: Vec<&str> = params
+    if materialization::active()
+        && materialization::reserve_elements::<&str>(params.split(';').count()).is_err()
+    {
+        return String::new();
+    }
+    let mut parts: Vec<&str> = params
         .split(';')
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect();
     if parts.iter().all(|p| p.contains('=')) {
-        let mut pairs: Vec<&str> = parts.clone();
-        pairs.sort_by_key(|p| p.split_once('=').map(|(k, _)| k).unwrap_or(*p));
-        pairs.join(",")
+        parts.sort_by_key(|p| p.split_once('=').map(|(k, _)| k).unwrap_or(*p));
+        parts.join_plan_parts(",")
     } else {
-        params.to_string()
+        explain_format!("{params}")
     }
 }
 
@@ -866,13 +948,13 @@ pub fn fragment_lines(p: &SearchPlan) -> Option<Vec<String>> {
 
     let idx_annotation = |c: &str| -> String {
         match p.schema.iter().position(|x| x == c) {
-            Some(i) => format!("{c} (#1.{i})"),
+            Some(i) => explain_format!("{c} (#1.{i})"),
             None => c.to_string(),
         }
     };
     let leaf_annotation = |c: &str| -> String {
         match ids.get(c) {
-            Some(i) => format!("{c} (#{i})"),
+            Some(i) => explain_format!("{c} (#{i})"),
             None => c.to_string(),
         }
     };
@@ -931,52 +1013,63 @@ pub fn fragment_lines(p: &SearchPlan) -> Option<Vec<String>> {
     }
 
     let mut lines: Vec<String> = Vec::new();
-    lines.push(format!("FRAGMENT (1, {frag_type})"));
-    lines.push(format!("-> SINK ({sink_id}) Result"));
-    lines.push(format!("-> PROJECT ({project_id})"));
+    lines.push(explain_format!("FRAGMENT (1, {frag_type})"));
+    lines.push(explain_format!("-> SINK ({sink_id}) Result"));
+    lines.push(explain_format!("-> PROJECT ({project_id})"));
     lines.push("   - table index: #4".to_string());
-    lines.push(format!("   - expressions: [{}]", proj.join(", ")));
+    lines.push(explain_format!(
+        "   - expressions: [{}]",
+        proj.join_plan_parts(", ")
+    ));
     if let Some(lid) = limit_id {
-        lines.push(format!("-> LIMIT ({lid})"));
-        lines.push(format!("   - limit: {}", p.limit.unwrap_or(0)));
-        lines.push(format!("   - output columns: [{}]", child_out.join(", ")));
+        lines.push(explain_format!("-> LIMIT ({lid})"));
+        lines.push(explain_format!("   - limit: {}", p.limit.unwrap_or(0)));
+        lines.push(explain_format!(
+            "   - output columns: [{}]",
+            child_out.join_plan_parts(", ")
+        ));
     }
     for (i, (name, params)) in fusion_list.iter().enumerate().rev() {
         let id = fusion_base + i as u64;
         let params = canonical_fusion_params(params);
-        lines.push(format!("-> FUSION ({id})"));
-        lines.push(format!("   - fusion: #FUSION('{name}', '{params}')"));
-        lines.push(format!("   - output columns: [{}]", child_out.join(", ")));
+        lines.push(explain_format!("-> FUSION ({id})"));
+        lines.push(explain_format!(
+            "   - fusion: #FUSION('{name}', '{params}')"
+        ));
+        lines.push(explain_format!(
+            "   - output columns: [{}]",
+            child_out.join_plan_parts(", ")
+        ));
     }
     // A fused plan keeps every search leaf in its own fragment, so the main
     // fragment only carries the projection and the fusion chain.
     if !fused {
         for block in &leaf_blocks {
             for l in block {
-                lines.push(l.strip_prefix(' ').unwrap_or(l).to_string());
+                lines.push(explain_format!("{}", l.strip_prefix(' ').unwrap_or(l)));
             }
         }
-        lines.push(format!("-> SOURCE ({source_id}) Table"));
+        lines.push(explain_format!("-> SOURCE ({source_id}) Table"));
         lines.push(String::new());
         return Some(lines);
     }
     let children: Vec<String> = (0..matches.len())
-        .map(|i| format!("FRAGMENT #{}, {frag_type}", 2 + i))
+        .map(|i| explain_format!("FRAGMENT #{}, {frag_type}", 2 + i))
         .collect();
-    lines.push(format!(
+    lines.push(explain_format!(
         "-> SOURCE ({source_id}) LocalQueue: {}",
-        children.join(", ")
+        children.join_plan_parts(", ")
     ));
     lines.push(String::new());
     let mut next = source_id + 1;
     for (i, block) in leaf_blocks.iter().enumerate() {
-        lines.push(format!("FRAGMENT ({}, {frag_type})", 2 + i));
-        lines.push(format!("-> SINK ({next}) LocalQueue"));
+        lines.push(explain_format!("FRAGMENT ({}, {frag_type})", 2 + i));
+        lines.push(explain_format!("-> SINK ({next}) LocalQueue"));
         next += 1;
         for l in block {
-            lines.push(l.strip_prefix(' ').unwrap_or(l).to_string());
+            lines.push(explain_format!("{}", l.strip_prefix(' ').unwrap_or(l)));
         }
-        lines.push(format!("-> SOURCE ({next}) Table"));
+        lines.push(explain_format!("-> SOURCE ({next}) Table"));
         next += 1;
         lines.push(String::new());
         lines.push(String::new());

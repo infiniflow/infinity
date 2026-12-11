@@ -22,11 +22,48 @@
 //! projection's `table index` is the binding counter; column ids (`(#n)`) are
 //! assigned bottom-up in first-appearance order.
 
-use std::collections::HashMap;
+use std::{borrow::Borrow, collections::HashMap};
 
 use parser::{AggFunc, BinOp, BoolOp, CmpOp, ExprAst, Literal, OrderKey, Predicate, SelectItem};
 
+use crate::engine::pg_compat::materialization;
 use crate::regex_literal::{extract_regex_literal_runs, has_any_sparse_gram};
+
+macro_rules! explain_format {
+    ($($args:tt)*) => { $crate::explain::format_plan_text(format_args!($($args)*)) };
+}
+
+pub(crate) use explain_format;
+
+/// Plan printers return strings so they can be composed by every frontend.
+/// Admission latches an error in the request budget. The SQL caller checks
+/// that budget before sending the plan, even if a renderer returned no lines.
+pub(crate) fn format_plan_text(args: std::fmt::Arguments<'_>) -> String {
+    let formatted = || {
+        materialization::reserve_elements::<String>(1)?;
+        materialization::format_output(args)
+    };
+    formatted().unwrap_or_default()
+}
+
+pub(crate) trait JoinPlanParts {
+    fn join_plan_parts(&self, separator: &str) -> String;
+}
+
+impl<T: Borrow<str>> JoinPlanParts for [T] {
+    fn join_plan_parts(&self, separator: &str) -> String {
+        if materialization::active() {
+            let bytes = self.iter().fold(
+                separator.len().saturating_mul(self.len().saturating_sub(1)),
+                |total, value| total.saturating_add(value.borrow().len()),
+            );
+            if materialization::reserve_elements::<u8>(bytes).is_err() {
+                return String::new();
+            }
+        }
+        self.join(separator)
+    }
+}
 
 /// C++ `PhysicalExplain::AlignParagraphs`
 /// (`src/executor/operator/physical_explain_impl.cpp:42`): pad the shorter
@@ -59,15 +96,15 @@ pub struct SelectPlan<'a> {
 /// The node header line: `PROJECT (3)` at the root, `   -> SORT (4)` below it.
 pub(crate) fn header(depth: usize, name: &str, id: u64) -> String {
     if depth == 0 {
-        format!(" {name} ({id})")
+        explain_format!(" {name} ({id})")
     } else {
-        format!("{}-> {name} ({id})", " ".repeat(2 * depth - 1))
+        explain_format!("{}-> {name} ({id})", " ".repeat(2 * depth - 1))
     }
 }
 
 /// An attribute line: `  - table index: #4`.
 pub(crate) fn attr(depth: usize, text: &str) -> String {
-    format!("{}- {text}", " ".repeat(2 * (depth + 1)))
+    explain_format!("{}- {text}", " ".repeat(2 * (depth + 1)))
 }
 
 /// Appends `name` to `out` (unique), keeping `__rowid` last.
@@ -169,7 +206,7 @@ pub(crate) fn render_expr(e: &ExprAst, ids: &HashMap<String, usize>) -> String {
 /// another column is not (`c1 + c2`).
 fn arith_operand(this: &ExprAst, other: &ExprAst, ids: &HashMap<String, usize>) -> String {
     if matches!(this, ExprAst::Column(_)) && matches!(other, ExprAst::Literal(Literal::Int(_))) {
-        format!("CAST({} AS BigInt)", render_expr(this, ids))
+        explain_format!("CAST({} AS BigInt)", render_expr(this, ids))
     } else {
         render_expr_m(this, ids, true)
     }
@@ -183,11 +220,11 @@ pub(crate) fn render_expr_m(e: &ExprAst, ids: &HashMap<String, usize>, logical: 
             // The reference plan prints a qualified column by its bare name.
             let name = c.split('.').next_back().unwrap_or(c);
             match ids.get(name) {
-                Some(i) => format!("{name} (#{i})"),
+                Some(i) => explain_format!("{name} (#{i})"),
                 None => name.to_string(),
             }
         }
-        ExprAst::Literal(l) => l.to_slt_string(),
+        ExprAst::Literal(l) => explain_format!("{l}"),
         ExprAst::Func { name, args }
             if name.eq_ignore_ascii_case("filter_fulltext")
                 || name.eq_ignore_ascii_case("filter_text") =>
@@ -199,7 +236,11 @@ pub(crate) fn render_expr_m(e: &ExprAst, ids: &HashMap<String, usize>, logical: 
                 .iter()
                 .map(|a| render_expr_m(a, ids, logical))
                 .collect();
-            format!("{}({})", name.to_ascii_lowercase(), inner.join(", "))
+            explain_format!(
+                "{}({})",
+                name.to_ascii_lowercase(),
+                inner.join_plan_parts(", ")
+            )
         }
         ExprAst::Agg {
             func,
@@ -213,9 +254,9 @@ pub(crate) fn render_expr_m(e: &ExprAst, ids: &HashMap<String, usize>, logical: 
                 args.iter()
                     .map(|a| render_expr_m(a, ids, logical))
                     .collect::<Vec<_>>()
-                    .join(", ")
+                    .join_plan_parts(", ")
             };
-            format!(
+            explain_format!(
                 "{}({}{})",
                 func.as_str(),
                 if *distinct { "distinct " } else { "" },
@@ -231,21 +272,21 @@ pub(crate) fn render_expr_m(e: &ExprAst, ids: &HashMap<String, usize>, logical: 
                     render_expr_m(b, ids, logical),
                 )
             };
-            format!("{ra} {} {rb}", bin_text(*op))
+            explain_format!("{ra} {} {rb}", bin_text(*op))
         }
-        ExprAst::Cmp(a, op, b) => format!(
+        ExprAst::Cmp(a, op, b) => explain_format!(
             "{} {} {}",
             render_expr_m(a, ids, logical),
             cmp_text(*op),
             render_expr_m(b, ids, logical)
         ),
-        ExprAst::Not(a) => format!("NOT {}", render_expr_m(a, ids, logical)),
-        ExprAst::And(a, b) => format!(
+        ExprAst::Not(a) => explain_format!("NOT {}", render_expr_m(a, ids, logical)),
+        ExprAst::And(a, b) => explain_format!(
             "{} AND {}",
             render_expr_m(a, ids, logical),
             render_expr_m(b, ids, logical)
         ),
-        ExprAst::Or(a, b) => format!(
+        ExprAst::Or(a, b) => explain_format!(
             "{} OR {}",
             render_expr_m(a, ids, logical),
             render_expr_m(b, ids, logical)
@@ -263,7 +304,7 @@ fn cmp_operand_m(
     logical: bool,
 ) -> String {
     if matches!(this, ExprAst::Column(_)) && matches!(other, ExprAst::Literal(Literal::Int(_))) {
-        format!("CAST({} AS BigInt)", render_expr_m(this, ids, logical))
+        explain_format!("CAST({} AS BigInt)", render_expr_m(this, ids, logical))
     } else {
         render_expr_m(this, ids, logical)
     }
@@ -271,20 +312,20 @@ fn cmp_operand_m(
 
 pub(crate) fn render_pred_m(p: &Predicate, ids: &HashMap<String, usize>, logical: bool) -> String {
     match p {
-        Predicate::Cmp(a, op, b) => format!(
+        Predicate::Cmp(a, op, b) => explain_format!(
             "{} {} {}",
             cmp_operand_m(a, b, ids, logical),
             cmp_text(*op),
             cmp_operand_m(b, a, ids, logical)
         ),
-        Predicate::Bool(a, op, b) => format!(
+        Predicate::Bool(a, op, b) => explain_format!(
             "{} {} {}",
             wrap_bool_operand(a, render_pred_m(a, ids, logical)),
             bool_text(*op),
             wrap_bool_operand(b, render_pred_m(b, ids, logical))
         ),
-        Predicate::Not(a) => format!("NOT({})", render_pred_m(a, ids, logical)),
-        Predicate::IsNull(e, neg) => format!(
+        Predicate::Not(a) => explain_format!("NOT({})", render_pred_m(a, ids, logical)),
+        Predicate::IsNull(e, neg) => explain_format!(
             "{} IS {}NULL",
             render_expr_m(e, ids, logical),
             if *neg { "NOT " } else { "" }
@@ -294,13 +335,13 @@ pub(crate) fn render_pred_m(p: &Predicate, ids: &HashMap<String, usize>, logical
         {
             let col = render_expr_m(&args[0], ids, logical);
             let pat = match &args[1] {
-                ExprAst::Literal(Literal::Str(s)) => s.clone(),
+                ExprAst::Literal(Literal::Str(s)) => explain_format!("{s}"),
                 other => render_expr_m(other, ids, logical),
             };
-            format!("{col} regex {pat}")
+            explain_format!("{col} regex {pat}")
         }
         Predicate::IsTrue(e) => render_expr_m(e, ids, logical),
-        Predicate::Like(a, b, _, neg) => format!(
+        Predicate::Like(a, b, _, neg) => explain_format!(
             "{} {}LIKE {}",
             render_expr_m(a, ids, logical),
             if *neg { "NOT " } else { "" },
@@ -311,11 +352,11 @@ pub(crate) fn render_pred_m(p: &Predicate, ids: &HashMap<String, usize>, logical
                 .iter()
                 .map(|e| render_expr_m(e, ids, logical))
                 .collect();
-            format!(
+            explain_format!(
                 "{} {}IN ({})",
                 render_expr_m(a, ids, logical),
                 if *neg { "NOT " } else { "" },
-                items.join(", ")
+                items.join_plan_parts(", ")
             )
         }
     }
@@ -441,7 +482,7 @@ pub fn explain_distinct_agg(p: &DistinctAggPlan) -> Vec<String> {
         }
     }
     let anno = |c: &str| match ids.get(c) {
-        Some(i) => format!("{c} (#{i})"),
+        Some(i) => explain_format!("{c} (#{i})"),
         None => c.to_string(),
     };
 
@@ -459,33 +500,42 @@ pub fn explain_distinct_agg(p: &DistinctAggPlan) -> Vec<String> {
             SelectItem::Aggregate(a) => {
                 // `count(DISTINCT c) (#<id>)` — the id trails the whole call
                 let id = ids.get(&a.args[0]).copied().unwrap_or(0);
-                format!("{}(DISTINCT {}) (#{id})", a.func.as_str(), a.args[0])
+                explain_format!("{}(DISTINCT {}) (#{id})", a.func.as_str(), a.args[0])
             }
             _ => String::new(),
         })
         .collect();
-    lines.push(attr(0, &format!("expressions: [{}]", exprs.join(", "))));
+    lines.push(attr(
+        0,
+        &explain_format!("expressions: [{}]", exprs.join_plan_parts(", ")),
+    ));
 
     if has_sort {
         lines.push(header(1, "SORT", 5));
         let skeys: Vec<String> = p
             .order_by
             .iter()
-            .map(|k| format!("{} {}", anno(&k.column), if k.asc { "ASC" } else { "DESC" }))
+            .map(|k| explain_format!("{} {}", anno(&k.column), if k.asc { "ASC" } else { "DESC" }))
             .collect();
-        lines.push(attr(1, &format!("expressions: [{}]", skeys.join(", "))));
+        lines.push(attr(
+            1,
+            &explain_format!("expressions: [{}]", skeys.join_plan_parts(", ")),
+        ));
         let labels: Vec<String> = p
             .items
             .iter()
             .map(|it| match it {
                 SelectItem::Column(c) => c.clone(),
                 SelectItem::Aggregate(a) => {
-                    format!("{}({})", func_label(a.func), a.args[0])
+                    explain_format!("{}({})", func_label(a.func), a.args[0])
                 }
                 _ => String::new(),
             })
             .collect();
-        lines.push(attr(1, &format!("output columns: [{}]", labels.join(", "))));
+        lines.push(attr(
+            1,
+            &explain_format!("output columns: [{}]", labels.join_plan_parts(", ")),
+        ));
     }
 
     let outer_d = if has_sort { 2 } else { 1 };
@@ -493,16 +543,19 @@ pub fn explain_distinct_agg(p: &DistinctAggPlan) -> Vec<String> {
     lines.push(attr(outer_d, "aggregate table index: #6"));
     let agg_txt: Vec<String> = aggs
         .iter()
-        .map(|(f, c)| format!("{}({})", func_label(*f), anno(c)))
+        .map(|(f, c)| explain_format!("{}({})", func_label(*f), anno(c)))
         .collect();
     lines.push(attr(
         outer_d,
-        &format!("aggregate: [{}]", agg_txt.join(", ")),
+        &explain_format!("aggregate: [{}]", agg_txt.join_plan_parts(", ")),
     ));
     if !keys.is_empty() {
         lines.push(attr(outer_d, "group by table index: #7"));
         let kt: Vec<String> = keys.iter().map(|k| anno(k)).collect();
-        lines.push(attr(outer_d, &format!("group by: [{}]", kt.join(", "))));
+        lines.push(attr(
+            outer_d,
+            &explain_format!("group by: [{}]", kt.join_plan_parts(", ")),
+        ));
     }
 
     let inner_d = outer_d + 1;
@@ -515,11 +568,17 @@ pub fn explain_distinct_agg(p: &DistinctAggPlan) -> Vec<String> {
         add_col(&mut inner_cols, c);
     }
     let it: Vec<String> = inner_cols.iter().map(|c| anno(c)).collect();
-    lines.push(attr(inner_d, &format!("group by: [{}]", it.join(", "))));
+    lines.push(attr(
+        inner_d,
+        &explain_format!("group by: [{}]", it.join_plan_parts(", ")),
+    ));
 
     let scan_d = inner_d + 1;
     lines.push(header(scan_d, "TABLE SCAN", 2));
-    lines.push(attr(scan_d, &format!("table name: {alias}({db}.{alias})")));
+    lines.push(attr(
+        scan_d,
+        &explain_format!("table name: {alias}({db}.{alias})"),
+    ));
     lines.push(attr(scan_d, "table index: #1"));
     let mut out = keys.clone();
     for (_, c) in &aggs {
@@ -528,7 +587,7 @@ pub fn explain_distinct_agg(p: &DistinctAggPlan) -> Vec<String> {
     add_col(&mut out, "__rowid");
     lines.push(attr(
         scan_d,
-        &format!("output_columns: [{}]", out.join(", ")),
+        &explain_format!("output_columns: [{}]", out.join_plan_parts(", ")),
     ));
     lines
 }
@@ -582,7 +641,7 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
         ids.insert("__rowid".to_string(), ids.len());
     }
     let anno = |c: &str| match ids.get(c) {
-        Some(i) => format!("{c} (#{i})"),
+        Some(i) => explain_format!("{c} (#{i})"),
         None => c.to_string(),
     };
     let rowid = anno("__rowid");
@@ -599,24 +658,31 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
             SelectItem::Column(c) => Some(anno(c)),
             SelectItem::Aggregate(a) if a.args.is_empty() => {
                 let id = ids.get("__rowid").copied().unwrap_or(0);
-                Some(format!("count(star) (#{id})"))
+                Some(explain_format!("count(star) (#{id})"))
             }
             SelectItem::Aggregate(a) => {
                 let id = ids.get(&a.args[0]).copied().unwrap_or(0);
                 if a.distinct {
-                    Some(format!(
+                    Some(explain_format!(
                         "{}(DISTINCT {}) (#{id})",
                         a.func.as_str(),
                         a.args[0]
                     ))
                 } else {
-                    Some(format!("{}({}) (#{id})", a.func.as_str(), a.args[0]))
+                    Some(explain_format!(
+                        "{}({}) (#{id})",
+                        a.func.as_str(),
+                        a.args[0]
+                    ))
                 }
             }
             _ => None,
         })
         .collect();
-    lines.push(attr(0, &format!("expressions: [{}]", exprs.join(", "))));
+    lines.push(attr(
+        0,
+        &explain_format!("expressions: [{}]", exprs.join_plan_parts(", ")),
+    ));
 
     // The aggregate list as `AGGREGATE` prints it.
     let agg_txt: Vec<String> = p
@@ -629,7 +695,7 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
                 } else {
                     anno(&a.args[0])
                 };
-                Some(format!("{}({})", func_label(a.func), arg))
+                Some(explain_format!("{}({})", func_label(a.func), arg))
             }
             _ => None,
         })
@@ -640,9 +706,12 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
         let skeys: Vec<String> = p
             .order_by
             .iter()
-            .map(|k| format!("{} {}", anno(&k.column), if k.asc { "ASC" } else { "DESC" }))
+            .map(|k| explain_format!("{} {}", anno(&k.column), if k.asc { "ASC" } else { "DESC" }))
             .collect();
-        lines.push(attr(1, &format!("expressions: [{}]", skeys.join(", "))));
+        lines.push(attr(
+            1,
+            &explain_format!("expressions: [{}]", skeys.join_plan_parts(", ")),
+        ));
         let mut out = keys.clone();
         for it in p.items {
             if let SelectItem::Aggregate(a) = it {
@@ -651,37 +720,49 @@ pub fn explain_group_agg(p: &HashAggPlan) -> Vec<String> {
                 } else {
                     a.args[0].clone()
                 };
-                out.push(format!("{}({})", func_label(a.func), arg));
+                out.push(explain_format!("{}({})", func_label(a.func), arg));
             }
         }
-        lines.push(attr(1, &format!("output columns: [{}]", out.join(", "))));
+        lines.push(attr(
+            1,
+            &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
+        ));
     }
 
     let agg_d = if has_sort { 2 } else { 1 };
     lines.push(header(agg_d, "AGGREGATE", 3));
     lines.push(attr(agg_d, "aggregate table index: #3"));
-    lines.push(attr(agg_d, &format!("aggregate: [{}]", agg_txt.join(", "))));
+    lines.push(attr(
+        agg_d,
+        &explain_format!("aggregate: [{}]", agg_txt.join_plan_parts(", ")),
+    ));
     if !keys.is_empty() {
         lines.push(attr(agg_d, "group by table index: #2"));
         let kt: Vec<String> = keys.iter().map(|k| anno(k)).collect();
-        lines.push(attr(agg_d, &format!("group by: [{}]", kt.join(", "))));
+        lines.push(attr(
+            agg_d,
+            &explain_format!("group by: [{}]", kt.join_plan_parts(", ")),
+        ));
     }
     if let Some(h) = p.having {
         lines.push(attr(
             agg_d,
-            &format!("having: {}", render_pred_m(h, &ids, false)),
+            &explain_format!("having: {}", render_pred_m(h, &ids, false)),
         ));
     }
 
     let scan_d = if has_sort { 3 } else { 2 };
     lines.push(header(scan_d, "TABLE SCAN", 2));
-    lines.push(attr(scan_d, &format!("table name: {alias}({db}.{alias})")));
+    lines.push(attr(
+        scan_d,
+        &explain_format!("table name: {alias}({db}.{alias})"),
+    ));
     lines.push(attr(scan_d, "table index: #1"));
     let mut scan_out = keys.clone();
     add_col(&mut scan_out, "__rowid");
     lines.push(attr(
         scan_d,
-        &format!("output_columns: [{}]", scan_out.join(", ")),
+        &explain_format!("output_columns: [{}]", scan_out.join_plan_parts(", ")),
     ));
     lines
 }
@@ -729,7 +810,7 @@ pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
         }
     }
     let anno = |c: &str| match ids.get(c) {
-        Some(i) => format!("{c} (#{i})"),
+        Some(i) => explain_format!("{c} (#{i})"),
         None => c.to_string(),
     };
 
@@ -745,62 +826,74 @@ pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
             SelectItem::Aggregate(a) => {
                 let id = ids.get(&a.args[0]).copied().unwrap_or(0);
                 if a.distinct {
-                    format!("{}(DISTINCT {}) (#{id})", a.func.as_str(), a.args[0])
+                    explain_format!("{}(DISTINCT {}) (#{id})", a.func.as_str(), a.args[0])
                 } else {
-                    format!("{}({}) (#{id})", a.func.as_str(), a.args[0])
+                    explain_format!("{}({}) (#{id})", a.func.as_str(), a.args[0])
                 }
             }
             _ => String::new(),
         })
         .collect();
-    lines.push(attr(0, &format!("expressions: [{}]", exprs.join(", "))));
+    lines.push(attr(
+        0,
+        &explain_format!("expressions: [{}]", exprs.join_plan_parts(", ")),
+    ));
 
     if has_sort {
         lines.push(header(1, "SORT", 5));
         let skeys: Vec<String> = p
             .order_by
             .iter()
-            .map(|k| format!("{} {}", anno(&k.column), if k.asc { "ASC" } else { "DESC" }))
+            .map(|k| explain_format!("{} {}", anno(&k.column), if k.asc { "ASC" } else { "DESC" }))
             .collect();
-        lines.push(attr(1, &format!("expressions: [{}]", skeys.join(", "))));
+        lines.push(attr(
+            1,
+            &explain_format!("expressions: [{}]", skeys.join_plan_parts(", ")),
+        ));
         let mut labels: Vec<String> = keys.clone();
         for it in p.items {
             if let SelectItem::Aggregate(a) = it {
                 let l = if a.distinct {
-                    format!("{}(DISTINCT {})", func_label(a.func), a.args[0])
+                    explain_format!("{}(DISTINCT {})", func_label(a.func), a.args[0])
                 } else {
-                    format!("{}({})", func_label(a.func), a.args[0])
+                    explain_format!("{}({})", func_label(a.func), a.args[0])
                 };
                 labels.push(l);
             }
         }
-        lines.push(attr(1, &format!("output columns: [{}]", labels.join(", "))));
+        lines.push(attr(
+            1,
+            &explain_format!("output columns: [{}]", labels.join_plan_parts(", ")),
+        ));
     }
 
     let merge_d = if has_sort { 2 } else { 1 };
     lines.push(header(merge_d, "MERGE HASH AGGREGATE", 4));
     if !keys.is_empty() {
         let kt: Vec<String> = keys.iter().map(|k| anno(k)).collect();
-        lines.push(attr(merge_d, &format!("group by: [{}]", kt.join(", "))));
+        lines.push(attr(
+            merge_d,
+            &explain_format!("group by: [{}]", kt.join_plan_parts(", ")),
+        ));
     }
     let agg_txt: Vec<String> = aggs
         .iter()
         .map(|(f, c, d)| {
             if *d {
-                format!("{}(DISTINCT {})", func_label(*f), anno(c))
+                explain_format!("{}(DISTINCT {})", func_label(*f), anno(c))
             } else {
-                format!("{}({})", func_label(*f), anno(c))
+                explain_format!("{}({})", func_label(*f), anno(c))
             }
         })
         .collect();
     lines.push(attr(
         merge_d,
-        &format!("aggregates: [{}]", agg_txt.join(", ")),
+        &explain_format!("aggregates: [{}]", agg_txt.join_plan_parts(", ")),
     ));
     if let Some(h) = p.having {
         lines.push(attr(
             merge_d,
-            &format!("having: {}", render_pred_m(h, &ids, false)),
+            &explain_format!("having: {}", render_pred_m(h, &ids, false)),
         ));
     }
 
@@ -808,7 +901,10 @@ pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
     lines.push(header(hash_d, "HASH AGGREGATE", 3));
     if !keys.is_empty() {
         let kt: Vec<String> = keys.iter().map(|k| anno(k)).collect();
-        lines.push(attr(hash_d, &format!("group by: [{}]", kt.join(", "))));
+        lines.push(attr(
+            hash_d,
+            &explain_format!("group by: [{}]", kt.join_plan_parts(", ")),
+        ));
     }
     let distinct_cols: Vec<String> = aggs
         .iter()
@@ -818,7 +914,10 @@ pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
     if !distinct_cols.is_empty() {
         lines.push(attr(
             hash_d,
-            &format!("distinct columns: [{}]", distinct_cols.join(", ")),
+            &explain_format!(
+                "distinct columns: [{}]",
+                distinct_cols.join_plan_parts(", ")
+            ),
         ));
     }
     let non_distinct: Vec<String> = aggs
@@ -829,13 +928,19 @@ pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
     if !non_distinct.is_empty() {
         lines.push(attr(
             hash_d,
-            &format!("non-distinct columns: [{}]", non_distinct.join(", ")),
+            &explain_format!(
+                "non-distinct columns: [{}]",
+                non_distinct.join_plan_parts(", ")
+            ),
         ));
     }
 
     let scan_d = hash_d + 1;
     lines.push(header(scan_d, "TABLE SCAN", 2));
-    lines.push(attr(scan_d, &format!("table name: {alias}({db}.{alias})")));
+    lines.push(attr(
+        scan_d,
+        &explain_format!("table name: {alias}({db}.{alias})"),
+    ));
     lines.push(attr(scan_d, "table index: #1"));
     let mut out = keys.clone();
     for (_, c, _) in &aggs {
@@ -844,7 +949,7 @@ pub fn explain_hash_agg(p: &HashAggPlan) -> Vec<String> {
     add_col(&mut out, "__rowid");
     lines.push(attr(
         scan_d,
-        &format!("output_columns: [{}]", out.join(", ")),
+        &explain_format!("output_columns: [{}]", out.join_plan_parts(", ")),
     ));
     lines
 }
@@ -954,9 +1059,9 @@ pub fn explain_select(p: &SelectPlan) -> Vec<String> {
     lines.push(attr(0, "table index: #4"));
     lines.push(attr(
         0,
-        &format!(
+        &explain_format!(
             "expressions: [{}]",
-            project_exprs(p.items, p.schema, p.logical, &ids).join(", ")
+            project_exprs(p.items, p.schema, p.logical, &ids).join_plan_parts(", ")
         ),
     ));
 
@@ -984,7 +1089,7 @@ pub fn explain_select(p: &SelectPlan) -> Vec<String> {
                                     if args.is_empty() && name.eq_ignore_ascii_case("row_id"));
                         let col = if is_row_id {
                             match ids.get("__rowid") {
-                                Some(id) => format!("ROW_ID (#{id})"),
+                                Some(id) => explain_format!("ROW_ID (#{id})"),
                                 None => "ROW_ID".to_string(),
                             }
                         } else {
@@ -993,12 +1098,12 @@ pub fn explain_select(p: &SelectPlan) -> Vec<String> {
                                     render_expr_m(e, &ids, p.logical)
                                 }
                                 _ => match ids.get(&k.column) {
-                                    Some(id) => format!("{} (#{id})", k.column),
+                                    Some(id) => explain_format!("{} (#{id})", k.column),
                                     None => k.column.clone(),
                                 },
                             }
                         };
-                        format!("{col} {}", if k.asc { "ASC" } else { "DESC" })
+                        explain_format!("{col} {}", if k.asc { "ASC" } else { "DESC" })
                     })
                     .collect();
                 let label = if top {
@@ -1006,15 +1111,21 @@ pub fn explain_select(p: &SelectPlan) -> Vec<String> {
                 } else {
                     "expressions"
                 };
-                lines.push(attr(d, &format!("{label}: [{}]", keys.join(", "))));
+                lines.push(attr(
+                    d,
+                    &explain_format!("{label}: [{}]", keys.join_plan_parts(", ")),
+                ));
                 if top {
-                    lines.push(attr(d, &format!("limit: {}", p.limit.unwrap_or(0))));
+                    lines.push(attr(d, &explain_format!("limit: {}", p.limit.unwrap_or(0))));
                 }
                 let mut out = scan_out.clone();
                 for c in &sort_cols {
                     add_col(&mut out, c);
                 }
-                lines.push(attr(d, &format!("output columns: [{}]", out.join(", "))));
+                lines.push(attr(
+                    d,
+                    &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
+                ));
             }
             "AGGREGATE" => {
                 lines.push(attr(d, "aggregate table index: #5"));
@@ -1023,33 +1134,45 @@ pub fn explain_select(p: &SelectPlan) -> Vec<String> {
                 let gb: Vec<String> = project_cols
                     .iter()
                     .map(|c| match ids.get(c) {
-                        Some(id) => format!("{c} (#{id})"),
+                        Some(id) => explain_format!("{c} (#{id})"),
                         None => c.clone(),
                     })
                     .collect();
-                lines.push(attr(d, &format!("group by: [{}]", gb.join(", "))));
+                lines.push(attr(
+                    d,
+                    &explain_format!("group by: [{}]", gb.join_plan_parts(", ")),
+                ));
             }
             "FILTER" => {
                 let f = p
                     .where_pred
                     .map(|w| render_pred_m(w, &ids, p.logical))
                     .unwrap_or_default();
-                lines.push(attr(d, &format!("filter: {f}")));
+                lines.push(attr(d, &explain_format!("filter: {f}")));
                 let mut out = scan_out.clone();
                 for c in &filter_cols {
                     add_col(&mut out, c);
                 }
-                lines.push(attr(d, &format!("output columns: [{}]", out.join(", "))));
+                lines.push(attr(
+                    d,
+                    &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
+                ));
             }
             _ => {
-                lines.push(attr(d, &format!("table name: {alias}({db}.{alias})")));
+                lines.push(attr(
+                    d,
+                    &explain_format!("table name: {alias}({db}.{alias})"),
+                ));
                 lines.push(attr(d, "table index: #1"));
                 let key = if p.logical {
                     "output columns"
                 } else {
                     "output_columns"
                 };
-                lines.push(attr(d, &format!("{key}: [{}]", scan_out.join(", "))));
+                lines.push(attr(
+                    d,
+                    &explain_format!("{key}: [{}]", scan_out.join_plan_parts(", ")),
+                ));
             }
         }
     }
@@ -1068,19 +1191,19 @@ fn project_exprs(
             SelectItem::Star => {
                 for c in schema {
                     out.push(match ids.get(c) {
-                        Some(i) => format!("{c} (#{i})"),
+                        Some(i) => explain_format!("{c} (#{i})"),
                         None => c.clone(),
                     });
                 }
             }
             SelectItem::Column(c) => out.push(match ids.get(c) {
-                Some(i) => format!("{c} (#{i})"),
+                Some(i) => explain_format!("{c} (#{i})"),
                 None => c.clone(),
             }),
             SelectItem::Expr(e) => out.push(render_expr_m(e, ids, logical)),
             SelectItem::Func { name, args } if name.eq_ignore_ascii_case("row_id") => {
                 out.push(match ids.get("__rowid") {
-                    Some(i) => format!("ROW_ID (#{i})"),
+                    Some(i) => explain_format!("ROW_ID (#{i})"),
                     None => "ROW_ID".to_string(),
                 });
             }
@@ -1089,10 +1212,10 @@ fn project_exprs(
                     .iter()
                     .map(|a| render_expr_m(a, ids, logical))
                     .collect();
-                out.push(format!(
+                out.push(explain_format!(
                     "{}({})",
                     name.to_ascii_lowercase(),
-                    inner.join(", ")
+                    inner.join_plan_parts(", ")
                 ));
             }
             _ => {}
@@ -1110,14 +1233,14 @@ fn func_expr_text(e: &ExprAst) -> Option<String> {
                 .iter()
                 .map(|a| match a {
                     ExprAst::Column(c) => c.clone(),
-                    ExprAst::Literal(l) => l.to_slt_string(),
+                    ExprAst::Literal(l) => explain_format!("{l}"),
                     other => render_expr(other, &HashMap::new()),
                 })
                 .collect();
-            Some(format!(
+            Some(explain_format!(
                 "{}({})",
                 name.to_ascii_lowercase(),
-                inner.join(",")
+                inner.join_plan_parts(",")
             ))
         }
         _ => None,
@@ -1125,7 +1248,7 @@ fn func_expr_text(e: &ExprAst) -> Option<String> {
 }
 
 /// The column and pattern of a `regex(col, pattern)` predicate.
-pub(crate) fn regex_pred(p: &Predicate) -> Option<(String, String)> {
+pub(crate) fn regex_pred(p: &Predicate) -> Option<(&str, &str)> {
     let Predicate::IsTrue(ExprAst::Func { name, args }) = p else {
         return None;
     };
@@ -1133,11 +1256,11 @@ pub(crate) fn regex_pred(p: &Predicate) -> Option<(String, String)> {
         return None;
     }
     let col = match &args[0] {
-        ExprAst::Column(c) => c.clone(),
+        ExprAst::Column(c) => c.as_str(),
         _ => return None,
     };
     let pat = match &args[1] {
-        ExprAst::Literal(Literal::Str(s)) => s.clone(),
+        ExprAst::Literal(Literal::Str(s)) => s.as_str(),
         _ => return None,
     };
     Some((col, pat))
@@ -1205,12 +1328,12 @@ fn fulltext_filter_text(args: &[ExprAst]) -> String {
     let quoted: Vec<String> = args
         .iter()
         .map(|a| match a {
-            ExprAst::Literal(Literal::Str(s)) => format!("'{s}'"),
-            ExprAst::Column(c) => format!("'{c}'"),
+            ExprAst::Literal(Literal::Str(s)) => explain_format!("'{s}'"),
+            ExprAst::Column(c) => explain_format!("'{c}'"),
             other => render_expr(other, &HashMap::new()),
         })
         .collect();
-    format!("FILTER_FULLTEXT({})", quoted.join(", "))
+    explain_format!("FILTER_FULLTEXT({})", quoted.join_plan_parts(", "))
 }
 
 /// True when every column referenced by `p` is indexed and `p` uses neither
@@ -1279,15 +1402,15 @@ fn fulltext_cols(p: &Predicate, out: &mut Vec<String>) {
 /// JSON paths lose their quotes (`value1`, `$.year`).
 fn lit_plain(l: &Literal) -> String {
     match l {
-        Literal::Str(s) => s.clone(),
-        other => other.to_slt_string(),
+        Literal::Str(s) => explain_format!("{s}"),
+        other => explain_format!("{other}"),
     }
 }
 
 /// Renders one operand of an index-filter comparison.
 fn idx_operand(e: &ExprAst, ann: &dyn Fn(&str) -> String, cast: &dyn Fn(&str) -> bool) -> String {
     match e {
-        ExprAst::Column(c) if cast(c) => format!("CAST({} AS BigInt)", ann(c)),
+        ExprAst::Column(c) if cast(c) => explain_format!("CAST({} AS BigInt)", ann(c)),
         ExprAst::Column(c) => ann(c),
         ExprAst::Func { name, args } if name.starts_with("json_extract") => {
             let col = match args.first() {
@@ -1301,7 +1424,7 @@ fn idx_operand(e: &ExprAst, ann: &dyn Fn(&str) -> String, cast: &dyn Fn(&str) ->
                     _ => None,
                 })
                 .unwrap_or_default();
-            format!("({col} {name} {path})")
+            explain_format!("({col} {name} {path})")
         }
         // A functional-index expression (`sqrt(c1)`, `substring(c2, 0, 5)`).
         ExprAst::Func { name, args } => {
@@ -1312,7 +1435,11 @@ fn idx_operand(e: &ExprAst, ann: &dyn Fn(&str) -> String, cast: &dyn Fn(&str) ->
                     other => render_expr(other, &HashMap::new()),
                 })
                 .collect();
-            format!("{}({})", name.to_ascii_lowercase(), inner.join(", "))
+            explain_format!(
+                "{}({})",
+                name.to_ascii_lowercase(),
+                inner.join_plan_parts(", ")
+            )
         }
         ExprAst::Literal(l) => lit_plain(l),
         other => render_expr(other, &HashMap::new()),
@@ -1330,7 +1457,7 @@ fn wrap_bool_operand(p: &Predicate, s: String) -> String {
     if is_fulltext_pred(p) {
         s
     } else {
-        format!("({s})")
+        explain_format!("({s})")
     }
 }
 
@@ -1345,14 +1472,17 @@ fn idx_json_pred(name: &str, args: &[ExprAst], ann: &dyn Fn(&str) -> String) -> 
         _ => None,
     });
     match (name, args.len()) {
-        ("json_exists_path", 2) => Some(format!("{col} json_exists_path {}", second?)),
-        ("json_contains", 2) => Some(format!("{col} json_contains {}", second?)),
+        ("json_exists_path", 2) => Some(explain_format!("{col} json_exists_path {}", second?)),
+        ("json_contains", 2) => Some(explain_format!("{col} json_contains {}", second?)),
         ("json_contains", 3) => {
             let third = match args.get(2) {
                 Some(ExprAst::Literal(l)) => lit_plain(l),
                 _ => return None,
             };
-            Some(format!("json_contains({col}, {}, {third})", second?))
+            Some(explain_format!(
+                "json_contains({col}, {}, {third})",
+                second?
+            ))
         }
         _ => None,
     }
@@ -1374,25 +1504,25 @@ fn idx_pred(
             let operand = |e: &ExprAst, partner_is_func: bool| {
                 if partner_is_func {
                     if let ExprAst::Literal(Literal::Int(i)) = e {
-                        return format!("CAST({i} AS Double)");
+                        return explain_format!("CAST({i} AS Double)");
                     }
                 }
                 idx_operand(e, ann, cast)
             };
-            format!(
+            explain_format!(
                 "{} {} {}",
                 operand(a, is_func(b)),
                 cmp_text(*op),
                 operand(b, is_func(a))
             )
         }
-        Predicate::Bool(a, op, b) => format!(
+        Predicate::Bool(a, op, b) => explain_format!(
             "{} {} {}",
             wrap_bool_operand(a, idx_pred(a, ann, cast, funcs)),
             bool_text(*op),
             wrap_bool_operand(b, idx_pred(b, ann, cast, funcs))
         ),
-        Predicate::Not(a) => format!("NOT({})", idx_pred(a, ann, cast, funcs)),
+        Predicate::Not(a) => explain_format!("NOT({})", idx_pred(a, ann, cast, funcs)),
         Predicate::IsTrue(ExprAst::Func { name, args })
             if name.eq_ignore_ascii_case("regex") && args.len() == 2 =>
         {
@@ -1401,10 +1531,10 @@ fn idx_pred(
                 other => render_expr(other, &HashMap::new()),
             };
             let pat = match &args[1] {
-                ExprAst::Literal(Literal::Str(s)) => s.clone(),
+                ExprAst::Literal(Literal::Str(s)) => explain_format!("{s}"),
                 other => render_expr(other, &HashMap::new()),
             };
-            format!("{col} regex {pat}")
+            explain_format!("{col} regex {pat}")
         }
         Predicate::IsTrue(e) => {
             if let ExprAst::Func { args, .. } = e {
@@ -1434,7 +1564,7 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
         .map(|(d, _)| d)
         .unwrap_or("default_db");
     let ann = |c: &str| match p.schema.iter().position(|x| x == c) {
-        Some(i) => format!("{c} (#1.{i})"),
+        Some(i) => explain_format!("{c} (#1.{i})"),
         None => c.to_string(),
     };
     // A comparison widens an integer column to BigInt, but never a varchar/date.
@@ -1460,7 +1590,7 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
             let iname = p
                 .index_names
                 .iter()
-                .find(|(cc, _)| cc == bare(&col))
+                .find(|(cc, _)| cc == bare(col))
                 .map(|(_, n)| n.clone());
             if let Some(iname) = iname {
                 // C++ rewrites only when the column has sparse-gram parameters
@@ -1468,10 +1598,10 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
                 let params = p
                     .sparsegram
                     .iter()
-                    .find(|(c, _, _, _)| c == bare(&col))
+                    .find(|(c, _, _, _)| c == bare(col))
                     .map(|(_, min_n, max_n, fold)| (*min_n, *max_n, *fold));
                 if let Some((min_n, max_n, fold)) = params {
-                    let mut runs = extract_regex_literal_runs(&pat, false, fold);
+                    let mut runs = extract_regex_literal_runs(pat, false, fold);
                     // A run the analyzer turns into no gram cannot be pushed
                     // down: an empty full-text query is an error, not an
                     // empty result.
@@ -1481,7 +1611,7 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
                     if !runs.is_empty() {
                         for r in runs {
                             idx_parts.push((
-                                format!(
+                                explain_format!(
                                     "FILTER_FULLTEXT('{col}@{iname}', '{r}', 'operator=and;similarity=boolean')"
                                 ),
                                 true,
@@ -1505,19 +1635,19 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
     // One conjunct is left bare; several are joined by ` AND `, each wrapped in
     // parentheses except a bare full-text filter.
     let index_filter = if idx_parts.len() == 1 {
-        idx_parts[0].0.clone()
+        explain_format!("{}", idx_parts[0].0)
     } else {
         idx_parts
             .iter()
             .map(|(s, bare_ft)| {
                 if *bare_ft {
-                    s.clone()
+                    explain_format!("{s}")
                 } else {
-                    format!("({s})")
+                    explain_format!("({s})")
                 }
             })
             .collect::<Vec<_>>()
-            .join(" AND ")
+            .join_plan_parts(" AND ")
     };
 
     // 1. column ids (bottom-up): leftover-filter columns, sort keys, projection.
@@ -1572,9 +1702,9 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
     lines.push(attr(0, "table index: #4"));
     lines.push(attr(
         0,
-        &format!(
+        &explain_format!(
             "expressions: [{}]",
-            project_exprs(p.items, p.schema, false, &ids).join(", ")
+            project_exprs(p.items, p.schema, false, &ids).join_plan_parts(", ")
         ),
     ));
 
@@ -1593,10 +1723,10 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
             .iter()
             .map(|k| {
                 let col = match ids.get(&k.column) {
-                    Some(id) => format!("{} (#{id})", k.column),
+                    Some(id) => explain_format!("{} (#{id})", k.column),
                     None => k.column.clone(),
                 };
-                format!("{col} {}", if k.asc { "ASC" } else { "DESC" })
+                explain_format!("{col} {}", if k.asc { "ASC" } else { "DESC" })
             })
             .collect();
         let key_label = if top {
@@ -1604,16 +1734,22 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
         } else {
             "expressions"
         };
-        lines.push(attr(1, &format!("{key_label}: [{}]", keys.join(", "))));
+        lines.push(attr(
+            1,
+            &explain_format!("{key_label}: [{}]", keys.join_plan_parts(", ")),
+        ));
         if top {
-            lines.push(attr(1, &format!("limit: {}", p.limit.unwrap_or(0))));
+            lines.push(attr(1, &explain_format!("limit: {}", p.limit.unwrap_or(0))));
         }
         let mut out = leftover_cols.clone();
         for c in &sort_cols {
             add_col(&mut out, c);
         }
         add_col(&mut out, "__rowid");
-        lines.push(attr(1, &format!("output columns: [{}]", out.join(", "))));
+        lines.push(attr(
+            1,
+            &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
+        ));
     }
     if has_filter {
         depth += 1;
@@ -1622,21 +1758,24 @@ pub fn explain_index_scan(p: &IndexScanPlan) -> Option<Vec<String>> {
             .iter()
             .map(|c| render_pred_m(c, &ids, false))
             .collect::<Vec<_>>()
-            .join(" AND ");
-        lines.push(attr(depth, &format!("filter: {f}")));
+            .join_plan_parts(" AND ");
+        lines.push(attr(depth, &explain_format!("filter: {f}")));
         let mut out = leftover_cols.clone();
         add_col(&mut out, "__rowid");
         lines.push(attr(
             depth,
-            &format!("output columns: [{}]", out.join(", ")),
+            &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
         ));
     }
 
     let d = depth + 1;
     lines.push(header(d, "INDEX SCAN", index_id));
-    lines.push(attr(d, &format!("table name: {alias}({db}.{alias})")));
+    lines.push(attr(
+        d,
+        &explain_format!("table name: {alias}({db}.{alias})"),
+    ));
     lines.push(attr(d, "table index: #1"));
-    lines.push(attr(d, &format!("filter: {index_filter}")));
+    lines.push(attr(d, &explain_format!("filter: {index_filter}")));
     lines.push(attr(d, "output_columns: [__rowid]"));
     Some(lines)
 }
@@ -1685,11 +1824,11 @@ pub fn explain_logical_join(
         }
     }
     let annotate = |c: &str| match ids.get(bare(c)) {
-        Some(i) => format!("{} (#{i})", bare(c)),
+        Some(i) => explain_format!("{} (#{i})", bare(c)),
         None => bare(c).to_string(),
     };
 
-    let join_cols = format!("{lk}, __rowid, {rk}, __rowid");
+    let join_cols = explain_format!("{lk}, __rowid, {rk}, __rowid");
     let has_filter = where_pred.is_some();
     let project_id = if has_filter { 6 } else { 5 };
 
@@ -1703,7 +1842,10 @@ pub fn explain_logical_join(
             _ => None,
         })
         .collect();
-    lines.push(attr(0, &format!("expressions: [{}]", exprs.join(", "))));
+    lines.push(attr(
+        0,
+        &explain_format!("expressions: [{}]", exprs.join_plan_parts(", ")),
+    ));
 
     let mut d = 0;
     if let Some(w) = where_pred {
@@ -1711,33 +1853,36 @@ pub fn explain_logical_join(
         lines.push(header(1, "FILTER", 5));
         lines.push(attr(
             1,
-            &format!("filter: {}", render_pred_m(w, &ids, true)),
+            &explain_format!("filter: {}", render_pred_m(w, &ids, true)),
         ));
         let mut out = join_cols.clone();
         for c in &filter_cols {
-            out.push_str(&format!(", {}", bare(c)));
+            out.push_str(&explain_format!(", {}", bare(c)));
         }
-        lines.push(attr(1, &format!("output columns: [{out}]")));
+        lines.push(attr(1, &explain_format!("output columns: [{out}]")));
     }
 
     d += 1;
-    lines.push(format!(
+    lines.push(explain_format!(
         "{}-> {}(4)",
         " ".repeat(2 * d - 1),
         join.kind.label()
     ));
-    lines.push(attr(1, &format!("filters: [{} (#0) = {} (#1)", lk, rk)));
-    lines.push(attr(1, &format!("output columns: [{join_cols}]")));
+    lines.push(attr(
+        1,
+        &explain_format!("filters: [{} (#0) = {} (#1)", lk, rk),
+    ));
+    lines.push(attr(1, &explain_format!("output columns: [{join_cols}]")));
 
     d += 1;
     lines.push(header(d, "TABLE SCAN", 2));
-    lines.push(attr(d, &format!("table name: {lt}({ld}.{lt})")));
+    lines.push(attr(d, &explain_format!("table name: {lt}({ld}.{lt})")));
     lines.push(attr(d, "table index: #1"));
-    lines.push(attr(d, &format!("output columns: [{lk}, __rowid]")));
+    lines.push(attr(d, &explain_format!("output columns: [{lk}, __rowid]")));
     lines.push(header(d, "TABLE SCAN", 3));
-    lines.push(attr(d, &format!("table name: {rt}({rd}.{rt})")));
+    lines.push(attr(d, &explain_format!("table name: {rt}({rd}.{rt})")));
     lines.push(attr(d, "table index: #2"));
-    lines.push(attr(d, &format!("output columns: [{rk}, __rowid]")));
+    lines.push(attr(d, &explain_format!("output columns: [{rk}, __rowid]")));
     lines
 }
 
@@ -1786,23 +1931,29 @@ pub fn explain_count_star(table: &str, where_pred: Option<&Predicate>, multi: bo
     lines.push(attr(1, "aggregate table index: #3"));
     lines.push(attr(
         1,
-        &format!("aggregate: [COUNT(__rowid (#{rowid_id}))]"),
+        &explain_format!("aggregate: [COUNT(__rowid (#{rowid_id}))]"),
     ));
     if let Some(w) = where_pred {
         lines.push(header(2, "FILTER", 3));
         lines.push(attr(
             2,
-            &format!("filter: {}", render_pred_m(w, &ids, false)),
+            &explain_format!("filter: {}", render_pred_m(w, &ids, false)),
         ));
-        lines.push(attr(2, &format!("output columns: [{}]", out.join(", "))));
+        lines.push(attr(
+            2,
+            &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
+        ));
     }
     let scan_d = if has_filter { 3 } else { 2 };
     lines.push(header(scan_d, "TABLE SCAN", 2));
-    lines.push(attr(scan_d, &format!("table name: {alias}({db}.{alias})")));
+    lines.push(attr(
+        scan_d,
+        &explain_format!("table name: {alias}({db}.{alias})"),
+    ));
     lines.push(attr(scan_d, "table index: #1"));
     lines.push(attr(
         scan_d,
-        &format!("output_columns: [{}]", out.join(", ")),
+        &explain_format!("output_columns: [{}]", out.join_plan_parts(", ")),
     ));
     lines
 }
@@ -1860,21 +2011,23 @@ pub fn explain_logical_agg(
             // its name, a computed expression is wrapped in parentheses.
             let arg_bare = match &expr {
                 ExprAst::Column(c) => c.clone(),
-                other => format!("({})", render_expr_m(other, &HashMap::new(), false)),
+                other => explain_format!("({})", render_expr_m(other, &HashMap::new(), false)),
             };
             let arg_id = render_expr_m(&expr, &in_ids, true);
             let upper = |f: AggFunc| f.as_str().to_ascii_uppercase();
             if matches!(a.func, AggFunc::Avg) {
-                agg_list.push(format!("{}({})", upper(AggFunc::Sum), arg_id));
-                agg_list.push(format!("{}({})", upper(AggFunc::Count), arg_id));
+                agg_list.push(explain_format!("{}({})", upper(AggFunc::Sum), arg_id));
+                agg_list.push(explain_format!("{}({})", upper(AggFunc::Count), arg_id));
                 let (s, c) = (next_out, next_out + 1);
                 next_out += 2;
-                proj_exprs.push(format!("sum({arg_bare}) (#{s}) / count({arg_bare}) (#{c})"));
+                proj_exprs.push(explain_format!(
+                    "sum({arg_bare}) (#{s}) / count({arg_bare}) (#{c})"
+                ));
             } else {
-                agg_list.push(format!("{}({})", upper(a.func), arg_id));
+                agg_list.push(explain_format!("{}({})", upper(a.func), arg_id));
                 let o = next_out;
                 next_out += 1;
-                proj_exprs.push(format!("{}({arg_bare}) (#{o})", a.func.as_str()));
+                proj_exprs.push(explain_format!("{}({arg_bare}) (#{o})", a.func.as_str()));
             }
         }
     }
@@ -1890,28 +2043,40 @@ pub fn explain_logical_agg(
     lines.push(attr(0, "table index: #4"));
     lines.push(attr(
         0,
-        &format!("expressions: [{}]", proj_exprs.join(", ")),
+        &explain_format!("expressions: [{}]", proj_exprs.join_plan_parts(", ")),
     ));
     lines.push(header(1, "AGGREGATE", 3));
     lines.push(attr(1, "aggregate table index: #3"));
-    lines.push(attr(1, &format!("aggregate: [{}]", agg_list.join(", "))));
+    lines.push(attr(
+        1,
+        &explain_format!("aggregate: [{}]", agg_list.join_plan_parts(", ")),
+    ));
     if !keys.is_empty() {
         lines.push(attr(1, "group by table index: #2"));
         let kt: Vec<String> = keys
             .iter()
             .map(|k| match in_ids.get(k) {
-                Some(i) => format!("{k} (#{i})"),
+                Some(i) => explain_format!("{k} (#{i})"),
                 None => k.clone(),
             })
             .collect();
-        lines.push(attr(1, &format!("group by: [{}]", kt.join(", "))));
+        lines.push(attr(
+            1,
+            &explain_format!("group by: [{}]", kt.join_plan_parts(", ")),
+        ));
     }
     lines.push(header(2, "TABLE SCAN", 2));
-    lines.push(attr(2, &format!("table name: {alias}({db}.{alias})")));
+    lines.push(attr(
+        2,
+        &explain_format!("table name: {alias}({db}.{alias})"),
+    ));
     lines.push(attr(2, "table index: #1"));
     let mut out = in_cols.clone();
     add_col(&mut out, "__rowid");
-    lines.push(attr(2, &format!("output columns: [{}]", out.join(", "))));
+    lines.push(attr(
+        2,
+        &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
+    ));
     Some(lines)
 }
 
@@ -1920,7 +2085,7 @@ pub fn explain_logical_delete(table: &str, where_pred: Option<&Predicate>) -> Ve
     let qualified = if table.contains('.') {
         table.to_string()
     } else {
-        format!("default_db.{table}")
+        explain_format!("default_db.{table}")
     };
     let mut ids: HashMap<String, usize> = HashMap::new();
     let mut cols: Vec<String> = Vec::new();
@@ -1935,14 +2100,17 @@ pub fn explain_logical_delete(table: &str, where_pred: Option<&Predicate>) -> Ve
     let mut out = cols.clone();
     add_col(&mut out, "__rowid");
 
-    let mut lines = vec![format!("DELETE FROM {qualified}")];
+    let mut lines = vec![explain_format!("DELETE FROM {qualified}")];
     if let Some(w) = where_pred {
         lines.push(header(1, "FILTER", 4));
         lines.push(attr(
             1,
-            &format!("filter: {}", render_pred_m(w, &ids, true)),
+            &explain_format!("filter: {}", render_pred_m(w, &ids, true)),
         ));
-        lines.push(attr(1, &format!("output columns: [{}]", out.join(", "))));
+        lines.push(attr(
+            1,
+            &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
+        ));
     }
     lines.push(header(
         if where_pred.is_some() { 2 } else { 1 },
@@ -1956,7 +2124,7 @@ pub fn explain_logical_delete(table: &str, where_pred: Option<&Predicate>) -> Ve
         .unwrap_or("default_db");
     lines.push(attr(
         if where_pred.is_some() { 2 } else { 1 },
-        &format!("table name: {alias}({db}.{alias})"),
+        &explain_format!("table name: {alias}({db}.{alias})"),
     ));
     lines.push(attr(
         if where_pred.is_some() { 2 } else { 1 },
@@ -1964,7 +2132,7 @@ pub fn explain_logical_delete(table: &str, where_pred: Option<&Predicate>) -> Ve
     ));
     lines.push(attr(
         if where_pred.is_some() { 2 } else { 1 },
-        &format!("output columns: [{}]", out.join(", ")),
+        &explain_format!("output columns: [{}]", out.join_plan_parts(", ")),
     ));
     lines
 }
@@ -1979,14 +2147,17 @@ pub fn explain_create_table(
         .iter()
         .map(|(n, ty, default)| {
             let d = default.clone().unwrap_or_else(|| "Null".to_string());
-            format!("{n} {ty} default {d}")
+            explain_format!("{n} {ty} default {d}")
         })
         .collect();
     vec![
         " CREATE TABLE (2)".to_string(),
-        attr(0, &format!("database name: {db}")),
-        attr(0, &format!("table name: {name}")),
-        attr(0, &format!("columns: [{}]", rendered.join(", "))),
+        attr(0, &explain_format!("database name: {db}")),
+        attr(0, &explain_format!("table name: {name}")),
+        attr(
+            0,
+            &explain_format!("columns: [{}]", rendered.join_plan_parts(", ")),
+        ),
         attr(0, "conflict type: Issue error"),
         attr(0, "output columns: [OK]"),
     ]

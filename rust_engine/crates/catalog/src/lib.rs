@@ -21,8 +21,11 @@
 pub mod layout;
 /// Versioned metadata cache (C++ `MetaCache`).
 pub mod meta_cache;
+mod pg_oid;
 /// C++-compatible value encoding for catalog records (spec §8.6).
 pub mod value_format;
+
+pub use pg_oid::PgObject;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
@@ -416,10 +419,8 @@ fn last_op_per_key(mut items: Vec<BatchItem>) -> Vec<BatchItem> {
 }
 
 impl Catalog {
-    /// A catalog whose **sole** persisted representation is the C++ key space
-    /// (plan §2.6.1 item ④). There is no other kind: the engine, and everything
-    /// that opens a catalog, writes exactly the keys and values a C++ engine
-    /// reads.
+    /// Native metadata uses the C++ key space (plan §2.6.1 item ④).
+    /// Optional PostgreSQL object IDs are stored under their own prefix.
     pub fn with_store(store: Arc<dyn MetaStore>) -> Self {
         Self {
             store,

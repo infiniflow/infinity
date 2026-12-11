@@ -301,7 +301,7 @@ pub trait ChunkSource: Send {
             while !state.complete {
                 self.next(&mut state).await?;
                 for block in std::mem::take(&mut state.data_blocks) {
-                    rows.extend(block.into_rows());
+                    rows.extend(block.into_rows_checked()?);
                 }
             }
             Ok(rows)
@@ -472,10 +472,7 @@ async fn run_serial(
     run_fragment(&mut operators, &mut ctx, &mut states, source).await?;
     // Nothing consumes the head's output, so it is still in its own state.
     let head = operators.len() - 1;
-    let rows = std::mem::take(&mut states.state_mut(head).data_blocks)
-        .into_iter()
-        .flat_map(DataChunk::into_rows)
-        .collect();
+    let rows = DataChunk::collect_rows(std::mem::take(&mut states.state_mut(head).data_blocks))?;
     Ok((names, rows))
 }
 
@@ -706,6 +703,11 @@ pub async fn run_operators(
     if operators.is_empty() {
         // A plan with no operator above the scan: the source is the result.
         return Ok((names, source.collect().await?));
+    }
+    // A PG request keeps the source incremental instead of materializing it
+    // upfront to split the row-local prefix into tasklets.
+    if crate::engine::pg_compat::materialization::active() {
+        return run_serial(operators, names, source).await;
     }
     // `PhysicalOperatorType` has no exchange operator: the first operator that
     // needs the whole relation is where the parallel fragment ends.
@@ -1017,7 +1019,7 @@ mod tests {
             kind: PhysicalOperatorType::Filter,
         })];
         let mut states = OperatorStates::new(&operators);
-        states.source.data_blocks = crate::chunk::DataChunk::from_rows(1, rows(3));
+        states.source.data_blocks = crate::chunk::DataChunk::from_rows(1, rows(3)).unwrap();
         let taken = states.take_prev(0);
         assert_eq!(taken.len(), 1);
         assert!(states.source.data_blocks.is_empty());

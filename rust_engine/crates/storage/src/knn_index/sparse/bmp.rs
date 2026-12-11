@@ -151,6 +151,21 @@ type BlockTerms = Vec<(i32, Vec<(u8, f32)>)>;
 /// One document: `(row id, [(term, value)])`, terms sorted ascending.
 pub type SparseDoc = (u64, Vec<(i32, f32)>);
 
+/// Upper bound for buffers owned while building a temporary BMP with
+/// [`encode_bmp`] and opening it with [`BmpReader::from_bytes`]. Each term has
+/// an inverted-list header even if it has no postings. Every nonzero can add
+/// a forward term group and a block maximum, plus copies in the byte image.
+pub fn temporary_index_bytes(block_size: usize, docs: &[SparseDoc], term_count: usize) -> usize {
+    let blocks = docs.len().div_ceil(block_size.max(1));
+    let nonzeros = docs.iter().map(|(_, entries)| entries.len()).sum::<usize>();
+    term_count
+        .saturating_mul(128)
+        .saturating_add(nonzeros.saturating_mul(512))
+        .saturating_add(blocks.saturating_mul(256))
+        .saturating_add(docs.len().saturating_mul(16))
+        .saturating_add(256)
+}
+
 /// Writes the BMP index for `docs` (already in row order) and returns the bytes.
 pub fn encode_bmp(
     block_size: usize,
@@ -409,6 +424,10 @@ impl BmpReader {
 
     pub fn doc_count(&self) -> usize {
         self.doc_ids.len()
+    }
+
+    pub fn search_workspace_bytes(&self, query_terms: usize, topk: usize) -> usize {
+        index::sparse::search_workspace_bytes(query_terms, topk, self.doc_count(), self.block_size)
     }
 
     /// The **first** document id the chunk holds.

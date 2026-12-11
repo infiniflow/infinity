@@ -1,0 +1,601 @@
+{
+  "dbx_revision": "94a57da4eb46242b57cc95c4db4fb0ed995136e1",
+  "postgres_version": "14.25",
+  "queries": [
+    {
+      "case": "select_alias",
+      "sql": "SELECT 1 AS ok",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [
+        {
+          "name": "ok",
+          "oid": 23,
+          "typmod": -1
+        }
+      ]
+    },
+    {
+      "case": "connection_identity",
+      "sql": "SELECT pg_backend_pid()::text, COALESCE(host(inet_server_addr()), 'unix'), COALESCE(inet_server_port()::text, current_setting('port'))",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [
+        {
+          "name": "pg_backend_pid",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "coalesce",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "coalesce",
+          "oid": 25,
+          "typmod": -1
+        }
+      ]
+    },
+    {
+      "case": "parameter_inference",
+      "sql": "SELECT $1::int4 AS echo",
+      "parse_oids": [],
+      "parameter_oids": [
+        23
+      ],
+      "columns": [
+        {
+          "name": "echo",
+          "oid": 23,
+          "typmod": -1
+        }
+      ]
+    },
+    {
+      "case": "list_databases",
+      "sql": "SELECT datname FROM pg_database WHERE datallowconn = true ORDER BY datname",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [
+        {
+          "name": "datname",
+          "oid": 19,
+          "typmod": -1
+        }
+      ]
+    },
+    {
+      "case": "list_schemas",
+      "sql": "SELECT n.nspname AS schema_name, d.description AS schema_comment FROM pg_catalog.pg_namespace n LEFT JOIN pg_catalog.pg_description d ON d.objoid = n.oid AND d.objsubid = 0 AND d.classoid = 'pg_namespace'::regclass WHERE n.nspname NOT IN ('information_schema', 'pg_catalog', 'pg_toast') AND n.nspname NOT LIKE 'pg_toast_temp_%' AND n.nspname NOT LIKE 'pg_temp_%' ORDER BY n.nspname",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [
+        {
+          "name": "schema_name",
+          "oid": 19,
+          "typmod": -1
+        },
+        {
+          "name": "schema_comment",
+          "oid": 25,
+          "typmod": -1
+        }
+      ]
+    },
+    {
+      "case": "list_tables",
+      "sql": "SELECT c.relname AS table_name, CASE c.relkind WHEN 'r' THEN 'BASE TABLE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED_VIEW' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'p' THEN 'BASE TABLE' END AS table_type, obj_description(c.oid) AS table_comment, CASE WHEN pc.relkind = 'p' THEN pn.nspname ELSE NULL END AS parent_schema, CASE WHEN pc.relkind = 'p' THEN pc.relname ELSE NULL END AS parent_name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid LEFT JOIN pg_catalog.pg_class pc ON pc.oid = i.inhparent LEFT JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace WHERE n.nspname = $1 AND c.relkind IN ('r','v','m','f','p') AND ($2 = '%%' OR c.relname ILIKE $2 OR ($3 <> '' AND c.relname ILIKE $3)) ORDER BY CASE WHEN pc.relkind = 'p' THEN 1 ELSE 0 END, c.relname OFFSET 0",
+      "parse_oids": [
+        1043,
+        1043,
+        1043
+      ],
+      "parameter_oids": [
+        1043,
+        1043,
+        1043
+      ],
+      "columns": [
+        {
+          "name": "table_name",
+          "oid": 19,
+          "typmod": -1
+        },
+        {
+          "name": "table_type",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "table_comment",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "parent_schema",
+          "oid": 19,
+          "typmod": -1
+        },
+        {
+          "name": "parent_name",
+          "oid": 19,
+          "typmod": -1
+        }
+      ],
+      "expected_tables": [
+        "dbx_compat_a",
+        "dbx_compat_b",
+        "dbx_compat_c",
+        "dbx_compat_d",
+        "dbx_compat_e"
+      ]
+    },
+    {
+      "case": "root_tables_first",
+      "sql": "SELECT c.relname AS table_name, CASE c.relkind WHEN 'r' THEN 'BASE TABLE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED_VIEW' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'p' THEN 'BASE TABLE' END AS table_type, obj_description(c.oid) AS table_comment, NULL::text AS parent_schema, NULL::text AS parent_name, CASE WHEN c.relkind = 'p' THEN c.oid::bigint END AS partitioned_oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind IN ('r','f','p') AND NOT EXISTS ( SELECT 1 FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class parent ON parent.oid = i.inhparent JOIN pg_catalog.pg_namespace parent_n ON parent_n.oid = parent.relnamespace WHERE i.inhrelid = c.oid AND parent.relkind = 'p' AND parent_n.nspname = n.nspname ) ORDER BY c.relname LIMIT 2 OFFSET 0",
+      "parse_oids": [
+        1043
+      ],
+      "parameter_oids": [
+        1043
+      ],
+      "columns": [
+        {
+          "name": "table_name",
+          "oid": 19,
+          "typmod": -1
+        },
+        {
+          "name": "table_type",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "table_comment",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "parent_schema",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "parent_name",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "partitioned_oid",
+          "oid": 20,
+          "typmod": -1
+        }
+      ],
+      "expected_tables": [
+        "dbx_compat_a",
+        "dbx_compat_b"
+      ]
+    },
+    {
+      "case": "root_tables_next",
+      "sql": "SELECT c.relname AS table_name, CASE c.relkind WHEN 'r' THEN 'BASE TABLE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED_VIEW' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'p' THEN 'BASE TABLE' END AS table_type, obj_description(c.oid) AS table_comment, NULL::text AS parent_schema, NULL::text AS parent_name, CASE WHEN c.relkind = 'p' THEN c.oid::bigint END AS partitioned_oid FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace WHERE n.nspname = $1 AND c.relkind IN ('r','f','p') AND NOT EXISTS ( SELECT 1 FROM pg_catalog.pg_inherits i JOIN pg_catalog.pg_class parent ON parent.oid = i.inhparent JOIN pg_catalog.pg_namespace parent_n ON parent_n.oid = parent.relnamespace WHERE i.inhrelid = c.oid AND parent.relkind = 'p' AND parent_n.nspname = n.nspname ) ORDER BY c.relname LIMIT 2 OFFSET 2",
+      "parse_oids": [
+        1043
+      ],
+      "parameter_oids": [
+        1043
+      ],
+      "columns": [
+        {
+          "name": "table_name",
+          "oid": 19,
+          "typmod": -1
+        },
+        {
+          "name": "table_type",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "table_comment",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "parent_schema",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "parent_name",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "partitioned_oid",
+          "oid": 20,
+          "typmod": -1
+        }
+      ],
+      "expected_tables": [
+        "dbx_compat_c",
+        "dbx_compat_d"
+      ]
+    },
+    {
+      "case": "filter_tables",
+      "sql": "SELECT c.relname AS table_name, CASE c.relkind WHEN 'r' THEN 'BASE TABLE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED_VIEW' WHEN 'f' THEN 'FOREIGN TABLE' WHEN 'p' THEN 'BASE TABLE' END AS table_type, obj_description(c.oid) AS table_comment, CASE WHEN pc.relkind = 'p' THEN pn.nspname ELSE NULL END AS parent_schema, CASE WHEN pc.relkind = 'p' THEN pc.relname ELSE NULL END AS parent_name FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace LEFT JOIN pg_catalog.pg_inherits i ON i.inhrelid = c.oid LEFT JOIN pg_catalog.pg_class pc ON pc.oid = i.inhparent LEFT JOIN pg_catalog.pg_namespace pn ON pn.oid = pc.relnamespace WHERE n.nspname = $1 AND c.relkind IN ('r','f','p') AND ($2 = '%%' OR c.relname ILIKE $2 OR ($3 <> '' AND c.relname ILIKE $3)) ORDER BY CASE WHEN pc.relkind = 'p' THEN 1 ELSE 0 END, c.relname LIMIT 2 OFFSET 0",
+      "parse_oids": [
+        1043,
+        1043,
+        1043
+      ],
+      "parameter_oids": [
+        1043,
+        1043,
+        1043
+      ],
+      "columns": [
+        {
+          "name": "table_name",
+          "oid": 19,
+          "typmod": -1
+        },
+        {
+          "name": "table_type",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "table_comment",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "parent_schema",
+          "oid": 19,
+          "typmod": -1
+        },
+        {
+          "name": "parent_name",
+          "oid": 19,
+          "typmod": -1
+        }
+      ],
+      "expected_tables": [
+        "dbx_compat_b"
+      ]
+    },
+    {
+      "case": "columns_primary",
+      "sql": "SELECT a.attname AS column_name, format_type(a.atttypid, a.atttypmod) AS full_type, NOT (a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS is_nullable, CASE WHEN a.attgenerated <> '' THEN NULL ELSE pg_get_expr(ad.adbin, ad.adrelid) END AS column_default, EXISTS ( SELECT 1 FROM pg_constraint co JOIN pg_index i ON i.indrelid = co.conrelid AND co.conindid = i.indexrelid WHERE co.conrelid = a.attrelid AND co.contype = 'p' AND a.attnum = ANY(i.indkey) ) AS is_pk, col_description(a.attrelid, a.attnum) AS column_comment, CASE a.attidentity WHEN 'd' THEN 'generated by default as identity' || CASE WHEN pseq.seqstart IS NOT NULL THEN format(' (start with %s increment by %s minvalue %s maxvalue %s cache %s %s)', pseq.seqstart, pseq.seqincrement, pseq.seqmin, pseq.seqmax, pseq.seqcache, CASE WHEN pseq.seqcycle THEN 'cycle' ELSE 'no cycle' END) ELSE '' END WHEN 'a' THEN 'generated always as identity' || CASE WHEN pseq.seqstart IS NOT NULL THEN format(' (start with %s increment by %s minvalue %s maxvalue %s cache %s %s)', pseq.seqstart, pseq.seqincrement, pseq.seqmin, pseq.seqmax, pseq.seqcache, CASE WHEN pseq.seqcycle THEN 'cycle' ELSE 'no cycle' END) ELSE '' END ELSE CASE a.attgenerated WHEN 's' THEN 'generated always as (' || pg_get_expr(ad.adbin, ad.adrelid) || ') stored' WHEN 'v' THEN 'generated always as (' || pg_get_expr(ad.adbin, ad.adrelid) || ') virtual' ELSE CASE WHEN a.atttypid IN (20, 21, 23) AND dep.deptype = 'a' AND pseq.seqrelid IS NOT NULL AND pg_get_expr(ad.adbin, ad.adrelid) = format('nextval(%L::regclass)', dep.objid::regclass::text) THEN CASE a.atttypid WHEN 21 THEN 'smallserial' WHEN 23 THEN 'serial' WHEN 20 THEN 'bigserial' END ELSE NULL END END END AS column_extra, CASE WHEN t.typname = 'numeric' AND a.atttypmod > 0 THEN ((a.atttypmod - 4) >> 16) & 65535 ELSE NULL END AS numeric_precision, CASE WHEN t.typname = 'numeric' AND a.atttypmod > 0 THEN (a.atttypmod - 4) & 65535 ELSE NULL END AS numeric_scale, CASE WHEN t.typname IN ('varchar', 'bpchar') AND a.atttypmod > 0 THEN a.atttypmod - 4 ELSE NULL END AS character_maximum_length, CASE WHEN enum_t.oid IS NULL THEN NULL ELSE COALESCE((SELECT array_to_json(array_agg(e.enumlabel ORDER BY e.enumsortorder))::text FROM pg_enum e WHERE e.enumtypid = enum_t.oid), '[]') END AS enum_values FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_type enum_t ON enum_t.oid = CASE WHEN t.typtype = 'd' THEN t.typbasetype WHEN t.typtype = 'e' THEN t.oid ELSE NULL END AND enum_t.typtype = 'e' LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum LEFT JOIN LATERAL ( SELECT sequence_dep.objid, sequence_dep.deptype FROM pg_catalog.pg_depend sequence_dep JOIN pg_catalog.pg_class sequence_class ON sequence_class.oid = sequence_dep.objid AND sequence_class.relkind = 'S' WHERE sequence_dep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND sequence_dep.objsubid = 0 AND sequence_dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND sequence_dep.refobjid = a.attrelid AND sequence_dep.refobjsubid = a.attnum AND ((a.attidentity <> '' AND sequence_dep.deptype = 'i') OR (a.attidentity = '' AND sequence_dep.deptype = 'a' AND EXISTS ( SELECT 1 FROM pg_catalog.pg_depend serial_default_dep WHERE serial_default_dep.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND serial_default_dep.objid = ad.oid AND serial_default_dep.objsubid = 0 AND serial_default_dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND serial_default_dep.refobjid = sequence_dep.objid AND serial_default_dep.refobjsubid = 0 AND serial_default_dep.deptype = 'n' ))) ORDER BY sequence_dep.objid LIMIT 1 ) dep ON TRUE LEFT JOIN pg_sequence pseq ON pseq.seqrelid = dep.objid WHERE a.attrelid = (CASE WHEN coalesce(length($1::text), 0) = 0 THEN quote_ident($2) ELSE concat(concat(quote_ident($1), '.'), quote_ident($2)) END)::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+      "parse_oids": [],
+      "parameter_oids": [
+        25,
+        25
+      ],
+      "columns": [
+        {
+          "name": "column_name",
+          "oid": 19,
+          "typmod": -1
+        },
+        {
+          "name": "full_type",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "is_nullable",
+          "oid": 16,
+          "typmod": -1
+        },
+        {
+          "name": "column_default",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "is_pk",
+          "oid": 16,
+          "typmod": -1
+        },
+        {
+          "name": "column_comment",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "column_extra",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "numeric_precision",
+          "oid": 23,
+          "typmod": -1
+        },
+        {
+          "name": "numeric_scale",
+          "oid": 23,
+          "typmod": -1
+        },
+        {
+          "name": "character_maximum_length",
+          "oid": 23,
+          "typmod": -1
+        },
+        {
+          "name": "enum_values",
+          "oid": 25,
+          "typmod": -1
+        }
+      ]
+    },
+    {
+      "case": "search_path_baseline",
+      "sql": "SELECT current_setting('search_path'), (current_schemas(false))[1], 'pg_catalog' = ANY(current_schemas(false)), current_schemas(false)",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [
+        {
+          "name": "current_setting",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "current_schemas",
+          "oid": 19,
+          "typmod": -1
+        },
+        {
+          "name": "?column?",
+          "oid": 16,
+          "typmod": -1
+        },
+        {
+          "name": "current_schemas",
+          "oid": 1003,
+          "typmod": -1
+        }
+      ]
+    },
+    {
+      "case": "set_search_path",
+      "sql": "SET search_path TO \"public\", pg_catalog",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": []
+    },
+    {
+      "case": "preview_locator",
+      "sql": "SELECT tableoid::text || ':' || ctid::text || ':' || xmin::text AS \"__DBX_ROWID\", * FROM \"public\".\"dbx_compat_a\" ORDER BY id LIMIT 2 OFFSET 0",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [
+        {
+          "name": "__DBX_ROWID",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "id",
+          "oid": 23,
+          "typmod": -1
+        },
+        {
+          "name": "name",
+          "oid": 1043,
+          "typmod": -1
+        }
+      ]
+    },
+    {
+      "case": "reset_search_path",
+      "sql": "RESET search_path",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": []
+    },
+    {
+      "case": "preview_plain",
+      "sql": "SELECT * FROM \"public\".\"dbx_compat_a\" ORDER BY id LIMIT 2 OFFSET 0",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [
+        {
+          "name": "id",
+          "oid": 23,
+          "typmod": -1
+        },
+        {
+          "name": "name",
+          "oid": 1043,
+          "typmod": -1
+        }
+      ],
+      "expected_rows": [
+        [
+          1,
+          "中文"
+        ],
+        [
+          2,
+          "null"
+        ]
+      ]
+    },
+    {
+      "case": "preview_next",
+      "sql": "SELECT * FROM \"public\".\"dbx_compat_a\" ORDER BY id LIMIT 2 OFFSET 2",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [
+        {
+          "name": "id",
+          "oid": 23,
+          "typmod": -1
+        },
+        {
+          "name": "name",
+          "oid": 1043,
+          "typmod": -1
+        }
+      ],
+      "expected_rows": [
+        [
+          2,
+          "null"
+        ],
+        [
+          3,
+          null
+        ]
+      ]
+    },
+    {
+      "case": "preview_filtered",
+      "sql": "SELECT * FROM \"public\".\"dbx_compat_a\" WHERE id = 2 ORDER BY id LIMIT 2 OFFSET 0",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [
+        {
+          "name": "id",
+          "oid": 23,
+          "typmod": -1
+        },
+        {
+          "name": "name",
+          "oid": 1043,
+          "typmod": -1
+        }
+      ],
+      "expected_rows": [
+        [
+          2,
+          "null"
+        ],
+        [
+          2,
+          "null"
+        ]
+      ]
+    },
+    {
+      "case": "write_create",
+      "sql": "CREATE TABLE dbx_compat_write (id int)",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [],
+      "execute_suffix": [
+        "Execute",
+        "Sync"
+      ],
+      "affected_rows": 0
+    },
+    {
+      "case": "write_insert",
+      "sql": "INSERT INTO dbx_compat_write VALUES (5)",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [],
+      "execute_suffix": [
+        "Execute",
+        "Sync"
+      ],
+      "affected_rows": 1
+    },
+    {
+      "case": "write_update",
+      "sql": "UPDATE dbx_compat_write SET id = 6 WHERE id = 5",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [],
+      "execute_suffix": [
+        "Execute",
+        "Sync"
+      ],
+      "affected_rows": 1
+    },
+    {
+      "case": "write_delete",
+      "sql": "DELETE FROM dbx_compat_write WHERE id = 6",
+      "parse_oids": [],
+      "parameter_oids": [],
+      "columns": [],
+      "execute_suffix": [
+        "Execute",
+        "Sync"
+      ],
+      "affected_rows": 1
+    },
+    {
+      "case": "columns_compat",
+      "sql": "SELECT a.attname AS column_name, format_type(a.atttypid, a.atttypmod) AS full_type, NOT (a.attnotnull OR (t.typtype = 'd' AND t.typnotnull)) AS is_nullable, pg_get_expr(ad.adbin, ad.adrelid) AS column_default, EXISTS ( SELECT 1 FROM pg_constraint co JOIN pg_index i ON i.indrelid = co.conrelid AND co.conindid = i.indexrelid WHERE co.conrelid = a.attrelid AND co.contype = 'p' AND a.attnum = ANY(i.indkey) ) AS is_pk, col_description(a.attrelid, a.attnum) AS column_comment, CASE WHEN a.atttypid IN (20, 21, 23) AND serial_seq.oid IS NOT NULL AND pg_get_expr(ad.adbin, ad.adrelid) = format('nextval(%L::regclass)', serial_seq.oid::regclass::text) THEN CASE a.atttypid WHEN 21 THEN 'smallserial' WHEN 23 THEN 'serial' WHEN 20 THEN 'bigserial' END ELSE NULL END AS column_extra, CASE WHEN t.typname = 'numeric' AND a.atttypmod > 0 THEN ((a.atttypmod - 4) >> 16) & 65535 ELSE NULL END AS numeric_precision, CASE WHEN t.typname = 'numeric' AND a.atttypmod > 0 THEN (a.atttypmod - 4) & 65535 ELSE NULL END AS numeric_scale, CASE WHEN t.typname IN ('varchar', 'bpchar') AND a.atttypmod > 0 THEN a.atttypmod - 4 ELSE NULL END AS character_maximum_length, NULL::text AS enum_values FROM pg_attribute a JOIN pg_type t ON t.oid = a.atttypid LEFT JOIN pg_attrdef ad ON ad.adrelid = a.attrelid AND ad.adnum = a.attnum LEFT JOIN pg_catalog.pg_class serial_seq ON serial_seq.oid = ( SELECT sequence_dep.objid FROM pg_catalog.pg_depend sequence_dep JOIN pg_catalog.pg_class sequence_class ON sequence_class.oid = sequence_dep.objid AND sequence_class.relkind = 'S' WHERE sequence_dep.classid = 'pg_catalog.pg_class'::pg_catalog.regclass AND sequence_dep.objsubid = 0 AND sequence_dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND sequence_dep.refobjid = a.attrelid AND sequence_dep.refobjsubid = a.attnum AND sequence_dep.deptype = 'a' AND EXISTS ( SELECT 1 FROM pg_catalog.pg_depend serial_default_dep WHERE serial_default_dep.classid = 'pg_catalog.pg_attrdef'::pg_catalog.regclass AND serial_default_dep.objid = ad.oid AND serial_default_dep.objsubid = 0 AND serial_default_dep.refclassid = 'pg_catalog.pg_class'::pg_catalog.regclass AND serial_default_dep.refobjid = sequence_dep.objid AND serial_default_dep.refobjsubid = 0 AND serial_default_dep.deptype = 'n' ) ORDER BY sequence_dep.objid LIMIT 1 ) AND serial_seq.relkind = 'S' WHERE a.attrelid = (CASE WHEN coalesce(length($1::text), 0) = 0 THEN quote_ident($2) ELSE concat(concat(quote_ident($1), '.'), quote_ident($2)) END)::regclass AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum",
+      "parse_oids": [],
+      "parameter_oids": [
+        25,
+        25
+      ],
+      "columns": [
+        {
+          "name": "column_name",
+          "oid": 19,
+          "typmod": -1
+        },
+        {
+          "name": "full_type",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "is_nullable",
+          "oid": 16,
+          "typmod": -1
+        },
+        {
+          "name": "column_default",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "is_pk",
+          "oid": 16,
+          "typmod": -1
+        },
+        {
+          "name": "column_comment",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "column_extra",
+          "oid": 25,
+          "typmod": -1
+        },
+        {
+          "name": "numeric_precision",
+          "oid": 23,
+          "typmod": -1
+        },
+        {
+          "name": "numeric_scale",
+          "oid": 23,
+          "typmod": -1
+        },
+        {
+          "name": "character_maximum_length",
+          "oid": 23,
+          "typmod": -1
+        },
+        {
+          "name": "enum_values",
+          "oid": 25,
+          "typmod": -1
+        }
+      ]
+    }
+  ]
+}

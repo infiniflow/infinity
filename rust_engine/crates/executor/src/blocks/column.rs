@@ -646,6 +646,22 @@ pub(crate) fn decode_value_shaped(
 
 /// Decodes one cell of a text column straight into its buffer: no `Value`, no
 /// intermediate `String` for varchar/json.
+pub(crate) fn varchar_slot_bytes<'a>(
+    body: &'a [u8],
+    row: usize,
+    outline: &'a [u8],
+) -> Option<&'a [u8]> {
+    let at = row.checked_mul(16)?;
+    let slot = body.get(at..at.checked_add(16)?)?;
+    let w0 = u64::from_le_bytes(slot[..8].try_into().ok()?);
+    let len = (w0 & 0x00ff_ffff) as usize;
+    if len <= 13 {
+        return slot.get(3..3 + len);
+    }
+    let offset = usize::try_from(u64::from_le_bytes(slot[8..16].try_into().ok()?)).ok()?;
+    outline.get(offset..offset.checked_add(len)?)
+}
+
 pub(crate) fn decode_text_cell(
     type_text: &str,
     column_type: i32,
@@ -657,16 +673,7 @@ pub(crate) fn decode_text_cell(
 ) -> Option<bool> {
     match layout {
         ColumnLayout::VarLen(16) => {
-            let at = row * 16;
-            let w0 = u64::from_le_bytes(body.get(at..at + 8)?.try_into().ok()?);
-            let len = (w0 & 0x00ff_ffff) as usize;
-            let bytes = if len <= 13 {
-                &body.get(at + 3..at + 16)?[..len]
-            } else {
-                let offset =
-                    u64::from_le_bytes(body.get(at + 8..at + 16)?.try_into().ok()?) as usize;
-                outline.get(offset..offset + len)?
-            };
+            let bytes = varchar_slot_bytes(body, row, outline)?;
             if type_text.trim().eq_ignore_ascii_case("json") {
                 let cell = match ::common::json::Json::from_bson(bytes) {
                     Some(json) => json.compact(),
@@ -675,16 +682,8 @@ pub(crate) fn decode_text_cell(
                 text.push(&cell);
                 return Some(true);
             }
-            let cell = std::str::from_utf8(bytes).unwrap_or("");
-            // A varchar cell spelled `null` is the SQL NULL marker on the row
-            // path (`parse_owned_value`); keep that reading.
-            if cell.eq_ignore_ascii_case("null") {
-                text.push("");
-                Some(false)
-            } else {
-                text.push(cell);
-                Some(true)
-            }
+            text.push(std::str::from_utf8(bytes).unwrap_or(""));
+            Some(true)
         }
         ColumnLayout::Fixed(width) => {
             let at = row * width;

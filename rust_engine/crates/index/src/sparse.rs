@@ -39,6 +39,26 @@ use std::collections::{BinaryHeap, HashMap};
 /// `BMP_BLOCK_SIZE` (`src/common/default_values.cppm:184`).
 pub const BMP_BLOCK_SIZE: usize = 16;
 
+/// Upper bound for the owned scratch and result vectors of a BMP probe. The
+/// partitions' scores are reused one block at a time. The block order, query
+/// terms and top-k entries also need room for sorting and capacity growth.
+pub fn search_workspace_bytes(
+    query_terms: usize,
+    topk: usize,
+    docs: usize,
+    block_size: usize,
+) -> usize {
+    let blocks = docs.div_ceil(block_size.max(1));
+    let scores = if docs == 0 { 0 } else { block_size };
+    let candidates = topk.saturating_add(scores).min(docs);
+    query_terms
+        .saturating_add(blocks)
+        .saturating_add(candidates)
+        .saturating_mul(4 * size_of::<(usize, f32)>())
+        .saturating_add(scores.saturating_mul(2 * size_of::<f32>()))
+        .saturating_add(256)
+}
+
 /// A sparse vector: `(index, value)` pairs sorted by index.
 pub type SparseVec = Vec<(u32, f32)>;
 

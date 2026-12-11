@@ -30,6 +30,12 @@ use std::sync::Arc;
 
 use common::{Error, Result};
 
+type CentroidProbe = (Vec<u32>, Vec<f32>, Option<Vec<u32>>);
+
+fn reserve_elements<T>(reserve: &impl Fn(usize) -> Result<()>, count: usize) -> Result<()> {
+    reserve(count.saturating_mul(size_of::<T>()).saturating_mul(2))
+}
+
 use super::centroids::{kmeans_l2, PlaidGlobalCentroids};
 use super::quantizer::PlaidQuantizer;
 
@@ -1352,10 +1358,23 @@ impl PlaidIndex {
         n_query_tokens: usize,
         candidates: &[u32],
     ) -> Vec<f32> {
+        self.exact_score_batch_bounded(query, n_query_tokens, candidates, &|_| Ok(()))
+            .expect("unmetered PLAID scoring does not reject allocations")
+    }
+
+    fn exact_score_batch_bounded(
+        &self,
+        query: &[f32],
+        n_query_tokens: usize,
+        candidates: &[u32],
+        reserve: &impl Fn(usize) -> Result<()>,
+    ) -> Result<Vec<f32>> {
         if candidates.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let dim = self.embedding_dimension as usize;
+        reserve_elements::<usize>(reserve, candidates.len())?;
+        reserve_elements::<f32>(reserve, candidates.len())?;
         let mut doc_starts = Vec::with_capacity(candidates.len());
         let mut total_tokens = 0usize;
         for &did in candidates {
@@ -1363,10 +1382,11 @@ impl PlaidIndex {
             total_tokens += self.doc_lens[did as usize] as usize;
         }
         if total_tokens == 0 {
-            return vec![0.0; candidates.len()];
+            return Ok(vec![0.0; candidates.len()]);
         }
+        reserve_elements::<f32>(reserve, total_tokens.saturating_mul(dim))?;
         let rows = self.reconstruct_rows(candidates, &doc_starts, total_tokens);
-        self.maxsim_rows(query, n_query_tokens, candidates, &doc_starts, &rows, dim)
+        Ok(self.maxsim_rows(query, n_query_tokens, candidates, &doc_starts, &rows, dim))
     }
 
     /// C++: `PlaidIndex::BatchedIVFProbe`.
@@ -1378,7 +1398,8 @@ impl PlaidIndex {
         n_ivf_probe: usize,
         centroid_score_threshold: f32,
         batch_size: u32,
-    ) -> (Vec<u32>, Vec<f32>, Option<Vec<u32>>) {
+        reserve: &impl Fn(usize) -> Result<()>,
+    ) -> Result<CentroidProbe> {
         let dim = self.embedding_dimension as usize;
         let k = self.n_centroids as usize;
         let nq_pad = n_query_tokens.next_multiple_of(8);
@@ -1395,13 +1416,17 @@ impl PlaidIndex {
         // router already takes. Above the budget the sparse table bounds the
         // memory, and `search_batched` scores the shortlist's own anchors.
         const DENSE_FLOATS: usize = 2 << 20; // 8 MB
-        let dense = k * nq_pad <= DENSE_FLOATS;
+        let dense = k.saturating_mul(nq_pad) <= DENSE_FLOATS;
         let mut scores_rm = if dense {
+            reserve_elements::<f32>(reserve, n_query_tokens.saturating_mul(k))?;
             vec![0f32; n_query_tokens * k]
         } else {
             Vec::new()
         };
         // Per-token top-k: (score, centroid id), sorted descending.
+        reserve_elements::<Vec<(f32, u32)>>(reserve, n_query_tokens)?;
+        reserve_elements::<(f32, u32)>(reserve, n_query_tokens.saturating_mul(n_ivf_probe.min(k)))?;
+        reserve_elements::<(f32, u32, bool)>(reserve, k)?;
         let mut heaps: Vec<Vec<(f32, u32)>> = vec![Vec::new(); n_query_tokens];
         let mut centroid_max_score = vec![f32::MIN; k];
         for start in (0..k).step_by(batch_size) {
@@ -1436,6 +1461,7 @@ impl PlaidIndex {
             }
         }
         if centroid_score_threshold != 0.0 {
+            reserve_elements::<(bool, u32)>(reserve, k)?;
             // Same rule as the standard path: an all-discarding cut is the
             // threshold being below the data's scale, so the nearest centroid
             // of each token stays.
@@ -1458,15 +1484,18 @@ impl PlaidIndex {
             }
         }
         if dense {
-            return (
+            reserve_elements::<f32>(reserve, k.saturating_mul(nq_pad))?;
+            return Ok((
                 probed,
                 transpose_centroid_major(&scores_rm, k, n_query_tokens, nq_pad),
                 None,
-            );
+            ));
         }
         // Sparse scores, layout [n_sparse, nq_pad] so a row is a whole number of
         // lanes and the padding - `f32::MIN`, never a maximum - lets the
         // candidate approximation take lane-wise maxima.
+        reserve_elements::<f32>(reserve, probed.len().saturating_mul(nq_pad))?;
+        reserve_elements::<u32>(reserve, k)?;
         let mut sparse = vec![f32::MIN; probed.len() * nq_pad];
         let mut id_map = vec![u32::MAX; k];
         for (i, &cid) in probed.iter().enumerate() {
@@ -1481,7 +1510,7 @@ impl PlaidIndex {
                 sparse[i * nq_pad + q] = score;
             }
         }
-        (probed, sparse, Some(id_map))
+        Ok((probed, sparse, Some(id_map)))
     }
 
     /// C++: `PlaidIndex::SearchWithBitmask`.
@@ -1497,12 +1526,41 @@ impl PlaidIndex {
         n_doc_to_score: usize,
         n_full_scores: usize,
     ) -> PlaidQueryResult {
+        self.search_with_bitmask_bounded(
+            query,
+            n_query_tokens,
+            top_n,
+            bitmask,
+            n_ivf_probe,
+            centroid_score_threshold,
+            n_doc_to_score,
+            n_full_scores,
+            |_| Ok(()),
+        )
+        .expect("unmetered PLAID search does not reject allocations")
+    }
+
+    /// Runs the normal search with an admission callback before allocating
+    /// the query's centroid tables, candidates, and result buffers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn search_with_bitmask_bounded(
+        &self,
+        query: &[f32],
+        n_query_tokens: usize,
+        top_n: usize,
+        bitmask: &Bitmask,
+        n_ivf_probe: usize,
+        centroid_score_threshold: f32,
+        n_doc_to_score: usize,
+        n_full_scores: usize,
+        reserve: impl Fn(usize) -> Result<()>,
+    ) -> Result<PlaidQueryResult> {
         if self.n_docs == 0 || self.n_centroids == 0 {
-            return PlaidQueryResult::default();
+            return Ok(PlaidQueryResult::default());
         }
         let dim = self.embedding_dimension as usize;
-        if query.len() < n_query_tokens * dim {
-            return PlaidQueryResult::default();
+        if query.len() < n_query_tokens.saturating_mul(dim) {
+            return Ok(PlaidQueryResult::default());
         }
         if self.n_centroids > self.centroid_batch_size {
             return self.search_batched(
@@ -1514,12 +1572,15 @@ impl PlaidIndex {
                 centroid_score_threshold,
                 n_doc_to_score,
                 n_full_scores,
+                &reserve,
             );
         }
 
-        let scores = self.compute_query_centroid_scores(query, n_query_tokens);
         let k = self.n_centroids as usize;
+        reserve_elements::<f32>(&reserve, n_query_tokens.saturating_mul(k))?;
+        let scores = self.compute_query_centroid_scores(query, n_query_tokens);
         // Per-token top `n_ivf_probe`, then the union.
+        reserve_elements::<(bool, u32, u32)>(&reserve, k)?;
         let mut selected = vec![false; k];
         let mut probed = Vec::new();
         // The nearest centroid of each query token, kept aside: see the comment
@@ -1530,6 +1591,7 @@ impl PlaidIndex {
         // query token and wrote the whole row out. The bound is `n_ivf_probe`
         // wide, so the scan keeps that many and drops the rest on one compare.
         let take = n_ivf_probe.min(k);
+        reserve_elements::<(f32, u32)>(&reserve, take)?;
         let mut top: Vec<(f32, u32)> = Vec::with_capacity(take);
         for q in 0..n_query_tokens {
             top.clear();
@@ -1569,28 +1631,18 @@ impl PlaidIndex {
             }
         }
 
-        let mut marker = vec![false; self.n_docs as usize];
-        let mut candidates = Vec::new();
-        for &cid in &probed {
-            for &doc_id in self.ivf_list(cid) {
-                if !bitmask.is_true(doc_id) {
-                    continue;
-                }
-                if !marker[doc_id as usize] {
-                    marker[doc_id as usize] = true;
-                    candidates.push(doc_id);
-                }
-            }
-        }
+        let candidates = self.collect_candidates(&probed, bitmask, &reserve)?;
         if candidates.is_empty() {
-            return PlaidQueryResult::default();
+            return Ok(PlaidQueryResult::default());
         }
         // The scores are what makes the approximation cheap to read; the copy
         // that lays them out centroid-major is paid for by the candidates below,
         // so it waits until their count is known.
         let nq_pad = n_query_tokens.next_multiple_of(8);
+        reserve_elements::<f32>(&reserve, k.saturating_mul(nq_pad))?;
         let scores_cm = transpose_centroid_major(&scores, k, n_query_tokens, nq_pad);
-        let mut doc_scores: Vec<(f32, u32)> = candidates
+        reserve_elements::<(f32, u32)>(&reserve, candidates.len())?;
+        let doc_scores: Vec<(f32, u32)> = candidates
             .iter()
             .map(|&doc_id| {
                 let start = self.doc_offsets[doc_id as usize] as usize;
@@ -1603,21 +1655,36 @@ impl PlaidIndex {
             })
             .collect();
 
-        if self.colbertsar_mode {
-            select_best(&mut doc_scores, top_n);
-            return self.finish(doc_scores, top_n);
-        }
+        self.rerank(
+            query,
+            n_query_tokens,
+            top_n,
+            n_doc_to_score,
+            n_full_scores,
+            doc_scores,
+            &reserve,
+        )
+    }
 
-        let n_rerank = n_full_scores.min(n_doc_to_score).min(doc_scores.len());
-        if n_rerank == 0 {
-            return PlaidQueryResult::default();
+    fn collect_candidates(
+        &self,
+        probed: &[u32],
+        bitmask: &Bitmask,
+        reserve: &impl Fn(usize) -> Result<()>,
+    ) -> Result<Vec<u32>> {
+        reserve_elements::<bool>(reserve, self.n_docs as usize)?;
+        let mut marker = vec![false; self.n_docs as usize];
+        let mut candidates = Vec::new();
+        for &cid in probed {
+            for &doc_id in self.ivf_list(cid) {
+                if bitmask.is_true(doc_id) && !marker[doc_id as usize] {
+                    reserve_elements::<u32>(reserve, 1)?;
+                    marker[doc_id as usize] = true;
+                    candidates.push(doc_id);
+                }
+            }
         }
-        let n_rerank = select_with_ties(&mut doc_scores, n_rerank, n_doc_to_score.max(n_rerank));
-        let rerank_ids: Vec<u32> = doc_scores[..n_rerank].iter().map(|x| x.1).collect();
-        let exact = self.exact_score_batch(query, n_query_tokens, &rerank_ids);
-        let mut final_scores: Vec<(f32, u32)> = exact.into_iter().zip(rerank_ids).collect();
-        sort_desc(&mut final_scores);
-        self.finish(final_scores, top_n)
+        Ok(candidates)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1631,33 +1698,22 @@ impl PlaidIndex {
         centroid_score_threshold: f32,
         n_doc_to_score: usize,
         n_full_scores: usize,
-    ) -> PlaidQueryResult {
-        let (probed, sparse, id_map) = self.batched_ivf_probe(
+        reserve: &impl Fn(usize) -> Result<()>,
+    ) -> Result<PlaidQueryResult> {
+        let (probed, mut sparse, id_map) = self.batched_ivf_probe(
             query,
             n_query_tokens,
             n_ivf_probe,
             centroid_score_threshold,
             self.centroid_batch_size,
-        );
-        let mut sparse = sparse;
+            reserve,
+        )?;
         if probed.is_empty() {
-            return PlaidQueryResult::default();
+            return Ok(PlaidQueryResult::default());
         }
-        let mut marker = vec![false; self.n_docs as usize];
-        let mut candidates = Vec::new();
-        for &cid in &probed {
-            for &doc_id in self.ivf_list(cid) {
-                if !bitmask.is_true(doc_id) {
-                    continue;
-                }
-                if !marker[doc_id as usize] {
-                    marker[doc_id as usize] = true;
-                    candidates.push(doc_id);
-                }
-            }
-        }
+        let candidates = self.collect_candidates(&probed, bitmask, reserve)?;
         if candidates.is_empty() {
-            return PlaidQueryResult::default();
+            return Ok(PlaidQueryResult::default());
         }
         // Stage-2 scores every anchor the shortlist carries, not only the ones
         // the probe visited. A document enters through one probed list but keeps
@@ -1677,6 +1733,7 @@ impl PlaidIndex {
             let k = self.n_centroids as usize;
             let dim = self.embedding_dimension as usize;
             let mut missing = Vec::new();
+            reserve_elements::<bool>(reserve, k)?;
             let mut seen = vec![false; k];
             for &doc_id in &candidates {
                 let start = self.doc_offsets[doc_id as usize] as usize;
@@ -1684,6 +1741,7 @@ impl PlaidIndex {
                 for &cid in &self.centroid_ids[start..start + len] {
                     let cid = cid as usize;
                     if map[cid] == u32::MAX && !seen[cid] {
+                        reserve_elements::<u32>(reserve, 1)?;
                         seen[cid] = true;
                         missing.push(cid as u32);
                     }
@@ -1693,6 +1751,7 @@ impl PlaidIndex {
                 let centroids = self.centroids_data();
                 let norms = self.centroid_norms_neg_half();
                 let base = sparse.len() / nq_pad;
+                reserve_elements::<f32>(reserve, missing.len().saturating_mul(nq_pad))?;
                 sparse.resize((base + missing.len()) * nq_pad, f32::MIN);
                 for (i, &cid) in missing.iter().enumerate() {
                     let row = base + i;
@@ -1708,7 +1767,8 @@ impl PlaidIndex {
                 }
             }
         }
-        let mut doc_scores: Vec<(f32, u32)> = candidates
+        reserve_elements::<(f32, u32)>(reserve, candidates.len())?;
+        let doc_scores: Vec<(f32, u32)> = candidates
             .iter()
             .map(|&doc_id| {
                 let start = self.doc_offsets[doc_id as usize] as usize;
@@ -1726,20 +1786,45 @@ impl PlaidIndex {
                 )
             })
             .collect();
+        self.rerank(
+            query,
+            n_query_tokens,
+            top_n,
+            n_doc_to_score,
+            n_full_scores,
+            doc_scores,
+            reserve,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn rerank(
+        &self,
+        query: &[f32],
+        n_query_tokens: usize,
+        top_n: usize,
+        n_doc_to_score: usize,
+        n_full_scores: usize,
+        mut doc_scores: Vec<(f32, u32)>,
+        reserve: &impl Fn(usize) -> Result<()>,
+    ) -> Result<PlaidQueryResult> {
+        reserve_elements::<(f32, u32)>(reserve, top_n.min(doc_scores.len()))?;
         if self.colbertsar_mode {
             select_best(&mut doc_scores, top_n);
-            return self.finish(doc_scores, top_n);
+            return Ok(self.finish(doc_scores, top_n));
         }
         let n_rerank = n_full_scores.min(n_doc_to_score).min(doc_scores.len());
         if n_rerank == 0 {
-            return PlaidQueryResult::default();
+            return Ok(PlaidQueryResult::default());
         }
         let n_rerank = select_with_ties(&mut doc_scores, n_rerank, n_doc_to_score.max(n_rerank));
+        reserve_elements::<u32>(reserve, n_rerank)?;
+        reserve_elements::<(f32, u32)>(reserve, n_rerank)?;
         let rerank_ids: Vec<u32> = doc_scores[..n_rerank].iter().map(|x| x.1).collect();
-        let exact = self.exact_score_batch(query, n_query_tokens, &rerank_ids);
+        let exact = self.exact_score_batch_bounded(query, n_query_tokens, &rerank_ids, reserve)?;
         let mut final_scores: Vec<(f32, u32)> = exact.into_iter().zip(rerank_ids).collect();
         sort_desc(&mut final_scores);
-        self.finish(final_scores, top_n)
+        Ok(self.finish(final_scores, top_n))
     }
 
     fn finish(&self, scores: Vec<(f32, u32)>, top_n: usize) -> PlaidQueryResult {
@@ -2521,6 +2606,36 @@ mod tests {
             }
         }
         assert!(index.quantizer().unwrap().is_trained());
+    }
+
+    #[test]
+    fn bounded_search_yields_the_same_scores_and_reports_exhaustion() {
+        let (mut index, docs) = trained_index();
+        let query = &docs[0][..index.embedding_dimension() as usize];
+        let mask = Bitmask::new_all_true(index.doc_num() as usize);
+        for batch_size in [PlaidIndex::DEFAULT_CENTROID_BATCH_SIZE, 4] {
+            index.centroid_batch_size = batch_size;
+            let unbounded = index.search_with_bitmask(query, 1, 2, &mask, 8, 0.0, 10, 10);
+            let bytes = std::cell::Cell::new(0);
+            let bounded = index
+                .search_with_bitmask_bounded(query, 1, 2, &mask, 8, 0.0, 10, 10, |size| {
+                    bytes.set(bytes.get() + size);
+                    Ok(())
+                })
+                .unwrap();
+            assert_eq!(bounded.ids, unbounded.ids);
+            assert_eq!(bounded.scores, unbounded.scores);
+            let remaining = std::cell::Cell::new(bytes.get() - 1);
+            let error =
+                index.search_with_bitmask_bounded(query, 1, 2, &mask, 8, 0.0, 10, 10, |size| {
+                    let available = remaining.get().checked_sub(size).ok_or_else(|| {
+                        Error::ResourceLimit("PLAID test budget exhausted".into())
+                    })?;
+                    remaining.set(available);
+                    Ok(())
+                });
+            assert!(matches!(error, Err(Error::ResourceLimit(_))));
+        }
     }
 
     /// The first pass scores a document by the centroids its tokens landed in,

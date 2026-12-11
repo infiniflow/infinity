@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::engine::pg_compat::materialization;
 
 impl Engine {
     /// Runs a derived-table subquery (`FROM (SELECT …)`), returning its columns
@@ -545,6 +546,7 @@ impl Engine {
         crate::panic_guard::inject_statement_panic(&self.armed_panic);
         let mut out = Vec::new();
         for s in stmts {
+            crate::engine::pg_compat::cancellation::check()?;
             // `NewTxnManager::BeginTxnShared` runs once per statement, read-only
             // ones included; the id lands in the WAL frame of a write. An RPC
             // that already took one for its statement keeps it.
@@ -601,6 +603,7 @@ impl Engine {
             // is active; any data-modifying statement invalidates it.
             if matches!(qualified, Statement::Select { .. })
                 && self.result_cache_active()
+                && !crate::engine::pg_compat::materialization::active()
                 && !select_reads_clock(&qualified)
             {
                 // Key on the statement, not the whole input: a multi-statement
@@ -668,6 +671,18 @@ impl Engine {
     /// [`Self::select_columns`] for a statement the caller already holds.
     /// `text` is the display text `SHOW QUERIES` records (empty means none).
     pub fn select_columns_of(&self, statement: &Statement, text: &str) -> Result<Option<Batch>> {
+        self.select_columns_with_limit(statement, text, None)
+    }
+
+    pub(crate) fn select_columns_with_limit(
+        &self,
+        statement: &Statement,
+        text: &str,
+        mut materialization: Option<
+            &mut crate::engine::pg_compat::materialization::Materialization,
+        >,
+    ) -> Result<Option<Batch>> {
+        let bounded = materialization.is_some();
         let Statement::Select {
             items,
             from: Some(from),
@@ -742,6 +757,12 @@ impl Engine {
                         label: label.unwrap_or_else(|| planner::item_label(item)),
                     });
                 }
+                SelectItem::Literal(literal) if bounded => {
+                    projection.push(Out::Expr {
+                        expr: Expr::Literal(Value::from_literal(literal)),
+                        label: label.unwrap_or_else(|| planner::item_label(item)),
+                    });
+                }
                 _ => return Ok(None),
             }
         }
@@ -796,7 +817,7 @@ impl Engine {
         }
         needed.sort_unstable();
         needed.dedup();
-        if needed.is_empty() {
+        if needed.is_empty() && !bounded {
             return Ok(None);
         }
         // Only scalar and text columns are packed from column buffers; an
@@ -849,7 +870,7 @@ impl Engine {
                     | "DATETIME"
                     | "TIMESTAMP"
             );
-            if !known {
+            if !known && !(bounded && crate::blocks::column_type_of(declared).is_some()) {
                 return Ok(None);
             }
         }
@@ -866,9 +887,13 @@ impl Engine {
         // decoding the whole table first made every indexed lookup cost the
         // same as a full scan. An equality probes the key, a conjunction of
         // bounds scans the key range - both land in `read_columns_batch_for_rows`.
-        let indexed_rows = predicate
-            .as_ref()
-            .and_then(|expr| self.indexed_predicate_rows(&table, schema.as_slice(), expr));
+        let indexed_rows = (!bounded)
+            .then(|| {
+                predicate
+                    .as_ref()
+                    .and_then(|expr| self.indexed_predicate_rows(&table, schema.as_slice(), expr))
+            })
+            .flatten();
         // No index answered: the scan still narrows itself. A predicate on one
         // fixed-width column is checked against the block's bytes, so the rows
         // it excludes are never decoded - the difference between a filtered
@@ -880,16 +905,58 @@ impl Engine {
                 .as_ref()
                 .and_then(crate::blocks::ColumnBounds::from_expr),
         };
-        let batch = match &indexed_rows {
-            Some(ids) => self
+        let page_end = if bounded && order_by.is_empty() {
+            limit.map(|limit| {
+                if limit == 0 {
+                    0
+                } else {
+                    (offset.unwrap_or(0) as usize).saturating_add(limit as usize)
+                }
+            })
+        } else {
+            None
+        };
+        let mut filter_columns = Vec::new();
+        if page_end.is_some() {
+            if let Some(predicate) = &predicate {
+                predicate_columns(predicate, &mut filter_columns);
+                filter_columns.sort_unstable();
+                filter_columns.dedup();
+            }
+        }
+        let page = page_end.map(|end| crate::blocks::BoundedPage {
+            end,
+            predicate: predicate.as_ref(),
+            predicate_columns: &filter_columns,
+        });
+        let batch = match (materialization.as_deref_mut(), &indexed_rows) {
+            (Some(limit), _) => self.read_columns_batch_bounded(
+                &table,
+                &needed,
+                scan_bounds.as_ref(),
+                limit,
+                page.as_ref(),
+            ),
+            (None, Some(ids)) => Ok(self
                 .read_columns_batch_for_rows(&table, &needed, ids)
-                .or_else(|| self.read_columns_batch(&table, &needed, scan_bounds.as_ref())),
-            None => self.read_columns_batch(&table, &needed, scan_bounds.as_ref()),
+                .or_else(|| self.read_columns_batch(&table, &needed, scan_bounds.as_ref()))),
+            (None, None) => Ok(self.read_columns_batch(&table, &needed, scan_bounds.as_ref())),
         };
         self.txn.end_statement();
-        let Some(mut batch) = batch else {
+        let Some(mut batch) = batch? else {
             return Ok(None);
         };
+        use crate::engine::pg_compat::materialization::limit_error;
+        let mut reserve = |bytes| match materialization.as_deref_mut() {
+            Some(limit) => limit.charge(bytes).ok_or_else(limit_error),
+            None => Ok(()),
+        };
+        let row_workspace = if bounded {
+            batch.row_workspace_bytes()
+        } else {
+            0
+        };
+        reserve(row_workspace.saturating_mul(2))?;
 
         // One row buffer, filled from the decoded columns, for the predicate,
         // the sort keys and the projected expressions.
@@ -903,7 +970,8 @@ impl Engine {
             }
         };
 
-        if let Some(pred) = &predicate {
+        if let Some(pred) = predicate.as_ref().filter(|_| page.is_none()) {
+            reserve(batch.row_count.saturating_mul(8))?;
             // Column-at-a-time first, including LIKE with a simple literal
             // pattern. Other LIKE patterns, IN, functions, and comparisons of
             // two columns fall back to the row path.
@@ -921,11 +989,15 @@ impl Engine {
                 }
             };
             if mask.iter().any(|k| !k) {
+                if bounded {
+                    reserve(batch.allocated_bytes())?;
+                }
                 batch.retain(&mask);
             }
         }
 
         if !keys.is_empty() && batch.row_count > 1 {
+            reserve(batch.row_count.saturating_mul(size_of::<usize>() * 2))?;
             let mut order: Vec<usize> = (0..batch.row_count).collect();
             let column_of = |pos: usize| needed.iter().position(|p| *p == pos);
             // A key that is a plain column is read straight off its decoded
@@ -952,6 +1024,12 @@ impl Engine {
                     });
                 }
                 None => {
+                    if bounded {
+                        let keys_bytes = batch
+                            .allocated_bytes()
+                            .saturating_add(batch.row_count.saturating_mul(size_of::<Value>()));
+                        reserve(keys_bytes.saturating_mul(keys.len()))?;
+                    }
                     let mut values: Vec<Vec<Value>> = Vec::with_capacity(keys.len());
                     for (key, _) in &keys {
                         let mut column = Vec::with_capacity(batch.row_count);
@@ -974,6 +1052,9 @@ impl Engine {
                     });
                 }
             }
+            if bounded {
+                reserve(batch.allocated_bytes())?;
+            }
             batch.permute(&order);
         }
 
@@ -983,10 +1064,13 @@ impl Engine {
             Some(n) => (*n as usize).min(batch.row_count - skip),
             None => batch.row_count - skip,
         };
-        let keep: Vec<bool> = (0..batch.row_count)
-            .map(|r| r >= skip && r < skip + take)
-            .collect();
         if skip > 0 || take < batch.row_count {
+            if bounded {
+                reserve(batch.allocated_bytes().saturating_add(batch.row_count))?;
+            }
+            let keep: Vec<bool> = (0..batch.row_count)
+                .map(|r| r >= skip && r < skip + take)
+                .collect();
             batch.retain(&keep);
         }
 
@@ -994,23 +1078,65 @@ impl Engine {
         // per row into a new buffer.
         let mut data = Vec::with_capacity(projection.len());
         let mut labels = Vec::with_capacity(projection.len());
+        let pure_projection = projection
+            .iter()
+            .all(|out| matches!(out, Out::Column { .. }));
+        let mut uses = vec![0usize; batch.width()];
+        if pure_projection {
+            for out in &projection {
+                let Out::Column { pos, .. } = out else {
+                    unreachable!()
+                };
+                let Some(index) = needed.iter().position(|p| p == pos) else {
+                    return Ok(None);
+                };
+                uses[index] += 1;
+            }
+        }
         for out in &projection {
             match out {
                 Out::Column { pos, label } => {
                     let Some(c) = needed.iter().position(|p| p == pos) else {
                         return Ok(None);
                     };
-                    data.push(batch.data[c].clone());
+                    if pure_projection && uses[c] == 1 {
+                        data.push(std::mem::replace(&mut batch.data[c], ColumnData::empty()));
+                    } else {
+                        if bounded {
+                            reserve(batch.data[c].allocated_bytes())?;
+                        }
+                        data.push(batch.data[c].clone());
+                    }
+                    if pure_projection {
+                        uses[c] -= 1;
+                    }
                     labels.push(label.clone());
                 }
                 Out::Expr { expr, label } => {
                     // The column's type is decided from **all** the values: a
                     // JSON number can be an integer in one row and a float in
                     // the next, and picking the first one would truncate.
+                    reserve(batch.row_count.saturating_mul(size_of::<Value>()))?;
                     let mut values: Vec<Value> = Vec::with_capacity(batch.row_count);
                     for r in 0..batch.row_count {
                         fill_row(&mut scratch, &batch, r);
+                        reserve(match expr {
+                            Expr::Literal(Value::Str(value)) => value.len(),
+                            _ => row_workspace,
+                        })?;
                         values.push(expr.eval(&scratch));
+                    }
+                    if bounded {
+                        let bytes = values
+                            .iter()
+                            .map(|value| match value {
+                                Value::Str(value) => {
+                                    value.len().saturating_mul(2).saturating_add(16)
+                                }
+                                _ => 16,
+                            })
+                            .fold(0usize, usize::saturating_add);
+                        reserve(bytes)?;
                     }
                     data.push(ColumnData::from_values(&values));
                     labels.push(label.clone());
@@ -1151,7 +1277,7 @@ impl Engine {
         for _ in 0..RETRY_LIMIT {
             let before = self.txn.current_ts();
             match self.execute_stmt(stmt, sql).await {
-                Err(Error::TxnConflict(reason)) => {
+                Err(Error::TxnConflict(reason)) if !txn::observed_wal_attempt() => {
                     last = reason;
                     // `QueryStatementInternal` begins a new transaction for the
                     // retry, so the statement spends another txn id.
@@ -1410,7 +1536,7 @@ impl Engine {
             Statement::CreateView { .. } | Statement::DropView { .. } => {
                 Err(Error::Unrecoverable("Unknown DDL type".to_string()))
             }
-            Statement::Describe { table } => self.describe_table(table),
+            Statement::Describe { table } => self.describe_table(table).await,
             // C++ `PhysicalFlush`: `DATA` runs a checkpoint, `CATALOG` the
             // catalog-store flush, and the other two are "not supported" (the
             // reference answers `Status::NotSupport("Flush log"/"Flush buffer")`).
@@ -1496,40 +1622,14 @@ impl Engine {
                 };
                 Ok(QueryResult::values(vec![], vec![vec![Value::Str(v)]]))
             }
-            Statement::ShowTableColumns { table } => {
-                let meta = self
-                    .storage
-                    .catalog
-                    .get_table_by_name(table)?
-                    .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-                let rows: Vec<Vec<String>> = (0..meta.columns.len())
-                    .map(|i| {
-                        let ty = meta.types.get(i).cloned().unwrap_or_default();
-                        vec![
-                            meta.columns[i].clone(),
-                            describe_type(&ty),
-                            render_column_default(
-                                meta.defaults.get(i).and_then(|d| d.as_ref()),
-                                &ty,
-                            ),
-                            meta.comments
-                                .get(i)
-                                .cloned()
-                                .flatten()
-                                .unwrap_or_else(|| "(empty)".to_string()),
-                        ]
-                    })
-                    .collect();
-                Ok(QueryResult::values(vec![], text_rows(rows)))
-            }
+            Statement::ShowTableColumns { table } => Ok(QueryResult::values(
+                vec![],
+                self.table_column_display_rows(table).await?,
+            )),
             // `SHOW TABLE <t>`: two columns (`name`, `value`) with the six
             // label/value rows from `physical_show_table_impl.cpp`.
             Statement::ShowTable { table } => {
-                let meta = self
-                    .storage
-                    .catalog
-                    .get_table_by_name(table)?
-                    .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+                let meta = self.display_table_meta(table).await?;
                 let (db, name) = table
                     .split_once('.')
                     .unwrap_or(("default_db", table.as_str()));
@@ -2109,49 +2209,55 @@ impl Engine {
         };
         let mut words = text.split_ascii_whitespace();
         match words.next().map(str::to_ascii_lowercase).as_deref() {
-            Some("databases") => self.show_databases(),
+            Some("databases") => self.show_databases().await,
             Some("tables") => {
                 let db = match (words.next(), words.next()) {
                     (Some(kw), Some(db)) if kw.eq_ignore_ascii_case("from") => Some(db),
                     _ => None,
                 };
-                self.show_tables(db)
+                self.show_tables(db).await
             }
             // `SHOW SNAPSHOTS` lists every snapshot directory
             // (`physical_show_list_snapshots_impl.cpp`): name, scope,
             // creation time, commit ts and size.
-            Some("snapshots") => Ok(QueryResult::values(
-                vec![
-                    "name".to_string(),
-                    "scope".to_string(),
-                    "time".to_string(),
-                    "commit".to_string(),
-                    "size".to_string(),
-                ],
-                text_rows(
-                    self.snapshot_briefs()?
-                        .into_iter()
-                        .map(|b| {
-                            vec![
-                                b.name,
-                                b.scope,
-                                b.create_time,
-                                b.commit_ts.to_string(),
-                                crate::snapshot::SnapshotBrief::format_size(b.size),
-                            ]
-                        })
-                        .collect(),
-                ),
-            )),
+            Some("snapshots") => {
+                let briefs = self.show_snapshot_briefs(None).await?;
+                materialization::reserve_elements::<Vec<Value>>(briefs.len())?;
+                let mut rows = Vec::with_capacity(briefs.len());
+                for brief in briefs {
+                    materialization::reserve_elements::<Value>(5)?;
+                    materialization::reserve_elements::<u8>(brief.name.len().saturating_add(64))?;
+                    rows.push(vec![
+                        Value::Str(brief.name),
+                        Value::Str(brief.scope),
+                        Value::Str(brief.create_time),
+                        Value::Str(brief.commit_ts.to_string()),
+                        Value::Str(crate::snapshot::SnapshotBrief::format_size(brief.size)),
+                    ]);
+                }
+                Ok(QueryResult::values(
+                    vec![
+                        "name".into(),
+                        "scope".into(),
+                        "time".into(),
+                        "commit".into(),
+                        "size".into(),
+                    ],
+                    rows,
+                ))
+            }
             // `SHOW SNAPSHOT <name>` describes one
             // (`physical_show_snapshot_impl.cpp`).
             Some("snapshot") => {
                 let name = words.next().unwrap_or_default();
                 let brief = self
-                    .snapshot_briefs()?
+                    .show_snapshot_briefs(Some(name))
+                    .await?
                     .into_iter()
-                    .find(|b| b.name == name)
+                    .next()
                     .ok_or_else(|| Error::Unknown(format!("can't find snapshot: {name}")))?;
+                materialization::reserve_elements::<(Vec<Value>, [Value; 2])>(5)?;
+                materialization::reserve_elements::<u8>(brief.name.len().saturating_add(160))?;
                 Ok(QueryResult::values(
                     vec!["name".to_string(), "value".to_string()],
                     text_rows(vec![
@@ -2182,7 +2288,9 @@ impl Engine {
         // `EXPLAIN AST` prints the parsed statement, so it has no plan
         // to build (and must not bind the relation).
         let text = if matches!(kind, parser::ExplainKind::Ast) {
-            Some(vec![format!("{inner:?}")])
+            Some(vec![materialization::format_output(format_args!(
+                "{inner:?}"
+            ))?])
         } else {
             match inner.as_ref() {
                 Statement::Select {
@@ -2221,7 +2329,10 @@ impl Engine {
                         } else {
                             planner::optimize::Optimizer::with_default_rules().optimize(plan)?
                         };
-                    Some(format!("{plan:#?}").lines().map(str::to_owned).collect())
+                    let text = materialization::format_output(format_args!("{plan:#?}"))?;
+                    materialization::reserve_elements::<u8>(text.len())?;
+                    materialization::reserve_elements::<String>(text.lines().count())?;
+                    Some(text.lines().map(str::to_owned).collect())
                 }
                 Statement::Select {
                     items,
@@ -2449,6 +2560,7 @@ impl Engine {
                 _ => None,
             }
         };
+        materialization::check_active()?;
         // The reference names the single output column after the
         // plan kind (PhysicalExplain::Init,
         // physical_explain_impl.cpp:57-90); a client reads it from the
@@ -2465,7 +2577,21 @@ impl Engine {
         match text {
             Some(mut lines) => {
                 if matches!(kind, parser::ExplainKind::Fragment) {
+                    if materialization::active() {
+                        let bytes = lines
+                            .iter()
+                            .fold(128usize, |total, line| total.saturating_add(line.len()));
+                        materialization::reserve_elements::<String>(lines.len().saturating_add(3))?;
+                        materialization::reserve_elements::<u8>(bytes)?;
+                    }
                     lines = fragment_text(lines);
+                }
+                if materialization::active() {
+                    let bytes = lines
+                        .iter()
+                        .fold(0usize, |total, line| total.saturating_add(line.len()));
+                    materialization::reserve_elements::<(Vec<Value>, Value)>(lines.len())?;
+                    materialization::reserve_elements::<u8>(bytes)?;
                 }
                 Ok(QueryResult::values(
                     vec![column.to_string()],
@@ -2872,6 +2998,8 @@ impl Engine {
         let Statement::Delete { table, where_pred } = stmt else {
             unreachable!("stmt_delete is only called for Delete");
         };
+        let located = crate::engine::pg_compat::locator::write_locator()
+            .map(|locator| (locator, self.txn.begin_visible_snapshot()));
         // A WHERE clause must be a predicate: `DELETE FROM t WHERE c1` on
         // a non-boolean column is rejected by the reference.
         if let Some(p) = where_pred.as_ref() {
@@ -2888,7 +3016,14 @@ impl Engine {
             None => None,
         };
         let mut to_del = Vec::new();
-        for (seq, row) in self.rows_for_predicate(table, where_pred.as_ref()).await? {
+        let rows = match &located {
+            Some((locator, txn)) => {
+                self.rows_for_pg_locator(table, *locator, txn.begin_ts)
+                    .await?
+            }
+            None => self.rows_for_predicate(table, where_pred.as_ref()).await?,
+        };
+        for (seq, row) in rows {
             let matches = match &pred {
                 Some(e) => e.eval_predicate(&row),
                 None => true,
@@ -2898,7 +3033,7 @@ impl Engine {
             }
         }
         if !to_del.is_empty() {
-            let t = self.txn.begin();
+            let t = located.map_or_else(|| self.txn.begin(), |(_, txn)| txn);
             let ts = self.commit_with_deletes(table, &to_del, &[], t).await?;
             // An earlier bottom half may still hold the visibility clock
             // below this delete. Acknowledge it only once a new reader
@@ -2912,6 +3047,7 @@ impl Engine {
 
     /// `Statement::Update`; split out of `execute_stmt_inner`.
     async fn stmt_update(&self, stmt: &Statement) -> Result<QueryResult> {
+        use crate::engine::pg_compat::{has_update_binding, validate_update_layout};
         let Statement::Update {
             table,
             assignments,
@@ -2920,9 +3056,15 @@ impl Engine {
         else {
             unreachable!("stmt_update is only called for Update");
         };
+        let located = crate::engine::pg_compat::locator::write_locator()
+            .map(|locator| (locator, self.txn.begin_visible_snapshot()));
+        // PG assignment positions were bound before native execution. Check
+        // the layout after taking a snapshot so later DDL conflicts at commit.
+        let pg_reader =
+            (located.is_none() && has_update_binding()).then(|| self.txn.begin_visible_snapshot());
         // The reference requires a filter on UPDATE, and it has to be a
         // predicate (`WHERE c1` on a non-boolean column is rejected).
-        if where_pred.is_none() {
+        if where_pred.is_none() && located.is_none() {
             return Err(Error::Invalid(
                 "syntax: UPDATE requires a WHERE clause".into(),
             ));
@@ -2936,6 +3078,7 @@ impl Engine {
         };
         let schema = self.table_schema(table)?;
         let types = self.column_types(table)?;
+        validate_update_layout(&schema, &types)?;
         let not_nulls = self
             .storage
             .catalog
@@ -2997,16 +3140,31 @@ impl Engine {
         };
         let mut to_del = Vec::new();
         let mut new_rows = Vec::new();
-        for (seq, row) in self.rows_for_predicate(table, where_pred.as_ref()).await? {
+        let rows = match &located {
+            Some((locator, txn)) => {
+                self.rows_for_pg_locator(table, *locator, txn.begin_ts)
+                    .await?
+            }
+            None => self.rows_for_predicate(table, where_pred.as_ref()).await?,
+        };
+        if has_update_binding() {
+            validate_update_layout(&self.table_schema(table)?, &self.column_types(table)?)?;
+        }
+        for (seq, row) in rows {
             let matches = match &pred {
                 Some(e) => e.eval_predicate(&row),
                 None => true,
             };
             if matches {
                 let mut nr = row.clone();
-                for (idx, expr) in &asg {
+                for (position, (idx, expr)) in asg.iter().enumerate() {
                     if *idx < nr.len() {
-                        nr[*idx] = expr.eval(&row);
+                        nr[*idx] =
+                            match crate::engine::pg_compat::update_assignment_value(position, &row)
+                            {
+                                Some(value) => value?,
+                                None => expr.eval(&row),
+                            };
                     }
                 }
                 to_del.push(seq);
@@ -3020,7 +3178,10 @@ impl Engine {
             // The id itself is allocated inside the commit
             // (`SubmitForAllocation` runs between the conflict check and
             // the WAL entry), so `base` only exists in `prepare`.
-            let t = self.txn.begin();
+            let t = located.map_or_else(
+                || pg_reader.unwrap_or_else(|| self.txn.begin()),
+                |(_, txn)| txn,
+            );
             // The rewritten rows are handed to the block writer
             // (`AppendInBlock`), not staged as `row:` keys: an UPDATE is
             // the reference's delete-plus-append, and the appended rows
@@ -3201,7 +3362,8 @@ impl Engine {
         // `ResultCacheGetter` is registered last in the reference's optimizer
         // list, so it keys the *rewritten* nodes the scan actually produces.
         let begin_ts = self.current_ts();
-        let cacheable = self.result_cache_active();
+        let bounded = crate::engine::pg_compat::materialization::active();
+        let cacheable = !bounded && self.result_cache_active();
         let plan = if cacheable {
             planner::result_cache::ResultCacheGetter::rewrite(
                 plan,
@@ -3235,7 +3397,7 @@ impl Engine {
         // A cached plan goes through the operators: the cache node the
         // optimizer inserted is what answers the repeat, and it only runs in
         // the operator chain.
-        if !cacheable && candidate.is_none() && !unmatchable && !fulltext_substring {
+        if !bounded && !cacheable && candidate.is_none() && !unmatchable && !fulltext_substring {
             let mut rows = override_rows.take();
             let mut block = override_block;
             if let Some(out) = self
@@ -3342,6 +3504,11 @@ impl Engine {
         // result carries is built from those rows once, at the fragment's
         // boundary (an expression, a sort or an aggregate works on rows).
         let (names, rows) = crate::operator::run_operators(operators, names, &mut source).await?;
+        if bounded {
+            for row in &rows {
+                crate::engine::pg_compat::materialization::reserve_row(row)?;
+            }
+        }
         let mut block = Batch::from_rows(rows);
         block.columns = names.clone();
         Ok((names, block))
