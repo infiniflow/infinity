@@ -7805,7 +7805,6 @@ impl Engine {
         index_id: u64,
         width: storage::bmp::IdxWidth,
     ) -> Result<Arc<std::sync::RwLock<SparseIndex>>> {
-        let key = mem_index_key(table, index_id);
         let tkey = self.table_key(table);
         // The counter the write paths maintain, like `multivector_index_for`:
         // `row_count` walks every block version file and slot, which is a
@@ -7851,15 +7850,6 @@ impl Engine {
                 .unwrap_or(false);
             if reusable {
                 return Ok(idx);
-            }
-        }
-        let dir = self.dir.join("sparse").join(key.replace('/', "_"));
-        if let Ok(entries) = std::fs::read_dir(&dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.extension().is_some_and(|x| x == "bmp") {
-                    let _ = storage::chunk_store::remove_file(p);
-                }
             }
         }
         let block_size = self
@@ -13301,12 +13291,11 @@ impl Engine {
             if !is_sparse || bit_sparse || (has_filter && allowed.is_none()) {
                 return HashMap::new();
             }
-            let qv: Vec<(u32, f32)> = parse_sparse(&query_items)
+            let query_i32: Vec<(i32, f32)> = parse_sparse(&query_items)
                 .into_iter()
-                .map(|(i, v)| (i as u32, v as f32))
+                .map(|(i, v)| (i as i32, v as f32))
                 .collect();
-            // Per-segment BMP index written in the reference's byte layout
-            // (`BMPAlg::SaveToPtr`) and queried through mmap.
+            // The fallback builds a per-query BMP image for each segment in memory.
             let width = sparse_idx_width(types.get(col_idx).map(String::as_str).unwrap_or(""));
             #[allow(clippy::type_complexity)]
             let mut segments: HashMap<u64, Vec<(u64, Vec<(i32, f32)>)>> = HashMap::new();
@@ -13325,16 +13314,6 @@ impl Engine {
                     .push((*seq as u64 & 0xffff_ffff, entries));
             }
             let mut best: HashMap<usize, f64> = HashMap::new();
-            let key = self.table_key(table);
-            let version = self
-                .tables
-                .lock()
-                .unwrap()
-                .get(&key)
-                .map(|e| e.write_batches)
-                .unwrap_or(0);
-            let query_i32: Vec<(i32, f32)> = qv.iter().map(|(t, v)| (*t as i32, *v)).collect();
-            // The query's `alpha` prunes the on-disk scan (`BmpSearchOptions`).
             let bmp_options = parse_bmp_search_options(with_opts, &params);
             for (segment, mut docs) in segments {
                 docs.sort_by_key(|(row, _)| *row);
@@ -13344,29 +13323,9 @@ impl Engine {
                     .max()
                     .unwrap_or(0)
                     .max(1) as usize;
-                let dir = self.dir.join("sparse").join(
-                    index_key(
-                        table,
-                        &match_columns(&m.column)
-                            .first()
-                            .cloned()
-                            .unwrap_or_default(),
-                    )
-                    .replace('/', "_"),
-                );
-                let path = dir.join(format!("seg_{segment}_{}_{version}.bmp", docs.len()));
-                if storage::bmp::write_bmp_file(
-                    &path,
-                    index::sparse::BMP_BLOCK_SIZE,
-                    width,
-                    &docs,
-                    term_num,
-                )
-                .is_err()
-                {
-                    continue;
-                }
-                let Ok(reader) = storage::bmp::BmpReader::open(&path, width) else {
+                let bytes =
+                    storage::bmp::encode_bmp(index::sparse::BMP_BLOCK_SIZE, width, &docs, term_num);
+                let Ok(reader) = storage::bmp::BmpReader::from_bytes(&bytes, width) else {
                     continue;
                 };
                 for (row, score) in
