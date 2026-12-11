@@ -1364,7 +1364,7 @@ fn index_options(def: &storage::wal::index_def::IndexDef) -> Vec<(String, String
 /// a checkpoint wants), so replaying one command's segment on its own would drop
 /// every other segment of the table. Merge first: a segment the command names
 /// replaces its record, the rest stay as they are.
-fn publish_segments_merged(
+pub(crate) fn publish_segments_merged(
     catalog: &Catalog,
     incoming: &catalog::layout::SegmentSet,
 ) -> CommonResult<()> {

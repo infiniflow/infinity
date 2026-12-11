@@ -3507,8 +3507,7 @@ impl Engine {
                     let writing = Arc::clone(&bottom);
                     self.flush_leaf(move |engine| {
                         let _writing = writing;
-                        engine.write_blocks_import(&table, ts)?;
-                        engine.verify_import_blocks(&table, &extents, ts)
+                        engine.publish_import_blocks(&table, &extents, ts)
                     })
                     .await
                 },

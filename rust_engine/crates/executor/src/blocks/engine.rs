@@ -522,14 +522,9 @@ impl Engine {
         self.write_blocks_mode(table, &[], false, ts)
     }
 
-    /// Writes the import's blocks, keeping its staging layout and store routing.
-    pub(crate) fn write_blocks_import(&self, table: &str, ts: u64) -> Result<usize> {
-        self.write_blocks_mode_with(table, &[], false, ts, false)
-    }
-
-    /// An Import frame carries no row bytes. Every block it names must have
-    /// its columns and the complete version for this timestamp on disk.
-    pub(crate) fn verify_import_blocks(
+    /// Completes only the blocks named by the Import frame. In-flight
+    /// appends and timestamps for other segments cannot clip these extents.
+    pub(crate) fn publish_import_blocks(
         &self,
         table: &str,
         extents: &[(u32, usize)],
@@ -542,29 +537,36 @@ impl Engine {
             .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
         let db = self.database_id_of(table);
         let root = self.blocks_root();
+        let table_key = self.table_key(table);
+        let db_id = db.to_string();
+        let table_id = meta.id.to_string();
+        let store = self.storage.catalog.store();
+        let mut segments = Vec::with_capacity(extents.len());
         for &(segment, rows) in extents {
             if rows == 0 {
                 return Err(Error::Storage(format!(
                     "COPY reserved an empty segment {segment}"
                 )));
             }
+            let mut blocks = Vec::new();
+            let mut segment_filter = crate::fast_rough_filter::Filters::new(&meta.types);
             for start in (0..rows).step_by(DEFAULT_BLOCK_CAPACITY) {
                 let block = (start / DEFAULT_BLOCK_CAPACITY) as u16;
                 let expected = (rows - start).min(DEFAULT_BLOCK_CAPACITY);
-                let dir = root.join(storage::format::block_dir(db, meta.id, segment, block));
-                let path = dir.join(storage::format::VERSION_FILE);
-                let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
-                let version = BlockVersionFile::decode(&bytes)
-                    .map_err(|e| Error::Storage(format!("{}: {e}", path.display())))?;
-                if version.created.is_empty()
-                    || version.created.iter().any(|create| create.create_ts != ts)
-                    || Self::created_at(&version, ts) != expected
-                {
-                    return Err(Error::Storage(format!(
-                        "incomplete COPY version {}",
-                        path.display()
-                    )));
+                let staged_filter = {
+                    let tables = self.tables.lock().unwrap();
+                    tables
+                        .get(&table_key)
+                        .and_then(|entry| entry.staged_import_blocks.get(&(segment, block)))
+                        .filter(|staged| staged.rows == expected)
+                        .map(|staged| staged.filter.clone())
                 }
+                .ok_or_else(|| {
+                    Error::Storage(format!(
+                        "COPY block {segment}/{block} was not staged completely"
+                    ))
+                })?;
+                let dir = root.join(storage::format::block_dir(db, meta.id, segment, block));
                 for (&id, ty) in meta.ids.iter().zip(&meta.types) {
                     let path = dir.join(storage::format::column_file(id));
                     std::fs::metadata(&path).map_err(|e| Error::io(&path, e))?;
@@ -573,7 +575,56 @@ impl Engine {
                         std::fs::metadata(&path).map_err(|e| Error::io(&path, e))?;
                     }
                 }
+                let version =
+                    BlockVersionFile::new(&[(ts, expected as u32)], DEFAULT_BLOCK_CAPACITY);
+                let path = dir.join(storage::format::VERSION_FILE);
+                storage::format::write_synced_direct(&path, &version.encode())
+                    .map_err(|e| Error::io(&path, e))?;
+                self.block_written(BlockId {
+                    db_id: db,
+                    table_id: meta.id,
+                    segment_id: segment,
+                    block_id: block,
+                });
+                let tag = storage::catalog_format::catalog_block_tag_key(
+                    &db_id,
+                    &table_id,
+                    segment,
+                    block,
+                    "fast_rough_filter",
+                );
+                store.put(tag.as_bytes(), &staged_filter.encode(ts.saturating_sub(1)))?;
+                segment_filter.merge(&staged_filter);
+                blocks.push(BlockRecord {
+                    block_id: block,
+                    commit_ts: ts,
+                });
             }
+            let tag = storage::catalog_format::catalog_segment_tag_key(
+                &db_id,
+                &table_id,
+                segment,
+                "fast_rough_filter",
+            );
+            store.put(tag.as_bytes(), &segment_filter.encode(ts.saturating_sub(1)))?;
+            segments.push(SegmentRecord {
+                segment_id: segment,
+                create_ts: ts,
+                first_delete_ts: UNCOMMIT_TS,
+                blocks,
+            });
+        }
+        crate::wal_bridge::publish_segments_merged(
+            &self.storage.catalog,
+            &SegmentSet {
+                db_id,
+                table_id,
+                segments,
+            },
+        )?;
+        if let Some(entry) = self.tables.lock().unwrap().get_mut(&table_key) {
+            entry.block_rows = None;
+            entry.block_index = None;
         }
         Ok(())
     }
@@ -757,18 +808,6 @@ impl Engine {
     /// touched - the ones `extra`'s row ids land in and the ones that hold a
     /// slot the table's delete log marks (`AppendInBlock` / `DeleteInBlock`,
     /// `new_txn_data_impl.cpp:923` / `:1919`).
-    pub(crate) fn write_blocks_mode(
-        &self,
-        table: &str,
-        extra: &[(usize, Vec<Value>)],
-        full: bool,
-        bound_ts: u64,
-    ) -> Result<usize> {
-        self.write_blocks_mode_with(table, extra, full, bound_ts, true)
-    }
-
-    /// Writes through the chunk store when `use_chunk_store` is set.
-    ///
     /// The visibility bound of this write: only rows and deletes stamped at or
     /// before it are written.
     ///
@@ -777,20 +816,19 @@ impl Engine {
     /// flight must stay out of the files.
     ///
     /// A **non-checkpoint** caller (a commit writing its own blocks:
-    /// `write_blocks_commit`, `write_blocks_import`, `compact`) passes its own
+    /// `write_blocks_commit`, `compact`) passes its own
     /// commit ts. When the value handed here happens to equal the caller's own
     /// commit ts, that is exactly the signal that this is not a checkpoint
     /// transaction: there are no foreign rows to bound out, only the caller's
     /// own, because it holds the table's `bottom_gate` across the write (see
     /// `docs/ALTER_CHECKPOINT_RACE.md` §5.13). `u64::MAX` is the explicit
     /// "no bound" spelling of the same case.
-    pub(crate) fn write_blocks_mode_with(
+    pub(crate) fn write_blocks_mode(
         &self,
         table: &str,
         extra: &[(usize, Vec<Value>)],
         full: bool,
         bound_ts: u64,
-        use_chunk_store: bool,
     ) -> Result<usize> {
         // The block writer runs under the **table's bottom gate**: the reference
         // writes a block's rows inside the table's bottom half (`AppendInBlock`),
@@ -1185,21 +1223,7 @@ impl Engine {
             // once it is encoded: holding the whole table's decoded rows while
             // the texts are rendered doubled the transient on a long import.
             for block_index in 0..block_count {
-                // A block this import staged has its column files and no
-                // `version` yet, so it is never "untouched" even when the
-                // append log does not mark it: the staged branch below owes it
-                // that file.
-                let staged_block = {
-                    let tables = self.tables.lock().unwrap();
-                    tables.get(&tkey).is_some_and(|e| {
-                        e.staged_import_blocks
-                            .contains_key(&(segment_id, block_index as u16))
-                    })
-                };
-                if seg_partial
-                    && !staged_block
-                    && !touched.contains(&(segment_id, block_index as u16))
-                {
+                if seg_partial && !touched.contains(&(segment_id, block_index as u16)) {
                     // Untouched: its files and its `version` already say
                     // everything this commit would write, so only its catalog
                     // record is republished, with the ts it already carries.
@@ -1283,78 +1307,6 @@ impl Engine {
                 let end = (start + DEFAULT_BLOCK_CAPACITY).min(seg_rows_total as usize);
                 let slot_base = seg_start + start;
                 let first_id = ((segment_id as usize) << 32) | start;
-                // A block the import staged while it was still reading: its
-                // column files are final and its rows have left the append
-                // buffer, so they cannot be decoded again. The commit owes it
-                // the `version` file (whose `create` needs this ts), the fast
-                // rough filter (built from the rows as they were staged) and
-                // the catalog record - and nothing else.
-                let staged = {
-                    let tables = self.tables.lock().unwrap();
-                    tables.get(&tkey).and_then(|e| {
-                        e.staged_import_blocks
-                            .get(&(segment_id, block_index as u16))
-                            .map(|b| (b.rows, b.filter.clone()))
-                    })
-                };
-                if let Some((rows, filter)) = staged {
-                    let batches = self.block_version_batches(
-                        &totals,
-                        &append_ts,
-                        slot_base,
-                        rows,
-                        (slot_base + rows) as u64,
-                    );
-                    let mut version = BlockVersionFile::new(&batches, DEFAULT_BLOCK_CAPACITY);
-                    for k in 0..rows {
-                        if let Some(ts) = deleted_at.get(&(first_id + k)) {
-                            version.delete(k, *ts);
-                        }
-                    }
-                    let block_ts = batches.first().map(|(ts, _)| *ts).unwrap_or(CPP_MIRROR_TS);
-                    if block_index == 0 {
-                        seg_create_ts = block_ts;
-                    }
-                    let dir = root.join(storage::definition::format::block_dir(
-                        db_id,
-                        meta.id,
-                        segment_id,
-                        block_index as u16,
-                    ));
-                    storage::definition::format::publish_parts(
-                        &dir.join(storage::definition::format::VERSION_FILE),
-                        &[&version.encode()],
-                    )
-                    .map_err(|e| Error::Io {
-                        path: dir.clone(),
-                        source: e,
-                    })?;
-                    // Built from the rows while they were still in hand; a
-                    // sealed segment's block publishes one, and merging it into
-                    // the segment's is what the encode path below would do.
-                    if sealed {
-                        let _ = self.storage.catalog.store().put(
-                            format!(
-                                "blk|{}|{}|{}|{}|fast_rough_filter",
-                                db_id, meta.id, segment_id, block_index
-                            )
-                            .as_bytes(),
-                            &filter.encode(seg_create_ts.saturating_sub(1)),
-                        );
-                        seg_filters.merge(&filter);
-                    }
-                    block_rows.extend(
-                        (0..rows)
-                            .map(|k| first_id + k)
-                            .filter(|seq| !deleted_at.contains_key(seq)),
-                    );
-                    blocks.push(BlockRecord {
-                        block_id: block_index as u16,
-                        commit_ts: block_ts,
-                    });
-                    written += rows;
-                    continue;
-                }
                 // Drop the mapping of this block **before** the rows are
                 // merged: a mapped view of an older (shorter) file would make
                 // the merge miss the rows the file holds, and the rewrite
@@ -1511,7 +1463,7 @@ impl Engine {
                     id,
                     &block_columns,
                     &version,
-                    use_chunk_store,
+                    true,
                 )
                 .map_err(|e| Error::Io {
                     path: root.join(&block_dir),
