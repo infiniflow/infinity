@@ -7002,14 +7002,7 @@ impl Engine {
         // write a chunk each, and `knn_scan::all_covered`'s label count then sees
         // the same row twice, believes the index covers the table, and answers
         // short (`ix_31: HNSW self-query 1168`).
-        let dump_gate = self
-            .storage
-            .derived_dump_locks
-            .lock()
-            .unwrap()
-            .entry((meta.id, index_meta.id))
-            .or_default()
-            .clone();
+        let dump_gate = self.derived_dump_gate(meta.id, index_meta.id);
         let _dump_held = dump_gate.lock().await;
         // A MULTIVECTOR holds several sub-vectors per row; the C++ mirror is a
         // single-vector graph, so there is nothing to write for it.
@@ -7357,10 +7350,17 @@ impl Engine {
     ) -> Result<()> {
         for im in self.storage.catalog.list_indexes()? {
             if im.index_type.eq_ignore_ascii_case("PLAID") {
+                let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
+                    continue;
+                };
+                let publication = self.derived_dump_gate(meta.id, im.id).lock_owned().await;
                 let table = im.table.clone();
                 let index = im.name.clone();
                 let rewrite = self
-                    .flush_leaf(move |engine| engine.merge_plaid_index(&table, &index))
+                    .flush_leaf(move |engine| {
+                        let _publication = publication;
+                        engine.merge_plaid_index(&table, &index)
+                    })
                     .await?;
                 if let Some(rewrite) = rewrite {
                     entries.push(self.optimize_entry(&im.table, &im.name, &rewrite));
@@ -7595,6 +7595,15 @@ impl Engine {
         self.prune_dead_segment_index_dirs().await?;
         for im in self.storage.catalog.list_indexes()? {
             if im.index_type.eq_ignore_ascii_case("PLAID") {
+                let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
+                    continue;
+                };
+                let gate = self.derived_dump_gate(meta.id, im.id);
+                // Keep the catalog snapshot and unlink sweep in the same
+                // critical section as the writer's file-to-record publication.
+                let Ok(_publication) = gate.try_lock() else {
+                    continue;
+                };
                 let Ok(mirror) = self.plaid_mirror(&im.table, &im.name) else {
                     continue;
                 };
@@ -10646,6 +10655,16 @@ impl Engine {
         (tail.len() == expected.len()).then_some(tail)
     }
 
+    fn derived_dump_gate(&self, table_id: u64, index_id: u64) -> Arc<tokio::sync::Mutex<()>> {
+        self.storage
+            .derived_dump_locks
+            .lock()
+            .unwrap()
+            .entry((table_id, index_id))
+            .or_default()
+            .clone()
+    }
+
     /// Writes `table`'s PLAID index as `idx_{id}/seg_0/chunk_{n}.idx`, appending
     /// one chunk per dump the way the reference's memory-index dump does: the
     /// rows past the ones already mirrored become the new chunk, sharing the
@@ -10661,27 +10680,12 @@ impl Engine {
         // write the same rows into two chunks (measured: 260 rows became 320
         // documents across three chunks).
         let index_id = self.index_position(&table, index_name)? as u64;
-        if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) {
-            let dump_gate = self
-                .storage
-                .derived_dump_locks
-                .lock()
-                .unwrap()
-                .entry((meta.id, index_id))
-                .or_default()
-                .clone();
-            let _dump_held = dump_gate.lock().await;
-            return self.write_plaid_index_locked(&table, index_name).await;
-        }
-        self.write_plaid_index_locked(&table, index_name).await
-    }
-
-    /// [`Self::write_plaid_index`] with this index's dump gate already held.
-    async fn write_plaid_index_locked(&self, table: &str, index_name: &str) -> Result<usize> {
-        // The body was written against an owned, qualified name: it passes
-        // `&table` to helpers that take `&str` and compares against the
-        // qualified form.
-        let table = table.to_string();
+        let meta = self
+            .storage
+            .catalog
+            .get_table_by_name(&table)?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let publication = Arc::new(self.derived_dump_gate(meta.id, index_id).lock_owned().await);
         let mirror = self.plaid_mirror(table.as_str(), index_name)?;
         if mirror.elem != 6 {
             return Err(Error::Invalid(
@@ -10740,8 +10744,10 @@ impl Engine {
                     .catalog
                     .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
             let dir = mirror.dir;
+            let writing = Arc::clone(&publication);
             let written = crate::scheduler::scheduler()
                 .spawn_blocking(move || {
+                    let _writing = writing;
                     let path = dir.join(format!("chunk_{chunk_id}.idx"));
                     let written = Self::write_plaid_chunk_file(&path, &index)?;
                     Self::write_plaid_chunk_rows(&dir, u64::from(chunk_id), &rows)?;
@@ -10891,8 +10897,12 @@ impl Engine {
                 .catalog
                 .take_next_chunk_id(&set.db_id, &set.table_id, index_id, 0)?;
         let dir = mirror.dir;
+        // A cancelled caller can drop its guard while the blocking writer
+        // still owns the chunk. Cleanup must wait for the writer too.
+        let writing = Arc::clone(&publication);
         let written = crate::scheduler::scheduler()
             .spawn_blocking(move || {
+                let _writing = writing;
                 if update_centroids {
                     let path = dir.join("plaid_centroids.bin");
                     storage::format::write_synced(&path, &index.save_plaid_centroids())

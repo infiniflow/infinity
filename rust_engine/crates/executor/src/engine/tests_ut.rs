@@ -24435,7 +24435,17 @@ mod tests {
             waited.is_err(),
             "a second PLAID dump of the same index ran beside the first"
         );
+        let chunk = e
+            .plaid_mirror("pd2", "pd2_i")
+            .unwrap()
+            .dir
+            .join("chunk_999.idx");
+        std::fs::write(&chunk, b"unrecorded chunk").unwrap();
+        e.cleanup_index_chunks().await.unwrap();
+        assert!(chunk.is_file(), "cleanup raced the publisher");
         drop(held);
+        e.cleanup_index_chunks().await.unwrap();
+        assert!(!chunk.exists(), "cleanup left an orphan chunk");
         e.write_plaid_index("pd2", "pd2_i").await.unwrap();
     }
 
