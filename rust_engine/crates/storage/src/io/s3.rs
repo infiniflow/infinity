@@ -595,8 +595,15 @@ pub async fn restore_tree(
 fn restore_object(client: &S3Client, path: &std::path::Path, object: ObjectInfo) -> Result<bool> {
     let ObjectInfo { key, size, etag } = object;
     if std::fs::metadata(path).map(|m| m.len() as usize).ok() == Some(size) {
-        let local = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+        use std::io::Read;
+        let mut file = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
+        let mut local = Vec::new();
+        file.read_to_end(&mut local)
+            .map_err(|e| Error::io(path, e))?;
         if etag.as_deref() == Some(md5_hex(&local).as_str()) {
+            // A previous restore may have installed these exact bytes before
+            // a directory barrier failed. Reconfirm their durability on retry.
+            crate::format::sync_existing_file(path, &file).map_err(|e| Error::io(path, e))?;
             return Ok(false);
         }
     }

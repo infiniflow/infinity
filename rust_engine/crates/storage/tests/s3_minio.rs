@@ -89,6 +89,7 @@ async fn tree_sync_and_restore() {
         std::fs::read(dst.path().join("db_1/tbl_0/chunk_0.idx")).unwrap(),
         b"idx"
     );
+    assert_eq!(restore_tree(&c, dst.path(), &prefix).await.unwrap(), 0);
 
     // A second sync with the same sizes uploads nothing.
     assert_eq!(sync_tree(&c, src.path(), &prefix).unwrap(), 0);

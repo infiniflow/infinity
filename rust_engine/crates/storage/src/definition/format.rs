@@ -1182,7 +1182,14 @@ fn create_dir_synced(
 
     // Confirm entries once per process, including those left in the kernel
     // cache by an earlier process whose parent sync failed.
-    type DirectoryBarriers = HashMap<PathBuf, Arc<Mutex<bool>>>;
+    #[derive(Default, PartialEq, Eq)]
+    enum DirectoryBarrier {
+        #[default]
+        Unconfirmed,
+        NewEntry,
+        Confirmed,
+    }
+    type DirectoryBarriers = HashMap<PathBuf, Arc<Mutex<DirectoryBarrier>>>;
     static BARRIERS: LazyLock<Mutex<DirectoryBarriers>> = LazyLock::new(Mutex::default);
 
     // Canonical names make different spellings, including symlinked parents,
@@ -1217,24 +1224,38 @@ fn create_dir_synced(
         .entry(dir.clone())
         .or_default()
         .clone();
-    let mut durable = barrier.lock().unwrap();
+    let mut state = barrier.lock().unwrap();
     let exists = dir.is_dir();
-    if !*durable || !exists {
-        *durable = false;
+    if *state != DirectoryBarrier::Confirmed || !exists {
         // Gates are acquired only from a child toward its ancestors. The
         // process-wide registry mutex is released before any gate or I/O.
         if let Some(parent) = dir.parent() {
             create_dir_synced(parent, sync)?;
         }
-        if !exists {
+        let created = if exists {
+            false
+        } else {
             match std::fs::create_dir(&dir) {
-                Ok(()) => {}
-                Err(error) if error.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
+                Ok(()) => {
+                    *state = DirectoryBarrier::NewEntry;
+                    true
+                }
+                Err(error) if error.kind() == ErrorKind::AlreadyExists && dir.is_dir() => false,
                 Err(error) => return Err(error),
             }
+        };
+        if let Err(error) = sync(&dir) {
+            // An existing directory under an unreadable parent is the
+            // boundary provided by the filesystem owner. Inside it, every
+            // new entry still needs a successful parent barrier.
+            if error.kind() != ErrorKind::PermissionDenied || *state == DirectoryBarrier::NewEntry {
+                if created {
+                    std::fs::remove_dir(&dir)?;
+                }
+                return Err(error);
+            }
         }
-        sync(&dir)?;
-        *durable = true;
+        *state = DirectoryBarrier::Confirmed;
     }
     Ok(dir)
 }
@@ -1260,6 +1281,15 @@ pub fn sync_parent(path: &Path) -> std::io::Result<()> {
         parent
     };
     sync_dir(dir)
+}
+
+/// Confirms a file left by an earlier restore, including its directory entry.
+pub(crate) fn sync_existing_file(path: &Path, file: &std::fs::File) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        create_dir_all_synced(parent)?;
+    }
+    file.sync_data()?;
+    sync_parent(path)
 }
 
 /// [`sync_parent`] for a directory the caller names directly.
@@ -1966,6 +1996,26 @@ mod tests {
         create_dir_all_synced(&root.path().join("new/../persistence")).unwrap();
         assert!(root.path().join("new").is_dir());
         assert!(root.path().join("persistence").is_dir());
+    }
+
+    #[test]
+    fn directory_sync_accepts_an_existing_root_below_a_traversal_only_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let storage = root.path().join("storage");
+        std::fs::create_dir(&storage).unwrap();
+        let sync = |path: &Path| {
+            if path.ends_with("storage") || path.ends_with("new") {
+                return Err(std::io::ErrorKind::PermissionDenied.into());
+            }
+            sync_parent(path)
+        };
+        assert!(create_dir_synced(&storage.join("data"), &sync).is_ok());
+        let path = root.path().join("new");
+        assert_eq!(
+            create_dir_synced(&path, &sync).unwrap_err().kind(),
+            std::io::ErrorKind::PermissionDenied
+        );
+        assert!(!path.exists());
     }
 
     #[test]

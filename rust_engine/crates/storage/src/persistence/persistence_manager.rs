@@ -852,8 +852,14 @@ impl PersistenceManager {
             let target = self.local_path_of(&rel);
             let object = self.get_obj_path(&addr.obj_key);
             let copied = tokio::task::spawn_blocking(move || {
-                if target.exists() {
-                    return Ok(false);
+                match fs::File::open(&target) {
+                    Ok(file) => {
+                        crate::format::sync_existing_file(&target, &file)
+                            .map_err(|e| Error::io(&target, e))?;
+                        return Ok(false);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(Error::io(&target, error)),
                 }
                 if let Some(parent) = target.parent() {
                     crate::format::create_dir_all_synced(parent)
