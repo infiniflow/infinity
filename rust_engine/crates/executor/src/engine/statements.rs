@@ -752,7 +752,7 @@ impl Engine {
         let engine = Self {
             storage: Storage {
                 catalog,
-                flush_lock: tokio::sync::RwLock::new(()),
+                flush_lock: Default::default(),
                 checkpoint_lock: tokio::sync::Mutex::new(()),
                 derived_dump_locks: Default::default(),
                 dumps_in_flight: Default::default(),
@@ -827,6 +827,7 @@ impl Engine {
             self_weak: Mutex::new(std::sync::Weak::new()),
             spann_builds_inflight: Mutex::new(std::collections::HashSet::new()),
             batch_locks: Mutex::new(HashMap::new()),
+            import_gates: Mutex::new(HashMap::new()),
             bottom_gates: Mutex::new(HashMap::new()),
             bottom_queues: Mutex::new(BottomQueues::default()),
             allocator: Mutex::new(None),
@@ -2822,31 +2823,6 @@ impl Engine {
         ))
     }
 
-    /// `AppendInBlock` for the rows a statement just committed.
-    ///
-    /// The batch's values are handed to the block writer directly: the block is
-    /// where they live, so there is no `row:` key to read them back from.
-    pub(crate) fn publish_rows(
-        &self,
-        table: &str,
-        base: usize,
-        rows: &[Vec<Literal>],
-    ) -> Result<()> {
-        let defaults = self.table_defaults(table).unwrap_or_default();
-        let types = self.column_types(table)?;
-        let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(rows.len());
-        for (k, row) in rows.iter().enumerate() {
-            // Through the stored text form, which is what the block writer and
-            // the reader agree on: an array literal's `{…}` is normalized to
-            // the stored `[…]` only on that path.
-            let text = self.encode_row_stored(table, row, &types)?;
-            if let Ok(values) = self.parse_stored_row(table, &defaults, &types, text.as_bytes()) {
-                published.push((base + k, values));
-            }
-        }
-        self.refresh_block_mirror_extra(table, &published)
-    }
-
     /// [`Self::publish_rows`] from the stored text form.
     ///
     /// An import streams its batches through one transaction, so it keeps the
@@ -2999,59 +2975,6 @@ impl Engine {
             self.refresh_block_mirror_extra(table, &published)?;
         }
         Ok(())
-    }
-
-    /// [`Self::publish_encoded_rows`] over a `COPY`'s staged rows.
-    ///
-    /// The rows may be spilled to disk ([`crate::engine::import::StagedRows`]),
-    /// so they are replayed instead of borrowed. `after_batch` runs at every
-    /// import batch boundary: the caller settles that batch's append record and
-    /// writes the block it landed in, which empties the append buffer again -
-    /// otherwise the buffer holds the whole statement's rows, and the peak is
-    /// the segment (a 500k-row segment of 1536d embeddings is ~6 GiB of cells).
-    pub(crate) fn publish_staged_rows(
-        &self,
-        table: &str,
-        rows: &crate::engine::import::StagedRows,
-        batches: &[usize],
-        mut after_batch: impl FnMut(usize) -> Result<()>,
-    ) -> Result<()> {
-        if rows.is_empty() {
-            return Ok(());
-        }
-        let defaults = self.table_defaults(table).unwrap_or_default();
-        let types = self.column_types(table).unwrap_or_default();
-        let take = batches.first().copied().unwrap_or(0);
-        // One batch's cells, shared between the row walk and the batch
-        // boundary: the batch that just filled it is handed to the buffer and
-        // the vector is emptied, so the peak is a batch and not the statement.
-        let published: std::cell::RefCell<Vec<(usize, Vec<Value>)>> =
-            std::cell::RefCell::new(Vec::with_capacity(take));
-        rows.replay_batches(
-            batches,
-            |seq, text| {
-                let values = match self.parse_stored_row(table, &defaults, &types, text.as_bytes())
-                {
-                    Ok(values) => values,
-                    // Never drop a row because its text form would not parse:
-                    // the cells are simply that text, which is what the writer
-                    // stores.
-                    Err(_) => common::row_text::split(text)
-                        .into_iter()
-                        .map(|c| Value::Str(c.into_owned()))
-                        .collect(),
-                };
-                published.borrow_mut().push((seq, values));
-                Ok(())
-            },
-            |batch| {
-                let batch_rows = std::mem::take(&mut *published.borrow_mut());
-                if !batch_rows.is_empty() {
-                    self.refresh_block_mirror_extra(table, &batch_rows)?;
-                }
-                after_batch(batch)
-            },
-        )
     }
 
     /// The `(db_id, table_id, table_key)` of a table from its catalog key.
@@ -4557,7 +4480,7 @@ impl Engine {
         table: &str,
         first: usize,
     ) -> Result<Vec<(usize, Vec<Value>)>> {
-        self.fetch_rows_including_deleted_wanted(table, first, None)
+        self.fetch_rows_including_deleted_wanted(table, first..usize::MAX, None)
     }
 
     /// [`Self::fetch_rows_including_deleted_from`] for a **column subset**.
@@ -4577,7 +4500,7 @@ impl Engine {
     pub(crate) fn fetch_rows_including_deleted_wanted(
         &self,
         table: &str,
-        first: usize,
+        range: std::ops::Range<usize>,
         wanted: Option<&[usize]>,
     ) -> Result<Vec<(usize, Vec<Value>)>> {
         let name = self.table_key(table);
@@ -4591,7 +4514,7 @@ impl Engine {
         // adds the rows above the last checkpoint, exactly as it does for a
         // visible scan.
         let mut rows: Vec<(usize, Vec<Value>)> = self
-            .read_blocks_including_deleted_wanted(&name, first, wanted)
+            .read_blocks_including_deleted_wanted(&name, range.clone(), wanted)
             .into_iter()
             .map(|(seq, cells)| {
                 let row = cells
@@ -4608,7 +4531,7 @@ impl Engine {
         rows.extend(
             self.pending_rows_of(&name)
                 .into_iter()
-                .filter(|(seq, _)| *seq >= first && !seen.contains(seq)),
+                .filter(|(seq, _)| range.contains(seq) && !seen.contains(seq)),
         );
         rows.sort_by_key(|(seq, _)| *seq);
         Ok(rows)
@@ -6425,7 +6348,7 @@ impl Engine {
                     .is_some_and(|held| held != segment)
             {
                 Self::with_text_dir_gate(shared, async {
-                    crate::engine::state::seal_text_index_gated(shared).await;
+                    let _ = crate::engine::state::seal_text_index_gated(shared).await;
                     // `built_ts` is the merge's commit ts, and the chunks this
                     // seal writes belong to that transaction
                     // (`PopulateIndex(…, kCompact)`): recording them under
@@ -6476,7 +6399,7 @@ impl Engine {
             // under one gate, or a build loading the list in between re-indexes
             // and rewrites the same chunk name (`Engine::with_text_dir_gate`).
             Self::with_text_dir_gate(shared, async {
-                crate::engine::state::seal_text_index_gated(shared).await;
+                let _ = crate::engine::state::seal_text_index_gated(shared).await;
                 self.record_sealed_text_chunks(table, column).await;
             })
             .await;
@@ -8123,8 +8046,17 @@ impl Engine {
         idx: usize,
         first: usize,
     ) -> Result<Vec<(usize, Vec<Value>)>> {
+        self.fetch_rows_with_ids_projected_in(table, idx, first..usize::MAX)
+    }
+
+    pub(crate) fn fetch_rows_with_ids_projected_in(
+        &self,
+        table: &str,
+        idx: usize,
+        range: std::ops::Range<usize>,
+    ) -> Result<Vec<(usize, Vec<Value>)>> {
         Ok(self
-            .fetch_rows_including_deleted_wanted(table, first, Some(&[idx]))?
+            .fetch_rows_including_deleted_wanted(table, range, Some(&[idx]))?
             .into_iter()
             .map(|(seq, cells)| {
                 let value = cells.get(idx).cloned().unwrap_or(Value::Null);

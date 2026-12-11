@@ -942,6 +942,8 @@ impl Engine {
         // inside the commit, after the conflict check, so the ids follow
         // commit-ts order and a transaction that loses the conflict never
         // spends one.
+        let import = self.import_gate(table);
+        let _append = import.read().await;
         let turn = self.txn.begin_write();
         let ts = turn.ts();
         // A `std::sync::Mutex` shared with the `before_wal` callback: it only
@@ -1333,6 +1335,8 @@ impl Engine {
         });
         // `GetWriteCommitTS` -> `SubmitForAllocation`: the ids are taken in
         // commit-ts order, so a checkpoint always sees a dense prefix.
+        let import = self.import_gate(table);
+        let _append = import.read().await;
         let turn = self.txn.begin_write();
         let ts = turn.ts();
         let count = rows.len();
@@ -2965,7 +2969,7 @@ impl Engine {
                     // tail stays in memory, readers merge it, and the next
                     // write or checkpoint seals the same rows.
                     if let Some(_serial) = Self::try_text_dir_gate(&shared).await {
-                        crate::engine::state::seal_text_index_gated(&shared).await;
+                        let _ = crate::engine::state::seal_text_index_gated(&shared).await;
                         // Only this index's own chunks. The recorder is reached
                         // under this index's gate, but a column-wide record
                         // would drain a sibling index's `unrecorded` queue too:
@@ -3071,7 +3075,7 @@ impl Engine {
             let (segment, block) = crate::blocks::block_of(base + k);
             *blocks.entry((segment, block)).or_default() += 1;
         }
-        let types = self.table_schema(table).unwrap_or_default();
+        let types = self.column_types(table)?;
         let shape = crate::fast_rough_filter::Filters::new(&types);
         // The block's fast rough filter needs a `Value` per tracked cell. Fixed
         // width columns can give one from their slot (`decode_scalar_value`), so
@@ -3141,22 +3145,17 @@ impl Engine {
         Ok(written)
     }
 
-    pub(crate) async fn stage_complete_import_blocks_with<F>(
+    pub(crate) async fn stage_import_blocks(
         &self,
         table: &str,
         rows: &[(usize, Vec<Value>)],
         root: &std::path::Path,
-        mut slots: F,
-    ) -> Result<Vec<usize>>
-    where
-        F: FnMut(usize) -> Option<Vec<Option<Vec<u8>>>>,
-    {
+    ) -> Result<()> {
         if rows.is_empty() {
-            return Ok(Vec::new());
+            return Ok(());
         }
-        // Group by block; a block is written only when every one of its slots
-        // is present, so the file always describes the window the commit will
-        // read it as.
+        // The COPY reader hands us block-aligned batches. The statement's
+        // final batch can fill a prefix of its last block.
         type BlockKey = (u32, u16);
         type BlockRows<'a> = Vec<(usize, &'a Vec<Value>)>;
         let mut by_block: std::collections::BTreeMap<BlockKey, BlockRows<'_>> = Default::default();
@@ -3167,17 +3166,18 @@ impl Engine {
                 .push((*seq, values));
         }
         let capacity = storage::definition::format::DEFAULT_BLOCK_CAPACITY;
-        let types = self.table_schema(table).unwrap_or_default();
+        let types = self.column_types(table)?;
         let mut written: Vec<usize> = Vec::new();
         for ((segment, block), chunk) in by_block {
             let base = ((segment as usize) << 32) | (block as usize * capacity);
-            let full = chunk.len() == capacity
-                && chunk
-                    .iter()
-                    .enumerate()
-                    .all(|(slot, (seq, _))| *seq == base + slot);
-            if !full {
-                continue;
+            if chunk
+                .iter()
+                .enumerate()
+                .any(|(slot, (seq, _))| *seq != base + slot)
+            {
+                return Err(Error::Storage(format!(
+                    "COPY staged a noncontiguous block {segment}/{block}"
+                )));
             }
             // The fast rough filter is built from the rows, which are about to
             // leave the buffer: build it now and hand it to the commit, or the
@@ -3193,18 +3193,7 @@ impl Engine {
                 block,
                 &chunk
                     .iter()
-                    .map(|(seq, values)| {
-                        (*seq, crate::blocks::RowCells::Borrowed(values), slots(*seq))
-                    })
-                    .map(|(seq, cells, slot)| {
-                        (
-                            seq,
-                            match slot {
-                                Some(slots) => crate::blocks::RowCells::Slots(slots),
-                                None => cells,
-                            },
-                        )
-                    })
+                    .map(|(seq, values)| (*seq, crate::blocks::RowCells::Borrowed(values)))
                     .collect::<Vec<_>>(),
             )
             .await?;
@@ -3225,7 +3214,7 @@ impl Engine {
         if !written.is_empty() {
             self.discard_buffered_rows(table, &written);
         }
-        Ok(written)
+        Ok(())
     }
 
     /// Removes rows from the append buffer.
@@ -3269,28 +3258,22 @@ impl Engine {
         })
     }
 
-    /// Discards an import whose block preparation failed before WAL append.
-    /// The table's bottom gate keeps the journal tail and the reserved segments
-    /// exclusive until the rollback is complete.
-    pub(crate) async fn rollback_import_prepare(
-        &self,
-        table: &str,
-        segments: &[u32],
-        journal_len: usize,
-    ) {
+    fn discard_import_rows(&self, table: &str, segments: &[u32], journal_len: Option<usize>) {
         {
             let key = self.table_key(table);
             let mut tables = self.tables.lock().unwrap();
             if let Some(entry) = tables.get_mut(&key) {
-                for log in [
-                    &mut entry.append_totals,
-                    &mut entry.append_ts,
-                    &mut entry.append_copy,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    log.truncate(journal_len);
+                if let Some(journal_len) = journal_len {
+                    for log in [
+                        &mut entry.append_totals,
+                        &mut entry.append_ts,
+                        &mut entry.append_copy,
+                    ]
+                    .into_iter()
+                    .flatten()
+                    {
+                        log.truncate(journal_len);
+                    }
                 }
                 entry
                     .segments
@@ -3300,143 +3283,264 @@ impl Engine {
                 }
                 entry.retain_buffered(|(seq, _)| !segments.contains(&((*seq >> 32) as u32)));
                 entry.pending_bytes = entry.pending_rows.bytes();
-                entry.staged_import_blocks.clear();
+                entry
+                    .staged_import_blocks
+                    .retain(|(segment, _), _| !segments.contains(segment));
+                let mut empty = Vec::new();
+                entry.spann_mem.retain(|&index_id, tail| {
+                    for &segment in segments {
+                        let base = u64::from(segment) << 32;
+                        tail.retire_range(base..base + Self::SEGMENT_CAPACITY as u64);
+                    }
+                    if tail.len() == 0 {
+                        empty.push(index_id);
+                        return false;
+                    }
+                    true
+                });
+                for index_id in empty {
+                    entry.clear_unsealed(index_id);
+                }
+                entry.block_rows = None;
                 entry.block_index = None;
                 entry.note_write();
             }
         }
-        let table = table.to_owned();
-        let segments = segments.to_vec();
-        if let Err(error) = self
-            .flush_leaf(move |engine| {
-                let Some((db, id, _)) = engine.storage.catalog.table_record_cached(&table)? else {
-                    return Ok(0);
-                };
-                let dir = engine.blocks_root().join(format!("db_{db}/tbl_{id}"));
-                for segment in segments {
-                    storage::chunk_store::remove_tree(dir.join(format!("seg_{segment}")));
-                }
-                Ok(0)
-            })
-            .await
-        {
-            common::log_error!("import block rollback: {error}");
-        }
+        self.refresh_memindex_charge(table);
     }
 
-    /// Commits one `COPY` transaction: `ImportV2` per segment it wrote
-    /// (`ImportTxnStore::ToWalEntry`, `base_txn_store_impl.cpp:378`), never the
-    /// rows, which are already in the blocks the import wrote.
+    pub(crate) async fn rollback_staged_import(
+        &self,
+        table: &str,
+        segments: &[u32],
+        staging_root: &std::path::Path,
+    ) -> Result<()> {
+        let _bottom = self.bottom_gate(table).lock_owned().await;
+        self.discard_import_rows(table, segments, None);
+        let key = self.table_key(table);
+        let indexes: Vec<_> = self
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| entry.text.values().cloned().collect())
+            .unwrap_or_default();
+        for shared in indexes {
+            Self::with_text_dir_gate(&shared, async {
+                let mut index = shared.write().await;
+                index.discard_import_segments(segments);
+            })
+            .await;
+        }
+        self.remove_import_segments(table, segments, None).await?;
+        let root = staging_root.to_owned();
+        self.flush_leaf(move |_| {
+            storage::chunk_store::chunk_store()
+                .remove_tree(&root)
+                .map_err(|error| Error::io(&root, error))
+        })
+        .await
+    }
+
+    /// Removes the rows, files and segment catalog layer of a definitely
+    /// rejected import while the table's bottom gate is still held.
+    async fn rollback_import_prepare(
+        &self,
+        table: &str,
+        segments: &[u32],
+        journal_len: usize,
+        frontier: catalog::BatchItem,
+    ) -> Result<()> {
+        self.discard_import_rows(table, segments, Some(journal_len));
+        self.remove_import_segments(table, segments, Some(frontier))
+            .await
+    }
+
+    async fn remove_import_segments(
+        &self,
+        table: &str,
+        segments: &[u32],
+        frontier: Option<catalog::BatchItem>,
+    ) -> Result<()> {
+        if segments.is_empty() {
+            return Ok(());
+        }
+        let table = table.to_owned();
+        let segments = segments.to_vec();
+        self.flush_leaf(move |engine| {
+            let Some((db, id, _)) = engine.storage.catalog.table_record_cached(&table)? else {
+                return Ok(());
+            };
+            let dir = engine.blocks_root().join(format!("db_{db}/tbl_{id}"));
+            let manifests = engine
+                .dir
+                .join(format!("fulltext/manifests/db_{db}/tbl_{id}"));
+            let db = db.to_string();
+            let table_id = id.to_string();
+            let store = engine.storage.catalog.store();
+            let indexes = engine.storage.catalog.indexes_of_table(&table)?;
+            let chunk_store = storage::chunk_store::chunk_store();
+            let mut batch = Vec::from_iter(frontier);
+            let mut failed = None;
+            for segment in segments {
+                let segment_dir = dir.join(format!("seg_{segment}"));
+                let marker = catalog::layout::dropped_segment_key(&db, &table_id, segment);
+                if let Err(error) = chunk_store.remove_tree(&segment_dir) {
+                    // Keep any surviving version files out of reads and
+                    // recovery. Regular segment cleanup can retry the removal.
+                    batch.push((marker.into_bytes(), Some(b"0".to_vec())));
+                    failed.get_or_insert_with(|| Error::io(segment_dir, error));
+                } else {
+                    batch.push((marker.into_bytes(), None));
+                    let key = storage::catalog_format::catalog_segment_key(&db, &table_id, segment);
+                    batch.push((key.into_bytes(), None));
+                    for prefix in [
+                        storage::catalog_format::catalog_block_prefix(&db, &table_id, segment),
+                        format!("seg|{db}|{table_id}|{segment}|"),
+                        format!("blk|{db}|{table_id}|{segment}|"),
+                    ] {
+                        batch.extend(
+                            store
+                                .scan_prefix(prefix.as_bytes())?
+                                .into_iter()
+                                .map(|(key, _)| (key, None)),
+                        );
+                    }
+                }
+                for index in &indexes {
+                    let index_dir = format!("idx_{}/seg_{segment}", index.id);
+                    for path in [dir.join(&index_dir), manifests.join(&index_dir)] {
+                        if let Err(error) = chunk_store.remove_tree(&path) {
+                            failed.get_or_insert_with(|| Error::io(path, error));
+                        }
+                    }
+                    let index_id = index.id.to_string();
+                    let segment_key = storage::catalog_format::catalog_index_segment_key(
+                        &db, &table_id, &index_id, segment,
+                    );
+                    let chunk_prefix = storage::catalog_format::catalog_index_chunk_prefix(
+                        &db, &table_id, &index_id, segment,
+                    );
+                    batch.extend(
+                        store
+                            .scan_prefix(format!("{segment_key}|").as_bytes())?
+                            .into_iter()
+                            .map(|(key, _)| (key, None)),
+                    );
+                    batch.extend(
+                        store
+                            .scan_prefix(chunk_prefix.as_bytes())?
+                            .into_iter()
+                            .map(|(key, _)| (key, None)),
+                    );
+                    batch.push((segment_key.into_bytes(), None));
+                }
+            }
+            store.atomic_batch(&batch)?;
+            store.flush()?;
+            engine.drop_block_maps(id);
+            failed.map_or(Ok(()), Err)
+        })
+        .await
+    }
+
+    /// Commits the extents named by COPY. Its columns are already staged, so
+    /// the commit turn only stamps versions and publishes the staged blocks.
     pub(crate) async fn commit_import_chunk(
         &self,
         table: &str,
-        mut t: Txn,
+        mut txn: Txn,
         segments: &[u32],
-        staged_rows: &crate::engine::import::StagedRows,
         batches: &[usize],
-    ) -> Result<u64> {
-        let mut cmds = Vec::new();
-        for segment in segments {
-            cmds.push(self.import_command(table, *segment)?);
-        }
-        // The dump runs inside the import transaction, so its `DumpIndexV2`
-        // rides in the same frame (`ImportTxnStore::ToWalEntry:387`).
-        let table_key = self.table_catalog_key(table)?;
-        for segment in segments {
-            let rows = self.segment_rows(table, *segment as usize);
-            cmds.extend(
-                self.dump_index_commands(table, *segment, rows, &table_key)
-                    .await?,
-            );
-        }
-        if !cmds.is_empty() {
-            t.set_typed_commands(cmds);
-        }
-        t.set_op(TxnOp::Import {
-            table: table.to_string(),
+    ) -> Result<(u64, Result<()>)> {
+        let cmds = segments
+            .iter()
+            .map(|&segment| self.import_command(table, segment))
+            .collect::<Result<Vec<_>>>()?;
+        txn.set_typed_commands(cmds);
+        txn.set_op(TxnOp::Import {
+            table: table.to_owned(),
         });
-        // Take the table's bottom gate before reserving a commit turn. The
-        // Import frames name block extents, so the blocks must be durable
-        // before any WAL flush can cover those frames.
-        let gate = self.bottom_gate(table);
-        let bottom = gate.lock().await;
-        let turn = self.txn.reserve_commit_ts();
-        let ts = turn.ts();
-        let txn_id = t.id;
-        let key = self.table_key(table);
-        let ts = self
-            .txn
-            .commit_at_deferred_with(t, ts, async |_txn| {
-                let journal_len = self.append_totals(table).len();
-                let prepare = async {
-                    let records: Vec<_> = batches
-                        .iter()
-                        .map(|rows| self.note_append(table, *rows, true, None))
-                        .collect();
-                    for segment in segments {
-                        let rows = self.segment_rows(table, *segment as usize) as u64;
-                        self.note_import_rows(table, *segment, rows);
-                        self.note_import_ts(table, *segment, ts);
-                    }
-                    self.publish_staged_rows(table, staged_rows, batches, |_batch| Ok(()))?;
-                    for record in records {
-                        self.settle_append_at(table, record, ts);
-                    }
-                    if self.has_block_layout(table) {
-                        let staging = self.import_staging_root(txn_id);
-                        let table = table.to_owned();
-                        self.flush_leaf(move |engine| {
-                            engine
-                                .adopt_import_staging(&staging)
-                                .map_err(|e| Error::io(&staging, e))?;
-                            engine.write_blocks_import(&table, ts)
-                        })
-                        .await?;
-                    }
-                    Ok(())
-                }
-                .await;
-                if let Err(error) = prepare {
-                    self.rollback_import_prepare(table, segments, journal_len)
-                        .await;
-                    let _ = tokio::fs::remove_dir_all(self.import_staging_root(txn_id)).await;
-                    return Err(error);
-                }
-                self.forget_staged_import_blocks(table);
-                crate::engine::statements::HeldBottom::scope(&key, async {
-                    crate::engine::state::with_read_ts_override_async(u64::MAX, async {
-                        let populate: std::pin::Pin<
-                            Box<dyn std::future::Future<Output = ()> + Send + '_>,
-                        > = Box::pin(self.populate_import_indexes(table, segments, ts));
-                        populate.await;
-                    })
-                    .await;
-                })
-                .await;
-                Ok(())
-            })
-            .await?;
-        let visible = BottomGuard::new(&self.txn, ts);
-        drop(bottom);
-        let _ = tokio::fs::remove_dir_all(self.import_staging_root(txn_id)).await;
-        drop(visible);
-        // `CommitBottomAppend` for the imported segments on the table's worker.
-        let bottom_table = table.to_string();
-        let shard_key = bottom_table.clone();
-        self.run_commit_bottom(&shard_key, move |engine: &Engine| {
-            Box::pin(async move {
-                engine.dump_hnsw_over_capacity(&bottom_table).await;
-                engine
-                    .dump_sparse_and_multivector_over_capacity(&bottom_table)
-                    .await;
-                engine
-                    .dump_secondary_over_capacity_after_commit(&bottom_table)
-                    .await;
-                Ok(())
-            })
+        let staging = self.import_staging_root(txn.id);
+        let bottom = Arc::new(self.bottom_gate(table).lock_owned().await);
+        let adopting = Arc::clone(&bottom);
+        self.flush_leaf(move |engine| {
+            let _adopting = adopting;
+            // No block has a version yet, so adoption does not publish rows.
+            engine
+                .adopt_import_staging(&staging)
+                .map_err(|error| Error::io(&staging, error))
         })
         .await?;
-        Ok(ts)
+        let journal_len = self.append_totals(table).len();
+        let (db, id, _) = self
+            .storage
+            .catalog
+            .table_record_cached(table)?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let key = storage::catalog_format::catalog_table_tag_key(
+            &db.to_string(),
+            &id.to_string(),
+            "unsealed_segment_id",
+        )
+        .into_bytes();
+        let value = self.storage.catalog.store().get(&key)?;
+        let turn = self.txn.reserve_commit_ts();
+        let ts = turn.ts();
+        let (ts, durability) = self
+            .txn
+            .commit_prepared(
+                txn,
+                ts,
+                async |_| {
+                    for &rows in batches {
+                        self.note_append(table, rows, true, Some(ts));
+                    }
+                    let mut extents = Vec::with_capacity(segments.len());
+                    for &segment in segments {
+                        let rows = self.segment_rows(table, segment as usize);
+                        self.note_import_rows(table, segment, rows as u64);
+                        self.note_import_ts(table, segment, ts);
+                        extents.push((segment, rows));
+                    }
+                    let table = table.to_owned();
+                    let writing = Arc::clone(&bottom);
+                    self.flush_leaf(move |engine| {
+                        let _writing = writing;
+                        engine.write_blocks_import(&table, ts)?;
+                        engine.verify_import_blocks(&table, &extents, ts)
+                    })
+                    .await
+                },
+                async || {
+                    self.rollback_import_prepare(table, segments, journal_len, (key, value))
+                        .await
+                },
+            )
+            .await?;
+        drop(turn);
+        let visible = BottomGuard::new(&self.txn, ts);
+        self.forget_staged_import_blocks(table);
+        self.note_live_rows(table, batches.iter().sum::<usize>() as isize);
+        let key = self.table_key(table);
+        crate::engine::statements::HeldBottom::scope(&key, async {
+            crate::engine::state::with_read_ts_override_async(u64::MAX, async {
+                let populate: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> =
+                    Box::pin(self.populate_import_indexes(table, segments, ts));
+                populate.await;
+            })
+            .await;
+        })
+        .await;
+        if durability.is_ok() {
+            if let Err(error) = self.log_imported_index_chunks(table, segments).await {
+                common::log_warn!("COPY index WAL for {table}: {error}");
+            }
+        }
+        drop(bottom);
+        drop(visible);
+        self.txn.wait_visible(ts).await;
+        Ok((ts, durability))
     }
 
     /// Moves the storage between modes (C++ `Storage::SetStorageMode`).

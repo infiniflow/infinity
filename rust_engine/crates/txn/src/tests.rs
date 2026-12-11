@@ -32,6 +32,34 @@ fn row(table: &str, seq: u64) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn a_rejected_prepare_rolls_back_before_visibility_advances() {
+    let dir = tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let before = manager.current_ts();
+    let turn = manager.reserve_commit_ts();
+    let mut rolled_back = false;
+    let result = manager
+        .commit_prepared(
+            manager.begin(),
+            turn.ts(),
+            async |_| Err(Error::Storage("prepare failed".into())),
+            async || {
+                assert_eq!(manager.current_ts(), before);
+                rolled_back = true;
+                Ok(())
+            },
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(rolled_back);
+    assert_eq!(manager.current_ts(), turn.ts());
+    assert!(WalManager::read_all(&dir.path().join("wal.log"))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn commit_applies_to_kv() {
     let dir = tempdir().unwrap();
     {

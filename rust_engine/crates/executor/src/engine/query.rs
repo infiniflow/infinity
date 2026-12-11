@@ -2493,18 +2493,7 @@ impl Engine {
             unreachable!("stmt_copy is only called for Copy");
         };
         if *from {
-            let r = self.copy_from(table, path, opts).await;
-            if r.is_ok() {
-                self.bump_writes(table);
-                // `NewTxn::Import` populates every index of the table
-                // inside the import transaction (`PopulateIndex` per
-                // segment), which the import's own bottom now does
-                // (`Engine::populate_import_indexes`), so the chunks
-                // exist as soon as the statement returns - that is how a
-                // 100-row import gets a full-text and a secondary chunk
-                // without any dump ever running.
-            }
-            r
+            self.copy_from(table, path, opts).await
         } else {
             self.copy_to(table, path, opts).await
         }

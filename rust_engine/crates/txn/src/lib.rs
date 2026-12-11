@@ -1093,7 +1093,7 @@ impl TxnManager {
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
     {
         let ts = self
-            .commit_deferred_locked(txn, commit_ts, before_wal)
+            .commit_deferred_locked(txn, commit_ts, before_wal, async || Ok(()))
             .await?;
         // The entry is appended inside the commit-ts turn; the fsync happens
         // here, after the turn is released, so commits that arrive together
@@ -1117,16 +1117,39 @@ impl TxnManager {
         Ok(ts)
     }
 
+    /// Commits prepared data that a WAL frame references by location. A
+    /// rejection rolls it back before the visibility barrier can advance.
+    /// Once the append succeeds, the caller finishes the commit's bottom
+    /// half even if its durability barrier fails.
+    pub async fn commit_prepared<F, R>(
+        &self,
+        txn: Txn,
+        commit_ts: TxnTimeStamp,
+        before_wal: F,
+        on_rejection: R,
+    ) -> Result<(TxnTimeStamp, Result<()>)>
+    where
+        F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: AsyncFnOnce() -> Result<()>,
+    {
+        let ts = self
+            .commit_deferred_locked(txn, commit_ts, before_wal, on_rejection)
+            .await?;
+        Ok((ts, self.flush_after_commit(ts).await))
+    }
+
     /// The commit proper: ordered by commit ts, holding `commit_lock` and the
     /// turn until the entry is written and the catalog batch applied.
-    async fn commit_deferred_locked<F>(
+    async fn commit_deferred_locked<F, R>(
         &self,
         mut txn: Txn,
         commit_ts: TxnTimeStamp,
         before_wal: F,
+        on_rejection: R,
     ) -> Result<TxnTimeStamp>
     where
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: AsyncFnOnce() -> Result<()>,
     {
         // `GetWriteCommitTS` -> `wait_conflict_ck_`: only the smallest commit ts
         // may write its entry, so the log (and everything the entry decides:
@@ -1165,7 +1188,10 @@ impl TxnManager {
                 });
             }
         }
-        before_wal(&mut txn).await?;
+        if let Err(error) = before_wal(&mut txn).await {
+            on_rejection().await?;
+            return Err(error);
+        }
         let entry = WalEntry::new(
             txn.id as i64,
             commit_ts,
@@ -1181,9 +1207,14 @@ impl TxnManager {
         // the commit-ts turn, so the log stays in commit order; the fsync runs
         // in the caller, after the turn is released, so commits that arrive
         // together share one `Sync()`.
-        self.wal
+        if let Err(error) = self
+            .wal
             .run(async move |wal| wal.append(&entry).await.map(|_| ()))
-            .await?;
+            .await
+        {
+            on_rejection().await?;
+            return Err(error);
+        }
         self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
         let mut writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = txn
             .writes

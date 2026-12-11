@@ -199,7 +199,7 @@ async fn varchar_readback_uses_qualified_table_schema_in_another_db() {
         .unwrap();
 
     for raw in ["t", "DB2.T"] {
-        let rows = e.fetch_rows_including_deleted_wanted(raw, 0, None).unwrap();
+        let rows = e.fetch_rows_including_deleted(raw).unwrap();
         assert_eq!(rows.len(), 2, "{raw}");
         assert_eq!(
             rows[0].1[1],

@@ -18,169 +18,13 @@
 
 use super::*;
 
-/// Stored text an import keeps in memory before it spills to disk.
-///
-/// The import commits once, so its rows cannot reach the block writer early;
-/// holding every row's stored text until then made the peak the *statement*
-/// (11 KiB per row at 1536d - 5.8 GiB for one 500k-row segment, measured on
-/// `spann_scale_1536d`). Past this much text the rows go to a scratch file and
-/// are replayed a batch at a time, so the import's memory is a batch whatever
-/// the file's size.
-const IMPORT_SPILL_BYTES: usize = 64 * 1024 * 1024;
-
-/// The rows one `COPY` stages for the block writer, spilled past
-/// [`IMPORT_SPILL_BYTES`].
-pub(crate) struct StagedRows {
-    /// Rows kept in memory (the whole set while it stays under the threshold).
-    memory: Vec<(usize, String)>,
-    /// The scratch file once the threshold is crossed: path and writer.
-    spill: Option<(std::path::PathBuf, std::io::BufWriter<std::fs::File>)>,
-    /// Rows staged so far, in both modes.
-    count: usize,
-    /// Bytes of stored text held so far, in both modes.
-    bytes: usize,
-}
-
-impl StagedRows {
-    pub(crate) fn new() -> Self {
-        Self {
-            memory: Vec::new(),
-            spill: None,
-            count: 0,
-            bytes: 0,
-        }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.count == 0
-    }
-
-    /// Stages one row's stored text, moving the set to disk when it grows past
-    /// the threshold. `dir` is where the scratch file lives.
-    fn push(&mut self, seq: usize, text: String, dir: &std::path::Path) -> Result<()> {
-        self.count += 1;
-        self.bytes += text.len();
-        if self.spill.is_none() {
-            if self.bytes <= IMPORT_SPILL_BYTES {
-                self.memory.push((seq, text));
-                return Ok(());
-            }
-            std::fs::create_dir_all(dir).map_err(|e| Error::io(dir, e))?;
-            let path = dir.join(format!(
-                "import-spill-{}-{}.rows",
-                std::process::id(),
-                self.count
-            ));
-            let file = std::fs::File::create(&path).map_err(|e| Error::io(&path, e))?;
-            let mut writer = std::io::BufWriter::with_capacity(1 << 20, file);
-            for (seq, text) in self.memory.drain(..) {
-                Self::write_row(&mut writer, &path, seq, &text)?;
-            }
-            self.spill = Some((path, writer));
-            // The row that crossed the threshold goes to the file too, below:
-            // returning here dropped exactly one row per segment, and the block
-            // writer caught it ("block 0.0 holds 8191 of the 8192 rows
-            // committed at ts 10").
-        }
-        let (path, writer) = self.spill.as_mut().unwrap();
-        let path = path.clone();
-        Self::write_row(writer, &path, seq, &text)
-    }
-
-    fn write_row(
-        writer: &mut impl std::io::Write,
-        path: &std::path::Path,
-        seq: usize,
-        text: &str,
-    ) -> Result<()> {
-        let len = u32::try_from(text.len())
-            .map_err(|_| Error::Invalid("import: a row's stored text exceeds 4 GiB".into()))?;
-        writer
-            .write_all(&(seq as u64).to_le_bytes())
-            .and_then(|()| writer.write_all(&len.to_le_bytes()))
-            .and_then(|()| writer.write_all(text.as_bytes()))
-            .map_err(|e| Error::io(path, e))
-    }
-
-    /// Pushes what the writer still holds to the file, so [`Self::replay`] can
-    /// read it back.
-    fn flush(&mut self) -> Result<()> {
-        use std::io::Write;
-        if let Some((path, writer)) = self.spill.as_mut() {
-            let path = path.clone();
-            writer.flush().map_err(|e| Error::io(&path, e))?;
-        }
-        Ok(())
-    }
-
-    /// Hands every staged row to `row`, in staging order, calling `batch_done`
-    /// at each boundary in `batches` (one entry per import batch).
-    ///
-    /// One pass for the whole set: the caller publishes a batch, writes the
-    /// block it landed in, and drops it, so the append buffer never holds more
-    /// than one batch either.
-    pub(crate) fn replay_batches(
-        &self,
-        batches: &[usize],
-        mut row: impl FnMut(usize, &str) -> Result<()>,
-        mut batch_done: impl FnMut(usize) -> Result<()>,
-    ) -> Result<()> {
-        let mut batch = 0usize;
-        let mut left = batches.first().copied().unwrap_or(0);
-        let mut end_batch = |batch: &mut usize, left: &mut usize| -> Result<()> {
-            batch_done(*batch)?;
-            *batch += 1;
-            *left = batches.get(*batch).copied().unwrap_or(0);
-            Ok(())
-        };
-        let Some((path, _)) = self.spill.as_ref() else {
-            for (seq, text) in &self.memory {
-                row(*seq, text.as_str())?;
-                left = left.saturating_sub(1);
-                if left == 0 {
-                    end_batch(&mut batch, &mut left)?;
-                }
-            }
-            return Ok(());
-        };
-        use std::io::Read;
-        let file = std::fs::File::open(path).map_err(|e| Error::io(path.as_path(), e))?;
-        let mut reader = std::io::BufReader::with_capacity(1 << 20, file);
-        let mut buf: Vec<u8> = Vec::new();
-        loop {
-            let mut head = [0u8; 12];
-            match reader.read_exact(&mut head) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => break,
-                Err(e) => return Err(Error::io(path.as_path(), e)),
-            }
-            let seq = u64::from_le_bytes(head[..8].try_into().unwrap()) as usize;
-            let len = u32::from_le_bytes(head[8..].try_into().unwrap()) as usize;
-            buf.clear();
-            buf.resize(len, 0);
-            reader
-                .read_exact(&mut buf)
-                .map_err(|e| Error::io(path.as_path(), e))?;
-            let text = String::from_utf8_lossy(&buf);
-            row(seq, text.as_ref())?;
-            left = left.saturating_sub(1);
-            if left == 0 {
-                end_batch(&mut batch, &mut left)?;
-            }
-        }
-        Ok(())
-    }
-}
-
-impl Drop for StagedRows {
-    fn drop(&mut self) {
-        if let Some((path, _)) = self.spill.take() {
-            let _ = std::fs::remove_file(path);
-        }
-    }
-}
-
 impl Engine {
+    pub(crate) fn import_gate(&self, table: &str) -> Arc<tokio::sync::RwLock<()>> {
+        let key = self.table_key(table);
+        let mut gates = self.import_gates.lock().unwrap();
+        Arc::clone(gates.entry(key).or_default())
+    }
+
     /// Marks `table` as having an `IMPORT` in flight until the guard drops.
     ///
     /// The reference's `NewTxn::Import` builds every index's chunk **once**, at
@@ -204,24 +48,70 @@ impl Engine {
     /// the import commits before it inserts into the tails (`import_literal_rows`
     /// commits, then stages). What it protects is the segment's shape, so a
     /// partial chunk cannot be published under it.
-    async fn stage_import(&self, table: &str) -> ImportStaging<'_> {
-        {
+    async fn stage_import(&self, table: &str, txn_id: u64) -> ImportStaging<'_> {
+        let key = self.table_key(table);
+        let row_counter = {
             let _serial = self.storage.flush_lock.read().await;
-            let key = self.table_key(table);
-            self.tables
-                .lock()
-                .unwrap()
-                .entry(key)
-                .or_default()
-                .staging_imports += 1;
-        }
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(key.clone()).or_default();
+            entry.staging_imports += 1;
+            entry.row_counter
+        };
         ImportStaging {
             engine: self,
-            key: self.table_key(table),
+            key,
             table: self.qualified_table(table),
+            root: self.import_staging_root(txn_id),
+            cursor: None,
+            row_counter,
+            segments: Vec::new(),
+            batches: Vec::new(),
             staged: Vec::new(),
             committed: false,
         }
+    }
+
+    async fn finish_copy_staging(
+        &self,
+        txn: Txn,
+        staged: Result<()>,
+        mut staging: ImportStaging<'_>,
+    ) -> Result<QueryResult> {
+        let count = staging.batches.iter().sum::<usize>();
+        let committed = match staged {
+            Ok(()) if count != 0 => self
+                .commit_import_chunk(&staging.table, txn, &staging.segments, &staging.batches)
+                .await
+                .map(Some),
+            Ok(()) => Ok(None),
+            Err(error) => Err(error),
+        };
+        match committed {
+            Err(error) => {
+                self.rollback_index_rows(&staging.table, &staging.staged);
+                staging.staged.clear();
+                self.rollback_staged_import(&staging.table, &staging.segments, &staging.root)
+                    .await?;
+                return Err(error);
+            }
+            Ok(Some((_ts, durability))) => {
+                // A failed sync after append is an uncertain durability result.
+                // Keep both the blocks and the index entries for that frame.
+                staging.committed();
+                let root = staging.root.clone();
+                self.flush_leaf(move |_| {
+                    storage::chunk_store::chunk_store()
+                        .remove_tree(&root)
+                        .map_err(|error| Error::io(&root, error))
+                })
+                .await?;
+                durability?;
+                self.dump_spann_over_capacity(&staging.table).await;
+                self.seal_pending_over_budget(&staging.table).await;
+            }
+            Ok(None) => {}
+        }
+        Ok(QueryResult::Inserted { count })
     }
 
     /// Loads a CSV file into `table` (`COPY t FROM …`). The path may be absolute
@@ -233,6 +123,36 @@ impl Engine {
         path: &str,
         opts: &[(String, String)],
     ) -> Result<QueryResult> {
+        let Some(engine) = self.engine_handle() else {
+            return Box::pin(self.run_copy_from(table, path, opts)).await;
+        };
+        let table = self.qualified_table(table);
+        let path = path.to_owned();
+        let opts = opts.to_vec();
+        let session = super::statements::active_session();
+        let read_ts = super::state::read_ts();
+        let (result, finished) = tokio::sync::oneshot::channel();
+        // Dropping the request only drops its receiver. The task retains the
+        // table gates and either commits or cleans up the staged import.
+        crate::scheduler::scheduler().spawn_task(async move {
+            let copy = Box::pin(engine.run_copy_from(&table, &path, &opts));
+            let copy = super::state::with_pool_read_ts_async(read_ts, copy);
+            let outcome = super::statements::with_pool_session_async(session, copy).await;
+            let _ = result.send(outcome);
+        });
+        finished
+            .await
+            .map_err(|e| Error::Storage(format!("COPY task: {e}")))?
+    }
+
+    async fn run_copy_from(
+        &self,
+        table: &str,
+        path: &str,
+        opts: &[(String, String)],
+    ) -> Result<QueryResult> {
+        let admission = self.import_gate(table);
+        let _import = admission.write().await;
         // `NewTxn::Import` is **one** transaction: it writes every block and
         // commits once. The extent each segment ends up with is what decides
         // how many index chunks the mirror publishes for it.
@@ -240,11 +160,13 @@ impl Engine {
         let result = self.copy_from_inner(table, path, opts).await;
         if result.is_ok() {
             self.settle_import_extent(table, &before);
+            self.bump_writes(table);
+            self.note_table_access(table);
         }
         result
     }
 
-    pub(crate) async fn copy_from_inner(
+    async fn copy_from_inner(
         &self,
         table: &str,
         path: &str,
@@ -289,9 +211,7 @@ impl Engine {
             _ => None,
         };
         if let Some(rows) = rows {
-            return self
-                .import_literal_rows(table, rows, std::time::Duration::ZERO)
-                .await;
+            return self.import_literal_rows(table, rows).await;
         }
         let delim = opts
             .iter()
@@ -339,27 +259,7 @@ impl Engine {
             .await
             .map_err(|e| Error::io(&resolved, e))?;
         let mut reader = tokio::io::BufReader::new(file);
-        let mut total = 0usize;
-        // The statement's own segment cursor (`ApplySegmentIDs`): the table's
-        // shared counter belongs to whoever allocated last, so reading it again
-        // per batch would start this file's next block after an `INSERT`'s rows.
-        let mut cursor: Option<ImportCursor> = None;
-        // `NewTxn::Import` is one transaction for the whole statement, so the
-        // rows are staged into a single `Txn` and committed once - at the end,
-        // for every size (the commit below keys on `staged`).
-        let t = self.txn.begin();
-        let mut staged = 0usize;
-        let mut segments: Vec<u32> = Vec::new();
-        // One entry per staged batch: the block `version` keeps a `create`
-        // boundary per append, and a statement that rolls over into a second
-        // segment must keep the boundaries of both.
-        let mut batches_all: Vec<usize> = Vec::new();
-        // `(row id, stored text)` per row, so the commit can hand the block the
-        // values it publishes without a second pass over the file. Spilled past
-        // a batch's worth: the whole statement's text does not stay resident.
-        let mut staged_rows = StagedRows::new();
-        let spill_dir = self.dir.join("tmp");
-
+        let txn = self.txn.begin();
         // `HEADER true` makes the first line a header: the reference validates
         // its column count against the table and then drops it without counting
         // it as a row (`PhysicalImport::NewCSVHeaderHandler`).
@@ -371,220 +271,111 @@ impl Engine {
         // dumps from the staging loop. Marking the table for the duration keeps
         // the append path's capacity/quota triggers off - see
         // `TableEntry::staging_imports`.
-        let mut staging = self.stage_import(table).await;
-        loop {
-            let mut batch: Vec<Vec<Literal>> = Vec::with_capacity(Self::COPY_BATCH_ROWS);
-            let mut eof = false;
-            while batch.len() < Self::COPY_BATCH_ROWS {
-                let mut line = String::new();
-                use tokio::io::AsyncBufReadExt;
-                match reader.read_line(&mut line).await {
-                    Ok(0) => {
-                        eof = true;
-                        break;
+        let mut staging = self.stage_import(table, txn.id).await;
+        let staged = async {
+            loop {
+                let mut batch: Vec<Vec<Literal>> = Vec::with_capacity(Self::COPY_BATCH_ROWS);
+                let mut eof = false;
+                while batch.len() < Self::COPY_BATCH_ROWS {
+                    let mut line = String::new();
+                    use tokio::io::AsyncBufReadExt;
+                    match reader.read_line(&mut line).await {
+                        Ok(0) => {
+                            eof = true;
+                            break;
+                        }
+                        Ok(_) => {}
+                        Err(e) => return Err(Error::io(&resolved, e)),
                     }
-                    Ok(_) => {}
-                    Err(e) => return Err(Error::io(&resolved, e)),
-                }
-                let line = line.trim_end_matches(['\n', '\r']);
-                if line.is_empty() {
-                    continue;
-                }
-                let fields: Vec<String> = csv_fields(line, delim);
-                if pending_header {
-                    pending_header = false;
-                    // The reference requires the header to have exactly the
-                    // table's column count and then drops it without counting
-                    // it as a row. Its cell-by-cell name comparison is
-                    // inverted (`!strcmp` aborts on *equal* names) under a
-                    // comment that says the names are not checked; that is a
-                    // bug, so only the count is enforced here.
-                    if fields.len() != types_for_scan.len() {
+                    let line = line.trim_end_matches(['\n', '\r']);
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let fields: Vec<String> = csv_fields(line, delim);
+                    if pending_header {
+                        pending_header = false;
+                        // The reference requires the header to have exactly the
+                        // table's column count and then drops it without counting
+                        // it as a row. Its cell-by-cell name comparison is
+                        // inverted (`!strcmp` aborts on *equal* names) under a
+                        // comment that says the names are not checked; that is a
+                        // bug, so only the count is enforced here.
+                        if fields.len() != types_for_scan.len() {
+                            return Err(Error::Invalid(format!(
+                                "import: the header has {} columns but the table has {}",
+                                fields.len(),
+                                types_for_scan.len()
+                            )));
+                        }
+                        continue;
+                    }
+                    // A text cell keeps the file's bytes (the reference stores the
+                    // raw `string_view`), so only a parsed type is trimmed. One
+                    // allocation per cell, not two: `normalize_cell_cow` hands the
+                    // field back unchanged for the plain numeric/text cells that
+                    // make up most of a `COPY`.
+                    let mut cells: Vec<String> = fields
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, f)| {
+                            let trim = types_for_scan
+                                .get(i)
+                                .is_none_or(|t| !super::types::is_text_type(t));
+                            let normalize_vector = types_for_scan.get(i).is_none_or(|t| {
+                                !super::types::is_text_type(t) && !super::types::is_json_type(t)
+                            });
+                            match super::state::normalize_csv_cell_cow(&f, trim, normalize_vector) {
+                                std::borrow::Cow::Borrowed(_) => f,
+                                std::borrow::Cow::Owned(o) => o,
+                            }
+                        })
+                        .collect();
+                    if cells.len() > types_for_scan.len() {
                         return Err(Error::Invalid(format!(
-                            "import: the header has {} columns but the table has {}",
-                            fields.len(),
+                            "import: the file has {} columns but the table has {}",
+                            cells.len(),
                             types_for_scan.len()
                         )));
                     }
-                    continue;
+                    for (i, c) in cells.iter_mut().enumerate() {
+                        if c.is_empty() {
+                            if let Some(Some(d)) = defaults.get(i) {
+                                *c = d.clone();
+                            }
+                        }
+                    }
+                    for (i, c) in cells.iter_mut().enumerate() {
+                        if let Some(t) = types_for_scan.get(i) {
+                            validate_insert_value(t, c.trim()).map_err(|e| match e {
+                                Error::Invalid(m) if m.starts_with("parser:") => Error::Invalid(m),
+                                other => Error::Invalid(format!("import: {other}")),
+                            })?;
+                            // `AppendByStringView` reads an integer cell with
+                            // `std::from_chars` into the column's own type. An
+                            // out-of-range cell consumes every digit, so the
+                            // reference's `ptr != end` check passes and the value
+                            // keeps its initial 0 - it is neither an error nor a
+                            // wrapped value.
+                            if let Some(zeroed) = zero_out_of_range_int(t, c) {
+                                *c = zeroed;
+                            }
+                        }
+                    }
+                    batch.push(cells.into_iter().map(Literal::Str).collect());
                 }
-                // A text cell keeps the file's bytes (the reference stores the
-                // raw `string_view`), so only a parsed type is trimmed. One
-                // allocation per cell, not two: `normalize_cell_cow` hands the
-                // field back unchanged for the plain numeric/text cells that
-                // make up most of a `COPY`.
-                let mut cells: Vec<String> = fields
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, f)| {
-                        let trim = types_for_scan
-                            .get(i)
-                            .is_none_or(|t| !super::types::is_text_type(t));
-                        let normalize_vector = types_for_scan.get(i).is_none_or(|t| {
-                            !super::types::is_text_type(t) && !super::types::is_json_type(t)
-                        });
-                        match super::state::normalize_csv_cell_cow(&f, trim, normalize_vector) {
-                            std::borrow::Cow::Borrowed(_) => f,
-                            std::borrow::Cow::Owned(o) => o,
-                        }
-                    })
-                    .collect();
-                if cells.len() > types_for_scan.len() {
-                    return Err(Error::Invalid(format!(
-                        "import: the file has {} columns but the table has {}",
-                        cells.len(),
-                        types_for_scan.len()
-                    )));
+                if !batch.is_empty() {
+                    self.stage_import_batch(table, &batch, &[], &types_for_scan, &mut staging)
+                        .await?;
+                    self.seal_text_over_capacity(table).await;
                 }
-                for (i, c) in cells.iter_mut().enumerate() {
-                    if c.is_empty() {
-                        if let Some(Some(d)) = defaults.get(i) {
-                            *c = d.clone();
-                        }
-                    }
-                }
-                for (i, c) in cells.iter_mut().enumerate() {
-                    if let Some(t) = types_for_scan.get(i) {
-                        validate_insert_value(t, c.trim()).map_err(|e| match e {
-                            Error::Invalid(m) if m.starts_with("parser:") => Error::Invalid(m),
-                            other => Error::Invalid(format!("import: {other}")),
-                        })?;
-                        // `AppendByStringView` reads an integer cell with
-                        // `std::from_chars` into the column's own type. An
-                        // out-of-range cell consumes every digit, so the
-                        // reference's `ptr != end` check passes and the value
-                        // keeps its initial 0 - it is neither an error nor a
-                        // wrapped value.
-                        if let Some(zeroed) = zero_out_of_range_int(t, c) {
-                            *c = zeroed;
-                        }
-                    }
-                }
-                batch.push(cells.into_iter().map(Literal::Str).collect());
-            }
-            if !batch.is_empty() {
-                // The statement keeps its own segment cursor: the table's
-                // shared counter belongs to whoever allocated last, and an
-                // `INSERT` during a long `COPY` moves it on.
-                //
-                // `Self::SEGMENT_CAPACITY` bounds one segment: the reference
-                // seals a full segment and continues in the next, so a `COPY`
-                // of more rows than that ends up with two segments - the one
-                // the extent fills and the one the remainder opens.
-                let schema = self.table_schema(table).unwrap_or_default();
-                let mut start = 0usize;
-                while start < batch.len() {
-                    let mut current = cursor.take();
-                    if current
-                        .as_ref()
-                        .is_some_and(|c| c.offset as usize >= Self::SEGMENT_CAPACITY)
-                    {
-                        current = None;
-                    }
-                    let room = current.as_ref().map_or(Self::SEGMENT_CAPACITY, |c| {
-                        Self::SEGMENT_CAPACITY - c.offset as usize
-                    });
-                    let take = (batch.len() - start).min(room);
-                    let (range, next_cursor) = match current {
-                        Some(cursor) => self.reserve_import_rows(table, take, cursor).await?,
-                        None => {
-                            let opened = self.begin_import(table).await?;
-                            self.reserve_import_rows(table, take, opened).await?
-                        }
-                    };
-                    let base = range.base;
-                    cursor = Some(next_cursor);
-                    batches_all.push(take);
-                    self.note_index_insert(table, take);
-                    for (k, row) in batch[start..start + take].iter().enumerate() {
-                        // The rows ride in the transaction only as its `ImportV2`
-                        // extent; their values go to the block buffer at commit.
-                        let encoded = self.encode_row_stored(table, row, &types_for_scan)?;
-                        staged_rows.push(base + k, encoded, &spill_dir)?;
-                    }
-                    let segment = (base >> 32) as u32;
-                    if !segments.contains(&segment) {
-                        segments.push(segment);
-                    }
-                    // Both hooks take a lock and allocate per row; on a table
-                    // with no secondary index or no text/vector index they find
-                    // nothing eight million times over.
-                    let secondary_targets = if self.has_secondary_indexes(table) {
-                        self.secondary_targets(table, &schema)
-                    } else {
-                        Vec::new()
-                    };
-                    let needs_texts = self.has_text_or_vector_indexes(table);
-                    let mut texts_by_row: Vec<(usize, Vec<String>)> = Vec::with_capacity(take);
-                    staging.note((0..take).map(|k| base + k));
-                    for (k, row) in batch[start..start + take].iter().enumerate() {
-                        self.insert_secondary_keys(&secondary_targets, base + k, row)?;
-                        if needs_texts {
-                            texts_by_row
-                                .push((base + k, row.iter().map(|v| v.to_slt_string()).collect()));
-                        }
-                    }
-                    if needs_texts {
-                        // One batch for the full-text columns: tokenise without
-                        // the column lock, insert under it once.
-                        let text_batch: Vec<(usize, &[String])> = texts_by_row
-                            .iter()
-                            .map(|(seq, cells)| (*seq, cells.as_slice()))
-                            .collect();
-                        self.update_text_indexes_batch_async(table, &text_batch, &schema, None)
-                            .await;
-                        // One batch for the HNSW graphs, so the build uses the
-                        // bucket fan-out (`note_hnsw_insert_batch`); the IVF
-                        // segment and the query cache are per row.
-                        self.note_hnsw_insert_batch(table, &text_batch).await;
-                        for (seq, texts) in &texts_by_row {
-                            self.note_ivf_insert(table, *seq as u64, texts);
-                        }
-                        // `PopulateFtIndexInner` checks the row capacity after
-                        // **every block** it inserts and dumps the moment an
-                        // index holds `mem_index_capacity` rows
-                        // (`new_txn_index_impl.cpp:1406`), then starts a fresh
-                        // memory indexer for the rest. The chunk boundaries an
-                        // import leaves are therefore fixed by the row count,
-                        // not by where the statement ends - a 100 k-row file
-                        // with the default 65,536 comes out as 65,536 + 34,464
-                        // on both engines. Sealing only once at the end wrote a
-                        // single chunk instead, which merged the two indexes'
-                        // dictionaries into one and made the on-disk layout
-                        // differ from the reference's.
-                        self.seal_text_over_capacity(table).await;
-                    }
-                    total += take;
-                    staged += take;
-                    start += take;
+                if eof {
+                    break;
                 }
             }
-            if eof {
-                break;
-            }
+            Ok(())
         }
-        if staged > 0 {
-            // A spilled set has to be on the file before the commit reads it
-            // back; the in-memory one is already complete.
-            staged_rows.flush()?;
-            // One `create` boundary per staged batch, across every segment this
-            // statement opened.
-            self.commit_import_chunk(table, t, &segments, &staged_rows, &batches_all)
-                .await?;
-            // `live_rows` is what the query path's cache freshness and index
-            // coverage gates compare against, and it adds a *delta* to a
-            // published count - so every write path has to report its rows.
-            // `INSERT` does (`note_live_rows` in the commit hook), `COPY` did
-            // not: a table loaded by `COPY` kept the count of whatever last
-            // published it (`row_count`, or a vector cache build over the rows
-            // of the time), which made a stale vector cache look fresh and let
-            // an index that covers part of the table pass the coverage gate.
-            self.note_live_rows(table, staged as isize);
-            staging.committed();
-        } else {
-            drop(t);
-        }
-        Ok(QueryResult::Inserted { count: total })
+        .await;
+        self.finish_copy_staging(txn, staged, staging).await
     }
 
     /// Loads a `FORMAT JSONL` copy: one JSON object per line, keyed by column
@@ -710,8 +501,7 @@ impl Engine {
         if rows.is_empty() {
             return Ok(QueryResult::Inserted { count: 0 });
         }
-        self.import_literal_rows(table, rows, std::time::Duration::ZERO)
-            .await
+        self.import_literal_rows(table, rows).await
     }
 
     /// Writes `table` to a file (`COPY t TO …`): CSV, JSONL, or the binary
@@ -724,187 +514,35 @@ impl Engine {
         &self,
         table: &str,
         rows: Vec<Vec<Literal>>,
-        t_read: std::time::Duration,
     ) -> Result<QueryResult> {
-        let total_rows = rows.len();
-        if total_rows == 0 {
-            return Ok(QueryResult::Inserted { count: 0 });
-        }
-        let profile = std::env::var_os("INFINITY_PROFILE_IMPORT").is_some();
-        let t1 = std::time::Instant::now();
-        // `ApplySegmentIDs`: stage every capacity-sized segment extent first so
-        // the entire COPY commits in a single transaction, matching the CSV
-        // path's one-transaction contract.
-        let mut extents: Vec<(usize, Vec<Vec<Literal>>)> = Vec::new();
-        let mut segments: Vec<u32> = Vec::new();
-        let mut cmds = Vec::new();
-        let mut rest = rows;
-        while !rest.is_empty() {
-            let take = rest.len().min(Self::SEGMENT_CAPACITY);
-            let tail = rest.split_off(take);
-            let opened = self.begin_import(table).await?;
-            let (range, _cursor) = self.reserve_import_rows(table, rest.len(), opened).await?;
-            let base = range.base;
-            let segment = (base >> 32) as u32;
-            cmds.push(self.import_command(table, segment)?);
-            if !segments.contains(&segment) {
-                segments.push(segment);
+        let txn = self.txn.begin();
+        let types = self.column_types(table)?;
+        let mut staging = self.stage_import(table, txn.id).await;
+        let staged = async {
+            for batch in rows.chunks(Self::COPY_BATCH_ROWS) {
+                self.stage_import_batch(table, batch, &[], &types, &mut staging)
+                    .await?;
             }
-            extents.push((base, rest));
-            rest = tail;
+            Ok(())
         }
-        for (_, chunk) in &extents {
-            self.note_index_insert(table, chunk.len());
-        }
-        let mut t = self.txn.begin();
-        t.set_op(TxnOp::Import {
-            table: table.to_string(),
-        });
-        t.set_typed_commands(cmds);
-        let t_encode = t1.elapsed();
-        let t2 = std::time::Instant::now();
-        // An Import frame describes the segment but carries none of its rows.
-        // Keep the bottom gate through the block write and the WAL append.
-        let gate = self.bottom_gate(table);
-        let bottom = gate.lock().await;
-        let turn = self.txn.reserve_commit_ts();
-        let ts = turn.ts();
-        let ts = self
-            .txn
-            .commit_at_deferred_with(t, ts, async |_txn| {
-                let journal_len = self.append_totals(table).len();
-                let prepare = async {
-                    self.note_append(table, total_rows, true, Some(ts));
-                    for &segment in &segments {
-                        let imported = self.segment_rows(table, segment as usize) as u64;
-                        self.note_import_rows(table, segment, imported);
-                        self.note_import_ts(table, segment, ts);
-                    }
-                    for (base, chunk) in &extents {
-                        self.publish_rows(table, *base, chunk)?;
-                    }
-                    if self.has_block_layout(table) {
-                        let table = table.to_owned();
-                        self.flush_leaf(move |engine| engine.write_blocks_commit(&table, ts))
-                            .await?;
-                    }
-                    Ok(())
-                }
-                .await;
-                if let Err(error) = prepare {
-                    self.rollback_import_prepare(table, &segments, journal_len)
-                        .await;
-                    return Err(error);
-                }
-                Ok(())
-            })
-            .await?;
-        let t_commit = t2.elapsed();
-        let t3 = std::time::Instant::now();
-        let _visible = BottomGuard::new(&self.txn, ts);
-        self.note_live_rows(table, total_rows as isize);
-        let key = self.table_key(table);
-        crate::engine::statements::HeldBottom::scope(&key, async {
-            // Feed secondary, full-text, HNSW and IVF memory indexes before
-            // `populate_import_indexes` seals their tails (mirrors the CSV
-            // staging loop so JSONL/JSON/CSR/Parquet imports populate
-            // existing FULLTEXT and vector indexes too).
-            let schema = self.table_schema(table).unwrap_or_default();
-            let secondary_targets = self.secondary_targets(table, &schema);
-            let needs_texts = self.has_text_or_vector_indexes(table);
-            let mut texts_by_row: Vec<(usize, Vec<String>)> = if needs_texts {
-                Vec::with_capacity(total_rows)
-            } else {
-                Vec::new()
-            };
-            for (base, chunk) in &extents {
-                for (k, row) in chunk.iter().enumerate() {
-                    self.insert_secondary_keys(&secondary_targets, *base + k, row)?;
-                    if needs_texts {
-                        texts_by_row
-                            .push((*base + k, row.iter().map(|v| v.to_slt_string()).collect()));
-                    }
-                }
-            }
-            if needs_texts {
-                let text_batch: Vec<(usize, &[String])> = texts_by_row
-                    .iter()
-                    .map(|(seq, cells)| (*seq, cells.as_slice()))
-                    .collect();
-                self.update_text_indexes_batch_async(table, &text_batch, &schema, None)
-                    .await;
-                self.note_hnsw_insert_batch(table, &text_batch).await;
-                for (seq, texts) in &texts_by_row {
-                    self.note_ivf_insert(table, *seq as u64, texts);
-                }
-            }
-            // `PopulateIndex(…, kImport)`: the chunks are written inside the
-            // import transaction, with its ts, before the rows are visible. The
-            // read is unbounded so the builders see the rows this commit just
-            // wrote (`with_read_ts_override`).
-            crate::engine::state::with_read_ts_override_async(u64::MAX, async {
-                // Keep the index sealing future off the statement stack, as in
-                // the CSV and binary import commit path.
-                Box::pin(self.populate_import_indexes(table, &segments, ts)).await;
-            })
-            .await;
-            Ok::<(), ::common::Error>(())
-        })
-        .await?;
-        drop(bottom);
-        drop(_visible);
-        // §9.2's row bound. `COPY` has a commit path of its own, and it is the
-        // one statement that can put a whole segment into the spann mem index
-        // at once - so it checks the bound too, here, with no gate held.
-        self.dump_spann_over_capacity(table).await;
-        // `COPY` is also the statement that can outrun the checkpoint timer: keep
-        // the append buffer inside its budget the same way.
-        self.seal_pending_over_budget(table).await;
-        let t_bottom = t3.elapsed();
-        if profile {
-            common::log_info!(
-                "import profile: rows={} read={:?} encode={:?} commit={:?} bottom={:?}",
-                total_rows,
-                t_read,
-                t_encode,
-                t_commit,
-                t_bottom
-            );
-        }
-        Ok(QueryResult::Inserted { count: total_rows })
+        .await;
+        self.finish_copy_staging(txn, staged, staging).await
     }
 
-    /// Stages one batch of parsed rows into the import transaction.
-    ///
-    /// Returns how many rows it took. The statement keeps its own segment
-    /// cursor (`ImportCursor`): the table's shared counter belongs to whoever
-    /// allocated last, and an `INSERT` during a long `COPY` moves it on.
-    /// `SEGMENT_CAPACITY` bounds one segment - the reference seals a full
-    /// segment and continues in the next, so a `COPY` of more rows than that
-    /// ends up with two.
-    ///
-    /// Shared by the CSV reader and the binary vector stream: both produce the
-    /// same literal rows and must stage them identically.
-    #[allow(clippy::too_many_arguments)]
     async fn stage_import_batch(
         &self,
         table: &str,
         batch: &[Vec<Literal>],
         slots: &[Option<Vec<Option<Vec<u8>>>>],
-        cursor: &mut Option<ImportCursor>,
         types_for_scan: &[String],
-        segments: &mut Vec<u32>,
-        batches_all: &mut Vec<usize>,
-        buffered: &mut Vec<usize>,
         staging: &mut ImportStaging<'_>,
-        staging_root: &std::path::Path,
-    ) -> Result<usize> {
+    ) -> Result<()> {
         let schema = self.table_schema(table).unwrap_or_default();
         // Resolved once per batch, not per cell: both take the catalog lock.
         let defaults = self.table_defaults(table).unwrap_or_default();
         let mut done = 0usize;
         while done < batch.len() {
-            let mut current = cursor.take();
+            let mut current = staging.cursor.take();
             if current
                 .as_ref()
                 .is_some_and(|c| c.offset as usize >= Self::SEGMENT_CAPACITY)
@@ -919,12 +557,13 @@ impl Engine {
                 Some(cursor) => self.reserve_import_rows(table, take, cursor).await?,
                 None => {
                     let opened = self.begin_import(table).await?;
+                    staging.segments.push(opened.segment);
                     self.reserve_import_rows(table, take, opened).await?
                 }
             };
             let base = range.base;
-            *cursor = Some(next_cursor);
-            batches_all.push(take);
+            staging.cursor = Some(next_cursor);
+            staging.batches.push(take);
             self.note_index_insert(table, take);
             // The batch's values go into the append buffer **now**, not at the
             // commit: keeping the stored text until then meant holding every
@@ -942,9 +581,8 @@ impl Engine {
             // append buffer. Only what is left (a block still filling, the
             // statement's tail) is published through text.
             let slot_staged = self
-                .stage_complete_slot_blocks(table, done, take, base, slots, staging_root)
+                .stage_complete_slot_blocks(table, done, take, base, slots, &staging.root)
                 .await?;
-            let mut staged_all = slot_staged.clone();
             let slot_staged: std::collections::HashSet<usize> = slot_staged.into_iter().collect();
             let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(take);
             for (k, row) in batch[done..done + take].iter().enumerate() {
@@ -1000,15 +638,8 @@ impl Engine {
             // would have taken is skipped. `slots` is indexed by batch position
             // while `published` is keyed by row id, and a run can span a segment
             // boundary, hence the `seq - base` hop.
-            let flushed = self
-                .stage_complete_import_blocks_with(table, &published, staging_root, |_| None)
+            self.stage_import_blocks(table, &published, &staging.root)
                 .await?;
-            staged_all.extend(flushed.iter().copied());
-            buffered.extend(staged_all.iter().copied());
-            let segment = (base >> 32) as u32;
-            if !segments.contains(&segment) {
-                segments.push(segment);
-            }
             // Both hooks take a lock and allocate per row; on a table with no
             // secondary index or no text/vector index they find nothing eight
             // million times over.
@@ -1023,7 +654,21 @@ impl Engine {
             for (k, row) in batch[done..done + take].iter().enumerate() {
                 self.insert_secondary_keys(&secondary_targets, base + k, row)?;
                 if needs_texts {
-                    texts_by_row.push((base + k, row.iter().map(|v| v.to_slt_string()).collect()));
+                    let cells = if row.is_empty() {
+                        slots
+                            .get(done + k)
+                            .and_then(Option::as_ref)
+                            .map(|values| {
+                                common::row_text::split(&slot_to_cell_text(types_for_scan, values))
+                                    .into_iter()
+                                    .map(|cell| cell.into_owned())
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    } else {
+                        row.iter().map(|v| v.to_slt_string()).collect()
+                    };
+                    texts_by_row.push((base + k, cells));
                 }
             }
             if needs_texts {
@@ -1050,7 +695,7 @@ impl Engine {
             }
             done += take;
         }
-        Ok(done)
+        Ok(())
     }
 
     /// `COPY … FROM … WITH (FORMAT fvecs|bvecs)`: records are streamed and
@@ -1069,74 +714,38 @@ impl Engine {
     ) -> Result<QueryResult> {
         let types_for_scan = self.column_types(table)?;
         let mut reader = self.open_binary_vector_reader(table, path, elem_width)?;
-        let t = self.txn.begin();
-        let mut cursor: Option<ImportCursor> = None;
-        let mut staged = 0usize;
-        let mut total = 0usize;
-        let mut segments: Vec<u32> = Vec::new();
-        let mut batches_all: Vec<usize> = Vec::new();
-        // Every row this statement put in the append buffer, so a rollback can
-        // drop them.
-        let mut buffered: Vec<usize> = Vec::new();
-        // Where the blocks this statement completes are written until it
-        // commits (`NewTxn::Import`'s `TempDir/import<txn>`).
-        let staging_root = self.import_staging_root(t.id);
-        let mut staging = self.stage_import(table).await;
-        loop {
-            // The records as their block-file bytes. A complete block is
-            // written from these and never becomes text at all.
-            let mut slots: Vec<Option<Vec<Option<Vec<u8>>>>> =
-                Vec::with_capacity(Self::COPY_BATCH_ROWS);
-            while slots.len() < Self::COPY_BATCH_ROWS {
-                match reader.next_slot()? {
-                    Some(slot) => slots.push(Some(slot)),
-                    None => break,
+        let txn = self.txn.begin();
+        let mut staging = self.stage_import(table, txn.id).await;
+        let staged = async {
+            loop {
+                // The records as their block-file bytes. A complete block is
+                // written from these and never becomes text at all.
+                let mut slots: Vec<Option<Vec<Option<Vec<u8>>>>> =
+                    Vec::with_capacity(Self::COPY_BATCH_ROWS);
+                while slots.len() < Self::COPY_BATCH_ROWS {
+                    match reader.next_slot()? {
+                        Some(slot) => slots.push(Some(slot)),
+                        None => break,
+                    }
+                }
+                if slots.is_empty() {
+                    break;
+                }
+                let n = slots.len();
+                // The reader gives slots; a row only needs its text when it lands
+                // in the append buffer, which `stage_import_batch` decides per
+                // block. `batch` therefore carries one placeholder per record.
+                let batch: Vec<Vec<Literal>> = vec![Vec::new(); n];
+                self.stage_import_batch(table, &batch, &slots, &types_for_scan, &mut staging)
+                    .await?;
+                if n < Self::COPY_BATCH_ROWS {
+                    break;
                 }
             }
-            if slots.is_empty() {
-                break;
-            }
-            let n = slots.len();
-            // The reader gives slots; a row only needs its text when it lands
-            // in the append buffer, which `stage_import_batch` decides per
-            // block. `batch` therefore carries one placeholder per record.
-            let batch: Vec<Vec<Literal>> = vec![Vec::new(); n];
-            let staged_now = self
-                .stage_import_batch(
-                    table,
-                    &batch,
-                    &slots,
-                    &mut cursor,
-                    &types_for_scan,
-                    &mut segments,
-                    &mut batches_all,
-                    &mut buffered,
-                    &mut staging,
-                    &staging_root,
-                )
-                .await?;
-            total += staged_now;
-            staged += staged_now;
-            if n < Self::COPY_BATCH_ROWS {
-                break;
-            }
+            Ok(())
         }
-        if staged > 0 {
-            // This path has no staged text: every row went to a block through
-            // its slot bytes (`stage_complete_slot_blocks`), or is the
-            // statement's tail in the append buffer, which `write_blocks_import`
-            // writes. An empty set is what tells `commit_import_chunk` there is
-            // nothing to replay; the `?` on the commit is also what makes a
-            // failure surface here instead of being swallowed.
-            let no_staged_text = StagedRows::new();
-            self.commit_import_chunk(table, t, &segments, &no_staged_text, &batches_all)
-                .await?;
-            self.note_live_rows(table, staged as isize);
-            staging.committed();
-        } else {
-            drop(t);
-        }
-        Ok(QueryResult::Inserted { count: total })
+        .await;
+        self.finish_copy_staging(txn, staged, staging).await
     }
 
     /// Opens a binary vector file for record-by-record reading (`FORMAT
@@ -1543,6 +1152,11 @@ struct ImportStaging<'a> {
     engine: &'a Engine,
     key: String,
     table: String,
+    root: std::path::PathBuf,
+    cursor: Option<ImportCursor>,
+    row_counter: Option<(u32, u32, bool)>,
+    segments: Vec<u32>,
+    batches: Vec<usize>,
     /// Rows the staging loop handed to the index hooks.
     staged: Vec<usize>,
     /// Set once the import has committed: its rows are real then.
@@ -1567,6 +1181,9 @@ impl Drop for ImportStaging<'_> {
             self.engine.rollback_index_rows(&self.table, &self.staged);
         }
         if let Some(entry) = self.engine.tables.lock().unwrap().get_mut(&self.key) {
+            if !self.committed {
+                entry.row_counter = self.row_counter;
+            }
             entry.staging_imports = entry.staging_imports.saturating_sub(1);
         }
     }

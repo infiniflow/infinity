@@ -440,12 +440,13 @@ impl Engine {
     /// [`Self::write_blocks_bounded`] for an async caller: it awaits the
     /// table's bottom gate instead of blocking on it.
     pub async fn write_blocks_bounded_async(&self, table: &str, bound_ts: u64) -> Result<usize> {
-        let gate = self.bottom_gate(table);
-        let _turn =
-            crate::engine::statements::lock_or_report(&gate, "block write: bottom gate").await;
+        let turn = self.bottom_gate(table).lock_owned().await;
         let table = table.to_owned();
-        self.flush_leaf(move |engine| engine.write_blocks_bounded_locked(&table, bound_ts))
-            .await
+        self.flush_leaf(move |engine| {
+            let _turn = turn;
+            engine.write_blocks_bounded_locked(&table, bound_ts)
+        })
+        .await
     }
 
     /// [`Self::write_blocks`] with the checkpoint's upper bound spelled out.
@@ -492,12 +493,14 @@ impl Engine {
         table: &str,
         bound_ts: u64,
     ) -> Result<usize> {
-        let gate = self.bottom_gate(table);
-        let _turn = gate.lock().await;
+        let turn = self.bottom_gate(table).lock_owned().await;
         let engine = std::sync::Arc::clone(self);
         let table = table.to_string();
         crate::scheduler::scheduler()
-            .spawn_blocking(move || engine.write_blocks_mode(&table, &[], false, bound_ts))
+            .spawn_blocking(move || {
+                let _turn = turn;
+                engine.write_blocks_mode(&table, &[], false, bound_ts)
+            })
             .await
     }
 
@@ -514,6 +517,7 @@ impl Engine {
     /// marker cannot be trusted here: one of these callers runs inside a
     /// `before_wal` callback that may execute on a different thread than the
     /// one that set it.)
+    #[cfg(test)]
     pub(crate) fn write_blocks_commit(&self, table: &str, ts: u64) -> Result<usize> {
         self.write_blocks_mode(table, &[], false, ts)
     }
@@ -521,6 +525,57 @@ impl Engine {
     /// Writes the import's blocks, keeping its staging layout and store routing.
     pub(crate) fn write_blocks_import(&self, table: &str, ts: u64) -> Result<usize> {
         self.write_blocks_mode_with(table, &[], false, ts, false)
+    }
+
+    /// An Import frame carries no row bytes. Every block it names must have
+    /// its columns and the complete version for this timestamp on disk.
+    pub(crate) fn verify_import_blocks(
+        &self,
+        table: &str,
+        extents: &[(u32, usize)],
+        ts: u64,
+    ) -> Result<()> {
+        let meta = self
+            .storage
+            .catalog
+            .get_table_by_name(table)?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let db = self.database_id_of(table);
+        let root = self.blocks_root();
+        for &(segment, rows) in extents {
+            if rows == 0 {
+                return Err(Error::Storage(format!(
+                    "COPY reserved an empty segment {segment}"
+                )));
+            }
+            for start in (0..rows).step_by(DEFAULT_BLOCK_CAPACITY) {
+                let block = (start / DEFAULT_BLOCK_CAPACITY) as u16;
+                let expected = (rows - start).min(DEFAULT_BLOCK_CAPACITY);
+                let dir = root.join(storage::format::block_dir(db, meta.id, segment, block));
+                let path = dir.join(storage::format::VERSION_FILE);
+                let bytes = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
+                let version = BlockVersionFile::decode(&bytes)
+                    .map_err(|e| Error::Storage(format!("{}: {e}", path.display())))?;
+                if version.created.is_empty()
+                    || version.created.iter().any(|create| create.create_ts != ts)
+                    || Self::created_at(&version, ts) != expected
+                {
+                    return Err(Error::Storage(format!(
+                        "incomplete COPY version {}",
+                        path.display()
+                    )));
+                }
+                for (&id, ty) in meta.ids.iter().zip(&meta.types) {
+                    let path = dir.join(storage::format::column_file(id));
+                    std::fs::metadata(&path).map_err(|e| Error::io(&path, e))?;
+                    if column_type_of(ty).is_some_and(is_var_buffer_type) {
+                        let path = dir.join(storage::format::column_outline_file(id));
+                        std::fs::metadata(&path).map_err(|e| Error::io(&path, e))?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Moves the blocks an import staged into the data directory.
@@ -2124,26 +2179,9 @@ impl Engine {
     /// Returns whether this table's rows reached the mirror; a table the mirror
     /// cannot encode keeps them buffered.
     async fn flush_table(&self, meta: &catalog::TableMeta, bound_ts: u64) -> Result<bool> {
-        let key = self.table_key(&meta.name);
-        let gate = self.bottom_gate(&key);
-        let _turn = crate::engine::statements::lock_or_report(
-            &gate,
-            &format!("checkpoint: bottom gate of {key}"),
-        )
-        .await;
-        // The gate is held for the rest of the call, so the rest *is* the
-        // table's bottom and is marked as such: anything it reaches that asks
-        // `HeldBottom::holds` must not take the gate again.
-        crate::engine::statements::HeldBottom::scope(&key, self.flush_table_locked(meta, bound_ts))
-            .await
-    }
-
-    /// [`Self::flush_table`] body, with the table's bottom gate already held.
-    async fn flush_table_locked(&self, meta: &catalog::TableMeta, bound_ts: u64) -> Result<bool> {
         let packable = meta.types.iter().all(|t| column_type_of(t).is_some());
         if packable {
-            let table = meta.name.clone();
-            self.flush_leaf(move |engine| engine.write_blocks_bounded_locked(&table, bound_ts))
+            self.write_blocks_bounded_async(&meta.name, bound_ts)
                 .await?;
         }
         // **No index work here.** `NewTxn::CheckpointTable`
@@ -2531,9 +2569,12 @@ impl Engine {
             // rows each). Measured, not assumed: a probe with two flushes over
             // one block gives `row_count` 200/200/200 for full-text, secondary
             // and BMP and 100+100 for HNSW.
-            // Secondary writers publish their physical spans directly. A staged
-            // file can belong to a failed catalog append and must remain invisible.
-            if crate::is_secondary_kind(&im.index_type) {
+            // Secondary and full-text writers record their own successful
+            // publications. An on-disk file alone cannot prove that the
+            // writer finished syncing its chunk.
+            if crate::is_secondary_kind(&im.index_type)
+                || im.index_type.eq_ignore_ascii_case("FULLTEXT")
+            {
                 continue;
             }
             let declared = self
@@ -2603,14 +2644,10 @@ impl Engine {
                     // wider chunk held (`test_mem_bmp`: seven `4`s became five;
                     // a reopen of a 35-row table wrote five 7-row chunks over the
                     // three the dumps had produced).
-                    let has_chunk_files = std::fs::read_dir(&seg_dir).is_ok_and(|entries| {
-                        entries.flatten().any(|e| {
-                            let name = e.file_name().to_string_lossy().to_string();
-                            name.starts_with("chunk_") && name.ends_with(".idx")
-                        })
-                    });
                     if pending.is_none_or(|chunks| chunks.is_empty())
-                        && (has_chunk_files || !existing_chunks.is_empty())
+                        && recorded_chunks
+                            .iter()
+                            .any(|(id, chunks)| id == segment && !chunks.is_empty())
                     {
                         continue;
                     }
@@ -2673,27 +2710,8 @@ impl Engine {
                                     &mut next_id,
                                 )
                             })
-                            .await
+                            .await?
                     }
-                } else if im.index_type.eq_ignore_ascii_case("FULLTEXT") {
-                    // Written in place by the seal; its files are named after
-                    // the chunk's base name, not `chunk_N.idx`. The ids come
-                    // from the catalog counter like every other kind
-                    // (`AddNewChunkIndex1` in `DumpMemIndex`), so a chunk a
-                    // record already names keeps its id and a re-dump of the
-                    // same base name never takes a second one.
-                    let set = SegmentSet {
-                        db_id: db_id.to_string(),
-                        table_id: table_id.to_string(),
-                        segments: Vec::new(),
-                    };
-                    let mut next_id = self.storage.catalog.take_next_chunk_id(
-                        &set.db_id,
-                        &set.table_id,
-                        index_id as u64,
-                        *segment,
-                    )?;
-                    publish_fulltext_chunks(&seg_dir, &existing_chunks, &mut next_id)
                 } else if im.index_type.eq_ignore_ascii_case("PLAID") {
                     // `PopulatePlaidIndexInner` / `DumpSegmentMemIndex`'s
                     // `kPLAID`: the built memory index is dumped into the chunk
@@ -3959,17 +3977,14 @@ impl Engine {
         first: usize,
         blocks: &[(u32, u16, usize, Option<usize>)],
     ) -> Result<()> {
-        let bottom_gate = self.bottom_gate(table);
-        let _bottom = (!crate::engine::statements::HeldBottom::holds(&self.table_key(table)))
-            .then(|| bottom_gate.lock());
-        let _bottom = match _bottom {
-            Some(turn) => Some(turn.await),
-            None => None,
-        };
+        let bottom = self.bottom_gate(table).lock_owned().await;
         let table = table.to_owned();
         let blocks = blocks.to_vec();
-        self.flush_leaf(move |engine| engine.add_column_files_inner(&table, first, &blocks))
-            .await
+        self.flush_leaf(move |engine| {
+            let _bottom = bottom;
+            engine.add_column_files_inner(&table, first, &blocks)
+        })
+        .await
     }
 
     fn add_column_files_inner(
@@ -4986,7 +5001,7 @@ impl Engine {
         table: &str,
         first: usize,
     ) -> Vec<(usize, Vec<String>)> {
-        self.read_blocks_including_deleted_wanted(table, first, None)
+        self.read_blocks_including_deleted_wanted(table, first..usize::MAX, None)
     }
 
     /// [`Self::read_blocks_including_deleted_from`] for a **column subset**.
@@ -5001,7 +5016,7 @@ impl Engine {
     pub(crate) fn read_blocks_including_deleted_wanted(
         &self,
         table: &str,
-        first: usize,
+        rows: std::ops::Range<usize>,
         wanted: Option<&[usize]>,
     ) -> Vec<(usize, Vec<String>)> {
         let table = self.qualified_table(table);
@@ -5024,15 +5039,17 @@ impl Engine {
             // be skipped without decoding it.
             let block_first = (u64::from(id.segment_id) << 32)
                 + u64::from(id.block_id) * DEFAULT_BLOCK_CAPACITY as u64;
-            if block_first + DEFAULT_BLOCK_CAPACITY as u64 <= first as u64 {
+            if block_first + DEFAULT_BLOCK_CAPACITY as u64 <= rows.start as u64
+                || block_first >= rows.end as u64
+            {
                 continue;
             }
             if let Some(cells) = self.decode_block_cells(&table, &root, &meta, &types, id, wanted) {
-                out.extend(cells.into_iter().filter(|(seq, _)| *seq >= first));
+                out.extend(cells.into_iter().filter(|(seq, _)| rows.contains(seq)));
             }
         }
         for (seq, values) in self.pending_rows_of(&table) {
-            if seq < first {
+            if !rows.contains(&seq) {
                 continue;
             }
             out.push((seq, values.iter().map(mirror_cell_text).collect()));

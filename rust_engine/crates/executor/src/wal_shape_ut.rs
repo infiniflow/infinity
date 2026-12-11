@@ -237,7 +237,7 @@ async fn a_long_import_is_still_one_frame() {
 /// frame (`ImportTxnStore::ToWalEntry`, `base_txn_store_impl.cpp:387`), one per
 /// index, after the `ImportV2`.
 #[tokio::test]
-async fn an_indexed_import_logs_the_dump_in_the_same_frame() {
+async fn an_indexed_import_logs_its_published_chunks_after_the_import() {
     let dir = tempdir().unwrap();
     let e = Engine::open_async(dir.path(), Default::default())
         .await
@@ -256,17 +256,22 @@ async fn an_indexed_import_logs_the_dump_in_the_same_frame() {
     ))
     .await
     .unwrap();
-    let frames = frames_with(dir.path(), |c| matches!(c, WalCmd::Import { .. })).await;
-    assert_eq!(frames.len(), 1);
-    let cmds = &frames[0];
-    assert_eq!(
-        cmds.iter().map(|c| c.command_type()).collect::<Vec<_>>(),
-        vec![
-            storage::wal_entry::WalCommandType::ImportV2,
-            storage::wal_entry::WalCommandType::DumpIndexV2,
-            storage::wal_entry::WalCommandType::DumpIndexV2,
-        ]
-    );
+    let entries = wal_entries(dir.path()).await;
+    let import = entries
+        .iter()
+        .position(|entry| {
+            entry
+                .cmds
+                .iter()
+                .any(|cmd| matches!(cmd, WalCmd::Import { .. }))
+        })
+        .unwrap();
+    assert!(matches!(
+        entries[import].cmds.as_slice(),
+        [WalCmd::Import { .. }]
+    ));
+    let cmds = &entries[import + 1].cmds;
+    assert_eq!(cmds.len(), 2);
     let key = e.table_catalog_key("default_db.t").unwrap();
     let dumps: Vec<_> = cmds
         .iter()
@@ -297,7 +302,6 @@ async fn an_indexed_import_logs_the_dump_in_the_same_frame() {
     assert_eq!(chunk.base_name, "");
     assert_eq!(chunk.row_count, 100);
     assert_eq!(chunk.term_count, 0);
-    assert_eq!(chunk.index_size, 0);
     assert_eq!(chunk.deprecate_ts, u64::MAX);
     assert!(dumps[0].3.is_empty());
     assert_eq!(dumps[1].0, "ft");

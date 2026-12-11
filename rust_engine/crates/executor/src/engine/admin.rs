@@ -425,7 +425,7 @@ impl Engine {
             // that is torn in two (`Engine::with_text_dir_gate`).
             let sources_owned: Vec<u32> = sources.to_vec();
             Self::with_text_dir_gate(&shared, async {
-                crate::engine::state::seal_text_index_gated(&shared).await;
+                let _ = crate::engine::state::seal_text_index_gated(&shared).await;
                 self.rewrite_text_chunk_segments(&qualified, im.id, merged_segment, &sources_owned);
             })
             .await;
@@ -674,8 +674,7 @@ impl Engine {
         // published rows into a source segment between them would be retired
         // without ever being copied. `EngineTxn` commits take this gate but not
         // `batch_gate`, so the batch gate alone does not exclude them.
-        let compact_gate = self.bottom_gate(table);
-        let compact_turn = compact_gate.lock().await;
+        let compact_turn = std::sync::Arc::new(self.bottom_gate(table).lock_owned().await);
         // Compaction moves rows between segments without changing how many are
         // live, so the counter survives even though the mirror's row-id
         // snapshot does not (it stops matching the moment the first row moves).
@@ -701,8 +700,12 @@ impl Engine {
             // (a checkpoint's bound only decides which rows the *files* claim),
             // so this writes them all.
             let table = table.to_owned();
-            self.flush_leaf(move |engine| engine.write_blocks_bounded_locked(&table, u64::MAX))
-                .await?;
+            let writing = std::sync::Arc::clone(&compact_turn);
+            self.flush_leaf(move |engine| {
+                let _writing = writing;
+                engine.write_blocks_bounded_locked(&table, u64::MAX)
+            })
+            .await?;
         }
         // The layout the row ids were allocated in, before anything moves:
         // `next_seg` counts from every segment, and the append log is rebased
@@ -947,7 +950,9 @@ impl Engine {
                     // Finish their writes before the WAL can publish that frame.
                     if !rows.is_empty() && self.has_block_layout(table) {
                         let table = table.to_owned();
+                        let writing = std::sync::Arc::clone(&compact_turn);
                         self.flush_leaf(move |engine| {
+                            let _writing = writing;
                             engine.write_blocks_bounded_locked(&table, compact_ts)
                         })
                         .await?;

@@ -551,16 +551,15 @@ async fn import_with_index_rollback() {
 
     // `txn_add_column` commits while the second import is live; the import's
     // commit fails and leaves no rows. Model the failure with a CSV whose
-    // first column is not an integer: the COPY is rejected before writing.
+    // last row's first column is not an integer: the COPY is rejected after
+    // staging a whole block and feeding its index entries.
     h::ok(
         &e,
         "ALTER TABLE db1.tb1 ADD COLUMN (col3 VARCHAR DEFAULT '');",
     )
     .await;
     let mut bad = import.clone();
-    for row in bad.iter_mut() {
-        row[0] = Literal::Str("not_an_int".to_string());
-    }
+    bad.last_mut().unwrap()[0] = Literal::Str("not_an_int".to_string());
     let bad_path = csv(dir.path(), "bad.csv", &bad);
     assert!(e
         .execute(&format!(
@@ -575,6 +574,42 @@ async fn import_with_index_rollback() {
         h::rows(&e, "SELECT count(*) FROM db1.tb1 WHERE col1 = 1;").await,
         vec![vec!["8192"]]
     );
+}
+
+#[tokio::test]
+async fn binary_import_error_discards_its_staged_block() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    h::ok(&e, "CREATE TABLE retry_vector (v EMBEDDING(FLOAT, 2));").await;
+
+    let path = dir.path().join("vectors.fvecs");
+    let mut record = Vec::new();
+    record.extend_from_slice(&2i32.to_le_bytes());
+    record.extend_from_slice(&1.0f32.to_le_bytes());
+    record.extend_from_slice(&2.0f32.to_le_bytes());
+    let mut bad = record.repeat(storage::format::DEFAULT_BLOCK_CAPACITY);
+    bad.extend_from_slice(&3i32.to_le_bytes());
+    std::fs::write(&path, bad).unwrap();
+    let sql = format!(
+        "COPY retry_vector FROM '{}' WITH (FORMAT FVECS);",
+        path.display()
+    );
+    assert!(e.execute(&sql).await.is_err());
+    assert_eq!(h::count(&e, "retry_vector").await, 0);
+    assert_eq!(h::segment_rows(&e, "retry_vector"), 0);
+    assert_eq!(
+        std::fs::read_dir(dir.path().join("import"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    std::fs::write(path, record).unwrap();
+    e.execute(&sql).await.unwrap();
+    assert_eq!(h::count(&e, "retry_vector").await, 1);
+    assert_eq!(h::segment_rows(&e, "retry_vector"), 1);
 }
 
 /// C++ `src/unit_test/storage/new_catalog/import_ut.cpp:569`

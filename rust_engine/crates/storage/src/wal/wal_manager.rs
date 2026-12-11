@@ -81,6 +81,7 @@ pub struct WalManager {
     /// Tracked byte length of the active WAL file to avoid an async `fstat`
     /// (`metadata().await`) on every `append`.
     file_size: u64,
+    append_repair_failed: bool,
 }
 
 impl WalManager {
@@ -158,6 +159,7 @@ impl WalManager {
             file: Arc::new(file),
             appended_ts: 0,
             file_size,
+            append_repair_failed: false,
         })
     }
 
@@ -167,22 +169,44 @@ impl WalManager {
 
     /// Appends one entry and returns the byte offset it started at.
     pub async fn append(&mut self, entry: &WalEntry) -> Result<u64> {
+        if self.append_repair_failed {
+            return Err(Error::Wal(
+                "WAL append disabled after a failed tail repair".into(),
+            ));
+        }
         let mut buf = Vec::with_capacity(entry.size_in_bytes());
         entry.write_adv(&mut buf);
         let offset = self.file_size;
         let len = buf.len() as u64;
         let file = self.file.clone();
-        let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let write_res = tokio::task::spawn_blocking(move || {
             use std::io::Write;
-            (&*file).write_all(&buf)
-        })
-        .await
-        .map_err(|e| Error::Wal(format!("WAL append join: {e}")))?;
-        if let Err(e) = write_res {
-            if let Ok(meta) = self.file.metadata() {
-                self.file_size = meta.len();
+            if let Err(error) = (&*file).write_all(&buf) {
+                // A short write is not a complete WAL frame. Remove its bytes
+                // before the next append can turn it into mid-log corruption.
+                let repair = if file.metadata().is_ok_and(|meta| meta.len() == offset) {
+                    Ok(())
+                } else {
+                    file.set_len(offset).and_then(|()| file.sync_data())
+                };
+                return Err((error, repair.err()));
             }
-            return Err(Error::io(&self.path, e));
+            Ok(())
+        })
+        .await;
+        match write_res {
+            Err(error) => {
+                self.append_repair_failed = true;
+                return Err(Error::Wal(format!("WAL append join: {error}")));
+            }
+            Ok(Err((error, Some(repair)))) => {
+                self.append_repair_failed = true;
+                return Err(Error::Wal(format!(
+                    "WAL write failed ({error}), tail repair failed ({repair})"
+                )));
+            }
+            Ok(Err((error, None))) => return Err(Error::io(&self.path, error)),
+            Ok(Ok(())) => {}
         }
         self.file_size += len;
         self.appended_ts = self.appended_ts.max(entry.commit_ts);
@@ -219,6 +243,11 @@ impl WalManager {
     /// and renames it. The directory is synced because the rename and the new
     /// file's name only survive a power loss once the directory entry does.
     pub async fn rotate(&mut self, seal_ts: TxnTimeStamp) -> Result<()> {
+        if self.append_repair_failed {
+            return Err(Error::Wal(
+                "WAL rotation disabled after a failed tail repair".into(),
+            ));
+        }
         // The reference syncs the handle before it renames it away
         // (`WalManager::SwapWalFile`, #3534): a rename only makes the *name*
         // durable, so the contents have to be on disk first. Commit entries are
@@ -809,6 +838,33 @@ mod tests {
         // the append handle points at the rewritten file
         w.append(&entry(11, 11)).await.unwrap();
         assert_eq!(WalManager::read_all(&path).await.unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn a_rejected_append_preserves_the_next_frame_boundary() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut wal = WalManager::open(&path).await.unwrap();
+        wal.append(&WalEntry::new(1, 10, vec![])).await.unwrap();
+        let length = wal.file_size;
+        let writable =
+            std::mem::replace(&mut wal.file, Arc::new(std::fs::File::open(&path).unwrap()));
+        assert!(wal.append(&WalEntry::new(2, 20, vec![])).await.is_err());
+        assert_eq!(wal.file_size, length);
+
+        wal.file = writable;
+        assert_eq!(
+            wal.append(&WalEntry::new(3, 30, vec![])).await.unwrap(),
+            length
+        );
+        let frames = WalManager::read_all(&path).await.unwrap();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.commit_ts)
+                .collect::<Vec<_>>(),
+            [10, 30]
+        );
     }
 
     #[tokio::test]
