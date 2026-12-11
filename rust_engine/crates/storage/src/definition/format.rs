@@ -1163,7 +1163,7 @@ fn publish_file<T>(
     result
 }
 
-/// Creates the directory and syncs the parent of each new component.
+/// Creates the directory and confirms its ancestor entries are durable.
 pub fn create_dir_all_synced(dir: &Path) -> std::io::Result<()> {
     if dir.as_os_str().is_empty() {
         return Ok(());
@@ -1177,22 +1177,21 @@ fn create_dir_synced(
 ) -> std::io::Result<PathBuf> {
     use std::collections::HashMap;
     use std::io::ErrorKind;
+    use std::path::Component;
     use std::sync::{Arc, LazyLock, Mutex};
 
-    // Each entry's bool tracks whether the directory still needs its parent
-    // barrier. Keep failed entries so a retry cannot mistake one for a
-    // directory that is already durable.
-    type PendingDirectories = HashMap<PathBuf, Arc<Mutex<bool>>>;
-    static PENDING: LazyLock<Mutex<PendingDirectories>> = LazyLock::new(Mutex::default);
+    // Confirm entries once per process, including those left in the kernel
+    // cache by an earlier process whose parent sync failed.
+    type DirectoryBarriers = HashMap<PathBuf, Arc<Mutex<bool>>>;
+    static BARRIERS: LazyLock<Mutex<DirectoryBarriers>> = LazyLock::new(Mutex::default);
 
     // Canonical names make different spellings, including symlinked parents,
-    // coordinate on the same entry. A new child can only be created after its
-    // parent is durable, so a writer finding an existing directory only needs
-    // to check that directory's gate.
+    // coordinate on the same entry. Resolve `..` only after its preceding
+    // directory exists so traversal through a symlink follows the filesystem.
     let dir = match dir.canonicalize() {
         Ok(path) => path,
         Err(error) if error.kind() == ErrorKind::NotFound => {
-            let Some((parent, name)) = dir.parent().zip(dir.file_name()) else {
+            let Some(parent) = dir.parent() else {
                 return Err(error);
             };
             let parent = if parent.as_os_str().is_empty() {
@@ -1200,46 +1199,44 @@ fn create_dir_synced(
             } else {
                 parent
             };
-            create_dir_synced(parent, sync)?.join(name)
+            let parent = create_dir_synced(parent, sync)?;
+            match dir.components().next_back() {
+                Some(Component::Normal(name)) => parent.join(name),
+                Some(Component::ParentDir) => {
+                    return create_dir_synced(&parent.join(".."), sync);
+                }
+                _ => return Err(error),
+            }
         }
         Err(error) => return Err(error),
     };
 
-    let pending = PENDING
+    let barrier = BARRIERS
         .lock()
         .unwrap()
         .entry(dir.clone())
         .or_default()
         .clone();
-    let mut needs_sync = pending.lock().unwrap();
-    let result = (|| {
-        if !dir.is_dir() {
+    let mut durable = barrier.lock().unwrap();
+    let exists = dir.is_dir();
+    if !*durable || !exists {
+        *durable = false;
+        // Gates are acquired only from a child toward its ancestors. The
+        // process-wide registry mutex is released before any gate or I/O.
+        if let Some(parent) = dir.parent() {
+            create_dir_synced(parent, sync)?;
+        }
+        if !exists {
             match std::fs::create_dir(&dir) {
-                Ok(()) => *needs_sync = true,
-                Err(error) if error.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {
-                    *needs_sync = true;
-                }
+                Ok(()) => {}
+                Err(error) if error.kind() == ErrorKind::AlreadyExists && dir.is_dir() => {}
                 Err(error) => return Err(error),
             }
         }
-        if *needs_sync {
-            sync(&dir)?;
-            *needs_sync = false;
-        }
-        Ok(())
-    })();
-    if !*needs_sync {
-        let mut entries = PENDING.lock().unwrap();
-        // A waiter can still use this gate after we release it. If a previous
-        // holder already removed it, leave any new entry alone.
-        if entries
-            .get(&dir)
-            .is_some_and(|entry| Arc::ptr_eq(entry, &pending))
-        {
-            entries.remove(&dir);
-        }
+        sync(&dir)?;
+        *durable = true;
     }
-    result.map(|()| dir)
+    Ok(dir)
 }
 
 /// `fsync`s the directory holding `path`, so a rename (or an unlink) in it is
@@ -1918,10 +1915,12 @@ mod tests {
             let (syncing, started) = mpsc::channel();
             let (release, resume) = mpsc::channel();
             let parent_writer = scope.spawn(|| {
-                create_dir_synced(&parent, &move |_| {
-                    syncing.send(()).unwrap();
-                    resume.recv().unwrap();
-                    Ok(())
+                create_dir_synced(&parent, &move |path| {
+                    if path.ends_with("parent") {
+                        syncing.send(()).unwrap();
+                        resume.recv().unwrap();
+                    }
+                    sync_parent(path)
                 })
             });
             started.recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1946,12 +1945,27 @@ mod tests {
     fn directory_sync_is_retried_after_failure() {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("parent");
-        let fail_sync = |_: &Path| Err(std::io::Error::other("directory sync failed"));
+        // A directory left behind by a previous process still needs a barrier.
+        std::fs::create_dir(&path).unwrap();
+        let fail_sync = |path: &Path| {
+            if path.ends_with("parent") {
+                return Err(std::io::Error::other("directory sync failed"));
+            }
+            sync_parent(path)
+        };
         assert!(create_dir_synced(&path, &fail_sync).is_err());
         assert!(path.is_dir());
         assert!(create_dir_synced(&path.join("child"), &fail_sync).is_err());
         assert!(!path.join("child").exists());
         create_dir_all_synced(&path.join("child")).unwrap();
+    }
+
+    #[test]
+    fn directory_sync_follows_parent_components_after_creating_missing_directories() {
+        let root = tempfile::tempdir().unwrap();
+        create_dir_all_synced(&root.path().join("new/../persistence")).unwrap();
+        assert!(root.path().join("new").is_dir());
+        assert!(root.path().join("persistence").is_dir());
     }
 
     #[test]
