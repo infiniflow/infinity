@@ -843,7 +843,9 @@ impl Engine {
             // read is unbounded so the builders see the rows this commit just
             // wrote (`with_read_ts_override`).
             crate::engine::state::with_read_ts_override_async(u64::MAX, async {
-                self.populate_import_indexes(table, &segments, ts).await;
+                // Keep the index sealing future off the statement stack, as in
+                // the CSV and binary import commit path.
+                Box::pin(self.populate_import_indexes(table, &segments, ts)).await;
             })
             .await;
             Ok::<(), ::common::Error>(())
