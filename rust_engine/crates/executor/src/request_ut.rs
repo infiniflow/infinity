@@ -792,6 +792,7 @@ async fn sparse_index_scan_matches_with_bmp() {
     let search = "SELECT c1 FROM t1 SEARCH MATCH SPARSE \
                   (c2, [20:1.0,30:1.0,40:1.0], 'ip', 1);";
     assert_first(&e, search, "1").await;
+    assert!(!dir.path().join("sparse").try_exists().unwrap());
 
     e.execute(
         "CREATE INDEX idx2 ON t1 (c2) USING BMP \

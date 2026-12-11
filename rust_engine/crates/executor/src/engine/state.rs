@@ -5433,7 +5433,7 @@ pub struct Storage {
     /// A checkpoint takes it for **writing**, a `DumpMemIndex` for **reading**:
     /// a bulk FLUSH has many independent indexes to seal, and serialising them
     /// behind one mutex made the wall time grow with the table count.
-    pub(crate) flush_lock: tokio::sync::RwLock<()>,
+    pub(crate) flush_lock: Arc<tokio::sync::RwLock<()>>,
     /// Serialises whole checkpoints against each other.
     ///
     /// `flush_lock` used to do this too, which meant a checkpoint held it for
@@ -7211,6 +7211,9 @@ pub struct Engine {
     /// same block (`storage/block/block_lock`). A dump holds every gate, in key
     /// order, so it sees whole batches.
     pub(crate) batch_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// COPY owns the table's append order from its first reservation through
+    /// commit. Ordinary appends share the read side and can still batch WAL syncs.
+    pub(crate) import_gates: Mutex<HashMap<String, Arc<tokio::sync::RwLock<()>>>>,
     /// One gate per table: a transaction's bottom half (rows → index entries →
     /// block mirror) runs under its table's gate, so two transactions of the
     /// same table do their bottom work one after the other while transactions
@@ -8349,7 +8352,7 @@ pub(crate) async fn index_rows_prepared(shared: &SharedTextIndex, docs: &[Prepar
 /// seal, a merge, a checkpoint's publish and a rebuild from writing, renaming or
 /// unlinking one chunk file at the same time
 /// ([`crate::engine::text_index::dir_gate`]).
-pub(crate) async fn seal_text_index_gated(shared: &SharedTextIndex) {
+pub(crate) async fn seal_text_index_gated(shared: &SharedTextIndex) -> Result<()> {
     // Kept as a plain async fn on purpose: its only non-`Send` risk would be a
     // `std::sync` guard, and there is none - every lock here is tokio's.
     let job = {
@@ -8357,7 +8360,7 @@ pub(crate) async fn seal_text_index_gated(shared: &SharedTextIndex) {
         index.claim_seal()
     };
     let Some(job) = job else {
-        return;
+        return Ok(());
     };
     // No lock held: the segment files are written here.
     let started = std::time::Instant::now();
@@ -8366,9 +8369,14 @@ pub(crate) async fn seal_text_index_gated(shared: &SharedTextIndex) {
     let mut index = shared.write().await;
     index.last_seal_us = elapsed_us;
     match written {
-        Some(segment) => index.complete_seal(job, segment),
-        None => index.abort_seal(job),
+        Ok(segment) => index.complete_seal(job, segment),
+        Err(error) => {
+            index.abort_seal(job);
+            common::log_warn!("full-text seal: {error}");
+            return Err(Error::Storage(error.to_string()));
+        }
     }
+    Ok(())
 }
 
 /// Runs one column's chunk merge with the index's write lock **released**.

@@ -301,7 +301,7 @@ pub fn write_bmp_file(
 ) -> Result<(), FormatError> {
     let bytes = encode_bmp(block_size, width, docs, term_num);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        crate::format::create_dir_all_synced(parent)
             .map_err(|e| FormatError::Io(format!("{}: {e}", parent.display())))?;
     }
     crate::format::write_synced(path, &bytes)

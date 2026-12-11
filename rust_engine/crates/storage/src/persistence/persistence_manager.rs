@@ -242,7 +242,7 @@ impl PersistenceManager {
         object_size_limit: usize,
     ) -> Result<Self> {
         let workspace = workspace.as_ref().to_path_buf();
-        fs::create_dir_all(&workspace).map_err(|e| Error::io(&workspace, e))?;
+        crate::format::create_dir_all_synced(&workspace).map_err(|e| Error::io(&workspace, e))?;
         let local_data_dir = data_dir.as_ref().to_path_buf();
         let manager = Self {
             store: None,
@@ -720,7 +720,7 @@ impl PersistenceManager {
                 .expect("failed to open composed object for the footer");
             out.write_all(&1u32.to_le_bytes())
                 .expect("failed to write composed object footer");
-            let _ = out.sync_all();
+            let _ = out.sync_data();
         }
         let stat = ObjStat::new(
             inner.current_object_size,
@@ -834,7 +834,11 @@ impl PersistenceManager {
     /// describe but the directory does not hold. The reference reads through
     /// `GetObjCache` instead; for a directory both engines share, restoring the
     /// files is what makes the port's block readers work.
-    pub fn restore_missing_files(&self) -> Result<usize> {
+    #[expect(
+        clippy::disallowed_methods,
+        reason = "storage cannot depend on the executor scheduler and file publication needs a directory sync"
+    )]
+    pub async fn restore_missing_files(&self) -> Result<usize> {
         let mut restored = 0usize;
         let files: Vec<(String, ObjAddr)> = {
             let inner = self.inner.lock().unwrap();
@@ -846,32 +850,45 @@ impl PersistenceManager {
         };
         for (rel, addr) in files {
             let target = self.local_path_of(&rel);
-            if target.exists() {
-                continue;
-            }
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
-            }
-            if addr.obj_key == KEY_EMPTY || addr.part_size == 0 {
-                fs::write(&target, b"").map_err(|e| Error::io(&target, e))?;
-                restored += 1;
-                continue;
-            }
             let object = self.get_obj_path(&addr.obj_key);
-            let blob = match fs::read(&object) {
-                Ok(blob) => blob,
-                Err(_) => continue, // no object to restore from: leave it missing
-            };
-            let start = addr.part_offset;
-            let end = start + addr.part_size;
-            if end > blob.len() {
-                return Err(Error::Storage(format!(
-                    "object {} is shorter than its record for '{rel}'",
-                    addr.obj_key
-                )));
-            }
-            fs::write(&target, &blob[start..end]).map_err(|e| Error::io(&target, e))?;
-            restored += 1;
+            let copied = tokio::task::spawn_blocking(move || {
+                match fs::File::open(&target) {
+                    Ok(file) => {
+                        crate::format::sync_existing_file(&target, &file)
+                            .map_err(|e| Error::io(&target, e))?;
+                        return Ok(false);
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(error) => return Err(Error::io(&target, error)),
+                }
+                if let Some(parent) = target.parent() {
+                    crate::format::create_dir_all_synced(parent)
+                        .map_err(|e| Error::io(parent, e))?;
+                }
+                if addr.obj_key == KEY_EMPTY || addr.part_size == 0 {
+                    crate::format::write_synced_direct(&target, b"")
+                        .map_err(|e| Error::io(&target, e))?;
+                    return Ok(true);
+                }
+                let blob = match fs::read(&object) {
+                    Ok(blob) => blob,
+                    Err(_) => return Ok(false), // no object to restore from
+                };
+                let start = addr.part_offset;
+                let end = start + addr.part_size;
+                if end > blob.len() {
+                    return Err(Error::Storage(format!(
+                        "object {} is shorter than its record for '{rel}'",
+                        addr.obj_key
+                    )));
+                }
+                crate::format::write_synced_direct(&target, &blob[start..end])
+                    .map_err(|e| Error::io(&target, e))?;
+                Ok(true)
+            })
+            .await
+            .map_err(|e| Error::Storage(format!("persistence restore task: {e}")))??;
+            restored += usize::from(copied);
         }
         Ok(restored)
     }
@@ -1029,7 +1046,7 @@ fn sync_file(path: &Path) -> Result<()> {
         .write(true)
         .open(path)
         .map_err(|e| Error::io(path, e))?;
-    file.sync_all().map_err(|e| Error::io(path, e))
+    file.sync_data().map_err(|e| Error::io(path, e))
 }
 
 /// A unique object key. The reference uses a UUID; a process-local counter is
@@ -1377,8 +1394,8 @@ mod tests {
         assert_eq!(stat.objects.get(&a.obj_key).map(|s| s.parts), Some(1));
     }
 
-    #[test]
-    fn catalog_records_round_trip() {
+    #[tokio::test]
+    async fn catalog_records_round_trip() {
         let tmp = tempdir().unwrap();
         let workspace = tmp.path().join("persistence");
         let data_dir = tmp.path().join("data");
@@ -1415,7 +1432,7 @@ mod tests {
         .unwrap();
         assert_eq!(pm.get_file_size(&file).unwrap(), 7);
         fs::remove_file(&file).unwrap();
-        assert_eq!(pm.restore_missing_files().unwrap(), 1);
+        assert_eq!(pm.restore_missing_files().await.unwrap(), 1);
         assert_eq!(fs::read(&file).unwrap(), b"payload");
     }
 }

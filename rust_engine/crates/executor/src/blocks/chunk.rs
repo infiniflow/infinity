@@ -121,7 +121,7 @@ pub(crate) fn publish_bmp_chunks(
         if *chunk_segment != u64::from(segment) {
             continue;
         }
-        if std::fs::create_dir_all(seg_dir).is_err() {
+        if storage::format::create_dir_all_synced(seg_dir).is_err() {
             // Keep the image: the caller's queue was drained before this ran,
             // and a chunk it never wrote has no record - the documents would be
             // gone at the next restart. It is returned to the caller so the next
@@ -154,79 +154,6 @@ pub(crate) fn publish_bmp_chunks(
         });
     }
     (chunks, failed)
-}
-
-/// The full-text chunks on disk, one per block, named `ft_{base_row_id:016x}`.
-///
-/// The chunk **id** is the catalog's, never the chunk's position in the
-/// directory: `DumpMemIndex`'s full-text case calls `AddNewChunkIndex1` with the
-/// id `GetAndSetNextChunkID` handed out, and that counter only moves forward.
-/// Numbering the files `0..n` in row order handed a retired id to a later
-/// chunk (`Cleanup` removes the file but not the counter), and a re-dump of an
-/// already-recorded block rewrote its record under a different id. `existing`
-/// maps a chunk's first row id to the id its record already owns, so a
-/// re-publish keeps it; `next_id` supplies the ones no record names yet.
-pub(crate) fn publish_fulltext_chunks(
-    seg_dir: &Path,
-    existing: &std::collections::HashMap<u64, u32>,
-    next_id: &mut u32,
-) -> Vec<IndexChunk> {
-    let mut chunks = Vec::new();
-    let Ok(entries) = std::fs::read_dir(seg_dir) else {
-        return chunks;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let Some(hex) = name
-            .strip_prefix("ft_")
-            .and_then(|rest| rest.strip_suffix(".dic"))
-        else {
-            continue;
-        };
-        // A merged chunk is `ft_{base:016x}_{rows:x}` (`fulltext_base_name`
-        // with a row count, written by `optimize_chunks`); a plain one is just
-        // the base. Both record their first row id the same way, and the file
-        // name is what a record has to repeat.
-        let (base_hex, merged_rows) = match hex.split_once('_') {
-            Some((first, rows)) => (first, u64::from_str_radix(rows, 16).ok()),
-            None => (hex, None),
-        };
-        let Ok(base_row_id) = u64::from_str_radix(base_hex, 16) else {
-            continue;
-        };
-        let base = storage::definition::format::fulltext_base_name(base_row_id, merged_rows);
-        // The `.len` file is the chunk's per-document column length
-        // (`u32[row_cnt]`, `RawFileWorker` in `chunk_index_meta_impl.cpp:157`),
-        // so it carries both numbers the reference records in the chunk info:
-        // the document count and the total term count
-        // (`MemoryIndexer::GetDocTermCount` sums the lengths). The reference
-        // needs the term count: a full-text query drops the whole search when
-        // it is zero (`TermQueryNode::CreateSearch`, `query_node_impl.cpp:435`).
-        let Some((row_count, term_count)) =
-            fulltext_chunk_counts(&seg_dir.join(format!("{base}.len")))
-        else {
-            continue;
-        };
-        let chunk_id = match existing.get(&base_row_id) {
-            Some(id) => *id,
-            None => {
-                let id = *next_id;
-                *next_id += 1;
-                id
-            }
-        };
-        chunks.push(IndexChunk {
-            chunk_id,
-            base_name: base,
-            base_row_id,
-            row_count,
-            term_count,
-            index_size: 0,
-            commit_ts: 0,
-        });
-    }
-    chunks.sort_by_key(|c| c.chunk_id);
-    chunks
 }
 
 /// Discover chunk files for index kinds without a dedicated catalog publisher.
@@ -277,28 +204,6 @@ pub(crate) fn publish_chunk_files(
         base_row_id += row_count;
     }
     chunks
-}
-
-/// The document count and the total term count of a full-text chunk, read
-/// from its `.len` file.
-///
-/// The file is the chunk's per-document column length, a bare `u32[row_cnt]`
-/// (`RawFileWorker` in `chunk_index_meta_impl.cpp:157`). The reference
-/// records the same two numbers in the chunk info: the document count and the
-/// sum of the lengths (`MemoryIndexer::GetDocTermCount`,
-/// `memory_indexer_impl.cpp:636`).
-pub(crate) fn fulltext_chunk_counts(len_path: &Path) -> Option<(u64, u64)> {
-    let bytes = storage::chunk_store::read_file(len_path).ok()?;
-    if bytes.len() % 4 != 0 {
-        return None;
-    }
-    let mut doc_count = 0u64;
-    let mut term_count = 0u64;
-    for chunk in bytes.as_chunks::<4>().0 {
-        doc_count += 1;
-        term_count += u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as u64;
-    }
-    Some((doc_count, term_count))
 }
 
 /// `chunk_{id}.idx` files under `dir`, ordered by chunk id. The reference
@@ -438,12 +343,13 @@ pub(crate) fn publish_bmp_chunks_from_rows(
     block_size: usize,
     existing: &std::collections::HashMap<u64, u32>,
     next_id: &mut u32,
-) -> Vec<IndexChunk> {
+) -> Result<Vec<IndexChunk>> {
     let mut chunks = Vec::new();
+    if by_block.is_empty() {
+        return Ok(chunks);
+    }
+    storage::format::create_dir_all_synced(seg_dir).map_err(|e| Error::io(seg_dir, e))?;
     for (block, mut docs) in by_block {
-        if std::fs::create_dir_all(seg_dir).is_err() {
-            break;
-        }
         docs.sort_by_key(|(row, _)| *row);
         let term_num = docs
             .iter()
@@ -463,9 +369,7 @@ pub(crate) fn publish_bmp_chunks_from_rows(
             }
         };
         let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
-        if storage::definition::format::write_synced(&path, &bytes).is_err() {
-            continue;
-        }
+        storage::format::write_synced(&path, &bytes).map_err(|e| Error::io(&path, e))?;
         chunks.push(IndexChunk {
             chunk_id,
             base_name: String::new(),
@@ -476,5 +380,31 @@ pub(crate) fn publish_bmp_chunks_from_rows(
             commit_ts: 0,
         });
     }
-    chunks
+    Ok(chunks)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bmp_publication_reports_a_directory_error() {
+        let root = tempfile::tempdir().unwrap();
+        let segment = root.path().join("seg_0");
+        std::fs::write(&segment, b"blocks directory creation").unwrap();
+        let rows = std::collections::BTreeMap::from([(0, vec![(0, vec![(1, 1.0)])])]);
+        let mut next = 0;
+        let result = publish_bmp_chunks_from_rows(
+            &segment,
+            rows,
+            0,
+            8,
+            storage::bmp::IdxWidth::I32,
+            16,
+            &std::collections::HashMap::new(),
+            &mut next,
+        );
+        assert!(matches!(result, Err(Error::Io { .. })));
+        assert_eq!(next, 0);
+    }
 }

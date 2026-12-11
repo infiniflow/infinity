@@ -388,7 +388,13 @@ impl Engine {
         // (`PopulateIndex(…, kCompact)` runs inside the transaction, so
         // `current_ts()` - still the previous commit here - is not it).
         crate::engine::with_chunk_ts(compact_ts, async {
-            self.populate_secondary_indexes(table);
+            let table = table.to_owned();
+            let _ = self
+                .flush_leaf(move |engine| {
+                    engine.populate_secondary_indexes(&table);
+                    Ok(())
+                })
+                .await;
         })
         .await;
         let qualified = self.qualified_table(table);
@@ -419,7 +425,7 @@ impl Engine {
             // that is torn in two (`Engine::with_text_dir_gate`).
             let sources_owned: Vec<u32> = sources.to_vec();
             Self::with_text_dir_gate(&shared, async {
-                crate::engine::state::seal_text_index_gated(&shared).await;
+                let _ = crate::engine::state::seal_text_index_gated(&shared).await;
                 self.rewrite_text_chunk_segments(&qualified, im.id, merged_segment, &sources_owned);
             })
             .await;
@@ -668,8 +674,7 @@ impl Engine {
         // published rows into a source segment between them would be retired
         // without ever being copied. `EngineTxn` commits take this gate but not
         // `batch_gate`, so the batch gate alone does not exclude them.
-        let compact_gate = self.bottom_gate(table);
-        let compact_turn = compact_gate.lock().await;
+        let compact_turn = std::sync::Arc::new(self.bottom_gate(table).lock_owned().await);
         // Compaction moves rows between segments without changing how many are
         // live, so the counter survives even though the mirror's row-id
         // snapshot does not (it stops matching the moment the first row moves).
@@ -694,7 +699,13 @@ impl Engine {
             // No bound: every buffered row of this table is already committed
             // (a checkpoint's bound only decides which rows the *files* claim),
             // so this writes them all.
-            let _ = self.write_blocks_bounded_locked(table, u64::MAX);
+            let table = table.to_owned();
+            let writing = std::sync::Arc::clone(&compact_turn);
+            self.flush_leaf(move |engine| {
+                let _writing = writing;
+                engine.write_blocks_bounded_locked(&table, u64::MAX)
+            })
+            .await?;
         }
         // The layout the row ids were allocated in, before anything moves:
         // `next_seg` counts from every segment, and the append log is rebased
@@ -754,18 +765,10 @@ impl Engine {
         // between left the frame and the deprecations durable while the merged
         // segment had no blocks at all - the table came back with those rows
         // gone.
-        // Ensure merged block/index-chunk files are durable on the data
-        // filesystem before committing the compaction, so a concurrent
-        // checkpoint's `txn.flush()` cannot advance `synced` past this commit
-        // while its files are still only in the page cache.
-        storage::wal::WalManager::sync_dir_fs(&self.dir.join("data")).await?;
         let turn = self.txn.reserve_commit_ts();
         let compact_ts = turn.ts();
-        // `compact_turn` (taken at the top of this pass) is still held, which is
-        // what makes the commit and the pre-write above one step with respect to
-        // every other writer of this table. The callback below is a synchronous
-        // `FnOnce` on a runtime worker that already holds the commit turn and
-        // `commit_lock`, so it can neither `.await` nor take the gate.
+        // Keep `compact_turn` through block publication and WAL append so the
+        // source and merged segments stay ordered with other table writers.
         self.txn
             .commit_at_deferred_with(t, compact_ts, async |_txn| {
                 // Drop every source position that no compacted row reuses. The
@@ -938,25 +941,25 @@ impl Engine {
                 // Same rule as an import: the published rows and the block they
                 // land in are one step, or a checkpoint between them writes a block
                 // whose bitmap coverage came from a journal without these rows.
-                let _held = crate::engine::statements::HeldBottom::enter(&self.table_key(table));
-                self.publish_encoded_rows(table, &merged)?;
-                // The moved rows are published under their new ids now: add them
-                // to the full-text caches the merge kept (see the note where the
-                // caches are no longer dropped).
-                // Inside the commit callback: no `.await` is allowed here, so
-                // the thread-local form is the one that applies.
-                self.reindex_compacted_text(table, &rows, base, compact_ts)
-                    .await;
-                // `PrepareCommitCompact`: the merged segment's blocks and
-                // records belong to the compaction transaction; writing them here
-                // (before the frame) is what makes a kill harmless - the
-                // `drop|seg|…` markers above are in the same pre-frame phase, so
-                // a replay either sees the merged blocks or none of it.
-                if !rows.is_empty() && self.has_block_layout(table) {
-                    self.write_blocks_bounded_locked(table, compact_ts)?;
-                }
-                drop(_held);
-                Ok(())
+                let key = self.table_key(table);
+                crate::engine::statements::HeldBottom::scope(&key, async {
+                    self.publish_encoded_rows(table, &merged)?;
+                    self.reindex_compacted_text(table, &rows, base, compact_ts)
+                        .await;
+                    // The Compact frame refers to the new blocks by location.
+                    // Finish their writes before the WAL can publish that frame.
+                    if !rows.is_empty() && self.has_block_layout(table) {
+                        let table = table.to_owned();
+                        let writing = std::sync::Arc::clone(&compact_turn);
+                        self.flush_leaf(move |engine| {
+                            let _writing = writing;
+                            engine.write_blocks_bounded_locked(&table, compact_ts)
+                        })
+                        .await?;
+                    }
+                    Ok(())
+                })
+                .await
             })
             .await?;
         drop(compact_turn);
@@ -967,7 +970,15 @@ impl Engine {
         let _visible = BottomGuard::new(&self.txn, compact_ts);
         // The merge renumbered every row, so every index posting now points at
         // a dead row id. Rebuild the declared indexes from the merged rows.
-        self.rebuild_indexes()?;
+        self.invalidate_index_caches(Some(table));
+        for index in self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))?
+        {
+            self.flush_leaf(move |engine| engine.rebuild_index(&index))
+                .await?;
+        }
         // The spann tree is row-id keyed, so the merge invalidated it above.
         // Rebuild it from the merged rows now, inside the compaction's bottom
         // half: the commit stays unpublished until it is done, so no query can
@@ -1505,11 +1516,6 @@ impl Engine {
         }
         mirror?;
         mark("catalog_rewrite");
-        // Make block/chunk files and their directory entries on the data
-        // filesystem durable before `txn.flush()` raises `synced` (even when
-        // `data/` and `wal/` live on separate filesystems).
-        storage::wal::WalManager::sync_dir_fs(&self.dir.join("data")).await?;
-        mark("sync_data");
         // The checkpoint's one store flush, at the end as in
         // `NewTxn::Checkpoint` (`kv_store()->Flush()`, `new_txn_impl.cpp:1814`).
         // It covers everything the mirror published - `catalog|seg|…`,
@@ -1517,7 +1523,7 @@ impl Engine {
         // and it raises `synced`, the marker the WAL pruning reads. Without it
         // those records stay in the memtable and a `kill -9` discards them: the
         // reference then sees block files whose segment records do not exist.
-        self.txn.flush()?;
+        self.txn.flush().await?;
         mark("store_flush");
         // The checkpoint's other two trees. `data/` alone is not enough for a
         // restart out of the bucket: the catalog holds the tables and the row

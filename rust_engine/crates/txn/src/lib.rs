@@ -253,7 +253,7 @@ impl Drop for Txn {
 ///
 /// `append` only hands bytes to the kernel (a `write` on an already-open
 /// file), so it runs under the guard. The fsync does not: a second handle on
-/// the same inode is cloned under the guard and `sync_all`-ed on the blocking
+/// the same inode is cloned under the guard and `sync_data`-ed on the blocking
 /// pool, so a slow disk never occupies a runtime worker.
 struct WalLog {
     wal: tokio::sync::Mutex<WalManager>,
@@ -282,22 +282,14 @@ impl WalLog {
         f(&mut wal).await
     }
 
-    /// Syncs everything appended so far, including files needed by a WAL batch
-    /// that cannot be replayed from the log alone.
-    ///
-    /// The handle is cloned under the guard, so it covers at least the bytes
-    /// this point in the commit order has written. The sync runs on the
-    /// blocking pool after the guard is released (`AGENTS.md` §7.10).
-    async fn sync(&self, synced_ts: TxnTimeStamp) -> Result<TxnTimeStamp> {
-        let (handle, appended, filesystem) = {
+    /// Syncs the current WAL inode through at least the captured commit ts.
+    /// The write lock is released while the file sync runs on the blocking pool.
+    async fn sync(&self) -> Result<TxnTimeStamp> {
+        let (handle, appended) = {
             let wal = self.wal.lock().await;
-            (
-                wal.sync_handle(),
-                wal.appended_ts(),
-                wal.needs_filesystem_sync(synced_ts),
-            )
+            (wal.sync_handle(), wal.appended_ts())
         };
-        WalManager::sync_handle_to_disk(handle, filesystem).await?;
+        WalManager::sync_handle_to_disk(handle).await?;
         Ok(appended)
     }
 }
@@ -1101,7 +1093,7 @@ impl TxnManager {
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
     {
         let ts = self
-            .commit_deferred_locked(txn, commit_ts, before_wal)
+            .commit_deferred_locked(txn, commit_ts, before_wal, async || Ok(()))
             .await?;
         // The entry is appended inside the commit-ts turn; the fsync happens
         // here, after the turn is released, so commits that arrive together
@@ -1125,16 +1117,39 @@ impl TxnManager {
         Ok(ts)
     }
 
+    /// Commits prepared data that a WAL frame references by location. A
+    /// rejection rolls it back before the visibility barrier can advance.
+    /// Once the append succeeds, the caller finishes the commit's bottom
+    /// half even if its durability barrier fails.
+    pub async fn commit_prepared<F, R>(
+        &self,
+        txn: Txn,
+        commit_ts: TxnTimeStamp,
+        before_wal: F,
+        on_rejection: R,
+    ) -> Result<(TxnTimeStamp, Result<()>)>
+    where
+        F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: AsyncFnOnce() -> Result<()>,
+    {
+        let ts = self
+            .commit_deferred_locked(txn, commit_ts, before_wal, on_rejection)
+            .await?;
+        Ok((ts, self.flush_after_commit(ts).await))
+    }
+
     /// The commit proper: ordered by commit ts, holding `commit_lock` and the
     /// turn until the entry is written and the catalog batch applied.
-    async fn commit_deferred_locked<F>(
+    async fn commit_deferred_locked<F, R>(
         &self,
         mut txn: Txn,
         commit_ts: TxnTimeStamp,
         before_wal: F,
+        on_rejection: R,
     ) -> Result<TxnTimeStamp>
     where
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
+        R: AsyncFnOnce() -> Result<()>,
     {
         // `GetWriteCommitTS` -> `wait_conflict_ck_`: only the smallest commit ts
         // may write its entry, so the log (and everything the entry decides:
@@ -1173,7 +1188,10 @@ impl TxnManager {
                 });
             }
         }
-        before_wal(&mut txn).await?;
+        if let Err(error) = before_wal(&mut txn).await {
+            on_rejection().await?;
+            return Err(error);
+        }
         let entry = WalEntry::new(
             txn.id as i64,
             commit_ts,
@@ -1189,9 +1207,14 @@ impl TxnManager {
         // the commit-ts turn, so the log stays in commit order; the fsync runs
         // in the caller, after the turn is released, so commits that arrive
         // together share one `Sync()`.
-        self.wal
+        if let Err(error) = self
+            .wal
             .run(async move |wal| wal.append(&entry).await.map(|_| ()))
-            .await?;
+            .await
+        {
+            on_rejection().await?;
+            return Err(error);
+        }
         self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
         let mut writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = txn
             .writes
@@ -1594,6 +1617,13 @@ impl TxnManager {
                 applied += 1;
             }
         }
+        // Object-store restore can supply the durable blocks and catalog
+        // without a WAL. Resume above the timestamps stored in those blocks
+        // so the restored rows are visible and new commits cannot reuse them.
+        if let Some(&block_ts) = block_floors.values().max() {
+            self.current_ts.fetch_max(block_ts, Ordering::SeqCst);
+            self.prepare_commit_ts.fetch_max(block_ts, Ordering::SeqCst);
+        }
         Ok(applied)
     }
 
@@ -1881,12 +1911,19 @@ impl TxnManager {
     /// `max_applied`: the clock only passes a commit once its bottom half (the
     /// block mirror, the index entries) is in place, so `synced` names a ts
     /// whose writes of every kind the flush covered.
-    pub fn flush(&self) -> Result<()> {
+    pub async fn flush(&self) -> Result<()> {
         // Read the clock *before* the flush: a commit that lands while RocksDB
         // writes the SST is in the next one, so `synced` never names a batch
         // this flush did not cover.
         let covered = self.current_ts.load(Ordering::SeqCst);
-        self.store.flush()?;
+        let store = self.store.clone();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "txn store I/O without executor state"
+        )]
+        tokio::task::spawn_blocking(move || store.flush())
+            .await
+            .map_err(|e| Error::Unrecoverable(format!("checkpoint store flush join: {e}")))??;
         self.synced.fetch_max(covered, Ordering::SeqCst);
         Ok(())
     }
@@ -1901,10 +1938,7 @@ impl TxnManager {
     pub async fn sync_wal(&self) -> Result<()> {
         // The ts is read under the same guard the fsync was taken from, so it
         // names exactly the entries that fsync covers.
-        let covered = self
-            .wal
-            .sync(self.wal_synced.load(Ordering::SeqCst))
-            .await?;
+        let covered = self.wal.sync().await?;
         self.wal_synced.fetch_max(covered, Ordering::SeqCst);
         Ok(())
     }

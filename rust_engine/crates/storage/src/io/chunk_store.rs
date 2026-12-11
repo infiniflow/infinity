@@ -124,7 +124,7 @@ pub trait ChunkStore: Send + Sync + std::fmt::Debug {
     /// directory; on a persistence profile the parts of those files have to be
     /// forgotten too, or the objects keep the bytes alive with nothing naming
     /// them.
-    fn remove_tree(&self, dir: &Path);
+    fn remove_tree(&self, dir: &Path) -> std::io::Result<()>;
 
     /// The number of bytes at `path`, if it exists.
     fn length(&self, path: &Path) -> Option<u64>;
@@ -166,8 +166,8 @@ impl ChunkStore for LocalChunkStore {
         remove_local_file(path)
     }
 
-    fn remove_tree(&self, dir: &Path) {
-        let _ = std::fs::remove_dir_all(dir);
+    fn remove_tree(&self, dir: &Path) -> std::io::Result<()> {
+        remove_local_tree(dir)
     }
 
     fn length(&self, path: &Path) -> Option<u64> {
@@ -431,17 +431,21 @@ impl ChunkStore for PersistentChunkStore {
         Ok(())
     }
 
-    fn remove_tree(&self, dir: &Path) {
+    fn remove_tree(&self, dir: &Path) -> std::io::Result<()> {
+        remove_local_tree(dir)?;
         if let Some(prefix) = self.key(dir) {
             let prefix = format!("{prefix}/");
-            let keys: Vec<String> = self.manager.keys_under(&prefix).into_iter().collect();
-            for key in keys {
-                if let Ok(result) = self.manager.cleanup_key(&key) {
-                    let _ = self.manager.apply_write_result(&result);
-                }
+            for key in self.manager.keys_under(&prefix) {
+                let result = self
+                    .manager
+                    .cleanup_key(&key)
+                    .map_err(std::io::Error::other)?;
+                self.manager
+                    .apply_write_result(&result)
+                    .map_err(std::io::Error::other)?;
             }
         }
-        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 
     fn length(&self, path: &Path) -> Option<u64> {
@@ -472,6 +476,14 @@ impl std::fmt::Debug for PersistentChunkStore {
 fn remove_local_file(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+fn remove_local_tree(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(path) {
+        Ok(()) => crate::format::sync_parent(path),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
@@ -545,8 +557,8 @@ impl ChunkStore for RoutingStore {
         self.pick(path).remove(path)
     }
 
-    fn remove_tree(&self, dir: &Path) {
-        self.pick(dir).remove_tree(dir);
+    fn remove_tree(&self, dir: &Path) -> std::io::Result<()> {
+        self.pick(dir).remove_tree(dir)
     }
 
     fn length(&self, path: &Path) -> Option<u64> {
@@ -699,7 +711,9 @@ pub fn install_local_chunk_store_unless_persistent() {
 
 /// Removes a data directory and forgets every value recorded below it.
 pub fn remove_tree(dir: impl AsRef<Path>) {
-    chunk_store().remove_tree(dir.as_ref());
+    if let Err(error) = chunk_store().remove_tree(dir.as_ref()) {
+        common::log_warn!("remove {}: {error}", dir.as_ref().display());
+    }
 }
 
 #[cfg(test)]
@@ -894,7 +908,7 @@ mod tests {
             store.write(&dir.join(name), b"x").unwrap();
         }
         assert_eq!(store.manager.keys_under("fulltext/db_tbl_idx/").len(), 3);
-        store.remove_tree(&dir);
+        store.remove_tree(&dir).unwrap();
         assert!(store.manager.keys_under("fulltext/db_tbl_idx/").is_empty());
         assert!(!dir.exists());
     }

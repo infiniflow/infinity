@@ -1010,6 +1010,51 @@ mod tests {
     use crate::QueryResult;
     use tempfile::tempdir;
 
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)] // Pause the blocking writer at its mirror lock.
+    async fn cancelling_a_block_write_keeps_the_bottom_gate_until_it_finishes() {
+        let dir = tempdir().unwrap();
+        let e = std::sync::Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.install_engine_handle();
+        e.execute("CREATE TABLE cancel_block_write (id INT);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO cancel_block_write VALUES (42);")
+            .await
+            .unwrap();
+        let table = e.qualified_table("cancel_block_write");
+        let mirror = mirror_write_lock(&table);
+        let paused = mirror.lock().unwrap();
+        e.block_index_for(&table).unwrap();
+        let writing = {
+            let e = std::sync::Arc::clone(&e);
+            let table = table.clone();
+            crate::scheduler::scheduler().spawn_task(async move {
+                e.write_blocks(&table).await.unwrap();
+            })
+        };
+        let wait = std::time::Duration::from_secs(5);
+        tokio::time::timeout(wait, async {
+            while e.tables.lock().unwrap()[&table].block_index.is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        writing.abort();
+        assert!(writing.await.unwrap_err().is_cancelled());
+        let gate = e.bottom_gate(&table);
+        assert!(gate.try_lock().is_err());
+        drop(paused);
+
+        let _finished = tokio::time::timeout(wait, gate.lock()).await.unwrap();
+        assert_eq!(e.visible_block_ids(&table).len(), 1);
+    }
+
     async fn row_strings(engine: &Engine, sql: &str) -> Vec<Vec<String>> {
         let mut out = Vec::new();
         for r in engine.execute(sql).await.unwrap() {

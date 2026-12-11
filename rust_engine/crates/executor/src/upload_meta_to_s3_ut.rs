@@ -95,8 +95,8 @@ async fn minio_upload_meta_to_s3() {
         .await
         .unwrap();
 
-    // Checkpoint with the real object store: `data` is mirrored by `flush`,
-    // the catalog and row store by the checkpoint itself.
+    // Checkpoint with the real object store: `data` is mirrored by `flush`
+    // and the catalog by the checkpoint itself.
     engine.set_object_store(std::sync::Arc::new(client.clone()));
     engine.checkpoint_to_object_store().await.unwrap();
 
@@ -111,21 +111,16 @@ async fn minio_upload_meta_to_s3() {
             .any(|(key, _)| key.starts_with("catalog/")),
         "no catalog (meta) objects: {remote_files:?}"
     );
-    assert!(
-        remote_files
-            .iter()
-            .any(|(key, _)| key.starts_with("persistence/")),
-        "no row-store objects: {remote_files:?}"
-    );
 
     // Download the remote metadata and data into a fresh engine directory.
     let dst = tempdir().unwrap();
-    let restored_catalog = restore_tree(&client, &dst.path().join("catalog"), "catalog").unwrap();
-    let restored_rows =
-        restore_tree(&client, &dst.path().join("persistence"), "persistence").unwrap();
-    let restored_data = restore_tree(&client, &dst.path().join("data"), "data").unwrap();
+    let restored_catalog = restore_tree(&client, &dst.path().join("catalog"), "catalog")
+        .await
+        .unwrap();
+    let restored_data = restore_tree(&client, &dst.path().join("data"), "data")
+        .await
+        .unwrap();
     assert!(restored_catalog > 0, "catalog restore was empty");
-    assert!(restored_rows > 0, "row-store restore was empty");
     assert!(restored_data > 0, "data restore was empty");
 
     // The recovered catalog must describe the same table. The reference checks

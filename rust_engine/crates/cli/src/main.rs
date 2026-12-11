@@ -69,15 +69,12 @@ async fn open_catalog(dir: PathBuf) -> common::Result<Catalog> {
 /// Opens the transaction manager: one RocksDB for the catalog and every other
 /// record, like the engine. Blocking for the same reason as [`open_catalog`].
 async fn open_txn(dir: PathBuf) -> common::Result<(TxnManager, Arc<dyn MetaStore>)> {
-    // No `spawn_blocking`: the WAL open is async now, so there is no long
-    // blocking call left to move. The catalog's RocksDB open and one
-    // `create_dir_all` stay synchronous - both are the reference's own
-    // `KVInstance::Init`, and a `mkdir` is a single syscall.
-    let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(catalog_dir(&dir))?);
-    std::fs::create_dir_all(dir.join("wal")).map_err(|e| common::Error::Io {
-        path: dir.join("wal"),
-        source: e,
-    })?;
+    let catalog_path = catalog_dir(&dir);
+    let store: Arc<dyn MetaStore> = Arc::new(
+        executor::scheduler()
+            .spawn_blocking(move || RocksMetaStore::open(catalog_path))
+            .await?,
+    );
     let m = TxnManager::open(wal_path(&dir), store.clone()).await?;
     Ok((m, store))
 }
@@ -210,12 +207,17 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("/var/infinity"));
-    for sub in ["catalog", "persistence", "wal", "log", "tmp"] {
-        std::fs::create_dir_all(root.join(sub)).map_err(|e| common::Error::Io {
-            path: root.join(sub),
-            source: e,
-        })?;
-    }
+    let root_to_create = root.clone();
+    executor::scheduler()
+        .spawn_blocking(move || {
+            for sub in ["catalog", "persistence", "wal", "log", "tmp"] {
+                let path = root_to_create.join(sub);
+                storage::format::create_dir_all_synced(&path)
+                    .map_err(|e| common::Error::io(path, e))?;
+            }
+            Ok::<(), common::Error>(())
+        })
+        .await?;
     let host = toml_value(&text, "server_address").unwrap_or_else(|| "0.0.0.0".into());
     let client_port = toml_value(&text, "client_port").unwrap_or_else(|| "23817".into());
     let http_port = toml_value(&text, "http_port").unwrap_or_else(|| "23820".into());
@@ -257,7 +259,9 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
         // alone opens an empty engine in which the block files have nothing to
         // belong to.
         for (dir, prefix) in [("data", "data"), ("catalog", "catalog")] {
-            match storage::s3::restore_tree(client, &root.join(dir), prefix) {
+            let root = root.join(dir);
+            let result = storage::s3::restore_tree(client, &root, prefix).await;
+            match result {
                 Ok(n) if n > 0 => println!("object store: restored {n} {prefix} file(s) from s3"),
                 Ok(_) => {}
                 Err(e) => common::log_error!("object store: restoring {prefix} failed: {e}"),
@@ -797,7 +801,7 @@ async fn run(args: &[String]) -> common::Result<()> {
             let mut t = m.begin();
             t.put(k.clone().into_bytes(), v.clone().into_bytes());
             let ts = m.commit(t).await?;
-            m.flush()?;
+            m.flush().await?;
             println!("committed {k}={v} at ts={ts}");
             Ok(())
         }
@@ -849,7 +853,8 @@ async fn run(args: &[String]) -> common::Result<()> {
         }
         "query" => {
             let sql = args[2..].join(" ");
-            let e = Engine::open_async(&dir, Default::default()).await?;
+            let e = Arc::new(Engine::open_async(&dir, Default::default()).await?);
+            e.install_engine_handle();
             for r in e.execute(&sql).await? {
                 print_result(&r);
             }
@@ -1175,7 +1180,7 @@ async fn run_smoke(dir: &Path) -> common::Result<()> {
             );
             m.commit(t).await?;
         }
-        m.flush()?;
+        m.flush().await?;
     }
     // 3. "restart": reopen catalog and replay WAL into a *fresh* kv to prove recovery
     let c = open_catalog(dir.to_path_buf()).await?;

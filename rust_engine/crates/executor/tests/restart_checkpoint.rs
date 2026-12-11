@@ -122,6 +122,85 @@ async fn state_survives_restart_after_wal_truncation() {
 }
 
 #[tokio::test]
+async fn copy_replays_without_a_checkpoint() {
+    let dir = tempfile::tempdir().unwrap();
+    let csv = dir.path().join("rows.csv");
+    let jsonl = dir.path().join("rows.jsonl");
+    std::fs::write(&csv, "1,alpha\n2,beta\n").unwrap();
+    std::fs::write(&jsonl, "{\"id\":3,\"name\":\"gamma\"}\n").unwrap();
+    {
+        let e = open(dir.path()).await;
+        e.execute("CREATE TABLE t (id INTEGER, name VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(&format!(
+            "COPY t FROM '{}' WITH (FORMAT CSV);",
+            csv.display()
+        ))
+        .await
+        .unwrap();
+        e.execute(&format!(
+            "COPY t FROM '{}' WITH (FORMAT JSONL);",
+            jsonl.display()
+        ))
+        .await
+        .unwrap();
+    }
+    let e = open(dir.path()).await;
+    assert_eq!(count(&e).await, 3);
+    let result = e.execute("SELECT name FROM t ORDER BY id;").await.unwrap();
+    let QueryResult::Rows { rows, .. } = &result[0] else {
+        panic!("expected imported rows");
+    };
+    for (i, name) in ["alpha", "beta", "gamma"].into_iter().enumerate() {
+        assert_eq!(rows.row(i).unwrap()[0].to_slt_string(), name);
+    }
+}
+
+#[tokio::test]
+async fn copy_with_a_block_write_error_keeps_the_import_out_of_the_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = open(dir.path()).await;
+    e.execute("CREATE TABLE t (id INTEGER);").await.unwrap();
+    let blocked = dir.path().join("data/db_1/tbl_0");
+    std::fs::create_dir_all(blocked.parent().unwrap()).unwrap();
+    std::fs::write(&blocked, b"not a table directory").unwrap();
+
+    let csv = dir.path().join("rows.csv");
+    std::fs::write(&csv, "1\n").unwrap();
+    let result = e
+        .execute(&format!(
+            "COPY t FROM '{}' WITH (FORMAT CSV);",
+            csv.display()
+        ))
+        .await;
+    assert!(
+        matches!(result, Err(common::Error::Io { .. })),
+        "{result:?}"
+    );
+    let wal = WalManager::read_all(dir.path().join("wal/wal.log"))
+        .await
+        .unwrap();
+    assert!(wal.iter().any(|entry| entry
+        .cmds
+        .iter()
+        .any(|cmd| { matches!(cmd, storage::WalCmd::CreateTable { .. }) })));
+    assert!(wal.iter().all(|entry| entry
+        .cmds
+        .iter()
+        .all(|cmd| { !matches!(cmd, storage::WalCmd::Import { .. }) })));
+    std::fs::remove_file(&blocked).unwrap();
+    assert_eq!(count(&e).await, 0);
+    e.execute(&format!(
+        "COPY t FROM '{}' WITH (FORMAT CSV);",
+        csv.display()
+    ))
+    .await
+    .unwrap();
+    assert_eq!(count(&e).await, 1);
+}
+
+#[tokio::test]
 async fn compaction_survives_wal_replay() {
     // Compaction renumbers rows. The renumbering must be WAL-visible: replay
     // used to re-create the old positions and resurrect rows deleted before

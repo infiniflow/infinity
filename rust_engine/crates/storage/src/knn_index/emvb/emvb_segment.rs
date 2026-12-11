@@ -584,7 +584,7 @@ pub fn write_emvb_segment_refs_with(
 
 fn write_bytes(path: &Path, bytes: Vec<u8>) -> Result<(), FormatError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        crate::format::create_dir_all_synced(parent)
             .map_err(|e| FormatError::Io(format!("{}: {e}", parent.display())))?;
     }
     crate::format::write_synced(path, &bytes)

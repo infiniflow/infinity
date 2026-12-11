@@ -39,8 +39,6 @@
 //! 128-position record at a time. The bytes produced are identical (see the
 //! `merge_matches_a_single_write` test); only the peak buffer differs.
 
-use std::fs;
-
 use crate::format::FormatError;
 use crate::invertedindex::disk_segment_reader::SegmentIndexReader;
 use crate::invertedindex::format::{
@@ -649,7 +647,8 @@ impl ColumnIndexMerger {
                     .to_string(),
             ));
         }
-        fs::create_dir_all(&self.index_dir).map_err(|e| FormatError::Io(e.to_string()))?;
+        crate::format::create_dir_all_synced(std::path::Path::new(&self.index_dir))
+            .map_err(|e| FormatError::Io(e.to_string()))?;
         // Sources and destination both go through the chunk store, so a
         // persistence profile reads the parts it published and publishes the
         // merged chunk as it writes it.

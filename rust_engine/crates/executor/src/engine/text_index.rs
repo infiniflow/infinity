@@ -1406,10 +1406,12 @@ pub(crate) struct SealJob {
 }
 
 impl SealJob {
-    /// Writes the segment's `.dic` / `.pos` / `.len` and opens it. `None` on an
-    /// I/O error; the caller then leaves the tail in flight for a retry rather
+    /// Writes the segment's `.dic` / `.pos` / `.len` and opens it. On an
+    /// I/O error the caller leaves the tail in flight for a retry rather
     /// than merging it back into a tail other writers may have appended to.
-    pub(crate) async fn write(&self) -> Option<SealedSegment> {
+    pub(crate) async fn write(
+        &self,
+    ) -> std::result::Result<SealedSegment, storage::format::FormatError> {
         let base_name = format!("ft_{:016x}", self.base_row_id);
         // The chunk belongs to the `ROW_ID` segment its rows come from, and the
         // chunk goes into that segment's directory - the place the catalog's
@@ -1419,7 +1421,7 @@ impl SealJob {
         let mem = &*self.tail;
         let realtime = mem.runs.is_empty() && mem.spilled.is_none();
         let docs = &self.docs;
-        let written = storage::invertedindex::disk_segment_reader::write_segment_index_streaming(
+        storage::invertedindex::disk_segment_reader::write_segment_index_streaming(
             &dir,
             &base_name,
             self.base_row_id,
@@ -1439,18 +1441,14 @@ impl SealJob {
                 }
             },
         )
-        .await;
-        if written.is_err() {
-            return None;
-        }
+        .await?;
         let reader = storage::invertedindex::disk_segment_reader::SegmentIndexReader::open(
             &dir,
             &base_name,
             self.base_row_id,
             self.flags,
-        )
-        .ok()?;
-        Some(SealedSegment {
+        )?;
+        Ok(SealedSegment {
             docs: self.docs_span,
             // `docs` was filtered of the rows deleted before the seal, so the
             // chunk it describes holds exactly these documents.
@@ -2002,11 +2000,12 @@ impl TextIndex {
         let written = job.write().await;
         self.last_seal_us = started.elapsed().as_micros() as u64;
         match written {
-            Some(segment) => {
+            Ok(segment) => {
                 self.complete_seal(job, segment);
                 true
             }
-            None => {
+            Err(error) => {
+                common::log_warn!("full-text seal: {error}");
                 self.abort_seal(job);
                 false
             }
@@ -2414,12 +2413,7 @@ impl TextIndex {
                         //
                         // The output lives in the **segment's** directory
                         // (`segment_chunk_dir`), not in the column's root: the
-                        // cleanup has to name the same directory the merge wrote
-                        // to. Pointing it at the root left the half-published
-                        // chunk on disk, where the checkpoint's directory scan
-                        // (`publish_fulltext_chunks`) recorded it beside its
-                        // still-recorded sources and every row of the range was
-                        // counted twice.
+                        // cleanup has to name the same directory the merge wrote to.
                         remove_run_files(&run_dir, &run.dst);
                         None
                     }
@@ -2671,6 +2665,25 @@ impl TextIndex {
                 .iter()
                 .any(|(first, last)| row >= first && row <= last)
         });
+    }
+
+    /// Drops sealed and frozen state for the fresh segments of a failed COPY.
+    pub(crate) fn discard_import_segments(&mut self, segments: &[u32]) {
+        let failed = |row: u64| segments.contains(&((row >> 32) as u32));
+        self.reader
+            .segments
+            .retain(|segment| !failed(segment.reader.base_row_id()));
+        self.unrecorded
+            .retain(|chunk| !segments.contains(&chunk.segment));
+        if self
+            .inflight
+            .as_ref()
+            .and_then(|tail| tail.mem.row_range)
+            .is_some_and(|(first, _)| failed(first))
+        {
+            self.inflight = None;
+        }
+        self.overridden.retain(|row| !failed(*row));
     }
 
     /// Postings and corpus statistics for `terms`, merging every sealed segment

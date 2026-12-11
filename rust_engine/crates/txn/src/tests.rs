@@ -32,6 +32,34 @@ fn row(table: &str, seq: u64) -> Vec<u8> {
 }
 
 #[tokio::test]
+async fn a_rejected_prepare_rolls_back_before_visibility_advances() {
+    let dir = tempdir().unwrap();
+    let manager = manager(dir.path()).await;
+    let before = manager.current_ts();
+    let turn = manager.reserve_commit_ts();
+    let mut rolled_back = false;
+    let result = manager
+        .commit_prepared(
+            manager.begin(),
+            turn.ts(),
+            async |_| Err(Error::Storage("prepare failed".into())),
+            async || {
+                assert_eq!(manager.current_ts(), before);
+                rolled_back = true;
+                Ok(())
+            },
+        )
+        .await;
+    assert!(result.is_err());
+    assert!(rolled_back);
+    assert_eq!(manager.current_ts(), turn.ts());
+    assert!(WalManager::read_all(&dir.path().join("wal.log"))
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
 async fn commit_applies_to_kv() {
     let dir = tempdir().unwrap();
     {
@@ -109,7 +137,7 @@ async fn concurrent_commits_are_serialized_and_durable() {
         for h in handles {
             h.await.unwrap();
         }
-        mgr.flush().unwrap();
+        mgr.flush().await.unwrap();
     }
     // all rows are durable in KV
     let store: Arc<dyn MetaStore> = Arc::new(RocksMetaStore::open(dir.path().join("kv")).unwrap());
@@ -672,7 +700,7 @@ async fn a_segment_is_skipped_only_when_both_floors_cover_it() {
             )],
         }]);
         (m.commit(filler)).await.unwrap();
-        m.flush().unwrap();
+        m.flush().await.unwrap();
         m.append_checkpoint_flushed().await.unwrap();
         m.rotate_wal_if_large().await.unwrap();
     }
@@ -771,7 +799,7 @@ async fn a_wal_only_checkpoint_claims_only_the_flushed_commits() {
         "the frame names ts {floor}, which hides the commit at {committed} from the replay"
     );
     // Once the store is flushed the frame may claim it.
-    m.flush().unwrap();
+    m.flush().await.unwrap();
     (m.append_checkpoint_flushed()).await.unwrap();
     assert!(m.applied_ts().await.unwrap() > committed);
 }
@@ -922,7 +950,7 @@ async fn a_writer_job_error_reaches_the_caller() {
         "unexpected error: {error}"
     );
     // And the writer is still usable afterwards.
-    m.flush().unwrap();
+    m.flush().await.unwrap();
 }
 
 /// The replay hands the commands out in commit order, counts them, and

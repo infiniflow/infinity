@@ -118,98 +118,105 @@ pub(crate) fn fail_analyzer_reads(count: u32) {
 }
 
 impl Engine {
-    /// Rebuilds all declared indexes from stored rows (called on open).
-    pub(crate) fn rebuild_indexes(&self) -> Result<()> {
-        // A new index may have appeared since the last write.
-        for e in self.tables.lock().unwrap().values_mut() {
-            e.hnsw_topup = true;
-            // Sealed chunk readers are reloaded from the mirror below.
-            e.vector.clear();
-            e.ivf.clear();
-            e.ivf_mem.clear();
+    /// Invalidates the vector caches before reading their mirrors again.
+    pub(crate) fn invalidate_index_caches(&self, table: Option<&str>) {
+        let key = table.map(|name| self.table_key(name));
+        let mut tables = self.tables.lock().unwrap();
+        let invalidate = |entry: &mut crate::engine::TableEntry| {
+            entry.hnsw_topup = true;
+            entry.vector.clear();
+            entry.ivf.clear();
+            entry.ivf_mem.clear();
+        };
+        if let Some(key) = key {
+            tables.get_mut(&key).into_iter().for_each(invalidate);
+        } else {
+            tables.values_mut().for_each(invalidate);
         }
+    }
+
+    /// Opens one declared index's mirrors and fills its recoverable gaps.
+    pub(crate) fn rebuild_index(&self, im: &IndexMeta) -> Result<()> {
         let profile = std::env::var_os("INFINITY_PROFILE_OPEN").is_some();
-        for im in self.storage.catalog.list_indexes()? {
-            let started = std::time::Instant::now();
-            if (im.index_type.eq_ignore_ascii_case("BMP")
-                || im.index_type.eq_ignore_ascii_case("SPARSE"))
-                && !self.can_recover_whole_index(&im)?
-            {
-                continue;
-            }
-            if is_secondary_kind(&im.index_type) {
-                let function = self.functional_from_meta(&im);
-                if let Some(function) = &function {
-                    self.register_functional_index(
-                        &im.table,
-                        &im.column,
-                        &function.base,
-                        &function.func,
-                        &function.returns,
-                    );
-                }
-                self.load_secondary_index(&im, function.as_ref())?;
-            }
-            // A vector index's persisted HNSW graph, loaded so the search path
-            // can walk it (best-effort: a table without a mirror just brute
-            // forces).
-            if im.index_type.eq_ignore_ascii_case("HNSW") {
-                let segments = self.load_vector_indexes(&im.table, &im.name);
-                if !segments.is_empty() {
-                    let tkey = self.table_key(&im.table);
-                    self.tables
-                        .lock()
-                        .unwrap()
-                        .entry(tkey)
-                        .or_default()
-                        .vector
-                        .insert(im.id, segments.into_iter().map(Arc::new).collect());
-                }
-            }
-            // A BMP index maps its chunks and rebuilds its tail from the rows
-            // they do not cover, like a secondary index: without this the
-            // registry has no entry after a reopen, so the write hook
-            // (`update_sparse_indexes`) has nothing to feed and the next
-            // `DumpIndex` seals an empty tail - which is why the second run of
-            // a mutated table produced no second chunk.
-            if (im.index_type.eq_ignore_ascii_case("BMP")
-                || im.index_type.eq_ignore_ascii_case("SPARSE"))
-                && self
-                    .table_schema(&im.table)?
-                    .iter()
-                    .any(|c| c == &im.column)
-            {
-                let width = self
-                    .table_schema(&im.table)
-                    .ok()
-                    .and_then(|s| s.iter().position(|c| c == &im.column))
-                    .and_then(|i| self.column_types(&im.table).ok()?.get(i).cloned())
-                    .map(|ty| sparse_idx_width(&ty));
-                if let Some(width) = width {
-                    let _ = self.sparse_index_by_id(&im.table, &im.column, im.id, width);
-                }
-            }
-            if im.index_type.eq_ignore_ascii_case("IVF") {
-                let segments = self.load_ivf_indexes(&im.table, &im.name);
-                let tkey = self.table_key(&im.table);
-                let mut tables = self.tables.lock().unwrap();
-                let entry = tables.entry(tkey).or_default();
-                entry.ivf_mem.entry(im.id).or_default();
-                if !segments.is_empty() {
-                    entry
-                        .ivf
-                        .insert(im.id, segments.into_iter().map(Arc::new).collect());
-                }
-            }
-            if profile {
-                common::log_info!(
-                    "rebuild index {} ({}) on {}: {:?}",
-                    im.name,
-                    im.index_type,
-                    im.column,
-                    started.elapsed()
+        let started = std::time::Instant::now();
+        if (im.index_type.eq_ignore_ascii_case("BMP")
+            || im.index_type.eq_ignore_ascii_case("SPARSE"))
+            && !self.can_recover_whole_index(im)?
+        {
+            return Ok(());
+        }
+        if is_secondary_kind(&im.index_type) {
+            let function = self.functional_from_meta(im);
+            if let Some(function) = &function {
+                self.register_functional_index(
+                    &im.table,
+                    &im.column,
+                    &function.base,
+                    &function.func,
+                    &function.returns,
                 );
             }
+            self.load_secondary_index(im, function.as_ref())?;
+        }
+        // A vector index's persisted HNSW graph, loaded so the search path
+        // can walk it (best-effort: a table without a mirror just brute
+        // forces).
+        if im.index_type.eq_ignore_ascii_case("HNSW") {
+            let segments = self.load_vector_indexes(&im.table, &im.name);
+            if !segments.is_empty() {
+                let tkey = self.table_key(&im.table);
+                self.tables
+                    .lock()
+                    .unwrap()
+                    .entry(tkey)
+                    .or_default()
+                    .vector
+                    .insert(im.id, segments.into_iter().map(Arc::new).collect());
+            }
+        }
+        // A BMP index maps its chunks and rebuilds its tail from the rows
+        // they do not cover, like a secondary index: without this the
+        // registry has no entry after a reopen, so the write hook
+        // (`update_sparse_indexes`) has nothing to feed and the next
+        // `DumpIndex` seals an empty tail - which is why the second run of
+        // a mutated table produced no second chunk.
+        if (im.index_type.eq_ignore_ascii_case("BMP")
+            || im.index_type.eq_ignore_ascii_case("SPARSE"))
+            && self
+                .table_schema(&im.table)?
+                .iter()
+                .any(|c| c == &im.column)
+        {
+            let width = self
+                .table_schema(&im.table)
+                .ok()
+                .and_then(|s| s.iter().position(|c| c == &im.column))
+                .and_then(|i| self.column_types(&im.table).ok()?.get(i).cloned())
+                .map(|ty| sparse_idx_width(&ty));
+            if let Some(width) = width {
+                let _ = self.sparse_index_by_id(&im.table, &im.column, im.id, width);
+            }
+        }
+        if im.index_type.eq_ignore_ascii_case("IVF") {
+            let segments = self.load_ivf_indexes(&im.table, &im.name);
+            let tkey = self.table_key(&im.table);
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(tkey).or_default();
+            entry.ivf_mem.entry(im.id).or_default();
+            if !segments.is_empty() {
+                entry
+                    .ivf
+                    .insert(im.id, segments.into_iter().map(Arc::new).collect());
+            }
+        }
+        if profile {
+            common::log_info!(
+                "rebuild index {} ({}) on {}: {:?}",
+                im.name,
+                im.index_type,
+                im.column,
+                started.elapsed()
+            );
         }
         Ok(())
     }
@@ -450,7 +457,10 @@ impl Engine {
         let kind = kind.trim();
         if crate::engine::types::is_secondary_kind(kind) {
             // The chunk chain + the gap rows; `build_index` is this path.
-            let _ = self.build_index(&table, column);
+            let column = column.to_owned();
+            let _ = self
+                .flush_leaf(move |engine| engine.build_index(&table, &column))
+                .await;
             return;
         }
         if kind.eq_ignore_ascii_case("BMP") || kind.eq_ignore_ascii_case("SPARSE") {
@@ -1294,13 +1304,14 @@ impl Engine {
             })
             .collect();
         let keyed: std::collections::HashSet<u64>;
-        let rows = self
-            .fetch_rows_with_ids_projected_all(table, col_idx)?
-            .into_iter()
-            .filter(|(seq, _)| {
-                (*seq as u64) < base
-                    && only_segment.is_none_or(|id| id == (*seq as u64 >> 32) as u32)
-            });
+        let window = only_segment.map_or(0..base as usize, |segment| {
+            let start = (segment as usize) << 32;
+            start
+                ..start
+                    .saturating_add(Self::SEGMENT_CAPACITY)
+                    .min(base as usize)
+        });
+        let rows = self.fetch_rows_with_ids_projected_in(table, col_idx, window)?;
         if low_card {
             // `SecondaryIndexDataLowCardinalityT`: unique keys, each with one
             // bitmap of segment offsets (`secondary_index_data_impl.cpp:284`).
@@ -1829,7 +1840,7 @@ impl Engine {
                 tables.get(&key).and_then(|e| e.text.get(&meta.id).cloned())
             };
             return match text.as_ref().map(|t| t.try_read()) {
-                Some(Ok(g)) => TailState::of(g.mem.pending_docs() > 0),
+                Some(Ok(g)) => TailState::of(g.mem.pending_docs() > 0 || g.inflight.is_some()),
                 // A writer holds the tail: its rows are not visible to us, so
                 // the honest answer is "unknown".
                 Some(Err(_)) => TailState::Unknown,
@@ -1908,6 +1919,20 @@ impl Engine {
     /// publishes it. A dump must not be skipped in that state even when the
     /// memory tail is empty - it is the transaction that gives the chunk its ts.
     fn index_has_unpublished_chunks(&self, table: &str, meta: &IndexMeta) -> bool {
+        if meta.index_type.eq_ignore_ascii_case("FULLTEXT") {
+            let key = self.table_key(table);
+            let shared = self
+                .tables
+                .lock()
+                .unwrap()
+                .get(&key)
+                .and_then(|entry| entry.text.get(&meta.id).cloned());
+            return shared.is_some_and(|shared| {
+                shared
+                    .try_read()
+                    .is_ok_and(|index| !index.unrecorded.is_empty())
+            });
+        }
         let Ok(Some(table_meta)) = self.storage.catalog.get_table_by_name(table) else {
             return false;
         };
@@ -1923,7 +1948,6 @@ impl Engine {
             return false;
         };
         let recorded: usize = records.iter().map(|(_, chunks)| chunks.len()).sum();
-        let fulltext = meta.index_type.eq_ignore_ascii_case("FULLTEXT");
         let root = self
             .blocks_root()
             .join(format!("db_{db_id}/tbl_{table_id}/idx_{index_id}"));
@@ -1937,12 +1961,7 @@ impl Engine {
             };
             for entry in entries.flatten() {
                 let name = entry.file_name().to_string_lossy().to_string();
-                let chunk = if fulltext {
-                    name.starts_with("ft_") && name.ends_with(".dic")
-                } else {
-                    name.starts_with("chunk_") && name.ends_with(".idx")
-                };
-                if chunk {
+                if name.starts_with("chunk_") && name.ends_with(".idx") {
                     files += 1;
                 }
             }
@@ -2221,21 +2240,12 @@ impl Engine {
             // on this task instead of being handed to the blocking pool: a
             // blocking-pool job cannot `.await`, and wrapping an async body in
             // one would only put the file writes behind a second thread.
-            self.seal_index_tail(&seal_table, &seal_index).await;
-            if let Some(meta) = self.storage.catalog.get_table_by_name(&table)? {
-                let _ = self
-                    .publish_index_chunks(&table, meta.id, (index, ts))
-                    .await;
-            }
-            // The record this dump writes becomes durable with the frame
-            // appended below; the bytes it names must be durable **first**.
-            // Chunk writers go through `write_parts(.., false)`, so before this
-            // the data sat in the page cache and the rename in a journal: a
-            // power cut after the frame left a record whose file reads as zeros,
-            // which the open path cannot detect ("unreadable" is the only signal
-            // and the file does open). See `docs/checkpoint.md` §7.4.
-            self.sync_index_chunk_files(&table, version.index.id)
+            crate::engine::with_chunk_ts(ts, self.seal_index_tail(&seal_table, &seal_index))
                 .await?;
+            if let Some(meta) = self.storage.catalog.get_table_by_name(&table)? {
+                self.publish_index_chunks(&table, meta.id, (index, ts))
+                    .await?;
+            }
             // The chunk this dump wrote is what a reader must now map: reload
             // the HNSW/IVF/SPANN reader for this index so the next query reads
             // the chunk instead of a stale in-memory build. Skip eager reload
@@ -2289,65 +2299,6 @@ impl Engine {
         })
         .await?;
         self.fold_dumped_mirror(&table, index).await
-    }
-
-    /// `fsync`s one index's chunk files and the segment directories that name
-    /// them, before a dump's record is committed.
-    ///
-    /// Every chunk writer here goes through `write_parts(path, parts, false)`:
-    /// the bytes reach the page cache and the rename reaches the directory
-    /// entry, but neither is on the disk. The record that names the chunk
-    /// becomes durable with the `DumpIndex` frame appended right after this, so
-    /// without the barrier a power cut separates the two - and that is the one
-    /// state the open path cannot recognise, because the file still opens (its
-    /// length and magic survive, its pages read as zeros). See
-    /// `docs/checkpoint.md` §7.4.
-    ///
-    /// Runs on the blocking pool: one dump writes a handful of files, while the
-    /// filesystem-wide `syncfs` would stall unrelated writes for its duration.
-    async fn sync_index_chunk_files(&self, table: &str, index_id: u64) -> Result<()> {
-        let Some(meta) = self.storage.catalog.get_table_by_name(table)? else {
-            return Ok(());
-        };
-        let root = self.blocks_root().join(format!(
-            "db_{}/tbl_{}/idx_{}",
-            self.database_id_of(table),
-            meta.id,
-            index_id
-        ));
-        let dir = root.clone();
-        // A pure filesystem barrier: no session, no read timestamp, so the
-        // scheduler's carrier adds nothing and would serialise the call.
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "pure fsync of index chunk files: reads no session state or read_ts"
-        )]
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            let Ok(entries) = std::fs::read_dir(&root) else {
-                // No directory yet: the dump published nothing to sync.
-                return Ok(());
-            };
-            for entry in entries.flatten() {
-                let seg = entry.path();
-                if !seg.is_dir() {
-                    continue;
-                }
-                for file in std::fs::read_dir(&seg)?.flatten() {
-                    let file = file.path();
-                    if file.is_file() {
-                        std::fs::File::open(&file)?.sync_all()?;
-                    }
-                }
-                // The rename's durability belongs to the **directory**: a file
-                // synced before its entry leaves the entry able to vanish.
-                storage::definition::format::sync_dir(&seg)?;
-            }
-            storage::definition::format::sync_dir(&root)?;
-            Ok(())
-        })
-        .await
-        .map_err(|e| common::Error::Unrecoverable(format!("chunk fsync join: {e}")))?
-        .map_err(|e| common::Error::io(&dir, e))
     }
 
     /// Folds a PLAID mirror this dump grew past `max_open_chunks_per_index`.
@@ -2448,6 +2399,40 @@ impl Engine {
         Ok(out)
     }
 
+    /// Index construction is best effort after Import append. Write a
+    /// separate dump frame naming only chunks that were actually published.
+    pub(crate) async fn log_imported_index_chunks(
+        &self,
+        table: &str,
+        segments: &[u32],
+    ) -> Result<()> {
+        let mut indexes = self.storage.catalog.indexes_of_table(table)?;
+        indexes.sort_by_key(|im| im.id);
+        let catalog_key = self.table_catalog_key(table)?;
+        let mut commands = Vec::new();
+        for index in indexes {
+            for mut cmd in self.dump_index_commands_for(table, &index.name)? {
+                match &mut cmd {
+                    storage::WalCmd::DumpIndex {
+                        segment_id,
+                        table_key,
+                        ..
+                    } if segments.contains(segment_id) => {
+                        table_key.clone_from(&catalog_key);
+                        commands.push(cmd);
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !commands.is_empty() {
+            let mut txn = self.txn.begin();
+            txn.set_typed_commands(commands);
+            self.txn.commit(txn).await?;
+        }
+        Ok(())
+    }
+
     /// Applies one `DumpMemIndex`: seals the target index's memory tail.
     pub async fn dump_index(&self, table: &str, index: &str) -> Result<()> {
         let version = self.dump_version(table, index)?;
@@ -2455,8 +2440,7 @@ impl Engine {
             // `seal_index_tail` seals without re-taking `flush_lock`: the dump
             // transaction already holds it, and `seal_secondary_index` (the
             // locking form) would self-deadlock from here.
-            self.seal_index_tail(table, &version.index).await;
-            return Ok(());
+            return self.seal_index_tail(table, &version.index).await;
         }
         Err(Error::Invalid(format!(
             "DumpMemIndex is not supported for index type '{}'",
@@ -2528,15 +2512,22 @@ impl Engine {
                         chunks.into_iter().map(move |(id, _)| (segment, id))
                     })
                     .collect();
-                let _ = self.populate_one_index(&qualified, im, segments, ts).await;
+                if let Err(error) = self.populate_one_index(&qualified, im, segments, ts).await {
+                    common::log_warn!("COPY index {} on {qualified}: {error}", im.name);
+                    continue;
+                }
                 // `AddChunkIndexID1` inside the transaction names the chunks the
                 // seal above wrote, stamped with the import's own commit ts (the
                 // reference records them under `kStarted` and resolves the value at
                 // commit). This is the same publish the explicit dump performs, so
                 // an index needs no second dump to become readable.
-                let _ = self
+                if let Err(error) = self
                     .publish_index_chunks(&qualified, meta.id, (im.name.as_str(), ts))
-                    .await;
+                    .await
+                {
+                    common::log_warn!("COPY index {} on {qualified}: {error}", im.name);
+                    continue;
+                }
                 let _ = self.stamp_chunk_ts_of(&qualified, &im.name, ts, |segment, id, _| {
                     !before.contains(&(segment, id))
                 });
@@ -2567,8 +2558,14 @@ impl Engine {
             // `PopulateSecondaryIndexInner` is handed one `SegmentMeta` and
             // builds only that segment's blocks (`new_txn_data_impl.cpp:376`),
             // so an import chunks exactly the segments it wrote.
-            for segment in segments {
-                self.build_index_of_segment(table, &im.column, im.id, Some(*segment))?;
+            let index_id = im.id;
+            for &segment in segments {
+                let table = table.to_owned();
+                let column = im.column.clone();
+                self.flush_leaf(move |engine| {
+                    engine.build_index_of_segment(&table, &column, index_id, Some(segment))
+                })
+                .await?;
             }
             return Ok(());
         }
@@ -2576,11 +2573,9 @@ impl Engine {
             // The text seal queues its chunks; recording them here (rather than
             // through the append path's `record_sealed_text_chunks`) is what
             // gives them the import's ts.
-            self.seal_text_index_at(table, im.id, Some(ts)).await;
-            return Ok(());
+            return self.seal_text_index_at(table, im.id, Some(ts)).await;
         }
-        self.seal_index_tail(table, im).await;
-        Ok(())
+        self.seal_index_tail(table, im).await
     }
 
     /// Seals one index's memory tail into its spill/chunk files, in the form
@@ -2595,14 +2590,21 @@ impl Engine {
     /// The dump transaction calls this before `publish_index_chunks`, so the
     /// chunks it publishes are the ones this statement sealed and carry its
     /// commit ts.
-    async fn seal_index_tail(&self, table: &str, meta: &IndexMeta) {
+    async fn seal_index_tail(&self, table: &str, meta: &IndexMeta) -> Result<()> {
         let table = self.qualified_table(table);
         if is_secondary_kind(&meta.index_type) {
             // The dump transaction already holds `flush_lock`, so this takes the
             // body directly instead of re-locking.
-            self.seal_secondary_indexes_of(&table, meta.id);
+            let table = table.clone();
+            let id = meta.id;
+            let _ = self
+                .flush_leaf(move |engine| {
+                    engine.seal_secondary_indexes_of(&table, id);
+                    Ok(())
+                })
+                .await;
         } else if meta.index_type.eq_ignore_ascii_case("FULLTEXT") {
-            self.seal_text_index(&table, meta.id).await;
+            self.seal_text_index_at(&table, meta.id, None).await?;
         } else if meta.index_type.eq_ignore_ascii_case("BMP") {
             self.seal_sparse_index(&table, meta.id).await;
         } else if meta.index_type.eq_ignore_ascii_case("HNSW") {
@@ -2659,6 +2661,7 @@ impl Engine {
         // strand those rows in memory, which is worse. Asking the index makes
         // both impossible.
         self.sync_unsealed_mark(&table, meta);
+        Ok(())
     }
 
     /// Sets one index's unsealed mark to what the index actually holds, and
@@ -2781,17 +2784,17 @@ impl Engine {
     /// every query on the column wait for the segment's fsync. The caller holds
     /// `flush_lock`, which serialises dumps and checkpoints but is never taken
     /// on the query path.
-    pub(crate) async fn seal_text_index(&self, table: &str, index_id: u64) {
-        self.seal_text_index_at(table, index_id, None).await;
-    }
-
-    /// [`Self::seal_text_index`] with an explicit chunk ts.
     ///
     /// An import seals inside its own transaction, before it has been applied,
     /// so its chunks must carry the import's commit ts rather than
     /// `current_ts()` (`PopulateIndex` -> `AddNewChunkIndex1` under
     /// `kStarted`). The append path passes `None`.
-    pub(crate) async fn seal_text_index_at(&self, table: &str, index_id: u64, ts: Option<u64>) {
+    pub(crate) async fn seal_text_index_at(
+        &self,
+        table: &str,
+        index_id: u64,
+        ts: Option<u64>,
+    ) -> Result<()> {
         let key = self.table_key(table);
         let shared = self
             .tables
@@ -2803,12 +2806,14 @@ impl Engine {
             // Files and record together, or a build in between sees the chunks
             // without the record and writes over them (`with_text_dir_gate`).
             Self::with_text_dir_gate(&shared, async {
-                crate::engine::state::seal_text_index_gated(&shared).await;
+                crate::engine::state::seal_text_index_gated(&shared).await?;
                 self.record_sealed_text_chunks_of_at(table, index_id, ts)
                     .await;
+                Ok(())
             })
-            .await;
+            .await?;
         }
+        Ok(())
     }
 
     /// Seals every full-text index of `table` that has reached
@@ -2852,7 +2857,7 @@ impl Engine {
             if !reached {
                 continue;
             }
-            self.seal_text_index(table, index_id).await;
+            let _ = self.seal_text_index_at(table, index_id, None).await;
         }
     }
 
@@ -3429,7 +3434,7 @@ impl Engine {
                         continue;
                     };
                     let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
-                    if std::fs::create_dir_all(&seg_dir).is_err() {
+                    if storage::format::create_dir_all_synced(&seg_dir).is_err() {
                         all_written = false;
                         continue;
                     }
@@ -3950,7 +3955,7 @@ impl Engine {
                 continue;
             };
             let seg_dir = self.index_segment_dir(table, index_id, segment as u32);
-            if std::fs::create_dir_all(&seg_dir).is_err() {
+            if storage::format::create_dir_all_synced(&seg_dir).is_err() {
                 all_written = false;
                 continue;
             }
@@ -4108,15 +4113,25 @@ impl Engine {
         // seal could drop rows the seal had just written. The optimize pass
         // reaches here after its dump transaction released the lock, so it
         // takes it exactly once.
-        let _serial = self.storage.flush_lock.write().await;
+        let serial = Arc::new(Arc::clone(&self.storage.flush_lock).write_owned().await);
         for im in self.storage.catalog.list_indexes()? {
             if !is_secondary_kind(&im.index_type) {
                 continue;
             }
-            if let Err(error) = self.merge_secondary_chunks_of(&im.table, &im.column, im.id) {
+            let column = im.column.clone();
+            let merging = Arc::clone(&serial);
+            let result = self
+                .flush_leaf(move |engine| {
+                    // The blocking merge and reader reload survive a cancelled
+                    // caller, so they own a share of the write exclusion.
+                    let _merging = merging;
+                    engine.merge_secondary_chunks_of(&im.table, &im.column, im.id)
+                })
+                .await;
+            if let Err(error) = result {
                 common::log_error!(
                     "optimize: merging the secondary chunks of {} failed: {error}",
-                    im.column
+                    column
                 );
             }
         }
@@ -4280,7 +4295,7 @@ impl Engine {
                 continue;
             };
             let seg_dir = self.index_segment_dir(table, index_id, segment);
-            if std::fs::create_dir_all(&seg_dir).is_err() {
+            if storage::format::create_dir_all_synced(&seg_dir).is_err() {
                 continue;
             }
             let path = seg_dir.join(format!("chunk_{next}.idx"));
@@ -4440,7 +4455,7 @@ impl Engine {
                 continue;
             };
             let seg_dir = self.index_segment_dir(table, index_id, segment);
-            if std::fs::create_dir_all(&seg_dir).is_err() {
+            if storage::format::create_dir_all_synced(&seg_dir).is_err() {
                 continue;
             }
             let path = seg_dir.join(format!("chunk_{next}.idx"));
@@ -6520,11 +6535,7 @@ impl Engine {
     /// tail that reached `mem_index_capacity` rows. This is the row bound the
     /// reference applies at the end of the batch (the sibling of
     /// [`Self::dump_hnsw_over_capacity`]).
-    /// The synchronous form, for a commit's bottom half (a `run_commit_bottom`
-    /// callback), which is not an async context: the one lock it may take is
-    /// bridged with `blocking_read`, which is legal there because that thread
-    /// is a blocking-pool thread, not a runtime worker.
-    pub(crate) fn dump_secondary_over_capacity_blocking(&self, table: &str) {
+    pub(crate) async fn dump_secondary_over_capacity_after_commit(&self, table: &str) {
         let full = self.secondary_columns_over_capacity(table);
         if full.is_empty() {
             return;
@@ -6545,13 +6556,16 @@ impl Engine {
         // Only this table's full columns: sealing every table's every index
         // made one insert's dump cost the whole catalog, and a suite with a
         // thousand tables spent the run inside `list_indexes`.
-        for id in full {
-            self.seal_secondary_indexes_of(table, id);
-        }
-        // The keys and the sealed chunk are transient; hand them back here so
-        // the batch that sealed does not leave its peak resident (see
-        // `dump_hnsw_over_capacity`).
-        storage::trim_allocator();
+        let table = table.to_owned();
+        let _ = self
+            .flush_leaf(move |engine| {
+                for id in full {
+                    engine.seal_secondary_indexes_of(&table, id);
+                }
+                storage::trim_allocator();
+                Ok(())
+            })
+            .await;
     }
 
     /// The secondary-index columns of `table` whose memory tail reached the
@@ -6764,15 +6778,10 @@ fn other_params_of(
 /// under `TxnState::kStarted` stores the value the transaction resolves at
 /// commit instead. [`with_chunk_ts`] is how the import states its ts.
 pub(crate) fn chunk_commit_ts(engine: &Engine) -> u64 {
-    // The task-local wins: an async span may have resumed on another worker,
-    // where the thread-local of the original thread says nothing.
     if let Ok(ts) = CHUNK_TS_ASYNC.try_with(|ts| *ts) {
         return ts.max(1);
     }
-    CHUNK_TS
-        .with(|cell| cell.get())
-        .unwrap_or_else(|| engine.txn.current_ts())
-        .max(1)
+    engine.txn.current_ts().max(1)
 }
 
 tokio::task_local! {
@@ -6786,11 +6795,16 @@ tokio::task_local! {
     static CHUNK_TS_ASYNC: u64;
 }
 
-thread_local! {
-    /// See [`chunk_commit_ts`]. The **synchronous** form, for spans that await
-    /// nothing and therefore cannot be entered by a task-local scope (a
-    /// closure under a `std::sync::Mutex`, a commit callback).
-    static CHUNK_TS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+/// Carries the transaction's chunk timestamp into a blocking publication job.
+pub(crate) fn carry_chunk_ts<F, T>(f: F) -> impl FnOnce() -> T
+where
+    F: FnOnce() -> T,
+{
+    let ts = CHUNK_TS_ASYNC.try_get().ok();
+    move || match ts {
+        Some(ts) => CHUNK_TS_ASYNC.sync_scope(ts, f),
+        None => f(),
+    }
 }
 
 /// Runs `future` with [`chunk_commit_ts`] pinned to `ts`.

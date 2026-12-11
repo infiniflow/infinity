@@ -398,6 +398,135 @@ async fn a_restored_table_keeps_its_rows() {
 }
 
 #[tokio::test]
+async fn restore_waits_for_a_checkpoint_before_publishing_its_table() {
+    let (_dir, e) = engine().await;
+    e.execute("CREATE TABLE restore_gate (id INT);")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO restore_gate VALUES (42);")
+        .await
+        .unwrap();
+    e.execute("CREATE SNAPSHOT gated ON TABLE restore_gate;")
+        .await
+        .unwrap();
+    e.execute("DROP TABLE restore_gate;").await.unwrap();
+
+    let checkpoint = e.bottom_gate("restore_gate").lock_owned().await;
+    let restore = e.restore_table_snapshot("gated");
+    tokio::pin!(restore);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), &mut restore)
+            .await
+            .is_err()
+    );
+    assert!(!e.table_exists("restore_gate"));
+    drop(checkpoint);
+
+    restore.await.unwrap();
+    assert_eq!(
+        result(&e, "SELECT id FROM restore_gate;").await,
+        vec![vec!["42"]]
+    );
+}
+
+#[tokio::test]
+async fn restore_file_error_leaves_the_table_available_for_retry() {
+    let (_dir, e) = engine().await;
+    e.execute("CREATE TABLE broken (id INT);").await.unwrap();
+    e.execute("INSERT INTO broken VALUES (42);").await.unwrap();
+    let qualified = e.qualified_table("broken");
+    let table = e
+        .storage
+        .catalog
+        .get_table_by_name(&qualified)
+        .unwrap()
+        .unwrap();
+    e.execute("CREATE SNAPSHOT restore_retry ON TABLE broken;")
+        .await
+        .unwrap();
+    e.execute("DROP TABLE broken;").await.unwrap();
+
+    let block = storage::format::block_dir(e.database_id_of(&qualified), table.id, 0, 0);
+    let path = e
+        .snapshot_dir()
+        .join("restore_retry")
+        .join(block)
+        .join("0.col");
+    let data = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(e
+        .execute("RESTORE TABLE SNAPSHOT restore_retry;")
+        .await
+        .is_err());
+    assert!(!e.table_exists(&qualified));
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, data).unwrap();
+    e.execute("RESTORE TABLE SNAPSHOT restore_retry;")
+        .await
+        .unwrap();
+    assert_eq!(result(&e, "SELECT id FROM broken;").await, vec![vec!["42"]]);
+}
+
+#[tokio::test]
+async fn failed_database_restore_rolls_back_tables_already_copied() {
+    let (_dir, e) = engine().await;
+    e.execute("CREATE DATABASE restore_db;").await.unwrap();
+    e.execute("CREATE TABLE restore_db.a (id INT);")
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE restore_db.b (id INT);")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO restore_db.a VALUES (1);")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO restore_db.b VALUES (2);")
+        .await
+        .unwrap();
+    let meta = e
+        .storage
+        .catalog
+        .get_table_by_name("restore_db.b")
+        .unwrap()
+        .unwrap();
+    e.create_database_snapshot("restore_db_test", "restore_db")
+        .await
+        .unwrap();
+    e.execute("DROP TABLE restore_db.a;").await.unwrap();
+    e.execute("DROP TABLE restore_db.b;").await.unwrap();
+
+    let block = storage::format::block_dir(e.database_id_of("restore_db.b"), meta.id, 0, 0);
+    let path = e
+        .snapshot_dir()
+        .join("restore_db_test")
+        .join(block)
+        .join("0.col");
+    let data = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    assert!(e
+        .restore_database_snapshot("restore_db_test")
+        .await
+        .is_err());
+    assert!(!e.table_exists("restore_db.a"));
+    assert!(!e.table_exists("restore_db.b"));
+
+    std::fs::write(path, data).unwrap();
+    e.restore_database_snapshot("restore_db_test")
+        .await
+        .unwrap();
+    assert_eq!(
+        result(&e, "SELECT id FROM restore_db.a;").await,
+        vec![vec!["1"]]
+    );
+    assert_eq!(
+        result(&e, "SELECT id FROM restore_db.b;").await,
+        vec![vec!["2"]]
+    );
+}
+
+#[tokio::test]
 async fn acknowledged_writes_are_visible_on_the_restored_table() {
     let (_dir, e) = engine().await;
     e.execute("CREATE TABLE t (id INT);").await.unwrap();
@@ -527,8 +656,12 @@ async fn a_failed_create_does_not_reserve_the_name() {
     {
         // What a failing copy / metadata write / commit leaves: the directory,
         // and nothing else.
-        let staged = e.prepare_snapshot_dir("snap_failed").unwrap();
+        let staged = e.prepare_snapshot_dir("snap_failed").await.unwrap();
         assert!(staged.exists(), "the reservation is the directory");
+        assert!(staged
+            .finish(Err(common::Error::Storage("copy failed".into())))
+            .await
+            .is_err());
     }
     assert!(
         !e.snapshot_dir().join("snap_failed").exists(),
@@ -545,4 +678,25 @@ async fn a_failed_create_does_not_reserve_the_name() {
             .exists(),
         "the retried create has to write its metadata"
     );
+}
+
+#[tokio::test]
+async fn a_cancelled_snapshot_keeps_its_name_until_cleanup_finishes() {
+    let (_dir, e) = engine().await;
+    let staged = e.prepare_snapshot_dir("cancelled").await.unwrap();
+    std::fs::write(staged.join("partial"), b"incomplete").unwrap();
+    let writer = std::sync::Arc::clone(&staged);
+    drop(staged);
+    assert!(e.prepare_snapshot_dir("cancelled").await.is_err());
+    let path = e.snapshot_dir().join("cancelled");
+    drop(writer);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while path.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let retried = e.prepare_snapshot_dir("cancelled").await.unwrap();
+    retried.finish(Ok(())).await.unwrap();
 }

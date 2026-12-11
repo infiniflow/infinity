@@ -3195,6 +3195,56 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_failed_fulltext_marker_does_not_publish_the_chunk() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.set_memindex_capacity(0);
+        e.execute("CREATE TABLE fail_marker (body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fm_idx ON fail_marker (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fail_marker VALUES ('alpha');")
+            .await
+            .unwrap();
+
+        let table = e.qualified_table("fail_marker");
+        let meta = e
+            .storage
+            .catalog
+            .get_table_by_name(&table)
+            .unwrap()
+            .unwrap();
+        let index = e.test_index_id("fail_marker", "body", "FULLTEXT");
+        let segment = e.blocks_root().join(storage::format::segment_index_dir(
+            e.database_id_of(&table),
+            meta.id,
+            index,
+            0,
+        ));
+        let base = "ft_0000000000000000";
+        let marker = storage::invertedindex::chunk_manifest::ChunkManifest::path(
+            &segment.to_string_lossy(),
+            base,
+        );
+        let parent = marker.parent().unwrap();
+        std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+        std::fs::write(parent, b"blocks marker creation").unwrap();
+
+        assert!(e.dump_index_transaction(&table, "fm_idx").await.is_err());
+        assert!(segment.join(format!("{base}.len")).is_file());
+        assert!(e.catalog_index_files(&table, index).is_empty());
+
+        std::fs::remove_file(parent).unwrap();
+        e.dump_index_transaction(&table, "fm_idx").await.unwrap();
+        assert!(marker.is_file());
+        assert_eq!(e.catalog_index_files(&table, index).len(), 1);
+    }
+
     /// A seal whose write fails must not lose the rows and must not merge the
     /// tail back into a resident tail that other writers may have appended to:
     /// the tail stays in flight, keeps answering, and the next seal retries it.
@@ -18985,7 +19035,7 @@ mod tests {
         );
         std::fs::remove_dir_all(dir.path().join("data")).unwrap();
         let manager = e.persistence.as_ref().expect("the manager is installed");
-        let restored = manager.restore_missing_files().unwrap();
+        let restored = manager.restore_missing_files().await.unwrap();
         assert_eq!(
             restored,
             data_before.len(),
@@ -24435,7 +24485,17 @@ mod tests {
             waited.is_err(),
             "a second PLAID dump of the same index ran beside the first"
         );
+        let chunk = e
+            .plaid_mirror("pd2", "pd2_i")
+            .unwrap()
+            .dir
+            .join("chunk_999.idx");
+        std::fs::write(&chunk, b"unrecorded chunk").unwrap();
+        e.cleanup_index_chunks().await.unwrap();
+        assert!(chunk.is_file(), "cleanup raced the publisher");
         drop(held);
+        e.cleanup_index_chunks().await.unwrap();
+        assert!(!chunk.exists(), "cleanup left an orphan chunk");
         e.write_plaid_index("pd2", "pd2_i").await.unwrap();
     }
 

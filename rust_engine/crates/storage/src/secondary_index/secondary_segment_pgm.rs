@@ -1934,10 +1934,11 @@ fn write_float_segment<K: FloatKey>(
 
 fn write_chunk(path: &Path, out: &[u8]) -> Result<(), FormatError> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)
+        crate::format::create_dir_all_synced(parent)
             .map_err(|e| FormatError::Io(format!("{}: {e}", parent.display())))?;
     }
-    std::fs::write(path, out).map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
+    crate::format::write_synced_direct(path, out)
+        .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))
 }
 
 /// Structurally validates a `PGMWithExtraFunction<K>::Save` tail at `at`

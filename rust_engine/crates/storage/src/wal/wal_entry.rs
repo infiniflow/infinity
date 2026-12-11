@@ -2178,7 +2178,8 @@ pub fn append_entries(path: impl AsRef<Path>, entries: &[WalEntry]) -> Result<()
         debug_assert_eq!(buf.len(), expected);
         file.write_all(&buf).map_err(|e| Error::io(path, e))?;
     }
-    file.sync_all().map_err(|e| Error::io(path, e))
+    file.sync_data().map_err(|e| Error::io(path, e))?;
+    crate::format::sync_parent(path).map_err(|e| Error::io(path, e))
 }
 
 #[cfg(test)]

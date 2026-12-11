@@ -46,7 +46,7 @@
 // the scheduler and its session/read_ts carriers), so it cannot reach
 // `scheduler().spawn_blocking`, and it needs none of what that helper carries
 // - a WAL job touches one `File` and no statement state. Every call here is a
-// single bounded syscall (open / write / `sync_all` / rename) dispatched to
+// single bounded syscall (open / write / `sync_data` / rename) dispatched to
 // the pool so the async worker stays free, which is exactly `AGENTS.md` §7.3.
 #![allow(clippy::disallowed_methods)]
 
@@ -58,7 +58,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 
 use ::common::{Error, Result, TxnTimeStamp};
 
-use crate::wal_entry::{WalCmd, WalEntry, WAL_ENTRY_HEADER_LEN};
+use crate::wal_entry::{WalEntry, WAL_ENTRY_HEADER_LEN};
 
 // Port of the reference's `storage/wal` subsystem, one module per source
 // unit. `log_file` and `bottom_executor` are done; `wal_manager` and
@@ -78,14 +78,13 @@ pub struct WalManager {
     /// `NewFlush` appends a batch of entries and then fsyncs once, so the
     /// commit ts of the newest entry in the file is what that `Sync()` covers.
     appended_ts: TxnTimeStamp,
-    filesystem_sync_ts: TxnTimeStamp,
     /// Tracked byte length of the active WAL file to avoid an async `fstat`
     /// (`metadata().await`) on every `append`.
     file_size: u64,
+    append_repair_failed: bool,
 }
 
 impl WalManager {
-    /// Opens (creating if needed) the WAL at `path` for appending.
     /// Cuts a WAL file back to the end of its last whole record.
     ///
     /// Only the **tail** is ever shortened: the walk stops at the first record
@@ -124,10 +123,11 @@ impl WalManager {
         file.set_len(good as u64)
             .await
             .map_err(|e| Error::io(path, e))?;
-        file.sync_all().await.map_err(|e| Error::io(path, e))?;
+        file.sync_data().await.map_err(|e| Error::io(path, e))?;
         Ok(())
     }
 
+    /// Opens (creating if needed) the WAL at `path` for appending.
     pub async fn open(path: impl Into<PathBuf>) -> Result<Self> {
         let path = path.into();
         // A crash leaves the last record incomplete, and this handle appends at
@@ -140,6 +140,9 @@ impl WalManager {
         let open_path = path.clone();
         let (file, file_size) =
             tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
+                if let Some(parent) = open_path.parent() {
+                    crate::format::create_dir_all_synced(parent)?;
+                }
                 let file = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -155,8 +158,8 @@ impl WalManager {
             path,
             file: Arc::new(file),
             appended_ts: 0,
-            filesystem_sync_ts: 0,
             file_size,
+            append_repair_failed: false,
         })
     }
 
@@ -166,162 +169,73 @@ impl WalManager {
 
     /// Appends one entry and returns the byte offset it started at.
     pub async fn append(&mut self, entry: &WalEntry) -> Result<u64> {
+        if self.append_repair_failed {
+            return Err(Error::Wal(
+                "WAL append disabled after a failed tail repair".into(),
+            ));
+        }
         let mut buf = Vec::with_capacity(entry.size_in_bytes());
         entry.write_adv(&mut buf);
         let offset = self.file_size;
         let len = buf.len() as u64;
         let file = self.file.clone();
-        let write_res = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let write_res = tokio::task::spawn_blocking(move || {
             use std::io::Write;
-            (&*file).write_all(&buf)
-        })
-        .await
-        .map_err(|e| Error::Wal(format!("WAL append join: {e}")))?;
-        if let Err(e) = write_res {
-            if let Ok(meta) = self.file.metadata() {
-                self.file_size = meta.len();
+            if let Err(error) = (&*file).write_all(&buf) {
+                // A short write is not a complete WAL frame. Remove its bytes
+                // before the next append can turn it into mid-log corruption.
+                let repair = if file.metadata().is_ok_and(|meta| meta.len() == offset) {
+                    Ok(())
+                } else {
+                    file.set_len(offset).and_then(|()| file.sync_data())
+                };
+                return Err((error, repair.err()));
             }
-            return Err(Error::io(&self.path, e));
+            Ok(())
+        })
+        .await;
+        match write_res {
+            Err(error) => {
+                self.append_repair_failed = true;
+                return Err(Error::Wal(format!("WAL append join: {error}")));
+            }
+            Ok(Err((error, Some(repair)))) => {
+                self.append_repair_failed = true;
+                return Err(Error::Wal(format!(
+                    "WAL write failed ({error}), tail repair failed ({repair})"
+                )));
+            }
+            Ok(Err((error, None))) => return Err(Error::io(&self.path, error)),
+            Ok(Ok(())) => {}
         }
         self.file_size += len;
         self.appended_ts = self.appended_ts.max(entry.commit_ts);
-        if entry.cmds.iter().any(|cmd| match cmd {
-            WalCmd::CreateDatabase { .. }
-            | WalCmd::CreateTable { .. }
-            | WalCmd::Append { .. }
-            | WalCmd::Delete { .. } => false,
-            WalCmd::CreateIndex {
-                segment_index_infos,
-                ..
-            } => !segment_index_infos.is_empty(),
-            _ => true,
-        }) {
-            self.filesystem_sync_ts = self.filesystem_sync_ts.max(entry.commit_ts);
-        }
-        // The write itself is not synced: `WalManager::NewFlush` owns that
-        // decision. Upstream ends every flush batch with
-        // `wal_handle_->Sync()` (#3534, replacing the old userspace
-        // `ofs_.flush()`), so `TxnManager::commit_at` calls
-        // [`WalManager::sync`] right after this append - one fsync per commit.
+        // The write itself is not synced: the transaction manager owns the WAL
+        // flush policy and can sync multiple appends together.
         Ok(offset)
     }
 
-    /// The commit ts of the newest entry written to the file. A sync covers
-    /// exactly this far, never an entry appended behind it.
+    /// The highest commit ts appended by this writer, including sealed files.
     pub fn appended_ts(&self) -> TxnTimeStamp {
         self.appended_ts
     }
 
-    /// Whether this WAL batch still has commands that may depend on files
-    /// outside the WAL, such as an import or a dump of index chunks.
-    pub fn needs_filesystem_sync(&self, synced_ts: TxnTimeStamp) -> bool {
-        self.filesystem_sync_ts > synced_ts
-    }
-
-    /// Makes everything appended so far durable (fsync).
-    ///
-    /// Called after every commit batch and after the checkpoint frame: the
-    /// reference's WAL is the durability boundary for everything the catalog
-    /// store does not flush, because the store keeps RocksDB's log off.
+    /// Makes everything appended so far durable through the current file.
     pub async fn sync(&mut self) -> Result<()> {
-        let file = self.file.clone();
-        tokio::task::spawn_blocking(move || file.sync_all())
-            .await
-            .map_err(|e| Error::Wal(format!("WAL sync join: {e}")))?
-            .map_err(|e| Error::io(&self.path, e))
+        Self::sync_handle_to_disk(self.sync_handle()).await
     }
 
-    /// A second handle on the same file, for a caller that wants to fsync off
-    /// the thread holding the write lock.
-    ///
-    /// `sync_all` on a shared `Arc<std::fs::File>` is an fsync of the same
-    /// inode, so the bytes it covers are exactly the ones the writer has handed
-    /// to the kernel up to that point - the ordering guarantee the single flush
-    /// thread used to give, without `try_clone`'s blocking round-trip.
+    /// Shares the current inode with a caller flushing outside the write lock.
     pub fn sync_handle(&self) -> Arc<std::fs::File> {
         self.file.clone()
     }
 
-    /// Flushes the WAL and any data files on its filesystem referenced by the
-    /// batch. A transaction that can be replayed from its frame needs only a
-    /// WAL file sync.
-    pub async fn sync_handle_to_disk(handle: Arc<std::fs::File>, filesystem: bool) -> Result<()> {
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            #[cfg(target_os = "linux")]
-            if filesystem {
-                return sync_filesystem(&handle);
-            }
-            #[cfg(not(target_os = "linux"))]
-            let _ = filesystem;
-            handle.sync_all()
-        })
-        .await
-        .map_err(|e| Error::Wal(format!("WAL sync join: {e}")))?
-        .map_err(|e| Error::Wal(format!("WAL sync: {e}")))
-    }
-
-    /// Flushes all dirty data and metadata on the filesystem containing `dir`
-    /// on the blocking pool. Used as a data-filesystem barrier before a
-    /// checkpoint frame is appended to the WAL.
-    pub async fn sync_dir_fs(dir: &Path) -> Result<()> {
-        let dir = dir.to_path_buf();
-        tokio::task::spawn_blocking(move || -> std::io::Result<()> {
-            let file = match std::fs::File::open(&dir) {
-                Ok(f) => f,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-                Err(e) => return Err(e),
-            };
-            #[cfg(target_os = "linux")]
-            sync_filesystem(&file)?;
-            #[cfg(not(target_os = "linux"))]
-            {
-                /// `NotFound` is not a failure here: the walk runs while a
-                /// checkpoint prunes sealed WAL files and chunks and rewrites
-                /// blocks, so an entry the directory listing showed can be
-                /// unlinked before it is opened. The inode that is gone has
-                /// nothing left to make durable - its removal is what the
-                /// *directory* sync below has to cover.
-                fn sync_tree_recursive(path: &Path) -> std::io::Result<()> {
-                    let Ok(entries) = std::fs::read_dir(path) else {
-                        return Ok(());
-                    };
-                    for entry in entries {
-                        let Ok(entry) = entry else { continue };
-                        let entry_path = entry.path();
-                        let Ok(file_type) = entry.file_type() else {
-                            continue;
-                        };
-                        if file_type.is_dir() {
-                            sync_tree_recursive(&entry_path)?;
-                        } else if file_type.is_file() {
-                            match std::fs::File::open(&entry_path) {
-                                Ok(file) => {
-                                    if let Err(e) = file.sync_all() {
-                                        if e.kind() != std::io::ErrorKind::NotFound {
-                                            return Err(e);
-                                        }
-                                    }
-                                }
-                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    }
-                    match std::fs::File::open(path) {
-                        Ok(dir) => dir.sync_all(),
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-                        Err(e) => Err(e),
-                    }
-                }
-                drop(file);
-                sync_tree_recursive(&dir)?;
-            }
-            Ok(())
-        })
-        .await
-        .map_err(|e| Error::Wal(format!("data syncfs join: {e}")))?
-        .map_err(|e| Error::Wal(format!("data syncfs: {e}")))?;
-        Ok(())
+    /// Flushes the WAL file data and any metadata required to read it.
+    pub async fn sync_handle_to_disk(handle: Arc<std::fs::File>) -> Result<()> {
+        tokio::task::spawn_blocking(move || handle.sync_data())
+            .await
+            .map_err(|e| Error::Wal(format!("WAL sync join: {e}")))?
+            .map_err(|e| Error::Wal(format!("WAL sync: {e}")))
     }
 
     /// Seals the active log as `wal.log.{seal_ts}` and starts a fresh one.
@@ -329,6 +243,11 @@ impl WalManager {
     /// and renames it. The directory is synced because the rename and the new
     /// file's name only survive a power loss once the directory entry does.
     pub async fn rotate(&mut self, seal_ts: TxnTimeStamp) -> Result<()> {
+        if self.append_repair_failed {
+            return Err(Error::Wal(
+                "WAL rotation disabled after a failed tail repair".into(),
+            ));
+        }
         // The reference syncs the handle before it renames it away
         // (`WalManager::SwapWalFile`, #3534): a rename only makes the *name*
         // durable, so the contents have to be on disk first. Commit entries are
@@ -411,11 +330,11 @@ impl WalManager {
                 }
             }
             wr.flush().await.map_err(|e| Error::io(&tmp, e))?;
-            // `sync_all` through the writer's own handle: `BufWriter` flushes
+            // `sync_data` through the writer's own handle: `BufWriter` flushes
             // to it on `flush`, so the bytes are on the filesystem before the
             // rename below.
             wr.get_ref()
-                .sync_all()
+                .sync_data()
                 .await
                 .map_err(|e| Error::io(&tmp, e))?;
         }
@@ -473,11 +392,12 @@ impl WalManager {
                 entry.write_adv(&mut buf);
                 f.write_all(&buf).await.map_err(|e| Error::io(&tmp, e))?;
             }
-            f.sync_all().await.map_err(|e| Error::io(&tmp, e))?;
+            f.sync_data().await.map_err(|e| Error::io(&tmp, e))?;
         }
         tokio::fs::rename(&tmp, path)
             .await
             .map_err(|e| Error::io(path, e))?;
+        sync_wal_parent(path).await?;
         Ok(keep.len())
     }
 }
@@ -489,21 +409,6 @@ async fn sync_wal_parent(path: &Path) -> Result<()> {
     })
     .await
     .map_err(|e| Error::Wal(format!("WAL directory sync: {e}")))?
-}
-
-#[cfg(target_os = "linux")]
-fn sync_filesystem(file: &std::fs::File) -> std::io::Result<()> {
-    use std::os::fd::AsRawFd;
-    extern "C" {
-        fn syncfs(fd: std::os::raw::c_int) -> std::os::raw::c_int;
-    }
-    #[allow(unsafe_code)]
-    // SAFETY: `file` owns a live file descriptor for the duration of the call.
-    let rc = unsafe { syncfs(file.as_raw_fd()) };
-    if rc != 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
 }
 
 /// Walks a byte buffer as a stream of `WalEntry` records.
@@ -664,7 +569,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_wal_batch_retains_the_filesystem_barrier_until_synced() {
+    async fn rotated_wal_retains_checkpoint_and_active_wal_frontier() {
         let dir = tempdir().unwrap();
         let mut wal = WalManager::open(dir.path().join("wal.log")).await.unwrap();
         let create = WalCmd::CreateDatabase {
@@ -675,7 +580,6 @@ mod tests {
         wal.append(&WalEntry::new(1, 2, vec![create.clone()]))
             .await
             .unwrap();
-        assert!(!wal.needs_filesystem_sync(0));
 
         wal.append(&WalEntry::new(
             2,
@@ -688,8 +592,21 @@ mod tests {
         wal.append(&WalEntry::new(3, 6, vec![create]))
             .await
             .unwrap();
-        assert!(wal.needs_filesystem_sync(2));
-        assert!(!wal.needs_filesystem_sync(4));
+        WalManager::sync_handle_to_disk(wal.sync_handle())
+            .await
+            .unwrap();
+        assert_eq!(wal.appended_ts(), 6);
+        let sealed = WalManager::read_all(dir.path().join("wal.log.4"))
+            .await
+            .unwrap();
+        assert_eq!(sealed.len(), 2);
+        assert!(matches!(
+            sealed[1].cmds.as_slice(),
+            [WalCmd::Checkpoint { max_commit_ts: 3 }]
+        ));
+        let active = WalManager::read_all(wal.path()).await.unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].commit_ts, 6);
     }
 
     /// The writer must produce the reference's bytes, not merely something the
@@ -924,6 +841,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_rejected_append_preserves_the_next_frame_boundary() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut wal = WalManager::open(&path).await.unwrap();
+        wal.append(&WalEntry::new(1, 10, vec![])).await.unwrap();
+        let length = wal.file_size;
+        let writable =
+            std::mem::replace(&mut wal.file, Arc::new(std::fs::File::open(&path).unwrap()));
+        assert!(wal.append(&WalEntry::new(2, 20, vec![])).await.is_err());
+        assert_eq!(wal.file_size, length);
+
+        wal.file = writable;
+        assert_eq!(
+            wal.append(&WalEntry::new(3, 30, vec![])).await.unwrap(),
+            length
+        );
+        let frames = WalManager::read_all(&path).await.unwrap();
+        assert_eq!(
+            frames
+                .iter()
+                .map(|frame| frame.commit_ts)
+                .collect::<Vec<_>>(),
+            [10, 30]
+        );
+    }
+
+    #[tokio::test]
     async fn append_and_read_roundtrip() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("wal.log");
@@ -961,7 +905,7 @@ mod tests {
             f.write_all(&0u32.to_le_bytes()).await.unwrap();
             f.write_all(&0u64.to_le_bytes()).await.unwrap();
             f.write_all(&0u64.to_le_bytes()).await.unwrap();
-            f.sync_all().await.unwrap();
+            f.sync_data().await.unwrap();
         }
         let recs = WalManager::read_all(&path).await.unwrap();
         assert_eq!(recs.len(), 1);
