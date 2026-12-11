@@ -965,7 +965,15 @@ impl Engine {
         let _visible = BottomGuard::new(&self.txn, compact_ts);
         // The merge renumbered every row, so every index posting now points at
         // a dead row id. Rebuild the declared indexes from the merged rows.
-        self.flush_leaf(Self::rebuild_indexes).await?;
+        self.invalidate_index_caches(Some(table));
+        for index in self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))?
+        {
+            self.flush_leaf(move |engine| engine.rebuild_index(&index))
+                .await?;
+        }
         // The spann tree is row-id keyed, so the merge invalidated it above.
         // Rebuild it from the merged rows now, inside the compaction's bottom
         // half: the commit stays unpublished until it is done, so no query can

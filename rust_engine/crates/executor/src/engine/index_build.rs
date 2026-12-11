@@ -118,98 +118,105 @@ pub(crate) fn fail_analyzer_reads(count: u32) {
 }
 
 impl Engine {
-    /// Rebuilds all declared indexes from stored rows (called on open).
-    pub(crate) fn rebuild_indexes(&self) -> Result<()> {
-        // A new index may have appeared since the last write.
-        for e in self.tables.lock().unwrap().values_mut() {
-            e.hnsw_topup = true;
-            // Sealed chunk readers are reloaded from the mirror below.
-            e.vector.clear();
-            e.ivf.clear();
-            e.ivf_mem.clear();
+    /// Invalidates the vector caches before reading their mirrors again.
+    pub(crate) fn invalidate_index_caches(&self, table: Option<&str>) {
+        let key = table.map(|name| self.table_key(name));
+        let mut tables = self.tables.lock().unwrap();
+        let invalidate = |entry: &mut crate::engine::TableEntry| {
+            entry.hnsw_topup = true;
+            entry.vector.clear();
+            entry.ivf.clear();
+            entry.ivf_mem.clear();
+        };
+        if let Some(key) = key {
+            tables.get_mut(&key).into_iter().for_each(invalidate);
+        } else {
+            tables.values_mut().for_each(invalidate);
         }
+    }
+
+    /// Opens one declared index's mirrors and fills its recoverable gaps.
+    pub(crate) fn rebuild_index(&self, im: &IndexMeta) -> Result<()> {
         let profile = std::env::var_os("INFINITY_PROFILE_OPEN").is_some();
-        for im in self.storage.catalog.list_indexes()? {
-            let started = std::time::Instant::now();
-            if (im.index_type.eq_ignore_ascii_case("BMP")
-                || im.index_type.eq_ignore_ascii_case("SPARSE"))
-                && !self.can_recover_whole_index(&im)?
-            {
-                continue;
-            }
-            if is_secondary_kind(&im.index_type) {
-                let function = self.functional_from_meta(&im);
-                if let Some(function) = &function {
-                    self.register_functional_index(
-                        &im.table,
-                        &im.column,
-                        &function.base,
-                        &function.func,
-                        &function.returns,
-                    );
-                }
-                self.load_secondary_index(&im, function.as_ref())?;
-            }
-            // A vector index's persisted HNSW graph, loaded so the search path
-            // can walk it (best-effort: a table without a mirror just brute
-            // forces).
-            if im.index_type.eq_ignore_ascii_case("HNSW") {
-                let segments = self.load_vector_indexes(&im.table, &im.name);
-                if !segments.is_empty() {
-                    let tkey = self.table_key(&im.table);
-                    self.tables
-                        .lock()
-                        .unwrap()
-                        .entry(tkey)
-                        .or_default()
-                        .vector
-                        .insert(im.id, segments.into_iter().map(Arc::new).collect());
-                }
-            }
-            // A BMP index maps its chunks and rebuilds its tail from the rows
-            // they do not cover, like a secondary index: without this the
-            // registry has no entry after a reopen, so the write hook
-            // (`update_sparse_indexes`) has nothing to feed and the next
-            // `DumpIndex` seals an empty tail - which is why the second run of
-            // a mutated table produced no second chunk.
-            if (im.index_type.eq_ignore_ascii_case("BMP")
-                || im.index_type.eq_ignore_ascii_case("SPARSE"))
-                && self
-                    .table_schema(&im.table)?
-                    .iter()
-                    .any(|c| c == &im.column)
-            {
-                let width = self
-                    .table_schema(&im.table)
-                    .ok()
-                    .and_then(|s| s.iter().position(|c| c == &im.column))
-                    .and_then(|i| self.column_types(&im.table).ok()?.get(i).cloned())
-                    .map(|ty| sparse_idx_width(&ty));
-                if let Some(width) = width {
-                    let _ = self.sparse_index_by_id(&im.table, &im.column, im.id, width);
-                }
-            }
-            if im.index_type.eq_ignore_ascii_case("IVF") {
-                let segments = self.load_ivf_indexes(&im.table, &im.name);
-                let tkey = self.table_key(&im.table);
-                let mut tables = self.tables.lock().unwrap();
-                let entry = tables.entry(tkey).or_default();
-                entry.ivf_mem.entry(im.id).or_default();
-                if !segments.is_empty() {
-                    entry
-                        .ivf
-                        .insert(im.id, segments.into_iter().map(Arc::new).collect());
-                }
-            }
-            if profile {
-                common::log_info!(
-                    "rebuild index {} ({}) on {}: {:?}",
-                    im.name,
-                    im.index_type,
-                    im.column,
-                    started.elapsed()
+        let started = std::time::Instant::now();
+        if (im.index_type.eq_ignore_ascii_case("BMP")
+            || im.index_type.eq_ignore_ascii_case("SPARSE"))
+            && !self.can_recover_whole_index(im)?
+        {
+            return Ok(());
+        }
+        if is_secondary_kind(&im.index_type) {
+            let function = self.functional_from_meta(im);
+            if let Some(function) = &function {
+                self.register_functional_index(
+                    &im.table,
+                    &im.column,
+                    &function.base,
+                    &function.func,
+                    &function.returns,
                 );
             }
+            self.load_secondary_index(im, function.as_ref())?;
+        }
+        // A vector index's persisted HNSW graph, loaded so the search path
+        // can walk it (best-effort: a table without a mirror just brute
+        // forces).
+        if im.index_type.eq_ignore_ascii_case("HNSW") {
+            let segments = self.load_vector_indexes(&im.table, &im.name);
+            if !segments.is_empty() {
+                let tkey = self.table_key(&im.table);
+                self.tables
+                    .lock()
+                    .unwrap()
+                    .entry(tkey)
+                    .or_default()
+                    .vector
+                    .insert(im.id, segments.into_iter().map(Arc::new).collect());
+            }
+        }
+        // A BMP index maps its chunks and rebuilds its tail from the rows
+        // they do not cover, like a secondary index: without this the
+        // registry has no entry after a reopen, so the write hook
+        // (`update_sparse_indexes`) has nothing to feed and the next
+        // `DumpIndex` seals an empty tail - which is why the second run of
+        // a mutated table produced no second chunk.
+        if (im.index_type.eq_ignore_ascii_case("BMP")
+            || im.index_type.eq_ignore_ascii_case("SPARSE"))
+            && self
+                .table_schema(&im.table)?
+                .iter()
+                .any(|c| c == &im.column)
+        {
+            let width = self
+                .table_schema(&im.table)
+                .ok()
+                .and_then(|s| s.iter().position(|c| c == &im.column))
+                .and_then(|i| self.column_types(&im.table).ok()?.get(i).cloned())
+                .map(|ty| sparse_idx_width(&ty));
+            if let Some(width) = width {
+                let _ = self.sparse_index_by_id(&im.table, &im.column, im.id, width);
+            }
+        }
+        if im.index_type.eq_ignore_ascii_case("IVF") {
+            let segments = self.load_ivf_indexes(&im.table, &im.name);
+            let tkey = self.table_key(&im.table);
+            let mut tables = self.tables.lock().unwrap();
+            let entry = tables.entry(tkey).or_default();
+            entry.ivf_mem.entry(im.id).or_default();
+            if !segments.is_empty() {
+                entry
+                    .ivf
+                    .insert(im.id, segments.into_iter().map(Arc::new).collect());
+            }
+        }
+        if profile {
+            common::log_info!(
+                "rebuild index {} ({}) on {}: {:?}",
+                im.name,
+                im.index_type,
+                im.column,
+                started.elapsed()
+            );
         }
         Ok(())
     }

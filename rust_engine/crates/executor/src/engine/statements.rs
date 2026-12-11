@@ -964,12 +964,16 @@ impl Engine {
             mapped_segments += entry.segments.len();
         }
         mark("segment_map");
-        let engine = crate::scheduler::scheduler()
-            .spawn_blocking(move || {
-                engine.rebuild_indexes()?;
-                Ok::<_, Error>(engine)
-            })
-            .await?;
+        let mut engine = engine;
+        engine.invalidate_index_caches(None);
+        for index in engine.storage.catalog.list_indexes()? {
+            engine = crate::scheduler::scheduler()
+                .spawn_blocking(move || {
+                    engine.rebuild_index(&index)?;
+                    Ok::<_, Error>(engine)
+                })
+                .await?;
+        }
         mark("rebuild_indexes");
         // The one line a restart should have: what it took from the WAL, what it
         // put back, and how much of the catalog it had to map to do it.
