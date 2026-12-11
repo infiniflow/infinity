@@ -62,8 +62,8 @@ fn put_get_list_delete_roundtrip() {
     assert!(c.get_object("dir/hello.bin").unwrap().is_none());
 }
 
-#[test]
-fn tree_sync_and_restore() {
+#[tokio::test]
+async fn tree_sync_and_restore() {
     let Some(c) = client("it-tree") else {
         return;
     };
@@ -79,7 +79,7 @@ fn tree_sync_and_restore() {
     assert!(up >= 2, "uploaded {up}");
 
     let dst = tempfile::tempdir().unwrap();
-    let down = restore_tree(&c, dst.path(), &prefix).unwrap();
+    let down = restore_tree(&c, dst.path(), &prefix).await.unwrap();
     assert!(down >= 2, "restored {down}");
     assert_eq!(
         std::fs::read(dst.path().join("db_1/tbl_0/blk_0")).unwrap(),
@@ -94,11 +94,31 @@ fn tree_sync_and_restore() {
     assert_eq!(sync_tree(&c, src.path(), &prefix).unwrap(), 0);
 }
 
+#[tokio::test]
+async fn restore_tree_follows_listing_continuation_tokens() {
+    let Some(client) = client("it-tree") else {
+        return;
+    };
+    client.ensure_bucket().unwrap();
+    let prefix = format!("paginated-restore-{}", std::process::id());
+    for i in 0..=1000 {
+        client
+            .put_object(&format!("{prefix}/{i:04}"), i.to_string().as_bytes())
+            .unwrap();
+    }
+    let dst = tempfile::tempdir().unwrap();
+    assert_eq!(
+        restore_tree(&client, dst.path(), &prefix).await.unwrap(),
+        1001
+    );
+    assert_eq!(std::fs::read(dst.path().join("1000")).unwrap(), b"1000");
+}
+
 /// A file rewritten to the *same length* still has to be uploaded: RocksDB's
 /// `CURRENT` is always sixteen bytes, so a size-only comparison leaves the
 /// bucket pointing at a manifest that the sync has already deleted.
-#[test]
-fn same_size_edit_is_uploaded() {
+#[tokio::test]
+async fn same_size_edit_is_uploaded() {
     let Some(c) = client("it-tree") else {
         return;
     };
@@ -116,7 +136,7 @@ fn same_size_edit_is_uploaded() {
     );
 
     let dst = tempfile::tempdir().unwrap();
-    restore_tree(&c, dst.path(), &prefix).unwrap();
+    restore_tree(&c, dst.path(), &prefix).await.unwrap();
     assert_eq!(
         std::fs::read(dst.path().join("CURRENT")).unwrap(),
         b"MANIFEST-000014\n"

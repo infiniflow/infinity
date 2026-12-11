@@ -18985,7 +18985,7 @@ mod tests {
         );
         std::fs::remove_dir_all(dir.path().join("data")).unwrap();
         let manager = e.persistence.as_ref().expect("the manager is installed");
-        let restored = manager.restore_missing_files().unwrap();
+        let restored = manager.restore_missing_files().await.unwrap();
         assert_eq!(
             restored,
             data_before.len(),

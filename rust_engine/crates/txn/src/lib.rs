@@ -1586,6 +1586,13 @@ impl TxnManager {
                 applied += 1;
             }
         }
+        // Object-store restore can supply the durable blocks and catalog
+        // without a WAL. Resume above the timestamps stored in those blocks
+        // so the restored rows are visible and new commits cannot reuse them.
+        if let Some(&block_ts) = block_floors.values().max() {
+            self.current_ts.fetch_max(block_ts, Ordering::SeqCst);
+            self.prepare_commit_ts.fetch_max(block_ts, Ordering::SeqCst);
+        }
         Ok(applied)
     }
 

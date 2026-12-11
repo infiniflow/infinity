@@ -259,11 +259,8 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
         // alone opens an empty engine in which the block files have nothing to
         // belong to.
         for (dir, prefix) in [("data", "data"), ("catalog", "catalog")] {
-            let client = Arc::clone(client);
             let root = root.join(dir);
-            let result = executor::scheduler()
-                .spawn_blocking(move || storage::s3::restore_tree(&client, &root, prefix))
-                .await;
+            let result = storage::s3::restore_tree(client, &root, prefix).await;
             match result {
                 Ok(n) if n > 0 => println!("object store: restored {n} {prefix} file(s) from s3"),
                 Ok(_) => {}

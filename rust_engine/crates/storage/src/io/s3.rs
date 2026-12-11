@@ -446,18 +446,33 @@ impl S3Client {
     /// that kept its size still needs uploading.
     pub fn list_objects_detailed(&self, prefix: &str) -> Result<Vec<ObjectInfo>> {
         let mut out = Vec::new();
-        let mut token: Option<String> = None;
+        let mut token = None;
         loop {
-            let mut params: Vec<(&str, &str)> = vec![("list-type", "2"), ("prefix", prefix)];
-            let token_value;
-            if let Some(t) = &token {
-                token_value = t.clone();
-                params.push(("continuation-token", &token_value));
+            let (page, next) = self.list_objects_page(prefix, token.as_deref())?;
+            out.extend(page);
+            if next.is_none() {
+                return Ok(out);
             }
-            let resp = self.send("GET", "", &params, b"")?;
-            let body = Self::check(resp, "ListObjectsV2")?;
-            let text = String::from_utf8_lossy(&body);
-            for chunk in text.split("<Contents>").skip(1) {
+            token = next;
+        }
+    }
+
+    fn list_objects_page(
+        &self,
+        prefix: &str,
+        token: Option<&str>,
+    ) -> Result<(Vec<ObjectInfo>, Option<String>)> {
+        let mut params = vec![("list-type", "2"), ("prefix", prefix)];
+        if let Some(token) = token {
+            params.push(("continuation-token", token));
+        }
+        let resp = self.send("GET", "", &params, b"")?;
+        let body = Self::check(resp, "ListObjectsV2")?;
+        let text = String::from_utf8_lossy(&body);
+        let objects = text
+            .split("<Contents>")
+            .skip(1)
+            .filter_map(|chunk| {
                 let key = between(chunk, "<Key>", "</Key>").unwrap_or_default();
                 let size = between(chunk, "<Size>", "</Size>")
                     .and_then(|s| s.parse().ok())
@@ -472,16 +487,12 @@ impl S3Client {
                             .to_ascii_lowercase()
                     })
                     .filter(|e| !e.is_empty());
-                if !key.is_empty() {
-                    out.push(ObjectInfo { key, size, etag });
-                }
-            }
-            match between(&text, "<NextContinuationToken>", "</NextContinuationToken>") {
-                Some(t) if !t.is_empty() => token = Some(t),
-                _ => break,
-            }
-        }
-        Ok(out)
+                (!key.is_empty()).then_some(ObjectInfo { key, size, etag })
+            })
+            .collect();
+        let next = between(&text, "<NextContinuationToken>", "</NextContinuationToken>")
+            .filter(|token| !token.is_empty());
+        Ok((objects, next))
     }
 }
 
@@ -542,35 +553,61 @@ pub fn sync_tree(
 /// the directory layout. A local file is kept only when its bytes already
 /// match the object (size and ETag), so a half-written tree comes back
 /// consistent instead of keeping a same-sized file from an older checkpoint.
-pub fn restore_tree(
+#[expect(
+    clippy::disallowed_methods,
+    reason = "storage cannot depend on the executor scheduler and the S3 transport is synchronous"
+)]
+pub async fn restore_tree(
     client: &S3Client,
     local_root: &std::path::Path,
     key_prefix: &str,
 ) -> Result<usize> {
-    let objects = client.list_objects_detailed(&format!("{key_prefix}/"))?;
+    use std::sync::Arc;
+
+    let client = Arc::new(client.clone());
+    let prefix: Arc<str> = format!("{key_prefix}/").into();
+    let mut token: Option<String> = None;
     let mut restored = 0;
-    for ObjectInfo { key, size, etag } in objects {
-        let rel = key
-            .strip_prefix(&format!("{key_prefix}/"))
-            .unwrap_or(&key)
-            .to_string();
-        let path = local_root.join(&rel);
-        if std::fs::metadata(&path).map(|m| m.len() as usize).ok() == Some(size) {
-            let local = std::fs::read(&path).map_err(|e| Error::io(&path, e))?;
-            if etag.as_deref() == Some(md5_hex(&local).as_str()) {
-                continue;
-            }
+    loop {
+        let listing_client = Arc::clone(&client);
+        let listing_prefix = Arc::clone(&prefix);
+        let (objects, next) = tokio::task::spawn_blocking(move || {
+            listing_client.list_objects_page(&listing_prefix, token.as_deref())
+        })
+        .await
+        .map_err(|e| Error::Storage(format!("S3 listing task: {e}")))??;
+        for object in objects {
+            let path = local_root.join(object.key.strip_prefix(&*prefix).unwrap_or(&object.key));
+            let client = Arc::clone(&client);
+            let copied =
+                tokio::task::spawn_blocking(move || restore_object(&client, &path, object))
+                    .await
+                    .map_err(|e| Error::Storage(format!("S3 restore task: {e}")))??;
+            restored += usize::from(copied);
         }
-        let Some(body) = client.get_object(&key)? else {
-            continue;
-        };
-        if let Some(parent) = path.parent() {
-            crate::format::create_dir_all_synced(parent).map_err(|e| Error::io(parent, e))?;
+        if next.is_none() {
+            return Ok(restored);
         }
-        crate::format::write_synced_direct(&path, &body).map_err(|e| Error::io(&path, e))?;
-        restored += 1;
+        token = next;
     }
-    Ok(restored)
+}
+
+fn restore_object(client: &S3Client, path: &std::path::Path, object: ObjectInfo) -> Result<bool> {
+    let ObjectInfo { key, size, etag } = object;
+    if std::fs::metadata(path).map(|m| m.len() as usize).ok() == Some(size) {
+        let local = std::fs::read(path).map_err(|e| Error::io(path, e))?;
+        if etag.as_deref() == Some(md5_hex(&local).as_str()) {
+            return Ok(false);
+        }
+    }
+    let Some(body) = client.get_object(&key)? else {
+        return Ok(false);
+    };
+    if let Some(parent) = path.parent() {
+        crate::format::create_dir_all_synced(parent).map_err(|e| Error::io(parent, e))?;
+    }
+    crate::format::write_synced_direct(path, &body).map_err(|e| Error::io(path, e))?;
+    Ok(true)
 }
 
 fn collect_files(

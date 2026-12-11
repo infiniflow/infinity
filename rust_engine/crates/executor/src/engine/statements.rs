@@ -701,16 +701,15 @@ impl Engine {
                 let store = catalog.store().clone();
                 let pm = crate::scheduler::scheduler()
                     .spawn_blocking(move || {
-                        let pm = storage::persistence::PersistenceManager::with_catalog(
+                        storage::persistence::PersistenceManager::with_catalog(
                             store,
                             object_dir,
                             data_dir,
                             storage::persistence::DEFAULT_OBJECT_SIZE_LIMIT,
-                        )?;
-                        pm.restore_missing_files()?;
-                        Ok::<_, Error>(pm)
+                        )
                     })
                     .await?;
+                pm.restore_missing_files().await?;
                 Some(Arc::new(pm))
             }
             None => None,
