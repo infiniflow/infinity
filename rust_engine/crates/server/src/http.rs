@@ -1732,7 +1732,19 @@ fn count_of(results: Vec<QueryResult>) -> i64 {
 }
 
 /// Routes a request to `(status, body)`.
-pub async fn route(
+pub fn route<'a>(
+    engine: &'a Arc<Engine>,
+    peer: &'a PeerManager,
+    method: &'a str,
+    path: &'a str,
+    body: &'a str,
+) -> impl std::future::Future<Output = (u16, String)> + Send + 'a {
+    // The dispatcher includes every endpoint's statement future. Keep its
+    // state off caller stacks, including calls made directly by embedders.
+    Box::pin(route_inner(engine, peer, method, path, body))
+}
+
+async fn route_inner(
     engine: &Arc<Engine>,
     peer: &PeerManager,
     method: &str,
