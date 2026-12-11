@@ -398,6 +398,46 @@ async fn a_restored_table_keeps_its_rows() {
 }
 
 #[tokio::test]
+async fn restore_file_error_leaves_the_table_available_for_retry() {
+    let (_dir, e) = engine().await;
+    e.execute("CREATE TABLE broken (id INT);").await.unwrap();
+    e.execute("INSERT INTO broken VALUES (42);").await.unwrap();
+    let qualified = e.qualified_table("broken");
+    let table = e
+        .storage
+        .catalog
+        .get_table_by_name(&qualified)
+        .unwrap()
+        .unwrap();
+    e.execute("CREATE SNAPSHOT restore_retry ON TABLE broken;")
+        .await
+        .unwrap();
+    e.execute("DROP TABLE broken;").await.unwrap();
+
+    let block = storage::format::block_dir(e.database_id_of(&qualified), table.id, 0, 0);
+    let path = e
+        .snapshot_dir()
+        .join("restore_retry")
+        .join(block)
+        .join("0.col");
+    let data = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(e
+        .execute("RESTORE TABLE SNAPSHOT restore_retry;")
+        .await
+        .is_err());
+    assert!(!e.table_exists(&qualified));
+
+    std::fs::remove_dir(&path).unwrap();
+    std::fs::write(&path, data).unwrap();
+    e.execute("RESTORE TABLE SNAPSHOT restore_retry;")
+        .await
+        .unwrap();
+    assert_eq!(result(&e, "SELECT id FROM broken;").await, vec![vec!["42"]]);
+}
+
+#[tokio::test]
 async fn acknowledged_writes_are_visible_on_the_restored_table() {
     let (_dir, e) = engine().await;
     e.execute("CREATE TABLE t (id INT);").await.unwrap();
@@ -527,7 +567,7 @@ async fn a_failed_create_does_not_reserve_the_name() {
     {
         // What a failing copy / metadata write / commit leaves: the directory,
         // and nothing else.
-        let staged = e.prepare_snapshot_dir("snap_failed").unwrap();
+        let staged = e.prepare_snapshot_dir("snap_failed").await.unwrap();
         assert!(staged.exists(), "the reservation is the directory");
     }
     assert!(

@@ -30,6 +30,8 @@
 //! (`new_txn_impl.cpp:2358`), as it does here.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use ::common::{Error, Result, TxnTimeStamp};
 use catalog::value_format;
@@ -88,13 +90,13 @@ impl SnapshotBrief {
 /// the reservation and the snapshot in step.
 pub(crate) struct SnapshotDir {
     path: PathBuf,
-    keep: bool,
+    keep: AtomicBool,
 }
 
 impl SnapshotDir {
     /// Keeps the directory: the snapshot is complete and logged.
-    fn keep(mut self) {
-        self.keep = true;
+    fn keep(&self) {
+        self.keep.store(true, Ordering::Relaxed);
     }
 }
 
@@ -108,7 +110,7 @@ impl std::ops::Deref for SnapshotDir {
 
 impl Drop for SnapshotDir {
     fn drop(&mut self) {
-        if !self.keep {
+        if !self.keep.load(Ordering::Relaxed) {
             let _ = std::fs::remove_dir_all(&self.path);
         }
     }
@@ -245,11 +247,11 @@ impl Engine {
         // The snapshot's ts is fixed before anything is written, so the
         // metadata and the WAL command carry the same number.
         let snapshot_ts = self.begin_ts();
-        let dir = self.prepare_snapshot_dir(name)?;
+        let dir = self.prepare_snapshot_dir(name).await?;
         let json = self
             .write_table_snapshot(&dir, name, db_id, &meta, snapshot_ts)
             .await?;
-        self.write_snapshot_json(&dir, name, &json)?;
+        self.write_snapshot_json(&dir, name, &json).await?;
         self.log_snapshot(WalCmd::CreateTableSnapshot {
             db_name,
             table_name,
@@ -266,7 +268,7 @@ impl Engine {
     pub async fn create_database_snapshot(&self, name: &str, db: &str) -> Result<()> {
         let db_id = self.database_id(db);
         let snapshot_ts = self.begin_ts();
-        let dir = self.prepare_snapshot_dir(name)?;
+        let dir = self.prepare_snapshot_dir(name).await?;
         let mut table_snapshots = Vec::new();
         for meta in self.storage.catalog.list_tables()? {
             let (meta_db, _) = split_qualified(&meta.name);
@@ -292,7 +294,7 @@ impl Engine {
             ("table_snapshots".into(), Json::Arr(table_snapshots)),
             ("version".into(), Json::Int(1)),
         ]);
-        self.write_snapshot_json(&dir, name, &json)?;
+        self.write_snapshot_json(&dir, name, &json).await?;
         self.log_snapshot(WalCmd::CreateDbSnapshot {
             db_name: db.to_string(),
             snapshot_name: name.to_string(),
@@ -311,7 +313,7 @@ impl Engine {
         let snapshot_ts = self.begin_ts();
         // The whole snapshot has to be refused before anything is written when
         // the name is taken, so the directory is created first.
-        let dir = self.prepare_snapshot_dir(name)?;
+        let dir = self.prepare_snapshot_dir(name).await?;
         for db in &databases {
             let db_id = self.database_id(db);
             let mut table_snapshots = Vec::new();
@@ -347,7 +349,7 @@ impl Engine {
             ("snapshot_scope".into(), Json::Int(SCOPE_SYSTEM)),
             ("version".into(), Json::Int(1)),
         ]);
-        self.write_snapshot_json(&dir, name, &json)?;
+        self.write_snapshot_json(&dir, name, &json).await?;
         self.log_snapshot(WalCmd::CreateSystemSnapshot {
             snapshot_name: name.to_string(),
             max_commit_ts: snapshot_ts,
@@ -512,7 +514,7 @@ impl Engine {
     /// exactly as in the reference, so nothing else is written.
     async fn write_table_snapshot(
         &self,
-        dir: &Path,
+        dir: &Arc<SnapshotDir>,
         name: &str,
         db_id: u64,
         meta: &catalog::TableMeta,
@@ -522,10 +524,10 @@ impl Engine {
         // (`NewTxn::CheckpointforSnapshot`), so the table's blocks exist by the
         // time the files are copied: `segments` describes them and the copies
         // carry the rows.
-        let _ = self.write_blocks(&meta.name).await;
+        self.write_blocks(&meta.name).await?;
         let (db_name, _) = split_qualified(&meta.name);
         let json = self.table_snapshot_json(&db_name, db_id, meta, name, snapshot_ts)?;
-        self.copy_table_files(db_id, meta.id, dir)?;
+        self.copy_table_files(db_id, meta.id, dir).await?;
         Ok(json)
     }
 
@@ -816,7 +818,16 @@ impl Engine {
             &vec![None; columns.len()],
         )?;
         let db_id = self.database_id_of(&name);
-        let out = self.copy_files_back(table, db_id, meta.id, &column_id_map(table))?;
+        let out = match self
+            .copy_files_back(table, db_id, meta.id, &column_id_map(table))
+            .await
+        {
+            Ok(files) => files,
+            Err(error) => {
+                self.storage.catalog.drop_table_meta(&name, Some(&meta))?;
+                return Err(error);
+            }
+        };
         // The copied block files carry the rows, but the port reads a table
         // through its row journal, so decode them back into it. The reference
         // serves the restored table straight from the files it copied.
@@ -877,7 +888,7 @@ impl Engine {
     /// `SnapshotInfo::RestoreSnapshotFiles` (`snapshot_info_impl.cpp:498`):
     /// copies each file of the snapshot into the data directory, substituting
     /// the ids the restore handed out for the ones the snapshot recorded.
-    fn copy_files_back(
+    async fn copy_files_back(
         &self,
         snapshot: &Json,
         db_id: u64,
@@ -891,23 +902,19 @@ impl Engine {
         for file in snapshot_files(snapshot) {
             let src = root.join(&file);
 
-            if !src.exists() {
-                continue;
-            }
             let dst_relative = substitute_column_id(
                 &substitute_ids(&file, &db_id.to_string(), &table_id.to_string()),
                 columns,
             );
             let dst = data.join(&dst_relative);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent).map_err(|e| Error::io(parent, e))?;
+            // The reference tolerates a missing source, including absent
+            // index chunks reconstructed from the restored rows.
+            if crate::scheduler::scheduler()
+                .spawn_blocking(move || copy_synced_file(&src, &dst, true))
+                .await?
+            {
+                out.push(dst_relative);
             }
-            // A file the snapshot recorded but the copy could not read is
-            // skipped, exactly as the reference skips it.
-            if std::fs::copy(&src, &dst).is_err() {
-                continue;
-            }
-            out.push(dst_relative);
         }
         Ok(out)
     }
@@ -919,32 +926,63 @@ impl Engine {
     /// `<snapshot_dir>/<name>/`, created empty. The reference refuses a name
     /// that is already there before it does any work
     /// (`PrepareCommitCreateTableSnapshot`).
-    pub(crate) fn prepare_snapshot_dir(&self, name: &str) -> Result<SnapshotDir> {
+    pub(crate) async fn prepare_snapshot_dir(&self, name: &str) -> Result<Arc<SnapshotDir>> {
         let dir = self.snapshot_dir().join(name);
-        if dir.exists() {
-            return Err(Error::SnapshotAlreadyExists(format!(
-                "Snapshot: {name} already exists"
-            )));
-        }
-        std::fs::create_dir_all(&dir).map_err(|e| Error::io(&dir, e))?;
-        Ok(SnapshotDir {
-            path: dir,
-            keep: false,
-        })
+        let name = name.to_owned();
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                create_parent(&dir)?;
+                match std::fs::create_dir(&dir) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                        return Err(Error::SnapshotAlreadyExists(format!(
+                            "Snapshot: {name} already exists"
+                        )));
+                    }
+                    Err(e) => return Err(Error::io(&dir, e)),
+                }
+                let reservation = Arc::new(SnapshotDir {
+                    path: dir,
+                    keep: AtomicBool::new(false),
+                });
+                storage::format::sync_parent(&reservation.path)
+                    .map_err(|e| Error::io(&reservation.path, e))?;
+                Ok(reservation)
+            })
+            .await
     }
 
     /// Copies everything the table owns in the data directory
     /// (`db_{db}/tbl_{table}/…`) into the snapshot directory.
-    fn copy_table_files(&self, db_id: u64, table_id: u64, dir: &Path) -> Result<()> {
+    async fn copy_table_files(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        dir: &Arc<SnapshotDir>,
+    ) -> Result<()> {
         let src = self
             .blocks_root()
             .join(format!("db_{db_id}/tbl_{table_id}"));
-        copy_dir(&src, &dir.join(format!("db_{db_id}/tbl_{table_id}")))
+        let dst = dir.join(format!("db_{db_id}/tbl_{table_id}"));
+        copy_dir(src, dst, dir).await
     }
 
-    fn write_snapshot_json(&self, dir: &Path, name: &str, json: &Json) -> Result<()> {
+    async fn write_snapshot_json(
+        &self,
+        dir: &Arc<SnapshotDir>,
+        name: &str,
+        json: &Json,
+    ) -> Result<()> {
         let path = dir.join(format!("{name}.json"));
-        std::fs::write(&path, json.compact()).map_err(|e| Error::io(&path, e))
+        let reservation = Arc::clone(dir);
+        let metadata = json.compact();
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                let _reservation = reservation;
+                storage::format::write_synced_direct(&path, metadata.as_bytes())
+                    .map_err(|e| Error::io(&path, e))
+            })
+            .await
     }
 
     fn read_snapshot_json(&self, name: &str) -> Result<Json> {
@@ -1427,21 +1465,61 @@ fn json_table<'a>(json: &'a Json, name: &str) -> Result<&'a Json> {
     }
 }
 
-/// Recursively copies the directory `src` into `dst`.
-fn copy_dir(src: &Path, dst: &Path) -> Result<()> {
-    std::fs::create_dir_all(dst).map_err(|e| Error::io(dst, e))?;
-    let Ok(entries) = std::fs::read_dir(src) else {
-        return Ok(());
-    };
-    for entry in entries.flatten() {
-        let from = entry.path();
-        let to = dst.join(entry.file_name());
-        let Ok(meta) = entry.metadata() else { continue };
-        if meta.is_dir() {
-            copy_dir(&from, &to)?;
-        } else {
-            std::fs::copy(&from, &to).map_err(|e| Error::io(&to, e))?;
+/// Copies the table one file at a time, keeping its snapshot name reserved
+/// until any blocking leaf has finished, even if the request is cancelled.
+async fn copy_dir(src: PathBuf, dst: PathBuf, reservation: &Arc<SnapshotDir>) -> Result<()> {
+    let mut dirs = vec![(src, dst)];
+    while let Some((src, dst)) = dirs.pop() {
+        let output = dst.clone();
+        let keep_alive = Arc::clone(reservation);
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                let _keep_alive = keep_alive;
+                storage::format::create_dir_all_synced(&output).map_err(|e| Error::io(&output, e))
+            })
+            .await?;
+        let mut entries = match tokio::fs::read_dir(&src).await {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io(&src, e)),
+        };
+        while let Some(entry) = entries.next_entry().await.map_err(|e| Error::io(&src, e))? {
+            let from = entry.path();
+            let to = dst.join(entry.file_name());
+            let meta = entry.metadata().await.map_err(|e| Error::io(&from, e))?;
+            if meta.is_dir() {
+                dirs.push((from, to));
+            } else {
+                let keep_alive = Arc::clone(reservation);
+                crate::scheduler::scheduler()
+                    .spawn_blocking(move || {
+                        let _keep_alive = keep_alive;
+                        copy_synced_file(&from, &to, false)
+                    })
+                    .await?;
+            }
         }
+    }
+    Ok(())
+}
+
+fn copy_synced_file(src: &Path, dst: &Path, skip_missing: bool) -> Result<bool> {
+    let mut input = match std::fs::File::open(src) {
+        Ok(input) => input,
+        Err(e) if skip_missing && e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(Error::io(src, e)),
+    };
+    create_parent(dst)?;
+    storage::format::write_synced_stream(dst, &mut |out| {
+        std::io::copy(&mut input, out).map(|_| ())
+    })
+    .map_err(|e| Error::io(dst, e))?;
+    Ok(true)
+}
+
+fn create_parent(path: &Path) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        storage::format::create_dir_all_synced(parent).map_err(|e| Error::io(parent, e))?;
     }
     Ok(())
 }
