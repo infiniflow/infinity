@@ -15,6 +15,7 @@ tokio.workspace = true
 common.workspace = true
 executor.workspace = true
 expression.workspace = true
+getrandom = "0.4"
 parser.workspace = true
 thrift = "0.17"
 

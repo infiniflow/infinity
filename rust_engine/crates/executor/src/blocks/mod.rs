@@ -42,7 +42,8 @@ use expression::Expr;
 use parser::{CmpOp, Literal};
 use storage::definition::format::*;
 
-pub(crate) use crate::engine::{parse_value, Engine};
+pub(crate) use self::engine::BoundedPage;
+pub(crate) use crate::engine::Engine;
 pub(crate) use crate::{ColumnData, Value};
 pub(crate) use catalog::layout::IndexChunk;
 pub(crate) use catalog::layout::{

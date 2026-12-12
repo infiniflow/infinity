@@ -575,6 +575,14 @@ pub enum IvfSegment {
 }
 
 impl IvfSegment {
+    pub fn row_count(&self) -> usize {
+        match self {
+            Self::Plain(index) => index.parts.iter().map(|part| part.len()).sum(),
+            Self::Scalar(index) => index.parts.iter().map(|part| part.offsets.len()).sum(),
+            Self::Product(index) => index.parts.iter().map(|part| part.offsets.len()).sum(),
+        }
+    }
+
     /// Heap bytes this segment holds: its centroid tables, code words and
     /// per-part offsets - everything decoded out of the chunk, not the chunk
     /// itself.

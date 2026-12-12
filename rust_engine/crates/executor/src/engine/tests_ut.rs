@@ -7,6 +7,87 @@ mod tests {
     use storage::wal::index_def::IndexType;
     use tempfile::tempdir;
 
+    #[tokio::test]
+    async fn rejected_postgres_count_does_not_publish_a_partial_live_count() {
+        use crate::engine::pg_compat::materialization::{self, Materialization};
+
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/pg-compat");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("pg-count-budget-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let engine = Engine::open_async(directory.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE counted (id INT, note VARCHAR)")
+            .await
+            .unwrap();
+        let rows = ["(0, NULL)"; 40].join(", ");
+        engine
+            .execute(&format!("INSERT INTO counted VALUES {rows}; FLUSH DATA"))
+            .await
+            .unwrap();
+        engine
+            .execute(&format!(
+                "INSERT INTO counted VALUES (1, '{}')",
+                "x".repeat(4096)
+            ))
+            .await
+            .unwrap();
+        let key = engine.table_key("counted");
+        engine
+            .tables
+            .lock()
+            .unwrap()
+            .get_mut(&key)
+            .unwrap()
+            .live_rows = None;
+
+        let budget = Arc::new(std::sync::Mutex::new(Materialization::new(1)));
+        let result = materialization::scope(budget, async { engine.row_count("counted") }).await;
+        assert!(matches!(result, Err(Error::ResourceLimit(_))));
+        assert_eq!(engine.tables.lock().unwrap()[&key].live_rows, None);
+        let budget = Arc::new(std::sync::Mutex::new(Materialization::new(512)));
+        let result = materialization::scope(budget, async { engine.row_count("counted") }).await;
+        assert_eq!(result.unwrap(), 41);
+        assert_eq!(engine.row_count("counted").unwrap(), 41);
+    }
+
+    #[tokio::test]
+    async fn postgres_budget_bounds_reopening_a_bmp_chunk() {
+        use crate::engine::pg_compat::materialization::{self, Materialization};
+        use storage::bmp::{encode_bmp, IdxWidth};
+
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/pg-compat");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("bmp-cold-read-")
+            .tempdir_in(&scratch)
+            .unwrap();
+        let path = directory.path().join("chunk.bmp");
+        let width = IdxWidth::I32;
+        let image = encode_bmp(8, width, &[(2, vec![(1, 1.0)])], 4096);
+        tokio::fs::write(&path, image).await.unwrap();
+        let chunks = [(0, path, 2, 1)];
+        let mut index = SparseIndex::new(width, CatalogSparseStore::Sort, 8);
+
+        let memory = Arc::new(std::sync::Mutex::new(Materialization::new(4096)));
+        let rejected = materialization::scope(memory, async { index.load_sealed(&chunks) }).await;
+        assert!(matches!(rejected, Err(Error::ResourceLimit(_))));
+        assert_eq!(index.doc_count(), 0);
+
+        let memory = Arc::new(std::sync::Mutex::new(Materialization::new(1024 * 1024)));
+        let loaded = materialization::scope(memory, async { index.load_sealed(&chunks) })
+            .await
+            .unwrap();
+        assert!(loaded[&0].contains(&2));
+        assert_eq!(index.doc_count(), 1);
+    }
+
     /// A `NULL` slot and a vector column both reach the WAL as typed columns:
     /// the first through the null bitmap, the second as inline element bytes.
     #[test]
@@ -3686,7 +3767,7 @@ mod tests {
         assert_eq!(manifest.live_docs, 2);
         assert_eq!(manifest.total_len, 3);
         let mut reopened = TextIndex::new(d.to_string(), TextTokenizer::default());
-        reopened.load_sealed();
+        reopened.load_sealed().await;
         assert_eq!(reopened.total_docs(), 2);
         assert_eq!(reopened.corpus_len(), 3);
     }
@@ -3702,7 +3783,7 @@ mod tests {
         write_chunk(d, 0, 2, "alpha").await;
         write_chunk(d, 2, 2, "alpha").await;
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        index.load_sealed();
+        index.load_sealed().await;
         assert_eq!(index.total_docs(), 4);
         assert_eq!(index.term_df("alpha"), 4);
 
@@ -3727,7 +3808,7 @@ mod tests {
         // The marker carries the live statistics, so a reopen agrees.
         let reopened = {
             let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-            index.load_sealed();
+            index.load_sealed().await;
             index
         };
         assert_eq!(reopened.total_docs(), 3);
@@ -3751,11 +3832,11 @@ mod tests {
         let seg = storage::invertedindex::format::segment_chunk_dir(d, 0);
         std::fs::remove_file(format!("{seg}/ft_0000000000000000.len")).unwrap();
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        assert_eq!(index.load_sealed(), 0, "from the first row: rebuild");
+        assert_eq!(index.load_sealed().await, 0, "from the first row: rebuild");
         assert!(index.reader.segments.is_empty(), "nothing half-loaded");
         // The next open has nothing to retry.
         let mut again = TextIndex::new(d.to_string(), TextTokenizer::default());
-        assert_eq!(again.load_sealed(), 0);
+        assert_eq!(again.load_sealed().await, 0);
     }
 
     /// Two generations of one chunk (a seal retried over a base name, or a
@@ -3781,7 +3862,7 @@ mod tests {
         .write(&seg, base)
         .unwrap();
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        assert_eq!(index.load_sealed(), 0, "refused, then rebuilt");
+        assert_eq!(index.load_sealed().await, 0, "refused, then rebuilt");
         assert!(!std::path::Path::new(&format!("{d}/{base}.dic")).exists());
     }
 
@@ -3801,7 +3882,7 @@ mod tests {
         write_chunk(d, 2, 2, "a").await;
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
         assert_eq!(
-            index.load_sealed_scoped(&[]),
+            index.load_sealed_scoped(&[]).await.unwrap(),
             0,
             "an empty catalog lists no chunk: rebuild under the new ids"
         );
@@ -3838,7 +3919,7 @@ mod tests {
         assert!(reader.postings("a").unwrap_or_default().is_empty());
         // And the loader skips it rather than counting it as gap coverage.
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        assert_eq!(index.load_sealed(), 0);
+        assert_eq!(index.load_sealed().await, 0);
     }
 
     /// A chunk that skips rows inside itself (the reference's `InsertGap`, or a
@@ -3871,7 +3952,7 @@ mod tests {
         write_chunk(d, 7, 2, "a").await;
 
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        index.load_sealed();
+        index.load_sealed().await;
         assert_eq!(index.reader.segments.len(), 2);
         assert_eq!(index.reader.segments[0].docs, 7, "the span, holes included");
         assert_eq!(
@@ -3976,7 +4057,7 @@ mod tests {
         // 5000 rows: 39 full blocks of 128 postings plus a partial one.
         write_chunk(d, 0, 5000, "a").await;
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        assert_eq!(index.load_sealed(), 5000);
+        assert_eq!(index.load_sealed().await, 5000);
         let _ = crate::take_decode_stats();
         let mut stream = index.term_stream("a");
         assert_eq!(stream.doc(), Some(0));
@@ -4062,7 +4143,7 @@ mod tests {
         write_chunk(d, 0, 2, "a").await;
         write_chunk(d, 10, 2, "b").await;
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        index.load_sealed();
+        index.load_sealed().await;
         assert_eq!(index.reader.segments.len(), 2);
         assert_eq!(index.optimize_chunks().unwrap(), 0);
         assert_eq!(index.reader.segments.len(), 2, "both chunks stay");
@@ -4270,7 +4351,7 @@ mod tests {
         write_chunk(d, 0, 2, "a").await;
         write_chunk(d, 2, 2, "a").await;
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        index.load_sealed();
+        index.load_sealed().await;
         let plan = index
             .plan_merge(&Default::default())
             .unwrap()
@@ -4322,7 +4403,7 @@ mod tests {
         write_chunk(d, 12, 2, "a").await;
         write_chunk(d, 20, 2, "a").await;
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        index.load_sealed();
+        index.load_sealed().await;
         assert_eq!(index.reader.segments.len(), 5);
         assert_eq!(
             index.optimize_chunks().unwrap(),
@@ -4351,7 +4432,7 @@ mod tests {
         write_chunk(d, 2, 2, "a").await;
         write_chunk(d, 10, 2, "a").await;
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        index.load_sealed();
+        index.load_sealed().await;
         assert_eq!(index.reader.segments.len(), 3);
         assert_eq!(index.optimize_chunks().unwrap(), 1);
         assert_eq!(
@@ -4391,7 +4472,7 @@ mod tests {
         // Rows 4..10 have no chunk: it was overwritten by a narrower one.
         write_chunk(d, 10, 2, "a").await;
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        assert_eq!(index.load_sealed(), 12, "resume at the largest end");
+        assert_eq!(index.load_sealed().await, 12, "resume at the largest end");
         assert_eq!(index.reader.segments.len(), 3, "every chunk loads");
         assert_eq!(index.first_coverage_hole(), Some(4));
         assert_eq!(index.drop_chunks_from(4), 1, "the chunk after the hole");
@@ -4413,7 +4494,7 @@ mod tests {
         write_chunk(d, 0, 2, "a").await;
         write_chunk(d, 1, 2, "a").await;
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        index.load_sealed();
+        index.load_sealed().await;
         assert_eq!(index.reader.segments.len(), 2);
         assert!(index.optimize_chunks().is_err());
         assert_eq!(
@@ -4947,6 +5028,30 @@ mod tests {
         // accepts it too; `parallel_test` relies on that).
         e.execute("CREATE INDEX ok_odd ON em (v) USING EMVB WITH (pq_subspace_num = 8, pq_subspace_bits = 8);").await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn postgres_caps_query_triggered_emvb_training_before_caching_it() {
+        use crate::engine::pg_compat::materialization::{self, Materialization};
+
+        let mut index = MultiVectorIndex::new(Default::default(), 4, None, None, None);
+        index
+            .tail
+            .insert(1, vec![vec![1.0, 0.0, 0.0, 0.0]; emvb_build_threshold()]);
+        let limit = Arc::new(std::sync::Mutex::new(Materialization::new(4096)));
+        let result = materialization::scope(limit, async {
+            index.search(
+                &[vec![1.0, 0.0, 0.0, 0.0]],
+                1,
+                &common::RowBitmap::new(),
+                None,
+                &plaid_search_options(|_| None, 1),
+                None,
+            )
+        })
+        .await;
+        assert!(matches!(result, Err(Error::ResourceLimit(_))));
+        assert!(index.tail_emvb.lock().unwrap().is_none());
     }
 
     /// `Storage::txn_allocator_`: every append's row ids come from one thread
@@ -8693,11 +8798,11 @@ mod tests {
         let tombstones = t0.elapsed() / rounds;
         let t0 = Instant::now();
         for _ in 0..rounds {
-            let hits =
-                index
-                    .read()
-                    .unwrap()
-                    .search(&[vec![0.5; dim]], 10, &dead, None, &plaid_opts, None);
+            let hits = index
+                .read()
+                .unwrap()
+                .search(&[vec![0.5; dim]], 10, &dead, None, &plaid_opts, None)
+                .unwrap();
             std::hint::black_box(hits.len());
         }
         let pipeline = t0.elapsed() / rounds;
@@ -13487,7 +13592,7 @@ mod tests {
         .await
         .unwrap();
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        assert_eq!(index.load_sealed(), DOCS, "the chunk loads");
+        assert_eq!(index.load_sealed().await, DOCS, "the chunk loads");
 
         let children: Vec<TermStream<'_>> = ["a", "b", "c"]
             .iter()
@@ -13570,7 +13675,7 @@ mod tests {
         .await
         .unwrap();
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        assert_eq!(index.load_sealed(), DOCS, "the chunk loads");
+        assert_eq!(index.load_sealed().await, DOCS, "the chunk loads");
 
         let children: Vec<TermStream<'_>> = ["a", "b"]
             .iter()
@@ -13643,7 +13748,7 @@ mod tests {
             .unwrap();
         }
         let mut index = TextIndex::new(d.to_string(), TextTokenizer::default());
-        assert_eq!(index.load_sealed(), 2 * PER_CHUNK, "both chunks load");
+        assert_eq!(index.load_sealed().await, 2 * PER_CHUNK, "both chunks load");
 
         let children: Vec<TermStream<'_>> = ["a", "b"]
             .iter()
@@ -17813,12 +17918,12 @@ mod tests {
         e.execute("INSERT INTO rts VALUES (2);").await.unwrap();
 
         // Outside a statement the reader is at `u64::MAX`: both rows.
-        assert_eq!(e.block_visible_row_count("default_db.rts"), 2);
+        assert_eq!(e.block_visible_row_count("default_db.rts").unwrap(), 2);
         assert_eq!(e.fetch_rows("default_db.rts").await.unwrap().len(), 2);
 
         {
             let _pinned = ReadTsGuard::enter(pin);
-            assert_eq!(e.block_visible_row_count("default_db.rts"), 1);
+            assert_eq!(e.block_visible_row_count("default_db.rts").unwrap(), 1);
             let seen = e.fetch_rows("default_db.rts").await.unwrap();
             assert_eq!(seen.len(), 1, "the second insert committed after `pin`");
         }
@@ -17826,10 +17931,10 @@ mod tests {
         // A delete after the pin is invisible to the pinned reader.
         let deleted_pin = e.current_ts();
         e.execute("DELETE FROM rts WHERE id = 1;").await.unwrap();
-        assert_eq!(e.block_visible_row_count("default_db.rts"), 1);
+        assert_eq!(e.block_visible_row_count("default_db.rts").unwrap(), 1);
         {
             let _pinned = ReadTsGuard::enter(deleted_pin);
-            assert_eq!(e.block_visible_row_count("default_db.rts"), 2);
+            assert_eq!(e.block_visible_row_count("default_db.rts").unwrap(), 2);
             assert_eq!(e.fetch_rows("default_db.rts").await.unwrap().len(), 2);
         }
     }

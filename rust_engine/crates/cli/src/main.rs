@@ -316,8 +316,10 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
     // disables this front end.
     let pg_port = toml_value(&text, "postgres_port").unwrap_or_else(|| "5432".into());
     let pg_addr = std::env::var("INFINITY_PG_BIND").unwrap_or_else(|_| format!("{host}:{pg_port}"));
+    let pg_writes = toml_value(&text, "postgres_autocommit_writes").as_deref() == Some("true");
     match server::pg::PgServer::bind(&pg_addr, engine.clone()) {
         Ok(pg) => {
+            let pg = pg.with_autocommit_writes(pg_writes);
             let pg_addr = pg.local_addr()?;
             println!("postgres listening on {pg_addr}");
             common::log_info!("postgres listening on {pg_addr}");
@@ -904,14 +906,7 @@ async fn run(args: &[String]) -> common::Result<()> {
             println!("http listening on {}", http.local_addr()?);
             executor::scheduler().spawn_task(http.serve());
 
-            // PostgreSQL wire front end, ported from the C++ server's
-            // `src/network/pg_protocol_handler.cppm`. Same scope as upstream:
-            // startup handshake plus the simple query protocol, so `psql` can
-            // run SQL, but no extended query protocol, no SSL, no auth.
-            //
-            // Unlike upstream, a bind failure is not fatal: the Thrift and HTTP
-            // front ends stay usable when 5432 is already taken by a local
-            // PostgreSQL instance.
+            // A PostgreSQL bind failure leaves the Thrift and HTTP front ends usable.
             let pg_addr =
                 std::env::var("INFINITY_PG_BIND").unwrap_or_else(|_| "0.0.0.0:5432".into());
             match server::pg::PgServer::bind(&pg_addr, engine.clone()) {

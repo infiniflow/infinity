@@ -106,6 +106,112 @@ async fn recovery_replays_wal_after_reopen() {
 }
 
 #[tokio::test]
+async fn observed_commit_failures_distinguish_wal_admission_and_durable_readback() {
+    let output =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/pg-compat");
+    std::fs::create_dir_all(&output).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("wal-progress-")
+        .tempdir_in(output)
+        .unwrap();
+    let store = Arc::new(RocksMetaStore::open(dir.path().join("kv")).unwrap());
+    let wal = dir.path().join("wal.log");
+    {
+        let manager = TxnManager::open(&wal, store.clone()).await.unwrap();
+        let mut refused = manager.begin();
+        refused.put(b"refused".to_vec(), b"ignored".to_vec());
+        let turn = manager.reserve_commit_ts();
+        let (error, progress) = observe_wal(manager.commit_at_deferred_with(
+            refused,
+            turn.ts(),
+            async |_| Err(Error::Txn("injected failure before WAL append".into())),
+        ))
+        .await;
+        assert!(error.is_err());
+        assert_eq!(progress, WalProgress::BeforeAppend);
+        drop(turn);
+        assert_eq!(store.get(b"refused").unwrap(), None);
+
+        let mut written = manager.begin();
+        written.put(b"written".to_vec(), b"durable".to_vec());
+        let (error, progress) =
+            observe_wal(FAIL_AFTER_WAL_SYNC.scope((), manager.commit(written))).await;
+        assert!(error.is_err());
+        assert_eq!(progress, WalProgress::Appended);
+        assert_eq!(store.get(b"written").unwrap(), Some(b"durable".to_vec()));
+    }
+    let reopened = Arc::new(RocksMetaStore::open(dir.path().join("reopened")).unwrap());
+    let manager = TxnManager::open(wal, reopened.clone()).await.unwrap();
+    assert_eq!(manager.recover(0).await.unwrap(), 1);
+    assert_eq!(reopened.get(b"refused").unwrap(), None);
+    assert_eq!(reopened.get(b"written").unwrap(), Some(b"durable".to_vec()));
+}
+
+#[tokio::test]
+async fn cancellation_stops_at_commit_admission() {
+    let output =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/pg-compat");
+    std::fs::create_dir_all(&output).unwrap();
+    let dir = tempfile::Builder::new()
+        .prefix("wal-cancel-")
+        .tempdir_in(output)
+        .unwrap();
+    let store = Arc::new(RocksMetaStore::open(dir.path().join("kv")).unwrap());
+    let wal = dir.path().join("wal.log");
+    {
+        let manager = TxnManager::open(&wal, store.clone()).await.unwrap();
+        let cancel = CommitCancellation::default();
+        let mut waiting = manager.begin();
+        waiting.put(b"cancelled".to_vec(), b"absent".to_vec());
+        let earlier = manager.reserve_commit_ts();
+        let turn = manager.reserve_commit_ts();
+        let commit = observe_wal_with_cancellation(
+            manager.commit_at_deferred_with(waiting, turn.ts(), async |_| {
+                panic!("cancelled write reached WAL preparation")
+            }),
+            Some(cancel.clone()),
+        );
+        tokio::pin!(commit);
+        tokio::select! {
+            biased;
+            _ = &mut commit => panic!("write skipped the earlier commit turn"),
+            () = std::future::ready(()) => {}
+        }
+        assert!(cancel.cancel());
+        drop(earlier);
+        let (result, progress) = commit.await;
+        assert!(matches!(result, Err(Error::Cancelled)));
+        assert_eq!(progress, WalProgress::BeforeAppend);
+        drop(turn);
+
+        let mut admitted = manager.begin();
+        admitted.put(b"committed".to_vec(), b"visible".to_vec());
+        let turn = manager.reserve_commit_ts();
+        let cancel = CommitCancellation::default();
+        let (result, progress) = observe_wal_with_cancellation(
+            manager.commit_at_deferred_with(admitted, turn.ts(), async |_| {
+                assert!(!cancel.cancel());
+                Ok(())
+            }),
+            Some(cancel.clone()),
+        )
+        .await;
+        manager.finish_bottom(result.unwrap());
+        assert_eq!(progress, WalProgress::Appended);
+        assert_eq!(store.get(b"cancelled").unwrap(), None);
+        assert_eq!(store.get(b"committed").unwrap(), Some(b"visible".to_vec()));
+    }
+    let reopened = Arc::new(RocksMetaStore::open(dir.path().join("reopened")).unwrap());
+    let manager = TxnManager::open(wal, reopened.clone()).await.unwrap();
+    assert_eq!(manager.recover(0).await.unwrap(), 1);
+    assert_eq!(reopened.get(b"cancelled").unwrap(), None);
+    assert_eq!(
+        reopened.get(b"committed").unwrap(),
+        Some(b"visible".to_vec())
+    );
+}
+
+#[tokio::test]
 async fn concurrent_commits_are_serialized_and_durable() {
     use std::collections::BTreeSet;
     let dir = tempdir().unwrap();

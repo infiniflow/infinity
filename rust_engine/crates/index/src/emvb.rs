@@ -76,7 +76,32 @@ pub struct OpqRotation {
     matrix: Vec<f32>,
 }
 
+const MAX_OPQ_TRAIN_SAMPLE: usize = 2048;
+
 impl OpqRotation {
+    /// Heap for OPQ's sampled residuals, codebooks and SVD matrices.
+    pub fn training_workspace_bytes(
+        dims: usize,
+        subspaces: usize,
+        k: usize,
+        tokens: usize,
+    ) -> usize {
+        let samples = tokens.min(MAX_OPQ_TRAIN_SAMPLE);
+        let sample_row = dims
+            .saturating_mul(4 * size_of::<f32>())
+            .saturating_add(4 * size_of::<Vec<f32>>())
+            .saturating_add(subspaces);
+        let matrices = dims
+            .saturating_mul(dims)
+            .saturating_mul(6 * size_of::<f32>());
+        let codebook = k.saturating_mul(dims).saturating_mul(2 * size_of::<f32>());
+        samples
+            .saturating_mul(sample_row)
+            .saturating_add(matrices)
+            .saturating_add(codebook)
+            .saturating_add(k.saturating_mul(size_of::<usize>()))
+    }
+
     pub fn identity(dims: usize) -> Self {
         let mut matrix = vec![0.0f32; dims * dims];
         for i in 0..dims {
@@ -130,9 +155,8 @@ impl OpqRotation {
         // being learnt — the persistent codebook is retrained at full rate on
         // the rotated residuals afterwards — so the sample and the k-means
         // width are also capped to bound the build cost.
-        const MAX_TRAIN_SAMPLE: usize = 2048;
         const MAX_KMEANS_WORK: usize = 3_000_000;
-        let stride = residuals.len().div_ceil(MAX_TRAIN_SAMPLE).max(1);
+        let stride = residuals.len().div_ceil(MAX_OPQ_TRAIN_SAMPLE).max(1);
         let sample: Vec<&[f32]> = residuals.iter().step_by(stride).copied().collect();
         if sample.len() < 2 {
             return Self::identity(dims);
@@ -556,6 +580,30 @@ pub struct EmvbView<'a> {
 }
 
 impl EmvbView<'_> {
+    /// Workspace for centroid scores, token masks and residual lookup tables,
+    /// plus candidate and score vectors that can grow to the document count.
+    pub fn search_workspace_bytes(&self, tokens: usize) -> usize {
+        let centroids = self.n_centroids();
+        let tables = tokens
+            .saturating_mul(
+                centroids
+                    .saturating_add(self.subspace_num.saturating_mul(self.k))
+                    .saturating_add(self.dims),
+            )
+            .saturating_mul(4 * size_of::<f32>());
+        let masks = centroids
+            .saturating_mul(tokens.div_ceil(64))
+            .saturating_mul(size_of::<u64>())
+            .saturating_add(centroids.saturating_mul(4 * size_of::<Vec<u64>>()));
+        let token_headers = tokens
+            .saturating_mul(self.subspace_num.saturating_add(4))
+            .saturating_mul(2 * size_of::<Vec<f32>>());
+        tables
+            .saturating_add(masks)
+            .saturating_add(token_headers)
+            .saturating_add(self.doc_lens.len().saturating_mul(16 * size_of::<u32>()))
+    }
+
     fn n_centroids(&self) -> usize {
         if self.dims == 0 {
             0

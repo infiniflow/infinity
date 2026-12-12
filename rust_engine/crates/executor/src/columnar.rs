@@ -274,6 +274,20 @@ pub enum ColumnData {
 }
 
 impl ColumnData {
+    pub(crate) fn allocated_bytes(&self) -> usize {
+        let values = match self {
+            ColumnData::Empty { .. } => 0,
+            ColumnData::Int32 { values, .. } => values.capacity() * size_of::<i32>(),
+            ColumnData::Int64 { values, .. } => values.capacity() * size_of::<i64>(),
+            ColumnData::Float64 { values, .. } => values.capacity() * size_of::<f64>(),
+            ColumnData::Bool { values, .. } => values.capacity() * size_of::<bool>(),
+            ColumnData::Utf8 { text, .. } => {
+                text.data.capacity() + text.offsets.capacity() * size_of::<u32>()
+            }
+        };
+        values + self.valid().words.capacity() * size_of::<u64>()
+    }
+
     /// An empty buffer for a declared column type. Unknown and var-length types
     /// are text, which is how the wire carries them.
     pub fn new(declared: &str) -> Self {
@@ -1045,6 +1059,40 @@ impl Batch {
 
     pub fn width(&self) -> usize {
         self.data.len()
+    }
+
+    /// Heap capacity of the column buffers, bitmaps, and result column names.
+    pub fn allocated_bytes(&self) -> usize {
+        self.data.capacity() * size_of::<ColumnData>()
+            + self.columns.capacity() * size_of::<String>()
+            + self.columns.iter().map(String::capacity).sum::<usize>()
+            + self
+                .data
+                .iter()
+                .map(ColumnData::allocated_bytes)
+                .sum::<usize>()
+    }
+
+    pub(crate) fn row_workspace_bytes(&self) -> usize {
+        let text = self
+            .data
+            .iter()
+            .filter_map(|column| {
+                let ColumnData::Utf8 { text, .. } = column else {
+                    return None;
+                };
+                let mut last = 0;
+                text.ends()
+                    .iter()
+                    .map(|end| {
+                        let bytes = end - last;
+                        last = *end;
+                        bytes as usize
+                    })
+                    .max()
+            })
+            .sum::<usize>();
+        text + self.width() * size_of::<Value>()
     }
 
     /// Appends one row; the block grows a column when the row is wider.

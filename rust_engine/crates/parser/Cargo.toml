@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 common.workspace = true
+sqlparser = { version = "0.62.0", features = ["visitor"] }
 
 [lints]
 workspace = true

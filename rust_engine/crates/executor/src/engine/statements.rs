@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::engine::pg_compat::materialization;
 
 impl QueryResult {
     /// This result's rows as display text (what a `.slt` file or the CLI shows).
@@ -1469,6 +1470,27 @@ impl Engine {
         id
     }
 
+    /// Opens a session scoped to a live database, using the exact catalog name.
+    /// The built-in database is also available on directories without its record.
+    pub async fn open_session_on_database(
+        self: &Arc<Self>,
+        database: String,
+    ) -> Result<Option<i64>> {
+        if database != "default_db" {
+            let engine = Arc::clone(self);
+            let name = database.clone();
+            // The catalog uses a synchronous RocksDB lookup. Register the session
+            // after awaiting it so a cancelled startup cannot leave a registration.
+            let exists = crate::scheduler::scheduler()
+                .spawn_blocking(move || engine.storage.catalog.has_database_record(&name))
+                .await?;
+            if !exists {
+                return Ok(None);
+            }
+        }
+        Ok(Some(self.open_session(database)))
+    }
+
     /// Drops a session. `false` when the id was never registered (or already
     /// dropped), which the server reports as `SessionNotFound`.
     pub fn close_session(&self, id: i64) -> bool {
@@ -2791,27 +2813,7 @@ impl Engine {
     /// `DESCRIBE <table>`: the same four columns as the reference's
     /// `SHOW TABLE … COLUMNS` (`name`, `type`, `default`, `comment`), in
     /// definition order.
-    pub(crate) fn describe_table(&self, table: &str) -> Result<QueryResult> {
-        let meta = self
-            .storage
-            .catalog
-            .get_table_by_name(table)?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-        let rows: Vec<Vec<String>> = (0..meta.columns.len())
-            .map(|i| {
-                let ty = meta.types.get(i).cloned().unwrap_or_default();
-                vec![
-                    meta.columns[i].clone(),
-                    describe_type(&ty),
-                    render_column_default(meta.defaults.get(i).and_then(|d| d.as_ref()), &ty),
-                    meta.comments
-                        .get(i)
-                        .cloned()
-                        .flatten()
-                        .unwrap_or_else(|| "(empty)".to_string()),
-                ]
-            })
-            .collect();
+    pub(crate) async fn describe_table(&self, table: &str) -> Result<QueryResult> {
         Ok(QueryResult::values(
             vec![
                 "name".to_string(),
@@ -2819,7 +2821,7 @@ impl Engine {
                 "default".to_string(),
                 "comment".to_string(),
             ],
-            text_rows(rows),
+            self.table_column_display_rows(table).await?,
         ))
     }
 
@@ -2935,11 +2937,7 @@ impl Engine {
                     }
                     Literal::Str(s) => {
                         if keeps_text {
-                            if s.eq_ignore_ascii_case("null") {
-                                Value::Null
-                            } else {
-                                Value::Str(s.clone())
-                            }
+                            Value::Str(s.clone())
                         } else if ty.is_some_and(|t| !stored_text_is_display(t)) {
                             parse_value(&encode_cell_stored(lit, ty))
                         } else {
@@ -4408,7 +4406,10 @@ impl Engine {
     /// rows were read at, so a later query at the same timestamp can reuse
     /// them. The write paths clear the cache.
     pub(crate) fn cache_scan_rows(&self, table: &str, columns: &[String], rows: &[Vec<Value>]) {
-        if rows.is_empty() || !self.result_cache_active() {
+        if rows.is_empty()
+            || !self.result_cache_active()
+            || crate::engine::pg_compat::materialization::active()
+        {
             return;
         }
         // A scan of this shape is what the getter keys on.
@@ -4455,7 +4456,7 @@ impl Engine {
         }
         let deleted = self.tombstone_set_at(table, crate::read_ts())?;
         Ok(self
-            .pending_rows_of(table)
+            .pending_rows_for_query(table)?
             .into_iter()
             .filter(|(seq, _)| !deleted.contains(*seq as u64))
             .collect())
@@ -4642,12 +4643,14 @@ impl Engine {
         // (see `buffered_rows_values`). The visibility rules are the ones the
         // block reader applies to the same rows.
         if !self.wide_text_columns(table) {
-            if let Some(rows) = self.buffered_rows_values(table, wanted_cols) {
+            if let Some(rows) = self.buffered_rows_values(table, wanted_cols)? {
                 return Ok(Some(rows));
             }
         }
-        let Ok((_, rows)) = self.read_blocks_pruned_values(table, wanted, prune).await else {
-            return Ok(None);
+        let rows = match self.read_blocks_pruned_values(table, wanted, prune).await {
+            Ok((_, rows)) => rows,
+            Err(error @ Error::ResourceLimit(_)) => return Err(error),
+            Err(_) => return Ok(None),
         };
         // The snapshot and the scan both list the rows the mirror makes
         // visible (a tombstoned slot is in neither), so a different length
@@ -4679,7 +4682,7 @@ impl Engine {
         // holds that the blocks do not, minus the ones deleted since.
         let have: std::collections::HashSet<usize> = out.iter().map(|(seq, _)| *seq).collect();
         out.extend(
-            self.pending_rows_of(table)
+            self.pending_rows_for_query(table)?
                 .into_iter()
                 .filter(|(seq, _)| !hidden.contains(*seq as u64) && !have.contains(seq)),
         );
@@ -4732,7 +4735,7 @@ impl Engine {
         // cell to text and this function would parse it back to the `Value` the
         // buffer already holds.
         if !self.wide_text_columns(table) {
-            if let Some(rows) = self.buffered_rows_values(table, Some(&wanted)) {
+            if let Some(rows) = self.buffered_rows_values(table, Some(&wanted))? {
                 let deleted = self.tombstone_set(table)?;
                 let kept: Vec<Vec<Value>> = rows
                     .into_iter()
@@ -5878,16 +5881,19 @@ impl Engine {
         let (reserved, live_segments) = {
             let tables = self.tables.lock().unwrap();
             match tables.get(&tkey) {
-                Some(entry) => (
-                    entry.live_rows,
-                    Some(
-                        entry
-                            .segments
-                            .keys()
-                            .copied()
-                            .collect::<std::collections::HashSet<u32>>(),
-                    ),
-                ),
+                Some(entry) => {
+                    materialization::reserve_elements::<u64>(entry.segments.len())?;
+                    (
+                        entry.live_rows,
+                        Some(
+                            entry
+                                .segments
+                                .keys()
+                                .copied()
+                                .collect::<std::collections::HashSet<u32>>(),
+                        ),
+                    )
+                }
                 None => (None, None),
             }
         };
@@ -5937,6 +5943,7 @@ impl Engine {
         let catalog_chunks = self
             .fulltext_catalog_chunks_of(table, index_id)
             .unwrap_or_default();
+        materialization::check_active()?;
         // A chunk is readable only while its `ROW_ID` segment is, and the layout
         // - not the record set - is what says so: a compaction retires the source
         // segments' chunk records in a step of its own, after the merged postings
@@ -5992,16 +5999,17 @@ impl Engine {
         if let Some(idx) = cached {
             return Ok(idx);
         }
-        let mut index = TextIndex::new(dir, tokenizer.clone());
         // Map the chunks a previous process sealed instead of re-indexing the
         // rows they already cover: a reopened engine pays for the unsealed tail
         // only, not for the whole table.
-        let mut first = index.load_sealed_scoped(&catalog_chunks) as usize;
+        let chunk_count = catalog_chunks.len();
+        let mut index = TextIndex::new(dir, tokenizer.clone());
+        let mut first = index.load_sealed_scoped(&catalog_chunks).await? as usize;
         if ft_trace_enabled(&key) {
             common::log_info!(
                 "[FT] {key} build dir={build_dir} segs_loaded={} first={first} catalog_chunks={}",
                 index.reader.segments.len(),
-                catalog_chunks.len()
+                chunk_count
             );
         }
         // `load_sealed_scoped` hands back where the unsealed rows start, which is
@@ -6038,11 +6046,15 @@ impl Engine {
         // this loop still holds `index` by value.
         for (seq, cells) in self.fetch_rows_with_ids_projected_from(table, col, first)? {
             let text = match cells.get(col) {
-                Some(Value::Str(s)) => s.clone(),
-                Some(other) => other.to_slt_string(),
-                None => String::new(),
+                Some(Value::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+                Some(other) => std::borrow::Cow::Owned(other.to_slt_string()),
+                None => std::borrow::Cow::Borrowed(""),
             };
-            let doc = crate::engine::text_index::prepare_doc(seq as u64, &text, &index.tokenizer);
+            let doc = crate::engine::text_index::prepare_bounded_doc(
+                seq as u64,
+                &text,
+                &index.tokenizer,
+            )?;
             crate::engine::state::index_row_direct(&mut index, &doc);
             index.maybe_seal(self.memindex_capacity()).await;
         }
@@ -6505,6 +6517,10 @@ impl Engine {
                 if info.base_name.is_empty() {
                     continue;
                 }
+                materialization::reserve_elements::<CatalogChunk>(1)?;
+                materialization::reserve_elements::<u8>(
+                    dir.len().saturating_add(info.base_name.len()),
+                )?;
                 chunks.push(CatalogChunk {
                     dir: dir.clone(),
                     base_name: info.base_name,
@@ -7383,25 +7399,24 @@ impl Engine {
         // The live population, from the block layer's own set (blocks plus the
         // append buffer, tombstones removed) - not a full row read of the table,
         // which is exactly the cost this mask exists to avoid.
-        let mut live: Vec<usize> = self.live_row_ids(table).into_iter().collect();
+        let live_ids = self.live_row_ids(table);
+        materialization::reserve_elements::<usize>(live_ids.len())?;
+        let mut live: Vec<usize> = live_ids.into_iter().collect();
         live.sort_unstable();
-        let position: std::collections::HashMap<usize, u32> = live
-            .iter()
-            .enumerate()
-            .map(|(i, id)| (*id, i as u32))
-            .collect();
         // Drive the same query tree the plain scan's evaluator would, over a
         // provider whose postings are answered from the guard held above: the
         // provider's own lookup would `try_read` again and, on a miss, fall back
         // to per-row text this mask does not decode.
         let provider = LockedFulltext {
             guard: &guard,
-            position: &position,
+            live: &live,
         };
-        let ctx =
-            planner::index_scan::IndexEvalContext::new(live.len() as u32).with_fulltext(&provider);
-        let mask = evaluator.evaluate(&ctx)?;
-        Ok((0..live.len() as u32)
+        let row_count = u32::try_from(live.len())
+            .map_err(|_| Error::ResourceLimit("full-text filter has too many live rows".into()))?;
+        let ctx = planner::index_scan::IndexEvalContext::new(row_count).with_fulltext(&provider);
+        let mask = evaluator.evaluate_with_budget(&ctx, materialization::reserve)?;
+        materialization::reserve_elements::<u64>(mask.count_true() as usize)?;
+        Ok((0..row_count)
             .filter(|i| mask.is_true(*i))
             .map(|i| live[i as usize] as u64)
             .collect())
@@ -7584,6 +7599,7 @@ impl Engine {
             .position(|c| c == column)
             .ok_or_else(|| Error::NotFound(format!("column '{column}'")))?;
         let mut cursor = crate::blocks::BlockCursor::new(self, table)?;
+        materialization::reserve_elements::<(u64, f32)>(seqs.len())?;
         let mut out = Vec::with_capacity(seqs.len());
         cursor.tensor_scores(ci, dims, query, seqs, &mut out)?;
         Ok(out)
@@ -7739,6 +7755,9 @@ impl Engine {
             let tables = self.tables.lock().unwrap();
             match tables.get(&tkey).and_then(|e| e.live_rows) {
                 Some(n) => n,
+                None if materialization::active() => {
+                    return Err(Error::NotFound(format!("ready BMP reader for '{column}'")));
+                }
                 None => {
                     drop(tables);
                     self.row_count(table).unwrap_or(0)
@@ -7777,6 +7796,11 @@ impl Engine {
             if reusable {
                 return Ok(idx);
             }
+        }
+        if materialization::active() {
+            // A cold PG probe uses the bounded query-local scan below.
+            // Recovery and native index maintenance build the shared reader.
+            return Err(Error::NotFound(format!("ready BMP reader for '{column}'")));
         }
         let block_size = self
             .storage
@@ -7850,7 +7874,7 @@ impl Engine {
                 catalog_chunks.push((u64::from(segment), path, info.base_row_id, info.row_count));
             }
         }
-        let covered = index.load_sealed(&catalog_chunks);
+        let covered = index.load_sealed(&catalog_chunks)?;
         // Every row is sealed already: the gap this rebuild exists for is empty,
         // and the scan below would only rediscover that by decoding the whole
         // column again - which is what made a reopen of a fully dumped table
@@ -7876,7 +7900,6 @@ impl Engine {
         let holeless = slot_rows == live_rows;
         if holeless && live_rows > 0 && covered_rows >= live_rows {
             index.scanned_rows = reserved;
-            index.seal();
             let shared = Arc::new(std::sync::RwLock::new(index));
             self.tables
                 .lock()
@@ -7902,6 +7925,12 @@ impl Engine {
             {
                 continue;
             }
+            if materialization::active() {
+                let terms = text.split(',').count();
+                materialization::reserve_elements::<(usize, f64)>(terms)?;
+                materialization::reserve_elements::<(i32, f32)>(terms)?;
+                materialization::reserve_elements::<(u64, storage::bmp::SparseDoc)>(1)?;
+            }
             let entries: Vec<(i32, f32)> = parse_sparse_str(text)
                 .into_iter()
                 .map(|(i, x)| (i as i32, x as f32))
@@ -7911,7 +7940,7 @@ impl Engine {
         // A row with no postings still counts as covered: the check above asks
         // whether this index saw the table, not how many documents it holds.
         index.scanned_rows = scanned;
-        index.seal();
+        index.seal()?;
         let shared = Arc::new(std::sync::RwLock::new(index));
         self.tables
             .lock()
@@ -10025,6 +10054,8 @@ impl Engine {
                 })
                 .await?
             {
+                materialization::reserve_elements::<u64>(hits.len())?;
+                materialization::reserve_elements::<(usize, Vec<Value>)>(hits.len())?;
                 let wanted: Vec<u64> = hits.iter().map(|(seq, _)| *seq).collect();
                 let mut by_id: HashMap<usize, Vec<Value>> = self
                     .fetch_some_rows_with_ids(table, &wanted)?
@@ -10035,6 +10066,8 @@ impl Engine {
                     let Some(row) = by_id.remove(&(seq as usize)) else {
                         continue;
                     };
+                    materialization::reserve_row(&row)?;
+                    materialization::reserve_elements::<Value>(columns.len())?;
                     let mut row = Self::project_search_row(row, columns, &schema);
                     Self::layout_search_row(&mut row, columns, seq as usize, score, 0.0, true);
                     out.push(row);
@@ -10280,6 +10313,7 @@ impl Engine {
             } else {
                 min_should
             };
+            wand::BlockMaxWandIterator::reserve_workspace(&fields)?;
             let mut iterator = wand::BlockMaxWandIterator::new(
                 fields,
                 topn.max(1),
@@ -10310,7 +10344,8 @@ impl Engine {
             if naive_scan {
                 iterator = iterator.with_naive();
             }
-            let hits = iterator.run();
+            let hits = iterator.run_bounded()?;
+            materialization::reserve_elements::<(usize, f64)>(hits.len())?;
             let scored: Vec<(usize, f64)> = hits
                 .into_iter()
                 .map(|(seq, score)| (seq as usize, score))
@@ -10323,6 +10358,8 @@ impl Engine {
                 return Ok((Vec::new(), hidden.to_vec()));
             }
             {
+                materialization::reserve_elements::<u64>(scored.len())?;
+                materialization::reserve_elements::<(usize, Vec<Value>)>(scored.len())?;
                 let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq as u64).collect();
                 let mut by_id: HashMap<usize, Vec<Value>> = self
                     .fetch_some_rows_with_ids(table, &wanted)?
@@ -10370,6 +10407,8 @@ impl Engine {
                     let Some(row) = by_id.remove(&seq) else {
                         continue;
                     };
+                    materialization::reserve_row(&row)?;
+                    materialization::reserve_elements::<Value>(columns.len())?;
                     let mut row = Self::project_search_row(row, columns, &schema);
                     Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
                     out.push(row);
@@ -10513,6 +10552,7 @@ impl Engine {
                         && bhits > 0
                         && threshold.map(|t| bscore > t).unwrap_or(true)
                     {
+                        materialization::reserve_elements::<(usize, f64)>(1)?;
                         scored.push((doc as usize, bscore));
                     }
                 } else {
@@ -10579,6 +10619,9 @@ impl Engine {
                                         continue;
                                     };
                                     if cursor.doc() == Some(doc) {
+                                        materialization::reserve_elements::<u32>(
+                                            (cursor.tf() as usize).saturating_mul(2),
+                                        )?;
                                         phrase_positions[k].extend_from_slice(cursor.positions());
                                     }
                                 }
@@ -10653,6 +10696,7 @@ impl Engine {
                         && hits > 0
                         && threshold.map(|t| score > t as f32).unwrap_or(true)
                     {
+                        materialization::reserve_elements::<(usize, f64)>(1)?;
                         scored.push((doc as usize, f64::from(score)));
                     }
                 }
@@ -10672,6 +10716,8 @@ impl Engine {
                 .then(a.0.cmp(&b.0))
         });
         scored.truncate(topn);
+        materialization::reserve_elements::<u64>(scored.len())?;
+        materialization::reserve_elements::<(usize, Vec<Value>)>(scored.len())?;
         let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq as u64).collect();
         let mut by_id: HashMap<usize, Vec<Value>> = self
             .fetch_some_rows_with_ids(table, &wanted)?
@@ -10680,6 +10726,8 @@ impl Engine {
         let mut out = Vec::new();
         for (seq, score) in scored {
             let row = by_id.remove(&seq).unwrap_or_default();
+            materialization::reserve_row(&row)?;
+            materialization::reserve_elements::<Value>(columns.len())?;
             let mut row = Self::project_search_row(row, columns, &schema);
             Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
             out.push(row);
@@ -10755,7 +10803,7 @@ impl Engine {
             let index = self.cached_text_index_for(table, &name).await?;
             let guard = index.read().await;
             for (tag, weight) in per_tag {
-                tags.push((*weight, guard.doc_payloads(tag)));
+                tags.push((*weight, guard.doc_payloads(tag)?));
             }
         }
         Ok(super::text_query::RankFeatureScores::new(tags))
@@ -10884,7 +10932,7 @@ impl Engine {
         {
             if let Some(hits) = super::text_query::flat_or_hits(
                 &tree, &reader, msm, topn, &dead, allowed, threshold, bm25, delta_term, naive_scan,
-            ) {
+            )? {
                 return Ok(Some(hits));
             }
         }
@@ -10897,7 +10945,8 @@ impl Engine {
             threshold,
             minimum_should_match,
             Some(&rank_scores),
-        ) else {
+        )?
+        else {
             return Ok(None);
         };
         // `run_query_tree` already dropped the rows below `threshold`, before its
@@ -10953,8 +11002,6 @@ impl Engine {
             .map(|(_, v)| minimum_should_match(v.trim(), units_total))
             .unwrap_or(1);
         let topn = parse_topn_param(params).unwrap_or(10);
-        let defaults = self.table_defaults(table).unwrap_or_default();
-        let stored_types = self.column_types(table).unwrap_or_default();
         // The index decides which documents can hold one of the group's terms;
         // only those rows are read and tokenised. This syntax has no negation
         // (`parse_field_query` keeps a `-term` as a literal term), so the union
@@ -10973,25 +11020,17 @@ impl Engine {
                 }
                 let index = self.cached_text_index_for(table, field_name).await?;
                 let guard = index.read().await;
-                let merged = guard.merge(&toks);
-                for list in merged.postings.values() {
-                    candidates.extend(list.iter().map(|(doc, _)| *doc));
+                for term in &toks {
+                    super::text_query::add_term_candidates(&guard, term, &mut candidates)?;
                 }
             }
         }
         let mut scored: Vec<(usize, f64)> = Vec::new();
+        materialization::reserve_elements::<u64>(candidates.len())?;
         let candidate_ids: Vec<u64> = candidates.into_iter().collect();
         // One cursor over the blocks: a candidate the index still lists but the
         // table no longer shows (a tombstoned row) simply has no text.
-        for (seq, v) in self.row_texts(table, &candidate_ids)? {
-            let mut row = self.parse_stored_row(table, &defaults, &stored_types, &v)?;
-            while row.len() < defaults.len() {
-                let i = row.len();
-                row.push(match defaults.get(i).and_then(|d| d.as_deref()) {
-                    Some(d) => Value::from_literal(&default_literal(d)),
-                    None => Value::Null,
-                });
-            }
+        for (seq, row) in self.fetch_some_rows_with_ids(table, &candidate_ids)? {
             if let Some(p) = pred {
                 if !p.eval_predicate(&row) {
                     continue;
@@ -10999,17 +11038,20 @@ impl Engine {
             }
             #[cfg(test)]
             MATCH_ROWS_TOKENIZED.with(|n| n.set(n.get() + 1));
+            materialization::reserve_elements::<std::collections::HashSet<String>>(fields.len())?;
             let tokens: Vec<std::collections::HashSet<String>> = fields
                 .iter()
                 .map(|(_, ci, d)| {
                     let text = match row.get(*ci) {
-                        Some(Value::Str(s)) => s.clone(),
-                        Some(o) => o.to_slt_string(),
-                        None => String::new(),
+                        Some(Value::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+                        Some(o) => std::borrow::Cow::Owned(o.to_slt_string()),
+                        None => std::borrow::Cow::Borrowed(""),
                     };
-                    tokenize_index_text(&text, d).into_iter().collect()
+                    let positions = tokenize_field_positions(&text, d)?;
+                    materialization::reserve_elements::<String>(positions.len())?;
+                    Ok(positions.into_iter().map(|(term, _)| term).collect())
                 })
-                .collect();
+                .collect::<Result<_>>()?;
             let mut score = 0.0f64;
             // `units_matched` drives `minimum_should_match`: a phrase clause
             // counts only when every token it expands to is present.
@@ -11049,6 +11091,7 @@ impl Engine {
                 score += boost * gscore;
             }
             if units_matched >= min_should && units_matched > 0 {
+                materialization::reserve_elements::<(usize, f64)>(1)?;
                 scored.push((seq, score));
             }
         }
@@ -11058,16 +11101,36 @@ impl Engine {
                 .then(a.0.cmp(&b.0))
         });
         scored.truncate(topn);
-        let mut by_id: HashMap<usize, Vec<Value>> =
-            self.fetch_rows_with_ids(table).await?.into_iter().collect();
+        Ok((
+            self.field_search_hits(table, scored, columns, &schema)?,
+            hidden.to_vec(),
+        ))
+    }
+
+    fn field_search_hits(
+        &self,
+        table: &str,
+        scored: Vec<(usize, f64)>,
+        columns: &[String],
+        schema: &[String],
+    ) -> Result<Vec<Vec<Value>>> {
+        materialization::reserve_elements::<u64>(scored.len())?;
+        materialization::reserve_elements::<(usize, Vec<Value>)>(scored.len())?;
+        let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq as u64).collect();
+        let mut by_id: HashMap<usize, Vec<Value>> = self
+            .fetch_some_rows_with_ids(table, &wanted)?
+            .into_iter()
+            .collect();
         let mut out = Vec::new();
         for (seq, score) in scored {
             let row = by_id.remove(&seq).unwrap_or_default();
-            let mut row = Self::project_search_row(row, columns, &schema);
+            materialization::reserve_row(&row)?;
+            materialization::reserve_elements::<Value>(columns.len())?;
+            let mut row = Self::project_search_row(row, columns, schema);
             Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
             out.push(row);
         }
-        Ok((out, hidden.to_vec()))
+        Ok(out)
     }
 
     /// BM25 path for a column-less field-qualified query. The query string is
@@ -11133,7 +11196,6 @@ impl Engine {
                 })
             })
             .collect();
-        let defaults = self.table_defaults(table).unwrap_or_default();
         // Corpus statistics come from the inverted index and the index also
         // says which documents can possibly match, so only those are tokenised.
         // A tree that negates (`NOT doc:x` selects documents without a term)
@@ -11154,78 +11216,28 @@ impl Engine {
                 .unwrap_or_default();
             let index = self.cached_text_index_for(table, &field.name).await?;
             let guard = index.read().await;
-            let merged = guard.merge(&terms);
-            n_docs = n_docs.max(merged.n_docs);
-            field.avg_len = if merged.n_docs == 0 {
+            let docs = guard.total_docs();
+            n_docs = n_docs.max(docs);
+            field.avg_len = if docs == 0 {
                 1.0
             } else {
-                let avg = merged.total_len as f64 / merged.n_docs as f64;
+                let avg = guard.corpus_len() as f64 / docs as f64;
                 if avg <= 0.0 {
                     1.0
                 } else {
                     avg
                 }
             };
-            for term in &terms {
-                field.df.insert(
-                    term.clone(),
-                    merged.postings.get(term).map(Vec::len).unwrap_or(0),
-                );
-            }
             if leaves.is_some() {
                 let set = candidates.get_or_insert_with(Default::default);
-                for list in merged.postings.values() {
-                    set.extend(list.iter().map(|(doc, _)| *doc));
+                for term in terms {
+                    let frequency = super::text_query::add_term_candidates(&guard, &term, set)?;
+                    materialization::reserve_elements::<(String, usize)>(1)?;
+                    field.df.insert(term, frequency);
                 }
             }
         }
         let n_docs = n_docs.max(1);
-        // `(seq, live, passes the filter, per-field (term, position) pairs)`.
-        // Deleted rows still reach the index (its statistics count them), but
-        // they never rank.
-        #[allow(clippy::type_complexity)]
-        let mut docs: Vec<(usize, bool, bool, Vec<Vec<(String, u32)>>)> = Vec::new();
-        // The corpus statistics count every row the segments ever held, so the
-        // scan reads the blocks tombstoned slots included and marks which of
-        // them are still live.
-        let wanted: Option<std::collections::HashSet<u64>> =
-            candidates.as_ref().map(|ids| ids.iter().copied().collect());
-        let dead = self.tombstone_set(table)?;
-        let scan: Vec<(usize, Vec<Value>)> = self
-            .fetch_rows_including_deleted(table)?
-            .into_iter()
-            .filter(|(seq, _)| {
-                wanted
-                    .as_ref()
-                    .map(|set| set.contains(&(*seq as u64)))
-                    .unwrap_or(true)
-            })
-            .collect();
-        for (seq, mut row) in scan {
-            while row.len() < defaults.len() {
-                let i = row.len();
-                row.push(match defaults.get(i).and_then(|d| d.as_deref()) {
-                    Some(d) => Value::from_literal(&default_literal(d)),
-                    None => Value::Null,
-                });
-            }
-            let live = !dead.contains(seq as u64);
-            let passes = pred.map(|p| p.eval_predicate(&row)).unwrap_or(true);
-            #[cfg(test)]
-            MATCH_ROWS_TOKENIZED.with(|n| n.set(n.get() + 1));
-            let tokens: Vec<Vec<(String, u32)>> = fields
-                .iter()
-                .map(|field| {
-                    let text = match row.get(field.ci) {
-                        Some(Value::Str(s)) => s.clone(),
-                        Some(other) => other.to_slt_string(),
-                        None => String::new(),
-                    };
-                    tokenize_index_positions(&text, &field.tokenizer)
-                })
-                .collect();
-            docs.push((seq, live, passes, tokens));
-        }
         let bm25_param = |name: &str| -> f64 {
             params
                 .split(';')
@@ -11257,15 +11269,40 @@ impl Engine {
             .map(|(_, v)| minimum_should_match(v.trim(), total_terms))
             .unwrap_or(0);
         let topn = parse_topn_param(params).unwrap_or(10);
+        // Corpus statistics above still include tombstoned postings. Only
+        // live rows need decoding and scoring. Keep one row's token positions
+        // at a time, including when negation requires an unrestricted scan.
+        let scan = match candidates {
+            Some(ids) => {
+                materialization::reserve_elements::<u64>(ids.len())?;
+                let ids: Vec<u64> = ids.into_iter().collect();
+                self.fetch_some_rows_with_ids(table, &ids)?
+            }
+            None => self.fetch_rows_with_ids(table).await?,
+        };
         let mut scored: Vec<(usize, f64)> = Vec::new();
-        for (seq, live, passes, tokens) in &docs {
-            if !live || !passes {
+        for (seq, row) in scan {
+            if pred.is_some_and(|p| !p.eval_predicate(&row)) {
                 continue;
             }
+            #[cfg(test)]
+            MATCH_ROWS_TOKENIZED.with(|n| n.set(n.get() + 1));
+            materialization::reserve_elements::<Vec<(String, u32)>>(fields.len())?;
+            let tokens: Vec<_> = fields
+                .iter()
+                .map(|field| {
+                    let text = match row.get(field.ci) {
+                        Some(Value::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+                        Some(other) => std::borrow::Cow::Owned(other.to_slt_string()),
+                        None => std::borrow::Cow::Borrowed(""),
+                    };
+                    tokenize_field_positions(&text, &field.tokenizer)
+                })
+                .collect::<Result<_>>()?;
             let Some((score, units)) = eval_field_query_node(
                 &tree,
                 &fields,
-                tokens,
+                &tokens,
                 n_docs,
                 delta_term,
                 delta_phrase,
@@ -11274,7 +11311,8 @@ impl Engine {
                 continue;
             };
             if units >= min_should && threshold.map(|t| score > t).unwrap_or(true) {
-                scored.push((*seq, score));
+                materialization::reserve_elements::<(usize, f64)>(1)?;
+                scored.push((seq, score));
             }
         }
         scored.sort_by(|a, b| {
@@ -11283,19 +11321,10 @@ impl Engine {
                 .then(a.0.cmp(&b.0))
         });
         scored.truncate(topn);
-        let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq as u64).collect();
-        let mut by_id: HashMap<usize, Vec<Value>> = self
-            .fetch_some_rows_with_ids(table, &wanted)?
-            .into_iter()
-            .collect();
-        let mut out = Vec::new();
-        for (seq, score) in scored {
-            let row = by_id.remove(&seq).unwrap_or_default();
-            let mut row = Self::project_search_row(row, columns, &schema);
-            Self::layout_search_row(&mut row, columns, seq, score, 0.0, true);
-            out.push(row);
-        }
-        Ok((out, hidden.to_vec()))
+        Ok((
+            self.field_search_hits(table, scored, columns, &schema)?,
+            hidden.to_vec(),
+        ))
     }
 
     /// Rejects `SUM`/`AVG` over a non-numeric column.
@@ -11533,6 +11562,7 @@ impl Engine {
                 .map(|(_, v)| v.trim().to_string())
         };
         let num_children = s.matches.len();
+        materialization::reserve_elements::<(Vec<Vec<Value>>, bool)>(num_children)?;
         // `match_tensor` reranks by a tensor column that the projection need not
         // name: the sub-searches have to carry it, so their rows are read in
         // `columns` plus that column and cut back afterwards.
@@ -11591,8 +11621,8 @@ impl Engine {
         }
         let mut docs: Vec<Doc> = Vec::new();
         let mut index: HashMap<i64, usize> = HashMap::new();
-        for (ci, rows) in children.iter().enumerate() {
-            for (rank, row) in rows.iter().enumerate() {
+        for (ci, rows) in children.into_iter().enumerate() {
+            for (rank, row) in rows.into_iter().enumerate() {
                 let id = match row.last() {
                     Some(Value::Int(i)) => *i,
                     _ => continue,
@@ -11602,14 +11632,23 @@ impl Engine {
                     Some(Value::Int(i)) => *i as f64,
                     _ => 0.0,
                 };
-                let di = *index.entry(id).or_insert_with(|| {
-                    docs.push(Doc {
-                        scores: vec![0.0; num_children],
-                        mask: vec![false; num_children],
-                        row: row.clone(),
-                    });
-                    docs.len() - 1
-                });
+                let di = match index.get(&id) {
+                    Some(&existing) => existing,
+                    None => {
+                        materialization::reserve_elements::<(i64, usize, Doc)>(1)?;
+                        materialization::reserve_elements::<(f64, bool)>(num_children)?;
+                        // The result takes ownership of the first child's row.
+                        // Later children contribute scores without copying it.
+                        let slot = docs.len();
+                        docs.push(Doc {
+                            scores: vec![0.0; num_children],
+                            mask: vec![false; num_children],
+                            row,
+                        });
+                        index.insert(id, slot);
+                        slot
+                    }
+                };
                 docs[di].mask[ci] = true;
                 docs[di].scores[ci] = if method == "rrf" {
                     (rank + 1) as f64
@@ -11623,58 +11662,6 @@ impl Engine {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|n| *n >= 1)
             .unwrap_or(100);
-        // `FUSION('match_tensor', …)` re-ranks the candidates its children
-        // produced by the MaxSim of a tensor column against a query tensor
-        // (`physical_fusion_impl.cpp`): the fusion score replaces the child
-        // scores rather than combining them.
-        if method == "match_tensor"
-            && opt("match_method")
-                .map(|m| m.eq_ignore_ascii_case("maxsim"))
-                .unwrap_or(true)
-        {
-            let schema = self.table_schema(table)?;
-            let types = self.column_types(table)?;
-            let col_name = opt("column_name").unwrap_or_default();
-            let col_idx = schema.iter().position(|c| c == &col_name);
-            let q: Vec<Vec<f64>> = opt("search_tensor")
-                .map(|s| parse_tensor_leaves(&s))
-                .unwrap_or_default();
-            let col_elem = col_idx
-                .and_then(|i| types.get(i))
-                .map(|t| tensor_elem_type(t))
-                .unwrap_or(ElemType::Float32);
-            let qry_elem = opt("tensor_data_type")
-                .map(|s| elem_type_of(&s))
-                .unwrap_or(ElemType::Float32);
-            for doc in &mut docs {
-                let score = match col_idx.and_then(|i| doc.row.get(i)) {
-                    Some(Value::Str(v)) => tensor_score(
-                        &q,
-                        v,
-                        col_elem,
-                        qry_elem,
-                        col_idx
-                            .and_then(|i| types.get(i))
-                            .map(|t| t.to_ascii_uppercase().starts_with("TENSORARRAY"))
-                            .unwrap_or(false),
-                    ),
-                    _ => 0.0,
-                };
-                set_score(&mut doc.row, score);
-            }
-            let mut docs = docs;
-            docs.sort_by(|a, b| {
-                row_score(&b.row)
-                    .partial_cmp(&row_score(&a.row))
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            });
-            docs.truncate(topn);
-            let rows: Vec<Vec<Value>> = docs
-                .into_iter()
-                .map(|doc| Self::reshape_fusion_row(doc.row, columns, &child_columns))
-                .collect();
-            return Ok((rows, hidden));
-        }
         if method == "rrf" {
             let rank_constant: f64 = opt("rank_constant")
                 .and_then(|v| v.parse::<f64>().ok())
@@ -11691,7 +11678,14 @@ impl Engine {
             }
         } else {
             // `weights` (default 1.0 each) and `normalize` (default `minmax`).
-            let mut weights: Vec<f64> = opt("weights")
+            let supplied = opt("weights");
+            let weight_count = supplied.as_ref().map_or(0, |w| w.split(',').count());
+            materialization::reserve_elements::<f64>(
+                weight_count
+                    .max(num_children)
+                    .saturating_add(num_children.saturating_mul(3)),
+            )?;
+            let mut weights: Vec<f64> = supplied
                 .map(|w| {
                     w.split(',')
                         .filter_map(|x| x.trim().parse::<f64>().ok())
@@ -11774,10 +11768,11 @@ impl Engine {
         docs.truncate(topn);
         // The children's rows are in `child_columns` order; the result has the
         // shape the scan declared.
-        let rows: Vec<Vec<Value>> = docs
+        materialization::reserve_elements::<Vec<Value>>(docs.len())?;
+        let rows = docs
             .into_iter()
-            .map(|doc| Self::reshape_fusion_row(doc.row, columns, &child_columns))
-            .collect();
+            .map(|doc| Self::reshape_fusion_row(&doc.row, columns, &child_columns))
+            .collect::<Result<Vec<_>>>()?;
         Ok((rows, hidden))
     }
 
@@ -11788,10 +11783,10 @@ impl Engine {
     /// then the hidden ones, and both lists name their table columns in the
     /// same order.
     fn reshape_fusion_row(
-        row: Vec<Value>,
+        row: &[Value],
         columns: &[String],
         child_columns: &[String],
-    ) -> Vec<Value> {
+    ) -> Result<Vec<Value>> {
         let child_table: Vec<&String> = child_columns
             .iter()
             .filter(|c| !crate::is_search_hidden(c))
@@ -11800,9 +11795,8 @@ impl Engine {
             .iter()
             .filter(|c| crate::is_search_hidden(c))
             .collect();
-        let mut out: Vec<Value> = Vec::with_capacity(columns.len());
-        for column in columns {
-            let value = if crate::is_search_hidden(column) {
+        let projected = columns.iter().map(|column| {
+            if crate::is_search_hidden(column) {
                 child_hidden
                     .iter()
                     .position(|c| *c == column)
@@ -11812,10 +11806,13 @@ impl Engine {
                     .iter()
                     .position(|c| *c == column)
                     .and_then(|i| row.get(i))
-            };
-            out.push(value.cloned().unwrap_or(Value::Null));
-        }
-        out
+            }
+        });
+        materialization::reserve_values(projected.clone().flatten())?;
+        materialization::reserve_elements::<Value>(columns.len())?;
+        Ok(projected
+            .map(|value| value.cloned().unwrap_or(Value::Null))
+            .collect())
     }
 
     /// `FUSION('match_tensor', …)`: reranks the **union** of the sub-search rows
@@ -11846,7 +11843,44 @@ impl Engine {
             .ok_or_else(|| Error::Invalid(format!("no column '{column}' for match_tensor")))?;
         // Mirror the `MATCH TENSOR` query path: reshape by the declared
         // dimension before parsing into per-tensor leaves.
-        let qtext = match type_dim(&types[col_idx]) {
+        let dims = type_dim(&types[col_idx]);
+        if materialization::active() {
+            let text = search_tensor.trim();
+            let values = text
+                .split([',', '[', ']', ' ', '\t', '\n'])
+                .filter(|part| !part.is_empty())
+                .count();
+            materialization::reserve_elements::<(f64, Vec<f64>)>(values)?;
+            if dims.is_some_and(|dim| dim > 0) && text.starts_with('[') && !text.starts_with("[[") {
+                // Reshaping flat input renders each f64 in decimal. Measure
+                // the rendered size before building the strings so short
+                // scientific notation also accounts for its expanded form.
+                struct TextLength(usize);
+                impl std::fmt::Write for TextLength {
+                    fn write_str(&mut self, part: &str) -> std::fmt::Result {
+                        self.0 = self.0.saturating_add(part.len());
+                        Ok(())
+                    }
+                }
+                use std::fmt::Write;
+                let mut rendered = TextLength(2);
+                for value in text[1..]
+                    .trim_end_matches(']')
+                    .split(',')
+                    .filter_map(|value| value.trim().parse::<f64>().ok())
+                {
+                    // Include a separator and the brackets for a one-value
+                    // group. The integer formatting branch of fmt_num is no
+                    // wider than this Display form.
+                    write!(rendered, "[{value}],").expect("counting a string cannot fail");
+                }
+                materialization::reserve(rendered.0.saturating_mul(4))?;
+                materialization::reserve_elements::<(String, String, f64)>(values)?;
+            } else {
+                materialization::reserve_elements::<u8>(text.len())?;
+            }
+        }
+        let qtext = match dims {
             Some(d) => reshape_tensor(&search_tensor, d),
             None => search_tensor.clone(),
         };
@@ -11856,18 +11890,6 @@ impl Engine {
 
         // Deduplicate the union by row id, keeping the first occurrence's row.
         let mut seen: std::collections::HashSet<i64> = Default::default();
-        let mut candidates: Vec<(i64, Vec<Value>)> = Vec::new();
-        for child in children {
-            for row in child {
-                let id = match row.last() {
-                    Some(Value::Int(i)) => *i,
-                    _ => continue,
-                };
-                if seen.insert(id) {
-                    candidates.push((id, row));
-                }
-            }
-        }
         // The children's rows are laid out as the scan's pruned column list, not
         // the table's: the tensor column is wherever that list puts it (and it
         // may be absent - then this rerank has nothing to score).
@@ -11884,22 +11906,45 @@ impl Engine {
             .position(|c| **c == column)
             .unwrap_or(col_idx);
         let mut scored: Vec<(i64, f64, Vec<Value>)> = Vec::new();
-        for (id, row) in candidates {
+        let tensor_array = types[col_idx]
+            .to_ascii_uppercase()
+            .starts_with("TENSORARRAY");
+        let bounded = materialization::active();
+        let query_values = if bounded {
+            q.iter().map(Vec::len).sum::<usize>()
+        } else {
+            0
+        };
+        for row in children.into_iter().flatten() {
+            let Some(Value::Int(id)) = row.last() else {
+                continue;
+            };
+            let id = *id;
+            if seen.contains(&id) {
+                continue;
+            }
+            materialization::reserve_elements::<i64>(1)?;
+            seen.insert(id);
             let cell = match row.get(cell_index) {
-                Some(Value::Str(s)) => s.clone(),
-                Some(v) => v.to_slt_string(),
+                Some(Value::Str(s)) => std::borrow::Cow::Borrowed(s.as_str()),
+                Some(v) => std::borrow::Cow::Owned(v.to_slt_string()),
                 None => continue,
             };
-            let score = tensor_score(
-                &q,
-                &cell,
-                col_elem,
-                qry_elem,
-                types
-                    .get(col_idx)
-                    .map(|t| t.to_ascii_uppercase().starts_with("TENSORARRAY"))
-                    .unwrap_or(false),
-            );
+            if bounded {
+                let values = if col_elem == ElemType::Bit {
+                    cell.len()
+                } else {
+                    cell.split([',', '[', ']', ' ', '\t', '\n']).count()
+                };
+                materialization::reserve_elements::<(f64, [f32; 2])>(values)?;
+                let groups = cell.bytes().filter(|byte| *byte == b']').count().max(1);
+                materialization::reserve_elements::<(Vec<f64>, Vec<f32>, String)>(groups)?;
+                materialization::reserve_elements::<[f32; 2]>(query_values)?;
+                materialization::reserve_elements::<Vec<f32>>(q.len())?;
+                materialization::reserve_elements::<u8>(cell.len())?;
+            }
+            materialization::reserve_elements::<(i64, f64, Vec<Value>)>(1)?;
+            let score = tensor_score(&q, &cell, col_elem, qry_elem, tensor_array);
             scored.push((id, score, row));
         }
         scored.sort_by(|a, b| {
@@ -11917,20 +11962,19 @@ impl Engine {
             .filter_map(|c| schema.iter().position(|s| s == c))
             .collect();
         let is_sim = true;
-        Ok((
-            scored
-                .into_iter()
-                .map(|(id, score, row)| {
-                    let mut out: Vec<Value> = table_columns
-                        .iter()
-                        .map(|i| row.get(*i).cloned().unwrap_or(Value::Null))
-                        .collect();
-                    Self::layout_search_row(&mut out, columns, id as usize, score, -score, is_sim);
-                    out
-                })
-                .collect(),
-            hidden,
-        ))
+        materialization::reserve_elements::<Vec<Value>>(scored.len())?;
+        let mut rows = Vec::new();
+        for (id, score, row) in scored {
+            materialization::reserve_values(table_columns.iter().filter_map(|i| row.get(*i)))?;
+            materialization::reserve_elements::<Value>(columns.len())?;
+            let mut out: Vec<Value> = table_columns
+                .iter()
+                .map(|i| row.get(*i).cloned().unwrap_or(Value::Null))
+                .collect();
+            Self::layout_search_row(&mut out, columns, id as usize, score, -score, is_sim);
+            rows.push(out);
+        }
+        Ok((rows, hidden))
     }
 
     /// Runs a single `MATCH` clause by brute force, returning the matching rows
@@ -11986,6 +12030,44 @@ impl Engine {
                 _ => {}
             }
         }
+    }
+
+    fn materialize_index_hits(
+        &self,
+        table: &str,
+        hits: &[(u64, f32)],
+        threshold: Option<f64>,
+        columns: &[String],
+        schema: &[String],
+    ) -> Result<Vec<Vec<Value>>> {
+        let kept = || {
+            hits.iter()
+                .copied()
+                .map(|(seq, score)| (seq, f64::from(score)))
+                .filter(move |(_, score)| threshold.is_none_or(|min| *score >= min))
+        };
+        let mut wanted = Vec::new();
+        for (seq, _) in kept() {
+            materialization::reserve_elements::<u64>(1)?;
+            wanted.push(seq);
+        }
+        materialization::reserve_elements::<(usize, Vec<Value>)>(wanted.len())?;
+        let mut by_id: HashMap<usize, Vec<Value>> = self
+            .fetch_some_rows_with_ids(table, &wanted)?
+            .into_iter()
+            .collect();
+        let mut out = Vec::new();
+        for (seq, score) in kept() {
+            let Some(row) = by_id.remove(&(seq as usize)) else {
+                continue;
+            };
+            materialization::reserve_row(&row)?;
+            materialization::reserve_elements::<Value>(columns.len())?;
+            let mut row = Self::project_search_row(row, columns, schema);
+            Self::layout_search_row(&mut row, columns, seq as usize, score, -score, true);
+            out.push(row);
+        }
+        Ok(out)
     }
 
     pub(crate) async fn run_one_match(
@@ -12383,10 +12465,7 @@ impl Engine {
                 && tensor_elem_type(&decl_up) != ElemType::Bit
             {
                 if let Some(dims) = type_dim(&decl_up) {
-                    let q_flat: Vec<f32> = query_floats(&query_items);
-                    if dims > 0 && !q_flat.is_empty() && q_flat.len().is_multiple_of(dims) {
-                        let query: Vec<Vec<f32>> =
-                            q_flat.chunks_exact(dims).map(|c| c.to_vec()).collect();
+                    if let Some(query) = query_multivector_rows(&query_items, dims)? {
                         // **Only the registered memory index**, which is what
                         // holds this process's mapped chunks plus its unsealed
                         // tail. A query does not load one: the chunks are
@@ -12420,9 +12499,10 @@ impl Engine {
                             .unwrap_or(false);
                         if let Some(index) = index.filter(|_| usable) {
                             let dead = self.tombstone_set(table)?;
-                            let mut rank = |seqs: &[u64]| -> Vec<(u64, f32)> {
-                                self.tensor_scores(table, &column, dims, &query, seqs)
-                                    .unwrap_or_default()
+                            let mut rank = |seqs: &[u64]| {
+                                let scores = self.tensor_scores(table, &column, dims, &query, seqs);
+                                materialization::check_active()?;
+                                Ok(scores.unwrap_or_default())
                             };
                             let plaid_options = crate::engine::state::plaid_search_options(
                                 |key| option_value(key),
@@ -12445,36 +12525,10 @@ impl Engine {
                                 Some(&mut rank),
                                 &plaid_options,
                                 allowed.as_ref(),
-                            );
-
-                            let scored: Vec<(u64, f64)> = hits
-                                .into_iter()
-                                .map(|(seq, score)| (seq, f64::from(score)))
-                                .filter(|(_, score)| threshold.map(|t| *score >= t).unwrap_or(true))
-                                .collect();
-                            let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq).collect();
-                            let mut by_id: HashMap<usize, Vec<Value>> = self
-                                .fetch_some_rows_with_ids(table, &wanted)?
-                                .into_iter()
-                                .collect();
-                            let mut out = Vec::new();
-                            for (seq, score) in scored {
-                                let Some(row) = by_id.remove(&(seq as usize)) else {
-                                    continue;
-                                };
-                                // The stored row is the table's whole row; the
-                                // scan names only some of it.
-                                let mut row = Self::project_search_row(row, columns, &schema);
-                                Self::layout_search_row(
-                                    &mut row,
-                                    columns,
-                                    seq as usize,
-                                    score,
-                                    -score,
-                                    true,
-                                );
-                                out.push(row);
-                            }
+                            )?;
+                            let out = self.materialize_index_hits(
+                                table, &hits, threshold, columns, &schema,
+                            )?;
                             return Ok((out, hidden));
                         }
                     }
@@ -12494,10 +12548,7 @@ impl Engine {
         {
             let dims = types.get(col_idx).and_then(|t| type_dim(t));
             if let Some(dims) = dims.filter(|d| *d > 0) {
-                let q_flat: Vec<f32> = query_floats(&query_items);
-                if !q_flat.is_empty() && q_flat.len().is_multiple_of(dims) {
-                    let query: Vec<Vec<f32>> =
-                        q_flat.chunks_exact(dims).map(|c| c.to_vec()).collect();
+                if let Some(query) = query_multivector_rows(&query_items, dims)? {
                     let column = match_columns(&m.column)
                         .first()
                         .cloned()
@@ -12517,9 +12568,10 @@ impl Engine {
                         // The index names the candidates; their score is the
                         // column's. One batch per query, so the blocks are
                         // mapped once instead of once per candidate.
-                        let mut rank = |seqs: &[u64]| -> Vec<(u64, f32)> {
-                            self.tensor_scores(table, &column, dims, &query, seqs)
-                                .unwrap_or_default()
+                        let mut rank = |seqs: &[u64]| {
+                            let scores = self.tensor_scores(table, &column, dims, &query, seqs);
+                            materialization::check_active()?;
+                            Ok(scores.unwrap_or_default())
                         };
                         let plaid_options = crate::engine::state::plaid_search_options(
                             |key| option_value(key),
@@ -12535,46 +12587,16 @@ impl Engine {
                         } else {
                             Some(self.filter_row_ids(table, &filters).await?)
                         };
-                        let hits: Vec<(u64, f32)> = index
-                            .read()
-                            .unwrap()
-                            .search(
-                                &query,
-                                topn.max(1),
-                                &dead,
-                                Some(&mut rank),
-                                &plaid_options,
-                                allowed.as_ref(),
-                            )
-                            .into_iter()
-                            .filter(|(_, score)| {
-                                threshold.map(|t| f64::from(*score) >= t).unwrap_or(true)
-                            })
-                            .collect();
-                        let wanted: Vec<u64> = hits.iter().map(|(seq, _)| *seq).collect();
-                        let mut by_id: HashMap<usize, Vec<Value>> = self
-                            .fetch_some_rows_with_ids(table, &wanted)?
-                            .into_iter()
-                            .collect();
-                        let mut out = Vec::new();
-                        for (seq, score) in hits {
-                            let Some(row) = by_id.remove(&(seq as usize)) else {
-                                continue;
-                            };
-                            let score = f64::from(score);
-                            // The stored row is the table's whole row; the scan
-                            // names only some of it.
-                            let mut row = Self::project_search_row(row, columns, &schema);
-                            Self::layout_search_row(
-                                &mut row,
-                                columns,
-                                seq as usize,
-                                score,
-                                -score,
-                                true,
-                            );
-                            out.push(row);
-                        }
+                        let hits = index.read().unwrap().search(
+                            &query,
+                            topn.max(1),
+                            &dead,
+                            Some(&mut rank),
+                            &plaid_options,
+                            allowed.as_ref(),
+                        )?;
+                        let out =
+                            self.materialize_index_hits(table, &hits, threshold, columns, &schema)?;
                         return Ok((out, hidden));
                     }
                 }
@@ -12661,6 +12683,8 @@ impl Engine {
         // with `BitmaskFilter`).
         if is_sparse && !bit_sparse && (!has_filter || allowed.is_some()) {
             let width = sparse_idx_width(types.get(col_idx).map(String::as_str).unwrap_or(""));
+            materialization::reserve_elements::<(usize, f64)>(query_items.len())?;
+            materialization::reserve_elements::<(i32, f32)>(query_items.len())?;
             let qv: Vec<(i32, f32)> = parse_sparse(&query_items)
                 .into_iter()
                 .map(|(i, v)| (i as i32, v as f32))
@@ -12670,7 +12694,20 @@ impl Engine {
                     .first()
                     .cloned()
                     .unwrap_or_default();
-                let index = self.sparse_index_for(table, &column, width).ok();
+                let pg_engine = materialization::active()
+                    .then(|| self.engine_handle())
+                    .flatten();
+                let index = if let Some(engine) = pg_engine {
+                    let table = table.to_owned();
+                    // PG lookups only admit an existing reader. The blocking
+                    // job resolves its catalog metadata and never rebuilds it.
+                    crate::scheduler()
+                        .spawn_blocking(move || engine.sparse_index_for(&table, &column, width))
+                        .await
+                } else {
+                    self.sparse_index_for(table, &column, width)
+                }
+                .ok();
                 if let Some(index) = index {
                     let empty_dead = common::RowBitmap::new();
                     let dead = tombstones.as_deref().unwrap_or(&empty_dead);
@@ -12681,33 +12718,9 @@ impl Engine {
                         dead,
                         bmp_options,
                         allowed.as_ref(),
-                    );
-                    let scored: Vec<(u64, f64)> = hits
-                        .into_iter()
-                        .map(|(seq, score)| (seq, f64::from(score)))
-                        .filter(|(_, score)| threshold.map(|t| *score >= t).unwrap_or(true))
-                        .collect();
-                    let wanted: Vec<u64> = scored.iter().map(|(seq, _)| *seq).collect();
-                    let mut by_id: HashMap<usize, Vec<Value>> = self
-                        .fetch_some_rows_with_ids(table, &wanted)?
-                        .into_iter()
-                        .map(|(seq, row)| (seq, Self::project_search_row(row, columns, &schema)))
-                        .collect();
-                    let mut out = Vec::new();
-                    for (seq, score) in scored {
-                        let Some(mut row) = by_id.remove(&(seq as usize)) else {
-                            continue;
-                        };
-                        Self::layout_search_row(
-                            &mut row,
-                            columns,
-                            seq as usize,
-                            score,
-                            -score,
-                            true,
-                        );
-                        out.push(row);
-                    }
+                    )?;
+                    let out =
+                        self.materialize_index_hits(table, &hits, threshold, columns, &schema)?;
                     return Ok((out, hidden));
                 }
             }
@@ -12935,11 +12948,15 @@ impl Engine {
                 {
                     VectorProbe::Scored(probe.scored.unwrap_or_default())
                 }
-                Some(probe) => VectorProbe::Candidates(probe.rows()),
+                Some(probe) => match probe.into_rows() {
+                    Ok(rows) => VectorProbe::Candidates(rows),
+                    Err(_) => VectorProbe::None,
+                },
                 None => VectorProbe::None,
             }
         })
         .await;
+        materialization::check_active()?;
         let (pre_scored, vector_candidates) = match vector_probe {
             VectorProbe::None => (None, None),
             VectorProbe::Scored(scored) => (Some(scored), None),
@@ -13008,11 +13025,16 @@ impl Engine {
                     {
                         let (dim, element_type) =
                             crate::blocks::embedding_shape(&column_decl).expect("guard checked it");
+                        materialization::reserve_elements::<u64>(cands.len())?;
+                        materialization::reserve_elements::<(usize, f64, f64)>(cands.len())?;
                         let mut ids: Vec<u64> = cands.iter().map(|seq| *seq as u64).collect();
                         ids.sort_unstable();
                         let mut merged: Vec<(usize, f64, f64)> = Vec::with_capacity(ids.len());
                         let mut cursor = self.block_cursor(table)?;
                         for chunk in ids.chunks(RERANK_BATCH) {
+                            materialization::reserve_elements::<f32>(
+                                chunk.len().saturating_mul(dim),
+                            )?;
                             for (seq, stored) in
                                 cursor.vectors(col_idx, dim, element_type, chunk)?
                             {
@@ -13025,6 +13047,7 @@ impl Engine {
                         Vec::new()
                     }
                     Some(cands) if !cands.is_empty() && !is_sparse && !is_tensor => {
+                        materialization::reserve_elements::<u64>(cands.len())?;
                         let mut ids: Vec<u64> = cands.iter().map(|seq| *seq as u64).collect();
                         ids.sort_unstable();
                         let none: HashMap<usize, f64> = HashMap::new();
@@ -13052,11 +13075,11 @@ impl Engine {
                                 rows: &got,
                                 vector_candidates: None,
                             };
-                            merged.extend(
-                                batch
-                                    .finish(batch.execute(&keep, &none, &none).await?)
-                                    .scored,
-                            );
+                            let scored = batch
+                                .finish(batch.execute(&keep, &none, &none).await?)
+                                .scored;
+                            materialization::reserve_elements::<(usize, f64, f64)>(scored.len())?;
+                            merged.extend(scored);
                         }
                         streamed = Some(merged);
                         Vec::new()
@@ -13070,6 +13093,7 @@ impl Engine {
                     // the append buffer as often as in a block - a block-only read
                     // silently dropped them (`§12.6`).
                     Some(cands) if !cands.is_empty() => {
+                        materialization::reserve_elements::<u64>(cands.len())?;
                         let ids: Vec<u64> = cands.iter().map(|seq| *seq as u64).collect();
                         let mut got = self.fetch_some_rows_with_ids(table, &ids)?;
                         if !has_filter {
@@ -13107,11 +13131,10 @@ impl Engine {
                         let ids: Vec<u64> = if dense.is_some() {
                             Vec::new()
                         } else {
-                            let mut ids: Vec<u64> = self
-                                .live_row_ids(table)
-                                .into_iter()
-                                .map(|seq| seq as u64)
-                                .collect();
+                            let live = self.live_row_ids(table);
+                            materialization::reserve_elements::<u64>(live.len())?;
+                            let mut ids: Vec<u64> =
+                                live.into_iter().map(|seq| seq as u64).collect();
                             ids.sort_unstable();
                             ids
                         };
@@ -13166,12 +13189,15 @@ impl Engine {
                                         };
                                         let (sim, dist) =
                                             crate::vector_score_f32(&query_f32, row, &metric);
-                                        top.push((base + slot, sim, dist));
+                                        if top.push((base + slot, sim, dist)).is_err() {
+                                            return false;
+                                        }
                                     }
                                     true
                                 },
                             )?;
-                            merged.extend(top.into_rows());
+                            materialization::check_active()?;
+                            merged = top.into_rows();
                         } else {
                             // Sparse, tensor or filtered: the row path, one batch at
                             // a time, because the score is built from other columns
@@ -13203,14 +13229,16 @@ impl Engine {
                                 let scored = batch.execute(&keep, &none, &none).await?.scored;
                                 // The union of per-batch top-n is a superset of the
                                 // global top-n for a monotone ranking key.
-                                merged.extend(
-                                    truncate
-                                        .finish(knn_scan::KnnScanOperatorState {
-                                            scored,
-                                            use_sim: truncate.is_knn_min_heap(),
-                                        })
-                                        .scored,
-                                );
+                                let scored = truncate
+                                    .finish(knn_scan::KnnScanOperatorState {
+                                        scored,
+                                        use_sim: truncate.is_knn_min_heap(),
+                                    })
+                                    .scored;
+                                materialization::reserve_elements::<(usize, f64, f64)>(
+                                    scored.len(),
+                                )?;
+                                merged.extend(scored);
                             }
                         }
                         streamed = Some(merged);
@@ -13222,10 +13250,12 @@ impl Engine {
         }
         // One BMP index per query over the scanned rows: sparse vectors use the
         // ported block-max scoring; other kinds leave this empty.
-        let bmp_scores: HashMap<usize, f64> = (|| {
+        let bmp_scores: HashMap<usize, f64> = async {
             if !is_sparse || bit_sparse || (has_filter && allowed.is_none()) {
-                return HashMap::new();
+                return Ok::<_, Error>(HashMap::new());
             }
+            materialization::reserve_elements::<(usize, f64)>(query_items.len())?;
+            materialization::reserve_elements::<(i32, f32)>(query_items.len())?;
             let query_i32: Vec<(i32, f32)> = parse_sparse(&query_items)
                 .into_iter()
                 .map(|(i, v)| (i as i32, v as f32))
@@ -13238,6 +13268,13 @@ impl Engine {
                 let Some(Value::Str(v)) = row.get(col_idx) else {
                     continue;
                 };
+                if materialization::active() {
+                    let terms = v.split(',').count();
+                    materialization::reserve_elements::<(usize, f64)>(terms)?;
+                    materialization::reserve_elements::<(i32, f32)>(terms)?;
+                    materialization::reserve_elements::<(u64, Vec<storage::bmp::SparseDoc>)>(1)?;
+                    materialization::reserve_elements::<storage::bmp::SparseDoc>(1)?;
+                }
                 let entries: Vec<(i32, f32)> = parse_sparse_str(v)
                     .into_iter()
                     .map(|(i, x)| (i as i32, x as f32))
@@ -13250,19 +13287,34 @@ impl Engine {
             }
             let mut best: HashMap<usize, f64> = HashMap::new();
             let bmp_options = parse_bmp_search_options(with_opts, &params);
+            let block_size = index::sparse::BMP_BLOCK_SIZE;
             for (segment, mut docs) in segments {
-                docs.sort_by_key(|(row, _)| *row);
+                // Each physical row id is unique within a segment.
+                docs.sort_unstable_by_key(|(row, _)| *row);
                 let term_num = docs
                     .iter()
-                    .flat_map(|(_, e)| e.iter().map(|(t, _)| *t + 1))
+                    .flat_map(|(_, entries)| entries)
+                    .filter_map(|(term, _)| usize::try_from(*term).ok())
                     .max()
-                    .unwrap_or(0)
-                    .max(1) as usize;
-                let bytes =
-                    storage::bmp::encode_bmp(index::sparse::BMP_BLOCK_SIZE, width, &docs, term_num);
-                let Ok(reader) = storage::bmp::BmpReader::from_bytes(&bytes, width) else {
+                    .map_or(1, |term| term + 1);
+                if materialization::active() {
+                    // A dimension-sized temporary index can exceed the query
+                    // budget even when a single row matches.
+                    materialization::reserve(storage::bmp::temporary_index_bytes(
+                        block_size, &docs, term_num,
+                    ))?;
+                }
+                let reader = crate::scheduler()
+                    .spawn_blocking(move || {
+                        let bytes = storage::bmp::encode_bmp(block_size, width, &docs, term_num);
+                        storage::bmp::BmpReader::from_bytes(&bytes, width)
+                    })
+                    .await;
+                let Ok(reader) = reader else {
                     continue;
                 };
+                materialization::reserve(reader.search_workspace_bytes(query_i32.len(), topn))?;
+                materialization::reserve_elements::<(usize, f64)>(topn.min(reader.doc_count()))?;
                 for (row, score) in
                     reader.search_filtered(&query_i32, topn.max(1), bmp_options, |row| {
                         let id = (segment << 32) | row as u64;
@@ -13280,31 +13332,27 @@ impl Engine {
                         .or_insert(score);
                 }
             }
-            best
-        })();
+            Ok(best)
+        }
+        .await?;
         // Multi-vector: one `MultiVectorIndex` per segment, MaxSim + inner
         // top-n, merged across segments (the reference's handler shape).
-        let mv_scores: HashMap<usize, f64> = (|| {
+        let mv_scores: HashMap<usize, f64> = (|| -> Result<_> {
             if !is_tensor || bit_sparse {
-                return HashMap::new();
+                return Ok(HashMap::new());
             }
             let Some(decl) = types.get(col_idx).map(|t| t.to_ascii_uppercase()) else {
-                return HashMap::new();
+                return Ok(HashMap::new());
             };
             if !decl.starts_with("MULTIVECTOR") {
-                return HashMap::new();
+                return Ok(HashMap::new());
             }
             let Some(dims) = type_dim(&decl) else {
-                return HashMap::new();
+                return Ok(HashMap::new());
             };
-            if dims == 0 {
-                return HashMap::new();
-            }
-            let q_flat: Vec<f32> = query_floats(&query_items);
-            if q_flat.is_empty() || !q_flat.len().is_multiple_of(dims) {
-                return HashMap::new();
-            }
-            let query: Vec<Vec<f32>> = q_flat.chunks_exact(dims).map(|c| c.to_vec()).collect();
+            let Some(query) = query_multivector_rows(&query_items, dims)? else {
+                return Ok(HashMap::new());
+            };
             // Exact MaxSim over the scanned rows. The persisted segments and
             // residual codes are built at write/seal time (`MultiVectorIndex`);
             // a scan never writes index files.
@@ -13313,12 +13361,13 @@ impl Engine {
                 let Some(Value::Str(v)) = row.get(col_idx) else {
                     continue;
                 };
-                if let Some(doc) = parse_multivector_doc(v, dims) {
+                if let Some(doc) = parse_multivector_query_doc(v, dims)? {
+                    materialization::reserve_elements::<(usize, f64)>(1)?;
                     best.insert(*seq, f64::from(maxsim_tokens(&query, &doc)));
                 }
             }
-            best
-        })();
+            Ok(best)
+        })()?;
         // C++ `PhysicalKnnScan`: exact scoring/ranking of the scanned rows
         // (filters live in the filter-scan base; the index probe above is
         // `KnnCandidateScan`).
@@ -13504,7 +13553,7 @@ impl Engine {
         // it since it was written; counted from the same `version` files a scan
         // reads (an incremental counter misses an UPDATE's re-inserted rows).
         if !dirty && self.has_block_mirror(&name) {
-            let rows = self.block_visible_row_count(&name);
+            let rows = self.block_visible_row_count(&name)?;
             self.tables
                 .lock()
                 .unwrap()
@@ -13516,7 +13565,7 @@ impl Engine {
         // A table the block format covers is counted from the blocks: they are
         // the only row copy there is.
         if self.has_block_layout(&name) {
-            let rows = self.block_visible_row_count(&name);
+            let rows = self.block_visible_row_count(&name)?;
             self.tables
                 .lock()
                 .unwrap()
@@ -14587,24 +14636,26 @@ fn query_field_qualifiers(query: &str) -> Vec<&str> {
 /// the guard and passes it here instead.
 struct LockedFulltext<'a> {
     guard: &'a crate::engine::TextIndex,
-    /// `row id -> position in live`. A posting names a storage row id, so it
-    /// has to be mapped back to the position the evaluator speaks in.
-    position: &'a std::collections::HashMap<usize, u32>,
+    /// Ascending live ids. Their positions are the evaluator's row ordinals.
+    live: &'a [usize],
 }
 
 impl planner::index_scan::FulltextIndex for LockedFulltext<'_> {
     fn postings(&self, term: &str) -> Vec<u32> {
-        let merged = self.guard.merge(&[term.to_string()]);
-        let Some(list) = merged.postings.get(term) else {
-            return Vec::new();
-        };
-        let mut out: Vec<u32> = list
-            .iter()
-            .filter_map(|(doc, _)| self.position.get(&(*doc as usize)).copied())
-            .collect();
-        out.sort_unstable();
-        out.dedup();
-        out
+        let mut cursor = self.guard.term_cursor(term);
+        let mut positions = Vec::new();
+        while let Some(doc) = cursor.doc() {
+            if let Ok(position) = self.live.binary_search(&(doc as usize)) {
+                if materialization::reserve_elements::<u32>(1).is_err() {
+                    // The evaluator checks the request budget before using
+                    // this list, even if the interface reports no postings.
+                    return Vec::new();
+                }
+                positions.push(position as u32);
+            }
+            cursor.advance(doc + 1);
+        }
+        positions
     }
 }
 

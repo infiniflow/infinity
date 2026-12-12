@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::engine::pg_compat::materialization;
 
 #[cfg(test)]
 thread_local! {
@@ -3492,6 +3493,10 @@ impl<'a> TermStream<'a> {
             if doc > until {
                 break;
             }
+            if materialization::reserve_elements::<u32>((tf as usize).saturating_mul(2)).is_err() {
+                // The caller checks the request budget before accepting a hit.
+                break;
+            }
             let positions = self.merge.positions();
             self.pos.push(positions);
             self.docs.push(doc);
@@ -3507,6 +3512,11 @@ impl<'a> TermStream<'a> {
             return &[];
         }
         if self.pos_direct {
+            if materialization::active()
+                && materialization::reserve_elements::<u32>(self.tf() as usize).is_err()
+            {
+                return &[];
+            }
             let want = self.seg_base + self.at;
             let Some(idx) = self.lazy_source else {
                 return &[];
@@ -3939,11 +3949,9 @@ pub(crate) fn text_index_budget_bytes() -> usize {
     })
 }
 
-/// The postings and corpus statistics a query sees: the sealed segments plus
-/// the unsealed tail, with stale (re-indexed) rows removed.
+/// The postings in the sealed segments and unsealed tail, with stale
+/// re-indexed rows removed.
 pub(crate) struct MergedIndex {
-    pub(crate) n_docs: usize,
-    pub(crate) total_len: u64,
     pub(crate) postings: HashMap<String, Vec<(u64, u32)>>,
 }
 
@@ -3994,7 +4002,7 @@ pub(crate) type SealedChunk = (Arc<Vec<u64>>, Option<Arc<storage::emvb_segment::
 
 /// Scores a batch of row ids out of the tensor column, returning `(row id,
 /// exact score)` for every row it could read.
-pub(crate) type ExactScorer<'a> = &'a mut dyn FnMut(&[u64]) -> Vec<(u64, f32)>;
+pub(crate) type ExactScorer<'a> = &'a mut dyn FnMut(&[u64]) -> Result<Vec<(u64, f32)>>;
 
 pub(crate) struct MultiVectorIndex {
     pub(crate) dims: usize,
@@ -4212,6 +4220,19 @@ pub(crate) fn multivector_doc_bytes(doc: &[Vec<f32>]) -> usize {
 /// (`nq * nd * dim` multiply-adds per candidate).
 pub(crate) fn maxsim_tokens(query: &[Vec<f32>], doc: &[Vec<f32>]) -> f32 {
     storage::simd::maxsim_f32(query, doc)
+}
+
+fn rerank_tensor_hits(hits: &mut [(u64, f32)], rank: ExactScorer<'_>) -> Result<()> {
+    materialization::reserve_elements::<u64>(hits.len())?;
+    materialization::reserve_elements::<(u64, f32)>(hits.len())?;
+    let seqs: Vec<u64> = hits.iter().map(|(seq, _)| *seq).collect();
+    let scored: HashMap<u64, f32> = rank(&seqs)?.into_iter().collect();
+    for (seq, score) in hits {
+        if let Some(exact) = scored.get(seq) {
+            *score = *exact;
+        }
+    }
+    Ok(())
 }
 
 impl MultiVectorIndex {
@@ -4717,7 +4738,7 @@ impl MultiVectorIndex {
         mut exact: Option<ExactScorer<'_>>,
         plaid: &PlaidSearchOptions,
         allowed: Option<&std::collections::HashSet<u64>>,
-    ) -> Vec<(u64, f32)> {
+    ) -> Result<Vec<(u64, f32)>> {
         // A built PLAID index answers the query directly: IVF probing, an
         // approximate pass over the candidates and an exact residual rerank
         // (the reference's `PlaidIndex::SearchWithBitmask`). Deleted rows are
@@ -4726,10 +4747,39 @@ impl MultiVectorIndex {
         // per dumped chunk. `PhysicalMatchTensorScan` does the same: one
         // `SearchWithBitmask` per `chunk_index_meta`, every hit added to the
         // same top-k, and no merge of the chunks on the read path.
+        if materialization::active() {
+            materialization::reserve_elements::<f32>(query.iter().map(Vec::len).sum())?;
+        }
         let flat: Vec<f32> = query.iter().flatten().copied().collect();
         let topn = k.max(1);
         let n_doc = plaid.n_doc_to_score.max(topn);
         let n_full = plaid.n_full_scores.clamp(topn, n_doc);
+        let search_plaid = |index: &index::plaid::PlaidIndex, mask: &index::plaid::Bitmask| {
+            if materialization::active() {
+                index.search_with_bitmask_bounded(
+                    &flat,
+                    query.len(),
+                    topn,
+                    mask,
+                    plaid.n_ivf_probe,
+                    plaid.centroid_score_threshold,
+                    n_doc,
+                    n_full,
+                    materialization::reserve,
+                )
+            } else {
+                Ok(index.search_with_bitmask(
+                    &flat,
+                    query.len(),
+                    topn,
+                    mask,
+                    plaid.n_ivf_probe,
+                    plaid.centroid_score_threshold,
+                    n_doc,
+                    n_full,
+                ))
+            }
+        };
         let mut hits: Vec<(u64, f32)> = Vec::new();
         let mut indexed = false;
         if let Some(index) = &self.plaid {
@@ -4737,17 +4787,10 @@ impl MultiVectorIndex {
                 indexed = true;
                 // `CalculateFilterBitmask` + the tombstone mask: only rows the
                 // statement admits take part in the search.
+                materialization::reserve_elements::<u64>((index.doc_num() as usize).div_ceil(64))?;
                 let mask = self.plaid_filter_mask(index.doc_num() as usize, dead, allowed);
-                let result = index.search_with_bitmask(
-                    &flat,
-                    query.len(),
-                    topn,
-                    &mask,
-                    plaid.n_ivf_probe,
-                    plaid.centroid_score_threshold,
-                    n_doc,
-                    n_full,
-                );
+                let result = search_plaid(index, &mask)?;
+                materialization::reserve_elements::<(u64, f32)>(result.ids.len())?;
                 hits.extend(
                     result
                         .ids
@@ -4761,17 +4804,10 @@ impl MultiVectorIndex {
         }
         for chunk in &self.plaid_chunks {
             indexed = true;
+            materialization::reserve_elements::<u64>(chunk.row_ids.len().div_ceil(64))?;
             let mask = plaid_mask_rows(&chunk.row_ids, dead, allowed);
-            let result = chunk.index.search_with_bitmask(
-                &flat,
-                query.len(),
-                topn,
-                &mask,
-                plaid.n_ivf_probe,
-                plaid.centroid_score_threshold,
-                n_doc,
-                n_full,
-            );
+            let result = search_plaid(&chunk.index, &mask)?;
+            materialization::reserve_elements::<(u64, f32)>(result.ids.len())?;
             hits.extend(
                 result
                     .ids
@@ -4792,14 +4828,7 @@ impl MultiVectorIndex {
             // an unrelated unit whose codes under-reconstruct their magnitude
             // wins the MaxSim outright.
             if let Some(rank) = exact.as_mut() {
-                let rank: ExactScorer<'_> = &mut **rank;
-                let seqs: Vec<u64> = hits.iter().map(|(seq, _)| *seq).collect();
-                let scored: std::collections::HashMap<u64, f32> = rank(&seqs).into_iter().collect();
-                for (seq, score) in hits.iter_mut() {
-                    if let Some(exact) = scored.get(seq) {
-                        *score = *exact;
-                    }
-                }
+                rerank_tensor_hits(&mut hits, *rank)?;
             }
 
             // A short answer is the probe's answer, not a missing table: IVF
@@ -4821,6 +4850,7 @@ impl MultiVectorIndex {
                 if doc.is_empty() || !admit(*seq) {
                     continue;
                 }
+                materialization::reserve_elements::<(u64, f32)>(1)?;
                 hits.push((*seq, maxsim_tokens(query, doc)));
             }
             hits.sort_by(|a, b| {
@@ -4829,19 +4859,22 @@ impl MultiVectorIndex {
                     .then(a.0.cmp(&b.0))
             });
             hits.truncate(k);
-            return hits;
+            return Ok(hits);
         }
         // `SMVEIndexInMem::Search`: BMP over the sparse codes yields candidates
         // that the reference re-ranks with exact MaxSim from the column; the
         // `exact` callback supplies that score here.
         if let Some(index) = &self.smve {
             if index.row_count() == self.smve_seqs.len() {
+                materialization::reserve_elements::<bool>(self.smve_seqs.len())?;
+                materialization::reserve(index.search_workspace_bytes(query.len(), topn, 5))?;
                 let permitted: Vec<bool> = self
                     .smve_seqs
                     .iter()
                     .map(|seq| !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq)))
                     .collect();
                 let (scores, docs) = index.search(query, k.max(1), 5, Some(&permitted));
+                materialization::reserve_elements::<(u64, f32)>(docs.len())?;
                 let mut hits: Vec<(u64, f32)> = docs
                     .iter()
                     .zip(&scores)
@@ -4853,15 +4886,7 @@ impl MultiVectorIndex {
                 // The BMP ranks candidates; the score the caller sees is the
                 // exact one, read from the column.
                 if let Some(rank) = exact.as_mut() {
-                    let rank: ExactScorer<'_> = &mut **rank;
-                    let seqs: Vec<u64> = hits.iter().map(|(seq, _)| *seq).collect();
-                    let scored: std::collections::HashMap<u64, f32> =
-                        rank(&seqs).into_iter().collect();
-                    for (seq, approx) in hits.iter_mut() {
-                        if let Some(exact) = scored.get(seq) {
-                            *approx = *exact;
-                        }
-                    }
+                    rerank_tensor_hits(&mut hits, *rank)?;
                 }
                 // Same rule as the PLAID branch: a short answer means the BMP
                 // candidates did not cover the query, and the exact scans below
@@ -4873,7 +4898,7 @@ impl MultiVectorIndex {
                             .then(a.0.cmp(&b.0))
                     });
                     hits.truncate(k);
-                    return hits;
+                    return Ok(hits);
                 }
             }
         }
@@ -4893,25 +4918,35 @@ impl MultiVectorIndex {
                 // deleted rows used up the candidate budget and the query came
                 // back short of `k` while live rows were still there.
                 Some(pq) if ids.len() > 256 => {
-                    let want = (k * 4).max(64).min(ids.len());
-                    pq.view()
-                        .search_filtered(
-                            query,
-                            want,
-                            index::emvb::EmvbSearchOptions::for_topk(want),
-                            &admit,
-                        )
-                        .into_iter()
-                        .map(|(doc, _)| doc as usize)
-                        .collect()
+                    let want = k.saturating_mul(4).max(64).min(ids.len());
+                    let view = pq.view();
+                    materialization::reserve(view.search_workspace_bytes(query.len()))?;
+                    materialization::reserve_elements::<usize>(want)?;
+                    view.search_filtered(
+                        query,
+                        want,
+                        index::emvb::EmvbSearchOptions::for_topk(want),
+                        &admit,
+                    )
+                    .into_iter()
+                    .map(|(doc, _)| doc as usize)
+                    .collect()
                 }
-                _ => (0..ids.len()).filter(|doc| admit(*doc)).collect(),
+                _ => {
+                    let mut docs = Vec::new();
+                    for doc in (0..ids.len()).filter(|doc| admit(*doc)) {
+                        materialization::reserve_elements::<usize>(1)?;
+                        docs.push(doc);
+                    }
+                    docs
+                }
             };
+            materialization::reserve_elements::<u64>(docs.len())?;
             candidates.extend(docs.into_iter().filter_map(|doc| ids.get(doc).copied()));
         }
         if let Some(rank) = exact.as_mut() {
-            let rank: ExactScorer<'_> = &mut **rank;
-            hits.extend(rank(&candidates));
+            materialization::reserve_elements::<(u64, f32)>(candidates.len())?;
+            hits.extend(rank(&candidates)?);
         }
         // The memory segment: once the tail holds enough embeddings the
         // reference builds an in-memory `EMVBIndex` and searches it; the
@@ -4924,6 +4959,13 @@ impl MultiVectorIndex {
                 .map(|t| t.generation != self.tail_generation)
                 .unwrap_or(true)
             {
+                if materialization::active() {
+                    materialization::reserve(storage::emvb_segment::build_emvb_workspace_bytes(
+                        self.dims,
+                        self.tail.len(),
+                        tail_embeddings,
+                    ))?;
+                }
                 let mut docs: Vec<(u32, &[Vec<f32>])> = Vec::with_capacity(self.tail.len());
                 let mut seqs = Vec::with_capacity(self.tail.len());
                 for (i, (seq, doc)) in self.tail.iter().enumerate() {
@@ -4944,7 +4986,10 @@ impl MultiVectorIndex {
                 // back short whenever the statement's own predicate - not just a
                 // delete - excluded candidates).
                 let admit = |doc: usize| tail.seqs.get(doc).copied().is_some_and(keep);
-                for (doc, _) in tail.data.view().search_filtered(
+                let view = tail.data.view();
+                materialization::reserve(view.search_workspace_bytes(query.len()))?;
+                materialization::reserve_elements::<(u64, f32)>(topn.min(tail.seqs.len()))?;
+                for (doc, _) in view.search_filtered(
                     query,
                     k.max(1),
                     index::emvb::EmvbSearchOptions::for_topk(k.max(1)),
@@ -4967,6 +5012,7 @@ impl MultiVectorIndex {
                 {
                     continue;
                 }
+                materialization::reserve_elements::<(u64, f32)>(1)?;
                 hits.push((*seq, maxsim_tokens(query, doc)));
             }
         }
@@ -4976,7 +5022,7 @@ impl MultiVectorIndex {
                 .then(a.0.cmp(&b.0))
         });
         hits.truncate(k);
-        hits
+        Ok(hits)
     }
 
     /// The bitmask one query hands to `PlaidIndex::SearchWithBitmask`.
@@ -5264,13 +5310,27 @@ impl SparseIndex {
     pub(crate) fn load_sealed(
         &mut self,
         chunks: &[(u64, std::path::PathBuf, u64, u64)],
-    ) -> std::collections::HashMap<u64, std::collections::BTreeSet<u64>> {
+    ) -> Result<std::collections::HashMap<u64, std::collections::BTreeSet<u64>>> {
         let mut covered: std::collections::HashMap<u64, std::collections::BTreeSet<u64>> =
             Default::default();
         for (segment, path, base_row_id, row_count) in chunks {
-            let Ok(reader) = storage::bmp::BmpReader::open(path, self.width) else {
+            let reader = if materialization::active() {
+                let Ok(map) = storage::chunk_store::chunk_store().open(path) else {
+                    continue;
+                };
+                // The reader builds owned forward and inverted tables from
+                // the mapped file. Allow for their descriptors and the
+                // temporary decode arrays as well as the encoded entries.
+                materialization::reserve(map.len().saturating_mul(8))?;
+                storage::bmp::BmpReader::from_bytes(&map, self.width)
+            } else {
+                storage::bmp::BmpReader::open(path, self.width)
+            };
+            let Ok(reader) = reader else {
                 continue;
             };
+            materialization::reserve_elements::<(u64, storage::bmp::BmpReader)>(1)?;
+            materialization::reserve_elements::<[u64; 4]>(reader.doc_count().max(1))?;
             let ids = covered.entry(*segment).or_default();
             ids.extend(reader.doc_ids().iter().map(|id| u64::from(*id)));
             // A chunk whose image reports no document still covers the first
@@ -5282,7 +5342,7 @@ impl SparseIndex {
                 ids.insert(first);
             }
         }
-        covered
+        Ok(covered)
     }
 
     /// Dumps the memory tail into one BMP file per `ROW_ID` segment per seal.
@@ -5291,10 +5351,15 @@ impl SparseIndex {
     /// block and it is extended by every dump that touches it (a 100 + 100 row
     /// insert into one block leaves **one** chunk of 200 rows), so the publish
     /// step rebuilds one chunk per block from the rows.
-    pub(crate) fn seal(&mut self) {
+    pub(crate) fn seal(&mut self) -> Result<()> {
         if self.tail.is_empty() {
-            return;
+            return Ok(());
         }
+        materialization::reserve_elements::<(
+            u64,
+            Vec<storage::bmp::SparseDoc>,
+            storage::bmp::SparseDoc,
+        )>(self.tail.len())?;
         #[allow(clippy::type_complexity)]
         let mut by_segment: std::collections::BTreeMap<u64, Vec<(u64, Vec<(i32, f32)>)>> =
             Default::default();
@@ -5315,6 +5380,13 @@ impl SparseIndex {
                 .unwrap_or(0)
                 .max(1) as usize)
                 .max(self.terms);
+            if materialization::active() {
+                materialization::reserve(storage::bmp::temporary_index_bytes(
+                    self.block_size,
+                    &docs,
+                    term_num,
+                ))?;
+            }
             // **Encoded in memory, not written to a file.** A BMP index is a
             // self-describing byte image, so the reader can be built from the
             // bytes the dump just produced - which is what the reference does
@@ -5332,6 +5404,7 @@ impl SparseIndex {
                 self.sealed.push((segment, Arc::new(reader)));
             }
         }
+        Ok(())
     }
 
     /// Top-k over sealed chunks and the memory tail, skipping tombstones and
@@ -5344,9 +5417,11 @@ impl SparseIndex {
         dead: &common::RowBitmap,
         options: index::sparse::BmpSearchOptions,
         allowed: Option<&common::RowMask>,
-    ) -> Vec<(u64, f32)> {
+    ) -> Result<Vec<(u64, f32)>> {
         let mut hits: Vec<(u64, f32)> = Vec::new();
         for (segment, reader) in &self.sealed {
+            materialization::reserve(reader.search_workspace_bytes(query.len(), k))?;
+            materialization::reserve_elements::<(u64, f32)>(k.min(reader.doc_count()))?;
             // Filter tombstones and `allowed` inside the BMP search so
             // excluded rows never occupy top-k slots or skew `alpha` early
             // stopping.
@@ -5360,6 +5435,7 @@ impl SparseIndex {
         }
         // The memory segment is the reference's in-memory `BMPAlg`: rebuild it
         // when the tail changed since the last query.
+        materialization::reserve_elements::<(u32, f32)>(query.len())?;
         let qv: Vec<(u32, f32)> = query.iter().map(|(t, v)| (*t as u32, *v)).collect();
         let mut guard = self.tail_index.lock().unwrap();
         if guard
@@ -5367,6 +5443,11 @@ impl SparseIndex {
             .map(|t| t.generation != self.tail_generation)
             .unwrap_or(true)
         {
+            // Each nonzero can have its own postings and forward group in
+            // addition to copies of the document. Empty documents still
+            // have sequence ids and vector headers.
+            materialization::reserve(self.tail_bytes.saturating_mul(64))?;
+            materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(self.tail.len())?;
             let mut alg = index::sparse::BmpAlg::new(index::sparse::BMP_BLOCK_SIZE);
             let mut seqs = Vec::with_capacity(self.tail.len());
             for (seq, doc) in &self.tail {
@@ -5382,18 +5463,29 @@ impl SparseIndex {
             });
         }
         if let Some(tail) = guard.as_ref() {
+            materialization::reserve(index::sparse::search_workspace_bytes(
+                query.len(),
+                k,
+                tail.seqs.len(),
+                index::sparse::BMP_BLOCK_SIZE,
+            ))?;
+            materialization::reserve_elements::<(u64, f32)>(k.min(tail.seqs.len()))?;
             // The memory index is a `BMPAlg` too, so `use_tail`/`beta` and
             // `search_knn_filtered` apply to its own unsealed tail exactly as
             // `bmp_search` does in the reference.
-            let tail_allowed: Option<Vec<bool>> =
-                (allowed.is_some() || !dead.is_empty()).then(|| {
+            let tail_allowed: Option<Vec<bool>> = if allowed.is_some() || !dead.is_empty() {
+                materialization::reserve_elements::<bool>(tail.seqs.len())?;
+                Some(
                     tail.seqs
                         .iter()
                         .map(|seq| {
                             !dead.contains(*seq) && allowed.is_none_or(|mask| mask.contains(*seq))
                         })
-                        .collect()
-                });
+                        .collect(),
+                )
+            } else {
+                None
+            };
             for (doc, score) in
                 tail.alg
                     .search_knn_filtered(&qv, k, options, tail_allowed.as_deref())
@@ -5410,7 +5502,7 @@ impl SparseIndex {
                 .then(a.0.cmp(&b.0))
         });
         hits.truncate(k);
-        hits
+        Ok(hits)
     }
 }
 
@@ -6426,6 +6518,11 @@ impl PendingRows {
         self.row_ids.binary_search(&seq).ok()
     }
 
+    /// Borrows one buffered cell without cloning any variable-length value.
+    pub(crate) fn cell(&self, row: usize, column_id: u64) -> Option<&Value> {
+        self.columns.get(&column_id)?.get(row)
+    }
+
     /// One row, materialised in `order`'s column order.
     ///
     /// `order` is the schema the *caller* reads positionally - normally the
@@ -6446,14 +6543,29 @@ impl PendingRows {
                 .iter()
                 .enumerate()
                 .map(|(at, id)| {
-                    self.columns
-                        .get(id)
-                        .and_then(|cells| cells.get(k))
+                    self.cell(k, *id)
                         .cloned()
                         .unwrap_or_else(|| fill.get(at).cloned().unwrap_or(Value::Null))
                 })
                 .collect(),
         )
+    }
+
+    pub(crate) fn read_row(
+        &self,
+        k: usize,
+        order: &[u64],
+        fill: &[Value],
+    ) -> Result<Option<Vec<Value>>> {
+        use crate::engine::pg_compat::materialization;
+        if k < self.len() && materialization::active() {
+            materialization::reserve_values(order.iter().enumerate().map(|(at, id)| {
+                self.cell(k, *id)
+                    .or_else(|| fill.get(at))
+                    .unwrap_or(&Value::Null)
+            }))?;
+        }
+        Ok(self.row(k, order, fill))
     }
 
     /// [`Self::row`] with `null` for a column this buffer does not hold.
@@ -8447,7 +8559,7 @@ pub(crate) async fn merge_text_index_from_catalog(
     let mut index = TextIndex::new(dir.to_string(), TextTokenizer::default());
     // Nothing is re-indexed: `load_sealed_scoped` maps the chunks the catalog
     // names, exactly what the query path's build does before it scans the tail.
-    if index.load_sealed_scoped(chunks) == 0 {
+    if index.load_sealed_scoped(chunks).await? == 0 {
         return Ok((0, Vec::new()));
     }
     let shared: SharedTextIndex = Arc::new(tokio::sync::RwLock::new(index));
@@ -10077,6 +10189,41 @@ pub(crate) fn parse_multivector_doc(text: &str, dims: usize) -> Option<Vec<Vec<f
     Some(flat.chunks_exact(dims).map(|c| c.to_vec()).collect())
 }
 
+pub(crate) fn parse_multivector_query_doc(
+    text: &str,
+    dims: usize,
+) -> Result<Option<Vec<Vec<f32>>>> {
+    if materialization::active() && dims != 0 {
+        let values = text.split([',', '[', ']']).count();
+        materialization::reserve_elements::<f32>(values.saturating_mul(2))?;
+        materialization::reserve_elements::<Vec<f32>>(values.div_ceil(dims))?;
+    }
+    Ok(parse_multivector_doc(text, dims))
+}
+
+pub(crate) fn query_multivector_rows(
+    items: &[String],
+    dims: usize,
+) -> Result<Option<Vec<Vec<f32>>>> {
+    if dims == 0 {
+        return Ok(None);
+    }
+    if materialization::active() {
+        let values = items
+            .iter()
+            .map(|part| part.split([',', '[', ']', ' ', '\t', '\n']).count())
+            .sum::<usize>();
+        materialization::reserve_elements::<(f64, Vec<f64>, f32)>(values)?;
+        materialization::reserve_elements::<f32>(values)?;
+        materialization::reserve_elements::<Vec<f32>>(values.div_ceil(dims))?;
+    }
+    let flat = query_floats(items);
+    if flat.is_empty() || !flat.len().is_multiple_of(dims) {
+        return Ok(None);
+    }
+    Ok(Some(flat.chunks_exact(dims).map(<[f32]>::to_vec).collect()))
+}
+
 /// Parses sparse items like `"0:1.0"` into `(index, value)` pairs.
 pub(crate) fn parse_sparse(items: &[String]) -> Vec<(usize, f64)> {
     items
@@ -10624,6 +10771,82 @@ pub(crate) fn tokenize_index_positions(s: &str, tokenizer: &TextTokenizer) -> Ve
         .into_iter()
         .map(|(text, pos, _)| (text, pos))
         .collect()
+}
+
+pub(crate) fn tokenize_field_positions(
+    s: &str,
+    tokenizer: &TextTokenizer,
+) -> Result<Vec<(String, u32)>> {
+    if !materialization::active() {
+        return Ok(tokenize_index_positions(s, tokenizer));
+    }
+    let terms = tokenize_bounded_index_terms(s, tokenizer)?;
+    materialization::reserve_elements::<(String, u32)>(terms.len())?;
+    Ok(terms
+        .into_iter()
+        .map(|(term, pos, _)| (term, pos))
+        .collect())
+}
+
+pub(crate) fn tokenize_bounded_index_terms(
+    s: &str,
+    tokenizer: &TextTokenizer,
+) -> Result<Vec<(String, u32, u16)>> {
+    if !materialization::active() {
+        return Ok(tokenize_index_terms(s, tokenizer));
+    }
+
+    let mut terms = Vec::new();
+    if let Some(delims) = tokenizer
+        .delims
+        .as_ref()
+        .filter(|_| tokenizer.analyzer.is_none())
+    {
+        // Delimiter-based analyzers only fold ASCII case. Copy each token
+        // straight into the result rather than first collecting the split.
+        let words = s.split(|ch: char| {
+            if delims.is_empty() {
+                ch.is_whitespace()
+            } else {
+                delims.contains(&ch)
+            }
+        });
+        for (at, word) in words.filter(|word| !word.is_empty()).enumerate() {
+            materialization::reserve_elements::<(String, u32, u16)>(1)?;
+            materialization::reserve_elements::<u8>(word.len())?;
+            terms.push((word.to_ascii_lowercase(), at as u32, 0));
+        }
+        return Ok(terms);
+    }
+
+    let analyzer = tokenizer.analyzer.as_deref().unwrap_or_default();
+    if analyzer.starts_with("ngram") || analyzer.starts_with("sparsegram") {
+        // The borrowed gram iterators index the input's Unicode positions
+        // before emitting the first term.
+        materialization::reserve_elements::<(usize, char)>(s.chars().count())?;
+    }
+    materialization::reserve_elements::<u8>(s.len().saturating_mul(4))?;
+    let mut result = Ok(());
+    if tokenizer.for_each_term(s, &mut |term| {
+        if result.is_err() || term.text.is_empty() {
+            return;
+        }
+        result = materialization::reserve_elements::<(String, u32, u16)>(1)
+            .and_then(|()| materialization::reserve_elements::<u8>(term.text.len()));
+        if result.is_ok() {
+            terms.push((term.text.to_owned(), term.word_offset, term.payload));
+        }
+    }) {
+        result?;
+        return Ok(terms);
+    }
+
+    // A dictionary analyzer can have several owned segmentation and token
+    // buffers per input position before it can hand any positions back.
+    materialization::reserve_elements::<(analyzer::Term, (String, u32, u16), [usize; 4])>(
+        s.chars().count().saturating_mul(2),
+    )?;
+    Ok(tokenize_index_terms(s, tokenizer))
 }
 
 /// Byte spans of the standard tokenizer's tokens, with the forms the analyzer
@@ -11872,7 +12095,7 @@ mod merge_extend_ut {
         write(1000).await;
 
         let mut index = TextIndex::new(index_dir.clone(), TextTokenizer::default());
-        index.load_sealed();
+        index.load_sealed().await;
         assert_eq!(index.reader.segments.len(), 2, "both chunks are loaded");
 
         let (sources, _) = index.term_sources("alpha");
@@ -11991,7 +12214,7 @@ mod merge_extend_ut {
         }
 
         let mut index = TextIndex::new(index_dir.clone(), TextTokenizer::default());
-        index.load_sealed();
+        index.load_sealed().await;
         assert_eq!(index.reader.segments.len(), 2, "both chunks are loaded");
 
         // A memory tail above the sealed chunks: the shape a live table always

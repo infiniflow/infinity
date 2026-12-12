@@ -41,6 +41,8 @@ use parser::AggFunc;
 
 use super::{OperatorContext, OperatorStates, PhysicalOperator, PhysicalOperatorType};
 use crate::chunk::DataChunk;
+use crate::columnar::ColumnData;
+use crate::engine::pg_compat::materialization;
 
 /// One aggregate of the plan: function, argument columns, DISTINCT, label.
 #[derive(Debug, Clone)]
@@ -286,6 +288,34 @@ pub(crate) fn group_key(values: &[Value]) -> Vec<String> {
         .collect()
 }
 
+fn reserve_copied_cells(
+    block: &DataChunk,
+    row: usize,
+    columns: impl ExactSizeIterator<Item = usize>,
+    rendered: bool,
+) -> Result<()> {
+    if !materialization::active() {
+        return Ok(());
+    }
+    let count = columns.len();
+    let text_bytes = columns.fold(0usize, |bytes, column| match block.columns().get(column) {
+        Some(ColumnData::Utf8 { text, .. }) => bytes.saturating_add(text.get(row).len()),
+        Some(ColumnData::Float64 { .. }) => bytes.saturating_add(384),
+        _ => bytes.saturating_add(32),
+    });
+    materialization::reserve_elements::<Value>(count)?;
+    materialization::reserve(text_bytes.saturating_mul(2))?;
+    if rendered {
+        materialization::reserve_elements::<String>(count)?;
+        materialization::reserve(
+            text_bytes
+                .saturating_add(count.saturating_mul(4))
+                .saturating_mul(2),
+        )?;
+    }
+    Ok(())
+}
+
 impl Aggregate {
     pub fn new(
         group_keys: Vec<Expr>,
@@ -314,38 +344,43 @@ impl Aggregate {
     }
 
     /// Values of the grouping expressions for one row.
-    fn key_of(&self, block: &DataChunk, row: usize) -> Vec<Value> {
+    fn key_of(&self, block: &DataChunk, row: usize) -> Result<Vec<Value>> {
         if self
             .group_keys
             .iter()
             .all(|expr| matches!(expr, Expr::Column(_)))
         {
             // Fast path: no expression to evaluate, read the cells.
-            return self
-                .group_keys
-                .iter()
-                .map(|expr| match expr {
-                    Expr::Column(c) => block.get(row, *c).unwrap_or(Value::Null),
-                    _ => unreachable!("checked above"),
-                })
-                .collect();
+            let positions = self.group_keys.iter().map(|expression| match expression {
+                Expr::Column(position) => *position,
+                _ => unreachable!("checked above"),
+            });
+            reserve_copied_cells(block, row, positions.clone(), true)?;
+            return Ok(positions
+                .map(|position| block.get(row, position).unwrap_or(Value::Null))
+                .collect());
         }
+        block.reserve_row_copy(row, 1)?;
         let cells: Vec<Value> = (0..block.column_count())
             .map(|column| block.get(row, column).unwrap_or(Value::Null))
             .collect();
-        self.group_keys.iter().map(|key| key.eval(&cells)).collect()
+        let key: Vec<Value> = self.group_keys.iter().map(|key| key.eval(&cells)).collect();
+        materialization::reserve_values(&key)?;
+        materialization::reserve_elements::<String>(key.len())?;
+        Ok(key)
     }
 
     /// Feeds one chunk into the group table.
-    fn consume(&self, block: &DataChunk) {
+    fn consume(&self, block: &DataChunk) -> Result<()> {
         let mut table = self.table.borrow_mut();
         for row in 0..block.row_count() {
-            let key = self.key_of(block, row);
-            let index = match table.index.get(&group_key(&key)) {
+            let key = self.key_of(block, row)?;
+            let rendered = group_key(&key);
+            let index = match table.index.get(&rendered) {
                 Some(index) => *index,
                 None => {
                     let index = table.keys.len();
-                    table.index.insert(group_key(&key), index);
+                    table.index.insert(rendered, index);
                     table.keys.push(key);
                     table.slots.push(self.aggs.iter().map(Slot::new).collect());
                     index
@@ -356,6 +391,7 @@ impl Aggregate {
                 // Missing columns (a row shorter than the schema) contribute
                 // nothing, as in `aggregate`'s tuple loop.
                 let present = spec.columns.iter().all(|c| *c < block.column_count());
+                reserve_copied_cells(block, row, spec.columns.iter().copied(), spec.distinct)?;
                 let tuple: Vec<Value> = spec
                     .columns
                     .iter()
@@ -364,30 +400,30 @@ impl Aggregate {
                 slot.update(spec, &tuple, present);
             }
         }
+        Ok(())
     }
 
     /// Builds the output chunks from the group table.
-    fn finish(&self) -> Vec<DataChunk> {
+    fn finish(&self) -> Result<Vec<DataChunk>> {
         let table = self.table.borrow();
         let width = self.group_names.len() + self.aggs.len();
         let mut chunks: Vec<DataChunk> = Vec::new();
         let mut block = DataChunk::new(width);
         for (key, slots) in table.keys.iter().zip(table.slots.iter()) {
+            crate::engine::pg_compat::materialization::reserve_row(key)?;
             let mut row = key.clone();
             row.extend(slots.iter().map(|slot| slot.accumulator.finish()));
             if block.is_full() {
                 block.finalize();
                 chunks.push(std::mem::replace(&mut block, DataChunk::new(width)));
             }
-            // `push_row` cannot fail: the width is fixed and the block is not
-            // full.
-            let _ = block.push_row(&row);
+            block.push_row(&row)?;
         }
         if block.row_count() > 0 || chunks.is_empty() {
             block.finalize();
             chunks.push(block);
         }
-        chunks
+        Ok(chunks)
     }
 }
 
@@ -422,14 +458,14 @@ impl PhysicalOperator for Aggregate {
         let prev_complete = states.prev_complete(id);
         let blocks = states.take_prev(id);
         for block in &blocks {
-            self.consume(block);
+            self.consume(block)?;
         }
         if !prev_complete {
             // Nothing to emit until the input is complete; the rows have been
             // folded into the accumulators and the chunks are dropped.
             return Ok(true);
         }
-        let chunks = self.finish();
+        let chunks = self.finish()?;
         let state = states.state_mut(id);
         state.data_blocks.extend(chunks);
         state.set_complete();
@@ -440,6 +476,23 @@ impl PhysicalOperator for Aggregate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn repeated_group_keys_are_reserved_before_materialization() {
+        let chunk = DataChunk::from_rows(1, vec![vec![Value::Str("x".repeat(4096))]])
+            .unwrap()
+            .pop()
+            .unwrap();
+        let aggregate = Aggregate::new(vec![Expr::Column(0); 16], Vec::new(), Vec::new());
+        let memory = std::sync::Arc::new(std::sync::Mutex::new(
+            materialization::Materialization::new(16 * 1024),
+        ));
+        let rejected = materialization::scope(memory, async { aggregate.consume(&chunk) }).await;
+        assert!(matches!(rejected, Err(common::Error::ResourceLimit(_))));
+        assert!(aggregate.table.borrow().keys.is_empty());
+        aggregate.consume(&chunk).unwrap();
+        assert_eq!(aggregate.table.borrow().keys[0].len(), 16);
+    }
     use crate::operator::{ChunkSource, RowsSource};
 
     fn spec(func: AggFunc, columns: Vec<usize>) -> (AggFunc, Vec<usize>, bool, String) {
@@ -669,7 +722,7 @@ mod tests {
         let rows: Vec<Vec<Value>> = (0..30_000)
             .map(|i| vec![Value::Int((i % 7) as i64), Value::Int(1)])
             .collect();
-        let chunks = DataChunk::from_rows(2, rows);
+        let chunks = DataChunk::from_rows(2, rows).unwrap();
         let mut operator = Aggregate::new(
             vec![Expr::Column(0)],
             vec!["g".into()],
@@ -677,7 +730,7 @@ mod tests {
         );
         operator.init().unwrap();
         for chunk in chunks {
-            operator.consume(&chunk);
+            operator.consume(&chunk).unwrap();
             assert!(operator.table.borrow().keys.len() <= 7);
             assert!(operator.table.borrow().slots.len() <= 7);
         }

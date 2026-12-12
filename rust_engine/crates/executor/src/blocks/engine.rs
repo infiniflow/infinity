@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::engine::pg_compat::materialization::{self, Materialization};
 
 /// A block's rows as the mirror stores them: the column texts, then
 /// `(row id, cells)` per row.
@@ -89,7 +90,7 @@ fn ids_at(timeline: &[(u64, Vec<u64>)], ts: u64, current: &[u64]) -> Vec<u64> {
 pub(crate) enum RowCells<'a> {
     Borrowed(&'a Vec<Value>),
     /// Cells a block file already stores, owned by this write.
-    OwnedStored(Vec<String>),
+    Owned(Vec<Value>),
     /// Cells already encoded as the bytes the block file keeps, one
     /// `Option<Vec<u8>>` per column.
     ///
@@ -106,7 +107,7 @@ impl RowCells<'_> {
     fn cell_text(&self, col: usize) -> std::borrow::Cow<'_, str> {
         match self {
             RowCells::Borrowed(values) => value_cell_text(values, col),
-            RowCells::OwnedStored(cells) => stored_cell_text(cells, col),
+            RowCells::Owned(cells) => value_cell_text(cells, col),
             // A slot has no text form to hand back: the encoder asks for
             // `slot()` first and only falls back here for a column the row
             // does not carry.
@@ -167,6 +168,12 @@ fn stored_cell_text(cells: &[String], col: usize) -> std::borrow::Cow<'_, str> {
     }
 }
 
+pub(crate) struct BoundedPage<'a> {
+    pub end: usize,
+    pub predicate: Option<&'a Expr>,
+    pub predicate_columns: &'a [usize],
+}
+
 /// Where the block writer gets one cell's stored text.
 ///
 /// The encoder walks a block column by column, so a caller never has to flatten
@@ -182,6 +189,10 @@ trait CellSource {
     /// go through the text encoder, which is the byte-for-byte reference path.
     fn slot(&self, row: usize, col: usize) -> Option<&[u8]> {
         let _ = (row, col);
+        None
+    }
+
+    fn varchar(&self, _row: usize, _col: usize) -> Option<&str> {
         None
     }
 }
@@ -205,6 +216,18 @@ impl CellSource for &[(usize, RowCells<'_>)] {
 
     fn slot(&self, row: usize, col: usize) -> Option<&[u8]> {
         self.get(row).and_then(|(_, cells)| cells.cell_slot(col))
+    }
+
+    fn varchar(&self, row: usize, col: usize) -> Option<&str> {
+        let cells = match &self.get(row)?.1 {
+            RowCells::Borrowed(cells) => *cells,
+            RowCells::Owned(cells) => cells,
+            RowCells::Slots(_) => return None,
+        };
+        match cells.get(col) {
+            Some(Value::Str(value)) => Some(value),
+            _ => None,
+        }
     }
 }
 
@@ -381,13 +404,15 @@ impl Engine {
             ))
             .join(storage::definition::format::VERSION_FILE);
         let held = match self.block_map(table, &root, id) {
-            Ok(block) => Self::decode_rows_of(
+            Ok(block) => Self::decode_rows_of_values(
                 &meta.ids,
                 &meta.types,
                 types,
                 id,
                 block.version(),
                 block.as_ref(),
+                None,
+                None,
                 None,
             )
             .ok_or_else(|| {
@@ -409,10 +434,9 @@ impl Engine {
         let from_block: std::collections::HashSet<usize> =
             held.iter().map(|(seq, _)| *seq).collect();
         for (seq, cells) in held {
-            // The block's stored text is exactly what the writer needs: parsing
-            // it into `Value`s and rendering it back was two copies of every
-            // cell for no change in the bytes.
-            out.push((seq, RowCells::OwnedStored(cells)));
+            // Retain the block's SQL NULL and VARCHAR values as separate
+            // variants until the column encoder writes the validity bitmap.
+            out.push((seq, RowCells::Owned(cells)));
         }
         // Everything else in the window: the rows this write is publishing.
         out.extend(
@@ -1499,16 +1523,9 @@ impl Engine {
                     let mut block_filters =
                         crate::fast_rough_filter::Filters::new(&encode_meta.types);
                     for (_, cells) in &chunk {
-                        // A filter is built once per sealed block, so a row that
-                        // is still stored text can pay the parse here rather than
-                        // hold a second copy of the block at every checkpoint.
                         match cells {
                             RowCells::Borrowed(values) => block_filters.add_row(values.as_slice()),
-                            RowCells::OwnedStored(values) => {
-                                let parsed: Vec<Value> =
-                                    values.iter().map(|cell| parse_value(cell)).collect();
-                                block_filters.add_row(&parsed)
-                            }
+                            RowCells::Owned(values) => block_filters.add_row(values),
                             // A staged block's filter is built by the import
                             // loop while it still has the rows, so this arm is
                             // never the source of one.
@@ -1827,6 +1844,14 @@ impl Engine {
                 if let Some(slot) = rows.slot(row, col) {
                     slots.push(Some(slot.to_vec()));
                     continue;
+                }
+                if *column_type == 9 {
+                    if let Some(value) = rows.varchar(row, col) {
+                        // Keep the SQL NULL marker in the validity bitmap.
+                        // An actual varchar may have the same spelling.
+                        slots.push(Some(value.as_bytes().to_vec()));
+                        continue;
+                    }
                 }
                 let text = rows.cell(row, col);
                 let text = text.as_ref();
@@ -4465,17 +4490,19 @@ impl Engine {
     /// segment is still only in the journal, and a number derived from the old
     /// files would describe rows that have moved.
     pub fn visible_row_count(&self, table: &str) -> Result<usize> {
-        Ok(self.block_visible_row_count(table))
+        self.block_visible_row_count(table)
     }
 
     /// The rows the block files make visible, whether or not they are current.
     ///
-    /// A count never has to be refused: the files say how many rows they hold,
-    /// and the journal says what changed above them (see [`Engine::row_count`]).
-    pub(crate) fn block_visible_row_count(&self, table: &str) -> usize {
+    /// Counts written slots and pending row IDs without reading column values.
+    pub(crate) fn block_visible_row_count(&self, table: &str) -> Result<usize> {
         let mut rows = 0usize;
-        self.walk_visible_rows(table, |_| rows += 1);
-        rows
+        self.walk_visible_rows(table, |_| {
+            rows += 1;
+            Ok(())
+        })?;
+        Ok(rows)
     }
 
     /// The live row ids the scan would read, without decoding a single cell.
@@ -4487,26 +4514,41 @@ impl Engine {
     /// the query decode the whole table.
     pub(crate) fn live_row_ids(&self, table: &str) -> std::collections::HashSet<usize> {
         let mut out = std::collections::HashSet::new();
-        self.walk_visible_rows(table, |seq| {
+        // The PG budget latches an error before each collection grows.
+        // Preserve the infallible native entry point and discard partial ids.
+        let scanned = self.walk_visible_rows(table, |seq| {
+            materialization::reserve_elements::<usize>(1)?;
             out.insert(seq);
+            Ok(())
         });
-        out
+        scanned.map_or_else(|_| Default::default(), |()| out)
     }
 
     /// Hands every live row id of `table` to `sink`, in block then buffer order.
     ///
     /// The count answers the same question the scan does, so it is taken at the
     /// same timestamp - including which deletes have happened.
-    fn walk_visible_rows(&self, table: &str, mut sink: impl FnMut(usize)) {
+    fn walk_visible_rows(
+        &self,
+        table: &str,
+        mut sink: impl FnMut(usize) -> Result<()>,
+    ) -> Result<()> {
         let read_ts = crate::read_ts();
         let deleted = self.tombstone_set_at(table, read_ts).unwrap_or_default();
-        let pending = self.pending_rows_of(table);
-        // Every row id the visible blocks cover, live or not: the append buffer
-        // may still list one of them. Built only when there is a buffer to test
-        // against - on a checkpointed table it would be a `HashSet` of every row
-        // inserted one at a time, 1M SipHashes per scan for a set nothing reads.
-        let mut have: std::collections::HashSet<usize> = Default::default();
-        let track_have = !pending.is_empty();
+        let key = self.table_key(table);
+        let pending: Vec<usize> = {
+            let tables = self.tables.lock().unwrap();
+            if let Some(entry) = tables.get(&key) {
+                let rows = &entry.pending_rows;
+                materialization::reserve_elements::<(usize, bool)>(rows.len())?;
+                (0..rows.len()).map(|index| rows.row_id(index)).collect()
+            } else {
+                Vec::new()
+            }
+        };
+        // Pending IDs are sorted. Mark those covered by each written block,
+        // including its deleted slots, before counting the unmirrored tail.
+        let mut mirrored = vec![false; pending.len()];
         for id in self.visible_block_ids(table) {
             let Some(version) = self.read_block_version(id) else {
                 continue;
@@ -4523,36 +4565,28 @@ impl Engine {
                 // written is in both, and counting it twice would under-report.
                 let seq = base | slot as u64;
                 if !deleted.contains(seq) {
-                    sink(seq as usize);
+                    sink(seq as usize)?;
                 }
             }
-            // A row the mirror has since written is still listed in the append
-            // buffer. The scan drops such a row by id (it merges the buffer over
-            // the blocks and skips ids the blocks already produced), so the
-            // count has to drop it too: `DROP COLUMN` removes the rewritten ids
-            // from the buffer, but a rewrite that lands under another name - a
-            // rename racing it - leaves them there, and counting both sides
-            // reported twice the table.
-            if track_have {
-                for slot in 0..created as u64 {
-                    have.insert((base + slot) as usize);
-                }
+            if !pending.is_empty() {
+                let first = pending.partition_point(|seq| (*seq as u64) < base);
+                let end = pending.partition_point(|seq| (*seq as u64) < base + created as u64);
+                mirrored[first..end].fill(true);
             }
         }
         // Rows a commit appended since the last checkpoint live in the append
         // buffer, not in a file yet.
         let view = self.append_view(table, read_ts);
-        for (seq, _) in &pending {
-            if have.contains(seq)
-                || deleted.contains(*seq as u64)
-                || view
-                    .as_ref()
-                    .is_some_and(|view| !view.covers(*seq, read_ts))
+        for (seq, is_mirrored) in pending.into_iter().zip(mirrored) {
+            if is_mirrored
+                || deleted.contains(seq as u64)
+                || view.as_ref().is_some_and(|view| !view.covers(seq, read_ts))
             {
                 continue;
             }
-            sink(*seq);
+            sink(seq)?;
         }
+        Ok(())
     }
 
     /// `NewCatalog::GetBlockVisibleRange` for one block of a visible segment:
@@ -5184,6 +5218,7 @@ impl Engine {
         keep: RowFilter<'_>,
         rows_wanted: Option<&std::collections::HashSet<usize>>,
     ) -> Option<DecodedRows> {
+        let bounded = materialization::active();
         let row_count: usize = version
             .created
             .last()
@@ -5218,10 +5253,14 @@ impl Engine {
             let layout = layout_of(&type_text[col], *column_type)?;
             let (body_data, body_null) =
                 storage::definition::format::split_body_refs(body, DEFAULT_BLOCK_CAPACITY, layout);
+            let kind = outline_kind(&type_text[col]);
+            if bounded && kind != OutlineKind::None && row_count > 0 {
+                materialization::reserve(outline.len().saturating_mul(64)).ok()?;
+            }
             prepared.push(Some(Prepared {
                 body_data,
                 body_null,
-                kind: outline_kind(&type_text[col]),
+                kind,
                 outline,
                 shape: embedding_shape(&type_text[col]),
                 layout,
@@ -5231,7 +5270,9 @@ impl Engine {
         // becomes its own `Vec`, which is what a selective scan spent most of
         // its time allocating.
         let mut scratch: Vec<Value> = Vec::with_capacity(types.len());
-        let mut out = Vec::with_capacity(row_count);
+        let count = rows_wanted.map_or(row_count, |rows| rows.len().min(row_count));
+        materialization::reserve(count.saturating_mul(size_of::<(usize, Vec<Value>)>())).ok()?;
+        let mut out = Vec::with_capacity(count);
         // The slots of this block the index kept, ascending. Row ids inside a
         // block are consecutive, so a cursor over a sorted list answers "is this
         // slot wanted" in O(1) amortised - a `HashSet` test per slot hashed
@@ -5286,6 +5327,9 @@ impl Engine {
             };
             let seq = ((id.segment_id as usize) << 32)
                 | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY + row);
+            if bounded {
+                materialization::reserve(types.len().saturating_mul(64)).ok()?;
+            }
             scratch.clear();
             let cells = &mut scratch;
             for (col, column_type) in types.iter().enumerate() {
@@ -5296,6 +5340,25 @@ impl Engine {
                 let body_data = column.body_data;
                 let body_null = column.body_null;
                 let outline = column.outline;
+                if bounded
+                    && !(body_null.len() > row / 8 && body_null[row / 8] & (1 << (row % 8)) == 0)
+                {
+                    if column.kind == OutlineKind::None
+                        && matches!(column.layout, ColumnLayout::VarLen(16))
+                    {
+                        let bytes = varchar_slot_bytes(body_data, row, outline)?;
+                        let factor = if *column_type == 22 { 64 } else { 2 };
+                        materialization::reserve(bytes.len().saturating_mul(factor)).ok()?;
+                        if *column_type == 9 {
+                            cells.push(Value::Str(std::str::from_utf8(bytes).ok()?.to_owned()));
+                            continue;
+                        }
+                    } else if let (Some(_), ColumnLayout::Fixed(width)) =
+                        (column.shape, column.layout)
+                    {
+                        materialization::reserve(width.saturating_mul(64)).ok()?;
+                    }
+                }
                 let value =
                     if body_null.len() > row / 8 && body_null[row / 8] & (1 << (row % 8)) == 0 {
                         Value::Null
@@ -5619,24 +5682,38 @@ impl Engine {
     /// The rows the commits since the last checkpoint appended, by row id
     /// (the reference's `BufferObject` for the blocks they land in).
     pub(crate) fn pending_rows_of(&self, table: &str) -> Vec<(usize, Vec<Value>)> {
+        // Query paths with a fallible return use `pending_rows_for_query`.
+        // An exhausted PG scope records the same failure at the statement
+        // boundary when a native caller can only return rows.
+        self.pending_rows_for_query(table).unwrap_or_default()
+    }
+
+    pub(crate) fn pending_rows_for_query(&self, table: &str) -> Result<DecodedRows> {
+        self.collect_pending_rows(table, materialization::active())
+    }
+
+    fn collect_pending_rows(&self, table: &str, bounded: bool) -> Result<DecodedRows> {
         let key = self.table_key(table);
         // A reader is positional against the table's **live** schema: that is
         // the `Vec<Value>` every caller of this method destructures by index.
         let order = self.table_schema_ids(table).unwrap_or_default();
         let fill = self.fill_values(table, &order);
-        self.tables
-            .lock()
-            .unwrap()
-            .get(&key)
-            .map(|e| {
-                (0..e.pending_rows.len())
-                    .filter_map(|k| {
-                        let row = e.pending_rows.row(k, &order, &fill)?;
-                        Some((e.pending_rows.row_id(k), row))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+        let tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get(&key) else {
+            return Ok(Vec::new());
+        };
+        let mut rows = Vec::new();
+        for k in 0..entry.pending_rows.len() {
+            let row = if bounded {
+                entry.pending_rows.read_row(k, &order, &fill)?
+            } else {
+                entry.pending_rows.row(k, &order, &fill)
+            };
+            if let Some(row) = row {
+                rows.push((entry.pending_rows.row_id(k), row));
+            }
+        }
+        Ok(rows)
     }
 
     /// The buffered rows among `ids`, looked up once for the whole batch: the
@@ -5651,28 +5728,29 @@ impl Engine {
         &self,
         table: &str,
         ids: &std::collections::HashSet<usize>,
-    ) -> std::collections::HashMap<usize, Vec<Value>> {
+    ) -> Result<std::collections::HashMap<usize, Vec<Value>>> {
         let key = self.table_key(table);
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
-            return Default::default();
+            return Ok(Default::default());
         };
         if entry.pending_rows.is_empty() {
-            return Default::default();
+            return Ok(Default::default());
         }
         // The caller indexes the row by **position** against the live schema,
         // so the cells are laid out in that order here - not the buffer's own.
         let order = self.table_schema_ids(table).unwrap_or_default();
         let fill = self.fill_values(table, &order);
-        ids.iter()
-            .filter_map(|seq| {
-                let k = entry.pending_rows.index_of(*seq)?;
-                entry
-                    .pending_rows
-                    .row(k, &order, &fill)
-                    .map(|values| (*seq, values))
-            })
-            .collect()
+        let mut rows = std::collections::HashMap::new();
+        for &seq in ids {
+            let Some(k) = entry.pending_rows.index_of(seq) else {
+                continue;
+            };
+            if let Some(values) = entry.pending_rows.read_row(k, &order, &fill)? {
+                rows.insert(seq, values);
+            }
+        }
+        Ok(rows)
     }
     /// One row of the append buffer. The point-read path must not clone the
     /// whole buffer (a 20k-row insert made every search pay for 20k rows), and
@@ -5745,10 +5823,10 @@ impl Engine {
         &self,
         table: &str,
         wanted: Option<&[usize]>,
-    ) -> Option<DecodedRows> {
+    ) -> Result<Option<DecodedRows>> {
         let table = self.qualified_table(table);
         if !self.visible_block_ids(&table).is_empty() {
-            return None;
+            return Ok(None);
         }
         let key = self.table_key(&table);
         if self
@@ -5759,7 +5837,7 @@ impl Engine {
             .map(|entry| entry.pending_rows.is_empty())
             .unwrap_or(true)
         {
-            return None;
+            return Ok(None);
         }
         let read_ts = crate::read_ts();
         let dead = self.tombstone_set_at(&table, read_ts).unwrap_or_default();
@@ -5773,7 +5851,15 @@ impl Engine {
         let order = self.table_schema_ids(&table).unwrap_or_default();
         let fill = self.fill_values(&table, &order);
         let tables = self.tables.lock().unwrap();
-        let entry = tables.get(&key)?;
+        let Some(entry) = tables.get(&key) else {
+            return Ok(None);
+        };
+        materialization::reserve(
+            entry
+                .pending_rows
+                .len()
+                .saturating_mul(size_of::<(usize, Vec<Value>)>()),
+        )?;
         let mut out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(entry.pending_rows.len());
         for k in 0..entry.pending_rows.len() {
             let seq = entry.pending_rows.row_id(k);
@@ -5785,23 +5871,21 @@ impl Engine {
                     continue;
                 }
             }
-            let Some(values) = entry.pending_rows.row(k, &order, &fill) else {
+            let Some(mut values) = entry.pending_rows.read_row(k, &order, &fill)? else {
                 continue;
             };
-            let values = &values;
-            let cells: Vec<Value> = values
-                .iter()
-                .enumerate()
-                .map(|(i, v)| match wanted {
-                    Some(w) if !w.contains(&i) => Value::Null,
-                    _ => v.clone(),
-                })
-                .collect();
-            out.push((seq, cells));
+            if let Some(wanted) = wanted {
+                for (index, value) in values.iter_mut().enumerate() {
+                    if !wanted.contains(&index) {
+                        *value = Value::Null;
+                    }
+                }
+            }
+            out.push((seq, values));
         }
         drop(tables);
         out.sort_by_key(|(seq, _)| *seq);
-        Some(out)
+        Ok(Some(out))
     }
 
     /// The rows whose `bounds` column falls in range, read straight out of the
@@ -5930,6 +6014,30 @@ impl Engine {
         wanted: &[usize],
         bounds: Option<&ColumnBounds>,
     ) -> Option<Batch> {
+        self.read_columns_with_limit(table, wanted, bounds, None, None)
+    }
+
+    pub(crate) fn read_columns_batch_bounded(
+        &self,
+        table: &str,
+        wanted: &[usize],
+        bounds: Option<&ColumnBounds>,
+        limit: &mut Materialization,
+        page: Option<&BoundedPage<'_>>,
+    ) -> Result<Option<Batch>> {
+        let result = self.read_columns_with_limit(table, wanted, bounds, Some(limit), page);
+        limit.check()?;
+        Ok(result)
+    }
+
+    fn read_columns_with_limit(
+        &self,
+        table: &str,
+        wanted: &[usize],
+        bounds: Option<&ColumnBounds>,
+        mut limit: Option<&mut Materialization>,
+        page: Option<&BoundedPage<'_>>,
+    ) -> Option<Batch> {
         let table = self.qualified_table(table);
         let meta = self.storage.catalog.get_table_by_name(&table).ok()??;
         let types: Vec<i32> = meta
@@ -5940,6 +6048,13 @@ impl Engine {
         let root = self.blocks_root();
         let read_ts = crate::read_ts();
         let blocks = self.visible_block_ids(&table);
+        let dead = self.tombstone_set_at(&table, read_ts).unwrap_or_default();
+        let page_full = |rows| page.is_some_and(|page| rows >= page.end);
+        let predicate = page.and_then(|page| {
+            page.predicate
+                .map(|predicate| (predicate, page.predicate_columns))
+        });
+        let mut filter_row = predicate.map_or_else(Vec::new, |_| vec![Value::Null; types.len()]);
         let mut seqs: Vec<usize> = Vec::new();
         let mut data: Vec<ColumnData> = wanted
             .iter()
@@ -5949,7 +6064,16 @@ impl Engine {
         let mut last = 0usize;
         let mut shown_slots: Vec<usize> = Vec::new();
         for id in &blocks {
+            if page_full(seqs.len()) {
+                break;
+            }
+            if let Some(limit) = limit.as_deref_mut() {
+                limit.charge(0)?;
+            }
             let Ok(block) = self.block_map(&table, &root, *id) else {
+                if limit.is_some() {
+                    return None;
+                }
                 break;
             };
             let version = block.version();
@@ -5967,16 +6091,47 @@ impl Engine {
             // The slots this block shows, ascending: one pass over the
             // version decides them and every column decodes just those.
             shown_slots.clear();
+            let mut filter_outlines_charged = false;
             for slot in 0..row_count {
+                if page_full(seqs.len()) {
+                    break;
+                }
                 if Self::slot_visible(version, slot, created_at, read_ts) {
+                    let seq = ((id.segment_id as usize) << 32)
+                        | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY + slot);
+                    if dead.contains(seq as u64) {
+                        continue;
+                    }
                     if let Some(scan) = &scan {
                         if !scan.matches(slot) {
                             continue;
                         }
                     }
+                    if let Some((predicate, positions)) = predicate {
+                        for &pos in positions {
+                            let mut column = column_buffer(&meta.types[pos]);
+                            Self::decode_block_column_limited(
+                                &meta.ids,
+                                &meta.types,
+                                &types,
+                                block.as_ref(),
+                                pos,
+                                &[slot],
+                                &mut column,
+                                limit.as_deref_mut(),
+                                !filter_outlines_charged,
+                            )?;
+                            filter_row[pos] = column.value_at(0);
+                        }
+                        filter_outlines_charged = true;
+                        if !predicate.eval_predicate(&filter_row) {
+                            continue;
+                        }
+                    }
+                    if let Some(limit) = limit.as_deref_mut() {
+                        limit.charge(32)?;
+                    }
                     shown_slots.push(slot);
-                    let seq = ((id.segment_id as usize) << 32)
-                        | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY + slot);
                     if seq < last {
                         out_of_order = true;
                     }
@@ -5985,7 +6140,7 @@ impl Engine {
                 }
             }
             for (out, pos) in wanted.iter().enumerate() {
-                Self::decode_block_column(
+                Self::decode_block_column_limited(
                     &meta.ids,
                     &meta.types,
                     &types,
@@ -5993,6 +6148,9 @@ impl Engine {
                     *pos,
                     &shown_slots,
                     &mut data[out],
+                    limit.as_deref_mut(),
+                    !filter_outlines_charged
+                        || predicate.is_none_or(|(_, columns)| !columns.contains(pos)),
                 )?;
             }
         }
@@ -6000,7 +6158,6 @@ impl Engine {
         // buffer; they are `Value`s, so they are appended as they are. The
         // buffer is walked in place: copying it first cost a full row copy per
         // scan (20k buffered rows made every query 20 ms slower).
-        let dead = self.tombstone_set_at(&table, read_ts).unwrap_or_default();
         let view = self.append_view(&table, read_ts);
         let order = self.table_schema_ids(&table).unwrap_or_default();
         let fill = self.fill_values(&table, &order);
@@ -6014,18 +6171,18 @@ impl Engine {
         if !buffered_empty {
             let tables = self.tables.lock().unwrap();
             let entry = tables.get(&self.table_key(&table));
-            let rows: Vec<(usize, Vec<Value>)> = entry
-                .map(|e| {
-                    (0..e.pending_rows.len())
-                        .filter_map(|k| {
-                            let row = e.pending_rows.row(k, &order, &fill)?;
-                            Some((e.pending_rows.row_id(k), row))
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            for (seq, values) in &rows {
-                let seq = *seq;
+            for (pending, index) in entry.into_iter().flat_map(|entry| {
+                (0..entry.pending_rows.len()).map(|index| (&entry.pending_rows, index))
+            }) {
+                if page_full(seqs.len()) {
+                    break;
+                }
+                if index % DEFAULT_BLOCK_CAPACITY == 0 {
+                    if let Some(limit) = limit.as_deref_mut() {
+                        limit.charge(0)?;
+                    }
+                }
+                let seq = pending.row_id(index);
                 if dead.contains(seq as u64) {
                     continue;
                 }
@@ -6034,43 +6191,63 @@ impl Engine {
                         continue;
                     }
                 }
+                let cell = |pos| {
+                    order
+                        .get(pos)
+                        .and_then(|id| pending.cell(index, *id))
+                        .or_else(|| fill.get(pos))
+                };
+                if let Some((predicate, positions)) = predicate {
+                    for &pos in positions {
+                        let value = cell(pos);
+                        if let Some(limit) = limit.as_deref_mut() {
+                            let bytes = match value {
+                                Some(Value::Str(value)) => value.len().saturating_mul(2),
+                                _ => 0,
+                            };
+                            limit.charge(32usize.saturating_add(bytes))?;
+                        }
+                        filter_row[pos] = value.cloned().unwrap_or(Value::Null);
+                    }
+                    if !predicate.eval_predicate(&filter_row) {
+                        continue;
+                    }
+                }
                 if seq < last {
                     out_of_order = true;
                 }
                 last = seq;
+                if let Some(limit) = limit.as_deref_mut() {
+                    limit.charge(32)?;
+                }
                 seqs.push(seq);
                 for (out, pos) in wanted.iter().enumerate() {
-                    match values.get(*pos) {
+                    let value = cell(*pos);
+                    if let Some(limit) = limit.as_deref_mut() {
+                        let bytes = match value {
+                            Some(Value::Str(value)) => value.len().saturating_mul(2),
+                            _ => 0,
+                        };
+                        limit.charge(32usize.saturating_add(bytes))?;
+                    }
+                    match value {
                         Some(v) => data[out].push_value(v),
                         None => data[out].push_null(),
                     }
                 }
             }
         }
-        if blocks.is_empty() && seqs.is_empty() {
+        if blocks.is_empty() && seqs.is_empty() && limit.is_none() {
             return None;
-        }
-        // A delete that has not reached the block's `version` yet lives in the
-        // tombstone set; the row path filters those, and so must this one.
-        if !dead.is_empty() && !seqs.is_empty() {
-            let keep: Vec<bool> = seqs.iter().map(|s| !dead.contains(*s as u64)).collect();
-            if keep.iter().any(|k| !k) {
-                for column in data.iter_mut() {
-                    column.retain(&keep);
-                }
-                seqs = seqs
-                    .into_iter()
-                    .zip(keep.iter())
-                    .filter(|(_, k)| **k)
-                    .map(|(s, _)| s)
-                    .collect();
-            }
         }
         let row_count = seqs.len();
         if out_of_order && row_count > 0 {
             let mut order: Vec<usize> = (0..row_count).collect();
             order.sort_by_key(|i| seqs[*i]);
             for column in &mut data {
+                if let Some(limit) = limit.as_deref_mut() {
+                    limit.charge(column.allocated_bytes())?;
+                }
                 *column = permute_column(column, &order);
             }
         }
@@ -6290,23 +6467,65 @@ impl Engine {
         slots: &[usize],
         out: &mut ColumnData,
     ) -> Option<()> {
+        Self::decode_block_column_limited(
+            ids, type_text, types, columns, pos, slots, out, None, true,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn decode_block_column_limited(
+        ids: &[u64],
+        type_text: &[String],
+        types: &[i32],
+        columns: &dyn BlockColumns,
+        pos: usize,
+        slots: &[usize],
+        out: &mut ColumnData,
+        mut limit: Option<&mut Materialization>,
+        charge_outline: bool,
+    ) -> Option<()> {
         let column_type = types.get(pos)?;
         let column_id = ids.get(pos).copied().unwrap_or(pos as u64);
         let (raw_body, raw_outline) = columns.column(column_id)?;
         let layout = layout_of(&type_text[pos], *column_type)?;
-        let body = storage::definition::format::split_body_for_layout(
-            raw_body,
-            DEFAULT_BLOCK_CAPACITY,
-            layout,
-        );
+        let (data, null_bitmap) =
+            storage::definition::format::split_body_refs(raw_body, DEFAULT_BLOCK_CAPACITY, layout);
         let kind = outline_kind(&type_text[pos]);
         let shape = embedding_shape(&type_text[pos]);
+        if charge_outline && kind != OutlineKind::None && !slots.is_empty() {
+            if let Some(limit) = limit.as_deref_mut() {
+                limit.charge(raw_outline.len().saturating_mul(64))?;
+            }
+        }
         for row in slots.iter().copied() {
-            let null = body.null_bitmap.len() > row / 8
-                && body.null_bitmap[row / 8] & (1 << (row % 8)) == 0;
+            if let Some(limit) = limit.as_deref_mut() {
+                limit.charge(32)?;
+            }
+            let null = null_bitmap.len() > row / 8 && null_bitmap[row / 8] & (1 << (row % 8)) == 0;
             if null {
                 out.push_null();
                 continue;
+            }
+            if let Some(limit) = limit.as_deref_mut() {
+                if matches!(layout, ColumnLayout::VarLen(16)) {
+                    let bytes = varchar_slot_bytes(data, row, raw_outline)?;
+                    let factor = if *column_type == 22 { 64 } else { 2 };
+                    limit.charge(bytes.len().saturating_mul(factor))?;
+                    if *column_type == 9 {
+                        // PostgreSQL derives NULL from the on-disk validity bitmap.
+                        // A valid varchar cell may contain the four bytes "null".
+                        let ColumnData::Utf8 { text, .. } = out else {
+                            return None;
+                        };
+                        text.push(std::str::from_utf8(bytes).ok()?);
+                        out.push_valid(true);
+                        continue;
+                    }
+                } else if shape.is_some() {
+                    if let ColumnLayout::Fixed(width) = layout {
+                        limit.charge(width.saturating_mul(64))?;
+                    }
+                }
             }
             // A tensor / multivector / sparse / array cell is a slot into the
             // column's outline: the value exists only as text, and `Utf8` is the
@@ -6321,7 +6540,7 @@ impl Engine {
                         let at = row * 8;
                         decode_tensor_value(
                             &type_text[pos],
-                            body.data.get(at..at + 8).unwrap_or(&[]),
+                            data.get(at..at + 8).unwrap_or(&[]),
                             raw_outline,
                         )
                     }
@@ -6329,7 +6548,7 @@ impl Engine {
                         let at = row * 8;
                         decode_tensorarray_value(
                             &type_text[pos],
-                            body.data.get(at..at + 8).unwrap_or(&[]),
+                            data.get(at..at + 8).unwrap_or(&[]),
                             raw_outline,
                         )
                     }
@@ -6337,7 +6556,7 @@ impl Engine {
                         let at = row * 16;
                         decode_sparse_value(
                             &type_text[pos],
-                            body.data.get(at..at + 16).unwrap_or(&[]),
+                            data.get(at..at + 16).unwrap_or(&[]),
                             raw_outline,
                         )
                     }
@@ -6345,7 +6564,7 @@ impl Engine {
                         let at = row * 8;
                         decode_array_value(
                             &type_text[pos],
-                            body.data.get(at..at + 8).unwrap_or(&[]),
+                            data.get(at..at + 8).unwrap_or(&[]),
                             raw_outline,
                         )
                     }
@@ -6364,7 +6583,7 @@ impl Engine {
                     &type_text[pos],
                     *column_type,
                     layout,
-                    &body.data,
+                    data,
                     row,
                     raw_outline,
                     text,
@@ -6377,18 +6596,17 @@ impl Engine {
             }
             let value = match kind {
                 OutlineKind::None => match layout {
-                    ColumnLayout::CompactBit => body
-                        .data
+                    ColumnLayout::CompactBit => data
                         .get(row / 8)
                         .map(|b| Value::Bool(b & (1 << (row % 8)) != 0))
                         .unwrap_or(Value::Null),
                     ColumnLayout::Fixed(width) => {
-                        match decode_scalar_value(*column_type, width, &body.data, row) {
+                        match decode_scalar_value(*column_type, width, data, row) {
                             Some(v) => v,
                             None => decode_value_shaped(
                                 &type_text[pos],
                                 *column_type,
-                                &body.data,
+                                data,
                                 row,
                                 raw_outline,
                                 shape,
@@ -6401,7 +6619,7 @@ impl Engine {
                         decode_value_shaped(
                             &type_text[pos],
                             *column_type,
-                            &body.data,
+                            data,
                             row,
                             raw_outline,
                             shape,
@@ -6493,8 +6711,8 @@ impl Engine {
         // the query path's cost, not the graph search (measured 33.6 ms vs
         // 0.38 ms for the same search called directly).
         let buffered: std::collections::HashMap<usize, Vec<Value>> = match rows_wanted {
-            Some(rows) => self.buffered_rows_for(&table, rows),
-            None => self.pending_rows_of(&table).into_iter().collect(),
+            Some(rows) => self.buffered_rows_for(&table, rows)?,
+            None => self.pending_rows_for_query(&table)?.into_iter().collect(),
         };
         if blocks.is_empty() && buffered.is_empty() {
             return Err(Error::NotFound(format!("no blocks for table '{table}'")));
@@ -6580,6 +6798,7 @@ impl Engine {
         let decoded: Vec<BlockDecode> = match keep {
             None if candidates.len() > 1
                 && self.engine_handle().is_some()
+                && !materialization::active()
                 && !crate::fanout::on_a_runtime_worker() =>
             {
                 let workers = std::thread::available_parallelism()
@@ -6637,6 +6856,7 @@ impl Engine {
             }
             _ => candidates.iter().map(|(_, id)| decode(*id, keep)).collect(),
         };
+        materialization::check_active()?;
         for ((at, _id), decoded) in candidates.into_iter().zip(decoded) {
             match decoded {
                 BlockDecode::Rows(cells) => rows.extend(cells),
@@ -8355,16 +8575,18 @@ impl Engine {
             .into_iter()
             .find(|(id, _)| *id == chunk_id)
             .map(|(_, path)| path)?;
-        // Read into a buffer rather than mapped: this path decodes one chunk by
-        // id for inspection, not the bulk load the zero-copy arm exists for.
-        let owned: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
-            std::sync::Arc::new(storage::chunk_store::read_file(&path).ok()?);
-        let parts = self.read_hnsw_chunk_parts(&table, index_name, owned.as_ref().as_ref())?;
+        // A cold probe can reload a chunk by id. Keep the store's mapping so
+        // that probe need not copy the graph and its vectors into the heap.
+        let backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> =
+            std::sync::Arc::new(storage::chunk_store::chunk_store().open(&path).ok()?);
+        let parts = self.read_hnsw_chunk_parts(&table, index_name, backing.as_ref().as_ref())?;
+        materialization::reserve_elements::<LoadedVectorIndex>(1).ok()?;
+        materialization::reserve_elements::<u8>(parts.store_meta.len()).ok()?;
         Self::assemble_loaded_index(
             parts,
             chunk_id,
             file_stamp(&path),
-            std::sync::Arc::clone(&owned),
+            std::sync::Arc::clone(&backing),
         )
     }
 
@@ -8930,16 +9152,25 @@ impl Engine {
         let Ok(index_id) = self.index_position(table, index_name) else {
             return Vec::new();
         };
-        self.catalog_index_files(table, index_id as u64)
-            .into_iter()
-            .filter_map(|(_, _, path)| Self::open_ivf_chunk(&path, &options))
-            .collect()
+        let mut segments = Vec::new();
+        for (_, _, path) in self.catalog_index_files(table, index_id as u64) {
+            if let Some(segment) = Self::open_ivf_chunk(&path, &options) {
+                segments.push(segment);
+            }
+            if materialization::check_active().is_err() {
+                return Vec::new();
+            }
+        }
+        segments
     }
 
     pub(crate) fn open_ivf_chunk(
         path: &std::path::Path,
         options: &IvfOptions,
     ) -> Option<index::ivf::IvfSegment> {
+        if materialization::active() {
+            return Self::open_budgeted_ivf_chunk(path, options);
+        }
         if options.storage.eq_ignore_ascii_case("scalar_quantization") {
             return Self::decode_ivf_sq_chunk(
                 &storage::chunk_store::read_file(path).ok()?,
@@ -8954,6 +9185,54 @@ impl Engine {
         }
         Self::open_ivf_plain_chunk_mapped(path)
             .or_else(|| Self::decode_ivf_plain_chunk(&storage::chunk_store::read_file(path).ok()?))
+    }
+
+    fn open_budgeted_ivf_chunk(
+        path: &std::path::Path,
+        options: &IvfOptions,
+    ) -> Option<index::ivf::IvfSegment> {
+        use index::ivf::{IvfPart, IvfPqPartData, IvfSqPartData};
+
+        // The direct file and a persisted object slice can both be mapped.
+        // The stored bytes stay backed by that mapping while a decoder builds
+        // owned centroid and posting arrays for quantized layouts.
+        materialization::reserve_elements::<index::ivf::IvfSegment>(1).ok()?;
+        let map = storage::chunk_store::chunk_store().open(path).ok()?;
+        let backing: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(map);
+        let bytes = backing.as_ref().as_ref();
+        let centroids = u32::from_le_bytes(bytes.get(12..16)?.try_into().ok()?) as usize;
+        if options.storage.eq_ignore_ascii_case("scalar_quantization") {
+            materialization::reserve_elements::<(IvfSqPartData, storage::knn_format::IvfSqPart)>(
+                centroids,
+            )
+            .ok()?;
+            materialization::reserve_elements::<u8>(bytes.len()).ok()?;
+            return Self::decode_ivf_sq_chunk(bytes, options.sq_bits);
+        }
+        if options.storage.eq_ignore_ascii_case("product_quantization") {
+            materialization::reserve_elements::<(IvfPqPartData, storage::knn_format::IvfPqPart)>(
+                centroids,
+            )
+            .ok()?;
+            materialization::reserve_elements::<u8>(bytes.len()).ok()?;
+            return Self::decode_ivf_pq_chunk(bytes, options);
+        }
+
+        materialization::reserve_elements::<(IvfPart, [std::ops::Range<usize>; 2])>(centroids)
+            .ok()?;
+        if let Some(index) = Self::map_ivf_plain_chunk(Arc::clone(&backing)) {
+            return Some(index);
+        }
+        // A plain chunk the mapping cannot represent is decoded into owned
+        // parts. Count the vector descriptors in addition to their data.
+        let dimensions = u32::from_le_bytes(bytes.get(8..12)?.try_into().ok()?) as usize;
+        let record_bytes = dimensions
+            .saturating_add(1)
+            .saturating_mul(size_of::<u32>());
+        let rows = bytes.len() / record_bytes;
+        materialization::reserve_elements::<(u32, Vec<f32>)>(rows).ok()?;
+        materialization::reserve_elements::<u8>(bytes.len()).ok()?;
+        Self::decode_ivf_plain_chunk(bytes)
     }
 
     /// Decodes a plain IVF chunk into the heap.
@@ -9001,12 +9280,14 @@ impl Engine {
     /// The vectors and offsets stay in the page cache; the only allocation is
     /// the `Vec` of parts itself (one per centroid), not one per vector.
     fn open_ivf_plain_chunk_mapped(path: &std::path::Path) -> Option<index::ivf::IvfSegment> {
-        use index::ivf::{IvfIndex, IvfPart, IvfSegment, MappedWindow, PassThrough};
         let map = storage::mapped::MappedFile::open(path).ok()?;
-        if map.is_empty() {
-            return None;
-        }
-        let backing: std::sync::Arc<dyn AsRef<[u8]> + Send + Sync> = std::sync::Arc::new(map);
+        Self::map_ivf_plain_chunk(Arc::new(map))
+    }
+
+    fn map_ivf_plain_chunk(
+        backing: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    ) -> Option<index::ivf::IvfSegment> {
+        use index::ivf::{IvfIndex, IvfPart, IvfSegment, MappedWindow, PassThrough};
         let bytes = backing.as_ref().as_ref();
         // `element_size` is 4: a plain chunk stores `f32`.
         let ranges = storage::knn_format::ivf_plain_chunk_ranges(bytes, 4).ok()?;

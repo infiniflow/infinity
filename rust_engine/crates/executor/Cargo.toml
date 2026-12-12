@@ -26,6 +26,7 @@ arrow-buffer.workspace = true
 arrow-schema.workspace = true
 parquet.workspace = true
 tokio.workspace = true
+num-bigint = "0.4"
 ryu = "1.0"
 
 [dev-dependencies]

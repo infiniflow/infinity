@@ -870,7 +870,7 @@ impl<'a> LiteralLike<'a> {
         let body = leading.unwrap_or(pattern);
         let trailing = body.strip_suffix('%');
         let literal = trailing.unwrap_or(body);
-        if literal.contains(['%', '_', escape, '\u{1}']) {
+        if literal.contains(['%', '_', escape]) {
             return None;
         }
         Some(match (leading.is_some(), trailing.is_some()) {
@@ -889,50 +889,82 @@ impl<'a> LiteralLike<'a> {
             Self::Exact(literal) => text == literal,
         }
     }
+
+    pub fn matches_case_insensitive(&self, text: &str) -> bool {
+        let text = fold_like(text);
+        match *self {
+            Self::Contains(literal) => text.contains(&fold_like(literal)),
+            Self::Prefix(literal) => text.starts_with(&fold_like(literal)),
+            Self::Suffix(literal) => text.ends_with(&fold_like(literal)),
+            Self::Exact(literal) => text == fold_like(literal),
+        }
+    }
+}
+
+fn fold_like(text: &str) -> String {
+    text.chars().flat_map(char::to_lowercase).collect()
 }
 
 /// SQL `LIKE`: `%` matches any run of characters, `_` a single character.
-fn like_match(text: &str, pattern: &str, escape: char) -> bool {
+pub fn like_match(text: &str, pattern: &str, escape: char) -> bool {
     if let Some(literal) = LiteralLike::parse(pattern, escape) {
         return literal.matches(text);
     }
-    let t: Vec<char> = text.chars().collect();
-    // collapse `\c` escapes into a marker so they compare literally
-    let mut p: Vec<char> = Vec::new();
+    like_match_pattern(text, pattern, escape, false)
+}
+
+/// Evaluates a general LIKE pattern after the caller has checked for a
+/// literal fast path. ILIKE folds literals only after recognizing escapes.
+pub fn like_match_pattern(text: &str, pattern: &str, escape: char, insensitive: bool) -> bool {
+    #[derive(Clone, Copy)]
+    enum Token {
+        Any,
+        One,
+        Literal(char),
+    }
+
+    let mut tokens = Vec::new();
     let mut it = pattern.chars();
     while let Some(c) = it.next() {
-        if c == escape {
-            if let Some(next) = it.next() {
-                p.push('\u{1}');
-                p.push(next);
-                continue;
-            }
-        }
-        p.push(c);
-    }
-    // dp[i][j] = p[..j] matches t[..i]
-    let mut dp = vec![vec![false; p.len() + 1]; t.len() + 1];
-    dp[0][0] = true;
-    for j in 1..=p.len() {
-        if p[j - 1] == '%' {
-            dp[0][j] = dp[0][j - 1];
+        let token = match c {
+            c if c == escape => Token::Literal(it.next().unwrap_or(c)),
+            '%' => Token::Any,
+            '_' => Token::One,
+            c => Token::Literal(c),
+        };
+        match token {
+            Token::Literal(c) if insensitive => tokens.extend(c.to_lowercase().map(Token::Literal)),
+            token => tokens.push(token),
         }
     }
-    for i in 1..=t.len() {
-        for j in 1..=p.len() {
-            // an escaped character is matched before `%` / `_` are considered
-            dp[i][j] = if j >= 2 && p[j - 2] == '\u{1}' {
-                dp[i - 1][j - 2] && t[i - 1] == p[j - 1]
-            } else {
-                match p[j - 1] {
-                    '%' => dp[i - 1][j] || dp[i][j - 1],
-                    '_' => dp[i - 1][j - 1],
-                    c => dp[i - 1][j - 1] && t[i - 1] == c,
-                }
+    let folded;
+    let text = if insensitive {
+        folded = fold_like(text);
+        folded.as_str()
+    } else {
+        text
+    };
+    // Each column matches one pattern prefix. Keep the previous row's
+    // diagonal before overwriting its cell with the current row.
+    let mut matches = vec![false; tokens.len() + 1];
+    matches[0] = true;
+    for (index, token) in tokens.iter().enumerate() {
+        matches[index + 1] = matches[index] && matches!(token, Token::Any);
+    }
+    for c in text.chars() {
+        let mut diagonal = matches[0];
+        matches[0] = false;
+        for (index, token) in tokens.iter().enumerate() {
+            let above = matches[index + 1];
+            matches[index + 1] = match token {
+                Token::Any => above || matches[index],
+                Token::One => diagonal,
+                Token::Literal(literal) => diagonal && c == *literal,
             };
+            diagonal = above;
         }
     }
-    dp[t.len()][p.len()]
+    matches[tokens.len()]
 }
 
 /// Evaluates a scalar function. The name must be one of the functions registered

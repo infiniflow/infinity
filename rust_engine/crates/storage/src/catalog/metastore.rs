@@ -21,6 +21,8 @@
 //! It backs catalog/meta, ID counters, row records and tombstones — the subset
 //! of RocksDB usage that Infinity relies on.
 
+use std::sync::Mutex;
+
 use ::common::{Error, Result};
 
 /// A transactional key-value store for metadata.
@@ -30,7 +32,19 @@ use ::common::{Error, Result};
 /// both puts and deletes ([`MetaStore::atomic_batch`]), and `Merge` runs the
 /// numeric `String2UInt64AddOperator` ([`MetaStore::merge`]).
 pub trait MetaStore: Send + Sync {
+    /// Serialises callers that must read a value before preparing an atomic
+    /// batch. Callers sharing a store must obtain the same lock.
+    fn read_modify_write_lock(&self) -> &Mutex<()> {
+        static LOCK: Mutex<()> = Mutex::new(());
+        &LOCK
+    }
+
     fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>>;
+    /// A consistent read view for a query that resolves several catalog keys.
+    /// The allowance covers every key/value copied out of the backing store.
+    fn read_snapshot(&self, _allowance: usize) -> Result<Box<dyn MetaStore + '_>> {
+        Err(Error::NotSupport("metadata read snapshots".into()))
+    }
     fn put(&self, key: &[u8], value: &[u8]) -> Result<()>;
     fn delete(&self, key: &[u8]) -> Result<()>;
     /// C++: `KVInstance::Put` / `KVInstance::Delete` + `Commit` — one

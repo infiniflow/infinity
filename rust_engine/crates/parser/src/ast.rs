@@ -36,18 +36,35 @@ pub enum Literal {
 impl Literal {
     /// `.slt`-style text rendering (REAL uses fixed 6 decimals, per PoC H).
     pub fn to_slt_string(&self) -> String {
+        self.to_string()
+    }
+}
+
+impl std::fmt::Display for Literal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Literal::Int(i) => i.to_string(),
-            Literal::Float(f) => format!("{f:.6}"),
-            Literal::Str(s) => s.clone(),
-            Literal::Null => "null".to_string(),
-            Literal::Array(items) => format!("[{}]", items.join(",")),
-            Literal::Vector(items) => {
-                let parts: Vec<String> = items.iter().map(|x| x.to_string()).collect();
-                format!("[{}]", parts.join(","))
-            }
+            Literal::Int(i) => write!(f, "{i}"),
+            Literal::Float(value) => write!(f, "{value:.6}"),
+            Literal::Str(s) => f.write_str(s),
+            Literal::Null => f.write_str("null"),
+            Literal::Array(items) => format_literal_items(f, items),
+            Literal::Vector(items) => format_literal_items(f, items),
         }
     }
+}
+
+fn format_literal_items<T: std::fmt::Display>(
+    f: &mut std::fmt::Formatter<'_>,
+    items: &[T],
+) -> std::fmt::Result {
+    f.write_str("[")?;
+    for (at, item) in items.iter().enumerate() {
+        if at > 0 {
+            f.write_str(",")?;
+        }
+        write!(f, "{item}")?;
+    }
+    f.write_str("]")
 }
 
 /// A binary arithmetic operator.

@@ -539,14 +539,14 @@ pub fn open_store(path: &std::path::Path) -> ::common::Result<std::sync::Arc<dyn
 pub use crc::crc32_ieee;
 pub use format::{
     block_dir, chunk_index_file, column_file, column_layout, column_outline_file, data_file_body,
-    date_to_days, datetime_to_pair, decode_data_file, element_width, embedding_column_layout,
-    encode_data_file, fulltext_base_name, fulltext_files, pack_column, pack_column_with_layout,
-    pack_tensor_body, parse_flat, parse_nested_f64, parse_tensorarray_f64, push_embedding_element,
-    read_block, read_embedding_element, segment_index_dir, sparse_slot, split_body,
-    split_body_for_layout, split_top_level, strip_one_bracket, time_to_secs,
-    varlen_count_offset_slot, write_block, BlockColumn, BlockColumns, BlockId, BlockVersionFile,
-    ColumnBody, ColumnLayout, FormatError, RawBlockColumn, DATA_FILE_MAGIC, DEFAULT_BLOCK_CAPACITY,
-    VERSION_FILE,
+    date_to_days, datetime_to_pair, days_to_date, decode_data_file, element_width,
+    embedding_column_layout, encode_data_file, fulltext_base_name, fulltext_files, pack_column,
+    pack_column_with_layout, pack_tensor_body, parse_flat, parse_nested_f64, parse_tensorarray_f64,
+    push_embedding_element, read_block, read_embedding_element, secs_to_time, segment_index_dir,
+    sparse_slot, split_body, split_body_for_layout, split_top_level, strip_one_bracket,
+    time_to_secs, varlen_count_offset_slot, write_block, BlockColumn, BlockColumns, BlockId,
+    BlockVersionFile, ColumnBody, ColumnLayout, FormatError, RawBlockColumn, DATA_FILE_MAGIC,
+    DEFAULT_BLOCK_CAPACITY, VERSION_FILE,
 };
 pub use invertedindex::format::{
     append_fst_trailer, decode_column_lengths, decode_term_meta, encode_column_lengths,
@@ -565,7 +565,7 @@ pub use knn_format::{
     VERTEX_LX_SIZE,
 };
 pub use metastore::MetaStore;
-pub use metastore_rocks::RocksMetaStore;
+pub use metastore_rocks::{RocksMetaStore, PG_OID_PREFIX};
 pub use mvcc::{BlockVersion, CreateField};
 pub use virtual_store::{
     string_to_storage_type, Compressor, FileAccessMode, FileHandle, StorageType, VirtualStore,

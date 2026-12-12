@@ -25,7 +25,7 @@ use std::path::Path;
 ///
 /// C++: `VERSION` (`src/common/default_values.cppm`). Kept as a constant so the
 /// default, the check in `Config::validate` and the accessor cannot disagree.
-pub const BUILD_VERSION: &str = "0.7.5";
+pub const BUILD_VERSION: &str = common::INFINITY_VERSION;
 
 pub const DEFAULT_CHECKPOINT_INTERVAL_SECS: u64 = 20;
 pub const DEFAULT_OPTIMIZE_INTERVAL_SECS: u64 = 30;
@@ -136,6 +136,7 @@ pub struct Config {
 
     server_address: String,
     postgres_port: u16,
+    postgres_autocommit_writes: bool,
     http_port: u16,
     client_port: u16,
     connection_pool_size: u32,
@@ -216,6 +217,7 @@ impl Default for Config {
                 .unwrap_or(1),
             server_address: "0.0.0.0".into(),
             postgres_port: 5432,
+            postgres_autocommit_writes: false,
             http_port: 23820,
             client_port: 23817,
             connection_pool_size: 128,
@@ -414,6 +416,9 @@ impl Config {
             ("network", "peer_port") => {}   // discard; see above
             ("network", "server_address") => self.server_address = string(),
             ("network", "postgres_port") => self.postgres_port = integer()? as u16,
+            ("network", "postgres_autocommit_writes") => {
+                self.postgres_autocommit_writes = boolean()?
+            }
             ("network", "http_port") => self.http_port = integer()? as u16,
             ("network", "client_port") => self.client_port = integer()? as u16,
             ("network", "connection_pool_size") => self.connection_pool_size = integer()? as u32,
@@ -777,6 +782,10 @@ impl Config {
             ("cpu_limit", self.cpu_limit.to_string()),
             ("server_address", self.server_address.clone()),
             ("postgres_port", self.postgres_port.to_string()),
+            (
+                "postgres_autocommit_writes",
+                self.postgres_autocommit_writes.to_string(),
+            ),
             ("http_port", self.http_port.to_string()),
             ("client_port", self.client_port.to_string()),
             (

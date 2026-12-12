@@ -28,6 +28,7 @@ use ::common::{Error, Result};
 use expression::Value;
 
 use crate::columnar::{column_for_rows, Batch, ColumnData};
+use crate::engine::pg_compat::materialization;
 
 /// `DEFAULT_BLOCK_CAPACITY` / `DEFAULT_VECTOR_SIZE`
 /// (`src/common/default_values.cppm:58`): the row count of one chunk.
@@ -108,6 +109,7 @@ impl DataChunk {
                 self.capacity
             )));
         }
+        materialization::reserve_row(row)?;
         for (column, value) in self.columns.iter_mut().zip(row) {
             column.push_value(value);
         }
@@ -118,22 +120,24 @@ impl DataChunk {
     /// Appends `count` rows of `other`, starting at row `offset`
     /// (C++ `DataBlock::AppendWith`). The count is clamped to what `other` still
     /// has and what this chunk can still hold.
-    pub fn append_with(&mut self, other: &DataChunk, offset: usize, count: usize) {
+    pub fn append_with(&mut self, other: &DataChunk, offset: usize, count: usize) -> Result<()> {
         if offset >= other.row_count {
-            return;
+            return Ok(());
         }
         let count = count
             .min(other.row_count - offset)
             .min(self.available_capacity());
         if count == 0 {
-            return;
+            return Ok(());
         }
+        other.reserve_row_copy(offset, count)?;
         let order: Vec<usize> = (offset..offset + count).collect();
         for (dst, src) in self.columns.iter_mut().zip(&other.columns) {
             let part = src.permute(&order);
             dst.append(&part);
         }
         self.row_count += count;
+        Ok(())
     }
 
     /// The cell at `(row, column)`.
@@ -175,6 +179,38 @@ impl DataChunk {
             .collect()
     }
 
+    pub(crate) fn into_rows_checked(self) -> Result<Vec<Vec<Value>>> {
+        self.reserve_row_copy(0, self.row_count)?;
+        Ok(self.into_rows())
+    }
+
+    pub(crate) fn collect_rows(blocks: impl IntoIterator<Item = Self>) -> Result<Vec<Vec<Value>>> {
+        let mut rows = Vec::new();
+        for block in blocks {
+            rows.extend(block.into_rows_checked()?);
+        }
+        Ok(rows)
+    }
+
+    pub(crate) fn reserve_row_copy(&self, offset: usize, count: usize) -> Result<()> {
+        if !materialization::active() {
+            return Ok(());
+        }
+        let slots = size_of::<Vec<Value>>()
+            .saturating_add(self.columns.len().saturating_mul(size_of::<Value>()))
+            .saturating_mul(count);
+        let text_bytes = self
+            .columns
+            .iter()
+            .filter_map(|column| match column {
+                ColumnData::Utf8 { text, .. } => Some(text),
+                _ => None,
+            })
+            .flat_map(|text| (offset..offset + count).map(|row| text.get(row).len()))
+            .fold(0_usize, usize::saturating_add);
+        materialization::reserve(slots.saturating_add(text_bytes).saturating_mul(2))
+    }
+
     /// The chunk as a result block: the same columns, no copying.
     pub fn into_batch(self, columns: Vec<String>) -> Batch {
         Batch::new(columns, self.columns, self.row_count)
@@ -182,7 +218,7 @@ impl DataChunk {
 
     /// Splits `rows` into chunks of [`DEFAULT_VECTOR_SIZE`] rows. An empty input
     /// produces no chunk.
-    pub fn from_rows(column_count: usize, rows: Vec<Vec<Value>>) -> Vec<DataChunk> {
+    pub fn from_rows(column_count: usize, rows: Vec<Vec<Value>>) -> Result<Vec<DataChunk>> {
         let mut chunks: Vec<DataChunk> = Vec::new();
         let mut current = Self::typed(column_count, &rows);
         for row in rows {
@@ -198,15 +234,13 @@ impl DataChunk {
             // materialised relation, so this is a defensive guard only).
             let mut row = row;
             row.resize(column_count, Value::Null);
-            // push_row cannot fail here: the width is fixed and the chunk is not
-            // full.
-            let _ = current.push_row(&row);
+            current.push_row(&row)?;
         }
         if current.row_count() > 0 {
             current.finalize();
             chunks.push(current);
         }
-        chunks
+        Ok(chunks)
     }
 
     /// A chunk whose columns already carry the types the rows ask for, so the
@@ -237,7 +271,7 @@ mod tests {
     #[test]
     fn splits_8193_rows_at_the_chunk_boundary() {
         let rows: Vec<Vec<Value>> = (0..8193).map(row).collect();
-        let chunks = DataChunk::from_rows(2, rows);
+        let chunks = DataChunk::from_rows(2, rows).unwrap();
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].row_count(), DEFAULT_VECTOR_SIZE);
         assert_eq!(chunks[1].row_count(), 1);
@@ -253,33 +287,33 @@ mod tests {
     #[test]
     fn append_with_crosses_the_chunk_boundary() {
         let rows: Vec<Vec<Value>> = (0..8193).map(row).collect();
-        let chunks = DataChunk::from_rows(2, rows);
+        let chunks = DataChunk::from_rows(2, rows).unwrap();
         let mut target = DataChunk::new(2);
         // Copy rows 8180..8193, which straddle the two chunks: 8180..8192 come
         // from the first one, the last row from the second.
-        target.append_with(&chunks[0], 8180, 13);
+        target.append_with(&chunks[0], 8180, 13).unwrap();
         assert_eq!(target.row_count(), 12);
-        target.append_with(&chunks[1], 0, 13);
+        target.append_with(&chunks[1], 0, 13).unwrap();
         assert_eq!(target.row_count(), 13);
         assert_eq!(target.get(11, 0), Some(Value::Int(8191)));
         assert_eq!(target.get(12, 0), Some(Value::Int(8192)));
         // A full chunk refuses the append instead of overflowing.
         let mut full = DataChunk::new(2);
-        full.append_with(&chunks[0], 0, 9000);
+        full.append_with(&chunks[0], 0, 9000).unwrap();
         assert!(full.is_full());
-        full.append_with(&chunks[1], 0, 1);
+        full.append_with(&chunks[1], 0, 1).unwrap();
         assert_eq!(full.row_count(), DEFAULT_VECTOR_SIZE);
     }
 
     #[test]
     fn append_with_never_overflows_a_full_chunk() {
-        let chunks = DataChunk::from_rows(2, (0..8193).map(row).collect());
+        let chunks = DataChunk::from_rows(2, (0..8193).map(row).collect()).unwrap();
         let mut target = DataChunk::new(2);
-        target.append_with(&chunks[0], 0, 8180);
+        target.append_with(&chunks[0], 0, 8180).unwrap();
         assert_eq!(target.row_count(), 8180);
         // 8180 + 13 does not fit into the 8192-row chunk, so only the 12 rows
         // the chunk still has room for are copied.
-        target.append_with(&chunks[0], 8180, 13);
+        target.append_with(&chunks[0], 8180, 13).unwrap();
         assert_eq!(target.row_count(), DEFAULT_VECTOR_SIZE);
         assert!(target.is_full());
         assert_eq!(target.get(8179, 0), Some(Value::Int(8179)));
@@ -288,9 +322,9 @@ mod tests {
 
     #[test]
     fn append_with_clamps_to_the_source_remainder() {
-        let chunks = DataChunk::from_rows(2, (0..5).map(row).collect());
+        let chunks = DataChunk::from_rows(2, (0..5).map(row).collect()).unwrap();
         let mut target = DataChunk::new(2);
-        target.append_with(&chunks[0], 3, 100);
+        target.append_with(&chunks[0], 3, 100).unwrap();
         assert_eq!(target.row_count(), 2);
         assert_eq!(
             target.row(0),
@@ -310,7 +344,7 @@ mod tests {
     #[test]
     fn into_rows_round_trips_from_rows() {
         let rows: Vec<Vec<Value>> = (0..3).map(row).collect();
-        let chunks = DataChunk::from_rows(2, rows.clone());
+        let chunks = DataChunk::from_rows(2, rows.clone()).unwrap();
         let back: Vec<Vec<Value>> = chunks.into_iter().flat_map(DataChunk::into_rows).collect();
         assert_eq!(back, rows);
     }
@@ -318,7 +352,10 @@ mod tests {
     #[test]
     fn a_chunk_becomes_a_batch_without_touching_the_rows() {
         let rows: Vec<Vec<Value>> = (0..4).map(row).collect();
-        let chunk = DataChunk::from_rows(2, rows.clone()).pop().unwrap();
+        let chunk = DataChunk::from_rows(2, rows.clone())
+            .unwrap()
+            .pop()
+            .unwrap();
         let batch = chunk.into_batch(vec!["id".into(), "name".into()]);
         assert_eq!(batch.row_count, 4);
         assert_eq!(batch.rows(), rows);
@@ -374,7 +411,7 @@ mod tests {
             vec![Value::Bool(true)],
             vec![Value::Bool(false)],
         ];
-        let chunk = DataChunk::from_rows(1, rows).pop().unwrap();
+        let chunk = DataChunk::from_rows(1, rows).unwrap().pop().unwrap();
         assert_eq!(chunk.get(0, 0), Some(Value::Null));
         assert_eq!(chunk.get(1, 0), Some(Value::Bool(true)));
         assert_eq!(chunk.get(2, 0), Some(Value::Bool(false)));
@@ -382,7 +419,7 @@ mod tests {
 
     #[test]
     fn an_empty_input_produces_no_chunk() {
-        assert!(DataChunk::from_rows(3, Vec::new()).is_empty());
+        assert!(DataChunk::from_rows(3, Vec::new()).unwrap().is_empty());
         let empty = DataChunk::new(3);
         assert_eq!(empty.row_count(), 0);
         assert_eq!(empty.column_count(), 3);

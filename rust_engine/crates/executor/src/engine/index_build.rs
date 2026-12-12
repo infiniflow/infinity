@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::engine::pg_compat::materialization;
 use catalog::IndexMeta;
 use index::maintain::IndexMaintainer;
 
@@ -1674,6 +1675,9 @@ impl Engine {
                         total += index.bytes;
                         loaded.push(Arc::new(index));
                     }
+                    if materialization::check_active().is_err() {
+                        return;
+                    }
                 }
                 if !loaded.is_empty() {
                     let mut tables = self.tables.lock().unwrap();
@@ -1733,7 +1737,7 @@ impl Engine {
                 }
             } else if im.index_type.eq_ignore_ascii_case("IVF") {
                 let segments = self.load_ivf_indexes(&im.table, &im.name);
-                if !segments.is_empty() {
+                if !segments.is_empty() && materialization::check_active().is_ok() {
                     let tkey = self.table_key(&im.table);
                     self.tables
                         .lock()
@@ -2809,7 +2813,7 @@ impl Engine {
                 crate::engine::state::seal_text_index_gated(&shared).await?;
                 self.record_sealed_text_chunks_of_at(table, index_id, ts)
                     .await;
-                Ok(())
+                Ok::<(), Error>(())
             })
             .await?;
         }
@@ -5298,7 +5302,9 @@ impl Engine {
             .get(&key)
             .and_then(|e| e.sparse.get(&index_id).cloned());
         if let Some(shared) = shared {
-            shared.write().unwrap().seal();
+            if let Err(error) = shared.write().unwrap().seal() {
+                common::log_warn!("could not seal BMP index {index_id} on {table}: {error}");
+            }
         }
     }
 

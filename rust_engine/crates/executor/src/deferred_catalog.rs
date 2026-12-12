@@ -113,6 +113,10 @@ impl MetaStore for DeferredCatalogStore {
         self.inner.get(key)
     }
 
+    fn read_snapshot(&self, allowance: usize) -> Result<Box<dyn MetaStore + '_>> {
+        self.inner.read_snapshot(allowance)
+    }
+
     fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
         self.log_before(&[key.to_vec()])?;
         self.inner.put(key, value)

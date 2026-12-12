@@ -1366,76 +1366,104 @@ impl IndexFilterEvaluatorFulltext {
 
     /// C++ `Evaluate`: the rows whose documents match the query tree.
     pub fn evaluate(&self, ctx: &IndexEvalContext<'_>) -> Result<Bitmask> {
+        self.evaluate_with_budget(ctx, |_| Ok(()))
+    }
+
+    /// Evaluate with the caller's allocation budget for intermediate sets and
+    /// masks. The index provider accounts for its own posting buffers.
+    pub fn evaluate_with_budget(
+        &self,
+        ctx: &IndexEvalContext<'_>,
+        reserve: impl Fn(usize) -> Result<()>,
+    ) -> Result<Bitmask> {
         let index = ctx
             .fulltext
             .ok_or_else(|| Error::Unexpected("full-text evaluator needs an index".into()))?;
-        let mut mask = Bitmask::all_false(ctx.row_count);
-        let terms = self.query_tree.terms();
-        let docs = match &self.query_tree {
+        self.evaluate_tree(&self.query_tree, index, ctx.row_count, &reserve)
+    }
+
+    fn evaluate_tree(
+        &self,
+        query: &FulltextQuery,
+        index: &dyn FulltextIndex,
+        row_count: u32,
+        reserve: &impl Fn(usize) -> Result<()>,
+    ) -> Result<Bitmask> {
+        let set_for = |child: &FulltextQuery| -> Result<BTreeSet<u32>> {
+            if let FulltextQuery::Term(term) = child {
+                let rows = index.postings(term);
+                reserve_fulltext_rows(reserve, rows.len())?;
+                Ok(rows.into_iter().collect())
+            } else {
+                let mask = self.evaluate_tree(child, index, row_count, reserve)?;
+                reserve_fulltext_rows(reserve, mask.count_true() as usize)?;
+                Ok((0..row_count).filter(|row| mask.is_true(*row)).collect())
+            }
+        };
+        let docs = match query {
             FulltextQuery::Term(t) => index.postings(t),
             FulltextQuery::And(children) => {
                 let mut acc: Option<BTreeSet<u32>> = None;
                 for child in children {
-                    let set: BTreeSet<u32> = if let FulltextQuery::Term(t) = child {
-                        index.postings(t).into_iter().collect()
-                    } else {
-                        // nested boolean node: evaluate through a child evaluator
-                        let mut sub = self.clone();
-                        sub.query_tree = child.clone();
-                        sub.optimized = true;
-                        let sub_mask = sub.evaluate(ctx)?;
-                        (0..ctx.row_count)
-                            .filter(|r| sub_mask.is_true(*r))
-                            .collect()
-                    };
+                    let set = set_for(child)?;
                     acc = Some(match acc {
                         None => set,
-                        Some(prev) => prev.intersection(&set).copied().collect(),
+                        Some(prev) => {
+                            reserve_fulltext_rows(reserve, prev.len().min(set.len()))?;
+                            prev.intersection(&set).copied().collect()
+                        }
                     });
                 }
-                acc.unwrap_or_default().into_iter().collect()
+                let intersection = acc.unwrap_or_default();
+                reserve(intersection.len().saturating_mul(size_of::<u32>()))?;
+                intersection.into_iter().collect()
             }
             FulltextQuery::Or(children) => {
-                let mut sets: Vec<BTreeSet<u32>> = Vec::new();
-                for child in children {
-                    let set: BTreeSet<u32> = if let FulltextQuery::Term(t) = child {
-                        index.postings(t).into_iter().collect()
-                    } else {
-                        let mut sub = self.clone();
-                        sub.query_tree = child.clone();
-                        sub.optimized = true;
-                        let sub_mask = sub.evaluate(ctx)?;
-                        (0..ctx.row_count)
-                            .filter(|r| sub_mask.is_true(*r))
-                            .collect()
-                    };
-                    sets.push(set);
-                }
-                let minimum = self.minimum_should_match.min(sets.len());
                 let mut counts: BTreeMap<u32, usize> = BTreeMap::new();
-                for set in &sets {
-                    for doc in set {
-                        *counts.entry(*doc).or_default() += 1;
+                for child in children {
+                    for doc in set_for(child)? {
+                        if let Some(count) = counts.get_mut(&doc) {
+                            *count += 1;
+                        } else {
+                            reserve_fulltext_rows(reserve, 1)?;
+                            counts.insert(doc, 1);
+                        }
                     }
                 }
+                let minimum = self.minimum_should_match.min(children.len()).max(1);
+                reserve(counts.len().saturating_mul(size_of::<u32>()))?;
                 counts
                     .into_iter()
-                    .filter(|(_, n)| *n >= minimum.max(1))
+                    .filter(|(_, n)| *n >= minimum)
                     .map(|(doc, _)| doc)
                     .collect()
             }
         };
+        // Providers with an infallible postings method can latch a budget
+        // error. Check it even when the last posting list came back empty.
+        reserve_fulltext_rows(reserve, docs.len())?;
+        let mut mask = Bitmask::all_false(row_count);
+        let terms = (self.score_threshold > 0.0).then(|| query.terms());
         for doc in docs {
-            if doc >= ctx.row_count {
+            if doc >= row_count {
                 continue;
             }
-            if self.score_threshold > 0.0 && index.score(doc, &terms) < self.score_threshold {
+            if terms
+                .as_ref()
+                .is_some_and(|terms| index.score(doc, terms) < self.score_threshold)
+            {
                 continue;
             }
             mask.set_true(doc);
         }
         Ok(mask)
     }
+}
+
+fn reserve_fulltext_rows(reserve: &impl Fn(usize) -> Result<()>, rows: usize) -> Result<()> {
+    // Includes tree node and bitmap-container overhead as well as the row
+    // keys. An empty set needs no row storage.
+    reserve(rows.saturating_mul(size_of::<[usize; 4]>()))
 }
 
 /// C++ `IndexFilterEvaluatorSecondary` (the typed `...T` instantiation).

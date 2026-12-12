@@ -66,6 +66,7 @@ mod float_secondary_ut;
 mod fulltext_big_ut;
 #[cfg(test)]
 mod integer_key_order_ut;
+pub mod pg_compat;
 pub(crate) mod statements;
 #[cfg(test)]
 mod tests_ut;

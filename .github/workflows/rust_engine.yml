@@ -7,9 +7,8 @@ name: rust_engine
 # workflows (tests.yml / slow_tests.yml), so nothing here builds C++.
 #
 # Each suite is written once and run per architecture; every trigger covers
-# both amd64 and arm64. `macos` is the one exception: a single Apple Silicon
-# lane that builds the whole workspace and runs the tests that do not need the
-# Linux-only resource root.
+# both amd64 and arm64. `macos` builds the workspace on Apple Silicon, and the
+# PG compatibility lane runs fixed-client checks against the amd64 artifact.
 
 on:
   push:
@@ -18,6 +17,7 @@ on:
       - 'python/restart_test/**'
       - 'python/test_pysdk/**'
       - 'tools/run_restart_test.py'
+      - 'tools/pg_compat/**'
       - '.github/workflows/rust_engine.yml'
   pull_request:
     paths:
@@ -26,6 +26,7 @@ on:
       - 'python/test_pysdk/**'
       - 'go/**'
       - 'tools/run_restart_test.py'
+      - 'tools/pg_compat/**'
       - '.github/workflows/rust_engine.yml'
   schedule:
     - cron: '0 18 * * *' # nightly: the arm64 lane
@@ -983,6 +984,53 @@ jobs:
           fi
           pkill -f "bin/infinity --config" || true
 
+  pg-compat:
+    name: PostgreSQL and pinned DBX compatibility
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v8
+        with:
+          name: bin-amd64
+          path: bin
+      - uses: astral-sh/setup-uv@v7
+      - uses: mozilla-actions/sccache-action@v0.0.9
+      - name: Install the protocol test tools
+        working-directory: rust_engine
+        run: |
+          rustup toolchain install --profile minimal
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang mold postgresql-client libssl-dev pkg-config
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tools/pg_compat/dbx-contract
+      - name: Build the pinned DBX probe
+        working-directory: rust_engine
+        run: cargo build --locked --manifest-path ../tools/pg_compat/dbx-contract/Cargo.toml
+        env:
+          SCCACHE_GHA_ENABLED: true
+      - name: Verify PostgreSQL and DBX behavior
+        run: |
+          chmod +x bin/infinity
+          uv run --no-project --python 3.13 python tools/pg_compat/baseline.py bin/infinity \
+            --probe tools/pg_compat/dbx-contract/target/debug/infinity-dbx-contract \
+            --require-probe-success \
+            --test-startup --test-identity --test-read-only --test-schema --test-catalog \
+            --test-columns --test-values --test-cancel --test-autocommit --test-locator
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: pg-compat-results
+          include-hidden-files: true
+          path: |
+            .scratch/pg-compat/baseline-*/**/*.json
+            .scratch/pg-compat/baseline-*/**/*.jsonl
+            .scratch/pg-compat/baseline-*/**/*.log
+            .scratch/pg-compat/baseline-*/**/dbx.stdout
+            .scratch/pg-compat/baseline-*/**/dbx.stderr
+          retention-days: 7
+
   slow:
     # slow_tests.yml runs, nightly, what a pull request never pays for:
     # SLOW_-marked gtests, repeated kill -9 loops, sanitizer builds, MinIO,
@@ -1240,6 +1288,7 @@ jobs:
       - sdk-py
       - sdk-go
       - sdk-http
+      - pg-compat
     if: always()
     runs-on: ubuntu-slim
     steps:

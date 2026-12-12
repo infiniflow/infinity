@@ -1825,7 +1825,16 @@ pub fn read_tables_of_db(store: &dyn MetaStore, db_name: &str) -> Result<Vec<Tab
     if is_dropped(store, &dropped_db_key(db_name, db_ts, &db_id.to_string()))? {
         return Ok(Vec::new());
     }
-    let prefix = key::catalog_db_table_prefix(&db_id.to_string());
+    read_tables_in_database(store, db_name, db_id)
+}
+
+fn read_tables_in_database(
+    store: &dyn MetaStore,
+    db_name: &str,
+    db_id: u64,
+) -> Result<Vec<TableLayout>> {
+    let db_id_key = db_id.to_string();
+    let prefix = key::catalog_db_table_prefix(&db_id_key);
     let mut newest: std::collections::HashMap<String, (u64, u64)> = Default::default();
     for (k, v) in store.scan_prefix(prefix.as_bytes())? {
         let key = String::from_utf8_lossy(&k).to_string();
@@ -1846,9 +1855,13 @@ pub fn read_tables_of_db(store: &dyn MetaStore, db_name: &str) -> Result<Vec<Tab
     names.sort();
     let mut out = Vec::new();
     for (table_name, ts, table_id) in names {
+        let table_id_key = table_id.to_string();
         if is_dropped(
             store,
-            &dropped_table_key(&db_id.to_string(), &table_name, ts, &table_id.to_string()),
+            &dropped_table_key(&db_id_key, &table_name, ts, &table_id_key),
+        )? || is_dropped(
+            store,
+            &renamed_table_key(&db_id_key, &table_name, ts, &table_id_key),
         )? {
             continue;
         }
@@ -1865,7 +1878,7 @@ pub fn read_tables_of_db(store: &dyn MetaStore, db_name: &str) -> Result<Vec<Tab
     Ok(out)
 }
 
-/// Reads a C++-layout catalog back, one entry per table.
+/// Reads live database identities in ID order, including empty databases.
 ///
 /// A name resolves to its **newest** record - the reference picks the record
 /// with the highest `commit_ts` at or below the reader's begin ts
@@ -1873,20 +1886,22 @@ pub fn read_tables_of_db(store: &dyn MetaStore, db_name: &str) -> Result<Vec<Tab
 /// against its `drop|…` marker. Both halves matter: `DROP` leaves the record in
 /// place, so a re-created name has two records and only the marker says which
 /// one is live.
-pub fn read_layout(store: &dyn MetaStore) -> Result<Vec<TableLayout>> {
+pub fn read_databases(store: &dyn MetaStore) -> Result<Vec<(u64, String)>> {
     // `catalog|db|{name}|{ts}` -> the id, newest ts per name. Note
     // `catalog_db_prefix("")` would emit a doubled pipe.
     let mut newest_db: std::collections::HashMap<String, (u64, u64)> =
         std::collections::HashMap::new();
     for (k, v) in store.scan_prefix(b"catalog|db|")? {
-        let key = String::from_utf8_lossy(&k).to_string();
-        // The name may itself contain '|', so take the last two fields off the
-        // right.
-        let mut it = key.rsplitn(3, '|');
-        let ts = it.next().and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
-        let name = it.next().unwrap_or_default().to_string();
+        let key = String::from_utf8_lossy(&k);
+        let Some((name, ts)) = key
+            .strip_prefix("catalog|db|")
+            .and_then(|versioned| versioned.rsplit_once('|'))
+        else {
+            continue;
+        };
+        let ts = ts.parse::<u64>().unwrap_or(0);
         let id = String::from_utf8_lossy(&v).parse().unwrap_or(0);
-        let slot = newest_db.entry(name).or_insert((0, 0));
+        let slot = newest_db.entry(name.to_owned()).or_insert((0, 0));
         if ts >= slot.0 {
             *slot = (ts, id);
         }
@@ -1899,51 +1914,14 @@ pub fn read_layout(store: &dyn MetaStore) -> Result<Vec<TableLayout>> {
         dbs.push((id, name));
     }
     dbs.sort();
+    Ok(dbs)
+}
 
+/// Reads a C++-layout catalog back, one entry per live table.
+pub fn read_layout(store: &dyn MetaStore) -> Result<Vec<TableLayout>> {
     let mut out = Vec::new();
-    for (db_id, db_name) in &dbs {
-        let prefix = key::catalog_db_table_prefix(&db_id.to_string());
-        // `catalog|tbl|{db_id}|{name}|{ts}` -> `(ts, id)`, newest per name.
-        let mut newest_table: std::collections::HashMap<String, (u64, u64)> =
-            std::collections::HashMap::new();
-        for (k, v) in store.scan_prefix(prefix.as_bytes())? {
-            let key = String::from_utf8_lossy(&k).to_string();
-            let mut it = key.rsplitn(2, '|');
-            let ts = it.next().and_then(|t| t.parse::<u64>().ok()).unwrap_or(0);
-            let rest = it.next().unwrap_or_default().to_string();
-            // `catalog|tbl|{db_id}|{table_name}` - the name is the 4th field.
-            let table_name = rest.splitn(4, '|').nth(3).unwrap_or_default().to_string();
-            let table_id: u64 = String::from_utf8_lossy(&v).parse().unwrap_or(0);
-            let slot = newest_table.entry(table_name).or_insert((0, 0));
-            if ts >= slot.0 {
-                *slot = (ts, table_id);
-            }
-        }
-        let mut names: Vec<(String, u64, u64)> = newest_table
-            .into_iter()
-            .map(|(name, (ts, id))| (name, ts, id))
-            .collect();
-        names.sort();
-        for (table_name, ts, table_id) in names {
-            if is_dropped(
-                store,
-                &dropped_table_key(&db_id.to_string(), &table_name, ts, &table_id.to_string()),
-            )? || is_dropped(
-                store,
-                &renamed_table_key(&db_id.to_string(), &table_name, ts, &table_id.to_string()),
-            )? {
-                continue;
-            }
-            let (columns, next_column_id) = read_columns(store, *db_id, table_id)?;
-            out.push(TableLayout {
-                db_name: db_name.clone(),
-                db_id: *db_id,
-                table_name,
-                table_id,
-                columns,
-                next_column_id,
-            });
-        }
+    for (db_id, db_name) in read_databases(store)? {
+        out.extend(read_tables_in_database(store, &db_name, db_id)?);
     }
     Ok(out)
 }

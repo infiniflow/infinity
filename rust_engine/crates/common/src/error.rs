@@ -59,6 +59,15 @@ pub enum Error {
     #[error("invalid argument: {0}")]
     Invalid(String),
 
+    #[error("{message}")]
+    SqlState { code: &'static str, message: String },
+
+    #[error("resource limit: {0}")]
+    ResourceLimit(String),
+
+    #[error("canceling statement due to user request")]
+    Cancelled,
+
     /// C++ `Status::NoColumnDefined` (3048): a `CREATE TABLE` without a column
     /// definition. The status keeps the bare message
     /// ("Try to define Table {name} without any column."), so `Display` does too.

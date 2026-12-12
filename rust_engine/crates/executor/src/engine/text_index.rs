@@ -13,6 +13,7 @@
 // limitations under the License.
 
 use super::*;
+use crate::engine::pg_compat::materialization;
 use storage::invertedindex::chunk_manifest::ChunkManifest;
 
 /// Sorts a posting list by row id and collapses repeated rows, keeping the
@@ -313,6 +314,30 @@ pub(crate) fn prepare_doc(seq: u64, text: &str, tokenizer: &TextTokenizer) -> Pr
     {
         terms = tokenize_index_terms(text, tokenizer);
     }
+    prepared_doc(seq, terms)
+}
+
+/// Room for the token list and the entries a query-triggered rebuild adds to
+/// its staging index. The index is published only after the build succeeds.
+pub(crate) fn prepare_bounded_doc(
+    seq: u64,
+    text: &str,
+    tokenizer: &TextTokenizer,
+) -> Result<PreparedDoc> {
+    if !materialization::active() {
+        return Ok(prepare_doc(seq, text, tokenizer));
+    }
+    let doc = prepared_doc(seq, tokenize_bounded_index_terms(text, tokenizer)?);
+    materialization::reserve_elements::<(
+        String,
+        TermPostings,
+        std::collections::BTreeMap<u64, u16>,
+    )>(doc.terms.len())?;
+    materialization::reserve(doc.cost.saturating_mul(3))?;
+    Ok(doc)
+}
+
+fn prepared_doc(seq: u64, terms: Vec<(String, u32, u16)>) -> PreparedDoc {
     let cost = 64
         + terms
             .iter()
@@ -875,30 +900,30 @@ impl MemoryIndexer {
     /// `row -> payload` for `term`, oldest source first so the newest write
     /// wins: a `Load`ed spill segment, then the spill runs, then the memory
     /// tail. Only a `rankfeatures` column has entries.
-    pub(crate) fn doc_payloads(&self, term: &str) -> std::collections::BTreeMap<u64, u16> {
+    pub(crate) fn doc_payloads(&self, term: &str) -> Result<std::collections::BTreeMap<u64, u16>> {
         let mut out = std::collections::BTreeMap::new();
         let mut absorb =
-            |reader: &storage::invertedindex::disk_segment_reader::SegmentIndexReader| {
+            |reader: &storage::invertedindex::disk_segment_reader::SegmentIndexReader| -> Result<()> {
                 out.extend(
-                    reader
-                        .doc_payloads(term)
-                        .unwrap_or_default()
+                    read_rank_payloads(reader, term)?
                         .into_iter()
                         .filter(|(_, payload)| *payload != 0),
                 );
+                Ok(())
             };
         if let Some(reader) = &self.spilled {
-            absorb(reader);
+            absorb(reader)?;
         }
         for run in &self.runs {
-            absorb(&run.reader);
+            absorb(&run.reader)?;
         }
         if let Some(id) = self.term_ids.get(term) {
             if let Some(map) = self.payloads.get(*id as usize) {
+                materialization::reserve_elements::<(u64, u16)>(map.len().saturating_mul(4))?;
                 out.extend(map.iter().map(|(row, payload)| (*row, *payload)));
             }
         }
-        out
+        Ok(out)
     }
 
     /// C++: `GetColumnLength` for the unsealed segment — the tail wins over the
@@ -1301,14 +1326,11 @@ impl TextIndex {
     /// every source, newest write winning. A row re-indexed after its segment
     /// was sealed keeps the memory payload and must not fall back to the
     /// segment's stale one.
-    pub(crate) fn doc_payloads(&self, term: &str) -> std::collections::BTreeMap<u64, u16> {
+    pub(crate) fn doc_payloads(&self, term: &str) -> Result<std::collections::BTreeMap<u64, u16>> {
         let mut out = std::collections::BTreeMap::new();
         for segment in &self.reader.segments {
             out.extend(
-                segment
-                    .reader
-                    .doc_payloads(term)
-                    .unwrap_or_default()
+                read_rank_payloads(&segment.reader, term)?
                     .into_iter()
                     .filter(|(_, payload)| *payload != 0),
             );
@@ -1316,7 +1338,7 @@ impl TextIndex {
         // Newest tail last, so it overwrites the older copies.
         let mut tail = std::collections::BTreeMap::new();
         for mem in self.tails().collect::<Vec<_>>().into_iter().rev() {
-            tail.extend(mem.doc_payloads(term));
+            tail.extend(mem.doc_payloads(term)?);
         }
         // An overridden id is retired: the id itself never resolves again (a
         // re-indexed row gets a new one), so its payload must not answer for the
@@ -1325,8 +1347,29 @@ impl TextIndex {
             out.remove(row);
         }
         out.extend(tail);
-        out
+        Ok(out)
     }
+}
+
+fn read_rank_payloads(
+    reader: &storage::invertedindex::disk_segment_reader::SegmentIndexReader,
+    term: &str,
+) -> Result<Vec<(u64, u16)>> {
+    if materialization::active() {
+        if let Ok(Some(meta)) = reader.lookup(term) {
+            // Include the decoded vector and the nodes of the maps that merge
+            // sealed, spilled and memory postings.
+            materialization::reserve_elements::<(u64, u16)>(
+                (meta.doc_freq as usize).saturating_mul(4),
+            )?;
+            // The payload decoder copies the framed document and position
+            // streams even when only one document contributes a payload.
+            materialization::reserve(
+                (meta.pos_end as usize).saturating_sub(meta.doc_start as usize),
+            )?;
+        }
+    }
+    Ok(reader.doc_payloads(term).unwrap_or_default())
 }
 
 /// One sealed segment's index: the mmap'd reader plus the corpus counts.
@@ -1655,7 +1698,7 @@ impl TextIndex {
     /// catalog to name, so this names the chunks it finds and hands them to the
     /// same loader.
     #[cfg(test)]
-    pub(crate) fn load_sealed(&mut self) -> u64 {
+    pub(crate) async fn load_sealed(&mut self) -> u64 {
         let store = storage::chunk_store::chunk_store();
         let mut bases: Vec<String> = Vec::new();
         for segment in store.list(std::path::Path::new(&self.dir), "seg_") {
@@ -1692,7 +1735,7 @@ impl TextIndex {
                 })
             })
             .collect();
-        self.load_sealed_scoped(&chunks)
+        self.load_sealed_scoped(&chunks).await.unwrap()
     }
 
     /// Copies chunks the **reference** wrote into this index's own directory.
@@ -1717,9 +1760,9 @@ impl TextIndex {
     /// reference's layout. It is the fallback when this index's own directory
     /// has nothing: that is the shape of a directory the reference wrote, and
     /// adopting those chunks beats re-indexing the whole column.
-    pub(crate) fn load_sealed_scoped(&mut self, catalog: &[CatalogChunk]) -> u64 {
+    pub(crate) async fn load_sealed_scoped(&mut self, catalog: &[CatalogChunk]) -> Result<u64> {
         if catalog.is_empty() {
-            return 0;
+            return Ok(0);
         }
         // **The catalog is the whole input.** `ColumnIndexReader::Open` walks
         // `SegmentIndexIDs -> ChunkIDs` and reads each chunk's `chunk_info`; it
@@ -1728,6 +1771,7 @@ impl TextIndex {
         // what `Cleanup` removes afterwards can no longer be read. A chunk that
         // is on disk but not in the catalog (a merge's superseded source, a
         // directory another engine wrote) is therefore **not** loaded.
+        materialization::reserve_elements::<(SealedSegment, (u64, u64), usize)>(catalog.len())?;
         let mut segments = Vec::with_capacity(catalog.len());
         let mut next = 0u64;
         // A chunk whose files do not validate is the remains of a publish that
@@ -1774,12 +1818,25 @@ impl TextIndex {
             // A chunk's `chunk_info` names its first row id, and that is what
             // turns a posting's dense ordinal back into a row id.
             let base_row_id = chunk.base_row_id;
-            let Ok(reader) = storage::invertedindex::disk_segment_reader::SegmentIndexReader::open(
-                &chunk.dir,
-                &chunk.base_name,
-                base_row_id,
-                storage::invertedindex::format::OPTION_FLAG_ALL,
-            ) else {
+            materialization::reserve_elements::<u8>(
+                chunk.dir.len().saturating_add(chunk.base_name.len()),
+            )?;
+            let dir = chunk.dir.clone();
+            let base_name = chunk.base_name.clone();
+            let opened = crate::scheduler()
+                .spawn_blocking(move || {
+                    let reader =
+                        storage::invertedindex::disk_segment_reader::SegmentIndexReader::open(
+                            &dir,
+                            &base_name,
+                            base_row_id,
+                            storage::invertedindex::format::OPTION_FLAG_ALL,
+                        )?;
+                    let manifest = ChunkManifest::read(&dir, &base_name)?;
+                    Ok::<_, storage::definition::format::FormatError>((reader, manifest))
+                })
+                .await;
+            let Ok((mut reader, manifest)) = opened else {
                 if ft_trace_enabled(&self.dir) {
                     common::log_warn!(
                         "[FT] {} catalog chunk {} in {} could not be opened",
@@ -1798,18 +1855,27 @@ impl TextIndex {
             // The marker carries what the files cannot: after a merge drops the
             // rows deleted before it, the span (and therefore `docs`) still
             // covers them while BM25's `N` and `sum(dl)` do not.
-            let (live_docs, total_len) = match ChunkManifest::read(&chunk.dir, &chunk.base_name) {
-                Ok(Some(manifest)) => (manifest.live_docs, manifest.total_len),
-                Ok(None) => (
-                    docs as u32,
-                    (0..docs as u32)
-                        .filter_map(|doc| reader.doc_len(doc))
-                        .map(u64::from)
-                        .sum(),
-                ),
-                Err(_) => {
-                    broken = true;
-                    break;
+            let (live_docs, total_len) = match manifest {
+                Some(manifest) => (manifest.live_docs, manifest.total_len),
+                None => {
+                    let mut total_len = 0u64;
+                    let batch = crate::chunk::DEFAULT_VECTOR_SIZE;
+                    for first in (0..docs).step_by(batch) {
+                        materialization::check_active()?;
+                        let end = first.saturating_add(batch).min(docs);
+                        let (returned, partial) = crate::scheduler()
+                            .spawn_blocking(move || {
+                                let partial = (first as u32..end as u32)
+                                    .filter_map(|doc| reader.doc_len(doc))
+                                    .map(u64::from)
+                                    .sum::<u64>();
+                                (reader, partial)
+                            })
+                            .await;
+                        reader = returned;
+                        total_len += partial;
+                    }
+                    (docs as u32, total_len)
                 }
             };
             if let Some((_, last)) = reader.row_range() {
@@ -1829,13 +1895,13 @@ impl TextIndex {
                     self.dir
                 );
             }
-            return 0;
+            return Ok(0);
         }
         if segments.is_empty() {
-            return 0;
+            return Ok(0);
         }
         self.reader.segments = segments;
-        next
+        Ok(next)
     }
 
     /// Where the loaded chunk list stops being contiguous inside one `ROW_ID`
@@ -2590,9 +2656,17 @@ impl TextIndex {
     /// runs, the tail a seal is writing and its runs, then the sealed segments.
     pub(crate) fn term_sources(&self, term: &str) -> (Vec<Source<'_>>, usize) {
         let mut sources: Vec<Source<'_>> = Vec::new();
+        let reserve_source = |bytes| {
+            materialization::reserve_elements::<(Source<'_>, usize)>(1)
+                .and_then(|()| materialization::reserve(bytes))
+                .is_ok()
+        };
         for mem in self.tails() {
             if let Some(list) = mem.postings_of(term) {
                 if !list.list.is_empty() {
+                    if !reserve_source(0) {
+                        return (Vec::new(), 0);
+                    }
                     sources.push(Source::Mem {
                         list: &list.list,
                         pos: &list.pos,
@@ -2603,16 +2677,20 @@ impl TextIndex {
                 }
             }
             for run in mem.runs.iter().rev() {
-                if let Ok(Some(cur)) = run.reader.term_doc_cursor(term) {
+                if let Ok(Some(cur)) = run.reader.term_doc_cursor_with_budget(term, reserve_source)
+                {
                     sources.push(Source::Segment(cur));
                 }
             }
         }
         let segment_from = sources.len();
         for seg in self.reader.segments.iter().rev() {
-            if let Ok(Some(cur)) = seg.reader.term_doc_cursor(term) {
+            if let Ok(Some(cur)) = seg.reader.term_doc_cursor_with_budget(term, reserve_source) {
                 sources.push(Source::Segment(cur));
             }
+        }
+        if materialization::check_active().is_err() {
+            return (Vec::new(), 0);
         }
         (sources, segment_from)
     }
@@ -2686,11 +2764,9 @@ impl TextIndex {
         self.overridden.retain(|row| !failed(*row));
     }
 
-    /// Postings and corpus statistics for `terms`, merging every sealed segment
+    /// Postings for `terms`, merging every sealed segment
     /// with the unsealed one. Stale copies of re-indexed rows are dropped.
     pub(crate) fn merge(&self, terms: &[String]) -> MergedIndex {
-        let n_docs = self.total_docs();
-        let total_len = self.corpus_len();
         let mut postings: HashMap<String, Vec<(u64, u32)>> = HashMap::new();
         for term in terms {
             let mut list: Vec<(u64, u32)> = Vec::new();
@@ -2715,10 +2791,6 @@ impl TextIndex {
             dedupe_postings(&mut list);
             postings.insert(term.clone(), list);
         }
-        MergedIndex {
-            n_docs,
-            total_len,
-            postings,
-        }
+        MergedIndex { postings }
     }
 }

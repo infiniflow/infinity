@@ -475,6 +475,98 @@ impl Drop for CommitRelease<'_> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WalProgress {
+    BeforeAppend,
+    Appending,
+    Appended,
+}
+
+struct WalObservation {
+    progress: std::cell::Cell<WalProgress>,
+    cancellation: Option<CommitCancellation>,
+}
+
+/// A request may be cancelled until the commit takes its ordered WAL turn.
+#[derive(Clone, Default)]
+pub struct CommitCancellation(Arc<std::sync::atomic::AtomicU8>);
+
+impl CommitCancellation {
+    const ACTIVE: u8 = 0;
+    const CANCELLED: u8 = 1;
+    const ADMITTED: u8 = 2;
+
+    pub fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(
+                Self::ACTIVE,
+                Self::CANCELLED,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            )
+            .is_ok()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed) == Self::CANCELLED
+    }
+
+    fn admit(&self) -> bool {
+        self.0.compare_exchange(
+            Self::ACTIVE,
+            Self::ADMITTED,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) != Err(Self::CANCELLED)
+    }
+}
+
+tokio::task_local! {
+    static OBSERVED_WAL_PROGRESS: WalObservation;
+}
+
+#[cfg(test)]
+tokio::task_local! {
+    static FAIL_AFTER_WAL_SYNC: ();
+}
+
+/// Observes WAL admission for one statement. Commit results can distinguish a
+/// pre-WAL rejection from an error whose effect must be checked by the caller.
+pub async fn observe_wal<F: std::future::Future>(statement: F) -> (F::Output, WalProgress) {
+    observe_wal_with_cancellation(statement, None).await
+}
+
+pub async fn observe_wal_with_cancellation<F: std::future::Future>(
+    statement: F,
+    cancellation: Option<CommitCancellation>,
+) -> (F::Output, WalProgress) {
+    OBSERVED_WAL_PROGRESS
+        .scope(
+            WalObservation {
+                progress: std::cell::Cell::new(WalProgress::BeforeAppend),
+                cancellation,
+            },
+            async {
+                let result = statement.await;
+                (
+                    result,
+                    OBSERVED_WAL_PROGRESS.with(|observation| observation.progress.get()),
+                )
+            },
+        )
+        .await
+}
+
+pub fn observed_wal_attempt() -> bool {
+    OBSERVED_WAL_PROGRESS
+        .try_with(|observation| observation.progress.get() != WalProgress::BeforeAppend)
+        .unwrap_or(false)
+}
+
+fn note_wal_progress(stage: WalProgress) {
+    let _ = OBSERVED_WAL_PROGRESS.try_with(|observation| observation.progress.set(stage));
+}
+
 impl TxnManager {
     /// Opens the manager, seeding counters from any existing WAL (recovery)
     /// and rebuilding the conflict state from it.
@@ -667,6 +759,17 @@ impl TxnManager {
             last_appended_commit_ts,
             active: self.active.clone(),
         }
+    }
+
+    /// Opens a statement transaction before reading a physical row locator.
+    /// Commits with an unfinished bottom half also conflict with this reader.
+    pub fn begin_visible_snapshot(&self) -> Txn {
+        let mut txn = self.begin();
+        let published = txn.begin_ts - 1;
+        txn.last_appended_commit_ts = published;
+        txn.last_system_kv_commit_ts = txn.begin_ts;
+        txn.last_system_commit_ts = published;
+        txn
     }
 
     /// C++ `NewTxnManager::CheckConflict1`: the reference's matrix against every
@@ -1114,6 +1217,11 @@ impl TxnManager {
             self.finish_bottom(ts);
             return Err(err);
         }
+        #[cfg(test)]
+        if FAIL_AFTER_WAL_SYNC.try_with(|_| ()).is_ok() {
+            self.finish_bottom(ts);
+            return Err(Error::Txn("injected failure after WAL sync".into()));
+        }
         Ok(ts)
     }
 
@@ -1188,6 +1296,19 @@ impl TxnManager {
                 });
             }
         }
+        let cancelled = OBSERVED_WAL_PROGRESS
+            .try_with(|observation| {
+                observation
+                    .cancellation
+                    .as_ref()
+                    .is_some_and(|cancel| !cancel.admit())
+            })
+            .unwrap_or(false);
+        if cancelled {
+            return Err(Error::Cancelled);
+        }
+        // Admission precedes the callback because it can reserve row ids in
+        // commit order. Once admitted, finish the write and report its outcome.
         if let Err(error) = before_wal(&mut txn).await {
             on_rejection().await?;
             return Err(error);
@@ -1207,6 +1328,7 @@ impl TxnManager {
         // the commit-ts turn, so the log stays in commit order; the fsync runs
         // in the caller, after the turn is released, so commits that arrive
         // together share one `Sync()`.
+        note_wal_progress(WalProgress::Appending);
         if let Err(error) = self
             .wal
             .run(async move |wal| wal.append(&entry).await.map(|_| ()))
@@ -1215,6 +1337,7 @@ impl TxnManager {
             on_rejection().await?;
             return Err(error);
         }
+        note_wal_progress(WalProgress::Appended);
         self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
         let mut writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = txn
             .writes
