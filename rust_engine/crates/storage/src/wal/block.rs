@@ -310,7 +310,9 @@ impl BlockColumn {
         }
     }
 
-    fn rows(&self) -> usize {
+    /// The number of rows this column holds (a frame's row count is the first
+    /// column's, as `to_data_block` reads it).
+    pub fn rows(&self) -> usize {
         match &self.values {
             ColumnValues::Embedding { data } => {
                 if self.embedding_rows > 0 {

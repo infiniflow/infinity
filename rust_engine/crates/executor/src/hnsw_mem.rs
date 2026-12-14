@@ -121,6 +121,16 @@ impl HnswIndexInMem {
         true
     }
 
+    /// Build a recovery batch serially on a blocking worker.
+    pub(crate) fn insert_recovery_batch(&mut self, rows: Vec<(u64, Vec<f32>)>) {
+        let vectors: Vec<&[f32]> = rows.iter().map(|(_, vector)| vector.as_slice()).collect();
+        self.train_from_first_batch(&vectors);
+        for (seq, vector) in rows {
+            self.handler.index_mut().add(&vector);
+            self.rows.push(seq);
+        }
+    }
+
     /// `IndexHnsw::InitAbstractIndexT`: the quantizer (LVQ's per-dimension mean,
     /// RaBitQ's centroid) and the LSG averages are trained *before* any row is
     /// inserted. A code written with an untrained (all-zero) mean carries none

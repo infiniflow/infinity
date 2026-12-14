@@ -11,6 +11,7 @@ license.workspace = true
 testing = []
 
 [dependencies]
+futures-util = "0.3"
 rust-stemmers.workspace = true
 common.workspace = true
 storage.workspace = true

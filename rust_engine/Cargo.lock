@@ -916,6 +916,7 @@ dependencies = [
  "catalog",
  "common",
  "expression",
+ "futures-util",
  "index",
  "num-bigint",
  "parquet",

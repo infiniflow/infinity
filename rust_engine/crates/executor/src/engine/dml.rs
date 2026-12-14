@@ -2939,6 +2939,13 @@ impl Engine {
                 // ticket's `Drop` would re-enter the lock.)
                 index.finish_publish(first_row);
                 let seal = index.should_seal(capacity);
+                if crate::engine::ft_trace_enabled("FT seal-check") {
+                    common::log_info!(
+                        "[FT] seal-check source=insert_capacity table={table} idx={index_id} prepared={} total_docs={} capacity={capacity} seal={seal}",
+                        prepared.len(),
+                        index.total_docs()
+                    );
+                }
                 drop(index);
                 // The chunk above may already have been sealed inside the
                 // index, but the rows are unsealed from this loop's point of
@@ -2968,7 +2975,7 @@ impl Engine {
                     // deadlock and was not. A skipped seal is harmless: the
                     // tail stays in memory, readers merge it, and the next
                     // write or checkpoint seals the same rows.
-                    if let Some(_serial) = Self::try_text_dir_gate(&shared).await {
+                    if let Some(serial) = Self::try_text_dir_gate(&shared).await {
                         let _ = crate::engine::state::seal_text_index_gated(&shared).await;
                         // Only this index's own chunks. The recorder is reached
                         // under this index's gate, but a column-wide record
@@ -2978,6 +2985,7 @@ impl Engine {
                         // rebuilt from a catalog missing a finished chunk.
                         self.record_sealed_text_chunks_of_at(table, index_id, None)
                             .await;
+                        drop(serial);
                     }
                 }
                 drop(ticket);
@@ -3229,7 +3237,7 @@ impl Engine {
         let Some(entry) = tables.get_mut(&key) else {
             return;
         };
-        entry.retain_buffered(|(seq, _)| !drop.contains(seq));
+        entry.retain_buffered(|seq| !drop.contains(&seq));
         entry.pending_bytes = entry.pending_rows.bytes();
     }
 
@@ -3281,7 +3289,7 @@ impl Engine {
                 if let Some(imports) = &mut entry.imports {
                     imports.retain(|(segment, _, _)| !segments.contains(segment));
                 }
-                entry.retain_buffered(|(seq, _)| !segments.contains(&((*seq >> 32) as u32)));
+                entry.retain_buffered(|seq| !segments.contains(&((seq >> 32) as u32)));
                 entry.pending_bytes = entry.pending_rows.bytes();
                 entry
                     .staged_import_blocks
