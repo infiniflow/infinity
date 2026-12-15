@@ -59,18 +59,6 @@ Generated code fails in patterns hand-written code rarely does. Check for:
 - **Divergence from neighbouring code.** If the surrounding module solves the
   same problem differently, follow it or explain why not.
 
-## AI declaration (required)
-
-Every PR must fill in the `## AI assistance` section of the template:
-
-- `AI usage:` — describe the assistance and scope. Write `None` if no AI was
-  involved beyond ordinary autocomplete, spell check, or linter suggestions.
-  Describe the work, not the vendor: do not include product, model, or provider
-  names.
-- `Responsible human:` — `@your-github-id`, a real human account. For a
-  bot-authored PR it must be the human who owns it.
-- Tick the attestation checkbox exactly as written.
-
 ## Quality bar
 
 - Prefer small, reviewable PRs over agent-produced megadiffs.
@@ -94,5 +82,5 @@ their expected values come from an independent source.
 | --- | --- |
 | `AI_POLICY.md` (this file) | Community rules for AI-assisted contribution and review |
 | `AGENTS.md` + `rust_engine/docs/*` | How coding agents should work inside this repository |
-| `.github/pull_request_template.md` | PR checklist (summary, tests, type, AI declaration) |
-| `.github/workflows/pr-assistant.yml` | The automated gate that enforces this policy |
+| `.github/pull_request_template.md` | PR template (summary, current state, changes, evidence, checklist) |
+| `.github/workflows/pr-assistant.yml` | The automated gate that enforces the PR title and description bar |

@@ -1,52 +1,48 @@
 ## Summary
 
-<!--
-Keep this concise. Short bullets for the change, a small table when comparing
-results, and for a behaviour change, compare this branch with `main` on the
-same input. Say why the change matters and how you validated it.
+<!-- One or two sentences: what breaks, where, and what this PR makes happen instead. Link the issue. -->
 
-Do not paste model transcripts, long logs, or stack traces here - link a gist
-or wrap it in <details>.
+## Current state
 
-- fixes: #<issue>
--->
+<!-- What happens on the target branch today. A reviewer should be able to reproduce it from this text alone. -->
 
-## Tests
+- Entry point: `...` (SQL statement / Thrift or REST handler / CLI command / SDK call), reached by `...`
+- Observed now: `...`
+- Expected instead: `...`
+- Traced on `main` at `<sha>` (`file:line`); this PR is based on `<sha>`
 
-- [ ] Unit Test
-- [ ] Logic Test (`.slt` under `test/sql/`)
-- [ ] Python SDK / restart test (`python/`)
-- [ ] Benchmark
-- [ ] No Test - _explain why_
+## What this PR changes
 
-## Type of change
+<!-- The smallest complete change. Name the callers, config, migrations and tests it had to reach, plus any user-visible trade-off. -->
 
-- [ ] Bug fix
-- [ ] Feature or behaviour change
-- [ ] Performance improvement
-- [ ] Refactor or cleanup
-- [ ] Tests, CI, or build
-- [ ] Dependency or tooling update
-- [ ] Documentation
-- [ ] Other — describe in Summary
+- `...`
+- Behavior change for existing deployments: none | `...`
+- Out of scope: `...` (a separate PR, not stacked on this one)
 
-## Compatibility
+## Evidence this PR achieves its goal
 
-- [ ] Breaking change — describe the impact and migration in Summary
-- [ ] Cross-engine: this touches the C++↔Rust on-disk format, and the
-      cross-engine gates still pass
+<!-- Reviewers verify statically and do not run your change. For every result below, give the command and the state it ran on: the base commit or a locally reverted change for the failure, this PR head for the fix. Do not paste model transcripts, long logs or stack traces here - link a gist or wrap them in <details>. -->
 
-## AI assistance
+**Before the change (failure reproduced)**
+```
+$ <command>
+<output showing the current wrong behavior>
+```
 
-<!--
-See AI_POLICY.md. Agent-opened PRs are welcome, but a human on the author side
-must own the change.
+**After the change**
+```
+$ <command>
+<output showing the intended behavior>
+```
 
-The responsible human is NOT the reviewer: it is the submitter-side owner who
-has read the diff, can explain each change, and answers questions during
-review.
--->
+**Regression test**: `<test name>` in `path/to/test`; state how you confirmed it fails without the change and passes with it.
 
-- AI usage: <!-- Describe the assistance and affected scope, without product/model/provider names, or write "None" -->
-- Responsible human: <!-- @github-id - author-side owner -->
-- [ ] The responsible human has read every line of this diff and can explain each change
+**Not verified**: what you did not run and why (no C++ toolchain, no GPU, needs a live server, ...). Delete this line only when everything above was executed.
+
+## Checklist
+
+- [ ] I described the current behavior, not only my change
+- [ ] Every result in Evidence has the command and the state it ran on
+- [ ] I ran the narrowest tests for the touched packages (`cargo test -p <crate> ...`, `./scripts/ymake.sh d test_main --gtest_filter=...`, `uv run pytest ...`, or the matching `sqllogictest` suite)
+- [ ] This PR is not stacked on another PR
+- [ ] I updated the docs where this change requires it
