@@ -1,14 +1,20 @@
-name: Feature request
-description: Propose a feature request for infinity.
+name: "💞 Feature request"
+description: Propose a feature request for Infinity.
 title: "[Feature Request]: "
-labels: [feature request]
+labels: ["feature request"]
 body:
   - type: checkboxes
     attributes:
-      label: Is there an existing issue for the same feature request?
-      description: Please check if an issue already exists for the feature you request.
+      label: Self Checks
+      description: "Please check the following in order to be responded in time :)"
       options:
-        - label: I have checked the existing issues.
+        - label: I have searched for existing issues [search for existing issues](https://github.com/infiniflow/infinity/issues), including closed ones.
+          required: true
+        - label: I confirm that I am using English to submit this report.
+          required: true
+        - label: Non-english title submissions will be closed directly.
+          required: true
+        - label: "Please do not modify this template :) and fill in all the required fields."
           required: true
   - type: textarea
     attributes:
@@ -19,12 +25,21 @@ body:
     validations:
       required: false
   - type: textarea
+    id: today
+    attributes:
+      label: What do you do today instead?
+      description: The workaround you use now, or what you cannot do at all. This separates a real gap from a setting or an existing feature that is hard to find.
+    validations:
+      required: true
+  - type: textarea
+    id: feature
     attributes:
       label: Describe the feature you'd like
       description: A clear and concise description of what you want to happen.
     validations:
       required: true
   - type: textarea
+    id: implementation
     attributes:
       label: Describe implementation you've considered
       description: A clear and concise description of implementation you've considered or investigated.

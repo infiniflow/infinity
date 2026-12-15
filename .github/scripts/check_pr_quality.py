@@ -6,9 +6,6 @@ problem in their own words, concisely. Bloated descriptions, pasted
 log/stack dumps, repeated boilerplate, and a `## Summary` left at its template
 placeholder are rejected.
 
-The `## AI assistance` section is checked by the separate `ai_assistance` job;
-this script does not duplicate it.
-
 Reads the payload from `GITHUB_EVENT_PATH`, writes `quality` = valid/invalid and
 `problems` to `GITHUB_OUTPUT`. Exits non-zero when the description is below the
 bar. Stdlib only.

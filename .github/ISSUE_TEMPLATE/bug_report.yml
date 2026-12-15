@@ -1,53 +1,130 @@
-name: Bug Report
-description: Create a bug issue for infinity
+name: "🐞 Bug Report"
+description: Create a bug issue for Infinity
 title: "[Bug]: "
-labels: [bug]
+labels: ["bug"]
 body:
-- type: checkboxes
-  attributes:
-    label: Is there an existing issue for the same bug?
-    description: Please check if an issue already exists for the bug you encountered.
-    options:
-    - label: I have checked the existing issues.
+  - type: checkboxes
+    attributes:
+      label: Self Checks
+      description: "Please check the following in order to be responded in time :)"
+      options:
+        - label: I have searched for existing issues [search for existing issues](https://github.com/infiniflow/infinity/issues), including closed ones.
+          required: true
+        - label: I confirm that I am using English to submit this report.
+          required: true
+        - label: Non-english title submissions will be closed directly.
+          required: true
+        - label: "Please do not modify this template :) and fill in all the required fields."
+          required: true
+  - type: input
+    id: version
+    attributes:
+      label: Infinity version or commit ID
+      description: Enter the release version, Docker image tag or commit ID associated with the issue.
+      placeholder: e.g., v0.1.0 / nightly / 26d3480e
+    validations:
       required: true
-- type: markdown
-  attributes:
-    value: "Please provide the following information to help us understand the issue."
-- type: input
-  attributes:
-    label: Version or Commit ID
-    description: Enter the name of the branch where you encountered the issue.
-    placeholder: e.g., v0.1.0
-  validations:
-    required: true
-- type: textarea
-  attributes:
-    label: Other environment information
-    description: |
-      Enter the environment details:
-      value: |
-      - Hardware parameters:
-      - OS type:
-      - Others:
-    render: Markdown
-  validations:
-    required: false
-- type: textarea
-  attributes:
-    label: Actual behavior and How to reproduce it
-    description: Describe what you encountered and steps to reproduce what you encountered.
-  validations:
-    required: true
-- type: textarea
-  attributes:
-    label: Expected behavior
-    description: Describe what you expected.
-  validations:
-    required: false
-- type: textarea
-  attributes:
-    label: Additional information
-    description: |
-      Log, error message, or any other information can help find the root cause.
-  validations:
-    required: false
+  - type: dropdown
+    id: surface
+    attributes:
+      label: Where does it happen?
+      description: Pick the surface that shows the problem.
+      options:
+        - Web UI
+        - HTTP API
+        - Python SDK
+        - Go SDK
+        - CLI / server
+        - SQL execution
+        - C++ engine
+        - Rust engine
+        - Deployment and infrastructure
+    validations:
+      required: true
+  - type: dropdown
+    id: deployment
+    attributes:
+      label: How is Infinity deployed?
+      options:
+        - Docker image
+        - Built from source
+        - Embedded library
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: engine
+    attributes:
+      label: Engine implementation
+      description: Which engine implementation shows the problem?
+      options:
+        - C++ engine (src/)
+        - Rust engine (rust_engine/)
+        - Both
+        - Not sure
+    validations:
+      required: true
+  - type: dropdown
+    id: storage
+    attributes:
+      label: Storage backend
+      description: The `storage_type` setting in your configuration.
+      options:
+        - local
+        - minio (MinIO / S3-compatible)
+        - Not sure
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: OS
+      description: The host or container OS where the problem shows up.
+      placeholder: Ubuntu 24.04 / macOS 15 / Windows 11 (WSL2)
+    validations:
+      required: true
+  - type: textarea
+    id: other_env
+    attributes:
+      label: Other environment information
+      description: Hardware, memory limits, proxy, or anything else that could matter.
+      placeholder: |
+        - Hardware parameters:
+        - Others:
+      render: markdown
+    validations:
+      required: false
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual behavior
+      description: Describe what you encountered.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected behavior
+      description: What you expected to see instead. Name the concrete result, not only "it should work".
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: The shortest sequence that shows the problem, starting from a fresh install where possible.
+      placeholder: |
+        1.
+        2.
+        3.
+      render: markdown
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs or error text
+      description: Paste the exact error, stack trace or server log. Remove API keys, tokens and connection strings first.
+      render: text
+    validations:
+      required: false

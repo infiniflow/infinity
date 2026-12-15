@@ -597,6 +597,7 @@ impl MemoryIndexer {
             base_row_id,
             &docs,
             flags,
+            None,
             &mut |emit| {
                 self.for_each_tail_term(|term, hits, table| {
                     let payload = |row: u64| table.get(&row).copied().unwrap_or(0);
@@ -986,6 +987,7 @@ impl MemoryIndexer {
             docs[0].0,
             &docs,
             storage::invertedindex::format::OPTION_FLAG_ALL,
+            None,
             &mut |emit| {
                 if realtime {
                     self.for_each_tail_term(|term, hits, table| {
@@ -1454,6 +1456,7 @@ impl SealJob {
     /// than merging it back into a tail other writers may have appended to.
     pub(crate) async fn write(
         &self,
+        encode_workers: Option<usize>,
     ) -> std::result::Result<SealedSegment, storage::format::FormatError> {
         let base_name = format!("ft_{:016x}", self.base_row_id);
         // The chunk belongs to the `ROW_ID` segment its rows come from, and the
@@ -1470,6 +1473,7 @@ impl SealJob {
             self.base_row_id,
             docs,
             self.flags,
+            encode_workers,
             &mut |emit| {
                 if realtime {
                     mem.for_each_tail_term(|term, hits, table| {
@@ -1881,6 +1885,16 @@ impl TextIndex {
             if let Some((_, last)) = reader.row_range() {
                 next = next.max(last + 1);
             }
+            if ft_trace_enabled("FT mount") {
+                common::log_info!(
+                    "[FT] mount dir={} base={} rows={}..{} docs={}",
+                    self.dir,
+                    chunk.base_name,
+                    base_row_id,
+                    base_row_id + docs as u64,
+                    docs
+                );
+            }
             segments.push(SealedSegment {
                 docs: docs as u32,
                 live_docs,
@@ -2059,12 +2073,20 @@ impl TextIndex {
     /// and checkpoint paths use [`Self::claim_seal`] + [`Self::complete_seal`]
     /// instead so the I/O runs with no lock held.
     pub(crate) async fn seal(&mut self) -> bool {
+        self.seal_with(None).await
+    }
+
+    /// [`Self::seal`] with the encode-worker budget of the caller. The startup
+    /// recovery passes its budget; online callers pass `None` and keep the
+    /// original `available_parallelism()` strategy.
+    pub(crate) async fn seal_with(&mut self, encode_workers: Option<usize>) -> bool {
         let Some(job) = self.claim_seal() else {
             return false;
         };
         let started = std::time::Instant::now();
-        let written = job.write().await;
+        let written = job.write(encode_workers).await;
         self.last_seal_us = started.elapsed().as_micros() as u64;
+
         match written {
             Ok(segment) => {
                 self.complete_seal(job, segment);
@@ -2591,14 +2613,6 @@ impl TextIndex {
         self.unrecorded
             .retain(|chunk| live.contains(chunk.base_name.as_str()));
         applied
-    }
-
-    /// Seals once the unsealed segment (runs included) reaches its size budget
-    /// or the configured `mem_index_capacity` row count.
-    pub(crate) async fn maybe_seal(&mut self, capacity: usize) {
-        if self.should_seal(capacity) {
-            self.seal().await;
-        }
     }
 
     /// Total token count of the column across the sealed segments and the

@@ -845,6 +845,8 @@ pub(crate) fn is_boolean_expr(e: &ExprAst) -> bool {
             "REGEX",
             "FILTER_TEXT",
             "FILTER_FULLTEXT",
+            "JSON_CONTAINS",
+            "JSON_EXISTS_PATH",
         ]
         .iter()
         .any(|n| name.eq_ignore_ascii_case(n)),

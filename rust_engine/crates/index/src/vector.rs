@@ -2070,11 +2070,11 @@ impl HnswIndex {
         let entry = top;
         self.entry = Some(entry);
 
-        // Phase A: the top vertex, alone, starting from an older vertex (or, in
-        // an empty index, from itself - it then has nothing to link to, which is
-        // what the reference's first `Build` does too). It must be finished
-        // before the buckets start: every other vertex searches from it.
-        if entry != from {
+        // Phase A: on an empty graph the top vertex stands alone. Linking it
+        // to the first unbuilt row would expose that row to other buckets
+        // before its links exist. On an existing graph, only the old layers
+        // have neighbours for the new entry (C++ TryUpdateEnterPoint).
+        if let Some(previous) = existing_entry.filter(|&old| old != entry) {
             let builder = crate::parallel_build::Builder::new(
                 &self.store,
                 self.lsg.as_ref(),
@@ -2082,8 +2082,8 @@ impl HnswIndex {
                 self.ef_construction,
                 &levels,
                 &links,
-                from,
-                top_level,
+                previous,
+                self.max_level,
             );
             crate::parallel_build::build_serial(&builder, entry, entry + 1, None);
         }
@@ -2126,7 +2126,7 @@ impl HnswIndex {
         // that batch on one thread, and the graph it produced was not
         // reproducible run to run.
         //
-        // Phase A already built `entry`, so it must not appear in a bucket: it
+        // Phase A already initialized `entry`, so it must not appear in a bucket: it
         // is the vertex whose neighbour list every other build searched from,
         // and building it a second time replaces that list (and lets reverse
         // pruning drop links the first build had). It is skipped inside its
@@ -2848,6 +2848,21 @@ mod tests {
         let recall = hits as f64 / (40 * 5) as f64;
         assert!(recall >= 0.9, "parallel graph diverged: recall {recall}");
         parallel.check().expect("parallel graph is well formed");
+
+        // A search can descend through any upper-layer neighbour. Each must
+        // exist on that layer and have a path back into the base graph.
+        for node in 0..parallel.len() {
+            for layer in 1..=parallel.level_of(node) {
+                for neighbor in parallel.neighbors(layer, node) {
+                    assert!(
+                        parallel.level_of(neighbor) >= layer,
+                        "{node} -> {neighbor} on layer {layer}"
+                    );
+                }
+            }
+        }
+        let reachable = parallel.search_candidates(&data[0], data.len());
+        assert_eq!(reachable.len(), data.len(), "unreachable layer-0 vertices");
     }
 
     /// A quantized store takes the same bucket-parallel build as the plain one.

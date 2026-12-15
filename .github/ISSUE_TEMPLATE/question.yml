@@ -1,8 +1,21 @@
-name: Question
-description: Ask questions on infinity
+name: "🙋‍♀️ Question"
+description: Ask questions on Infinity
 title: "[Question]: "
-labels: [question]
+labels: ["question"]
 body:
+- type: checkboxes
+  attributes:
+    label: Self Checks
+    description: "Please check the following in order to be responded in time :)"
+    options:
+      - label: I have searched for existing issues [search for existing issues](https://github.com/infiniflow/infinity/issues), including closed ones.
+        required: true
+      - label: I confirm that I am using English to submit this report.
+        required: true
+      - label: Non-english title submissions will be closed directly.
+        required: true
+      - label: "Please do not modify this template :) and fill in all the required fields."
+        required: true
 - type: markdown
   attributes:
     value: |
