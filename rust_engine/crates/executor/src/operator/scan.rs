@@ -54,8 +54,9 @@ pub struct TableScan {
     /// The candidate's columns, in the evaluator's own order: the secondary
     /// filter asks the engine for `index_columns[column_id]`.
     pub index_columns: Option<Vec<String>>,
-    /// The full-text column the candidate's index filter reads.
-    pub fulltext_index_column: Option<String>,
+    /// Every full-text column the candidate's index filter reads, as
+    /// `(expression column id, column name)`.
+    pub fulltext_index_columns: Vec<(usize, String)>,
     pub fulltext_substring: bool,
     /// The predicate's comparisons, for the block prefilter: a block whose
     /// `blk|…|fast_rough_filter` record refutes one of them is not read.
@@ -97,7 +98,7 @@ impl TableScan {
                 let schema_idx = schema.iter().position(|s| s == col_name)?;
                 wanted.push(schema_idx);
             }
-            if let Some(ft_col) = &self.fulltext_index_column {
+            for (_, ft_col) in &self.fulltext_index_columns {
                 let schema_idx = schema.iter().position(|s| s == ft_col)?;
                 wanted.push(schema_idx);
             }
@@ -183,23 +184,20 @@ impl TableScan {
             // The index filter refers to the pre-`LazyLoad` scan layout, so it maps
             // back onto the unpruned row before the rows compact.
             if let (Some(candidate), Some(positions)) = (&self.candidate, &self.index_positions) {
-                let tokenizer = self
-                    .fulltext_index_column
-                    .as_ref()
-                    .map(|column| engine.index_tokenizer(&self.table, column));
-                let fulltext_index = match (&self.fulltext_index_column, &row_ids, &tokenizer) {
-                    (Some(column), Some(_), Some(tokenizer)) if !self.fulltext_substring => Some((
-                        engine
+                let mut fulltext_indexes = std::collections::BTreeMap::new();
+                if row_ids.is_some() && !self.fulltext_substring {
+                    for (column_id, column) in &self.fulltext_index_columns {
+                        let tokenizer = engine.index_tokenizer(&self.table, column);
+                        let index = engine
                             .text_index_for(&self.table, column, tokenizer.clone())
-                            .await?,
-                        tokenizer.clone(),
-                    )),
-                    _ => None,
-                };
+                            .await?;
+                        fulltext_indexes.insert(*column_id, (index, tokenizer));
+                    }
+                }
                 rows = crate::apply_index_filter(
                     rows,
                     row_ids.as_deref(),
-                    fulltext_index.as_ref(),
+                    &fulltext_indexes,
                     candidate,
                     positions,
                     self.fulltext_substring,
@@ -496,7 +494,7 @@ mod tests {
             candidate: None,
             index_positions: None,
             index_columns: None,
-            fulltext_index_column: None,
+            fulltext_index_columns: Vec::new(),
             fulltext_substring: false,
             prune: Vec::new(),
         };
@@ -520,7 +518,7 @@ mod tests {
             candidate: None,
             index_positions: None,
             index_columns: None,
-            fulltext_index_column: None,
+            fulltext_index_columns: Vec::new(),
             fulltext_substring: false,
             prune: Vec::new(),
         };
@@ -542,7 +540,7 @@ mod tests {
             candidate: None,
             index_positions: None,
             index_columns: None,
-            fulltext_index_column: None,
+            fulltext_index_columns: Vec::new(),
             fulltext_substring: false,
             prune: Vec::new(),
         };
@@ -573,7 +571,7 @@ mod tests {
             candidate: None,
             index_positions: None,
             index_columns: None,
-            fulltext_index_column: None,
+            fulltext_index_columns: Vec::new(),
             fulltext_substring: false,
             prune: Vec::new(),
         };

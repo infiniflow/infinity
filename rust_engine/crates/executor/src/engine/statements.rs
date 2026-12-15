@@ -14641,7 +14641,7 @@ struct LockedFulltext<'a> {
 }
 
 impl planner::index_scan::FulltextIndex for LockedFulltext<'_> {
-    fn postings(&self, term: &str) -> Vec<u32> {
+    fn postings(&self, _column: usize, term: &str) -> Vec<u32> {
         let mut cursor = self.guard.term_cursor(term);
         let mut positions = Vec::new();
         while let Some(doc) = cursor.doc() {
