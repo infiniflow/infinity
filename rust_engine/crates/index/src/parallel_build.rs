@@ -20,12 +20,9 @@
 //! stores the vectors, splits the range with [`buckets_of`], and builds each
 //! bucket with [`build_serial`] on its own tokio task.
 //!
-//! Safety comes from one lock per vertex, as in the reference's
-//! `DataStore::UniqueLock(vertex)`: a thread writes only the vertex it is
-//! building plus the reverse links of neighbours it already found, each under
-//! that neighbour's write lock. `Build` only ever links to vertices with a
-//! lower index (its search results are the ones already inserted), so the wait
-//! graph is acyclic and there is no lock-order deadlock.
+//! The reference holds `DataStore::UniqueLock(vertex)` across all layers of a
+//! build. Here each layer has its own lock. A bucket finishes the vertex's
+//! outgoing lists before publishing reverse links, taking one lock at a time.
 
 use std::cmp::{Ordering, Reverse};
 use std::sync::RwLock;
@@ -151,11 +148,18 @@ impl<'a> Builder<'a> {
     pub(crate) fn build_range(&self, start: usize, end: usize, skip: Option<usize>) {
         let mut scratch = SearchScratch::new();
         let mut select = SelectScratch::default();
+        let mut reverse_links = Vec::new();
         for node in start..end {
             if Some(node) == skip {
                 continue;
             }
-            self.build(node, &mut scratch, &mut select);
+            self.build(node, &mut scratch, &mut select, &mut reverse_links);
+            // An upper-layer backlink lets another bucket descend through this
+            // node. Publishing it earlier could leave that bucket searching an
+            // empty base layer and its only backlink overwritten by our build.
+            for (layer, neighbor) in reverse_links.drain(..) {
+                self.connect_neighbors(neighbor, node, layer, &mut select);
+            }
         }
     }
 
@@ -245,7 +249,13 @@ impl<'a> Builder<'a> {
     }
 
     /// `Build(vertex_i)`: the vertex is already stored and levelled.
-    fn build(&self, node: usize, scratch: &mut SearchScratch, select: &mut SelectScratch) {
+    fn build(
+        &self,
+        node: usize,
+        scratch: &mut SearchScratch,
+        select: &mut SelectScratch,
+        reverse_links: &mut Vec<(usize, usize)>,
+    ) {
         let q_layer = self.levels[node];
         let query = QueryRef::for_node(self.store, node);
         let mut ep = self.entry;
@@ -271,13 +281,7 @@ impl<'a> Builder<'a> {
                 own.clear();
                 own.extend(neighbors.iter().map(|&n| n as u32));
             }
-            // A reverse-link prune runs the heuristic again, which reuses
-            // `select`'s buffers, so the loop walks its own copy of the list
-            // (the slice borrows `select` and cannot outlive that call).
-            let neighbors: Vec<usize> = neighbors.to_vec();
-            for nb in neighbors {
-                self.connect_neighbors(nb, node, layer, select);
-            }
+            reverse_links.extend(neighbors.iter().map(|&neighbor| (layer, neighbor)));
             l -= 1;
         }
     }
@@ -295,10 +299,6 @@ impl<'a> Builder<'a> {
             .write()
             .unwrap_or_else(|e| e.into_inner());
         if list.contains(&(node as u32)) {
-            // Already a neighbour. The serial path cannot see this (a vertex is
-            // only ever linked once, by its own build), but in a batch the entry
-            // vertex is built before its neighbours exist, so its list can
-            // already hold the vertex whose build now looks at it.
             return;
         }
         if list.len() < max_m {
@@ -420,11 +420,7 @@ impl<'a> Builder<'a> {
             ..
         } = scratch;
         candidate.push(Reverse(Cand(ep_d, ep)));
-        // The vertex being built must never enter its own result set. The
-        // serial path is safe by construction (a vertex has no links until it
-        // is built, so nothing points at it); in a batch the entry vertex is
-        // built first and back-links into vertices that are still unbuilt, so
-        // searching from it does reach the vertex currently being built.
+        // The vertex being built must never enter its own result set.
         if ep != self_id {
             result.push(Cand(ep_d, ep));
         }
