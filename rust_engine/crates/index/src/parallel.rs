@@ -50,6 +50,49 @@ use std::sync::Arc;
 use tokio::sync::Semaphore;
 use tokio::task::JoinHandle;
 
+/// Polls a bounded set of async jobs that may borrow the caller's state.
+///
+/// Unlike the spawned fan-out below, it stops admitting items on the first
+/// observed error. Already-admitted jobs are drained before returning it.
+/// CPU-bound work in the body still belongs on the blocking pool.
+pub async fn try_for_each_async_scoped<T, F, Fut>(
+    items: impl IntoIterator<Item = T>,
+    workers: usize,
+    mut f: F,
+) -> common::Result<()>
+where
+    F: FnMut(T) -> Fut,
+    Fut: Future<Output = common::Result<()>>,
+{
+    use std::task::Poll;
+
+    let mut items = items.into_iter().fuse();
+    let mut running = Vec::new();
+    let mut first_error = None;
+    loop {
+        while first_error.is_none() && running.len() < workers.max(1) {
+            let Some(item) = items.next() else { break };
+            running.push(Box::pin(f(item)));
+        }
+        if running.is_empty() {
+            return first_error.map_or(Ok(()), Err);
+        }
+        let (index, result) = std::future::poll_fn(|cx| {
+            for (index, job) in running.iter_mut().enumerate() {
+                if let Poll::Ready(result) = job.as_mut().poll(cx) {
+                    return Poll::Ready((index, result));
+                }
+            }
+            Poll::Pending
+        })
+        .await;
+        drop(running.swap_remove(index));
+        if let Err(error) = result {
+            first_error.get_or_insert(error);
+        }
+    }
+}
+
 /// Runs the **async** body `f` over `items` with at most `workers` in flight.
 ///
 /// Every item is attempted even after one fails - a checkpoint must not leave
@@ -186,6 +229,42 @@ async fn join_in_order<U>(tasks: Vec<JoinHandle<common::Result<U>>>) -> common::
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn scoped_fanout_drains_started_jobs_without_admitting_more_after_error() {
+        use std::task::Poll;
+
+        let (fail, first_can_fail) = tokio::sync::oneshot::channel();
+        let (finish, second_can_finish) = tokio::sync::oneshot::channel();
+        let mut first_can_fail = Some(first_can_fail);
+        let mut second_can_finish = Some(second_can_finish);
+        let mut work = std::pin::pin!(try_for_each_async_scoped(0..3, 2, |item| {
+            let wait = match item {
+                0 => first_can_fail.take().unwrap(),
+                1 => second_can_finish.take().unwrap(),
+                _ => panic!("a third job was admitted"),
+            };
+            async move {
+                wait.await.unwrap();
+                if item == 0 {
+                    Err(common::Error::Storage("first job failed".into()))
+                } else {
+                    Ok(())
+                }
+            }
+        }));
+        let status = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await;
+        assert!(status.is_pending());
+        fail.send(()).unwrap();
+        let status = std::future::poll_fn(|cx| Poll::Ready(work.as_mut().poll(cx))).await;
+        assert!(status.is_pending());
+        finish.send(()).unwrap();
+        assert!(work
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("first job failed"));
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[tokio::test(flavor = "multi_thread")]

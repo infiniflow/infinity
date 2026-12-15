@@ -100,6 +100,44 @@ pub(crate) enum RowCells<'a> {
     /// back. On a 960-dimension column that round trip is 19 KB of text per
     /// row, twice (the render and the parse), for a 3.8 KB slot.
     Slots(Vec<Option<Vec<u8>>>),
+    /// A buffered row whose embedding columns are still **typed**: the
+    /// `Value`s plus `(column position, f32s)` for the cells the append
+    /// buffer's side map holds.
+    ///
+    /// The cell's `Value` is `Value::Null` (a placeholder that keeps every
+    /// column vector `len()` long), so the encoder must ask for the vector
+    /// itself - rendering it here would put the cost the typed buffer just
+    /// removed straight back into the checkpoint.
+    ///
+    /// The placeholder is also safe for the block filter: it builds no boundary
+    /// on an embedding column (`fast_rough_filter::variant_of` returns `None`
+    /// for it and `add_row` skips that slot).
+    BorrowedTyped {
+        values: &'a Vec<Value>,
+        typed: &'a [(usize, Vec<f32>)],
+    },
+}
+
+pub(crate) enum BufferedVectorCell {
+    Typed(Vec<f32>),
+    Stored(Value),
+}
+
+impl BufferedVectorCell {
+    pub(crate) fn into_vector(self, bit: bool) -> Option<Vec<f32>> {
+        match self {
+            Self::Typed(vector) => Some(vector),
+            Self::Stored(Value::Str(text)) if bit => Some(
+                crate::parse_bit_leaves(&text)
+                    .into_iter()
+                    .flatten()
+                    .map(|bit| bit as f32)
+                    .collect(),
+            ),
+            Self::Stored(Value::Str(text)) => Some(crate::parse_vec_f32(&text)),
+            Self::Stored(_) => None,
+        }
+    }
 }
 
 impl RowCells<'_> {
@@ -112,6 +150,7 @@ impl RowCells<'_> {
             // `slot()` first and only falls back here for a column the row
             // does not carry.
             RowCells::Slots(_) => std::borrow::Cow::Borrowed(""),
+            RowCells::BorrowedTyped { values, .. } => value_cell_text(values, col),
         }
     }
 
@@ -119,6 +158,17 @@ impl RowCells<'_> {
     fn cell_slot(&self, col: usize) -> Option<&[u8]> {
         match self {
             RowCells::Slots(slots) => slots.get(col).and_then(|s| s.as_deref()),
+            _ => None,
+        }
+    }
+
+    /// One cell's `f32`s, when the buffer kept the vector typed.
+    fn cell_vector(&self, col: usize) -> Option<&[f32]> {
+        match self {
+            RowCells::BorrowedTyped { typed, .. } => typed
+                .iter()
+                .find(|(at, _)| *at == col)
+                .map(|(_, vector)| vector.as_slice()),
             _ => None,
         }
     }
@@ -195,6 +245,12 @@ trait CellSource {
     fn varchar(&self, _row: usize, _col: usize) -> Option<&str> {
         None
     }
+
+    /// The cell's `f32`s, when the source kept an embedding typed.
+    fn vector(&self, row: usize, col: usize) -> Option<&[f32]> {
+        let _ = (row, col);
+        None
+    }
 }
 
 impl CellSource for &[Vec<String>] {
@@ -221,6 +277,7 @@ impl CellSource for &[(usize, RowCells<'_>)] {
     fn varchar(&self, row: usize, col: usize) -> Option<&str> {
         let cells = match &self.get(row)?.1 {
             RowCells::Borrowed(cells) => *cells,
+            RowCells::BorrowedTyped { values, .. } => values,
             RowCells::Owned(cells) => cells,
             RowCells::Slots(_) => return None,
         };
@@ -228,6 +285,10 @@ impl CellSource for &[(usize, RowCells<'_>)] {
             Some(Value::Str(value)) => Some(value),
             _ => None,
         }
+    }
+
+    fn vector(&self, row: usize, col: usize) -> Option<&[f32]> {
+        self.get(row).and_then(|(_, cells)| cells.cell_vector(col))
     }
 }
 
@@ -362,6 +423,7 @@ impl Engine {
         end: u64,
         extra: &'a [(usize, Vec<Value>)],
         extra_ordered: bool,
+        typed: &'a std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>>,
     ) -> Result<Vec<(usize, RowCells<'a>)>> {
         let first = ((segment_id as usize) << 32) | start as usize;
         let last = ((segment_id as usize) << 32) | end as usize;
@@ -443,7 +505,16 @@ impl Engine {
             journal
                 .into_iter()
                 .filter(|(seq, _)| !from_block.contains(seq))
-                .map(|(seq, cells)| (seq, RowCells::Borrowed(cells))),
+                .map(|(seq, cells)| match typed.get(&seq) {
+                    Some(typed) => (
+                        seq,
+                        RowCells::BorrowedTyped {
+                            values: cells,
+                            typed: typed.as_slice(),
+                        },
+                    ),
+                    None => (seq, RowCells::Borrowed(cells)),
+                }),
         );
         out.sort_unstable_by_key(|(seq, _)| *seq);
         Ok(out)
@@ -850,7 +921,7 @@ impl Engine {
     pub(crate) fn write_blocks_mode(
         &self,
         table: &str,
-        extra: &[(usize, Vec<Value>)],
+        caller_rows: &[(usize, Vec<Value>)],
         full: bool,
         bound_ts: u64,
     ) -> Result<usize> {
@@ -964,8 +1035,8 @@ impl Engine {
         let tkey = self.table_key(&table);
         // Everything the commits since the last checkpoint appended is in the
         // table's append buffer; this write is the checkpoint, so it takes them
-        // all. `extra` carries the rows of a rewrite (a column change, a
-        // replay, a compaction) that no commit buffered.
+        // all. `caller_rows` carries the rows of a rewrite (a column change,
+        // a replay, a compaction) that no commit buffered.
         let layout_total: u64 = self
             .segment_row_counts(&table)
             .iter()
@@ -1044,23 +1115,39 @@ impl Engine {
                     .unwrap_or(Value::Null)
             })
             .collect();
+        // The buffered rows' embedding cells the append buffer still holds as
+        // `f32`s, by row id, positioned against `encode_meta.ids` - the
+        // layout `encode_block_columns_rows` walks.
+        let mut typed_by_row: std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>> =
+            Default::default();
         let buffered: Vec<(usize, Vec<Value>)> = {
             let tables = self.tables.lock().unwrap();
             match tables.get(&tkey) {
                 Some(e) => (0..e.pending_rows.len())
                     .filter_map(|k| {
-                        let row = e.pending_rows.row(k, &encode_meta.ids, &encode_defaults)?;
-                        Some((e.pending_rows.row_id(k), row))
+                        let (row, typed) =
+                            e.pending_rows
+                                .row_typed(k, &encode_meta.ids, &encode_defaults)?;
+                        let seq = e.pending_rows.row_id(k);
+                        if !typed.is_empty() {
+                            typed_by_row.insert(seq, typed);
+                        }
+                        Some((seq, row))
                     })
                     .collect(),
                 None => Vec::new(),
             }
         };
-        let mut merged: Vec<(usize, Vec<Value>)> = extra.to_vec();
+        let mut merged: Vec<(usize, Vec<Value>)> = caller_rows.to_vec();
         if !buffered.is_empty() {
             let have: std::collections::HashSet<usize> =
                 merged.iter().map(|(seq, _)| *seq).collect();
             merged.extend(buffered.into_iter().filter(|(seq, _)| !have.contains(seq)));
+        }
+        if !typed_by_row.is_empty() {
+            let have: std::collections::HashSet<usize> =
+                caller_rows.iter().map(|(seq, _)| *seq).collect();
+            typed_by_row.retain(|seq, _| !have.contains(seq));
         }
         let extra_ordered = is_id_ordered(&merged);
         let extra: &[(usize, Vec<Value>)] = &merged;
@@ -1351,6 +1438,7 @@ impl Engine {
                     end as u64,
                     extra,
                     extra_ordered,
+                    &typed_by_row,
                 )?;
                 // A block is addressed by slot: row *n* of block *b* is id
                 // `segment << 32 | b * capacity + n`. The window is the
@@ -1526,6 +1614,12 @@ impl Engine {
                         match cells {
                             RowCells::Borrowed(values) => block_filters.add_row(values.as_slice()),
                             RowCells::Owned(values) => block_filters.add_row(values),
+                            // The typed cells are `Value::Null` here, and a
+                            // filter skips a NULL cell - an embedding column is
+                            // not one it bounds either way.
+                            RowCells::BorrowedTyped { values, .. } => {
+                                block_filters.add_row(values.as_slice())
+                            }
                             // A staged block's filter is built by the import
                             // loop while it still has the rows, so this arm is
                             // never the source of one.
@@ -1672,7 +1766,7 @@ impl Engine {
         // stays buffered for the next checkpoint. Clearing by the *input* set
         // would drop a row whose window was short; clearing the whole buffer
         // would drop the rows a concurrent commit added meanwhile.
-        entry.retain_buffered(|(seq, _)| !written_ids.contains(seq));
+        entry.retain_buffered(|seq| !written_ids.contains(&seq));
         // This write covered every row at or before its bound, so a column
         // retired at or before that bound will never be needed again: every
         // later checkpoint has a bound at least as large (`bound_ts` is
@@ -1852,6 +1946,13 @@ impl Engine {
                         slots.push(Some(value.as_bytes().to_vec()));
                         continue;
                     }
+                }
+                // An embedding the append buffer kept typed: written from the
+                // `f32`s, so the checkpoint pays neither the render nor the
+                // parse the text route would.
+                if let (Some((dim, elem)), Some(vector)) = (shape, rows.vector(row, col)) {
+                    slots.push(Some(encode_embedding_f32(dim, elem, vector)));
+                    continue;
                 }
                 let text = rows.cell(row, col);
                 let text = text.as_ref();
@@ -3751,27 +3852,108 @@ impl Engine {
                 .collect();
             let mut attributed: Vec<(usize, std::collections::BTreeMap<u64, Value>)> =
                 Vec::with_capacity(append.rows.len());
-            for (seq, text) in &append.rows {
-                if on_disk.contains(&(*seq as usize)) {
-                    continue;
-                }
-                let cells = common::row_text::split(text);
-                let mut placed: std::collections::BTreeMap<u64, Value> = Default::default();
-                for (at, id) in frame_ids.iter().enumerate() {
-                    let Some(cell) = cells.get(at) else { break };
-                    // The type is the frame's own column's: the live `types` no
-                    // longer describes a column dropped since, and using the
-                    // live one would decode the cell with the wrong decoder.
-                    let frame_type = frame_types
-                        .get(id)
-                        .cloned()
-                        .or_else(|| live_types.get(id).cloned());
-                    let declared = frame_type.unwrap_or_default();
-                    if let Ok(value) = self.decode_cell(&table, &[declared], 0, cell.as_ref()) {
-                        placed.insert(*id, value);
+            // The frame's typed vector cells, `(column id, row id, f32s)`;
+            // they join the buffer's side map with `attributed`.
+            let mut typed_vectors: Vec<(u64, usize, Vec<f32>)> = Vec::new();
+            let declared_of = |id: &u64| -> String {
+                frame_types
+                    .get(id)
+                    .cloned()
+                    .or_else(|| live_types.get(id).cloned())
+                    .unwrap_or_default()
+            };
+            match &append.rows {
+                txn::ReplayedRows::Text(rows) => {
+                    for (seq, text) in rows {
+                        if on_disk.contains(&(*seq as usize)) {
+                            continue;
+                        }
+                        let cells = common::row_text::split(text);
+                        let mut placed: std::collections::BTreeMap<u64, Value> = Default::default();
+                        for (at, id) in frame_ids.iter().enumerate() {
+                            let Some(cell) = cells.get(at) else { break };
+                            let declared = declared_of(id);
+                            if let Ok(value) =
+                                self.decode_cell(&table, &[declared], 0, cell.as_ref())
+                            {
+                                placed.insert(*id, value);
+                            }
+                        }
+                        attributed.push((*seq as usize, placed));
                     }
                 }
-                attributed.push((*seq as usize, placed));
+                txn::ReplayedRows::Typed { block, ranges } => {
+                    if let Some(decoded) = storage::wal::block::to_data_block(block) {
+                        let wal_columns = block;
+                        let block = &decoded;
+                        let held = block.row_count();
+                        // The third flag is decided once per frame per column,
+                        // from BOTH sides: the WAL frame's own element type
+                        // before decoding and the declared type (what the blocks
+                        // store). A `f32` narrowed by the decoder must not be
+                        // re-widened into `EMBEDDING(DOUBLE, …)` or a
+                        // `FLOAT16`/`BFLOAT16` variant.
+                        let columns: Vec<(u64, bool, bool)> = frame_ids
+                            .iter()
+                            .enumerate()
+                            .take(block.column_count())
+                            .map(|(at_wal, id)| {
+                                let declared = declared_of(id);
+                                let wal_float32 = matches!(
+                                    wal_columns[at_wal].data_type.type_info,
+                                    storage::wal::ddl_def::TypeInfo::Embedding {
+                                        element_type:
+                                            storage::wal::ddl_def::EmbeddingDataType::Float,
+                                        ..
+                                    }
+                                );
+                                (
+                                    *id,
+                                    crate::blocks::keeps_cell_text(&declared),
+                                    crate::blocks::value_shape::embedding_shape(&declared)
+                                        .map(|(_, code)| code == 6)
+                                        .unwrap_or(false)
+                                        && wal_float32,
+                                )
+                            })
+                            .collect();
+                        let mut row = 0usize;
+                        for (base, count) in ranges {
+                            for offset in 0..*count {
+                                let seq = base + offset;
+                                let at_row = row;
+                                row += 1;
+                                if held > 0 && at_row >= held {
+                                    continue;
+                                }
+                                if on_disk.contains(&(seq as usize)) {
+                                    continue;
+                                }
+                                let mut placed: std::collections::BTreeMap<u64, Value> =
+                                    Default::default();
+                                for (at, (id, keeps, float32)) in columns.iter().enumerate() {
+                                    let cell = block.get_value(at, at_row);
+                                    let embedding_fast = *float32
+                                        && matches!(
+                                            cell,
+                                            Some(storage::data_block::BlockValue::Embedding(_))
+                                        );
+                                    if embedding_fast {
+                                        if let Some(storage::data_block::BlockValue::Embedding(v)) =
+                                            cell
+                                        {
+                                            typed_vectors.push((*id, seq as usize, v));
+                                            placed.insert(*id, Value::Null);
+                                        }
+                                        continue;
+                                    }
+                                    placed.insert(*id, Self::replay_cell_value(cell, *keeps));
+                                }
+                                attributed.push((seq as usize, placed));
+                            }
+                        }
+                    }
+                }
             }
             // One `create` per append transaction, stamped with its commit ts.
             let record = self.note_append(&table, attributed.len(), false, None);
@@ -3786,6 +3968,19 @@ impl Engine {
                 let mut tables = self.tables.lock().unwrap();
                 let entry = tables.entry(self.table_key(&table)).or_default();
                 entry.buffer_attributed_rows(attributed, &current_ids, &live_defaults);
+                // The frame's typed vectors, after the cells: the side map is
+                // keyed by row id, so the order does not matter - only that the
+                // cells they belong to are already buffered.
+                for (column_id, rows) in typed_vectors.into_iter().fold(
+                    std::collections::BTreeMap::new(),
+                    |mut acc, (id, seq, v)| {
+                        acc.entry(id).or_insert_with(Vec::new).push((seq, v));
+                        acc
+                    },
+                ) {
+                    entry.pending_rows.put_vectors(column_id, rows);
+                }
+                entry.pending_bytes = entry.pending_rows.bytes();
                 entry.note_write();
             }
             if !rows.contains_key(&table) {
@@ -3813,6 +4008,41 @@ impl Engine {
             self.refresh_block_mirror_extra(&table, &extra)?;
         }
         Ok(())
+    }
+
+    /// One typed cell of a replayed frame as the `Value` the append buffer holds.
+    ///
+    /// Every arm has to be **exactly** what the old render-to-text-and-split
+    /// round trip produced: the buffer is what a query sees before the next
+    /// checkpoint, and what the checkpoint encodes back into the block.
+    fn replay_cell_value(value: Option<storage::data_block::BlockValue>, keeps: bool) -> Value {
+        use storage::data_block::BlockValue;
+        let Some(value) = value else {
+            return Value::Null;
+        };
+        match value {
+            BlockValue::Null => Value::Null,
+            // The typed frame distinguishes SQL NULL from a stored VARCHAR.
+            BlockValue::Str(text) if keeps => Value::Str(text),
+            BlockValue::Str(text) => parse_owned_value(text),
+            BlockValue::Bool(v) => Value::Bool(v),
+            BlockValue::TinyInt(v) => Value::Int(v as i64),
+            BlockValue::SmallInt(v) => Value::Int(v as i64),
+            BlockValue::Int32(v) => Value::Int(v as i64),
+            BlockValue::Int(v) => Value::Int(v),
+            other => {
+                let text = txn::cell_text(&other);
+                if keeps {
+                    if text.eq_ignore_ascii_case("null") {
+                        Value::Null
+                    } else {
+                        Value::Str(text)
+                    }
+                } else {
+                    parse_owned_value(text)
+                }
+            }
+        }
     }
 
     /// `NewTxn::AddColumnsData` (`new_txn_data_impl.cpp:1195`): every block the
@@ -4988,6 +5218,7 @@ impl Engine {
         first: usize,
     ) -> Vec<(usize, Vec<String>)> {
         self.read_blocks_including_deleted_wanted(table, first..usize::MAX, None)
+            .unwrap_or_default()
     }
 
     /// [`Self::read_blocks_including_deleted_from`] for a **column subset**.
@@ -5004,10 +5235,10 @@ impl Engine {
         table: &str,
         rows: std::ops::Range<usize>,
         wanted: Option<&[usize]>,
-    ) -> Vec<(usize, Vec<String>)> {
+    ) -> Result<Vec<(usize, Vec<String>)>> {
         let table = self.qualified_table(table);
         let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let Some(types) = meta
             .types
@@ -5015,7 +5246,7 @@ impl Engine {
             .map(|t| column_type_of(t))
             .collect::<Option<Vec<_>>>()
         else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let root = self.blocks_root();
         let mut out = Vec::new();
@@ -5034,14 +5265,61 @@ impl Engine {
                 out.extend(cells.into_iter().filter(|(seq, _)| rows.contains(seq)));
             }
         }
-        for (seq, values) in self.pending_rows_of(&table) {
-            if !rows.contains(&seq) {
-                continue;
+        // The buffer half reads only the columns the caller named, for the same
+        // reason the block half does: materialising a whole row here rendered
+        // every column of it (a tensor column float by float) and then dropped
+        // all but `wanted`.
+        match wanted {
+            Some(wanted) => {
+                let order = self.table_schema_ids(&table).unwrap_or_default();
+                let fill = self.fill_values(&table, &order);
+                let key = self.table_key(&table);
+                let tables = self.tables.lock().unwrap();
+                if let Some(e) = tables.get(&key) {
+                    for k in 0..e.pending_rows.len() {
+                        let seq = e.pending_rows.row_id(k);
+                        if !rows.contains(&seq) {
+                            continue;
+                        }
+                        // The row stays **column-aligned** (the block half
+                        // returns one slot per schema column, `None` for the
+                        // ones it did not decode): a caller indexes `cells` by
+                        // the schema position, so a shortened row would read
+                        // another column's value.
+                        materialization::reserve_elements::<(usize, Vec<String>)>(1)?;
+                        materialization::reserve_elements::<String>(order.len())?;
+                        let mut cells = Vec::with_capacity(order.len());
+                        for (col, id) in order.iter().enumerate() {
+                            if !wanted.contains(&col) {
+                                cells.push(String::new());
+                                continue;
+                            }
+                            // A row replayed under an older schema has no
+                            // cell for a column the current schema names:
+                            // fall back to that column's default (the same
+                            // fill `PendingRows::row` applies), never to an
+                            // empty string the index would take as text.
+                            let value = e.pending_rows.read_cell(k, *id, fill.get(col))?;
+                            if let Some(std::borrow::Cow::Owned(value)) = &value {
+                                materialization::reserve_values([value])?;
+                            }
+                            cells.push(value.as_deref().map(mirror_cell_text).unwrap_or_default());
+                        }
+                        out.push((seq, cells));
+                    }
+                }
             }
-            out.push((seq, values.iter().map(mirror_cell_text).collect()));
+            None => {
+                for (seq, values) in self.pending_rows_of(&table) {
+                    if !rows.contains(&seq) {
+                        continue;
+                    }
+                    out.push((seq, values.iter().map(mirror_cell_text).collect()));
+                }
+            }
         }
         out.sort_by_key(|(seq, _)| *seq);
-        out
+        Ok(out)
     }
 
     /// Number of rows the block mirror currently holds, over every visible
@@ -5679,6 +5957,72 @@ impl Engine {
         out.into_iter().collect()
     }
 
+    /// The row ids the append buffer holds, without materialising a cell.
+    ///
+    /// A walk that only needs to know *which* rows are buffered (a row count, a
+    /// visibility merge) must not pay for the cells: materialising a row renders
+    /// a typed vector to text, and the count reads none of it.
+    pub(crate) fn pending_row_ids(&self, table: &str) -> Vec<usize> {
+        let key = self.table_key(table);
+        self.tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|e| e.pending_rows.row_ids().to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Snapshot one vector column from the buffer. Typed payloads and
+    /// text fallbacks come from the same lock acquisition and only the
+    /// requested column is cloned.
+    pub(crate) fn pending_vector_cells(
+        &self,
+        table: &str,
+        idx: usize,
+        ids: Option<&std::collections::HashSet<usize>>,
+    ) -> Result<Vec<(usize, BufferedVectorCell)>> {
+        let key = self.table_key(table);
+        let order = self.table_schema_ids(table).unwrap_or_default();
+        let Some(&col_id) = order.get(idx) else {
+            return Ok(Vec::new());
+        };
+        let fill = self.fill_values(table, &order);
+        let tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get(&key) else {
+            return Ok(Vec::new());
+        };
+        let rows = &entry.pending_rows;
+        let mut cells = Vec::new();
+        let mut push_cell = |k| {
+            materialization::reserve_elements::<(usize, BufferedVectorCell)>(1)?;
+            let seq = rows.row_id(k);
+            let value = match rows.vector(col_id, seq) {
+                Some(vector) => {
+                    materialization::reserve(std::mem::size_of_val(vector))?;
+                    BufferedVectorCell::Typed(vector.to_vec())
+                }
+                None => {
+                    let value = rows
+                        .cell(k, col_id)
+                        .or_else(|| fill.get(idx).map(std::borrow::Cow::Borrowed))
+                        .unwrap_or(std::borrow::Cow::Borrowed(&Value::Null));
+                    materialization::reserve_values([value.as_ref()])?;
+                    BufferedVectorCell::Stored(value.into_owned())
+                }
+            };
+            cells.push((seq, value));
+            Ok::<(), Error>(())
+        };
+        match ids {
+            Some(ids) => ids
+                .iter()
+                .filter_map(|seq| rows.index_of(*seq))
+                .try_for_each(&mut push_cell)?,
+            None => (0..rows.len()).try_for_each(push_cell)?,
+        }
+        Ok(cells)
+    }
+
     /// The rows the commits since the last checkpoint appended, by row id
     /// (the reference's `BufferObject` for the blocks they land in).
     pub(crate) fn pending_rows_of(&self, table: &str) -> Vec<(usize, Vec<Value>)> {
@@ -5714,6 +6058,23 @@ impl Engine {
             }
         }
         Ok(rows)
+    }
+
+    /// Identify the buffered rows in a batch without reading their cells.
+    pub(crate) fn buffered_row_ids_for(
+        &self,
+        table: &str,
+        ids: &std::collections::HashSet<usize>,
+    ) -> std::collections::HashSet<usize> {
+        let key = self.table_key(table);
+        let tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get(&key) else {
+            return Default::default();
+        };
+        ids.iter()
+            .copied()
+            .filter(|seq| entry.pending_rows.index_of(*seq).is_some())
+            .collect()
     }
 
     /// The buffered rows among `ids`, looked up once for the whole batch: the
@@ -6191,23 +6552,34 @@ impl Engine {
                         continue;
                     }
                 }
-                let cell = |pos| {
-                    order
-                        .get(pos)
-                        .and_then(|id| pending.cell(index, *id))
-                        .or_else(|| fill.get(pos))
+                let cell = |pos: usize, limit: Option<&mut Materialization>| {
+                    let col_id = order.get(pos).copied();
+                    if let Some(limit) = limit {
+                        if let Some(vector) = col_id.and_then(|id| pending.vector_at(index, id)) {
+                            limit.charge(crate::engine::state::PendingRows::vector_text_bytes(
+                                vector,
+                            ))?;
+                        }
+                    }
+                    Some(
+                        col_id
+                            .and_then(|id| pending.cell(index, id))
+                            .or_else(|| fill.get(pos).map(std::borrow::Cow::Borrowed)),
+                    )
                 };
                 if let Some((predicate, positions)) = predicate {
                     for &pos in positions {
-                        let value = cell(pos);
+                        let value = cell(pos, limit.as_deref_mut())?;
                         if let Some(limit) = limit.as_deref_mut() {
-                            let bytes = match value {
+                            let bytes = match value.as_deref() {
                                 Some(Value::Str(value)) => value.len().saturating_mul(2),
                                 _ => 0,
                             };
                             limit.charge(32usize.saturating_add(bytes))?;
                         }
-                        filter_row[pos] = value.cloned().unwrap_or(Value::Null);
+                        filter_row[pos] = value
+                            .map(std::borrow::Cow::into_owned)
+                            .unwrap_or(Value::Null);
                     }
                     if !predicate.eval_predicate(&filter_row) {
                         continue;
@@ -6222,16 +6594,16 @@ impl Engine {
                 }
                 seqs.push(seq);
                 for (out, pos) in wanted.iter().enumerate() {
-                    let value = cell(*pos);
+                    let value = cell(*pos, limit.as_deref_mut())?;
                     if let Some(limit) = limit.as_deref_mut() {
-                        let bytes = match value {
+                        let bytes = match value.as_deref() {
                             Some(Value::Str(value)) => value.len().saturating_mul(2),
                             _ => 0,
                         };
                         limit.charge(32usize.saturating_add(bytes))?;
                     }
                     match value {
-                        Some(v) => data[out].push_value(v),
+                        Some(v) => data[out].push_value(&v),
                         None => data[out].push_null(),
                     }
                 }

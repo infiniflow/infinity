@@ -168,6 +168,7 @@ async fn write_segment_index_inner(
         base_row_id,
         docs,
         flags,
+        None,
         &mut |emit| {
             for (term, list) in postings {
                 let payload = |row: u64| payload_of(term, row);
@@ -225,6 +226,7 @@ async fn flush_term_batch(
     base_row_id: u64,
     doc_count: u32,
     doc_len: std::sync::Arc<std::collections::HashMap<u64, u32>>,
+    encode_workers: Option<usize>,
     pos: &mut Vec<u8>,
     metas: &mut Vec<TermMeta>,
     terms: &mut Vec<Vec<u8>>,
@@ -245,57 +247,100 @@ async fn flush_term_batch(
     // The closure owns everything it reads (the term comes with the item, the
     // doc lengths are shared by `Arc`), so each body is `'static` and a decode
     // never borrows the caller's stack.
+    // The startup recovery states its own cap so four table tasks do not each
+    // fan out over every core; online callers pass `None` and keep the
+    // process-wide default.
+    let cap = encode_workers.unwrap_or(usize::MAX).max(1);
     let workers = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(1)
-        .min(batch.len());
+        .min(batch.len())
+        .min(cap);
     let items: Vec<TermBatch> = std::mem::take(batch);
-    let encode = move |item: TermBatch| -> Result<(String, Vec<u8>, TermMeta), common::Error> {
-        let fail = |e: FormatError| common::Error::Invalid(e.to_string());
-        let mut frame: Vec<u8> = Vec::new();
-        let mut writer = PostingWriter::new(flags);
-        for ((row, tf, positions), payload) in item.list.iter().zip(&item.payloads) {
-            // `docid_t` is the segment offset (`row - base_row_id`), the same
-            // subtraction the reference makes; no table and no search.
-            let Some(doc) = row
-                .checked_sub(base_row_id)
-                .filter(|offset| *offset < u64::from(doc_count))
-            else {
-                return Err(fail(FormatError::Invalid(format!(
-                    "term '{}' has a posting for row {row}, which is outside the segment \
+    let encode_one = std::sync::Arc::new(
+        move |item: TermBatch| -> Result<(String, Vec<u8>, TermMeta), common::Error> {
+            let fail = |e: FormatError| common::Error::Invalid(e.to_string());
+            let mut frame: Vec<u8> = Vec::new();
+            let mut writer = PostingWriter::new(flags);
+            for ((row, tf, positions), payload) in item.list.iter().zip(&item.payloads) {
+                // `docid_t` is the segment offset (`row - base_row_id`), the same
+                // subtraction the reference makes; no table and no search.
+                let Some(doc) = row
+                    .checked_sub(base_row_id)
+                    .filter(|offset| *offset < u64::from(doc_count))
+                else {
+                    return Err(fail(FormatError::Invalid(format!(
+                        "term '{}' has a posting for row {row}, which is outside the segment \
                      starting at {base_row_id}",
-                    item.term
-                ))));
-            };
-            let doc = doc as u32;
-            let len = doc_len.get(row).copied().unwrap_or(*tf);
-            // `PostingWriter::AddPosition` counts the frequency and writes the
-            // position stream (`posting_writer_impl.cpp:87-92`), so the two can
-            // never disagree.
-            if positions.is_empty() {
-                // Indexed without a position list: the frequency can only come
-                // from the caller (`SetCurrentTF`).
-                writer.set_current_tf(*tf);
-            } else if positions.len() == *tf as usize {
-                for p in positions {
-                    writer.add_position(*p);
+                        item.term
+                    ))));
+                };
+                let doc = doc as u32;
+                let len = doc_len.get(row).copied().unwrap_or(*tf);
+                // `PostingWriter::AddPosition` counts the frequency and writes the
+                // position stream (`posting_writer_impl.cpp:87-92`), so the two can
+                // never disagree.
+                if positions.is_empty() {
+                    // Indexed without a position list: the frequency can only come
+                    // from the caller (`SetCurrentTF`).
+                    writer.set_current_tf(*tf);
+                } else if positions.len() == *tf as usize {
+                    for p in positions {
+                        writer.add_position(*p);
+                    }
+                } else {
+                    return Err(fail(FormatError::Invalid(format!(
+                        "term '{}' has {} positions for document {row} but its frequency is {tf}",
+                        item.term,
+                        positions.len()
+                    ))));
                 }
-            } else {
-                return Err(fail(FormatError::Invalid(format!(
-                    "term '{}' has {} positions for document {row} but its frequency is {tf}",
-                    item.term,
-                    positions.len()
-                ))));
+                writer.end_document(doc, len, *payload);
             }
-            writer.end_document(doc, len, *payload);
-        }
-        let meta = writer.dump(&mut frame);
-        Ok((item.term, frame, meta))
-    };
-    let encoded: Vec<(String, Vec<u8>, TermMeta)> =
-        index::parallel::map_cpu_bound(items, workers, encode)
+            let meta = writer.dump(&mut frame);
+            Ok((item.term, frame, meta))
+        },
+    );
+    let encoded: Vec<(String, Vec<u8>, TermMeta)> = match encode_workers {
+        // The startup recovery caps the encode width, so one job per term paid
+        // a per-term round trip through the runtime (spawn, permit, spawn the
+        // blocking body, wake the joining task) for work that is a pure CPU
+        // leaf. Hand each worker one **contiguous** shard instead: the shards
+        // keep the term order, so appending them in shard order produces the
+        // same bytes, and the runtime only sees one job per shard.
+        Some(_) => {
+            let shard_count = workers.min(items.len()).max(1);
+            let per_shard = items.len().div_ceil(shard_count);
+            let mut shards: Vec<Vec<TermBatch>> = Vec::with_capacity(shard_count);
+            let mut rest = items;
+            while !rest.is_empty() {
+                let tail = rest.split_off(rest.len().min(per_shard));
+                shards.push(rest);
+                rest = tail;
+            }
+            let count = shards.len();
+            let one = std::sync::Arc::clone(&encode_one);
+            index::parallel::map_cpu_bound(shards, count, move |shard: Vec<TermBatch>| {
+                let mut out = Vec::with_capacity(shard.len());
+                for item in shard {
+                    out.push(one(item)?);
+                }
+                Ok(out)
+            })
             .await
-            .map_err(|e| FormatError::Invalid(e.to_string()))?;
+            .map_err(|e| FormatError::Invalid(e.to_string()))?
+            .into_iter()
+            .flatten()
+            .collect()
+        }
+        // Online callers keep the original one-task-per-term fan-out.
+        None => {
+            let one = std::sync::Arc::clone(&encode_one);
+            index::parallel::map_cpu_bound(items, workers, move |item| one(item))
+                .await
+                .map_err(|e| FormatError::Invalid(e.to_string()))?
+        }
+    };
     for (term, frame, mut meta) in encoded {
         let base = pos.len() as u64;
         meta.doc_start += base;
@@ -314,6 +359,7 @@ pub async fn write_segment_index_streaming(
     base_row_id: u64,
     docs: &[(u64, u32)],
     flags: TermMetaFlags,
+    encode_workers: Option<usize>,
     for_each_term: &mut (dyn FnMut(&mut TermSink<'_>) + Send),
 ) -> Result<(), FormatError> {
     write_segment_index_streaming_live(
@@ -323,6 +369,7 @@ pub async fn write_segment_index_streaming(
         docs,
         flags,
         None,
+        encode_workers,
         for_each_term,
     )
     .await
@@ -336,6 +383,7 @@ pub async fn write_segment_index_streaming(
 /// caller kept (`sum(dl)`) and how many of them there are (BM25 `N`). `None`
 /// means the chunk holds every document it lists, which is the seal path's
 /// answer once deleted rows are filtered out of `docs`.
+#[allow(clippy::too_many_arguments)] // one argument per piece of the chunk being built
 pub async fn write_segment_index_streaming_live(
     index_dir: &str,
     base_name: &str,
@@ -343,6 +391,7 @@ pub async fn write_segment_index_streaming_live(
     docs: &[(u64, u32)],
     flags: TermMetaFlags,
     live: Option<LiveStats>,
+    encode_workers: Option<usize>,
     for_each_term: &mut (dyn FnMut(&mut TermSink<'_>) + Send),
 ) -> Result<(), FormatError> {
     write_segment_index_streaming_with_live(
@@ -353,6 +402,7 @@ pub async fn write_segment_index_streaming_live(
         flags,
         SEAL_BATCH_TERMS,
         live,
+        encode_workers,
         for_each_term,
     )
     .await
@@ -381,6 +431,7 @@ pub async fn write_segment_index_streaming_with(
         flags,
         batch_terms,
         None,
+        None,
         for_each_term,
     )
     .await
@@ -397,6 +448,7 @@ pub async fn write_segment_index_streaming_with_live(
     flags: TermMetaFlags,
     batch_terms: usize,
     live: Option<LiveStats>,
+    encode_workers: Option<usize>,
     for_each_term: &mut (dyn FnMut(&mut TermSink<'_>) + Send),
 ) -> Result<(), FormatError> {
     let batch_terms = batch_terms.max(1);
@@ -511,6 +563,7 @@ pub async fn write_segment_index_streaming_with_live(
             base_row_id,
             doc_count,
             std::sync::Arc::clone(&doc_len),
+            encode_workers,
             &mut pos,
             &mut metas,
             &mut terms,
@@ -3044,6 +3097,85 @@ mod tests {
     }
 
     /// Enough terms to cross several encode batches, several postings each.
+    /// The startup recovery encodes one contiguous shard per worker; the
+    /// online path keeps one task per term. Both must write the same three
+    /// files: the shards are contiguous slices of the same sorted term list,
+    /// so appending them in shard order keeps the dictionary order, and a
+    /// shard shorter than the others must not move an offset.
+    #[tokio::test]
+    async fn sharded_encode_matches_the_per_term_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let index_dir = dir.path().to_str().unwrap();
+        let (docs, postings) = many_term_sample();
+        let flags = tf_flags();
+
+        async fn write_one(
+            index_dir: &str,
+            base_name: &str,
+            docs: &[(u64, u32)],
+            postings: &BTreeMap<String, Vec<PostingEntry>>,
+            flags: TermMetaFlags,
+            batch_terms: usize,
+            encode_workers: Option<usize>,
+        ) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
+            write_segment_index_streaming_with_live(
+                index_dir,
+                base_name,
+                0,
+                docs,
+                flags,
+                batch_terms,
+                None,
+                encode_workers,
+                &mut |emit| {
+                    for (term, list) in postings {
+                        let payload = |_row: u64| 0u16;
+                        emit(term, list, &payload);
+                    }
+                },
+            )
+            .await
+            .unwrap();
+            let read = |suffix: &str| tokio::fs::read(format!("{index_dir}/{base_name}{suffix}"));
+            (
+                read(FULLTEXT_DICT_SUFFIX).await.unwrap(),
+                read(FULLTEXT_POSTING_SUFFIX).await.unwrap(),
+                read(FULLTEXT_LENGTH_SUFFIX).await.unwrap(),
+            )
+        }
+
+        // 600 terms: 256/4 crosses several batches and splits evenly, 7/4
+        // leaves a short shard, 5/3 is uneven and not a power of two, and
+        // 600/7 has one batch whose shard count does not divide the terms.
+        for (batch_terms, workers) in [(256usize, 4usize), (7, 4), (5, 3), (600, 7)] {
+            let tag = format!("ft_{batch_terms}_{workers}");
+            let online = write_one(
+                index_dir,
+                &format!("{tag}_online"),
+                &docs,
+                &postings,
+                flags,
+                batch_terms,
+                None,
+            )
+            .await;
+            let recovery = write_one(
+                index_dir,
+                &format!("{tag}_sharded"),
+                &docs,
+                &postings,
+                flags,
+                batch_terms,
+                Some(workers),
+            )
+            .await;
+            assert_eq!(
+                online, recovery,
+                "batch_terms={batch_terms} workers={workers}: the sharded encoder changed the bytes"
+            );
+        }
+    }
+
     #[allow(clippy::type_complexity)]
     fn many_term_sample() -> (Vec<(u64, u32)>, BTreeMap<String, Vec<PostingEntry>>) {
         let rows = 200u64;

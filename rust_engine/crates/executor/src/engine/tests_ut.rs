@@ -996,7 +996,7 @@ mod tests {
             );
         }
         let compacting = std::sync::Arc::clone(&e);
-        crate::engine::statements::set_text_build_hook(Some(Box::new(move || {
+        crate::engine::statements::set_text_build_hook(Some(Box::new(move |_dir: &str| {
             // Awaited, not bridged: the hook runs inside the query's own task,
             // and the compaction it lands is an ordinary statement now. A
             // `block_on` here would park the task's thread while the compaction
@@ -1007,6 +1007,7 @@ mod tests {
                     .compact_all_segments("raced")
                     .await
                     .expect("the merge inside the build");
+                Ok(())
             })
         })));
         let result = e.execute(q).await;
@@ -1124,7 +1125,7 @@ mod tests {
             entry.text_built.clear();
         }
         let racing = std::sync::Arc::clone(&e);
-        crate::engine::statements::set_text_build_hook(Some(Box::new(move || {
+        crate::engine::statements::set_text_build_hook(Some(Box::new(move |_dir: &str| {
             // Awaited, like the hook above: the merge is an ordinary statement
             // and the build window stays open across it.
             let racing = std::sync::Arc::clone(&racing);
@@ -1142,6 +1143,7 @@ mod tests {
                     entry.text.clear();
                     entry.text_built.clear();
                 }
+                Ok(())
             })
         })));
         // The builder is driven directly: a query reads the cache and never
@@ -1810,7 +1812,7 @@ mod tests {
             flags: storage::invertedindex::format::OPTION_FLAG_ALL,
             overridden_rows: docs.iter().map(|(row, _)| *row).collect(),
         };
-        let reader = job.write().await.expect("the stale chunk is written");
+        let reader = job.write(None).await.expect("the stale chunk is written");
         shared.write().await.complete_seal(job, reader);
 
         assert_eq!(
@@ -3260,7 +3262,7 @@ mod tests {
         );
 
         // The write finishes and the same rows answer from the sealed chunk.
-        let segment = job.write().await.expect("the segment is written");
+        let segment = job.write(None).await.expect("the segment is written");
         shared.write().await.complete_seal(job, segment);
         {
             let index = shared.read().await;
@@ -25544,6 +25546,234 @@ mod tests {
                 .get(&tkey)
                 .is_some_and(|e| e.text.contains_key(&id2)),
             "in-memory registry must clear id2 ({id2}), not stale id1 ({id1})"
+        );
+    }
+
+    #[test]
+    fn recovery_counts_existing_unsealed_documents_toward_capacity() {
+        use crate::engine::text_index::{prepare_doc, TextIndex, TextTokenizer};
+        let mut index = TextIndex::new(String::new(), TextTokenizer::default());
+        let doc = prepare_doc(0, "alpha", &index.tokenizer);
+        crate::engine::state::index_row_direct(&mut index, &doc);
+        let mut rows = vec![
+            (1, Value::Str("beta".into())),
+            (2, Value::Str("gamma".into())),
+            (3, Value::Str("delta".into())),
+        ]
+        .into_iter();
+        crate::engine::statements::index_text_until_seal(&mut index, &mut rows, 3).unwrap();
+        assert!(index.should_seal(3));
+        assert_eq!(rows.next().map(|(row, _)| row), Some(3));
+        assert_eq!(rows.len(), 0);
+    }
+
+    /// The recovery build now runs its tokenise loop on the CPU pool, one job
+    /// per chunk. It stops at the same per-row should_seal threshold the inline
+    /// loop used, so a restart writes the chunk boundaries the write path wrote:
+    /// a chunk ends at the row that reached mem_index_capacity, and the tail
+    /// past the last full chunk is one chunk of its own.
+    #[tokio::test]
+    async fn a_recovered_build_keeps_the_write_path_chunk_boundaries() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.set_memindex_capacity(3);
+        e.execute("CREATE TABLE boundary (id INTEGER, body VARCHAR)")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX boundary_idx ON boundary (body) USING FULLTEXT")
+            .await
+            .unwrap();
+        for i in 0..6 {
+            e.execute(&format!("INSERT INTO boundary VALUES ({i}, 'alpha beta')"))
+                .await
+                .unwrap();
+        }
+        e.flush().await.unwrap();
+        let id = e.fulltext_index_id("boundary", "body").unwrap();
+        let mut written: Vec<(u64, u64)> = e
+            .fulltext_catalog_chunks_of("boundary", id)
+            .unwrap()
+            .iter()
+            .map(|chunk| (chunk.base_row_id, chunk.row_count))
+            .collect();
+        written.sort_unstable();
+        assert_eq!(
+            written,
+            vec![(0, 3), (3, 3)],
+            "the write path seals at the per-row capacity"
+        );
+
+        // Two rows the write path left unsealed: the rebuild starts at the last
+        // chunk's end and must seal them as their own tail chunk.
+        for i in 6..8 {
+            e.execute(&format!("INSERT INTO boundary VALUES ({i}, 'alpha beta')"))
+                .await
+                .unwrap();
+        }
+        {
+            let mut tables = e.tables.lock().unwrap();
+            let entry = tables.get_mut(&e.table_key("boundary")).unwrap();
+            entry.text.clear();
+            entry.text_built.clear();
+        }
+        e.recover_mem_index_parallel().await.unwrap();
+
+        let shared = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&e.table_key("boundary"))
+            .and_then(|entry| entry.text.get(&id))
+            .cloned()
+            .expect("the recovery cached the rebuilt index");
+        let guard = shared.read().await;
+        let mut spans: Vec<(u64, u64)> = guard
+            .reader
+            .segments
+            .iter()
+            .filter_map(|segment| segment.reader.row_range())
+            .map(|(first, last)| (first, last - first + 1))
+            .collect();
+        spans.sort_unstable();
+        assert_eq!(
+            spans,
+            vec![(0, 3), (3, 3), (6, 2)],
+            "the recovery keeps the write path's chunk boundaries"
+        );
+        assert_eq!(guard.covered_rows(), 8, "no row lost");
+        drop(guard);
+        assert_eq!(
+            rows(
+                &e,
+                "SELECT id FROM boundary SEARCH MATCH TEXT (body, 'alpha', 20)"
+            )
+            .await
+            .len(),
+            8,
+            "every row answers from the rebuilt index"
+        );
+    }
+
+    /// A startup that fails while one table's chunk is already on disk but not
+    /// yet in the catalog must still leave the directory reopenable. The window
+    /// is the one the test hook sits in: after the seal wrote the files, before
+    /// the index is published.
+    ///
+    /// The hook is thread-local and cannot be entered by two builds at once, so
+    /// this case injects one table's failure and checks the window; the
+    /// scheduler's first-error drain is covered separately.
+    #[tokio::test]
+    async fn a_failed_recovery_leaves_the_directory_reopenable() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let root;
+        let t1_id;
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE t1 (id INTEGER, body VARCHAR)")
+                .await
+                .unwrap();
+            e.execute("CREATE INDEX t1_idx ON t1 (body) USING FULLTEXT")
+                .await
+                .unwrap();
+            for i in 0..4 {
+                e.execute(&format!("INSERT INTO t1 VALUES ({i}, 'alpha beta gamma')"))
+                    .await
+                    .unwrap();
+            }
+            e.flush().await.unwrap();
+            // A restart builds what the cache cannot serve; drop the cache so
+            // the table rebuilds from its blocks.
+            {
+                let mut map = e.tables.lock().unwrap();
+                let entry = map
+                    .get_mut(&e.table_key("t1"))
+                    .expect("the table is cached");
+                entry.text.clear();
+                entry.text_built.clear();
+            }
+            t1_id = e.fulltext_index_id("t1", "body").unwrap();
+            root = e
+                .fulltext_index_root_of("t1", t1_id)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned();
+        }
+        let boom = root.clone();
+        crate::engine::statements::set_text_build_hook(Some(Box::new(move |build_dir: &str| {
+            let fail = build_dir == boom;
+            Box::pin(async move {
+                if fail {
+                    return Err(common::Error::Storage(
+                        "injected: chunk files written, catalog record missing".to_string(),
+                    ));
+                }
+                Ok(())
+            })
+        })));
+
+        let failed = Engine::open_async(dir.path(), Default::default())
+            .await
+            .err()
+            .expect("the injected failure aborts the open");
+        crate::engine::statements::set_text_build_hook(None);
+        assert!(
+            failed.to_string().contains("injected"),
+            "the injected error is reported: {failed}"
+        );
+
+        // Pre-reopen: the failed build left its chunk files on disk but never
+        // wrote a catalog record for them.
+        let chunk_dir = storage::invertedindex::format::segment_chunk_dir(&root, 0);
+        let names: Vec<String> = std::fs::read_dir(&chunk_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            names.iter().any(|name| name.ends_with(".dic")),
+            "the failed build wrote its chunk: {names:?}"
+        );
+
+        // Reopening the same directory rebuilds the rows the record does not
+        // cover and answers them.
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .expect("the directory reopens");
+        assert!(
+            e.fulltext_catalog_chunks_of("t1", t1_id)
+                .unwrap()
+                .is_empty(),
+            "the failed build never wrote a catalog record"
+        );
+        let shared = e
+            .tables
+            .lock()
+            .unwrap()
+            .get(&e.table_key("t1"))
+            .and_then(|entry| entry.text.get(&t1_id))
+            .cloned()
+            .expect("the reopen cached a rebuilt index");
+        assert_eq!(
+            shared.read().await.covered_rows(),
+            4,
+            "the reopen rebuilt the unrecorded rows"
+        );
+        assert_eq!(
+            rows(
+                &e,
+                "SELECT id FROM t1 SEARCH MATCH TEXT (body, 'alpha', 10)"
+            )
+            .await
+            .len(),
+            4,
+            "the rows answer after the reopen"
         );
     }
 }
