@@ -9506,22 +9506,28 @@ impl planner::index_scan::SecondaryIndexProvider for RowSecondaryProvider<'_> {
 /// candidates instead of waving every row through.
 pub(crate) struct RowFulltextProvider<'a> {
     pub(crate) rows: &'a [Vec<Value>],
-    pub(crate) column: usize,
+    /// Expression column id -> position in the materialised row.
+    pub(crate) positions: &'a [usize],
     /// The storage sequence id of each row, aligned with `rows`. The inverted
     /// index is keyed by it, so a posting can only select a row the scan
     /// actually materialised (a stale posting must not admit a foreign row).
     pub(crate) row_ids: Option<&'a [usize]>,
-    /// The column's inverted index and the tokeniser the filter asks for. The
-    /// index was built with the analyzer its column was created with; a column
-    /// may carry two full-text indexes, so only a matching tokeniser proves it
-    /// can answer this filter.
-    pub(crate) index: Option<&'a (SharedTextIndex, TextTokenizer)>,
+    /// Inverted index and tokeniser per expression full-text column.
+    pub(crate) indexes: &'a std::collections::BTreeMap<usize, (SharedTextIndex, TextTokenizer)>,
     /// A sparse-gram index matches a literal run contiguously; a term index
     /// matches whole tokens.
     pub(crate) substring: bool,
 }
 
 impl RowFulltextProvider<'_> {
+    fn index_for(&self, column: usize) -> Option<&(SharedTextIndex, TextTokenizer)> {
+        self.indexes.get(&column)
+    }
+
+    fn row_position(&self, column: usize) -> usize {
+        self.positions.get(column).copied().unwrap_or(0)
+    }
+
     /// The dictionary terms `term` is looked up as.
     ///
     /// C++ runs the *analyzer* over the `filter_fulltext` text before the query
@@ -9534,14 +9540,14 @@ impl RowFulltextProvider<'_> {
     /// both. The analyzer emits a word *and* its stem at one offset; the query
     /// keeps one term per offset (see [`fold_to_shorter_per_offset`]) and the
     /// caller's boolean tree decides the rest.
-    pub(crate) fn query_terms(&self, term: &str) -> Vec<String> {
+    pub(crate) fn query_terms(&self, column: usize, term: &str) -> Vec<String> {
         let needle = term.to_lowercase();
         // A sparse-gram index is a literal-run test over the text, not a term
         // lookup: its analyzer emits grams, which would never match `needle`.
         if self.substring {
             return vec![needle];
         }
-        let Some((_, tokenizer)) = self.index else {
+        let Some((_, tokenizer)) = self.index_for(column) else {
             return vec![needle];
         };
         // The reference builds the filter's query tree with the same
@@ -9564,8 +9570,8 @@ impl RowFulltextProvider<'_> {
 
     /// C++ `ColumnIndexReader::Lookup(term, false)`: the row ids whose documents
     /// contain `term`, with stale copies of re-indexed rows removed.
-    pub(crate) fn index_postings(&self, term: &str) -> TermPostings {
-        let Some((index, tokenizer)) = self.index else {
+    pub(crate) fn index_postings(&self, column: usize, term: &str) -> TermPostings {
+        let Some((index, tokenizer)) = self.index_for(column) else {
             return TermPostings::Unusable;
         };
         if self.row_ids.is_none() {
@@ -9591,10 +9597,10 @@ impl RowFulltextProvider<'_> {
     }
 
     /// [`Self::index_postings`] over every form the analyzer emitted.
-    fn analyzed_postings(&self, term: &str) -> TermPostings {
+    fn analyzed_postings(&self, column: usize, term: &str) -> TermPostings {
         let mut out: std::collections::HashSet<usize> = Default::default();
-        for analyzed in self.query_terms(term) {
-            match self.index_postings(&analyzed) {
+        for analyzed in self.query_terms(column, term) {
+            match self.index_postings(column, &analyzed) {
                 TermPostings::Hits(hits) => out.extend(hits),
                 // A property of the column (`Unusable`) or of this moment
                 // (`Busy`): one probe is enough, the answer does not change.
@@ -9612,8 +9618,8 @@ impl RowFulltextProvider<'_> {
     /// that admits everything is not a filter - and there is no residual
     /// predicate to correct it afterwards. The text and the column's analyzer are
     /// both in hand, so the term is matched the way the index would have.
-    fn local_hit(&self, row: &[Value], terms: &[String], needle: &str) -> bool {
-        let text = match row.get(self.column) {
+    fn local_hit(&self, column: usize, row: &[Value], terms: &[String], needle: &str) -> bool {
+        let text = match row.get(self.row_position(column)) {
             Some(Value::Str(s)) => s.as_str(),
             Some(other) => return other.to_slt_string().to_lowercase().contains(needle),
             None => return false,
@@ -9621,7 +9627,7 @@ impl RowFulltextProvider<'_> {
         if self.substring {
             return text.to_lowercase().contains(needle);
         }
-        let Some((_, tokenizer)) = self.index else {
+        let Some((_, tokenizer)) = self.index_for(column) else {
             // No analyzer to apply: the row text is all there is, and a
             // substring test is the only answer that cannot hide a hit.
             return text.to_lowercase().contains(needle);
@@ -9648,13 +9654,13 @@ pub(crate) enum TermPostings {
 }
 
 impl planner::index_scan::FulltextIndex for RowFulltextProvider<'_> {
-    fn postings(&self, term: &str) -> Vec<u32> {
+    fn postings(&self, column: usize, term: &str) -> Vec<u32> {
         let needle = term.to_lowercase();
         // The term index answers from the postings; a sparse-gram index
         // (seeded by `RegexIndexRewrite`, or named with `col@index`) is a
         // literal-run test over the text.
-        let terms = self.query_terms(&needle);
-        let postings = self.analyzed_postings(&needle);
+        let terms = self.query_terms(column, &needle);
+        let postings = self.analyzed_postings(column, &needle);
         let mut out = Vec::new();
         for (i, row) in self.rows.iter().enumerate() {
             let hit = match (&postings, self.row_ids) {
@@ -9666,11 +9672,11 @@ impl planner::index_scan::FulltextIndex for RowFulltextProvider<'_> {
                 // filter admit any row it was handed, which is how
                 // `filter_text` came to match a whole table while an `INSERT`
                 // was running.
-                (TermPostings::Busy, _) => self.local_hit(row, &terms, &needle),
+                (TermPostings::Busy, _) => self.local_hit(column, row, &terms, &needle),
                 // A sparse-gram index matches a literal run, which the text can
                 // be tested for directly.
                 (TermPostings::Unusable, _) if self.substring => {
-                    self.local_hit(row, &terms, &needle)
+                    self.local_hit(column, row, &terms, &needle)
                 }
                 // No usable index for this filter: keep the row and let the
                 // residual predicate decide rather than dropping it.
@@ -9704,13 +9710,33 @@ pub(crate) fn fulltext_column(expr: &Expr) -> Option<usize> {
     }
 }
 
+/// Every column read by a `filter_fulltext` in `expr`, sorted.
+pub(crate) fn fulltext_columns(expr: &Expr) -> Vec<usize> {
+    fn collect(expr: &Expr, out: &mut std::collections::BTreeSet<usize>) {
+        match expr {
+            Expr::FullText(i, _, _) => {
+                out.insert(*i);
+            }
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                collect(a, out);
+                collect(b, out);
+            }
+            Expr::Not(a) => collect(a, out),
+            _ => {}
+        }
+    }
+    let mut out = std::collections::BTreeSet::new();
+    collect(expr, &mut out);
+    out.into_iter().collect()
+}
+
 /// Applies the index-scan candidate to the fetched rows (C++ `LogicalIndexScan`
 /// yields exactly the rows its evaluator selects).
 #[allow(clippy::too_many_arguments)] // one argument per planner hint the filter reads
 pub(crate) fn apply_index_filter(
     rows: Vec<Vec<Value>>,
     row_ids: Option<&[usize]>,
-    fulltext_index: Option<&(SharedTextIndex, TextTokenizer)>,
+    fulltext_indexes: &std::collections::BTreeMap<usize, (SharedTextIndex, TextTokenizer)>,
     candidate: &planner::index_scan::IndexScanCandidate,
     positions: &[usize],
     fulltext_substring: bool,
@@ -9750,11 +9776,9 @@ pub(crate) fn apply_index_filter(
     let mut ctx = planner::index_scan::IndexEvalContext::new(row_count).with_secondary(&secondary);
     let fulltext = RowFulltextProvider {
         rows: &rows,
-        column: fulltext_column(&candidate.index_filter)
-            .and_then(|i| positions.get(i).copied())
-            .unwrap_or(0),
+        positions,
         row_ids,
-        index: fulltext_index,
+        indexes: fulltext_indexes,
         substring: fulltext_substring,
     };
     ctx = ctx.with_fulltext(&fulltext);

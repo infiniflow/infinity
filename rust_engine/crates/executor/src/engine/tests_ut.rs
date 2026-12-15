@@ -5933,6 +5933,72 @@ mod tests {
         assert_eq!(got, vec![1]);
     }
 
+    /// `filter_fulltext` on different columns must query each column's own
+    /// index; merging them made cross-column `AND` match no rows.
+    #[tokio::test]
+    async fn filter_fulltext_across_columns_queries_each_columns_index() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE xcol (id INT, a VARCHAR, b VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO xcol VALUES \
+             (1, 'alpha one', 'beta one'), \
+             (2, 'alpha two', 'gamma two'), \
+             (3, 'delta three', 'beta three');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX xcol_a ON xcol (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX xcol_b ON xcol (b) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        assert_eq!(
+            ids_of(&e, "xcol", "filter_fulltext('a','alpha')").await,
+            vec![1, 2]
+        );
+        assert_eq!(
+            ids_of(&e, "xcol", "filter_fulltext('b','beta')").await,
+            vec![1, 3]
+        );
+        assert_eq!(
+            ids_of(
+                &e,
+                "xcol",
+                "filter_fulltext('a','alpha') AND filter_fulltext('b','beta')"
+            )
+            .await,
+            vec![1]
+        );
+        assert_eq!(
+            ids_of(
+                &e,
+                "xcol",
+                "filter_fulltext('a','alpha') OR filter_fulltext('b','beta')"
+            )
+            .await,
+            vec![1, 2, 3]
+        );
+        // A mix of a full-text column and a scalar comparison on another column
+        // must also keep working.
+        assert_eq!(
+            ids_of(
+                &e,
+                "xcol",
+                "filter_fulltext('b','beta') AND a = 'delta three'"
+            )
+            .await,
+            vec![3]
+        );
+    }
+
     /// A column-free conjunct in an `AND` with `filter_fulltext` must still be
     /// evaluated.
     ///
@@ -6158,37 +6224,42 @@ mod tests {
         let ids = vec![7usize, 9];
         let tokenizer = TextTokenizer::default();
         let index = (index, tokenizer.clone());
+        let positions = [0usize];
+        let mut indexes = std::collections::BTreeMap::new();
+        indexes.insert(0usize, index.clone());
         let provider = RowFulltextProvider {
             rows: &rows,
-            column: 0,
+            positions: &positions,
             row_ids: Some(&ids),
-            index: Some(&index),
+            indexes: &indexes,
             substring: false,
         };
-        assert_eq!(provider.postings("alpha"), vec![0]);
-        assert_eq!(provider.postings("gamma"), vec![1]);
-        assert!(provider.postings("absent").is_empty());
+        assert_eq!(provider.postings(0, "alpha"), vec![0]);
+        assert_eq!(provider.postings(0, "gamma"), vec![1]);
+        assert!(provider.postings(0, "absent").is_empty());
         // An index built with another analyzer cannot answer this filter, so the
         // rows stay and the residual predicate decides.
         let other = TextTokenizer::new(Some(Vec::new()), None);
-        let mismatched = (index.0.clone(), other);
+        let mut mismatched = std::collections::BTreeMap::new();
+        mismatched.insert(0usize, (index.0.clone(), other));
         let provider = RowFulltextProvider {
             rows: &rows,
-            column: 0,
+            positions: &positions,
             row_ids: Some(&ids),
-            index: Some(&mismatched),
+            indexes: &mismatched,
             substring: false,
         };
-        assert_eq!(provider.postings("alpha"), vec![0, 1]);
+        assert_eq!(provider.postings(0, "alpha"), vec![0, 1]);
         // Without an index (or ids) the term cannot be resolved either.
+        let indexes = std::collections::BTreeMap::new();
         let blind = RowFulltextProvider {
             rows: &rows,
-            column: 0,
+            positions: &positions,
             row_ids: None,
-            index: None,
+            indexes: &indexes,
             substring: false,
         };
-        assert_eq!(blind.postings("alpha"), vec![0, 1]);
+        assert_eq!(blind.postings(0, "alpha"), vec![0, 1]);
     }
 
     #[test]

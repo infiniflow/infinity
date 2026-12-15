@@ -3336,12 +3336,19 @@ impl Engine {
                     }),
                     None => None,
                 });
-        // The column a full-text index filter reads, if the candidate has one:
-        // its inverted index is what the evaluator must query.
-        let fulltext_index_column: Option<String> = candidate
+        // Every full-text column the index filter reads.
+        let fulltext_index_columns: Vec<(usize, String)> = candidate
             .as_ref()
-            .and_then(|candidate| fulltext_column(&candidate.index_filter))
-            .and_then(|i| plan_scan_of(&plan).and_then(|(_, columns)| columns.get(i).cloned()));
+            .map(|candidate| {
+                let scan_columns = plan_scan_of(&plan)
+                    .map(|(_, columns)| columns)
+                    .unwrap_or_default();
+                crate::engine::state::fulltext_columns(&candidate.index_filter)
+                    .into_iter()
+                    .filter_map(|i| scan_columns.get(i).cloned().map(|name| (i, name)))
+                    .collect()
+            })
+            .unwrap_or_default();
         // The production optimizer: the C++ rule order (`optimizer_impl.cpp`).
         // The first two rules ran before the range lookup; the bound plan was
         // already re-stacked by the binder (`optimize::normalize`).
@@ -3437,7 +3444,7 @@ impl Engine {
                         candidate,
                         index_positions,
                         index_columns,
-                        fulltext_index_column,
+                        fulltext_index_columns,
                         fulltext_substring,
                         prune,
                     },

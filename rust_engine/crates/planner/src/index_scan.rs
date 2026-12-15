@@ -1222,12 +1222,11 @@ pub trait SecondaryIndexProvider {
     fn range_rows(&self, column_id: usize, start: &Value, end: &Value) -> Vec<u32>;
 }
 
-/// A full-text index queried by term.
+/// A full-text index queried by term in `column`'s inverted index.
 pub trait FulltextIndex {
-    fn postings(&self, term: &str) -> Vec<u32>;
-    /// BM25 score for `doc` over the query's terms; only consulted when a
-    /// score threshold is set.
-    fn score(&self, _doc: u32, _terms: &[String]) -> f32 {
+    fn postings(&self, column: usize, term: &str) -> Vec<u32>;
+    /// BM25 score for `doc` over the query's terms in `column`.
+    fn score(&self, _column: usize, _doc: u32, _terms: &[String]) -> f32 {
         0.0
     }
 }
@@ -1331,6 +1330,8 @@ impl FulltextQuery {
 #[derive(Debug, Clone, PartialEq)]
 pub struct IndexFilterEvaluatorFulltext {
     pub src_expr: Expr,
+    /// Column whose inverted index answers this evaluator.
+    pub column: usize,
     pub query_tree: FulltextQuery,
     pub minimum_should_match: usize,
     pub score_threshold: f32,
@@ -1340,8 +1341,10 @@ pub struct IndexFilterEvaluatorFulltext {
 
 impl IndexFilterEvaluatorFulltext {
     pub fn new(src_expr: Expr, query_tree: FulltextQuery) -> Self {
+        let column = first_fulltext_column(&src_expr).unwrap_or(0);
         Self {
             src_expr,
+            column,
             query_tree,
             minimum_should_match: 0,
             score_threshold: 0.0,
@@ -1391,7 +1394,7 @@ impl IndexFilterEvaluatorFulltext {
     ) -> Result<Bitmask> {
         let set_for = |child: &FulltextQuery| -> Result<BTreeSet<u32>> {
             if let FulltextQuery::Term(term) = child {
-                let rows = index.postings(term);
+                let rows = index.postings(self.column, term);
                 reserve_fulltext_rows(reserve, rows.len())?;
                 Ok(rows.into_iter().collect())
             } else {
@@ -1401,7 +1404,7 @@ impl IndexFilterEvaluatorFulltext {
             }
         };
         let docs = match query {
-            FulltextQuery::Term(t) => index.postings(t),
+            FulltextQuery::Term(t) => index.postings(self.column, t),
             FulltextQuery::And(children) => {
                 let mut acc: Option<BTreeSet<u32>> = None;
                 for child in children {
@@ -1450,7 +1453,7 @@ impl IndexFilterEvaluatorFulltext {
             }
             if terms
                 .as_ref()
-                .is_some_and(|terms| index.score(doc, terms) < self.score_threshold)
+                .is_some_and(|terms| index.score(self.column, doc, terms) < self.score_threshold)
             {
                 continue;
             }
@@ -1774,7 +1777,8 @@ fn merge_fulltext(
         *target = Some(input);
         return;
     };
-    let mergeable = !current.have_minimum_should_match_option()
+    let mergeable = current.column == input.column
+        && !current.have_minimum_should_match_option()
         && !input.have_minimum_should_match_option()
         && current.score_threshold <= 0.0
         && input.score_threshold <= 0.0
@@ -1790,11 +1794,30 @@ fn merge_fulltext(
         _ => return,
     };
     current.query_tree = new_tree;
-    current.src_expr = Expr::And(
-        Box::new(current.src_expr.clone()),
-        Box::new(input.src_expr.clone()),
-    );
+    let combined = match op {
+        EvaluatorType::And => Expr::And(
+            Box::new(current.src_expr.clone()),
+            Box::new(input.src_expr.clone()),
+        ),
+        _ => Expr::Or(
+            Box::new(current.src_expr.clone()),
+            Box::new(input.src_expr.clone()),
+        ),
+    };
+    current.src_expr = combined;
     current.optimized = false;
+}
+
+/// The first `filter_fulltext` column in `expr`.
+fn first_fulltext_column(expr: &Expr) -> Option<usize> {
+    match expr {
+        Expr::FullText(column, _, _) => Some(*column),
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            first_fulltext_column(a).or_else(|| first_fulltext_column(b))
+        }
+        Expr::Not(a) => first_fulltext_column(a),
+        _ => None,
+    }
 }
 
 /// C++ `IndexFilterEvaluatorBuildFromAnd`.
@@ -3502,7 +3525,7 @@ mod tests {
     }
 
     impl FulltextIndex for TestFulltext {
-        fn postings(&self, term: &str) -> Vec<u32> {
+        fn postings(&self, _column: usize, term: &str) -> Vec<u32> {
             self.docs
                 .iter()
                 .find(|(t, _)| *t == term)
@@ -3540,6 +3563,57 @@ mod tests {
         let mask = or_evaluator.evaluate(&ctx).unwrap();
         assert_eq!(mask.count_true(), 1);
         assert!(mask.is_true(1));
+    }
+
+    /// Full-text evaluators on different columns must not merge into one tree.
+    #[test]
+    fn fulltext_evaluators_on_different_columns_do_not_merge() {
+        let left = IndexFilterEvaluatorFulltext::new(
+            Expr::FullText(0, "alpha".into(), String::new()),
+            FulltextQuery::Term("alpha".into()),
+        );
+        let right = IndexFilterEvaluatorFulltext::new(
+            Expr::FullText(1, "beta".into(), String::new()),
+            FulltextQuery::Term("beta".into()),
+        );
+        let same = IndexFilterEvaluatorFulltext::new(
+            Expr::FullText(0, "beta".into(), String::new()),
+            FulltextQuery::Term("beta".into()),
+        );
+        for build in [
+            index_filter_evaluator_build_from_and
+                as fn(Vec<IndexFilterEvaluator>) -> IndexFilterEvaluator,
+            index_filter_evaluator_build_from_or,
+        ] {
+            let combined = build(vec![
+                IndexFilterEvaluator::Fulltext(Box::new(left.clone())),
+                IndexFilterEvaluator::Fulltext(Box::new(right.clone())),
+            ]);
+            match combined {
+                IndexFilterEvaluator::And(c) | IndexFilterEvaluator::Or(c) => {
+                    assert!(c.fulltext.is_some());
+                    assert_eq!(c.other.len(), 1);
+                    assert!(matches!(&c.other[0], IndexFilterEvaluator::Fulltext(_)));
+                }
+                other => panic!("expected logical evaluator, got {other:?}"),
+            }
+        }
+        let merged = index_filter_evaluator_build_from_and(vec![
+            IndexFilterEvaluator::Fulltext(Box::new(left)),
+            IndexFilterEvaluator::Fulltext(Box::new(same)),
+        ]);
+        match merged {
+            IndexFilterEvaluator::Fulltext(f) => {
+                assert_eq!(
+                    f.query_tree,
+                    FulltextQuery::And(vec![
+                        FulltextQuery::Term("alpha".into()),
+                        FulltextQuery::Term("beta".into()),
+                    ])
+                );
+            }
+            other => panic!("expected one merged fulltext evaluator, got {other:?}"),
+        }
     }
 
     /// `IndexFilterEvaluatorBuildFromAnd`/`Or`: all-true/all-false children are
