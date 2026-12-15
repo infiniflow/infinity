@@ -284,6 +284,13 @@ type Run struct {
 	phaseTable           int
 	phaseDumpIndexOffset int
 	mixedRemaining       time.Duration
+	// Phase accumulators across kill retries: completed work and active time
+	// from every attempt, not only the last one.
+	ingestElapsed time.Duration
+	indexElapsed  time.Duration
+	indexRows     int
+	dumpElapsed   time.Duration
+	dumpIndexes   int
 	// The query phase's resume state: which spec indexes have completed, and
 	// how many generations it has taken so far.
 	//
@@ -395,6 +402,9 @@ func (r *Run) Execute() {
 	r.runPhase("create", r.phaseCreate)
 	if os.Getenv("LT_CREATE_ONLY") != "" {
 		r.runPhase("teardown", r.phaseTeardown)
+		if r.soak != nil {
+			r.soak.markWorkloadDone()
+		}
 		r.printReport()
 		return
 	}
@@ -433,11 +443,19 @@ func (r *Run) Execute() {
 
 	// ---- P7: readers plus writers ---------------------------------------
 	r.mixedRemaining = time.Duration(getenvInt("LT_MIXED_SECONDS", 20)) * time.Second
+	if r.soak != nil && r.mixedRemaining < time.Second {
+		r.mixedRemaining = time.Second
+	}
 	r.runPhase("mixed", func() { r.phaseMixed(queries) })
 
 	// ---- P8: teardown ---------------------------------------------------
 	r.runPhase("teardown", r.phaseTeardown)
 
+	// Mark completion under killMu before reporting and client cleanup so a
+	// timer that fires during those cannot count a kill after the workload.
+	if r.soak != nil {
+		r.soak.markWorkloadDone()
+	}
 	r.printReport()
 }
 
@@ -642,6 +660,7 @@ func (r *Run) phaseIngest() {
 	t := r.T
 	totalRows := r.alloc.Total()
 	start := time.Now()
+	defer func() { r.ingestElapsed += time.Since(start) }()
 
 	type job struct {
 		idx int
@@ -665,6 +684,7 @@ func (r *Run) phaseIngest() {
 	var wg sync.WaitGroup
 	errCh := make(chan error, len(r.alloc.Names))
 
+	baseElapsed := r.ingestElapsed
 	// Progress heartbeat. Without it, a run that stalls at table 100 of 600 looks
 	// identical to one that is merely slow, which is exactly how a 40-minute
 	// stall was first seen.
@@ -679,7 +699,7 @@ func (r *Run) phaseIngest() {
 			case <-tick.C:
 				n := inserted.Load()
 				t.Logf("P1 progress: %d/%d rows, %.0f rows/s so far",
-					n, totalRows, float64(n)/time.Since(start).Seconds())
+					n, totalRows, float64(n)/(baseElapsed+time.Since(start)).Seconds())
 			}
 		}
 	}()
@@ -723,7 +743,7 @@ func (r *Run) phaseIngest() {
 		return
 	}
 
-	dur := time.Since(start)
+	dur := r.ingestElapsed + time.Since(start)
 	got := int(inserted.Load())
 	if got != totalRows {
 		t.Errorf("ingested %d rows, want %d", got, totalRows)
@@ -848,10 +868,16 @@ func (r *Run) ingestTable(eng *loadClient, tbl *infinity.Table, idx, batchSize i
 			if err != nil || (count != resumeAt && count != resumeAt+uncertain) {
 				return fmt.Errorf("reconcile %s: unexpected row count %v (confirmed %d, uncertain %d)", r.alloc.Names[idx], df.ColumnData[df.Columns[0]][0], resumeAt, uncertain)
 			}
-			inserted.Add(int64(count - resumeAt))
+			reconciled := count - resumeAt
+			inserted.Add(int64(reconciled))
 			resumeAt = count
 			r.ingestProgress[idx] = count
 			r.ingestUncertain[idx] = 0
+			if reconciled > 0 {
+				// The lost-reply batch committed: publish it to the row trigger
+				// so a second AT_ROWS target sees the rows recovery verified.
+				r.soak.noteBatch(idx, reconciled)
+			}
 		}
 	}
 	for i := 0; i < rows; i++ {
@@ -885,7 +911,7 @@ func (r *Run) ingestTable(eng *loadClient, tbl *infinity.Table, idx, batchSize i
 func (r *Run) phaseIndex() {
 	t := r.T
 	start := time.Now()
-	totalRows := 0
+	defer func() { r.indexElapsed += time.Since(start) }()
 	for i := r.phaseTable; i < len(r.alloc.Names); i++ {
 		name := r.alloc.Names[i]
 		if r.alloc.Rows[i] == 0 {
@@ -900,13 +926,14 @@ func (r *Run) phaseIndex() {
 			r.failPhase(fmt.Errorf("P2 create indexes on %s: %w", name, err))
 			return
 		}
-		totalRows += r.alloc.Rows[i]
+		r.indexRows += r.alloc.Rows[i]
 		r.phaseTable = i + 1
 		if i%25 == 0 {
 			t.Logf("P2: %d/%d tables indexed (%.0fs)", i+1, len(r.alloc.Names), time.Since(start).Seconds())
 		}
 	}
-	dur := time.Since(start)
+	dur := r.indexElapsed + time.Since(start)
+	totalRows := r.indexRows
 	r.record("P2 index", dur, totalRows, fmt.Sprintf("%d index objects per table over %d rows, %.1f ms/row",
 		r.mapping.IndexObjects(r.Cfg.Sparsegram), totalRows, float64(dur.Milliseconds())/float64(max(1, totalRows))))
 }
@@ -926,7 +953,7 @@ func (r *Run) phaseDumpIndex() {
 	}
 	t := r.T
 	start := time.Now()
-	dumped := 0
+	defer func() { r.dumpElapsed += time.Since(start) }()
 	for i := r.phaseTable; i < len(r.alloc.Names); i++ {
 		name := r.alloc.Names[i]
 		if r.alloc.Rows[i] == 0 {
@@ -947,7 +974,7 @@ func (r *Run) phaseDumpIndex() {
 				return
 			}
 			r.engine.succeeded("dump index", started)
-			dumped++
+			r.dumpIndexes++
 			r.phaseDumpIndexOffset = j + 1
 		}
 		r.phaseDumpIndexOffset = 0
@@ -956,7 +983,8 @@ func (r *Run) phaseDumpIndex() {
 			t.Logf("P2b: %d/%d tables sealed (%.0fs)", i+1, len(r.alloc.Names), time.Since(start).Seconds())
 		}
 	}
-	dur := time.Since(start)
+	dur := r.dumpElapsed + time.Since(start)
+	dumped := r.dumpIndexes
 	r.record("P2b dump", dur, 0, fmt.Sprintf("%d indexes sealed over %d tables, %.1f ms/index",
 		dumped, len(r.alloc.Names), float64(dur.Milliseconds())/float64(max(1, dumped))))
 }
@@ -1162,8 +1190,9 @@ func (r *Run) phaseMixed(queries []QuerySpec) {
 	writers := min(max(0, getenvInt("LT_WRITERS", 2)), len(r.clients)-readers)
 	dur := r.mixedRemaining
 	if r.soak != nil {
-		if dur < time.Second {
-			dur = time.Second
+		if dur <= 0 {
+			t.Logf("P7 skipped: mixed budget exhausted (remaining %s)", dur)
+			return
 		}
 		started := time.Now()
 		defer func() { r.mixedRemaining -= time.Since(started) }()
@@ -1387,17 +1416,26 @@ func (r *Run) phaseTeardown() {
 		r.droppingDatabase = true
 		started := r.engine.requestStarted()
 		if _, err := r.engine.Conn.DropDatabase(r.dbName, infinity.ConflictTypeIgnore); err != nil {
-			dropErrs = append(dropErrs, fmt.Sprintf("drop database %s: %v", r.dbName, err))
+			dropErrs = append(dropErrs, fmt.Errorf("drop database %s: %w", r.dbName, err))
 		} else {
 			r.engine.succeeded("drop database", started)
 		}
 	}
 	if len(dropErrs) > 0 {
 		if r.soak != nil {
-			r.phaseErr = fmt.Errorf("teardown: %s", strings.Join(dropErrs, "; "))
-			return
+			allInterrupted := true
+			for _, err := range dropErrs {
+				if !r.interrupted(err) {
+					allInterrupted = false
+					break
+				}
+			}
+			if allInterrupted {
+				r.phaseErr = errors.Join(dropErrs...)
+				return
+			}
 		}
-		r.T.Errorf("P8 teardown failed (%d error(s)): %s", len(dropErrs), strings.Join(dropErrs, "; "))
+		r.T.Errorf("P8 teardown failed (%d error(s)): %s", len(dropErrs), joinErrorMessages(dropErrs))
 	}
 	r.record("P8 teardown", time.Since(start), 0, fmt.Sprintf("dropped %d tables", dropped))
 }
@@ -1412,7 +1450,7 @@ func (r *Run) cleanupOnExit() {
 	if len(names) > 0 {
 		_, errs := r.dropTableList(names)
 		if len(errs) > 0 {
-			r.T.Errorf("cleanup teardown failed: %s", strings.Join(errs, "; "))
+			r.T.Errorf("cleanup teardown failed: %s", joinErrorMessages(errs))
 		}
 	}
 	if r.dbName != "" && r.engine != nil && r.engine.Conn != nil {
@@ -1422,18 +1460,18 @@ func (r *Run) cleanupOnExit() {
 	}
 }
 
-func (r *Run) dropTableList(names []string) (int64, []string) {
+func (r *Run) dropTableList(names []string) (int64, []error) {
 	var dropped atomic.Int64
 	var errMu sync.Mutex
-	var errs []string
-	addErr := func(msg string) {
+	var errs []error
+	addErr := func(err error) {
 		errMu.Lock()
-		errs = append(errs, msg)
+		errs = append(errs, err)
 		errMu.Unlock()
 	}
 	if len(names) > 0 {
 		if len(r.clients) == 0 {
-			return 0, []string{"no Thrift clients"}
+			return 0, []error{errors.New("no Thrift clients")}
 		}
 		workers := min(len(r.clients), len(names))
 		jobs := make(chan string, len(names))
@@ -1450,7 +1488,7 @@ func (r *Run) dropTableList(names []string) (int64, []string) {
 				for name := range jobs {
 					started := eng.requestStarted()
 					if _, err := eng.DB.DropTable(name, infinity.ConflictTypeIgnore); err != nil {
-						addErr(fmt.Sprintf("drop %s: %v", name, err))
+						addErr(fmt.Errorf("drop %s: %w", name, err))
 						continue
 					}
 					eng.succeeded("drop table", started)
@@ -1461,6 +1499,14 @@ func (r *Run) dropTableList(names []string) (int64, []string) {
 		wg.Wait()
 	}
 	return dropped.Load(), errs
+}
+
+func joinErrorMessages(errs []error) string {
+	msgs := make([]string, len(errs))
+	for i, err := range errs {
+		msgs[i] = err.Error()
+	}
+	return strings.Join(msgs, "; ")
 }
 
 // printReport writes the phase table and the environment, so two runs can be

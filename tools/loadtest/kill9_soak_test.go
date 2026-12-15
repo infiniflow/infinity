@@ -96,6 +96,9 @@ func TestKill9Soak(t *testing.T) {
 	if err != nil {
 		t.Fatalf("kill9 supervisor: %v", err)
 	}
+	if missed, _ := soak.rowTargetMissed.Load().(string); missed != "" {
+		t.Fatal(missed)
+	}
 	if soak.generation.Load() == 0 {
 		t.Fatal("no scheduled kill occurred before the workload finished")
 	}
@@ -113,12 +116,14 @@ func TestKill9Soak(t *testing.T) {
 }
 
 type kill9Soak struct {
-	killMu     sync.Mutex // orders workload shutdown against sending SIGKILL
-	mu         sync.Mutex // held while replacing the server and probing readiness
-	err        error
-	generation atomic.Int64
-	phase      atomic.Value
-	current    atomic.Pointer[kill9Round]
+	killMu       sync.Mutex // orders workload shutdown against sending SIGKILL
+	workloadDone bool       // guarded by killMu; set once all workload phases finish
+	ingestDone   bool       // guarded by killMu; set when P1 completes
+	mu           sync.Mutex // held while replacing the server and probing readiness
+	err          error
+	generation   atomic.Int64
+	phase        atomic.Value
+	current      atomic.Pointer[kill9Round]
 	// Successful workload operations, per phase, across the whole run: the
 	// number a round reports as "how much work this generation actually did".
 	// A phase that restarts from scratch after a kill re-runs what it already
@@ -134,13 +139,19 @@ type kill9Soak struct {
 	// resuming phase from one that re-runs the same queries.
 	uniqueMu      sync.Mutex
 	uniqueByPhase map[string]int64
-	// Which cap stopped the killing, empty when the workload finished on its
-	// own. Reported by the test so an unfinished run cannot read as a pass.
+	// Which cap stopped the killing before the requested coverage completed,
+	// empty when the workload finished on its own or all requested
+	// row-triggered kills completed. Reported by the test so an unfinished run
+	// cannot read as a pass.
 	capHit atomic.Value
-	// Rows the server has acknowledged (an INSERT batch whose reply arrived),
-	// and the batches still in flight. A row-triggered kill waits for
-	// `confirmed` to pass its target, so two arms with different ingest
-	// throughput die at the same write progress instead of at the same clock.
+	// A row-triggered kill whose target was missed because P1 had already
+	// completed; reported by the test so the miss cannot read as a pass.
+	rowTargetMissed atomic.Value
+	// Rows the server has confirmed (an INSERT reply arrived, or recovery
+	// reconciliation found the interrupted batch committed), and the batches
+	// still in flight. A row-triggered kill waits for `confirmed` to pass its
+	// target, so two arms with different ingest throughput die at the same
+	// write progress instead of at the same clock.
 	confirmed atomic.Int64
 	inflight  atomic.Int64
 	// The first acknowledged batch, so the trigger can report the ingest window
@@ -148,6 +159,25 @@ type kill9Soak struct {
 	firstBatchNs atomic.Int64
 	rowsMu       sync.Mutex
 	perTable     map[int]int
+}
+
+// markWorkloadDone records that Execute finished its last workload phase. It is
+// called before reporting and client cleanup, under the same lock that orders a
+// scheduled SIGKILL, so a timer that fires afterwards cannot count a kill
+// against work that has already completed.
+func (s *kill9Soak) markWorkloadDone() {
+	s.killMu.Lock()
+	s.workloadDone = true
+	s.killMu.Unlock()
+}
+
+// markIngestDone records that P1 completed, under the same lock that orders a
+// row-triggered SIGKILL, so a trigger that finds ingest already finished is
+// reported as missed rather than killing a later phase.
+func (s *kill9Soak) markIngestDone() {
+	s.killMu.Lock()
+	s.ingestDone = true
+	s.killMu.Unlock()
 }
 
 // noteBatch records one acknowledged INSERT batch of `n` rows on table `idx`.
@@ -372,6 +402,16 @@ func (s *kill9Soak) supervise(t *testing.T, bin, dir, address, httpAddress strin
 	// The same condition for the **second** kill, so the loop's round 2 (the
 	// slowest one) can be pinned instead of left to the clock.
 	targetRows2 := int64(getenvInt("LT_KILL9_AT_ROWS_2", 0))
+	// How many kills the row targets ask for (round 1 from AT_ROWS, round 2
+	// from AT_ROWS_2); zero when no row target is configured, where a cap
+	// always cuts interval coverage short.
+	requestedRounds := 0
+	if targetRows > 0 {
+		requestedRounds = 1
+	}
+	if targetRows2 > 0 {
+		requestedRounds = 2
+	}
 	for {
 		// A cap means the killing is over. Check it before any trigger is
 		// chosen: a row target for round 2 would otherwise wait for its rows
@@ -456,8 +496,48 @@ func (s *kill9Soak) supervise(t *testing.T, bin, dir, address, httpAddress strin
 			}
 			timer.Stop()
 		}
-		s.logWorkloadRecovery(t)
 		s.mu.Lock()
+		s.killMu.Lock()
+		select {
+		case <-stop:
+			s.killMu.Unlock()
+			s.mu.Unlock()
+			stopKill9Server(cmd, exited)
+			return nil
+		default:
+		}
+		if s.workloadDone {
+			s.killMu.Unlock()
+			s.mu.Unlock()
+			t.Logf("kill9: workload finished before round %d kill; not counting a kill", round+1)
+			select {
+			case <-stop:
+				stopKill9Server(cmd, exited)
+				return nil
+			case <-exited:
+				return fmt.Errorf("server exited after workload finished: %v", cmd.ProcessState)
+			}
+		}
+		rowTriggered := (targetRows > 0 && round == 0) || (targetRows2 > 0 && round == 1)
+		if rowTriggered && s.ingestDone {
+			s.killMu.Unlock()
+			s.mu.Unlock()
+			target := targetRows
+			if round == 1 {
+				target = targetRows2
+			}
+			msg := fmt.Sprintf("round %d: row target %d missed: ingest finished before kill could be sent", round+1, target)
+			s.rowTargetMissed.Store(msg)
+			t.Logf("kill9 %s; not counting a kill", msg)
+			select {
+			case <-stop:
+				stopKill9Server(cmd, exited)
+				return nil
+			case <-exited:
+				return fmt.Errorf("server exited after missed row target: %v", cmd.ProcessState)
+			}
+		}
+		s.logWorkloadRecovery(t)
 		round++
 		phase := s.phase.Load().(string)
 		t.Logf("kill9 round %d: pid=%d phase=%s", round, cmd.Process.Pid, phase)
@@ -488,15 +568,6 @@ func (s *kill9Soak) supervise(t *testing.T, bin, dir, address, httpAddress strin
 			stalled = 0
 		}
 		prevOps, prevUnique, prevUniquePhase = ops, unique, phase
-		s.killMu.Lock()
-		select {
-		case <-stop:
-			s.killMu.Unlock()
-			s.mu.Unlock()
-			stopKill9Server(cmd, exited)
-			return nil
-		default:
-		}
 		started := time.Now()
 		s.current.Store(&kill9Round{number: int64(round), phase: phase, started: started, first: make(map[string]kill9RequestTiming)})
 		s.generation.Add(1)
@@ -552,13 +623,22 @@ func (s *kill9Soak) supervise(t *testing.T, bin, dir, address, httpAddress strin
 		// workload to finish whatever phase it is in, so the run reports itself
 		// instead of spinning: a phase that restarts from scratch after every
 		// kill would otherwise never complete.
+		allTargetedDone := requestedRounds > 0 && round >= requestedRounds
 		switch {
 		case maxRounds > 0 && round >= maxRounds:
-			s.capHit.Store("LT_KILL9_MAX_ROUNDS")
-			t.Logf("kill9 round %d: ROUND CAP reached (%d) - stopping further kills; the workload finishes from here", round, maxRounds)
+			if allTargetedDone {
+				t.Logf("kill9 round %d: ROUND CAP reached (%d) - all requested row-triggered kills completed; stopping further kills", round, maxRounds)
+			} else {
+				s.capHit.Store("LT_KILL9_MAX_ROUNDS")
+				t.Logf("kill9 round %d: ROUND CAP reached (%d) - stopping further kills; the workload finishes from here", round, maxRounds)
+			}
 		case maxStalled > 0 && stalled >= maxStalled:
-			s.capHit.Store("LT_KILL9_MAX_STALLED_ROUNDS")
-			t.Logf("kill9 round %d: STALL CAP reached (%d rounds with no completed operation in phase %s) - stopping further kills", round, stalled, phase)
+			if allTargetedDone {
+				t.Logf("kill9 round %d: STALL CAP reached (%d rounds with no completed operation in phase %s) - all requested row-triggered kills completed; stopping further kills", round, stalled, phase)
+			} else {
+				s.capHit.Store("LT_KILL9_MAX_STALLED_ROUNDS")
+				t.Logf("kill9 round %d: STALL CAP reached (%d rounds with no completed operation in phase %s) - stopping further kills", round, stalled, phase)
+			}
 		}
 	}
 }
@@ -592,19 +672,123 @@ func snapshotFTFiles(t *testing.T, dir string, round int) {
 	t.Logf("kill9 round %d: ft snapshot files=%d -> %s", round, n, filepath.Base(out))
 }
 
+func pathWithin(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+func stripTOMLComment(value string) string {
+	quoted, escaped := false, false
+	for i, r := range value {
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch {
+		case r == '\\' && quoted:
+			escaped = true
+		case r == '"':
+			quoted = !quoted
+		case r == '#' && !quoted:
+			return value[:i]
+		}
+	}
+	return value
+}
+
+// configuredCatalogDir mirrors the CLI's toml_value lookup for catalog_dir.
+func configuredCatalogDir(cfgPath string) (string, bool, error) {
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		return "", false, err
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "catalog_dir") {
+			continue
+		}
+		rest := strings.TrimSpace(strings.TrimPrefix(line, "catalog_dir"))
+		if !strings.HasPrefix(rest, "=") {
+			continue
+		}
+		val := strings.TrimSpace(stripTOMLComment(strings.TrimPrefix(rest, "=")))
+		val = strings.Trim(val, "\"")
+		if val == "" {
+			return "", false, nil
+		}
+		return val, true, nil
+	}
+	return "", false, nil
+}
+
 // snapshotKill9 copies the data directory after the kill and before the
 // restart, so a candidate recovery state can be frozen and replayed later.
 // The copy time is reported separately; it is not part of the restart.
 func snapshotKill9(t *testing.T, dir string, round int) time.Duration {
-	root := os.Getenv("LT_KILL9_SNAPSHOT_DIR")
-	if root == "" {
+	rootEnv := os.Getenv("LT_KILL9_SNAPSHOT_DIR")
+	if rootEnv == "" {
+		return 0
+	}
+	runDir, err := filepath.Abs(dir)
+	if err != nil {
+		t.Logf("kill9 round %d: snapshot run dir: %v", round, err)
+		return 0
+	}
+	root := rootEnv
+	if !filepath.IsAbs(root) {
+		root = filepath.Join(runDir, root)
+	}
+	root, err = filepath.Abs(root)
+	if err != nil {
+		t.Logf("kill9 round %d: snapshot dir: %v", round, err)
+		return 0
+	}
+	if !pathWithin(runDir, root) {
+		t.Logf("kill9 round %d: snapshot skipped: %s is outside run directory %s", round, root, runDir)
+		return 0
+	}
+	if cfg := os.Getenv("LT_KILL9_CONFIG"); cfg != "" {
+		catalog, configured, err := configuredCatalogDir(cfg)
+		if err != nil {
+			t.Logf("kill9 round %d: snapshot skipped: read config %s: %v", round, cfg, err)
+			return 0
+		}
+		if configured {
+			if !filepath.IsAbs(catalog) {
+				cwd, err := os.Getwd()
+				if err != nil {
+					t.Logf("kill9 round %d: snapshot skipped: cwd: %v", round, err)
+					return 0
+				}
+				catalog = filepath.Join(cwd, catalog)
+			}
+			absCatalog, err := filepath.Abs(catalog)
+			absDB, dbErr := filepath.Abs(filepath.Join(dir, "db"))
+			if err != nil || dbErr != nil {
+				t.Logf("kill9 round %d: snapshot skipped: catalog path: %v %v", round, err, dbErr)
+				return 0
+			}
+			if !pathWithin(absDB, absCatalog) {
+				t.Logf("kill9 round %d: snapshot skipped: configured catalog_dir %s is outside run db %s", round, absCatalog, absDB)
+				return 0
+			}
+		}
+	}
+	dst := filepath.Join(root, fmt.Sprintf("round-%03d", round))
+	if _, err := os.Lstat(dst); err == nil {
+		t.Logf("kill9 round %d: snapshot skipped: destination %s already exists", round, dst)
+		return 0
+	} else if !os.IsNotExist(err) {
+		t.Logf("kill9 round %d: snapshot skipped: stat %s: %v", round, dst, err)
 		return 0
 	}
 	if err := os.MkdirAll(root, 0755); err != nil {
 		t.Logf("kill9 round %d: snapshot mkdir: %v", round, err)
 		return 0
 	}
-	dst := filepath.Join(root, fmt.Sprintf("round-%03d", round))
 	started := time.Now()
 	out, err := exec.Command("cp", "-a", filepath.Join(dir, "db"), dst).CombinedOutput()
 	if err != nil {
@@ -964,6 +1148,9 @@ func (r *Run) runPhase(name string, run func()) {
 			run()
 		}
 		if r.phaseErr == nil {
+			if name == "ingest" {
+				r.soak.markIngestDone()
+			}
 			return
 		}
 		if !r.interrupted(r.phaseErr) {
