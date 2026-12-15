@@ -5109,6 +5109,8 @@ fn is_boolean_fn(name: &str) -> bool {
             | "contains"
             | "startswith"
             | "endswith"
+            | "json_contains"
+            | "json_exists_path"
     )
 }
 
@@ -10425,5 +10427,24 @@ mod tests {
         assert_eq!(response.error_code, OK, "{}", response.error_msg);
         assert!(engine.show_index_info("default_db.t1", "ft_a").is_some());
         assert!(engine.show_index_info("default_db.t2", "ft_a").is_none());
+    }
+
+    /// `json_contains(col, value)` is a boolean-valued function: the C++ filter
+    /// grammar accepts it as a predicate on its own (and as an AND/OR operand),
+    /// so the SDK's `FilterExpression` tree must not be rejected as a
+    /// non-boolean filter.
+    #[test]
+    fn json_contains_is_a_boolean_filter_predicate() {
+        assert!(is_boolean_fn("json_contains"));
+        assert!(is_boolean_fn("JSON_CONTAINS"));
+        assert!(is_boolean_fn("json_exists_path"));
+        let expr = PExpr::Call(
+            "json_contains".to_string(),
+            vec![
+                PExpr::Column("compilation_template_ids".to_string()),
+                PExpr::Value(ValueLit::Str("\"tpl-1\"".to_string())),
+            ],
+        );
+        assert!(is_predicate_pexpr(&expr));
     }
 }
