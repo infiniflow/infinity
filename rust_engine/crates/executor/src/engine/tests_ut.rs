@@ -25478,38 +25478,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn a_recovery_error_drains_started_tables_without_starting_more() {
-        let (started, first_can_fail) = tokio::sync::oneshot::channel();
-        let (finish, second_can_finish) = tokio::sync::oneshot::channel();
-        let mut first_can_fail = Some(first_can_fail);
-        let mut started = Some(started);
-        let mut second_can_finish = Some(second_can_finish);
-        let mut recovery = Box::pin(crate::engine::index_build::drain_recovery_tables(
-            0..3,
-            2,
-            |table| {
-                let first = (table == 0).then(|| first_can_fail.take().unwrap());
-                let second = (table == 1)
-                    .then(|| (started.take().unwrap(), second_can_finish.take().unwrap()));
-                async move {
-                    if let Some(first) = first {
-                        first.await.unwrap();
-                        return Err(common::Error::Storage("first table failed".into()));
-                    }
-                    let (started, finish) = second.expect("no third table may start");
-                    started.send(()).unwrap();
-                    finish.await.unwrap();
-                    Ok(())
-                }
-            },
-        ));
-        assert!(futures_util::poll!(&mut recovery).is_pending());
-        finish.send(()).unwrap();
-        let err = recovery.await.unwrap_err();
-        assert!(err.to_string().contains("first table failed"));
-    }
-
     #[test]
     fn recovery_counts_existing_unsealed_documents_toward_capacity() {
         use crate::engine::text_index::{prepare_doc, TextIndex, TextTokenizer};

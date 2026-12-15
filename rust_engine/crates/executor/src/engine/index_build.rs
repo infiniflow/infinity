@@ -326,32 +326,24 @@ impl Engine {
         // across the whole sweep; the online path reads fresh and propagates
         // row-count errors (a compaction mid-flight on another table means no
         // table can be assumed to share this one's snapshot).
-        let local: SecondaryFacts;
+        let read_facts = || -> Result<SecondaryFacts> {
+            let extents: HashMap<u32, u64> = self.segment_row_counts(&table).into_iter().collect();
+            let reserved = extents.values().copied().sum();
+            let rows = self.row_count(&table)?;
+            Ok(SecondaryFacts {
+                extents,
+                reserved,
+                rows,
+            })
+        };
+        let local;
         let facts: &SecondaryFacts = match facts {
             Some(cache) => match cache.entry(table.clone()) {
                 std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-                std::collections::hash_map::Entry::Vacant(entry) => {
-                    let extents: HashMap<u32, u64> =
-                        self.segment_row_counts(&table).into_iter().collect();
-                    let reserved = extents.values().copied().sum();
-                    let rows = self.row_count(&table)?;
-                    entry.insert(SecondaryFacts {
-                        extents,
-                        reserved,
-                        rows,
-                    })
-                }
+                std::collections::hash_map::Entry::Vacant(entry) => entry.insert(read_facts()?),
             },
             None => {
-                let extents: HashMap<u32, u64> =
-                    self.segment_row_counts(&table).into_iter().collect();
-                let reserved = extents.values().copied().sum();
-                let rows = self.row_count(&table)?;
-                local = SecondaryFacts {
-                    extents,
-                    reserved,
-                    rows,
-                };
+                local = read_facts()?;
                 &local
             }
         };
@@ -1124,9 +1116,11 @@ impl Engine {
         }
         let mut tables: Vec<(String, Vec<IndexMeta>)> = groups.into_iter().collect();
         tables.sort_by(|a, b| a.0.cmp(&b.0));
-        drain_recovery_tables(tables, budget.table_workers, |(_table, indexes)| {
-            self.recover_mem_index_for(Some(indexes), Some(budget.clone()))
-        })
+        index::parallel::try_for_each_async_scoped(
+            tables,
+            budget.table_workers,
+            |(_table, indexes)| self.recover_mem_index_for(Some(indexes), Some(budget.clone())),
+        )
         .await
     }
 
@@ -3157,9 +3151,6 @@ impl Engine {
             .get(&key)
             .and_then(|entry| entry.text.get(&index_id).cloned());
         let Some(shared) = shared else {
-            if crate::engine::ft_trace_enabled("FT record") {
-                common::log_info!("[FT] record-skip table={table} idx={index_id} reason=no-cache");
-            }
             return;
         };
         let sealed: Vec<crate::engine::text_index::SealedChunk> = {
@@ -3172,23 +3163,6 @@ impl Engine {
         let qualified = self.qualified_table(table);
         let Ok(Some(table_meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
             return;
-        };
-        // `LT_KILL9_WATCH` matches the publish line by the index NAME its
-        // config carries (`ft_content_rag_coarse`, …); the numeric id rides
-        // along for reconciliation against the catalog. Both the name lookup
-        // and the per-chunk lines sit behind the trace switch: a plain insert
-        // path must not pay an extra catalog query per batch.
-        let trace_record = crate::engine::ft_trace_enabled("FT record");
-        let index_name = if trace_record {
-            self.storage
-                .catalog
-                .indexes_of_table(&qualified)
-                .ok()
-                .and_then(|list| list.into_iter().find(|im| im.id == index_id))
-                .map(|im| im.name)
-                .unwrap_or_else(|| format!("{index_id}"))
-        } else {
-            String::new()
         };
         let set = catalog::layout::SegmentSet {
             db_id: self.database_id_of(&qualified).to_string(),
@@ -3222,26 +3196,8 @@ impl Engine {
         // by index id), so its queue holds exactly the chunks it sealed - no
         // second index's records are written, and no files are copied into
         // another directory.
-        if crate::engine::ft_trace_enabled("FT record") {
-            let bases: Vec<&str> = sealed
-                .iter()
-                .map(|chunk| chunk.base_name.as_str())
-                .collect();
-            common::log_info!(
-                "[FT] record-pending table={qualified} idx={index_id} n={} bases={:?}",
-                sealed.len(),
-                bases
-            );
-        }
         for chunk in &sealed {
             if recorded.contains(&chunk.base_name) {
-                if crate::engine::ft_trace_enabled("FT record") {
-                    common::log_info!(
-                        "[FT] record-skip table={qualified} idx={index_id} base={} \
-                         reason=already-recorded",
-                        chunk.base_name
-                    );
-                }
                 continue;
             }
             // Take the id **and** raise the counter in one batch: reading it
@@ -3276,27 +3232,10 @@ impl Engine {
                 segment_id: chunk.segment,
                 chunks: vec![record.clone()],
             };
-            if self
+            let _ = self
                 .storage
                 .catalog
-                .append_index_chunk(&set, &index, &record)
-                .is_ok()
-            {
-                // Chunk-publish forensics: `LT_KILL9_WATCH` fires its kill the
-                // moment this line appears, so the field order must stay what
-                // its parser expects. Behind the trace switch — a plain insert
-                // must not pay a log line per chunk.
-                if trace_record {
-                    common::log_info!(
-                        "[FT] published source=record table={qualified} index={} base={} rows={} chunk_id={} id={}",
-                        index_name,
-                        record.base_name,
-                        record.row_count,
-                        record.chunk_id,
-                        index_id
-                    );
-                }
-            }
+                .append_index_chunk(&set, &index, &record);
         }
     }
 
@@ -7088,53 +7027,5 @@ impl Drop for DumpSlotGuard<'_> {
             .lock()
             .unwrap()
             .remove(&self.key);
-    }
-}
-
-pub(super) async fn drain_recovery_tables<T, F>(
-    items: impl IntoIterator<Item = T>,
-    workers: usize,
-    mut recover: impl FnMut(T) -> F,
-) -> Result<()>
-where
-    F: std::future::Future<Output = Result<()>>,
-{
-    use futures_util::StreamExt;
-    let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let mut first_err: Option<common::Error> = None;
-    let source = futures_util::stream::iter(items).take_while({
-        let failed = failed.clone();
-        move |_| {
-            let failed = failed.clone();
-            async move { !failed.load(std::sync::atomic::Ordering::SeqCst) }
-        }
-    });
-    // Box::pin: take_while holds an async predicate, so the composed stream
-    // is not Unpin and next() needs a pinned stream.
-    let mut stream = Box::pin(
-        source
-            .map(|item| {
-                let task = recover(item);
-                let failed = failed.clone();
-                async move {
-                    let result = task.await;
-                    if result.is_err() {
-                        failed.store(true, std::sync::atomic::Ordering::SeqCst);
-                    }
-                    result
-                }
-            })
-            .buffer_unordered(workers),
-    );
-    while let Some(result) = stream.next().await {
-        if let Err(err) = result {
-            if first_err.is_none() {
-                first_err = Some(err);
-            }
-        }
-    }
-    match first_err {
-        Some(err) => Err(err),
-        None => Ok(()),
     }
 }
