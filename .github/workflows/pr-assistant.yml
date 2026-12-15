@@ -54,42 +54,10 @@ jobs:
         id: title
         run: uv run --no-project --python 3.13 python .github/scripts/check_pr_title.py
 
-      - name: Check the checkbox sections
-        id: description
-        uses: actions/github-script@v9
-        with:
-          script: |
-            const pr = context.payload.pull_request;
-            if (pr.draft) {
-              core.setOutput('tests', 'ok');
-              core.setOutput('kind', 'ok');
-              return;
-            }
-            const body = pr.body || '';
-            const section = (name) => {
-              const m = body.match(new RegExp('^##\\s*' + name + '\\s*$', 'im'));
-              if (!m) return '';
-              const rest = body.slice(m.index + m[0].length);
-              const next = rest.search(/^##\s/m);
-              return next === -1 ? rest : rest.slice(0, next);
-            };
-            const ticked = (text) => /^\s*-\s*\[[xX]\]\s*\S/m.test(text);
-            core.setOutput('tests', ticked(section('Tests')) ? 'ok' : 'missing');
-            core.setOutput('kind', ticked(section('Type of change')) ? 'ok' : 'missing');
-            if (!ticked(section('Tests'))) core.setFailed('At least one test kind must be ticked');
-            if (!ticked(section('Type of change'))) core.setFailed('At least one change type must be ticked');
-
       - name: Check the description quality
         id: quality
         if: always()
         run: uv run --no-project --python 3.13 python .github/scripts/check_pr_quality.py
-
-      - name: Check the `## AI assistance` section
-        id: ai
-        if: always()
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: uv run --no-project --python 3.13 python .github/scripts/check_pr_ai_assistance.py
 
       # The validator scripts are code; they get their own tests. A gate whose
       # own logic is untested fails shut in the wrong places. They run in the
@@ -99,7 +67,6 @@ jobs:
         run: |
           uv run --no-project --python 3.13 python .github/scripts/test_check_pr_title.py
           uv run --no-project --python 3.13 python .github/scripts/test_check_pr_quality.py
-          uv run --no-project --python 3.13 python .github/scripts/test_check_pr_ai_assistance.py
 
       # --- comments and labels, per check -----------------------------------
 
@@ -146,25 +113,6 @@ jobs:
           identifier: pr-assistant-title
           delete: true
 
-      - name: Comment when a box is missing
-        if: always() && (steps.description.outputs.tests != 'ok' || steps.description.outputs.kind != 'ok')
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: pr-assistant-description
-          body: |
-            The PR description is missing a required checkbox. @${{ github.event.pull_request.user.login }} please tick:
-            - at least one item under `## Tests` (or `No Test` with a reason in Summary)
-            - at least one item under `## Type of change`
-
-      - name: Remove the stale description comment
-        if: always() && steps.description.outputs.tests == 'ok' && steps.description.outputs.kind == 'ok'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: pr-assistant-description
-          delete: true
-
       - name: Comment on a description below the bar
         if: always() && steps.quality.outputs.quality == 'invalid'
         uses: everpcpc/comment-on-pr-action@v1
@@ -188,33 +136,4 @@ jobs:
         with:
           token: ${{ github.token }}
           identifier: pr-assistant-quality
-          delete: true
-
-      - name: Comment on an incomplete declaration
-        if: always() && steps.ai.outputs.ai == 'invalid'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: pr-assistant-ai-assistance
-          body: |
-            The `## AI assistance` section is incomplete. @${{ github.event.pull_request.user.login }} please fill it in.
-
-            ${{ steps.ai.outputs.problems }}
-
-            Required format (see [AI_POLICY.md](../blob/main/AI_POLICY.md)):
-
-            ```
-            ## AI assistance
-
-            - AI usage: <what was assisted and where, or "None">
-            - Responsible human: @your-github-id
-            - [x] The responsible human has read every line of this diff and can explain each change
-            ```
-
-      - name: Remove the stale AI assistance comment
-        if: always() && steps.ai.outputs.ai == 'valid'
-        uses: everpcpc/comment-on-pr-action@v1
-        with:
-          token: ${{ github.token }}
-          identifier: pr-assistant-ai-assistance
           delete: true

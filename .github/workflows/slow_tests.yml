@@ -9,10 +9,11 @@ on:
   # — pull_request_target workflows use the workflow files from the default branch, and secrets are available.
   # — pull_request workflows use the workflow files from the pull request branch, and secrets are unavailable.
   pull_request:
-    types: [ synchronize, ready_for_review ]
+    types: [ synchronize, ready_for_review, labeled ]
     paths-ignore:
       - 'docs/**'
       - '*.md'
+      - '*.mdx'
 
 permissions:
   contents: read
@@ -22,13 +23,13 @@ permissions:
 
 # https://docs.github.com/en/actions/using-jobs/using-concurrency
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}${{ github.event.action == 'labeled' && github.event.label.name != 'slow-test' && format('-ignore-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
   download_code:
     name: download_code
-    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'slow-test')) }}
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'slow-test') && (github.event.action != 'labeled' || github.event.label.name == 'slow-test')) }}
     runs-on: [ "self-hosted", "slow-test" ]
     steps:
       - name: Ensure workspace ownership
