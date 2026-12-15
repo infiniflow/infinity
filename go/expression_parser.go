@@ -1062,20 +1062,25 @@ func isAlphaNum(ch byte) bool {
 	return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '_'
 }
 
-// isBalancedParentheses checks if all parentheses in the expression are balanced
+// isBalancedParentheses checks if all parentheses in the expression are balanced.
+// Parentheses inside string literals are text, not grouping, so they are skipped
+// the same way splitByOperator skips them.
 func isBalancedParentheses(expr string) bool {
 	count := 0
-	for _, ch := range expr {
+	balanced := true
+	scanOutsideStringLiterals(expr, func(_ int, ch byte) bool {
 		if ch == '(' {
 			count++
 		} else if ch == ')' {
 			count--
 			if count < 0 {
+				balanced = false
 				return false
 			}
 		}
-	}
-	return count == 0
+		return true
+	})
+	return balanced && count == 0
 }
 
 // isOuterParentheses checks if the first and last parentheses are a matching pair
@@ -1087,18 +1092,53 @@ func isOuterParentheses(expr string) bool {
 
 	// Track parentheses depth - the outermost pair should close at the end
 	depth := 0
-	for i, ch := range expr {
+	outer := true
+	scanOutsideStringLiterals(expr, func(i int, ch byte) bool {
 		if ch == '(' {
 			depth++
 		} else if ch == ')' {
 			depth--
 			// If we close back to 0 before the end, the outer parens don't match
 			if depth == 0 && i < len(expr)-1 {
+				outer = false
 				return false
 			}
 		}
+		return true
+	})
+	return outer && depth == 0
+}
+
+// scanOutsideStringLiterals calls visit for every byte of expr that is not part
+// of a string literal. Literals are delimited by ' or ", and a doubled quote
+// inside a literal is an escaped quote, as in splitByOperator.
+// Scanning stops when visit returns false. Quotes and parentheses are ASCII, so
+// a byte scan never splits a multi-byte rune that could be mistaken for them.
+func scanOutsideStringLiterals(expr string, visit func(i int, ch byte) bool) {
+	inString := false
+	stringQuote := byte(0)
+	for i := 0; i < len(expr); i++ {
+		ch := expr[i]
+		if inString {
+			if ch == stringQuote {
+				if i+1 < len(expr) && expr[i+1] == stringQuote {
+					i++ // Skip the escaped quote
+					continue
+				}
+				inString = false
+				stringQuote = 0
+			}
+			continue
+		}
+		if ch == '\'' || ch == '"' {
+			inString = true
+			stringQuote = ch
+			continue
+		}
+		if !visit(i, ch) {
+			return
+		}
 	}
-	return depth == 0
 }
 
 // mapSQLTypeToDataType maps SQL type names to thrift DataType

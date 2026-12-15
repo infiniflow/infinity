@@ -1073,3 +1073,36 @@ func TestParsedExprToStringReEscapesStringConstants(t *testing.T) {
 		}
 	}
 }
+
+// TestParseExprParenthesesInsideStringLiterals checks that a parenthesis inside
+// a string literal does not count towards the grouping around it. An unmatched
+// one used to make the enclosing group look unbalanced, so the group was not
+// unwrapped and the predicate inside it was lost or misparsed.
+func TestParseExprParenthesesInsideStringLiterals(t *testing.T) {
+	tests := []struct {
+		name     string
+		expr     string
+		expected string
+	}{
+		{"open paren in group", "(name = 'draft (v2')", "=(name, 'draft (v2')"},
+		{"close paren in group", "(name = 'v2)')", "=(name, 'v2)')"},
+		{"close paren ends literal", "(name = ')') AND (c1 = 1)", "and(=(name, ')'), =(c1, 1))"},
+		{"double-quoted literal", `(name = "a (b")`, "=(name, 'a (b')"},
+		{"escaped quote before paren", "(name = 'it''s (draft')", "=(name, 'it''s (draft')"},
+		{"like in nested group", "kb_id IN ('kb1') AND ((title LIKE 'draft (v2%'))", "and(kb_id IN ('kb1'), like(title, 'draft (v2%', '\\'))"},
+		{"function in nested group", "kb_id IN ('kb1') AND ((json_contains(meta, '$.a', '\"x (y\"')))", "and(kb_id IN ('kb1'), json_contains(meta, '$.a', '\"x (y\"'))"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			parsed, err := infinity.ParseExpr(tt.expr)
+			if err != nil {
+				t.Fatalf("Failed to parse expression '%s': %v", tt.expr, err)
+			}
+			result := infinity.ParsedExprToString(parsed)
+			if result != tt.expected {
+				t.Errorf("Expression '%s': expected '%s', got '%s'", tt.expr, tt.expected, result)
+			}
+		})
+	}
+}
