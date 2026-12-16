@@ -382,6 +382,11 @@ async fn test_cleanup_drop_column() {
     e.execute("ALTER TABLE tb1 DROP COLUMN (col2);")
         .await
         .unwrap();
+    e.cleanup().await.unwrap();
+    assert!(
+        dropped_column_files.iter().all(|path| path.exists()),
+        "cleanup removed column files before the drop was checkpointed"
+    );
     e.flush().await.unwrap();
     e.cleanup().await.unwrap();
 

@@ -343,6 +343,9 @@ async fn drop_snapshot_removes_the_directory() {
     let path = e.snapshot_dir().join("s1");
     assert!(path.exists());
 
+    let pending = e.begin_restore_table_snapshot("s1").unwrap();
+    assert!(e.drop_snapshot("s1").is_err());
+    pending.rollback();
     e.execute("DROP SNAPSHOT s1;").await.unwrap();
     assert!(!path.exists());
     assert!(e.snapshot_names().unwrap().is_empty());
@@ -429,6 +432,7 @@ async fn restore_waits_for_a_checkpoint_before_publishing_its_table() {
             .is_err()
     );
     assert!(!e.table_exists("restore_gate"));
+    assert!(e.drop_snapshot("gated").is_err());
     drop(checkpoint);
 
     restore.await.unwrap();

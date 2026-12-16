@@ -51,6 +51,9 @@ move `current_ts` past the reserved ts, so `SnapshotStable` holds.
   `txn/src/tests.rs` rather than represented in this visibility model.
 - `SyncFail` keeps the entry possibly durable and still advances the bottom
   queue, matching `flush_after_commit`'s error path.
+- DROP TABLE evicts the table after catalog apply. A restore pins the snapshot
+  name before scheduling its worker. These effects are inside the admitted
+  operation. The model abstracts the registry, name locks and file contents.
 - Statement task-locals, WAL file layout and fsync batching details are omitted.
 - Rust releases the owned manager before reporting a commit, checkpoint or
   cleanup result. This orders RocksDB handle release before a caller reopens

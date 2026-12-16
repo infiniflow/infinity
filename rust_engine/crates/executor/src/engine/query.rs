@@ -459,24 +459,32 @@ impl Engine {
             return Err(Error::Invalid(format!("table '{name}' does not exist")));
         }
         let drop_cmd = self.drop_table_command(name)?;
-        let existed = self
-            .ddl_commit_typed(
+        let dropped_name = name.to_owned();
+        let dropped = self
+            .ddl_commit_typed_then(
                 TxnOp::DropTable {
                     db: split_table_name(name).0,
                     table: name.to_string(),
                 },
-                || self.drop_table_all(name),
+                || {
+                    let Some(meta) = self.storage.catalog.get_table_by_name(name)? else {
+                        return Ok(None);
+                    };
+                    self.storage.catalog.drop_table_meta(name, Some(&meta))?;
+                    Ok(Some(meta.id))
+                },
                 move |_batch| drop_cmd,
+                move |engine, dropped| {
+                    if let Some(id) = dropped {
+                        engine.drop_index_storage(&dropped_name, DropScope::Table);
+                        engine.forget_dropped_table(&dropped_name, *id);
+                    }
+                },
             )
             .await?;
-        if existed {
-            // `DROP TABLE` clears every kind's registry; each drop owns its own
-            // map (see `drop_index_storage` for the per-record form).
-            self.drop_index_storage(name, DropScope::Table);
-        }
         Ok(QueryResult::DroppedTable {
             name: name.to_string(),
-            existed,
+            existed: dropped.is_some(),
         })
     }
 

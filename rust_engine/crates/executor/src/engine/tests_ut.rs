@@ -9672,6 +9672,33 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_failed_rebuild_disables_incomplete_secondary_lookups() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.scratch/secondary-rebuild");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, v INT); INSERT INTO t VALUES (1, 43); CREATE INDEX t_v ON t(v)").await.unwrap();
+        let id = e.secondary_index_ids_on_column("default_db.t", "v")[0];
+        let path = e.index_segment_dir("default_db.t", id, 0);
+        // Keep the old chunk readable but prevent publication of its replacement.
+        tokio::fs::create_dir_all(path.join("chunk_1.idx"))
+            .await
+            .unwrap();
+        assert!(e
+            .build_secondary_index("default_db.t".into(), "v".into(), id)
+            .await
+            .is_err());
+        assert!(e.index_lookup("t", "v", &Literal::Int(43)).is_none());
+        assert_eq!(
+            rows(&e, "SELECT id FROM t WHERE v = 43").await,
+            vec![vec!["1"]]
+        );
+    }
+
     /// Two `CREATE INDEX … USING FULLTEXT` on one column are two indexes.
     ///
     /// Each record owns its tail, its chunk list and its `idx_{id}/` directory
@@ -25839,6 +25866,11 @@ mod tests {
                 engine.execute("CREATE DATABASE late_write").await,
                 Err(Error::Cancelled)
             ));
+            assert!(matches!(
+                engine.drop_table_direct("default_db.t", false).await,
+                Err(Error::Cancelled)
+            ));
+            assert!(engine.tables.lock().unwrap().contains_key("default_db.t"));
             drop(held);
             tokio::time::timeout(std::time::Duration::from_secs(10), shutdown)
                 .await

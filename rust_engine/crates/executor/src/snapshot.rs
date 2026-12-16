@@ -118,6 +118,7 @@ impl SnapshotBrief {
 /// the reservation and the snapshot in step.
 pub(crate) struct SnapshotDir {
     path: PathBuf,
+    creating: Option<tokio::sync::OwnedRwLockWriteGuard<()>>,
     keep: AtomicBool,
 }
 
@@ -156,9 +157,11 @@ impl Drop for SnapshotDir {
             // Cancellation can drop the last guard on an async worker. The
             // directory still reserves the name until this cleanup removes it.
             let path = self.path.clone();
+            let creating = self.creating.take();
             crate::scheduler::scheduler().spawn_task(async move {
                 crate::scheduler::scheduler()
                     .spawn_blocking(move || {
+                        let _creating = creating;
                         remove_partial_snapshot(&path);
                     })
                     .await;
@@ -176,6 +179,31 @@ fn remove_partial_snapshot(path: &Path) {
 }
 
 impl Engine {
+    /// Engines can share a snapshot root. Serialize deletion of a name with
+    /// restores in this process, including the interval before their first poll
+    /// on the scheduler. The registry holds no lock across I/O.
+    fn snapshot_gate(&self, name: &str) -> Arc<tokio::sync::RwLock<()>> {
+        use std::collections::HashMap;
+        use std::sync::{Mutex, OnceLock, Weak};
+        type Gates = HashMap<PathBuf, Weak<tokio::sync::RwLock<()>>>;
+        static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
+        let mut gates = GATES.get_or_init(Mutex::default).lock().unwrap();
+        let path = self.snapshot_dir.join(name);
+        if let Some(gate) = gates.get(&path).and_then(Weak::upgrade) {
+            return gate;
+        }
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        let gate = Arc::new(tokio::sync::RwLock::new(()));
+        gates.insert(path, Arc::downgrade(&gate));
+        gate
+    }
+
+    pub(crate) fn pin_snapshot(&self, name: &str) -> Result<tokio::sync::OwnedRwLockReadGuard<()>> {
+        self.snapshot_gate(name)
+            .try_read_owned()
+            .map_err(|_| Error::TxnConflict(format!("Snapshot {name} is being dropped")))
+    }
+
     /// Every snapshot with its `SHOW SNAPSHOTS` line
     /// (`SnapshotBrief::GetSnapshots`): the directory has to hold
     /// `<name>/<name>.json`, and `deleted_*` / `tmp_*` staging directories are
@@ -514,6 +542,10 @@ impl Engine {
     /// `DROP SNAPSHOT <name>`: the reference renames the directory to
     /// `deleted_<name>` and then removes it (`snapshot_impl.cpp:59`).
     pub fn drop_snapshot(&self, name: &str) -> Result<()> {
+        let _exclusive = self
+            .snapshot_gate(name)
+            .try_write_owned()
+            .map_err(|_| Error::TxnConflictNoRetry(format!("Snapshot {name} is in use")))?;
         let root = self.snapshot_dir();
         let path = root.join(name);
         if !path.exists() {
@@ -534,9 +566,11 @@ impl Engine {
     /// metadata and copies its files back, then logs
     /// `RESTORE_TABLE_SNAPSHOT`.
     pub async fn restore_table_snapshot(&self, name: &str) -> Result<()> {
+        let pin = self.pin_snapshot(name)?;
         let name = name.to_owned();
         self.run_admitted(move |engine| {
             Box::pin(async move {
+                let _pin = pin;
                 let command = engine.apply_table_snapshot(&name, false).await?;
                 engine.log_snapshot(command).await
             })
@@ -575,9 +609,11 @@ impl Engine {
     /// `RESTORE DATABASE SNAPSHOT <name>`, logged as
     /// `RESTORE_DATABASE_SNAPSHOT` with one nested table command per table.
     pub async fn restore_database_snapshot(&self, name: &str) -> Result<()> {
+        let pin = self.pin_snapshot(name)?;
         let name = name.to_owned();
         self.run_admitted(move |engine| {
             Box::pin(async move {
+                let _pin = pin;
                 let command = engine.apply_database_snapshot(&name, false).await?;
                 engine.log_snapshot(command).await
             })
@@ -603,9 +639,11 @@ impl Engine {
     /// `RESTORE SYSTEM SNAPSHOT <name>`, logged as `RESTORE_SYSTEM_SNAPSHOT`
     /// with one nested database command per database.
     pub async fn restore_system_snapshot(&self, name: &str) -> Result<()> {
+        let pin = self.pin_snapshot(name)?;
         let name = name.to_owned();
         self.run_admitted(move |engine| {
             Box::pin(async move {
+                let _pin = pin;
                 let command = engine.apply_system_snapshot(&name, false).await?;
                 engine.log_snapshot(command).await
             })
@@ -1141,6 +1179,9 @@ impl Engine {
     /// that is already there before it does any work
     /// (`PrepareCommitCreateTableSnapshot`).
     pub(crate) async fn prepare_snapshot_dir(&self, name: &str) -> Result<Arc<SnapshotDir>> {
+        let creating = self.snapshot_gate(name).try_write_owned().map_err(|_| {
+            Error::SnapshotAlreadyExists(format!("Snapshot: {name} already exists"))
+        })?;
         let dir = self.snapshot_dir().join(name);
         let name = name.to_owned();
         crate::scheduler::scheduler()
@@ -1157,6 +1198,7 @@ impl Engine {
                 }
                 let reservation = Arc::new(SnapshotDir {
                     path: dir,
+                    creating: Some(creating),
                     keep: AtomicBool::new(false),
                 });
                 storage::format::sync_parent(&reservation.path)

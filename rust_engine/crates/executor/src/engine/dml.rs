@@ -231,10 +231,14 @@ impl Engine {
                 segment_id: segment as u32,
                 chunks: vec![record.clone()],
             };
-            let _ = self
+            if self
                 .storage
                 .catalog
-                .append_index_chunk(&set, &index, &record);
+                .append_index_chunk(&set, &index, &record)
+                .is_err()
+            {
+                continue;
+            }
             if let Ok(reader) =
                 storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
             {
@@ -270,6 +274,7 @@ impl Engine {
             .collect();
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
+        entry.secondary.incomplete.remove(&index_id);
         entry.secondary.disk.insert(index_id, readers);
         entry.secondary.chunk_meta.insert(index_id, meta);
     }
@@ -288,15 +293,8 @@ impl Engine {
         }
     }
 
-    /// Deletes every `row:`/`del:` key of `name` in one batch.
-    ///
-    /// Two callers need it. `drop_table_all` sweeps after the catalog delete,
-    /// so a crashed drop leaves keys no catalog entry refers to; and
-    /// [`Self::create_table_clearing_orphans`] repeats the sweep when a name is
-    /// created again, because `fetch_rows` walks `row:{table}:` and
-    /// `next_row_seq` starts past the highest orphan id — without this a new
-    /// table would read a dropped table's rows back. The reference cannot hit
-    /// either window: its drop and its segment removal share one transaction.
+    /// Rows now live in table-ID-scoped blocks. A recreated name receives a
+    /// fresh ID, and cleanup owns the old table's directory.
     pub(crate) fn clear_orphan_rows(&self, name: &str) -> Result<()> {
         // Both spellings: `DROP TABLE t` and a qualified `db.t` write the same
         // rows under whichever name reached the executor, so a sweep keyed on

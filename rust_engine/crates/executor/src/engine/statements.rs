@@ -8922,11 +8922,13 @@ impl Engine {
         scope: RestoreScope,
         name: &str,
     ) -> Result<PendingRestore<'_>> {
+        let pin = self.pin_snapshot(name)?;
         if !self.snapshot_names()?.iter().any(|n| n == name) {
             return Err(Error::NotFound(format!("Snapshot: {name} not found")));
         }
         Ok(PendingRestore {
             engine: self,
+            _pin: pin,
             scope,
             name: name.to_string(),
         })
@@ -14341,17 +14343,13 @@ impl Engine {
             return self.finish_cleanup().await;
         };
         self.reclaim_deprecated_segments(checkpoint).await?;
-        // The column files an `ALTER TABLE … DROP COLUMN` left behind: the
-        // drop writes a marker per block and `Cleanup` removes the file, the
-        // way the reference does (its marker stays).
         self.finish_cleanup().await
     }
 
     /// The half of [`Self::cleanup`] that does not depend on the checkpoint
-    /// bound: column drop files, index chunks, the trigger's timestamp and the
+    /// bound: index chunks, the trigger's timestamp and the
     /// `CLEANUP` frame.
     async fn finish_cleanup(&self) -> Result<()> {
-        let _ = self.reclaim_dropped_block_columns().await;
         let cleaned = self.cleanup_index_chunks().await;
         // `BGTaskProcessor` records the cleanup timestamp so the trigger can
         // skip ticks with nothing new to reclaim

@@ -88,31 +88,40 @@ async fn purge_prefix(store: &Arc<dyn MetaStore>, prefix: &str) -> Result<()> {
 }
 
 async fn remove_cleanup_tree(path: PathBuf) {
-    let store = storage::chunk_store::chunk_store();
-    let scheduler = crate::scheduler::scheduler();
-    let result = if store.is_local() {
-        match tokio::fs::remove_dir_all(&path).await {
-            Ok(()) => {
-                // Tokio has no portable directory sync after removing the tree.
-                let removed = path.clone();
-                scheduler
-                    .spawn_blocking(move || storage::format::sync_parent(&removed))
-                    .await
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
-        }
-    } else {
-        // A routed store also owns persistence-manager keys. Its synchronous
-        // remove_tree is the unit of deletion for one logical directory.
-        let removed = path.clone();
-        scheduler
-            .spawn_blocking(move || store.remove_tree(&removed))
-            .await
-    };
-    if let Err(error) = result {
+    if let Err(error) = remove_cleanup_tree_inner(&path).await {
         common::log_warn!("remove {}: {error}", path.display());
     }
+}
+
+async fn remove_cleanup_tree_inner(path: &Path) -> std::io::Result<()> {
+    let store = storage::chunk_store::chunk_store();
+    let scheduler = crate::scheduler::scheduler();
+    match tokio::fs::remove_dir_all(path).await {
+        Ok(()) => {
+            // Tokio has no portable directory sync after removing the tree.
+            let removed = path.to_owned();
+            scheduler
+                .spawn_blocking(move || storage::format::sync_parent(&removed))
+                .await?;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if !store.is_local() {
+        // A missing local cache can still have persistent object mappings.
+        // Each successful batch consumes its keys before the next seek.
+        loop {
+            let backend = Arc::clone(&store);
+            let dir = path.to_owned();
+            let more = scheduler
+                .spawn_blocking(move || backend.remove_persisted_page(&dir, CleanupScan::LIMIT))
+                .await?;
+            if !more {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn remove_named_fulltext(fulltext: &Path, db_name: &str, table: &str) {
@@ -199,7 +208,10 @@ impl Engine {
                 remove_cleanup_tree(path).await;
             }
         }
-        Ok(())
+        // A missing frame cannot establish that a column drop is durable.
+        // Keep the same checkpoint/reader horizon across every marker page.
+        self.reclaim_dropped_block_columns(checkpoint.min(horizon))
+            .await
     }
 
     async fn reclaim_segment(&self, db: &str, table: &str, segment: u32) -> Result<()> {
@@ -438,12 +450,26 @@ impl Engine {
         Ok(())
     }
 
-    pub(super) async fn reclaim_dropped_block_columns(&self) -> Result<()> {
+    async fn reclaim_dropped_block_columns(&self, horizon: u64) -> Result<()> {
+        if horizon == 0 {
+            return Ok(());
+        }
         let mut markers = CleanupScan::new(self.storage.catalog.store(), "drop|blk_col|");
         loop {
-            let page = markers.next_page().await?;
+            let mut page = markers.next_page().await?;
             if page.is_empty() {
                 return Ok(());
+            }
+            // DROP COLUMN stamps the marker value with its commit timestamp.
+            // A malformed value or a newer page must never authorize deletion.
+            page.retain(|(_, value)| {
+                std::str::from_utf8(value)
+                    .ok()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .is_some_and(|ts| ts > 0 && ts <= horizon)
+            });
+            if page.is_empty() {
+                continue;
             }
             let engine = self.clone_owned();
             crate::scheduler::scheduler()

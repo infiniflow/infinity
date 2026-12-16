@@ -5729,6 +5729,8 @@ impl DropScope<'_> {
 /// empty and `Cleanup` had no files to reclaim).
 #[derive(Default)]
 pub(crate) struct SecondaryIndexes {
+    /// Readers must scan while the initial build is incomplete or failed.
+    pub(crate) incomplete: std::collections::HashSet<u64>,
     /// Memory tails: rows written since the last chunk dump, one per index.
     ///
     /// Shared behind an `Arc` so a scan or a bulk insert can hold one index's
@@ -7785,6 +7787,7 @@ pub enum RestoreScope {
 /// untouched.
 pub struct PendingRestore<'a> {
     pub(crate) engine: &'a Engine,
+    pub(crate) _pin: tokio::sync::OwnedRwLockReadGuard<()>,
     pub(crate) scope: RestoreScope,
     pub(crate) name: String,
 }

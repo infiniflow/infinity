@@ -1412,6 +1412,7 @@ impl Engine {
         let key = self.table_key(&build.table);
         let mut tables = self.tables.lock().unwrap();
         let secondary = &mut tables.entry(key).or_default().secondary;
+        secondary.incomplete.remove(&build.index_id);
         if build.low_card {
             secondary.low.insert(build.index_id, build.low);
         } else {
@@ -1482,6 +1483,7 @@ impl Engine {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey).or_default();
             entry.secondary.disk_backed.insert(index_id);
+            entry.secondary.incomplete.insert(index_id);
             entry.secondary.disk.remove(&index_id);
             entry
                 .secondary
@@ -1587,11 +1589,14 @@ impl Engine {
                         .push((seq as u64 & 0xffff_ffff) as u32);
                 }
             }
-            // A build, not a seal: there is no frozen tail to retire, so the
-            // "every segment written" verdict has no caller here.
             keyed = grouped.keys().copied().collect();
-            let (readers, meta, _) =
+            let (readers, meta, written) =
                 self.write_secondary_low_chunks(table, index_id, key_kind, grouped, &spans);
+            if !keyed.is_empty() && !written {
+                return Err(Error::Storage(format!(
+                    "index {index_id} could not publish segment {segment}"
+                )));
+            }
             build.low.extend(readers);
             build.meta.extend(meta);
         } else if int_column {
@@ -1673,11 +1678,15 @@ impl Engine {
                 &spans,
             ));
         }
-        if !low_card {
+        if !low_card && !keyed.is_empty() {
             if let Some((base, reader)) =
                 build.disk.last().filter(|(base, _)| *base == start as u64)
             {
                 build.meta.push((*base, reader.row_count()));
+            } else {
+                return Err(Error::Storage(format!(
+                    "index {index_id} could not publish segment {segment}"
+                )));
             }
         }
         // A segment without a key has no file yet. Carry its physical slots into
@@ -4830,6 +4839,9 @@ impl Engine {
             .next()?;
         let tables = self.tables.lock().unwrap();
         let reg = tables.get(tkey).map(|e| &e.secondary)?;
+        if reg.incomplete.contains(&index_id) {
+            return None;
+        }
         let known = reg.indexes.contains_key(&index_id)
             || reg.disk.contains_key(&index_id)
             || reg.low.contains_key(&index_id)
@@ -5332,6 +5344,9 @@ impl Engine {
                 .next()?;
             let tables = self.tables.lock().unwrap();
             let reg = tables.get(tkey).map(|e| &e.secondary)?;
+            if reg.incomplete.contains(&index_id) {
+                return None;
+            }
             (
                 reg.low.get(&index_id).cloned(),
                 reg.indexes.get(&index_id).cloned(),
@@ -5411,6 +5426,9 @@ impl Engine {
                     .into_iter()
                     .next()
                     .is_some_and(|id| {
+                        if entry.secondary.incomplete.contains(&id) {
+                            return false;
+                        }
                         entry.secondary.indexes.contains_key(&id)
                             || entry.secondary.disk.contains_key(&id)
                             || entry.secondary.low.contains_key(&id)

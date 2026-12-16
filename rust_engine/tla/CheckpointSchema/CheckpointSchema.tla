@@ -281,11 +281,14 @@ AcquireGate ==
                    bound, ddl_op, ddl_col, ddl_ts, ddl_patched,
                    ddl_files_done>>
 
-\* Sweep removes files not needed by encode_meta, BEFORE writing files.
+\* Rewritten blocks sweep before writing. The mirror can also contain
+\* untouched blocks whose retired column files remain until Cleanup.
 Sweep ==
     /\ ckpt_state = "gate_held"
     /\ packable
-    /\ disk_files' = disk_files \cap encode_cols
+    /\ LET retired == {c \in disk_files : retired_at[c] > 0 /\ retired_at[c] <= bound}
+       IN disk_files' \in {disk_files \cap encode_cols,
+                            (disk_files \cap encode_cols) \cup retired}
     /\ ckpt_state' = "swept"
     /\ UNCHANGED <<clock, created, create_ts, retired_at, patched_add,
                    patched_drop, files_added, version_cols, catalog_cols,
@@ -378,7 +381,25 @@ SkipUnpackable ==
                    packable, bound, ddl_op, ddl_col, ddl_ts, ddl_patched,
                    ddl_files_done, witness_bound_before_gate, witness_ddl_during_gate>>
 
+\* A cleanup page may see a DROP committed after its frozen checkpoint.
+\* The modeled frame covers the mirror bound. A live reader may further
+\* delay reclamation, represented by leaving the file in place.
+CleanupColumn(c) ==
+    /\ ckpt_state = "done"
+    /\ packable
+    /\ c \in disk_files
+    /\ retired_at[c] > 0
+    /\ retired_at[c] <= bound
+    /\ disk_files' = disk_files \ {c}
+    /\ UNCHANGED <<clock, created, create_ts, retired_at, patched_add, patched_drop,
+                   files_added, version_cols, catalog_cols, encode_cols, row_ts,
+                   pending, pending_cells, mirror_rows, written_rows, written_cols,
+                   mirrored_floor, packable, gate_owner, ckpt_state, bound,
+                   ddl_op, ddl_col, ddl_ts, ddl_patched, ddl_files_done,
+                   witness_bound_before_gate, witness_ddl_during_gate>>
+
 Next ==
+    \/ \E c \in Cols : CleanupColumn(c)
     \/ \E r \in Rows : Append(r)
     \/ \E c \in Cols : BeginAdd(c)
     \/ PatchBufferAdd

@@ -27,7 +27,9 @@ failure/retry, drop race and dump-batch queue accounting for in-memory indexes.
 
 - `build_secondary_index` registers a single tail for a DDL build, writes one
   segment per job and installs the collected readers together. The model
-  abstracts the scan and encoding inside each segment.
+  abstracts the scan and encoding inside each segment. An incomplete build
+  disables indexed lookup until all readers are installed. Rust exercises
+  scan fallback in `a_failed_rebuild_disables_incomplete_secondary_lookups`.
 - Four keys: HNSW (two estimates, max), SPANN (tail + published), PLAID (not
   counted), text/secondary (text counted, retained frozen sealing rows separate
   in `frozen_rows`). Tables: table1 has HNSW+SPANN, table2 has PLAID+text.
