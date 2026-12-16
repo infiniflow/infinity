@@ -58,10 +58,13 @@ publication order.
 
 | Mutant | Injected change | Violated invariant |
 |---|---|---|
-| `clear_all` | `ClearBuffer` sets `keep_rows = {}` (drops concurrent/unwritten rows) | `BufferExactAfterDone` |
+| `clear_all` | `ClearBuffer` sets `keep_rows = {}` (drops concurrent/unwritten rows) | `LiveRowsReadable`, also `BufferExactAfterDone` when checked separately |
 | `encode_live` | `AcquireGate` uses `LiveSchema` instead of `SchemaAt(bound)` | `EncodeMatchesBoundSchema` |
 | `write_live_schema` | `WriteBlock` records `version_cols = LiveSchema` instead of `encode_cols` | `CatalogReferencesWrittenFiles` |
 | `unpackable_floor` | `SkipUnpackable` advances `mirrored_floor` | `UnpackableKeepsBufferAndFloor` |
 | `retired_cells_clear` | `ClearBuffer` forgets all retired cells, ignoring `retired_at <= bound` | `RetiredCellsKept` |
 
 All five mutants exited 12 with the named invariant violated in local TLC runs.
+For `clear_all`, TLC reports `LiveRowsReadable` first. Removing that invariant
+from a scratch copy of the configuration exposes `BufferExactAfterDone` on
+the same mutant.
