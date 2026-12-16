@@ -127,14 +127,6 @@ pub fn take_current_pending_txn() -> Option<u64> {
     take_pending()
 }
 
-/// The statement id currently bound to this task, without taking it.
-pub fn current_pending_txn() -> Option<u64> {
-    match PENDING_TXN_ID.try_with(|slot| *slot.borrow()) {
-        Ok(value) => value,
-        Err(_) => PENDING_TXN_ID_UNSCOPED.with(|slot| *slot.borrow()),
-    }
-}
-
 /// Runs `future` with the statement id `pending` bound to the task.
 pub async fn with_pending_txn_value<F: std::future::Future>(
     pending: Option<u64>,
