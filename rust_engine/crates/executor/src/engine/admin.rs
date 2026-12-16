@@ -1424,6 +1424,11 @@ impl Engine {
     }
 
     pub(crate) async fn flush_storage(&self) -> Result<()> {
+        self.run_admitted(|engine| Box::pin(engine.flush_storage_owned()))
+            .await
+    }
+
+    async fn flush_storage_owned(&self) -> Result<()> {
         // One checkpoint at a time: the block mirror is rewritten in place. This
         // used to be `flush_lock` for writing, which a dump also has to exclude -
         // holding it across the whole mirror rewrite made every bottom-half dump
@@ -1828,6 +1833,12 @@ impl Engine {
 
     /// Rotates and prunes the WAL without touching the KV store.
     pub(crate) async fn checkpoint_wal_async(&self) {
+        let _ = self
+            .run_admitted(|engine| Box::pin(engine.checkpoint_wal_owned()))
+            .await;
+    }
+
+    async fn checkpoint_wal_owned(&self) -> Result<()> {
         // The reference's checkpoint appends a `kNewCheckpoint` entry and then
         // drops everything up to it. The entry is what makes the directory
         // readable by the reference (`GetReplayEntries` takes
@@ -1849,6 +1860,7 @@ impl Engine {
         // The frame claims only records a flush covered, so it may be synced on
         // its own.
         let _ = self.txn.sync_wal().await;
+        Ok(())
     }
 
     /// Runs the reference's optimize pass over the index mirrors: a mirror

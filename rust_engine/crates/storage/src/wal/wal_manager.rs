@@ -77,6 +77,11 @@ pub struct WalManager {
     file: Arc<std::fs::File>,
     /// `NewFlush` appends a batch of entries and then fsyncs once, so the
     /// commit ts of the newest entry in the file is what that `Sync()` covers.
+    ///
+    /// Like the reference's `max_commit_ts_`, this starts at 0 on every open:
+    /// records recovered from a non-empty active log do not seed it, so the
+    /// first checkpoint after a reopen skips sealing until a new append raises
+    /// this writer's high-water mark.
     appended_ts: TxnTimeStamp,
     /// Physical append sequence of this writer (increments once per successful
     /// `append`); sync frontiers use it instead of `appended_ts` because
@@ -87,9 +92,14 @@ pub struct WalManager {
     file_size: u64,
     /// Seal timestamp of the last rotation. Kept inside the writer so a
     /// sealed file name can only move forward, even when a standalone write
-    /// overtakes a smaller commit ts.
+    /// overtakes a smaller commit ts. Starts at 0 on open (the reference's
+    /// `last_swap_wal_ts_` is also zero after a restart).
     last_swap: TxnTimeStamp,
     append_repair_failed: bool,
+    /// Set when a rotation renamed the old log but could not open (or sync)
+    /// the replacement. The writer stays disabled so an acknowledged append
+    /// can never land in the old sealed inode under a filename recovery skips.
+    rotate_poisoned: bool,
 }
 
 impl WalManager {
@@ -170,6 +180,7 @@ impl WalManager {
             file_size,
             last_swap: 0,
             append_repair_failed: false,
+            rotate_poisoned: false,
         })
     }
 
@@ -188,6 +199,11 @@ impl WalManager {
         if self.append_repair_failed {
             return Err(Error::Wal(
                 "WAL append disabled after a failed tail repair".into(),
+            ));
+        }
+        if self.rotate_poisoned {
+            return Err(Error::Wal(
+                "WAL writer disabled after a failed rotation".into(),
             ));
         }
         let mut buf = Vec::with_capacity(entry.size_in_bytes());
@@ -271,6 +287,11 @@ impl WalManager {
     /// `SwapWalFile` returns on `max_commit_ts <= last_swap_wal_ts_`), and an
     /// already existing sealed file is an error rather than an overwrite.
     pub async fn rotate(&mut self, seal_ts: TxnTimeStamp) -> Result<bool> {
+        if self.rotate_poisoned {
+            return Err(Error::Wal(
+                "WAL writer disabled after a failed rotation".into(),
+            ));
+        }
         if seal_ts <= self.last_swap {
             return Ok(false);
         }
@@ -302,15 +323,24 @@ impl WalManager {
             .await
             .map_err(|e| Error::io(&sealed, e))?;
         let open_path = self.path.clone();
-        let file = tokio::task::spawn_blocking(move || {
+        let file = match tokio::task::spawn_blocking(move || {
             std::fs::OpenOptions::new()
                 .create(true)
                 .append(true)
                 .open(&open_path)
         })
         .await
-        .map_err(|e| Error::Wal(format!("WAL rotate open join: {e}")))?
-        .map_err(|e| Error::io(&self.path, e))?;
+        {
+            Ok(Ok(file)) => file,
+            Ok(Err(error)) => {
+                self.rotate_poisoned = true;
+                return Err(Error::io(&self.path, error));
+            }
+            Err(error) => {
+                self.rotate_poisoned = true;
+                return Err(Error::Wal(format!("WAL rotate open join: {error}")));
+            }
+        };
         self.file = Arc::new(file);
         self.file_size = 0;
         self.last_swap = seal_ts;
@@ -318,7 +348,10 @@ impl WalManager {
         // cannot open one portably, and the fsync is the whole point (the
         // rename is only durable once the directory entry is). It is still a
         // real fsync, so it stays on the blocking pool instead of a worker.
-        sync_wal_parent(&self.path).await?;
+        if let Err(error) = sync_wal_parent(&self.path).await {
+            self.rotate_poisoned = true;
+            return Err(error);
+        }
         Ok(true)
     }
 
@@ -893,6 +926,11 @@ mod tests {
         let path = dir.path().join("wal.log");
         let mut w = WalManager::open(&path).await.unwrap();
         w.append(&entry(1, 1)).await.unwrap();
+        assert!(w.rotate(1).await.unwrap(), "first seal must advance");
+        assert!(
+            !w.rotate(1).await.unwrap(),
+            "a second rotation at the same seal timestamp must be skipped"
+        );
         let sealed = dir.path().join("wal.log.2");
         std::fs::write(&sealed, b"keep-me").unwrap();
         w.append(&entry(2, 1)).await.unwrap();
@@ -902,9 +940,7 @@ mod tests {
             "unexpected error: {error}"
         );
         assert_eq!(std::fs::read(&sealed).unwrap(), b"keep-me");
-        // Rotation that does not advance past the last seal is skipped, not
-        // allowed to reuse the seal name.
-        w.rotate(1).await.unwrap();
+        assert!(!w.rotate(1).await.unwrap());
         assert_eq!(std::fs::read(&sealed).unwrap(), b"keep-me");
     }
 

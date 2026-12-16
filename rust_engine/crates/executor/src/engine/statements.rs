@@ -3350,7 +3350,7 @@ impl Engine {
                 // hands the batch back for the WAL and the commit), so the cache has to
                 // be dropped again here: a reader between the two would otherwise
                 // repopulate it with the pre-commit schema.
-                let committed = engine.txn.commit_at(txn, commit_ts).await;
+                let committed = engine.txn.commit_at_deferred(txn, commit_ts).await;
                 if let Some(tbl) = invalidate_table_name.as_deref() {
                     if index_only {
                         engine.storage.catalog.invalidate_table_indexes(tbl);
@@ -3360,12 +3360,17 @@ impl Engine {
                 } else {
                     engine.storage.catalog.invalidate_tables();
                 }
-                committed?;
-                // Still under `ddl_guard` (a `DropDatabase` never releases it early):
-                // the post-commit work runs while no other DDL can interleave.
+                let (ts, durability) = committed?;
+                // The post-commit registry work must run even when the
+                // post-append sync failed: the catalog change is already
+                // applied, so skipping callbacks would leave a stale registry
+                // for a DROP that recovered frames still mean to apply.
+                let _visible = crate::engine::state::BottomGuard::new(&engine.txn, ts);
                 if let Some(after) = after_commit {
                     after(engine, &out);
                 }
+                drop(_visible);
+                durability?;
                 // The catalog records this DDL wrote are made durable by the commit
                 // (`apply_split` flushes the store the moment it takes a batch without
                 // RocksDB's log). A directory with `checkpoint_interval = "0s"` keeps
@@ -14737,6 +14742,11 @@ impl Engine {
     /// Flushing here made it two (a checkpoint frame plus the cleanup entry),
     /// which shifted every later statement's ts by one checkpoint.
     pub async fn cleanup(&self) -> Result<()> {
+        self.run_admitted(|engine| Box::pin(engine.cleanup_owned()))
+            .await
+    }
+
+    async fn cleanup_owned(&self) -> Result<()> {
         // The cleanup task runs in `kWritable` and `kReadable`
         // (`background_process_impl.cpp:109`); only `kAdmin` is rejected.
         self.ensure_cleanup_allowed()?;

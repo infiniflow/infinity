@@ -1672,3 +1672,71 @@ async fn wal_rotation_after_a_checkpoint_seal_does_not_overwrite_the_old_segment
     );
     drop(held);
 }
+
+/// A recovered non-empty log leaves the writer's high-water marks at zero
+/// (like the reference), so the first checkpoint appends its frame to the
+/// recovered active log without sealing it; the frame itself then raises the
+/// high-water mark for later rotations.
+#[tokio::test]
+async fn first_checkpoint_after_reopen_does_not_seal_the_recovered_active_log() {
+    let dir = scratch_dir("reopen-seal-");
+    {
+        let m = manager(dir.path()).await;
+        let mut t = m.begin();
+        t.put(row("default_db.t", 0), b"v".to_vec());
+        m.commit(t).await.unwrap();
+    }
+    let m = manager(dir.path()).await;
+    m.flush().await.unwrap();
+    m.append_checkpoint_flushed().await.unwrap();
+    let active = WalManager::read_all(dir.path().join("wal.log"))
+        .await
+        .unwrap();
+    assert!(
+        active.iter().any(|e| e
+            .cmds
+            .iter()
+            .any(|c| matches!(c, WalCmd::Checkpoint { .. }))),
+        "the first checkpoint frame must land in the recovered active log"
+    );
+    assert!(
+        sealed_segments(&dir.path().join("wal.log"))
+            .unwrap()
+            .is_empty(),
+        "the recovered log must not be sealed before a new append raises the writer high-water mark"
+    );
+}
+
+/// `begin_with_text` samples `current_ts` under the `active` lock it also uses
+/// to register itself. Holding that lock while advancing `current_ts` proves a
+/// concurrently beginning transaction takes the newer timestamp instead of a
+/// stale one sampled before it could enter `active`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn begin_samples_current_ts_after_acquiring_the_active_lock() {
+    let dir = scratch_dir("begin-active-lock-");
+    let m = Arc::new(manager(dir.path()).await);
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let active_guard = m.active.lock().unwrap();
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let worker = Arc::clone(&m);
+    let handle = std::thread::spawn(move || {
+        started_tx.send(()).unwrap();
+        worker.begin().begin_ts
+    });
+    started_rx.recv().unwrap();
+    // Let the worker reach the active lock before current_ts advances.
+    std::thread::sleep(std::time::Duration::from_millis(50));
+    m.register_bottom(ts);
+    m.finish_bottom(ts);
+    let advanced = m.current_ts();
+    assert!(advanced >= ts);
+    drop(active_guard);
+    let begin_ts = handle.join().unwrap();
+    assert_eq!(
+        begin_ts,
+        advanced + 1,
+        "begin must sample current_ts after acquiring active, not before"
+    );
+    drop(turn);
+}

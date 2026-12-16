@@ -556,6 +556,57 @@ impl Drop for BottomFinishOnDrop<'_> {
     }
 }
 
+/// Finalizes a standalone transaction after its WAL record was appended.
+/// Installed immediately after the append result returns so cancellation
+/// during the post-append sync still registers the conflict candidate and
+/// publishes the bottom entry; also runs on a sync error.
+struct StandaloneFinalize<'a> {
+    manager: &'a TxnManager,
+    op: TxnOp,
+    commit_ts: TxnTimeStamp,
+    append_seq: u64,
+    begin_ts: TxnTimeStamp,
+    done: bool,
+}
+
+impl<'a> StandaloneFinalize<'a> {
+    fn new(
+        manager: &'a TxnManager,
+        op: TxnOp,
+        commit_ts: TxnTimeStamp,
+        append_seq: u64,
+        begin_ts: TxnTimeStamp,
+    ) -> Self {
+        Self {
+            manager,
+            op,
+            commit_ts,
+            append_seq,
+            begin_ts,
+            done: false,
+        }
+    }
+
+    fn finish(mut self) {
+        self.run();
+    }
+
+    fn run(&mut self) {
+        if self.done {
+            return;
+        }
+        self.done = true;
+        self.manager
+            .finish_standalone(&self.op, self.commit_ts, self.append_seq, self.begin_ts);
+    }
+}
+
+impl Drop for StandaloneFinalize<'_> {
+    fn drop(&mut self) {
+        self.run();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalProgress {
     BeforeAppend,
@@ -1139,6 +1190,27 @@ impl TxnManager {
                 append_seq,
             },
         );
+    }
+
+    /// The bookkeeping of a standalone manager transaction (`Checkpoint`,
+    /// `Cleanup`) once its WAL record is appended: remember the sequence,
+    /// register its conflict candidate, and publish its bottom in commit-ts
+    /// order. Kept in one place so a cleanup sync failure or cancellation
+    /// cannot leave a persisted CLEANUP without its candidate/bottom.
+    fn finish_standalone(
+        &self,
+        op: &TxnOp,
+        commit_ts: TxnTimeStamp,
+        append_seq: u64,
+        begin_ts: TxnTimeStamp,
+    ) {
+        self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
+        self.note_appended(commit_ts, append_seq);
+        self.note_standalone(op.clone(), commit_ts, append_seq, begin_ts);
+        // Published in commit-ts order, like any other commit: see
+        // [`Self::write_checkpoint`].
+        self.register_bottom(commit_ts);
+        self.finish_bottom(commit_ts);
     }
 
     /// Records a successful physical WAL append: remembers the sequence for
@@ -2163,18 +2235,14 @@ impl TxnManager {
                 })
             })
             .await?;
-        self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
-        self.note_appended(commit_ts, append_seq);
         self.last_frame.store(frame_ts, Ordering::SeqCst);
-        self.note_standalone(TxnOp::Checkpoint, commit_ts, append_seq, begin_ts);
         // The checkpoint transaction is committed, so its commit ts becomes the
         // clock's new position - through `CommitBottom`'s ordered publication,
         // not a store: a commit that reserved a smaller ts may still be in
         // flight (it is on its way to `commit_lock`, which this checkpoint
         // holds), and moving `current_ts` past it would make the *next*
         // checkpoint's frame claim a commit whose records are not in the SST.
-        self.register_bottom(commit_ts);
-        self.finish_bottom(commit_ts);
+        self.finish_standalone(&TxnOp::Checkpoint, commit_ts, append_seq, begin_ts);
         Ok(())
     }
 
@@ -2209,14 +2277,11 @@ impl TxnManager {
                 })
             })
             .await?;
-        self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
-        self.note_appended(commit_ts, append_seq);
-        self.sync_wal_to_seq(append_seq).await?;
-        self.note_standalone(TxnOp::Cleanup, commit_ts, append_seq, begin_ts);
-        // Published in commit-ts order, like any other commit: see
-        // [`Self::write_checkpoint`].
-        self.register_bottom(commit_ts);
-        self.finish_bottom(commit_ts);
+        let finalize =
+            StandaloneFinalize::new(self, TxnOp::Cleanup, commit_ts, append_seq, begin_ts);
+        let durability = self.sync_wal_to_seq(append_seq).await;
+        finalize.finish();
+        durability?;
         Ok(())
     }
 

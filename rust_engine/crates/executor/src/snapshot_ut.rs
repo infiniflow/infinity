@@ -660,7 +660,7 @@ async fn a_failed_create_does_not_reserve_the_name() {
         let staged = e.prepare_snapshot_dir("snap_failed").await.unwrap();
         assert!(staged.exists(), "the reservation is the directory");
         assert!(staged
-            .finish(Err(common::Error::Storage("copy failed".into())))
+            .finish(Err(common::Error::Storage("copy failed".into())), false,)
             .await
             .is_err());
     }
@@ -699,5 +699,69 @@ async fn a_cancelled_snapshot_keeps_its_name_until_cleanup_finishes() {
     .await
     .unwrap();
     let retried = e.prepare_snapshot_dir("cancelled").await.unwrap();
-    retried.finish(Ok(())).await.unwrap();
+    retried.finish(Ok(()), false).await.unwrap();
+}
+
+#[tokio::test]
+async fn applied_but_uncertain_snapshot_commit_keeps_its_directory() {
+    let (_dir, e) = engine().await;
+    let staged = e.prepare_snapshot_dir("uncertain").await.unwrap();
+    assert!(staged
+        .finish(
+            Err(common::Error::Storage("post-append sync failed".into())),
+            true,
+        )
+        .await
+        .is_err());
+    assert!(
+        e.snapshot_dir().join("uncertain").exists(),
+        "an applied commit with uncertain durability must keep the snapshot files"
+    );
+}
+
+#[allow(clippy::disallowed_methods)] // the test aborts the caller task to cancel the statement
+#[tokio::test]
+async fn cancelling_a_snapshot_create_after_admission_still_finishes_its_directory() {
+    let dir = tempdir().unwrap();
+    let e = std::sync::Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.install_engine_handle();
+    e.execute("CREATE TABLE snap_cancel (a INT);")
+        .await
+        .unwrap();
+    // Keep the smallest turn held so the snapshot reserves its timestamp and
+    // blocks before committing; aborting the caller there must not drop the
+    // directory guard while the owned create continues.
+    let held = e.txn.reserve_commit_ts();
+    let before = e.txn.prepare_commit_ts();
+    let worker = std::sync::Arc::clone(&e);
+    let task = tokio::spawn(async move {
+        worker
+            .execute("CREATE SNAPSHOT owned_snap ON TABLE snap_cancel;")
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while e.txn.prepare_commit_ts() == before {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("snapshot create must reserve a commit timestamp");
+    task.abort();
+    let _ = task.await;
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(10), e.close())
+        .await
+        .expect("close must drain the owned snapshot create")
+        .unwrap();
+    assert!(
+        e.snapshot_dir()
+            .join("owned_snap")
+            .join("owned_snap.json")
+            .exists(),
+        "the cancelled snapshot create must finish and keep its directory"
+    );
 }

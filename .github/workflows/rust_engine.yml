@@ -297,7 +297,8 @@ jobs:
             -config rust_engine/tla/TxnCommit/TxnCommit.cfg \
             -metadir .scratch/tla/TxnCommit/state -workers 4 \
             rust_engine/tla/TxnCommit/TxnCommit.tla 2>&1 | tee .scratch/tla/TxnCommit/tlc.log
-          grep -q "0 states left on queue" .scratch/tla/TxnCommit/tlc.log
+          grep -q ", 0 states left on queue\." .scratch/tla/TxnCommit/tlc.log
+          grep -q "The depth of the complete state graph search is" .scratch/tla/TxnCommit/tlc.log
       - name: CheckpointSchema
         timeout-minutes: 5
         run: |
@@ -307,7 +308,8 @@ jobs:
             -config rust_engine/tla/CheckpointSchema/CheckpointSchema.cfg \
             -metadir .scratch/tla/CheckpointSchema/state -workers 4 \
             rust_engine/tla/CheckpointSchema/CheckpointSchema.tla 2>&1 | tee .scratch/tla/CheckpointSchema/tlc.log
-          grep -q "0 states left on queue" .scratch/tla/CheckpointSchema/tlc.log
+          grep -q ", 0 states left on queue\." .scratch/tla/CheckpointSchema/tlc.log
+          grep -q "The depth of the complete state graph search is" .scratch/tla/CheckpointSchema/tlc.log
       - name: WalRecovery
         timeout-minutes: 5
         run: |
@@ -316,7 +318,8 @@ jobs:
             local log="$1"
             shift
             java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC -cp /opt/tlaplus/tla2tools.jar tlc2.TLC "$@" 2>&1 | tee "$log"
-            grep -q "0 states left on queue" "$log"
+            grep -q ", 0 states left on queue\." "$log"
+            grep -q "The depth of the complete state graph search is" "$log"
           }
           run_tlc .scratch/tla/WalRecovery/tlc-main.log \
             -cleanup -teSpecOutDir .scratch/tla/WalRecovery \
@@ -352,7 +355,8 @@ jobs:
             -config rust_engine/tla/MvccConflict/MvccConflict.cfg \
             -metadir .scratch/tla/MvccConflict/state -workers 4 \
             rust_engine/tla/MvccConflict/MvccConflict.tla 2>&1 | tee .scratch/tla/MvccConflict/tlc.log
-          grep -q "0 states left on queue" .scratch/tla/MvccConflict/tlc.log
+          grep -q ", 0 states left on queue\." .scratch/tla/MvccConflict/tlc.log
+          grep -q "The depth of the complete state graph search is" .scratch/tla/MvccConflict/tlc.log
       - name: RowAllocator
         timeout-minutes: 5
         run: |
@@ -361,7 +365,8 @@ jobs:
             local log="$1"
             shift
             java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC -cp /opt/tlaplus/tla2tools.jar tlc2.TLC "$@" 2>&1 | tee "$log"
-            grep -q "0 states left on queue" "$log"
+            grep -q ", 0 states left on queue\." "$log"
+            grep -q "The depth of the complete state graph search is" "$log"
           }
           run_tlc .scratch/tla/RowAllocator/tlc-main.log \
             -cleanup -teSpecOutDir .scratch/tla/RowAllocator \
@@ -382,7 +387,8 @@ jobs:
             -config rust_engine/tla/MemIndexLifecycle/MemIndexLifecycle.cfg \
             -metadir .scratch/tla/MemIndexLifecycle/state -workers 4 \
             rust_engine/tla/MemIndexLifecycle/MemIndexLifecycle.tla 2>&1 | tee .scratch/tla/MemIndexLifecycle/tlc.log
-          grep -q "0 states left on queue" .scratch/tla/MemIndexLifecycle/tlc.log
+          grep -q ", 0 states left on queue\." .scratch/tla/MemIndexLifecycle/tlc.log
+          grep -q "The depth of the complete state graph search is" .scratch/tla/MemIndexLifecycle/tlc.log
 
   unit:
     # The workspace's own tests on both architectures. The analyzer tests load

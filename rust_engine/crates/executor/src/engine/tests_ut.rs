@@ -25944,6 +25944,10 @@ mod tests {
                 .unwrap(),
         );
         engine.install_engine_handle();
+        // Hold the smallest commit-ts turn: CREATE DATABASE reserves its own
+        // timestamp and blocks in `turn_wait`, so the abort below lands while
+        // the transaction is admitted but not yet appended.
+        let held = engine.txn.reserve_commit_ts();
         let before = engine.txn.prepare_commit_ts();
         let worker = Arc::clone(&engine);
         let task =
@@ -25957,6 +25961,7 @@ mod tests {
         .expect("CREATE DATABASE must reserve a commit timestamp");
         task.abort();
         let _ = task.await;
+        drop(held);
         tokio::time::timeout(std::time::Duration::from_secs(10), engine.close())
             .await
             .expect("close must drain the owned DDL task")

@@ -123,9 +123,12 @@ pub(crate) struct SnapshotDir {
 
 impl SnapshotDir {
     /// Keeps a committed snapshot. On a returned error, finishes cleanup
-    /// before returning so the same name can be retried immediately.
-    pub(crate) async fn finish(self: Arc<Self>, result: Result<()>) -> Result<()> {
-        if result.is_ok() {
+    /// before returning so the same name can be retried immediately - unless
+    /// `applied` says the commit reached the WAL/catalog and only its post-
+    /// append sync failed, in which case the snapshot directory must stay so a
+    /// recovered frame still finds it.
+    pub(crate) async fn finish(self: Arc<Self>, result: Result<()>, applied: bool) -> Result<()> {
+        if result.is_ok() || applied {
             self.keep.store(true, Ordering::Relaxed);
             return result;
         }
@@ -331,6 +334,16 @@ impl Engine {
     /// metadata JSON, then logs `CREATE_TABLE_SNAPSHOT`. The reference refuses
     /// a name that already exists (`Status::SnapshotAlreadyExists`).
     pub async fn create_table_snapshot(&self, db: &str, table: &str, name: &str) -> Result<()> {
+        let db = db.to_string();
+        let table = table.to_string();
+        let name = name.to_string();
+        self.run_admitted(move |engine| {
+            Box::pin(async move { engine.create_table_snapshot_owned(&db, &table, &name).await })
+        })
+        .await
+    }
+
+    async fn create_table_snapshot_owned(&self, db: &str, table: &str, name: &str) -> Result<()> {
         let table = if table.contains('.') {
             table.to_ascii_lowercase()
         } else {
@@ -349,30 +362,44 @@ impl Engine {
         // metadata and the WAL command carry the same number.
         let snapshot_ts = self.begin_ts();
         let dir = self.prepare_snapshot_dir(name).await?;
+        let mut applied = false;
         let result = async {
             let json = self
                 .write_table_snapshot(&dir, name, db_id, &meta, snapshot_ts)
                 .await?;
             self.write_snapshot_json(&dir, name, &json).await?;
-            self.log_snapshot(WalCmd::CreateTableSnapshot {
-                db_name,
-                table_name,
-                snapshot_name: name.to_string(),
-                max_commit_ts: snapshot_ts,
-            })
-            .await?;
+            let durability = self
+                .log_snapshot_result(WalCmd::CreateTableSnapshot {
+                    db_name,
+                    table_name,
+                    snapshot_name: name.to_string(),
+                    max_commit_ts: snapshot_ts,
+                })
+                .await?;
+            applied = true;
+            durability?;
             Ok(())
         }
         .await;
-        dir.finish(result).await
+        dir.finish(result, applied).await
     }
 
     /// `CREATE SNAPSHOT <name> ON DATABASE <db>`: every table of `db`, under
     /// one `DATABASE`-scoped metadata JSON, logged as `CREATE_DB_SNAPSHOT`.
     pub async fn create_database_snapshot(&self, name: &str, db: &str) -> Result<()> {
+        let name = name.to_string();
+        let db = db.to_string();
+        self.run_admitted(move |engine| {
+            Box::pin(async move { engine.create_database_snapshot_owned(&name, &db).await })
+        })
+        .await
+    }
+
+    async fn create_database_snapshot_owned(&self, name: &str, db: &str) -> Result<()> {
         let db_id = self.database_id(db);
         let snapshot_ts = self.begin_ts();
         let dir = self.prepare_snapshot_dir(name).await?;
+        let mut applied = false;
         let result = async {
             let mut table_snapshots = Vec::new();
             for meta in self.storage.catalog.list_tables()? {
@@ -400,27 +427,39 @@ impl Engine {
                 ("version".into(), Json::Int(1)),
             ]);
             self.write_snapshot_json(&dir, name, &json).await?;
-            self.log_snapshot(WalCmd::CreateDbSnapshot {
-                db_name: db.to_string(),
-                snapshot_name: name.to_string(),
-                max_commit_ts: snapshot_ts,
-            })
-            .await?;
+            let durability = self
+                .log_snapshot_result(WalCmd::CreateDbSnapshot {
+                    db_name: db.to_string(),
+                    snapshot_name: name.to_string(),
+                    max_commit_ts: snapshot_ts,
+                })
+                .await?;
+            applied = true;
+            durability?;
             Ok(())
         }
         .await;
-        dir.finish(result).await
+        dir.finish(result, applied).await
     }
 
     /// `CREATE SNAPSHOT <name> ON SYSTEM`: every table of every database,
     /// logged as `CREATE_SYSTEM_SNAPSHOT`.
     pub async fn create_system_snapshot(&self, name: &str) -> Result<()> {
+        let name = name.to_string();
+        self.run_admitted(move |engine| {
+            Box::pin(async move { engine.create_system_snapshot_owned(&name).await })
+        })
+        .await
+    }
+
+    async fn create_system_snapshot_owned(&self, name: &str) -> Result<()> {
         let databases = self.storage.catalog.list_databases()?;
         let mut db_snapshots = Vec::new();
         let snapshot_ts = self.begin_ts();
         // The whole snapshot has to be refused before anything is written when
         // the name is taken, so the directory is created first.
         let dir = self.prepare_snapshot_dir(name).await?;
+        let mut applied = false;
         let result = async {
             for db in &databases {
                 let db_id = self.database_id(db);
@@ -458,15 +497,18 @@ impl Engine {
                 ("version".into(), Json::Int(1)),
             ]);
             self.write_snapshot_json(&dir, name, &json).await?;
-            self.log_snapshot(WalCmd::CreateSystemSnapshot {
-                snapshot_name: name.to_string(),
-                max_commit_ts: snapshot_ts,
-            })
-            .await?;
+            let durability = self
+                .log_snapshot_result(WalCmd::CreateSystemSnapshot {
+                    snapshot_name: name.to_string(),
+                    max_commit_ts: snapshot_ts,
+                })
+                .await?;
+            applied = true;
+            durability?;
             Ok(())
         }
         .await;
-        dir.finish(result).await
+        dir.finish(result, applied).await
     }
 
     /// `DROP SNAPSHOT <name>`: the reference renames the directory to
@@ -1156,11 +1198,18 @@ impl Engine {
     /// transaction writes no KV pair, so the commit takes its timestamp the
     /// way a DDL statement does (`commit_at`, not `commit`).
     async fn log_snapshot(&self, cmd: WalCmd) -> Result<()> {
-        self.run_admitted(move |engine| Box::pin(engine.log_snapshot_owned(cmd)))
+        self.log_snapshot_result(cmd).await?
+    }
+
+    /// Commits one snapshot command, returning `Err` only when the commit was
+    /// not applied; a post-append sync failure is the inner `Err`, so callers
+    /// that own files can keep them on the applied-but-uncertain result.
+    async fn log_snapshot_result(&self, cmd: WalCmd) -> Result<Result<()>> {
+        self.run_admitted(move |engine| Box::pin(engine.log_snapshot_commit(cmd)))
             .await
     }
 
-    async fn log_snapshot_owned(&self, cmd: WalCmd) -> Result<()> {
+    async fn log_snapshot_commit(&self, cmd: WalCmd) -> Result<Result<()>> {
         let turn = self.txn.reserve_commit_ts();
         let commit_ts = turn.ts();
         let mut txn = self.txn.begin();
@@ -1169,8 +1218,9 @@ impl Engine {
         // (`new_txn_impl.cpp:4377-4534`).
         txn.set_op(snapshot_op(&cmd));
         txn.set_typed_commands(vec![cmd]);
-        self.txn.commit_at(txn, commit_ts).await?;
-        Ok(())
+        let (ts, durability) = self.txn.commit_at_deferred(txn, commit_ts).await?;
+        self.txn.finish_bottom(ts);
+        Ok(durability)
     }
 
     /// The ts the reference stamps into `max_commit_ts_`: the transaction's
