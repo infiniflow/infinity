@@ -464,3 +464,141 @@ async fn a_ddl_frame_names_the_target_the_statement_created() {
         "each index frame carries its own name"
     );
 }
+
+/// An `UPDATE` that changes only a text column of a table with an
+/// `EMBEDDING(FLOAT, …)` column rewrites the whole row. The rewritten row
+/// must reach the WAL as the typed `AppendV2` beside the `DeleteV2` in the
+/// same frame, because the block mirror is only written by the next
+/// checkpoint. Sync the WAL, drop without another checkpoint and reopen: the
+/// row's updated text, untouched vector and full-text/vector queries all have
+/// to survive.
+#[tokio::test]
+async fn embedding_update_keeps_the_rewritten_row_in_wal_without_checkpoint() {
+    use crate::new_catalog_ut as h;
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, content VARCHAR, v EMBEDDING(FLOAT, 4));")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX ft ON t(content) USING FULLTEXT;")
+        .await
+        .unwrap();
+    e.execute(
+        "INSERT INTO t VALUES \
+         (1, 'alpha one', [1, 0, 0, 0]), \
+         (2, 'beta two', [0.1, -0.2, 1.234567, 0.3]), \
+         (3, 'gamma three', [-1, 0.5, 0, 0]);",
+    )
+    .await
+    .unwrap();
+    // Checkpoint the initial rows so only the UPDATE is left in the WAL tail.
+    e.flush().await.unwrap();
+
+    e.execute("UPDATE t SET content = 'omega' WHERE id = 2;")
+        .await
+        .unwrap();
+    // The kill point: WAL synced, block mirror not written since the last
+    // checkpoint (the next checkpoint would write the rewritten row).
+    e.txn.sync_wal().await.unwrap();
+
+    let entries = wal_entries(dir.path()).await;
+    let update = entries
+        .iter()
+        .find(|entry| {
+            entry
+                .cmds
+                .iter()
+                .any(|cmd| matches!(cmd, WalCmd::Delete { .. }))
+        })
+        .expect("the UPDATE has a WAL entry");
+    assert_eq!(
+        update.cmds.len(),
+        2,
+        "the UPDATE frame holds DeleteV2 + AppendV2: {:?}",
+        update
+            .cmds
+            .iter()
+            .map(|cmd| cmd.command_type())
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        matches!(&update.cmds[0], WalCmd::Delete { row_ids, .. } if row_ids.len() == 1),
+        "the frame deletes the old row"
+    );
+    let WalCmd::Append {
+        table_name,
+        row_ranges,
+        block,
+        ..
+    } = &update.cmds[1]
+    else {
+        panic!("the second command is the rewritten row's AppendV2");
+    };
+    assert_eq!(table_name, "t");
+    assert_eq!(row_ranges.iter().map(|(_, count)| *count).sum::<u64>(), 1);
+    assert_eq!(block.len(), 3, "the appended row carries every column");
+
+    // Simulate the kill: drop without another checkpoint, then reopen.
+    drop(e);
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(h::count(&e, "t").await, 3);
+    assert_eq!(
+        h::rows(&e, "SELECT id, content FROM t ORDER BY id;").await,
+        vec![
+            vec!["1".to_string(), "alpha one".to_string()],
+            vec!["2".to_string(), "omega".to_string()],
+            vec!["3".to_string(), "gamma three".to_string()],
+        ]
+    );
+    assert_eq!(
+        h::rows(&e, "SELECT v FROM t WHERE id = 2;").await,
+        vec![vec!["[0.1,-0.2,1.234567,0.3]".to_string()]]
+    );
+    assert_eq!(
+        h::rows(
+            &e,
+            "SELECT id FROM t SEARCH MATCH TEXT ('content', 'omega', 'topn=10');",
+        )
+        .await,
+        vec![vec!["2".to_string()]]
+    );
+    assert_eq!(
+        h::rows(
+            &e,
+            "SELECT id FROM t SEARCH MATCH VECTOR (v, [0.1,-0.2,1.234567,0.3], 'float', 'l2', 3) WITH (ef = 10);",
+        )
+        .await
+        .first()
+        .cloned(),
+        Some(vec!["2".to_string()])
+    );
+}
+
+/// The stored-text `Literal::Str` path added for a rewritten embedding row
+/// (an `UPDATE` turns the stored `Value::Str` back into a literal) is
+/// lossless only for `EMBEDDING(FLOAT, …)`, the type whose values are f32.
+/// Other declared element types must fail the typed encoder instead of
+/// silently rounding to f32.
+#[test]
+fn embedding_text_update_encoding_is_limited_to_declared_float() {
+    use crate::engine::state::literal_to_block_value;
+    use ::common::LogicalType;
+    use parser::Literal;
+    let text = Literal::Str("[0.1,-0.2,1.234567,0.3]".to_string());
+    let float_decl = crate::wal_bridge::data_type_of_text("EMBEDDING(FLOAT, 4)").unwrap();
+    let double_decl = crate::wal_bridge::data_type_of_text("EMBEDDING(DOUBLE, 4)").unwrap();
+    match literal_to_block_value(&text, &LogicalType::Embedding(4), &float_decl) {
+        Some(storage::data_block::BlockValue::Embedding(vector)) => {
+            assert_eq!(vector, vec![0.1f32, -0.2f32, 1.234567f32, 0.3f32])
+        }
+        other => panic!("EMBEDDING(FLOAT) stored text must encode exactly, got {other:?}"),
+    }
+    assert!(
+        literal_to_block_value(&text, &LogicalType::Embedding(4), &double_decl).is_none(),
+        "EMBEDDING(DOUBLE) must not round through f32"
+    );
+}

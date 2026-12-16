@@ -513,6 +513,7 @@ pub(crate) fn fulltext_index_call(p: &Predicate) -> Option<(String, String, Stri
 pub(crate) fn literal_to_block_value(
     lit: &Literal,
     lt: &::common::LogicalType,
+    declared: &storage::wal::ddl_def::DataType,
 ) -> Option<storage::data_block::BlockValue> {
     use ::common::LogicalType as LT;
     use storage::data_block::BlockValue;
@@ -553,6 +554,29 @@ pub(crate) fn literal_to_block_value(
                 .map(|x| x.trim().parse::<f32>().ok())
                 .collect::<Option<Vec<_>>>()?,
         ),
+        // An UPDATE rewrites a stored row: the stored text of an EMBEDDING
+        // cell comes back as `Value::Str` and therefore `Literal::Str`.
+        // Only EMBEDDING(FLOAT) is represented losslessly by
+        // `BlockValue::Embedding(Vec<f32>)`; other declared element types
+        // (DOUBLE, Float16, integers, …) return `None` rather than silently
+        // rounding to f32.
+        (LT::Embedding(_), Literal::Str(s)) => match declared.type_info {
+            storage::wal::ddl_def::TypeInfo::Embedding {
+                element_type: storage::wal::ddl_def::EmbeddingDataType::Float,
+                ..
+            } => {
+                let mut values = Vec::new();
+                for token in s.split(['[', ']', ',']) {
+                    let token = token.trim();
+                    if token.is_empty() {
+                        continue;
+                    }
+                    values.push(token.parse::<f32>().ok()?);
+                }
+                BlockValue::Embedding(values)
+            }
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -608,7 +632,10 @@ pub(crate) fn typed_append_block(
         for row in rows {
             for (slot, &i) in port_indexes.iter().enumerate() {
                 block
-                    .append_value(slot, literal_to_block_value(&row[i], &logical_types[slot])?)
+                    .append_value(
+                        slot,
+                        literal_to_block_value(&row[i], &logical_types[slot], &port_types[slot])?,
+                    )
                     .ok()?;
             }
         }
