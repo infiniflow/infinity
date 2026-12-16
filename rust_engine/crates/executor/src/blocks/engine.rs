@@ -973,6 +973,8 @@ impl Engine {
                 .schema_at(&table, bound_ts)?
                 .unwrap_or_else(|| meta.clone())
         };
+        let repair_live_columns =
+            meta.ids != encode_meta.ids && meta.ids.iter().any(|id| !encode_meta.ids.contains(id));
         let types: Vec<i32> = encode_meta
             .types
             .iter()
@@ -1581,6 +1583,13 @@ impl Engine {
                     path: root.join(&block_dir),
                     source: e,
                 })?;
+                // The sweep used the bound schema. An ADD that finished before
+                // we took the gate may have lost its files, or this may be its
+                // first block. Rebuild those defaults from the live schema and
+                // the newly written version before releasing buffered rows.
+                if repair_live_columns {
+                    self.fill_missing_columns(&table, &meta, id, chunk.len())?;
+                }
                 // The files are the newest copy now: publish that to the mapping
                 // cache. Dropping the mapping is not enough - a reader that
                 // opened the directory while this write was in flight would
@@ -4093,7 +4102,6 @@ impl Engine {
         meta: &catalog::TableMeta,
         id: BlockId,
     ) -> Result<()> {
-        let root = self.blocks_root();
         let Some(version) = self.read_block_version(id) else {
             return Ok(());
         };
@@ -4102,6 +4110,17 @@ impl Engine {
             .last()
             .map(|c| c.cumulative_row_count as usize)
             .unwrap_or(0);
+        self.fill_missing_columns(table, meta, id, rows)
+    }
+
+    fn fill_missing_columns(
+        &self,
+        table: &str,
+        meta: &catalog::TableMeta,
+        id: BlockId,
+        rows: usize,
+    ) -> Result<()> {
+        let root = self.blocks_root();
         if rows == 0 {
             return Ok(());
         }
@@ -4139,7 +4158,7 @@ impl Engine {
                     .ok_or_else(|| Error::Invalid(format!("no .col layout for column type '{t}'")))
             })
             .collect::<Result<_>>()?;
-        let defaults = self.table_defaults(table)?;
+        let defaults = &meta.defaults;
         let columns = self.encode_block_columns(
             &missing
                 .iter()
@@ -4161,13 +4180,23 @@ impl Engine {
             None,
         )?;
         self.drop_block_maps(meta.id);
-        for column in &columns {
-            storage::definition::format::write_block_column(&root, id, column).map_err(|e| {
-                Error::Io {
+        for (column, &i) in columns.iter().zip(&missing) {
+            let dir = storage::definition::format::write_block_column(&root, id, column).map_err(
+                |e| Error::Io {
                     path: root.clone(),
                     source: e,
+                },
+            )?;
+            // The reference opens the outline even when the default fits inline.
+            if is_var_buffer_type(types[i]) && column.outline.is_empty() {
+                let path = dir.join(storage::definition::format::column_outline_file(
+                    column.column_id,
+                ));
+                if !path.exists() {
+                    storage::definition::format::write_synced(&path, b"")
+                        .map_err(|e| Error::io(&path, e))?;
                 }
-            })?;
+            }
         }
         Ok(())
     }
@@ -4387,12 +4416,10 @@ impl Engine {
     /// (`new_txn_data_impl.cpp:1403`); the reference never deletes the marker,
     /// only the file, and neither does this. The marker carries the column def
     /// the block had, so the id of the file to remove is in its key.
-    pub(crate) fn reclaim_dropped_block_columns(&self) -> Result<usize> {
-        let store = self.storage.catalog.store();
+    pub(crate) fn remove_dropped_columns(&self, page: Vec<(Vec<u8>, Vec<u8>)>) {
         let root = self.blocks_root();
-        let mut removed = 0usize;
         let mut touched: Vec<u64> = Vec::new();
-        for (k, _) in store.scan_prefix(b"drop|blk_col|")? {
+        for (k, _) in page {
             let key = String::from_utf8_lossy(&k).to_string();
             let Some(rest) = key.strip_prefix("drop|blk_col|") else {
                 continue;
@@ -4424,7 +4451,6 @@ impl Engine {
             ] {
                 if dir.join(&name).exists() {
                     let _ = storage::chunk_store::remove_file(dir.join(&name));
-                    removed += 1;
                 }
             }
             if let Ok(table_id) = table.parse::<u64>() {
@@ -4436,7 +4462,6 @@ impl Engine {
         for table_id in touched {
             self.drop_block_maps(table_id);
         }
-        Ok(removed)
     }
 
     /// Whether `seq` names a row a delete may hide: a live slot of a visible
@@ -7787,6 +7812,11 @@ impl Engine {
     /// appends and updates on its table. A failed pass is rolled back; a lost
     /// conflict is logged and left alone, which is what the processor does.
     pub async fn optimize_index_chunks(&self) -> Result<()> {
+        self.run_admitted(|engine| Box::pin(engine.optimize_index_chunks_owned()))
+            .await
+    }
+
+    async fn optimize_index_chunks_owned(&self) -> Result<()> {
         let turn = self.txn.reserve_commit_ts();
         let ts = turn.ts();
         let mut txn = self.txn.begin();

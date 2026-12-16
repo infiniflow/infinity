@@ -9672,6 +9672,33 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn a_failed_rebuild_disables_incomplete_secondary_lookups() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.scratch/secondary-rebuild");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, v INT); INSERT INTO t VALUES (1, 43); CREATE INDEX t_v ON t(v)").await.unwrap();
+        let id = e.secondary_index_ids_on_column("default_db.t", "v")[0];
+        let path = e.index_segment_dir("default_db.t", id, 0);
+        // Keep the old chunk readable but prevent publication of its replacement.
+        tokio::fs::create_dir_all(path.join("chunk_1.idx"))
+            .await
+            .unwrap();
+        assert!(e
+            .build_secondary_index("default_db.t".into(), "v".into(), id)
+            .await
+            .is_err());
+        assert!(e.index_lookup("t", "v", &Literal::Int(43)).is_none());
+        assert_eq!(
+            rows(&e, "SELECT id FROM t WHERE v = 43").await,
+            vec![vec!["1"]]
+        );
+    }
+
     /// Two `CREATE INDEX … USING FULLTEXT` on one column are two indexes.
     ///
     /// Each record owns its tail, its chunk list and its `idx_{id}/` directory
@@ -25774,6 +25801,320 @@ mod tests {
             .len(),
             4,
             "the rows answer after the reopen"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_insert_after_admission_still_commits_rows_and_restarts() {
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/c4-cancel");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("insert-cancel-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let engine = Arc::new(
+            Engine::open_async(directory.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.install_engine_handle();
+        engine
+            .execute("CREATE TABLE t (id INT, v VARCHAR)")
+            .await
+            .unwrap();
+        let before = engine.txn.prepare_commit_ts();
+        // Hold the table's bottom gate so the owned task blocks after its
+        // commit and before publishing the rows.
+        let gate = engine.bottom_gate("t");
+        let held = gate.lock().await;
+        let worker = Arc::clone(&engine);
+        let task = tokio::spawn(async move {
+            worker
+                .insert_literals(
+                    "default_db.t",
+                    None,
+                    vec![vec![Literal::Int(1), Literal::Str("x".into())]],
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while engine.txn.prepare_commit_ts() == before {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("insert must reserve a commit timestamp");
+        let ts = engine.txn.prepare_commit_ts();
+        task.abort();
+        let _ = task.await;
+        assert!(
+            engine.txn.current_ts() < ts,
+            "the cancelled statement must not publish before its bottom work"
+        );
+        {
+            // Poll shutdown while the admitted insert still holds its permit.
+            // A second front end must be rejected even before the drain ends.
+            let shutdown = engine.shutdown();
+            tokio::pin!(shutdown);
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => panic!("shutdown skipped the cancelled insert"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(matches!(
+                engine.execute("CREATE DATABASE late_write").await,
+                Err(Error::Cancelled)
+            ));
+            assert!(matches!(
+                engine.drop_table_direct("default_db.t", false).await,
+                Err(Error::Cancelled)
+            ));
+            assert!(engine.tables.lock().unwrap().contains_key("default_db.t"));
+            drop(held);
+            tokio::time::timeout(std::time::Duration::from_secs(10), shutdown)
+                .await
+                .expect("shutdown must drain the insert and finish maintenance");
+        }
+        assert!(matches!(
+            engine.execute("INSERT INTO t VALUES (2, 'late')").await,
+            Err(Error::Cancelled)
+        ));
+        let got = rows(&engine, "SELECT id, v FROM t").await;
+        assert_eq!(got, vec![vec!["1".to_string(), "x".to_string()]]);
+        drop(engine);
+        let reopened = Engine::open_async(directory.path(), Default::default())
+            .await
+            .unwrap();
+        let got = rows(&reopened, "SELECT id, v FROM t").await;
+        assert_eq!(got, vec![vec!["1".to_string(), "x".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn parquet_row_groups_share_one_partial_storage_block() {
+        use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+        use parquet::arrow::ArrowWriter;
+
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/parquet-copy");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let path = dir.path().join("groups.parquet");
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..10_000));
+        let batch = RecordBatch::try_from_iter([("id", values)]).unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+        for _ in 0..2 {
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        tokio::fs::write(&path, bytes).await.unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine.execute("CREATE TABLE t (id INT)").await.unwrap();
+        engine
+            .execute(&format!(
+                "COPY t FROM '{}' WITH (FORMAT PARQUET)",
+                path.display()
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&engine, "SELECT count(*) FROM t").await,
+            vec![vec!["20000"]]
+        );
+        assert_eq!(
+            rows(&engine, "SELECT count(*) FROM t WHERE id = 9999").await,
+            vec![vec!["2"]]
+        );
+    }
+
+    #[tokio::test]
+    async fn a_bounded_rewrite_keeps_the_live_add_column_default() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.scratch/checkpoint-add");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE t (id INT); INSERT INTO t VALUES (1)")
+            .await
+            .unwrap();
+        let bound = engine.txn.current_ts();
+        engine
+            .execute("ALTER TABLE t ADD COLUMN (c2 INT DEFAULT 7, c3 VARCHAR DEFAULT 'abc')")
+            .await
+            .unwrap();
+        engine
+            .write_blocks_bounded_async("default_db.t", bound)
+            .await
+            .unwrap();
+        // Inspect the writer's files before any query or later mirror can repair them.
+        use storage::definition::format::{block_dir, column_outline_file, read_block, BlockId};
+        let meta = engine
+            .storage
+            .catalog
+            .get_table_by_name("default_db.t")
+            .unwrap()
+            .unwrap();
+        let id = BlockId {
+            db_id: engine.database_id_of("default_db.t"),
+            table_id: meta.id,
+            segment_id: 0,
+            block_id: 0,
+        };
+        let root = engine.blocks_root();
+        let (_, columns) = read_block(&root, id).unwrap();
+        let c2 = columns
+            .iter()
+            .find(|col| col.column_id == meta.ids[1])
+            .unwrap();
+        assert_eq!(&c2.body[..4], &7i32.to_le_bytes());
+        let outline = root
+            .join(block_dir(id.db_id, id.table_id, 0, 0))
+            .join(column_outline_file(meta.ids[2]));
+        assert_eq!(tokio::fs::metadata(outline).await.unwrap().len(), 0);
+        let got = rows(&engine, "SELECT id, c2, c3 FROM t").await;
+        assert_eq!(got, vec![vec!["1", "7", "abc"]]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_add_column_task_still_finishes_its_files_and_restarts() {
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/c4-cancel");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("ddl-cancel-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let engine = Arc::new(
+            Engine::open_async(directory.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.install_engine_handle();
+        engine.execute("CREATE TABLE t (id INT)").await.unwrap();
+        engine
+            .execute("INSERT INTO t VALUES (1); FLUSH DATA")
+            .await
+            .unwrap();
+        let before = engine.txn.prepare_commit_ts();
+        let gate = engine.bottom_gate("t");
+        let held = gate.lock().await;
+        let worker = Arc::clone(&engine);
+        let task = tokio::spawn(async move {
+            worker
+                .execute("ALTER TABLE t ADD COLUMN c2 INT DEFAULT 7")
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while engine.txn.prepare_commit_ts() == before {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("ALTER must reserve a commit timestamp");
+        task.abort();
+        let _ = task.await;
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(10), engine.close())
+            .await
+            .expect("close must drain the owned ALTER task")
+            .unwrap();
+        let got = rows(&engine, "SELECT id, c2 FROM t").await;
+        assert_eq!(got, vec![vec!["1".to_string(), "7".to_string()]]);
+        drop(engine);
+        let reopened = Engine::open_async(directory.path(), Default::default())
+            .await
+            .unwrap();
+        let got = rows(&reopened, "SELECT id, c2 FROM t").await;
+        assert_eq!(got, vec![vec!["1".to_string(), "7".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn shared_engine_allocator_serves_two_nonempty_copies() {
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/c4-copy");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("copy-alloc-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let engine = Arc::new(
+            Engine::open_async(directory.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.install_engine_handle();
+        engine
+            .execute("CREATE TABLE copy_alloc (id INT)")
+            .await
+            .unwrap();
+        for (part, value) in [(1, "1\n"), (2, "2\n")] {
+            let path = directory.path().join(format!("copy_{part}.csv"));
+            std::fs::write(&path, value).unwrap();
+            engine
+                .execute(&format!(
+                    "COPY copy_alloc FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+                    path.display()
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("COPY {part} failed: {error}"));
+        }
+        let got = rows(&engine, "SELECT id FROM copy_alloc ORDER BY id;").await;
+        assert_eq!(got, vec![vec!["1".to_string()], vec!["2".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_create_database_task_still_commits_after_drain() {
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/c4-ddl");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("ddl-create-db-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let engine = Arc::new(
+            Engine::open_async(directory.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.install_engine_handle();
+        // Hold the smallest commit-ts turn: CREATE DATABASE reserves its own
+        // timestamp and blocks in `turn_wait`, so the abort below lands while
+        // the transaction is admitted but not yet appended.
+        let held = engine.txn.reserve_commit_ts();
+        let before = engine.txn.prepare_commit_ts();
+        let worker = Arc::clone(&engine);
+        let task =
+            tokio::spawn(async move { worker.execute("CREATE DATABASE ddl_cancel_db").await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while engine.txn.prepare_commit_ts() == before {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("CREATE DATABASE must reserve a commit timestamp");
+        task.abort();
+        let _ = task.await;
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(10), engine.close())
+            .await
+            .expect("close must drain the owned DDL task")
+            .unwrap();
+        drop(engine);
+        let reopened = Engine::open_async(directory.path(), Default::default())
+            .await
+            .unwrap();
+        let got = rows(&reopened, "SHOW DATABASES;").await;
+        assert!(
+            got.iter()
+                .any(|row| row.iter().any(|v| v == "ddl_cancel_db")),
+            "cancelled CREATE DATABASE was not committed: {got:?}"
         );
     }
 }

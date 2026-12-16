@@ -24,7 +24,7 @@
 //! `PersistResultHandler` is the hook the reference uses to upload finalized
 //! objects and to delete dropped ones.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -213,7 +213,7 @@ impl ObjStat {
 
 struct Inner {
     /// Local path (relative to the data dir) -> object address.
-    files: HashMap<String, ObjAddr>,
+    files: BTreeMap<String, ObjAddr>,
     objects: HashMap<String, ObjStat>,
     current_object_key: String,
     current_object_size: usize,
@@ -250,7 +250,7 @@ impl PersistenceManager {
             local_data_dir,
             object_size_limit,
             inner: Mutex::new(Inner {
-                files: HashMap::new(),
+                files: BTreeMap::new(),
                 objects: HashMap::new(),
                 current_object_key: unique_key(),
                 current_object_size: 0,
@@ -522,15 +522,19 @@ impl PersistenceManager {
 
     /// Every key that starts with `prefix` (a directory's worth of files).
     pub fn keys_under(&self, prefix: &str) -> Vec<String> {
+        self.keys_under_limit(prefix, usize::MAX)
+    }
+
+    /// Seek directly to a directory and release the manager lock before I/O.
+    pub(crate) fn keys_under_limit(&self, prefix: &str, limit: usize) -> Vec<String> {
         let inner = self.inner.lock().unwrap();
-        let mut keys: Vec<String> = inner
+        inner
             .files
-            .keys()
-            .filter(|key| key.starts_with(prefix))
-            .cloned()
-            .collect();
-        keys.sort();
-        keys
+            .range(prefix.to_owned()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .take(limit)
+            .map(|(key, _)| key.clone())
+            .collect()
     }
 
     /// [`Self::cleanup`] for a key the caller already knows.

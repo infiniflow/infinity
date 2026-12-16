@@ -133,8 +133,8 @@ fn boot(
     // Unsealed memory (append buffers plus index tails) is reclaimed on two
     // occasions, neither of which needs configuring: under memory pressure, and
     // after a periodic checkpoint. This host runs **no trigger loop**, so it has
-    // neither during its lifetime - instead the shutdown below dumps before it
-    // stops (see `engine.set_flush_dumps_mem_index(true)` there). That is what
+    // neither during its lifetime. Engine::shutdown drains admitted writes
+    // and seals the remaining tails before the host stops. That is what
     // keeps a multi-vector table from rebuilding its index from the rows on the
     // next open: without a chunk there is nothing to map, and the previous
     // version of this host kept ~3 GiB of vectors resident for a 62 k-unit table
@@ -161,32 +161,7 @@ fn boot(
                     _ = bound.serve() => {}
                     _ = stop_rx => {}
                 }
-                if engine.has_work_since_checkpoint().await {
-                    // Seal the tails the checkpoint leaves in memory, now that
-                    // they are bounded: this host sets a memory quota, so what
-                    // is left is at most one watermark (~64 MiB of vectors,
-                    // seconds to dump) instead of the whole table. Without the
-                    // seal the rows written since the last quota dump have no
-                    // chunk, and the next query rebuilds the multi-vector index
-                    // from the rows rather than mapping the chunks.
-                    engine.set_flush_dumps_mem_index(true);
-                    if let Err(e) = engine.flush().await {
-                        common::log_error!("embedded engine: final checkpoint failed: {e}");
-                    }
-                }
-                // The secondary tails, always: a dump is a key-to-rows map
-                // (no row is read to write it) and sealing it is what lets
-                // the next open skip a scan of the whole table.
-                engine.dump_secondary_indexes().await;
-                // `WalManager::Cleanup` is the only path that removes a
-                // sealed segment, and it is the background trigger that
-                // normally runs it. This host has none, so the stop does
-                // it: without that step the log keeps every segment it
-                // ever wrote, which is the disk half of the same
-                // problem the replay half had.
-                if let Err(e) = engine.cleanup().await {
-                    common::log_error!("embedded engine: final cleanup failed: {e}");
-                }
+                engine.shutdown().await;
             });
             // The select drops `serve` mid-listen; the unix socket file is
             // ours either way (the normal path removes it too).

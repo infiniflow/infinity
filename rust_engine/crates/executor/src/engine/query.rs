@@ -459,24 +459,32 @@ impl Engine {
             return Err(Error::Invalid(format!("table '{name}' does not exist")));
         }
         let drop_cmd = self.drop_table_command(name)?;
-        let existed = self
-            .ddl_commit_typed(
+        let dropped_name = name.to_owned();
+        let dropped = self
+            .ddl_commit_typed_then(
                 TxnOp::DropTable {
                     db: split_table_name(name).0,
                     table: name.to_string(),
                 },
-                || self.drop_table_all(name),
-                |_batch| drop_cmd.clone(),
+                || {
+                    let Some(meta) = self.storage.catalog.get_table_by_name(name)? else {
+                        return Ok(None);
+                    };
+                    self.storage.catalog.drop_table_meta(name, Some(&meta))?;
+                    Ok(Some(meta.id))
+                },
+                move |_batch| drop_cmd,
+                move |engine, dropped| {
+                    if let Some(id) = dropped {
+                        engine.drop_index_storage(&dropped_name, DropScope::Table);
+                        engine.forget_dropped_table(&dropped_name, *id);
+                    }
+                },
             )
             .await?;
-        if existed {
-            // `DROP TABLE` clears every kind's registry; each drop owns its own
-            // map (see `drop_index_storage` for the per-record form).
-            self.drop_index_storage(name, DropScope::Table);
-        }
         Ok(QueryResult::DroppedTable {
             name: name.to_string(),
-            existed,
+            existed: dropped.is_some(),
         })
     }
 
@@ -1368,10 +1376,13 @@ impl Engine {
                 name,
                 if_not_exists,
             } => {
+                let db_name = name.clone();
                 self.ddl_commit_typed(
                     TxnOp::CreateDatabase { db: name.clone() },
                     || self.storage.catalog.create_database(name, *if_not_exists),
-                    |batch| crate::wal_bridge::create_database_command_from_batch(batch, name),
+                    move |batch| {
+                        crate::wal_bridge::create_database_command_from_batch(batch, &db_name)
+                    },
                 )
                 .await?;
                 Ok(QueryResult::CreatedDatabase { name: name.clone() })
@@ -1480,15 +1491,18 @@ impl Engine {
                     }
                     first
                 };
-                let dropped = self
-                    .ddl_commit_typed_then(
+                let dropped = {
+                    let cmd_table = table.clone();
+                    let cmd_name = name.clone();
+                    let drop_table = table.clone();
+                    self.ddl_commit_typed_then(
                         TxnOp::DropIndex {
                             table: table.clone(),
                             index: name.clone(),
                         },
                         || self.storage.catalog.drop_index(&table, name),
-                        |batch| Self::drop_index_command(&table, name, batch),
-                        |dropped| {
+                        move |batch| Self::drop_index_command(&cmd_table, &cmd_name, batch),
+                        move |engine: &Engine, dropped| {
                             if let Some(id) = dropped.and_then(|d| d.index_id) {
                                 // Clear only the record actually marked under
                                 // the table DDL lock: an index id is unique
@@ -1496,11 +1510,12 @@ impl Engine {
                                 // commit rather than the pre-lock lookup avoids
                                 // clearing a superseded id after a concurrent
                                 // DROP + CREATE of the same name.
-                                self.drop_index_storage(&table, DropScope::Record(id));
+                                engine.drop_index_storage(&drop_table, DropScope::Record(id));
                             }
                         },
                     )
-                    .await?;
+                    .await?
+                };
                 Ok(QueryResult::DroppedIndex {
                     name: name.clone(),
                     existed: dropped.is_some(),
@@ -1792,6 +1807,7 @@ impl Engine {
             &types,
             name.rsplit('.').next().unwrap_or(name),
         )?;
+        let cmd_name = name.to_string();
         let t = self
             .ddl_commit_typed_opts(
                 TxnOp::CreateTable {
@@ -1812,8 +1828,8 @@ impl Engine {
                 // The reference puts the flag into the WAL command itself
                 // (`TableDef::WriteAdv` -> `ColumnDef::WriteAdv`), not into
                 // the catalog, whose `ColumnDef::ToJson` omits it.
-                |batch| {
-                    let (db, bare) = split_table_name(name);
+                move |batch| {
+                    let (db, bare) = split_table_name(&cmd_name);
                     let cmd =
                         crate::wal_bridge::create_table_command_from_batch(batch, &db, &bare)?;
                     match cmd {
@@ -1920,7 +1936,7 @@ impl Engine {
                 }
                 Ok(())
             },
-            |_| rename_cmd,
+            move |_| rename_cmd,
         )
         .await?;
         if let Some(meta) = self.storage.catalog.get_table_by_name(new_name)? {
@@ -1975,7 +1991,10 @@ impl Engine {
             .into_iter()
             .map(|b| (b.segment_id, b.block_id))
             .collect();
+        let effect_table = table.to_string();
+        let effect_column = column.to_string();
         self.ddl_commit_with_effects(
+            None,
             TxnOp::DropColumn {
                 table: table.to_string(),
                 columns: vec![column.to_string()],
@@ -1993,45 +2012,46 @@ impl Engine {
                 }
                 Ok(((), drop_id))
             },
-            |id, commit_ts| async move {
-                // A buffered row has no block file to leave alone. The
-                // column is **retired by id**, not removed: its cells
-                // stay until a checkpoint bounded at or after this
-                // commit has written them, because a bound before the
-                // DROP still has to write that column and the buffer is
-                // the only copy of its unreached rows.
-                //
-                // The retirement is stamped with the DROP's own commit
-                // ts, which is finite: `u64::MAX` was a value no
-                // checkpoint bound ever reaches, so the cells stayed for
-                // the life of the process and every later insert kept
-                // writing a default for them.
-                if let Some(id) = id {
-                    self.patch_buffered_drop_column(table, id, commit_ts);
-                }
-                Ok(())
+            move |engine: &Engine, id, commit_ts| {
+                let table = effect_table;
+                let column = effect_column;
+                Box::pin(async move {
+                    // A buffered row has no block file to leave alone. The
+                    // column is **retired by id**, not removed: its cells
+                    // stay until a checkpoint bounded at or after this
+                    // commit has written them, because a bound before the
+                    // DROP still has to write that column and the buffer is
+                    // the only copy of its unreached rows.
+                    //
+                    // The retirement is stamped with the DROP's own commit
+                    // ts, which is finite: `u64::MAX` was a value no
+                    // checkpoint bound ever reaches, so the cells stayed for
+                    // the life of the process and every later insert kept
+                    // writing a default for them.
+                    if let Some(id) = id {
+                        engine.patch_buffered_drop_column(&table, id, commit_ts);
+                    }
+                    // Registry cleanup and index rebuilds are part of the
+                    // DROP's bottom work and stay inside the owned task until
+                    // publication.
+                    engine.drop_index_storage(&table, DropScope::Column(&column));
+                    let remaining: Vec<(String, u64)> = engine
+                        .storage
+                        .catalog
+                        .indexes_of_table(&table)?
+                        .into_iter()
+                        .filter(|i| is_secondary_kind(&i.index_type))
+                        .map(|i| (i.column, i.id))
+                        .collect();
+                    for (col, id) in remaining {
+                        engine.build_secondary_index(table.clone(), col, id).await?;
+                    }
+                    Ok(())
+                })
             },
-            |_| dc_cmd,
+            move |_engine: &Engine, _batch| dc_cmd,
         )
         .await?;
-        // The dropped column's own index records went with the column;
-        // its registry entries are keyed by id, so each kind's drop
-        // resolves them against what the catalog recorded *before* the
-        // drop (it scopes itself to its own kind's records).
-        self.drop_index_storage(table, DropScope::Column(column));
-        // remaining indexes now hold stale row ids: rebuild them, one
-        // catalog record at a time (a column may carry several).
-        let remaining: Vec<(String, u64)> = self
-            .storage
-            .catalog
-            .indexes_of_table(table)?
-            .into_iter()
-            .filter(|i| is_secondary_kind(&i.index_type))
-            .map(|i| (i.column, i.id))
-            .collect();
-        for (col, id) in remaining {
-            self.build_index_of(table, &col, id)?;
-        }
         Ok(QueryResult::CreatedTable {
             id: 0,
             name: table.clone(),
@@ -2089,7 +2109,10 @@ impl Engine {
                 _ => Value::Null,
             })
             .collect();
+        let effect_table = table.to_string();
+        let typed_table = table.to_string();
         self.ddl_commit_with_effects(
+            None,
             TxnOp::AddColumn {
                 table: table.to_string(),
             },
@@ -2105,34 +2128,39 @@ impl Engine {
                 )?;
                 Ok(((), ac_blocks))
             },
-            |blocks, _commit_ts| async move {
-                // Rows still in the append buffer have no block file
-                // yet (`AddColumnsData` walks the segments and would
-                // skip them): the reference's block *buffer* gains the
-                // column, so they get the default cell here.
-                //
-                // Keyed by the ids the DDL just handed out (the table's
-                // live id list from `base_index` on), so this is one new
-                // vector per column instead of a positional rewrite of
-                // every buffered row.
-                let added_ids: Vec<u64> = self
-                    .storage
-                    .catalog
-                    .get_table_by_name(table)?
-                    .map(|m| m.ids.iter().copied().skip(base_index as usize).collect())
-                    .unwrap_or_default();
-                self.patch_buffered_add_columns(table, &added_ids, &added);
-                // And the blocks that already exist get one file for
-                // each new column, before the commit is visible.
-                // `add_column_files_async` awaits the table's bottom
-                // gate instead of bridging it with `block_on` on the
-                // worker that is running this statement.
-                self.add_column_files_async(table, base_index as usize, &blocks)
-                    .await
+            move |engine: &Engine, blocks, _commit_ts| {
+                let table = effect_table;
+                let added = added;
+                Box::pin(async move {
+                    // Rows still in the append buffer have no block file
+                    // yet (`AddColumnsData` walks the segments and would
+                    // skip them): the reference's block *buffer* gains the
+                    // column, so they get the default cell here.
+                    //
+                    // Keyed by the ids the DDL just handed out (the table's
+                    // live id list from `base_index` on), so this is one new
+                    // vector per column instead of a positional rewrite of
+                    // every buffered row.
+                    let added_ids: Vec<u64> = engine
+                        .storage
+                        .catalog
+                        .get_table_by_name(&table)?
+                        .map(|m| m.ids.iter().copied().skip(base_index as usize).collect())
+                        .unwrap_or_default();
+                    engine.patch_buffered_add_columns(&table, &added_ids, &added);
+                    // And the blocks that already exist get one file for
+                    // each new column, before the commit is visible.
+                    // `add_column_files_async` awaits the table's bottom
+                    // gate instead of bridging it with `block_on` on the
+                    // worker that is running this statement.
+                    engine
+                        .add_column_files_async(&table, base_index as usize, &blocks)
+                        .await
+                })
             },
-            move |b| match &ac_ident {
+            move |_engine: &Engine, b| match &ac_ident {
                 Some((db_id, table_id, table_key)) => {
-                    let (db, _) = split_table_name(table);
+                    let (db, _) = split_table_name(&typed_table);
                     crate::wal_bridge::add_columns_command_from_batch(
                         b, &db, db_id, table_id, &bare, table_key, base_index, &ac_names,
                     )
@@ -2179,7 +2207,6 @@ impl Engine {
         // returned would run with no lock, so a `db2` and `db2.t`
         // re-created in that window (plus a write that registered the
         // new table) could have their entry removed by this statement.
-        let self_tables = &self.tables;
         let keys: Vec<String> = held.iter().map(|t| self.table_key(t)).collect();
         self.ddl_commit_typed_then(
             TxnOp::DropDatabase { db: name.clone() },
@@ -2187,12 +2214,12 @@ impl Engine {
             // `Cleanup` (`NewCatalog::CleanDB`), so the catalog write
             // is all this branch has to make.
             || self.storage.catalog.drop_database(name, *if_exists),
-            |_batch| drop_db_cmd,
-            move |dropped: &bool| {
+            move |_batch| drop_db_cmd,
+            move |engine: &Engine, dropped: &bool| {
                 if !*dropped {
                     return;
                 }
-                let mut tables = self_tables.lock().unwrap();
+                let mut tables = engine.tables.lock().unwrap();
                 for key in &keys {
                     tables.remove(key);
                 }
@@ -2718,274 +2745,312 @@ impl Engine {
                 index_opts[pos].1 = config.to_string();
             }
         }
-        let created_meta = self
-            .ddl_commit_typed_opts(
-                TxnOp::CreateIndex {
-                    table: table.clone(),
-                    index: name.clone(),
-                    columns: vec![column.clone()],
-                },
-                || {
-                    self.storage.catalog.create_index_typed(
-                        name,
-                        table,
-                        column,
-                        effective_type,
-                        &index_opts,
-                    )
-                },
-                |batch| {
-                    let (db, _) = split_table_name(table);
-                    crate::wal_bridge::create_index_command_from_batch(
-                        batch,
-                        &db,
-                        &table_name,
-                        &table_key,
-                        name,
-                    )
-                },
-                false,
-            )
-            .await?;
-        // The index's catalog id, which is its identity in every
-        // in-memory registry (the reference keys `MemIndex` by
-        // `(index_id, segment)`); a column may carry several indexes.
-        let created_index_id = Some(created_meta.id);
-        // The next query reads the new record's analyzer back from the
-        // catalog, as a restart reads it: a record declared without one
-        // names `standard` there.
-        self.reload_analyzers(table);
-        // A functional index is materialised from its base column; the
-        // expression itself is not a column of the table.
-        let has_rows = self
-            .storage
-            .catalog
-            .with_cached_table(table, |meta| {
-                let target = match &functional {
-                    Some((_, base)) => base.as_str(),
-                    None => column.as_str(),
-                };
-                meta.columns.iter().any(|c| c == target)
-            })?
-            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
-        if let (Some((func, base)), true) = (&functional, has_rows) {
-            self.register_functional_index(
-                table,
-                column,
-                base,
-                func,
-                returns.as_deref().unwrap_or_default(),
-            );
-        }
-        if is_secondary_kind(effective_type) && has_rows {
-            // The build measures the row id its scan stops at and
-            // registers the tail the write hook feeds. A writer's
-            // commit runs its hook and its block append inside this
-            // gate, so a row that reached neither the scan nor the
-            // hook exists only if it was allocated before the
-            // measurement, appended after the scan and hooked while
-            // no index was registered yet - the gate excludes exactly
-            // that window (`create_index_covers_rows_committed_while
-            // _it_builds`). The compaction path already builds under
-            // the gate it holds (`populate_secondary_indexes`).
-            let gate = self.batch_gate(table);
-            let _held = gate.lock().await;
-            // Only the record this statement created: a column may
-            // already carry another secondary index, and rebuilding that
-            // one would scan the rows again, append a second chunk set
-            // and leave its rows covered twice.
-            let table = table.to_owned();
-            let column = column.to_owned();
-            self.flush_leaf(move |engine| match created_index_id {
-                Some(id) => engine.build_index_of(&table, &column, id),
-                None => engine.build_index(&table, &column),
-            })
-            .await?;
-        }
-        // C++ `IndexBuilder`: a full-text or HNSW index is materialised
-        // by `CREATE INDEX`, not by the first query. Building lazily
-        // moved the cost into the first query and produced an index that
-        // did not exist on disk until somebody searched.
-        if has_rows && index_type.eq_ignore_ascii_case("FULLTEXT") {
-            // Built with the analyzer of the record just created, taken
-            // from the record rather than from the table's analyzer
-            // maps: a fill of those can fail or overlap another DDL,
-            // and the index would then hold another analyzer's
-            // postings. The name as the catalog stores it, so a
-            // restart builds the index the same way: trimmed of spaces
-            // and quotes, and `standard` for a record declared without.
-            let analyzer = created_meta
-                .options
-                .iter()
-                .find(|(key, _)| key.eq_ignore_ascii_case("ANALYZER"))
-                .map_or("standard", |(_, value)| {
-                    value.trim().trim_matches(|c| c == '\'' || c == '"')
-                });
-            if let Some(index_id) = created_index_id {
-                self.text_index_for_id(
-                    table,
-                    index_id,
-                    column,
-                    TextTokenizer::from_analyzer_name(analyzer),
-                )
-                .await?;
-            }
-        }
-        if index_type.eq_ignore_ascii_case("HNSW") {
-            // Clear the "already looked for an HNSW index" probe before
-            // building. It is a one-shot flag (`hnsw_probed`): a table
-            // that saw an insert before it had any HNSW index kept it
-            // set with an empty `hnsw_mem`, and every later insert then
-            // took the `!hnsw_mem.is_empty()` branch and skipped the
-            // tail - the new index silently missed every row written
-            // after it was created. Resetting it also makes
-            // `hnsw_mem_segments` materialise the segment here.
-            {
-                let key = self.table_key(table);
-                let mut tables = self.tables.lock().unwrap();
-                let entry = tables.entry(key).or_default();
-                entry.hnsw_topup = true;
-                if let Some(index_id) = created_index_id {
-                    entry.hnsw_mem.retain(|(id, _), _| *id != index_id);
-                }
-            }
-            if has_rows {
-                // Build **this** record's graph, not every HNSW graph
-                // on the column (the reference keeps one `MemIndex`
-                // per index id).
-                match created_index_id {
-                    Some(id) => self.build_hnsw_index_of(table, column, Some(id)).await?,
-                    None => self.build_hnsw_index(table, column).await?,
-                }
-            }
-        }
-        // spann is materialised by `CREATE INDEX` (`docs/SPANN_DESIGN.md`
-        // D3/D4), but **not** by building a tree here: a chunk holds one
-        // segment's tree, so the publish below is the only build (§6.4).
-        // The rows are already in the column's blocks; publishing walks
-        // each segment's blocks once, quantizes as it goes and streams
-        // `chunk_{n}.idx` out. Building the whole table's tree first cost
-        // O(table) heap and O(table) work for a tree the publish replaced
-        // before any query could use it (2M x 1536d: 16 min and 496 MB
-        // thrown away, plus a 12.3 GB scratch of the whole column).
-        // Rows written afterwards go to the mem index and are candidates
-        // for every query (§9.2); rows the chunks do not cover yet are
-        // answered by the exact scan (§9.7).
-        if effective_type.eq_ignore_ascii_case("SPANN") && has_rows && created_index_id.is_some() {
-            // §18's open question resolved as *degrade*: below
-            // `min_rows` (1024 by default) no tree is built. A k-means
-            // over a few hundred rows costs more than the one-pass
-            // exact scan it would accelerate, and the catalog entry
-            // still makes the column's intent explicit (`SHOW INDEX`
-            // reports `spann_degraded = flat`). A later dump over a
-            // table that has grown builds it.
-            let options = crate::spann_mem::options_from(opts)?;
-            let rows = self.row_count(table)? + self.buffered_row_count(table);
-            if rows >= options.min_rows {
-                // A failed publish leaves the rows uncovered: queries
-                // fall back to the exact scan, so the statement that
-                // created the index has nothing to undo.
-                let _ = self.dump_index_transaction(table, name).await;
-            }
-        }
-        // A multi-vector index is materialised when it is created, so
-        // queries only read segment files; later inserts go to the
-        // memory tail and `flush()` dumps it.
-        if index_type.eq_ignore_ascii_case("EMVB")
-            || index_type.eq_ignore_ascii_case("PLAID")
-            || index_type.eq_ignore_ascii_case("SMVE")
-        {
-            let dims = self
-                .storage
-                .catalog
-                .with_cached_table(table, |meta| {
-                    meta.columns
-                        .iter()
-                        .position(|c| c == column)
-                        .and_then(|i| meta.types.get(i))
-                        .and_then(|ty| type_dim(ty))
-                })
-                .ok()
-                .flatten()
-                .flatten();
-            if let (Some(dims), Some(index_id)) = (dims, created_index_id) {
-                // The memory index belongs to **this** catalog record:
-                // a second index on the same column (`USING SMVE` after
-                // `USING PLAID`) is a second `MemIndex` in the
-                // reference, so it is built under its own id and the
-                // first one keeps its tail and chunks.
-                let _ = self
-                    .multivector_index_by_id(table, column, index_id, dims)
-                    .await;
-            }
-        }
-        // The sparse BMP index is materialised the same way.
-        if index_type.eq_ignore_ascii_case("BMP") {
-            let width = self
-                .storage
-                .catalog
-                .with_cached_table(table, |meta| {
-                    meta.columns
-                        .iter()
-                        .position(|c| c == column)
-                        .and_then(|i| meta.types.get(i))
-                        .map(|ty| sparse_idx_width(ty))
-                })
-                .ok()
-                .flatten()
-                .flatten();
-            if let (Some(width), Some(index_id)) = (width, created_index_id) {
-                let _ = self.sparse_index_by_id(table, column, index_id, width);
-            }
-        }
-        // An IVF index materialises its **first** chunk here, exactly as
-        // HNSW and full-text fill their memory index here: the rows the
-        // table already holds become one whole-segment chunk, and every
-        // later dump only serialises the rows written since
-        // (`write_ivf_tail`). Without this a dump had to re-read the
-        // whole segment to find its rows, because nothing else had
-        // written the first chunk.
-        if index_type.eq_ignore_ascii_case("IVF") {
-            if let Some(index_id) = created_index_id {
-                let tkey = self.table_key(table);
-                self.tables
-                    .lock()
-                    .unwrap()
-                    .entry(tkey)
-                    .or_default()
-                    .ivf_mem
-                    .entry(index_id)
-                    .or_default();
-            }
-            if has_rows {
-                let _ = self.write_ivf_index(table, name).await;
-            }
-        }
-        // `PrepareCommitCreateIndex` -> `PopulateIndex` over every
-        // segment the table already has: the first chunk of a
-        // `CREATE INDEX` on a populated table is built and published
-        // **inside the create-index transaction**, so its record carries
-        // that transaction's ts and the later explicit `DumpMemIndex`
-        // has nothing left to seal. The index is built above; this
-        // publishes what it produced, stamped with the DDL's ts (read
-        // back from the index's own record, whose key names it).
-        if !self
-            .block_segment_row_counts(&self.table_key(table))
-            .is_empty()
-        {
-            if let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(table) {
-                let record = catalog::layout::index_record(
-                    self.storage.catalog.store().as_ref(),
-                    &self.database_id_of(table).to_string(),
-                    &meta.id.to_string(),
+        let cmd_table = table.to_string();
+        let cmd_table_name = table_name.clone();
+        let cmd_table_key = table_key.clone();
+        let cmd_name = name.clone();
+        let effect_table = table.clone();
+        let effect_column = column.clone();
+        let effect_name = name.clone();
+        let effect_index_type = index_type.clone();
+        let effect_effective_type = effective_type.to_string();
+        let effect_opts = opts.clone();
+        let effect_functional = functional.clone();
+        let effect_returns = returns.clone();
+        self.ddl_commit_with_effects(
+            Some(table.as_str()),
+            TxnOp::CreateIndex {
+                table: table.clone(),
+                index: name.clone(),
+                columns: vec![column.clone()],
+            },
+            || {
+                let meta = self.storage.catalog.create_index_typed(
                     name,
-                );
-                if let Ok(Some((_, create_ts))) = record {
-                    self.publish_index_chunks(table, meta.id, (name.as_str(), create_ts))
-                        .await?;
-                }
-            }
-        }
+                    table,
+                    column,
+                    effective_type,
+                    &index_opts,
+                )?;
+                Ok((meta.clone(), meta))
+            },
+            move |engine: &Engine, created_meta, _commit_ts| {
+                let table = effect_table;
+                let column = effect_column;
+                let name = effect_name;
+                let index_type = effect_index_type;
+                let effective_type = effect_effective_type;
+                let opts = effect_opts;
+                let functional = effect_functional;
+                let returns = effect_returns;
+                Box::pin(async move {
+                    // The index's catalog id, which is its identity in every
+                    // in-memory registry (the reference keys `MemIndex` by
+                    // `(index_id, segment)`); a column may carry several
+                    // indexes.
+                    let created_index_id = Some(created_meta.id);
+                    // The next query reads the new record's analyzer back from
+                    // the catalog, as a restart reads it: a record declared
+                    // without one names `standard` there.
+                    engine.reload_analyzers(&table);
+                    // A functional index is materialised from its base column;
+                    // the expression itself is not a column of the table.
+                    let has_rows = engine
+                        .storage
+                        .catalog
+                        .with_cached_table(&table, |meta| {
+                            let target = match &functional {
+                                Some((_, base)) => base.as_str(),
+                                None => column.as_str(),
+                            };
+                            meta.columns.iter().any(|c| c == target)
+                        })?
+                        .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+                    if let (Some((func, base)), true) = (&functional, has_rows) {
+                        engine.register_functional_index(
+                            &table,
+                            &column,
+                            base,
+                            func,
+                            returns.as_deref().unwrap_or_default(),
+                        );
+                    }
+                    if is_secondary_kind(&effective_type) && has_rows {
+                        // The build measures the row id its scan stops at and
+                        // registers the tail the write hook feeds. A writer's
+                        // commit runs its hook and its block append inside this
+                        // gate, so a row that reached neither the scan nor the
+                        // hook exists only if it was allocated before the
+                        // measurement, appended after the scan and hooked while
+                        // no index was registered yet - the gate excludes exactly
+                        // that window (`create_index_covers_rows_committed_while
+                        // _it_builds`). The compaction path already builds under
+                        // the gate it holds (`populate_secondary_indexes`).
+                        let gate = engine.batch_gate(&table);
+                        let _held = gate.lock().await;
+                        // Only the record this statement created: a column may
+                        // already carry another secondary index, and rebuilding that
+                        // one would scan the rows again, append a second chunk set
+                        // and leave its rows covered twice.
+                        engine
+                            .build_secondary_index(table.clone(), column.clone(), created_meta.id)
+                            .await?;
+                    }
+                    // C++ `IndexBuilder`: a full-text or HNSW index is materialised
+                    // by `CREATE INDEX`, not by the first query. Building lazily
+                    // moved the cost into the first query and produced an index that
+                    // did not exist on disk until somebody searched.
+                    if has_rows && index_type.eq_ignore_ascii_case("FULLTEXT") {
+                        // Built with the analyzer of the record just created, taken
+                        // from the record rather than from the table's analyzer
+                        // maps: a fill of those can fail or overlap another DDL,
+                        // and the index would then hold another analyzer's
+                        // postings. The name as the catalog stores it, so a
+                        // restart builds the index the same way: trimmed of spaces
+                        // and quotes, and `standard` for a record declared without.
+                        let analyzer = created_meta
+                            .options
+                            .iter()
+                            .find(|(key, _)| key.eq_ignore_ascii_case("ANALYZER"))
+                            .map_or("standard", |(_, value)| {
+                                value.trim().trim_matches(|c| c == '\'' || c == '"')
+                            });
+                        if let Some(index_id) = created_index_id {
+                            engine
+                                .text_index_for_id(
+                                    &table,
+                                    index_id,
+                                    &column,
+                                    TextTokenizer::from_analyzer_name(analyzer),
+                                )
+                                .await?;
+                        }
+                    }
+                    if index_type.eq_ignore_ascii_case("HNSW") {
+                        // Clear the "already looked for an HNSW index" probe
+                        // before building. It is a one-shot flag (`hnsw_probed`):
+                        // a table that saw an insert before it had any HNSW index
+                        // kept it set with an empty `hnsw_mem`, and every later
+                        // insert then took the `!hnsw_mem.is_empty()` branch and
+                        // skipped the tail - the new index silently missed every
+                        // row written after it was created. Resetting it also
+                        // makes `hnsw_mem_segments` materialise the segment here.
+                        {
+                            let key = engine.table_key(&table);
+                            let mut tables = engine.tables.lock().unwrap();
+                            let entry = tables.entry(key).or_default();
+                            entry.hnsw_topup = true;
+                            if let Some(index_id) = created_index_id {
+                                entry.hnsw_mem.retain(|(id, _), _| *id != index_id);
+                            }
+                        }
+                        if has_rows {
+                            // Build **this** record's graph, not every HNSW
+                            // graph on the column (the reference keeps one
+                            // `MemIndex` per index id).
+                            match created_index_id {
+                                Some(id) => {
+                                    engine
+                                        .build_hnsw_index_of(&table, &column, Some(id))
+                                        .await?
+                                }
+                                None => engine.build_hnsw_index(&table, &column).await?,
+                            }
+                        }
+                    }
+                    // spann is materialised by `CREATE INDEX`
+                    // (`docs/SPANN_DESIGN.md` D3/D4), but **not** by building a
+                    // tree here: a chunk holds one segment's tree, so the publish
+                    // below is the only build (§6.4). The rows are already in the
+                    // column's blocks; publishing walks each segment's blocks
+                    // once, quantizes as it goes and streams `chunk_{n}.idx` out.
+                    // Building the whole table's tree first cost O(table) heap and
+                    // O(table) work for a tree the publish replaced before any
+                    // query could use it (2M x 1536d: 16 min and 496 MB thrown
+                    // away, plus a 12.3 GB scratch of the whole column). Rows
+                    // written afterwards go to the mem index and are candidates
+                    // for every query (§9.2); rows the chunks do not cover yet
+                    // are answered by the exact scan (§9.7).
+                    if effective_type.eq_ignore_ascii_case("SPANN")
+                        && has_rows
+                        && created_index_id.is_some()
+                    {
+                        // §18's open question resolved as *degrade*: below
+                        // `min_rows` (1024 by default) no tree is built. A
+                        // k-means over a few hundred rows costs more than the
+                        // one-pass exact scan it would accelerate, and the
+                        // catalog entry still makes the column's intent explicit
+                        // (`SHOW INDEX` reports `spann_degraded = flat`). A later
+                        // dump over a table that has grown builds it.
+                        let options = crate::spann_mem::options_from(&opts)?;
+                        let rows = engine.row_count(&table)? + engine.buffered_row_count(&table);
+                        if rows >= options.min_rows {
+                            // A failed publish leaves the rows uncovered: queries
+                            // fall back to the exact scan, so the statement that
+                            // created the index has nothing to undo.
+                            let _ = engine.dump_index_transaction(&table, &name).await;
+                        }
+                    }
+                    // A multi-vector index is materialised when it is created, so
+                    // queries only read segment files; later inserts go to the
+                    // memory tail and `flush()` dumps it.
+                    if index_type.eq_ignore_ascii_case("EMVB")
+                        || index_type.eq_ignore_ascii_case("PLAID")
+                        || index_type.eq_ignore_ascii_case("SMVE")
+                    {
+                        let dims = engine
+                            .storage
+                            .catalog
+                            .with_cached_table(&table, |meta| {
+                                meta.columns
+                                    .iter()
+                                    .position(|c| c == &column)
+                                    .and_then(|i| meta.types.get(i))
+                                    .and_then(|ty| type_dim(ty))
+                            })
+                            .ok()
+                            .flatten()
+                            .flatten();
+                        if let (Some(dims), Some(index_id)) = (dims, created_index_id) {
+                            // The memory index belongs to **this** catalog record:
+                            // a second index on the same column (`USING SMVE`
+                            // after `USING PLAID`) is a second `MemIndex` in the
+                            // reference, so it is built under its own id and the
+                            // first one keeps its tail and chunks.
+                            let _ = engine
+                                .multivector_index_by_id(&table, &column, index_id, dims)
+                                .await;
+                        }
+                    }
+                    // The sparse BMP index is materialised the same way.
+                    if index_type.eq_ignore_ascii_case("BMP") {
+                        let width = engine
+                            .storage
+                            .catalog
+                            .with_cached_table(&table, |meta| {
+                                meta.columns
+                                    .iter()
+                                    .position(|c| c == &column)
+                                    .and_then(|i| meta.types.get(i))
+                                    .map(|ty| sparse_idx_width(ty))
+                            })
+                            .ok()
+                            .flatten()
+                            .flatten();
+                        if let (Some(width), Some(index_id)) = (width, created_index_id) {
+                            let _ = engine.sparse_index_by_id(&table, &column, index_id, width);
+                        }
+                    }
+                    // An IVF index materialises its **first** chunk here,
+                    // exactly as HNSW and full-text fill their memory index
+                    // here: the rows the table already holds become one
+                    // whole-segment chunk, and every later dump only serialises
+                    // the rows written since (`write_ivf_tail`). Without this a
+                    // dump had to re-read the whole segment to find its rows,
+                    // because nothing else had written the first chunk.
+                    if index_type.eq_ignore_ascii_case("IVF") {
+                        if let Some(index_id) = created_index_id {
+                            let tkey = engine.table_key(&table);
+                            engine
+                                .tables
+                                .lock()
+                                .unwrap()
+                                .entry(tkey)
+                                .or_default()
+                                .ivf_mem
+                                .entry(index_id)
+                                .or_default();
+                        }
+                        if has_rows {
+                            let _ = engine.write_ivf_index(&table, &name).await;
+                        }
+                    }
+                    // `PrepareCommitCreateIndex` -> `PopulateIndex` over every
+                    // segment the table already has: the first chunk of a
+                    // `CREATE INDEX` on a populated table is built and published
+                    // **inside the create-index transaction**, so its record
+                    // carries that transaction's ts and the later explicit
+                    // `DumpMemIndex` has nothing left to seal. The index is built
+                    // above; this publishes what it produced, stamped with the
+                    // DDL's ts (read back from the index's own record, whose key
+                    // names it).
+                    if !engine
+                        .block_segment_row_counts(&engine.table_key(&table))
+                        .is_empty()
+                    {
+                        if let Ok(Some(meta)) = engine.storage.catalog.get_table_by_name(&table) {
+                            let record = catalog::layout::index_record(
+                                engine.storage.catalog.store().as_ref(),
+                                &engine.database_id_of(&table).to_string(),
+                                &meta.id.to_string(),
+                                &name,
+                            );
+                            if let Ok(Some((_, create_ts))) = record {
+                                engine
+                                    .publish_index_chunks(
+                                        &table,
+                                        meta.id,
+                                        (name.as_str(), create_ts),
+                                    )
+                                    .await?;
+                            }
+                        }
+                    }
+                    Ok(())
+                })
+            },
+            move |_engine, batch| {
+                let (db, _) = split_table_name(&cmd_table);
+                crate::wal_bridge::create_index_command_from_batch(
+                    batch,
+                    &db,
+                    &cmd_table_name,
+                    &cmd_table_key,
+                    &cmd_name,
+                )
+            },
+        )
+        .await?;
         Ok(QueryResult::CreatedIndex {
             name: name.clone(),
             table: table.clone(),
@@ -3200,8 +3265,15 @@ impl Engine {
             let block = typed_append_block(&literals, &types);
             let table_name = table.to_string();
             let table_ident = self.table_ident(table)?;
-            let allocation = self
-                .commit_rewritten_rows(table, &to_del, &new_rows, t, move |txn, range| {
+            let updated_count = to_del.len();
+            let index_table = table.to_string();
+            let index_rows = new_rows.clone();
+            self.commit_rewritten_rows(
+                table,
+                &to_del,
+                &new_rows,
+                t,
+                move |engine, txn, range| {
                     if let Some((_, table_id, _)) = table_ident {
                         // A row the WAL encoder cannot express keeps
                         // its `DeleteV2` only: the new cells reach the
@@ -3212,57 +3284,65 @@ impl Engine {
                             // for its tail, and the frame says so
                             // (`WalCmdAppendV2::row_ranges_`).
                             txn.set_typed_commands(vec![
-                                self.delete_command(&table_name, &table_id, &delete_ids),
-                                self.append_command(&table_name, &table_id, range.ranges(), block),
+                                engine.delete_command(&table_name, &table_id, &delete_ids),
+                                engine.append_command(
+                                    &table_name,
+                                    &table_id,
+                                    range.ranges(),
+                                    block,
+                                ),
                             ]);
                         }
                     }
                     Ok(())
-                })
-                .await?;
-            // A table with no index has nothing to feed: rendering every
-            // cell to text for the hooks cost a `format!` per cell on
-            // every rewritten row.
-            if self.has_index_declaration(table) || self.any_in_memory_index() {
-                let schema = self.table_schema(table).unwrap_or_default();
-                // `PrepareCommitUpdate` commits delete + append, so every
-                // index kind takes the rewritten rows - the secondary tail
-                // included (`AppendIndex` dispatches over them all). Nothing
-                // removes a posting: a delete is a mark in the block's
-                // `version`, and a reader drops the slot
-                // (`BlockCursor::rows` / `row`), which is the reference's
-                // `CheckSegmentRowsVisible`.
-                if self.table_has_memory_index(table) || self.has_index_declaration(table) {
-                    // The same **one-builder-per-table** gate an insert
-                    // takes (`Engine::apply_index_batch`): an UPDATE is a
-                    // delete plus an append, so its index work must not
-                    // run beside another write's on the same table - the
-                    // two would interleave their hunks and could both
-                    // build the same index.
-                    let gate = {
-                        let mut gates = self.context.index_builder_gates.lock().unwrap();
-                        std::sync::Arc::clone(gates.entry(self.table_key(table)).or_default())
-                    };
-                    let _turn = gate.lock().await;
-                    let mut row_texts: Vec<(usize, Vec<String>)> =
-                        Vec::with_capacity(new_rows.len());
-                    for (k, nr) in new_rows.iter().enumerate() {
-                        let seq = allocation.seq_at(k);
-                        self.update_indexes_on_insert_text(table, seq, nr, &schema)?;
-                        let texts: Vec<String> = nr.iter().map(|v| v.to_slt_string()).collect();
-                        row_texts.push((seq, texts));
-                    }
-                    let batch: Vec<(usize, &[String])> = row_texts
-                        .iter()
-                        .map(|(seq, cells)| (*seq, cells.as_slice()))
-                        .collect();
-                    self.update_text_indexes_batch_async(table, &batch, &schema, None)
-                        .await;
-                    for (seq, texts) in &row_texts {
-                        self.update_vector_caches(table, *seq, texts).await;
-                    }
-                }
-            }
+                },
+                move |engine, allocation| {
+                    let table = index_table;
+                    Box::pin(async move {
+                        // A table with no index has nothing to feed.
+                        if engine.has_index_declaration(&table) || engine.any_in_memory_index() {
+                            let schema = engine.table_schema(&table).unwrap_or_default();
+                            if engine.table_has_memory_index(&table)
+                                || engine.has_index_declaration(&table)
+                            {
+                                let gate = {
+                                    let mut gates =
+                                        engine.context.index_builder_gates.lock().unwrap();
+                                    std::sync::Arc::clone(
+                                        gates.entry(engine.table_key(&table)).or_default(),
+                                    )
+                                };
+                                let _turn = gate.lock().await;
+                                let mut row_texts: Vec<(usize, Vec<String>)> =
+                                    Vec::with_capacity(index_rows.len());
+                                for (k, nr) in index_rows.iter().enumerate() {
+                                    let seq = allocation.seq_at(k);
+                                    engine
+                                        .update_indexes_on_insert_text(&table, seq, nr, &schema)?;
+                                    let texts: Vec<String> =
+                                        nr.iter().map(|v| v.to_slt_string()).collect();
+                                    row_texts.push((seq, texts));
+                                }
+                                let batch: Vec<(usize, &[String])> = row_texts
+                                    .iter()
+                                    .map(|(seq, cells)| (*seq, cells.as_slice()))
+                                    .collect();
+                                engine
+                                    .update_text_indexes_batch_async(&table, &batch, &schema, None)
+                                    .await;
+                                for (seq, texts) in &row_texts {
+                                    engine.update_vector_caches(&table, *seq, texts).await;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .await?;
+            return Ok(QueryResult::Updated {
+                count: updated_count,
+            });
         }
         Ok(QueryResult::Updated {
             count: to_del.len(),

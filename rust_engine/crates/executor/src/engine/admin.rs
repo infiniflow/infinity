@@ -668,6 +668,15 @@ impl Engine {
     /// segment takes the next id after **every** segment, not after the picked
     /// ones (`SystemCache::ApplySegmentIDs`).
     pub(crate) async fn compact_segments(&self, table: &str, sources: &[u32]) -> Result<()> {
+        let table = table.to_string();
+        let sources = sources.to_vec();
+        self.run_admitted(move |engine| Box::pin(engine.compact_segments_owned(table, sources)))
+            .await
+    }
+
+    async fn compact_segments_owned(&self, table: String, sources: Vec<u32>) -> Result<()> {
+        let table: &str = &table;
+        let sources: &[u32] = &sources;
         // Compaction rewrites segments, so both the manual and the periodic
         // task require `kWritable` (`compaction_process_impl.cpp:270-295`).
         self.ensure_writable()?;
@@ -781,7 +790,8 @@ impl Engine {
         let compact_ts = turn.ts();
         // Keep `compact_turn` through block publication and WAL append so the
         // source and merged segments stay ordered with other table writers.
-        self.txn
+        let (_, durability) = self
+            .txn
             .commit_at_deferred_with(t, compact_ts, async |_txn| {
                 // Drop every source position that no compacted row reuses. The
                 // destination positions are exactly `[base, base + rows.len())`; every
@@ -1094,6 +1104,7 @@ impl Engine {
             .catalog
             .indexes_of_table(&self.qualified_table(table))
         else {
+            durability?;
             return Ok(());
         };
         let tkey = self.table_key(table);
@@ -1125,6 +1136,7 @@ impl Engine {
                 .text_index_build(table, im.id, &im.column, tokenizer)
                 .await;
         }
+        durability?;
         Ok(())
     }
 
@@ -1412,6 +1424,11 @@ impl Engine {
     }
 
     pub(crate) async fn flush_storage(&self) -> Result<()> {
+        self.run_admitted(|engine| Box::pin(engine.flush_storage_owned()))
+            .await
+    }
+
+    async fn flush_storage_owned(&self) -> Result<()> {
         // One checkpoint at a time: the block mirror is rewritten in place. This
         // used to be `flush_lock` for writing, which a dump also has to exclude -
         // holding it across the whole mirror rewrite made every bottom-half dump
@@ -1816,6 +1833,12 @@ impl Engine {
 
     /// Rotates and prunes the WAL without touching the KV store.
     pub(crate) async fn checkpoint_wal_async(&self) {
+        let _ = self
+            .run_admitted(|engine| Box::pin(engine.checkpoint_wal_owned()))
+            .await;
+    }
+
+    async fn checkpoint_wal_owned(&self) -> Result<()> {
         // The reference's checkpoint appends a `kNewCheckpoint` entry and then
         // drops everything up to it. The entry is what makes the directory
         // readable by the reference (`GetReplayEntries` takes
@@ -1837,6 +1860,7 @@ impl Engine {
         // The frame claims only records a flush covered, so it may be synced on
         // its own.
         let _ = self.txn.sync_wal().await;
+        Ok(())
     }
 
     /// Runs the reference's optimize pass over the index mirrors: a mirror

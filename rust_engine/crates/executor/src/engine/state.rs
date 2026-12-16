@@ -5729,6 +5729,8 @@ impl DropScope<'_> {
 /// empty and `Cleanup` had no files to reclaim).
 #[derive(Default)]
 pub(crate) struct SecondaryIndexes {
+    /// Readers must scan while the initial build is incomplete or failed.
+    pub(crate) incomplete: std::collections::HashSet<u64>,
     /// Memory tails: rows written since the last chunk dump, one per index.
     ///
     /// Shared behind an `Arc` so a scan or a bulk insert can hold one index's
@@ -7437,7 +7439,62 @@ pub(crate) struct Context {
 }
 
 /// The engine: catalog + transaction manager + KV store + a Tokio runtime.
+/// A cheap owned handle to the engine state. Cloning the handle keeps the
+/// same `EngineInner` alive, so an admitted statement can move a handle into
+/// an owned task even when the caller only borrowed `&Engine`.
 pub struct Engine {
+    pub(crate) inner: Arc<EngineInner>,
+    /// Shared slot holding `Weak<EngineInner>` for `engine_handle` / background
+    /// tasks. Kept outside `EngineInner` so `EngineInner` has no recursive
+    /// `Weak<EngineInner>` field (which would make its auto-trait check cyclic).
+    pub(crate) self_weak: Arc<Mutex<std::sync::Weak<EngineInner>>>,
+}
+
+impl std::ops::Deref for Engine {
+    type Target = EngineInner;
+
+    fn deref(&self) -> &EngineInner {
+        &self.inner
+    }
+}
+
+impl Engine {
+    /// A new handle to the same engine state (not a second open).
+    pub(crate) fn clone_owned(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            self_weak: Arc::clone(&self.self_weak),
+        }
+    }
+
+    /// A weak handle background tasks can upgrade to an owned `Engine`.
+    pub(crate) fn weak_ref(&self) -> EngineRef {
+        EngineRef {
+            inner: Arc::downgrade(&self.inner),
+            slot: Arc::clone(&self.self_weak),
+        }
+    }
+}
+
+/// Weak handle for background/trigger tasks. Upgrading creates an owned
+/// `Engine` handle sharing the same inner state and `self_weak` slot.
+#[derive(Clone)]
+pub(crate) struct EngineRef {
+    inner: std::sync::Weak<EngineInner>,
+    slot: Arc<Mutex<std::sync::Weak<EngineInner>>>,
+}
+
+impl EngineRef {
+    pub(crate) fn upgrade(&self) -> Option<Engine> {
+        self.inner.upgrade().map(|inner| Engine {
+            inner,
+            self_weak: Arc::clone(&self.slot),
+        })
+    }
+}
+
+#[doc(hidden)]
+pub struct EngineInner {
     /// Catalog + KV store (the reference's `Storage`).
     pub(crate) storage: Storage,
     pub(crate) txn: TxnManager,
@@ -7445,6 +7502,8 @@ pub struct Engine {
     pub(crate) dir: PathBuf,
     /// C++ `Config::SnapshotDir()`: one directory per snapshot name.
     pub(crate) snapshot_dir: PathBuf,
+    /// Resolved at open for snapshot file access and shared name reservations.
+    pub(crate) snapshot_root: PathBuf,
     /// The persistence layer (`PersistenceManager`), when this engine publishes
     /// its data files through `pm|object|` instead of leaving `data/` private
     /// (`EngineOptions::object_dir`).
@@ -7504,18 +7563,20 @@ pub struct Engine {
     /// capture and applies its cells and column files after the conflict
     /// check (`ddl_commit_with_effects`), so those commit phases are ordered by
     /// the transaction manager's conflict matrix instead of this lock.
-    pub(crate) ddl_lock: tokio::sync::Mutex<()>,
+    pub(crate) ddl_lock: Arc<tokio::sync::Mutex<()>>,
     /// Per-table DDL lock held across `commit_at` for index DDLs (`CreateIndex`,
     /// `DropIndex`) so same-table index mutations serialize without blocking
-    /// unrelated tables from coalescing in `sync_wal_grouped`.
+    /// unrelated tables from coalescing in `sync_wal_to_seq`.
     pub(crate) table_ddl_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Optional background task processor (`BGTaskProcessor`). When attached,
     /// the memindex quota queues a real `DumpMemIndexTask`; otherwise the
     /// quota is enforced synchronously.
     pub(crate) bg_processor: Mutex<Option<Arc<BGTaskProcessor>>>,
-    /// Weak self handle handed to background tasks (avoids a cycle through
-    /// `bg_processor`).
-    pub(crate) self_weak: Mutex<std::sync::Weak<Engine>>,
+    /// Each owned statement holds a read guard through its last effect. A host
+    /// takes the write guard to drain those statements and close admission.
+    pub(crate) write_admission: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) shutdown_requested: tokio::sync::watch::Sender<bool>,
+    pub(crate) trigger_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Spann rebuilds queued or running: `(table_id, index name)`.
     ///
     /// A rebuild is minutes on a large segment, and the checkpoint that found
@@ -7580,7 +7641,7 @@ pub struct Engine {
     pub(crate) armed_panic: std::sync::atomic::AtomicBool,
 }
 
-impl Drop for Engine {
+impl Drop for EngineInner {
     fn drop(&mut self) {
         // The chunk-store registry holds the engine's store, and through it the
         // persistence manager - which is the only thing keeping the object
@@ -7728,6 +7789,7 @@ pub enum RestoreScope {
 /// untouched.
 pub struct PendingRestore<'a> {
     pub(crate) engine: &'a Engine,
+    pub(crate) _pin: tokio::sync::OwnedRwLockReadGuard<()>,
     pub(crate) scope: RestoreScope,
     pub(crate) name: String,
 }
@@ -7881,12 +7943,14 @@ pub(crate) async fn run_bottom(
     txn: Txn,
 ) -> Result<()> {
     let mut visible: Option<BottomGuard<'_>> = None;
+    let mut durability_result: Option<Result<()>> = None;
     if !txn.is_empty() {
         // The bottom half: rows first, index entries after (both are
         // inside `CommitBottom` in the reference). The commit becomes
         // visible only once the index entries are in place, so a reader
         // never sees rows their index does not know about yet.
-        let ts = engine.txn.commit_deferred(txn).await?;
+        let (ts, durability) = engine.txn.commit_deferred(txn).await?;
+        durability_result = Some(durability);
         visible = Some(BottomGuard::new(&engine.txn, ts));
         // The block's `version` carries each append's and each delete's
         // commit ts (`BlockVersion::Append` / `Delete`). Each staged append
@@ -8002,6 +8066,9 @@ pub(crate) async fn run_bottom(
     // `NewTxnManager::CommitBottom`: publishing happens when `visible` drops,
     // on the error path too, so the clock never waits on a half-done bottom.
     drop(visible);
+    if let Some(durability) = durability_result {
+        durability?;
+    }
     Ok(())
 }
 
@@ -8038,11 +8105,6 @@ pub(crate) type BottomJob = Box<
 /// the state mutex disappears with the condvar; when the statement path is async
 /// the `wait` becomes `await` without another change.
 pub(crate) struct BottomWork {
-    /// Kept alive for the job's duration: the job's closure holds its own
-    /// handle, and the struct holding one too is what keeps the engine from
-    /// being dropped mid-bottom if that were the last reference.
-    #[allow(dead_code)]
-    pub(crate) engine: Arc<Engine>,
     pub(crate) table_id: String,
     /// The tables' gates, locked on the worker: bottom halves of one table take
     /// their turn in submission (= commit) order.
@@ -8386,7 +8448,6 @@ impl<'a> EngineTxn<'a> {
             let (done, finished) = tokio::sync::oneshot::channel();
             let work_engine = std::sync::Arc::clone(&engine);
             let task = std::sync::Arc::new(BottomWork {
-                engine,
                 table_id,
                 gates,
                 work: std::sync::Mutex::new(Some(Box::new(move || {
@@ -12220,7 +12281,7 @@ impl BgTask for SpannRebuildTask {
             // what keeps the next checkpoint from queueing the same build, so
             // it is cleared however this task ends.
             let guard = InflightRebuild {
-                engine: engine.clone(),
+                engine: engine.clone_owned(),
                 key: (table_id, index.clone()),
             };
             let joined: std::result::Result<(), common::Error> = engine
@@ -12237,7 +12298,7 @@ impl BgTask for SpannRebuildTask {
 
 /// Clears a segment's `spann_builds_inflight` entry when the rebuild ends.
 struct InflightRebuild {
-    engine: std::sync::Arc<Engine>,
+    engine: Engine,
     key: (u64, String),
 }
 
@@ -12549,6 +12610,41 @@ mod merge_extend_ut {
                 ids(&in_memory),
                 "k={k}: the sealed segment's block skip dropped or added a document"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tla_row_range_tests {
+    use super::RowRange;
+
+    /// The TLA+ `RowAllocator` model uses `seg * 8 + offset` to keep TLC
+    /// arithmetic small. This test covers the real `segment << 32 | offset`
+    /// packing and the seam in `RowRange::seq_at` on the native representation.
+    #[test]
+    fn seq_at_uses_high_32_bit_segment_stride() {
+        let cap = 4usize;
+        let first = (1usize << 32) | 2usize;
+        let second = 2usize << 32;
+        let range = RowRange {
+            base: first,
+            append: 5,
+            ranges: [(first, 2), (second, 2)],
+            range_count: 2,
+        };
+
+        assert_eq!(range.seq_at(0), first);
+        assert_eq!(range.seq_at(1), first + 1);
+        assert_eq!(range.seq_at(2), second);
+        assert_eq!(range.seq_at(3), second + 1);
+        assert_eq!(range.seq_at(2) - range.seq_at(1), (1usize << 32) - 3);
+
+        for seg in 1..=4usize {
+            for off in 0..cap {
+                let id = (seg << 32) | off;
+                assert_eq!(id >> 32, seg);
+                assert_eq!(id & 0xffff_ffff, off);
+            }
         }
     }
 }

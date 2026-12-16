@@ -263,6 +263,144 @@ jobs:
           manifest-path: rust_engine/Cargo.toml
           command: check --allow advisories
 
+  tla:
+    # Bounded TLA+ protocol models. Direct TLC invocations; no repository
+    # wrapper scripts. Outputs stay in .scratch/tla/<spec>/.
+    name: tla
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Prepare TLA+ directories
+        run: |
+          mkdir -p .scratch/tlaplus .scratch/tla/tmp .scratch/tla/TxnCommit \
+            .scratch/tla/CheckpointSchema .scratch/tla/WalRecovery \
+            .scratch/tla/MvccConflict .scratch/tla/RowAllocator \
+            .scratch/tla/MemIndexLifecycle
+      - name: Cache tla2tools.jar
+        uses: actions/cache@v4
+        with:
+          path: .scratch/tlaplus/tla2tools.jar
+          key: ${{ runner.os }}-tla2tools-v1.8.0-b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+      - name: Install tla2tools.jar
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          jar=.scratch/tlaplus/tla2tools.jar
+          if [ ! -f "$jar" ]; then
+            curl -fsSL --retry 3 -o "$jar" \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          fi
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $jar" | sha256sum -c -
+          sudo mkdir -p /opt/tlaplus
+          sudo cp "$jar" /opt/tlaplus/tla2tools.jar
+          sudo chmod 644 /opt/tlaplus/tla2tools.jar
+      - name: TxnCommit
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC -cp /opt/tlaplus/tla2tools.jar tlc2.TLC \
+            -cleanup -teSpecOutDir .scratch/tla/TxnCommit \
+            -config rust_engine/tla/TxnCommit/TxnCommit.cfg \
+            -metadir .scratch/tla/TxnCommit/state -workers 4 \
+            rust_engine/tla/TxnCommit/TxnCommit.tla 2>&1 | tee .scratch/tla/TxnCommit/tlc.log
+          grep -q ", 0 states left on queue\." .scratch/tla/TxnCommit/tlc.log
+          grep -q "The depth of the complete state graph search is" .scratch/tla/TxnCommit/tlc.log
+      - name: CheckpointSchema
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC -cp /opt/tlaplus/tla2tools.jar tlc2.TLC \
+            -cleanup -teSpecOutDir .scratch/tla/CheckpointSchema \
+            -config rust_engine/tla/CheckpointSchema/CheckpointSchema.cfg \
+            -metadir .scratch/tla/CheckpointSchema/state -workers 4 \
+            rust_engine/tla/CheckpointSchema/CheckpointSchema.tla 2>&1 | tee .scratch/tla/CheckpointSchema/tlc.log
+          grep -q ", 0 states left on queue\." .scratch/tla/CheckpointSchema/tlc.log
+          grep -q "The depth of the complete state graph search is" .scratch/tla/CheckpointSchema/tlc.log
+      - name: WalRecovery
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          run_tlc() {
+            local log="$1"
+            shift
+            java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC -cp /opt/tlaplus/tla2tools.jar tlc2.TLC "$@" 2>&1 | tee "$log"
+            grep -q ", 0 states left on queue\." "$log"
+            grep -q "The depth of the complete state graph search is" "$log"
+          }
+          run_tlc .scratch/tla/WalRecovery/tlc-main.log \
+            -cleanup -teSpecOutDir .scratch/tla/WalRecovery \
+            -config rust_engine/tla/WalRecovery/WalRecovery.cfg \
+            -metadir .scratch/tla/WalRecovery/state -workers 4 \
+            rust_engine/tla/WalRecovery/WalRecovery.tla
+          run_tlc .scratch/tla/WalRecovery/tlc-nonpackable.log \
+            -cleanup -teSpecOutDir .scratch/tla/WalRecovery \
+            -config rust_engine/tla/WalRecovery/WalRecoveryNonPackable.cfg \
+            -metadir .scratch/tla/WalRecovery/state-nonpackable -workers 4 \
+            rust_engine/tla/WalRecovery/WalRecovery.tla
+          run_tlc .scratch/tla/WalRecovery/tlc-mode0.log \
+            -cleanup -teSpecOutDir .scratch/tla/WalRecovery \
+            -config rust_engine/tla/WalRecovery/WalRecoveryMode0.cfg \
+            -metadir .scratch/tla/WalRecovery/state-mode0 -workers 4 \
+            rust_engine/tla/WalRecovery/WalRecovery.tla
+          run_tlc .scratch/tla/WalRecovery/tlc-mode2.log \
+            -cleanup -teSpecOutDir .scratch/tla/WalRecovery \
+            -config rust_engine/tla/WalRecovery/WalRecoveryMode2.cfg \
+            -metadir .scratch/tla/WalRecovery/state-mode2 -workers 4 \
+            rust_engine/tla/WalRecovery/WalRecovery.tla
+          run_tlc .scratch/tla/WalRecovery/tlc-after-reopen.log \
+            -cleanup -teSpecOutDir .scratch/tla/WalRecovery \
+            -config rust_engine/tla/WalRecovery/WalRecoveryAfterReopen.cfg \
+            -metadir .scratch/tla/WalRecovery/state-after-reopen -workers 4 \
+            rust_engine/tla/WalRecovery/WalRecovery.tla
+      - name: MvccConflict
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC -cp /opt/tlaplus/tla2tools.jar tlc2.TLC \
+            -cleanup -teSpecOutDir .scratch/tla/MvccConflict \
+            -config rust_engine/tla/MvccConflict/MvccConflict.cfg \
+            -metadir .scratch/tla/MvccConflict/state -workers 4 \
+            rust_engine/tla/MvccConflict/MvccConflict.tla 2>&1 | tee .scratch/tla/MvccConflict/tlc.log
+          grep -q ", 0 states left on queue\." .scratch/tla/MvccConflict/tlc.log
+          grep -q "The depth of the complete state graph search is" .scratch/tla/MvccConflict/tlc.log
+      - name: RowAllocator
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          run_tlc() {
+            local log="$1"
+            shift
+            java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC -cp /opt/tlaplus/tla2tools.jar tlc2.TLC "$@" 2>&1 | tee "$log"
+            grep -q ", 0 states left on queue\." "$log"
+            grep -q "The depth of the complete state graph search is" "$log"
+          }
+          run_tlc .scratch/tla/RowAllocator/tlc-main.log \
+            -cleanup -teSpecOutDir .scratch/tla/RowAllocator \
+            -config rust_engine/tla/RowAllocator/RowAllocator.cfg \
+            -metadir .scratch/tla/RowAllocator/state -workers 4 \
+            rust_engine/tla/RowAllocator/RowAllocator.tla
+          run_tlc .scratch/tla/RowAllocator/tlc-compact.log \
+            -cleanup -teSpecOutDir .scratch/tla/RowAllocator \
+            -config rust_engine/tla/RowAllocator/RowAllocatorCompact.cfg \
+            -metadir .scratch/tla/RowAllocator/state-compact -workers 4 \
+            rust_engine/tla/RowAllocator/RowAllocator.tla
+      - name: MemIndexLifecycle
+        timeout-minutes: 8
+        run: |
+          set -euo pipefail
+          java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC -cp /opt/tlaplus/tla2tools.jar tlc2.TLC \
+            -cleanup -teSpecOutDir .scratch/tla/MemIndexLifecycle \
+            -config rust_engine/tla/MemIndexLifecycle/MemIndexLifecycle.cfg \
+            -metadir .scratch/tla/MemIndexLifecycle/state -workers 4 \
+            rust_engine/tla/MemIndexLifecycle/MemIndexLifecycle.tla 2>&1 | tee .scratch/tla/MemIndexLifecycle/tlc.log
+          grep -q ", 0 states left on queue\." .scratch/tla/MemIndexLifecycle/tlc.log
+          grep -q "The depth of the complete state graph search is" .scratch/tla/MemIndexLifecycle/tlc.log
+
   unit:
     # The workspace's own tests on both architectures. The analyzer tests load
     # /usr/share/infinity/resource, so the submodule is installed first.
@@ -1279,6 +1417,7 @@ jobs:
     name: tests
     needs:
       - quality
+      - tla
       - unit
       - macos
       - gate-a
