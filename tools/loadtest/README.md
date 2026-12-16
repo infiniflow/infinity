@@ -68,6 +68,41 @@ LT_SCENARIO=S \
 
 The Thrift client pool is fixed from Go's `runtime.NumCPU()`: 2× for L (including scaled `L/N`), 5× for XL (including scaled `XL/N`), and 1× for other scenarios. All phases reuse this pool; `LT_BATCHES`, `LT_QUERY_WORKERS`, and `LT_DDL_WORKERS` no longer apply.
 
+### SIGKILL recovery test
+
+`TestKill9Soak` starts a local Rust Infinity server, kills and restarts it
+against the same data directory, and resumes the workload after Thrift
+`ListDatabases` succeeds. Run from `tools/loadtest` after building `libm2v.so`.
+Leave `LT_CREATE_ONLY` and `LT_KEEP_TABLES` unset.
+
+```bash
+LT_KILL9_BIN=/path/to/rust/infinity \
+LT_MAPPING=/path/to/ragflow/conf/infinity_mapping.json \
+LT_MODEL=/path/to/model2vec-1024 \
+LT_WIKI=/path/to/enwiki-10w.csv \
+LT_SCENARIO=L/100 \
+LT_KILL9_AT_ROWS=20000 \
+LT_KILL9_MAX_ROUNDS=1 \
+  go test -count=1 -v -timeout 20m -run '^TestKill9Soak$' .
+```
+
+| Variable | Meaning |
+|---|---|
+| `LT_KILL9_BIN` | Path to the Rust Infinity binary. Unset ⇒ the test skips. |
+| `LT_KILL9_INTERVAL_SECONDS` | Delay before a timer-triggered kill (default 15 seconds). Leave both row targets unset for timer mode. |
+| `LT_KILL9_AT_ROWS`, `LT_KILL9_AT_ROWS_2` | Optional cumulative confirmed-row thresholds during ingest for the first and second kills. |
+| `LT_KILL9_MAX_ROUNDS` | Maximum scheduled kills (default 0, no round cap). |
+| `LT_KILL9_RECOVERY_SECONDS` | Thrift readiness timeout for each server start (default 120 seconds). |
+
+The example requests one kill during ingest once at least 20,000 rows have
+been confirmed. The test fails if a requested trigger is missed or no
+scheduled kill occurs. If a cap cuts coverage short, the workload can finish
+and the test reports `KILL9 RUN INCOMPLETE`.
+
+The test prints the `.scratch/loadtest-kill9-*` directory containing the
+database and per-generation server logs. Trigger and recovery timings appear
+in the Go test output.
+
 ## Phases
 
 `P0 create` → `P1 ingest` → (`P2 index`, P1b only) → `Q dense` / `Q text` /
