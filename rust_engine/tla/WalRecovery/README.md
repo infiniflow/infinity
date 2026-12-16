@@ -28,6 +28,10 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 
 ## Assumptions and omissions
 
+- Catalog cleanup in `engine/cleanup.rs` keeps one reclamation horizon while
+  paging through metadata. The WAL model covers segment pruning. The Rust
+  test `cleanup_resumes_after_a_deleted_page_without_skipping_keys` checks
+  cursor advancement and retry across catalog pages.
 - The frame samples the synced floor under the commit lock. Rust tests cover
   size rotation on reopen, failure to reopen or sync a rotated WAL, and the
   physical append sequence. The model abstracts these file operations.

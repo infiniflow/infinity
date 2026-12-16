@@ -152,7 +152,7 @@ struct TextIndexJob<'a> {
 }
 
 impl Engine {
-    /// Writes one `keys + offsets + PGM` chunk per `ROW_ID` segment and installs
+    /// Writes one `keys + offsets + PGM` chunk per `ROW_ID` segment and returns
     /// the readers (the reference's high-cardinality `SaveIndexInner`).
     pub(crate) fn write_secondary_pgm_chunks(
         &self,
@@ -161,7 +161,7 @@ impl Engine {
         kind: storage::secondary_segment::KeyKind,
         by_segment: HashMap<u64, Vec<(storage::secondary_segment::Key, u32)>>,
         spans: &std::collections::BTreeMap<u64, (u32, u32)>,
-    ) {
+    ) -> SecondaryDiskChunks {
         use storage::secondary_segment::write_secondary_segment_typed;
         // A rebuild writes straight into the segment's own directory under the
         // id the catalog hands out, so the records can be read back from there
@@ -179,7 +179,6 @@ impl Engine {
         // `index_filter_evaluators_impl.cpp:912`), but the persisted catalog no
         // longer matches the reference.
         let mut readers = Vec::new();
-        let mut meta: Vec<(u64, usize)> = Vec::new();
         for (segment, mut entries) in by_segment {
             // `Key::cmp` is the chunk's own order: u64 for integers and hashed
             // text, the float order for a FLOAT/DOUBLE column.
@@ -242,10 +241,13 @@ impl Engine {
                 // The chunk's offsets are already segment-relative, so the base
                 // is the segment alone; its `ChunkIndexMetaInfo` covers every
                 // row the segment holds.
-                meta.push((segment << 32, row_count));
                 readers.push((segment << 32, Arc::new(reader)));
             }
         }
+        readers
+    }
+
+    pub(crate) fn install_secondary_pgm_readers(&self, table: &str, index_id: u64, kind: KeyKind) {
         let tkey = self.table_key(table);
         // The readers are the **catalog's** chunk list, not this call's: a
         // build restricted to one segment (`build_index_of_segment`, which is

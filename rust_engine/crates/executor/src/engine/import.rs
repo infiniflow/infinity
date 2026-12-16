@@ -221,18 +221,7 @@ impl Engine {
         }
         let rows = match format.as_deref() {
             Some("CSR") => Some(self.csr_sparse_rows(table, &whole_file().await?)?),
-            Some("PARQUET") => {
-                // The synchronous Arrow reader owns only the input and schema.
-                let types = self.column_types(table)?;
-                let path = resolved.clone();
-                Some(
-                    self.read_import_source(
-                        crate::scheduler::scheduler()
-                            .spawn_blocking(move || Self::parquet_rows(&types, &path)),
-                    )
-                    .await?,
-                )
-            }
+            Some("PARQUET") => return self.copy_from_parquet(table, &resolved).await,
             _ => None,
         };
         if let Some(rows) = rows {
@@ -902,17 +891,21 @@ impl Engine {
         Ok(rows)
     }
 
-    /// One literal row per row of a Parquet file (`FORMAT PARQUET`).
-    ///
-    /// The reference reads it with Arrow and appends each cell to its column
-    /// (`ParquetValueHandler`); here every cell is rendered to the same text
-    /// form the CSV path produces, so the type handling is shared (an
-    /// embedding arrives as `[1,2,3]`, a sparse as `[i:v,...]`).
-    fn parquet_rows(types: &[String], path: &std::path::Path) -> Result<Vec<Vec<Literal>>> {
-        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-        let file = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-            .map_err(|e| Error::Invalid(format!("import: {e}")))?;
+    /// Fetch one row group asynchronously, then decode one Arrow batch per
+    /// blocking job. All groups share one staging guard and one WAL commit.
+    async fn copy_from_parquet(&self, table: &str, path: &std::path::Path) -> Result<QueryResult> {
+        use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+        let types = Arc::new(self.column_types(table)?);
+        let builder = self
+            .read_import_source(async {
+                let file = tokio::fs::File::open(path)
+                    .await
+                    .map_err(|e| Error::io(path, e))?;
+                ParquetRecordBatchStreamBuilder::new(file)
+                    .await
+                    .map_err(|e| Error::Invalid(format!("import: {e}")))
+            })
+            .await?;
         // `CheckParquetColumns`: the file has one column per table column and
         // each one has the Arrow type the column declares.
         let file_schema = builder.schema().clone();
@@ -932,35 +925,90 @@ impl Engine {
                 )));
             }
         }
-        let reader = builder
+        let mut stream = builder
+            .with_batch_size(Self::COPY_BATCH_ROWS)
             .build()
             .map_err(|e| Error::Invalid(format!("import: {e}")))?;
-        let mut rows = Vec::new();
-        for batch in reader {
-            let batch = batch.map_err(|e| Error::Invalid(format!("import: {e}")))?;
-            if batch.num_columns() != types.len() {
-                return Err(Error::Invalid(format!(
-                    "import: the file has {} columns but the table has {}",
-                    batch.num_columns(),
-                    types.len()
-                )));
-            }
-            for row in 0..batch.num_rows() {
-                let mut cells = Vec::with_capacity(types.len());
-                for (col, ty) in types.iter().enumerate() {
-                    let array = batch.column(col);
-                    let text = if is_sparse_type(ty) {
-                        parquet_sparse_text(array.as_ref(), row)
-                    } else {
-                        parquet_cell_text(array.as_ref(), row)
-                    };
-                    cells.push(match text {
-                        Some(text) => Literal::Str(text),
-                        None => Literal::Null,
-                    });
+        let txn = self.txn.begin();
+        let mut staging = self.stage_import(table, txn.id).await;
+        let staged = async {
+            // Row groups can end in the middle of a storage block. Carry
+            // that suffix into the next group and stage only one final tail.
+            let mut pending = Vec::with_capacity(Self::COPY_BATCH_ROWS);
+            while let Some(mut group) = self
+                .read_import_source(async {
+                    stream
+                        .next_row_group()
+                        .await
+                        .map_err(|e| Error::Invalid(format!("import: {e}")))
+                })
+                .await?
+            {
+                loop {
+                    let schema = Arc::clone(&types);
+                    let (reader, decoded) = crate::scheduler::scheduler()
+                        .spawn_blocking(move || {
+                            let batch = group
+                                .next()
+                                .map(|batch| {
+                                    let batch = batch
+                                        .map_err(|e| Error::Invalid(format!("import: {e}")))?;
+                                    Self::decode_parquet_batch(&schema, &batch)
+                                })
+                                .transpose();
+                            (group, batch)
+                        })
+                        .await;
+                    group = reader;
+                    let Some(mut rows) = decoded? else { break };
+                    let room = Self::COPY_BATCH_ROWS - pending.len();
+                    if rows.len() < room {
+                        pending.append(&mut rows);
+                        continue;
+                    }
+                    pending.extend(rows.drain(..room));
+                    self.stage_import_batch(table, &pending, &[], &types, &mut staging)
+                        .await?;
+                    pending = rows;
                 }
-                rows.push(cells);
             }
+            if !pending.is_empty() {
+                self.stage_import_batch(table, &pending, &[], &types, &mut staging)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        self.finish_copy_staging(txn, staged, staging).await
+    }
+
+    fn decode_parquet_batch(
+        types: &[String],
+        batch: &arrow_array::RecordBatch,
+    ) -> Result<Vec<Vec<Literal>>> {
+        let mut rows = Vec::with_capacity(batch.num_rows());
+        if batch.num_columns() != types.len() {
+            return Err(Error::Invalid(format!(
+                "import: the file has {} columns but the table has {}",
+                batch.num_columns(),
+                types.len()
+            )));
+        }
+        for row in 0..batch.num_rows() {
+            let mut cells = Vec::with_capacity(types.len());
+            for (col, ty) in types.iter().enumerate() {
+                let array = batch.column(col);
+                let text = if is_sparse_type(ty) {
+                    parquet_sparse_text(array.as_ref(), row)
+                } else {
+                    parquet_cell_text(array.as_ref(), row)
+                };
+                cells.push(match text {
+                    Some(text) => Literal::Str(text),
+                    None => Literal::Null,
+                });
+            }
+            rows.push(cells);
         }
         Ok(rows)
     }

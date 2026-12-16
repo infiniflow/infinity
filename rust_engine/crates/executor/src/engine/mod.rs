@@ -58,6 +58,7 @@ pub(crate) use crate::{
 };
 
 pub(crate) mod admin;
+mod cleanup;
 pub(crate) mod ddl;
 pub(crate) mod dml;
 #[cfg(test)]

@@ -25859,6 +25859,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn parquet_row_groups_share_one_partial_storage_block() {
+        use arrow_array::{ArrayRef, Int32Array, RecordBatch};
+        use parquet::arrow::ArrowWriter;
+
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/parquet-copy");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let path = dir.path().join("groups.parquet");
+        let values: ArrayRef = Arc::new(Int32Array::from_iter_values(0..10_000));
+        let batch = RecordBatch::try_from_iter([("id", values)]).unwrap();
+        let mut bytes = Vec::new();
+        let mut writer = ArrowWriter::try_new(&mut bytes, batch.schema(), None).unwrap();
+        for _ in 0..2 {
+            writer.write(&batch).unwrap();
+            writer.flush().unwrap();
+        }
+        writer.close().unwrap();
+        tokio::fs::write(&path, bytes).await.unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine.execute("CREATE TABLE t (id INT)").await.unwrap();
+        engine
+            .execute(&format!(
+                "COPY t FROM '{}' WITH (FORMAT PARQUET)",
+                path.display()
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&engine, "SELECT count(*) FROM t").await,
+            vec![vec!["20000"]]
+        );
+        assert_eq!(
+            rows(&engine, "SELECT count(*) FROM t WHERE id = 9999").await,
+            vec![vec!["2"]]
+        );
+    }
+
+    #[tokio::test]
     async fn a_bounded_rewrite_keeps_the_live_add_column_default() {
         let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../.scratch/checkpoint-add");
@@ -25873,15 +25914,40 @@ mod tests {
             .unwrap();
         let bound = engine.txn.current_ts();
         engine
-            .execute("ALTER TABLE t ADD COLUMN c2 INT DEFAULT 7")
+            .execute("ALTER TABLE t ADD COLUMN (c2 INT DEFAULT 7, c3 VARCHAR DEFAULT 'abc')")
             .await
             .unwrap();
         engine
             .write_blocks_bounded_async("default_db.t", bound)
             .await
             .unwrap();
-        let got = rows(&engine, "SELECT id, c2 FROM t").await;
-        assert_eq!(got, vec![vec!["1".to_string(), "7".to_string()]]);
+        // Inspect the writer's files before any query or later mirror can repair them.
+        use storage::definition::format::{block_dir, column_outline_file, read_block, BlockId};
+        let meta = engine
+            .storage
+            .catalog
+            .get_table_by_name("default_db.t")
+            .unwrap()
+            .unwrap();
+        let id = BlockId {
+            db_id: engine.database_id_of("default_db.t"),
+            table_id: meta.id,
+            segment_id: 0,
+            block_id: 0,
+        };
+        let root = engine.blocks_root();
+        let (_, columns) = read_block(&root, id).unwrap();
+        let c2 = columns
+            .iter()
+            .find(|col| col.column_id == meta.ids[1])
+            .unwrap();
+        assert_eq!(&c2.body[..4], &7i32.to_le_bytes());
+        let outline = root
+            .join(block_dir(id.db_id, id.table_id, 0, 0))
+            .join(column_outline_file(meta.ids[2]));
+        assert_eq!(tokio::fs::metadata(outline).await.unwrap().len(), 0);
+        let got = rows(&engine, "SELECT id, c2, c3 FROM t").await;
+        assert_eq!(got, vec![vec!["1", "7", "abc"]]);
     }
 
     #[tokio::test]

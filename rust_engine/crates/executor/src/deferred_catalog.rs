@@ -145,6 +145,15 @@ impl MetaStore for DeferredCatalogStore {
         self.inner.scan_prefix(prefix)
     }
 
+    fn scan_prefix_page(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.inner.scan_prefix_page(prefix, start, limit)
+    }
+
     fn count_prefix(&self, prefix: &[u8]) -> Result<usize> {
         self.inner.count_prefix(prefix)
     }

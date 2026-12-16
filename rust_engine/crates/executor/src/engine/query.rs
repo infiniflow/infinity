@@ -2036,13 +2036,7 @@ impl Engine {
                         .map(|i| (i.column, i.id))
                         .collect();
                     for (col, id) in remaining {
-                        let build_table = table.clone();
-                        let build_engine = engine.clone_owned();
-                        crate::scheduler::scheduler()
-                            .spawn_blocking(move || {
-                                build_engine.build_index_of(&build_table, &col, id)
-                            })
-                            .await?;
+                        engine.build_secondary_index(table.clone(), col, id).await?;
                     }
                     Ok(())
                 })
@@ -2830,13 +2824,8 @@ impl Engine {
                         // already carry another secondary index, and rebuilding that
                         // one would scan the rows again, append a second chunk set
                         // and leave its rows covered twice.
-                        let build_table = table.clone();
-                        let build_column = column.clone();
                         engine
-                            .flush_leaf(move |engine| match created_index_id {
-                                Some(id) => engine.build_index_of(&build_table, &build_column, id),
-                                None => engine.build_index(&build_table, &build_column),
-                            })
+                            .build_secondary_index(table.clone(), column.clone(), created_meta.id)
                             .await?;
                     }
                     // C++ `IndexBuilder`: a full-text or HNSW index is materialised

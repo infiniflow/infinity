@@ -4180,13 +4180,23 @@ impl Engine {
             None,
         )?;
         self.drop_block_maps(meta.id);
-        for column in &columns {
-            storage::definition::format::write_block_column(&root, id, column).map_err(|e| {
-                Error::Io {
+        for (column, &i) in columns.iter().zip(&missing) {
+            let dir = storage::definition::format::write_block_column(&root, id, column).map_err(
+                |e| Error::Io {
                     path: root.clone(),
                     source: e,
+                },
+            )?;
+            // The reference opens the outline even when the default fits inline.
+            if is_var_buffer_type(types[i]) && column.outline.is_empty() {
+                let path = dir.join(storage::definition::format::column_outline_file(
+                    column.column_id,
+                ));
+                if !path.exists() {
+                    storage::definition::format::write_synced(&path, b"")
+                        .map_err(|e| Error::io(&path, e))?;
                 }
-            })?;
+            }
         }
         Ok(())
     }
@@ -4406,12 +4416,10 @@ impl Engine {
     /// (`new_txn_data_impl.cpp:1403`); the reference never deletes the marker,
     /// only the file, and neither does this. The marker carries the column def
     /// the block had, so the id of the file to remove is in its key.
-    pub(crate) fn reclaim_dropped_block_columns(&self) -> Result<usize> {
-        let store = self.storage.catalog.store();
+    pub(crate) fn remove_dropped_columns(&self, page: Vec<(Vec<u8>, Vec<u8>)>) {
         let root = self.blocks_root();
-        let mut removed = 0usize;
         let mut touched: Vec<u64> = Vec::new();
-        for (k, _) in store.scan_prefix(b"drop|blk_col|")? {
+        for (k, _) in page {
             let key = String::from_utf8_lossy(&k).to_string();
             let Some(rest) = key.strip_prefix("drop|blk_col|") else {
                 continue;
@@ -4443,7 +4451,6 @@ impl Engine {
             ] {
                 if dir.join(&name).exists() {
                     let _ = storage::chunk_store::remove_file(dir.join(&name));
-                    removed += 1;
                 }
             }
             if let Ok(table_id) = table.parse::<u64>() {
@@ -4455,7 +4462,6 @@ impl Engine {
         for table_id in touched {
             self.drop_block_maps(table_id);
         }
-        Ok(removed)
     }
 
     /// Whether `seq` names a row a delete may hide: a live slot of a visible

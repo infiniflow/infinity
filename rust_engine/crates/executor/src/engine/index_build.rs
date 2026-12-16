@@ -69,6 +69,19 @@ pub(crate) fn chunk_prefix(
     Ok(end)
 }
 
+/// One registered tail and a fixed scan boundary for all segments of a build.
+struct SecondaryBuild {
+    table: String,
+    index_id: u64,
+    col_idx: usize,
+    functional: Option<FunctionalIndex>,
+    declared: String,
+    low_card: bool,
+    disk: SecondaryDiskChunks,
+    low: SecondaryLowChunks,
+    meta: Vec<(u64, usize)>,
+}
+
 /// One secondary index column's readers, snapshotted under the table lock so
 /// that the key lookups run without holding it: the sealed PGM chunks, the
 /// sealed low-cardinality (roaring) chunks, the in-memory tail written since the
@@ -1351,6 +1364,68 @@ impl Engine {
         index_id: u64,
         only_segment: Option<u32>,
     ) -> Result<()> {
+        let (mut build, spans) = self.start_secondary_build(table, column, index_id)?;
+        for (segment, slots) in spans {
+            if only_segment.is_none_or(|id| id == segment) {
+                self.build_secondary_segment(&mut build, segment, slots)?;
+            }
+        }
+        if !build.low_card {
+            self.install_secondary_pgm_readers(
+                table,
+                index_id,
+                secondary_key_kind(&build.declared),
+            );
+        } else {
+            self.install_secondary_build(build);
+        }
+        Ok(())
+    }
+
+    /// The DDL task retains the table guard while each job writes at most one
+    /// segment. Install the accumulated readers together, after the last job.
+    pub(crate) async fn build_secondary_index(
+        &self,
+        table: String,
+        column: String,
+        index_id: u64,
+    ) -> Result<()> {
+        let scheduler = crate::scheduler::scheduler();
+        let engine = self.clone_owned();
+        let (mut build, spans) = scheduler
+            .spawn_blocking(move || engine.start_secondary_build(&table, &column, index_id))
+            .await?;
+        for (segment, slots) in spans {
+            let engine = self.clone_owned();
+            build = scheduler
+                .spawn_blocking(move || {
+                    engine.build_secondary_segment(&mut build, segment, slots)?;
+                    Ok::<_, Error>(build)
+                })
+                .await?;
+        }
+        self.install_secondary_build(build);
+        Ok(())
+    }
+
+    fn install_secondary_build(&self, build: SecondaryBuild) {
+        let key = self.table_key(&build.table);
+        let mut tables = self.tables.lock().unwrap();
+        let secondary = &mut tables.entry(key).or_default().secondary;
+        if build.low_card {
+            secondary.low.insert(build.index_id, build.low);
+        } else {
+            secondary.disk.insert(build.index_id, build.disk);
+        }
+        secondary.chunk_meta.insert(build.index_id, build.meta);
+    }
+
+    fn start_secondary_build(
+        &self,
+        table: &str,
+        column: &str,
+        index_id: u64,
+    ) -> Result<(SecondaryBuild, std::collections::BTreeMap<u32, u64>)> {
         // Every secondary column has a chunk form, so the build only reads the
         // indexed column (not the wide vectors in the same row): `index_lookup`
         // merges the chunks with the in-memory tail.
@@ -1393,26 +1468,21 @@ impl Engine {
                     }
                 })?
                 .ok_or_else(|| Error::NotFound(format!("table '{table}'")))??;
-        // The tail is registered *before* the scan, not after: a row committed
-        // while the scan runs must land somewhere, and the write hook can only
-        // put it in a tail that already exists. `base` is the first row id the
-        // hook owns from here on; everything below it is what this scan is
-        // about to write into the chunks, so the scan skips the rest rather
-        // than racing it. (The reference relies on transaction conflict
-        // detection for this; this port has none yet.)
-        //
-        // Registering first also makes the build's coverage exact: no row can
-        // be in neither the chunks nor the tail, because a row is either
-        // allocated before `base` (and therefore on disk when the scan reads)
-        // or after it (and therefore seen by the hook).
-        // `next_row_seq` reads the table's own layout rather than
-        // `row_counter`: only the `INSERT` path maintains that counter, so an
-        // import leaves it behind and it would cut the scan short.
-        let base = self.next_row_seq(table)? as u64;
+        // Freeze the physical extent of each segment once. A reopened table
+        // can have gaps in its segment IDs, and unflushed slots exist only
+        // in the pending buffer. Register one tail for writes beyond these
+        // extents before dispatching any segment scan.
+        let mut spans: std::collections::BTreeMap<u32, u64> =
+            self.block_segment_row_counts(table).into_iter().collect();
+        for seq in self.pending_row_ids(table) {
+            let slots = spans.entry((seq >> 32) as u32).or_default();
+            *slots = (*slots).max(u64::from(seq as u32) + 1);
+        }
         {
             let mut tables = self.tables.lock().unwrap();
-            let entry = tables.entry(tkey.clone()).or_default();
+            let entry = tables.entry(tkey).or_default();
             entry.secondary.disk_backed.insert(index_id);
+            entry.secondary.disk.remove(&index_id);
             entry
                 .secondary
                 .declared_types
@@ -1427,26 +1497,46 @@ impl Engine {
                 .indexes
                 .insert(index_id, Arc::new(SecondaryIndex::new()));
         }
+        let low_card = self.secondary_low_cardinality(table, column, &type_upper);
+        let build = SecondaryBuild {
+            table: table.to_owned(),
+            index_id,
+            col_idx,
+            functional,
+            declared: type_upper,
+            low_card,
+            disk: Vec::new(),
+            low: Vec::new(),
+            meta: Vec::new(),
+        };
+        Ok((build, spans))
+    }
+
+    fn build_secondary_segment(
+        &self,
+        build: &mut SecondaryBuild,
+        segment: u32,
+        slots: u64,
+    ) -> Result<()> {
+        if slots == 0 {
+            return Ok(());
+        }
+        let table = build.table.as_str();
+        let index_id = build.index_id;
+        let col_idx = build.col_idx;
+        let functional = &build.functional;
+        let type_upper = build.declared.as_str();
+        let low_card = build.low_card;
+        let tkey = self.table_key(table);
         // One row's indexed value: the cell itself, or `func(cell)` for a
         // functional index. A NULL has no key (`InsertInner` skips it).
         let evaluate = |row: &[Value]| -> Option<Value> {
-            let value = match &functional {
+            let value = match functional {
                 Some(f) => functional_value(&f.func, col_idx, row)?,
                 None => row.get(col_idx)?.clone(),
             };
             (!matches!(value, Value::Null)).then_some(value)
         };
-        self.tables
-            .lock()
-            .unwrap()
-            .entry(tkey.clone())
-            .or_default()
-            .secondary
-            .disk
-            .remove(&index_id);
-        if base == 0 {
-            return Ok(());
-        }
         // `TINYINT`/`SMALLINT`/`BIGINT` are integral but do not start with
         // `INT`, and a functional index contributes its *return* type here
         // (`abs(c1)` over an integer is a `BIGINT`), so the classification asks
@@ -1455,29 +1545,14 @@ impl Engine {
         // the declared type says which branch - integer encoding or
         // `temporal_key` - builds it. Sending the integers to the temporal
         // branch is what left `tinyint` chunks empty.
-        let int_column = key_domain(&type_upper) == KeyDomain::Integer;
-        let key_kind = secondary_key_kind(&type_upper);
-        let low_card = self.secondary_low_cardinality(table, column, &type_upper);
-        let spans: std::collections::BTreeMap<_, _> = self
-            .segment_row_counts(table)
-            .into_iter()
-            .filter_map(|(segment, rows)| {
-                if only_segment.is_some_and(|id| id != segment) {
-                    return None;
-                }
-                let slots = rows.min(base.saturating_sub(u64::from(segment) << 32));
-                Some((u64::from(segment), (0, slots.checked_sub(1)? as u32)))
-            })
-            .collect();
+        let int_column = key_domain(type_upper) == KeyDomain::Integer;
+        let key_kind = secondary_key_kind(type_upper);
+        let spans =
+            std::collections::BTreeMap::from([(u64::from(segment), (0, (slots - 1) as u32))]);
         let keyed: std::collections::HashSet<u64>;
-        let window = only_segment.map_or(0..base as usize, |segment| {
-            let start = (segment as usize) << 32;
-            start
-                ..start
-                    .saturating_add(Self::SEGMENT_CAPACITY)
-                    .min(base as usize)
-        });
-        let rows = self.fetch_rows_with_ids_projected_in(table, col_idx, window)?;
+        let start = (segment as usize) << 32;
+        let rows =
+            self.fetch_rows_with_ids_projected_in(table, col_idx, start..start + slots as usize)?;
         if low_card {
             // `SecondaryIndexDataLowCardinalityT`: unique keys, each with one
             // bitmap of segment offsets (`secondary_index_data_impl.cpp:284`).
@@ -1501,7 +1576,7 @@ impl Engine {
                         .map(String::into_bytes)
                         .collect()
                 } else {
-                    value_to_key(&type_upper, &value)
+                    value_to_key(type_upper, &value)
                 };
                 for raw in raw_keys {
                     grouped
@@ -1517,24 +1592,24 @@ impl Engine {
             keyed = grouped.keys().copied().collect();
             let (readers, meta, _) =
                 self.write_secondary_low_chunks(table, index_id, key_kind, grouped, &spans);
-            let mut tables = self.tables.lock().unwrap();
-            let entry = tables.entry(tkey.clone()).or_default();
-            entry.secondary.low.insert(index_id, readers);
-            entry.secondary.chunk_meta.insert(index_id, meta);
+            build.low.extend(readers);
+            build.meta.extend(meta);
         } else if int_column {
             let mut by_segment: HashMap<u64, Vec<(Key, u32)>> = HashMap::new();
             for (seq, row) in rows {
                 let Some(Value::Int(v)) = evaluate(&row) else {
                     continue;
                 };
-                let ordered = integer_secondary_key(&type_upper, v);
+                let ordered = integer_secondary_key(type_upper, v);
                 by_segment
                     .entry((seq as u64) >> 32)
                     .or_default()
                     .push((ordered, (seq as u64 & 0xffff_ffff) as u32));
             }
             keyed = by_segment.keys().copied().collect();
-            self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, &spans);
+            build.disk.extend(
+                self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, &spans),
+            );
         } else if key_kind != KeyKind::U64 {
             // FLOAT/DOUBLE keep the raw value ordered, like the reference's
             // `KeepOrderedSelf` (`secondary_index_data.cppm:38`): a 4-byte f32
@@ -1545,7 +1620,7 @@ impl Engine {
             for (seq, row) in rows {
                 let key = match key_kind {
                     KeyKind::F32 | KeyKind::F64 => {
-                        match evaluate(&row).and_then(|v| float_secondary_key(&type_upper, &v)) {
+                        match evaluate(&row).and_then(|v| float_secondary_key(type_upper, &v)) {
                             Some(key) => key,
                             None => continue,
                         }
@@ -1556,7 +1631,7 @@ impl Engine {
                             Some(other) => other.to_slt_string(),
                             None => continue,
                         };
-                        let Some(value) = temporal_key(&type_upper, &text) else {
+                        let Some(value) = temporal_key(type_upper, &text) else {
                             continue;
                         };
                         if key_kind == KeyKind::I32 {
@@ -1572,7 +1647,9 @@ impl Engine {
                     .push((key, (seq as u64 & 0xffff_ffff) as u32));
             }
             keyed = by_segment.keys().copied().collect();
-            self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, &spans);
+            build.disk.extend(
+                self.write_secondary_pgm_chunks(table, index_id, key_kind, by_segment, &spans),
+            );
         } else {
             // VARCHAR (and JSON) keys are hashed to u64, exactly like the
             // reference's `std::hash<std::string_view>` (`ConvertToOrderedKeyValue`).
@@ -1588,7 +1665,20 @@ impl Engine {
                     .push((Key::U64(ordered), (seq as u64 & 0xffff_ffff) as u32));
             }
             keyed = by_segment.keys().copied().collect();
-            self.write_secondary_pgm_chunks(table, index_id, KeyKind::U64, by_segment, &spans);
+            build.disk.extend(self.write_secondary_pgm_chunks(
+                table,
+                index_id,
+                KeyKind::U64,
+                by_segment,
+                &spans,
+            ));
+        }
+        if !low_card {
+            if let Some((base, reader)) =
+                build.disk.last().filter(|(base, _)| *base == start as u64)
+            {
+                build.meta.push((*base, reader.row_count()));
+            }
         }
         // A segment without a key has no file yet. Carry its physical slots into
         // the first dump that has a key to publish.

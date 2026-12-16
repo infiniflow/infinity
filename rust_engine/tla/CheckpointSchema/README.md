@@ -28,7 +28,10 @@ publication order.
 ## Assumptions and omissions
 
 - One table, two rows, two columns, one checkpoint, one ADD and one DROP
-  interaction; column ids are 1/2; files are represented by column id sets.
+  interaction. A column ID in `disk_files` represents its complete file set,
+  including the required outline even when a variable-width value fits inline.
+  The Rust test `a_bounded_rewrite_keeps_the_live_add_column_default` checks
+  the integer default and empty VARCHAR outline on disk before the first query.
 - `bound_ts` is sampled before the table gate; catalog/buffer-side DDL and the
   gated ADD-column file step are separate actions, and a checkpoint can sample
   or acquire the gate while a staged DDL is between its buffer patch and gated

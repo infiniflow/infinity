@@ -23,6 +23,10 @@ COPY/IMPORT, block windows, compaction rekeying and table-incarnation reset.
 
 ## Assumptions and omissions
 
+- Parquet row groups are input boundaries. `copy_from_parquet` carries a short
+  batch into the next group and calls `stage_import_batch` under one transaction.
+  The model represents the resulting COPY allocation. The Rust regression
+  `parquet_row_groups_share_one_partial_storage_block` exercises reblocking.
 - TLC arithmetic uses small ids `seg * Stride + offset` with `Stride = 8`,
   `SegCap = 2` (base) or `SegCap = 3` (compact config). The real
   `segment << 32 | offset` packing is verified by the Rust unit test
