@@ -7502,6 +7502,8 @@ pub struct EngineInner {
     pub(crate) dir: PathBuf,
     /// C++ `Config::SnapshotDir()`: one directory per snapshot name.
     pub(crate) snapshot_dir: PathBuf,
+    /// Resolved at open for snapshot file access and shared name reservations.
+    pub(crate) snapshot_root: PathBuf,
     /// The persistence layer (`PersistenceManager`), when this engine publishes
     /// its data files through `pm|object|` instead of leaving `data/` private
     /// (`EngineOptions::object_dir`).

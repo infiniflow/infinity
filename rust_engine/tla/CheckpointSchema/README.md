@@ -67,13 +67,11 @@ publication order.
 |---|---|---|
 | `early_column_cleanup` | omit `retired_at[c] <= bound` from `CleanupColumn` | `CatalogReferencesWrittenFiles` |
 | `skip_live_repair` | replace the default-file union in `WriteBlock` with `{}` | `LiveRowsReadable` |
-| `clear_all` | `CleanupColumn` | `engine/cleanup.rs` checks each block-column marker value against the frozen checkpoint and oldest reader before deletion. |
-| `ClearBuffer` sets `keep_rows = {}` (drops concurrent/unwritten rows) | `LiveRowsReadable`, also `BufferExactAfterDone` when checked separately |
+| `clear_all` | `ClearBuffer` sets `keep_rows = {}` (drops concurrent/unwritten rows) | `LiveRowsReadable`, also `BufferExactAfterDone` when checked separately |
 | `encode_live` | `AcquireGate` uses `LiveSchema` instead of `SchemaAt(bound)` | `EncodeMatchesBoundSchema` |
 | `write_live_schema` | `WriteBlock` records `version_cols = LiveSchema` instead of `encode_cols` | `CatalogReferencesWrittenFiles` |
 | `unpackable_floor` | `SkipUnpackable` advances `mirrored_floor` | `UnpackableKeepsBufferAndFloor` |
-| `retired_cells_clear` | `CleanupColumn` | `engine/cleanup.rs` checks each block-column marker value against the frozen checkpoint and oldest reader before deletion. |
-| `ClearBuffer` forgets all retired cells, ignoring `retired_at <= bound` | `RetiredCellsKept` |
+| `retired_cells_clear` | `ClearBuffer` forgets all retired cells, ignoring `retired_at <= bound` | `RetiredCellsKept` |
 
 All seven mutants exited 12 with the named invariant violated in local TLC runs.
 For `clear_all`, TLC reports `LiveRowsReadable` first. Removing that invariant

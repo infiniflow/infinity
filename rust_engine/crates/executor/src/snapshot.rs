@@ -178,6 +178,21 @@ fn remove_partial_snapshot(path: &Path) {
     }
 }
 
+/// Use one path for the name gate and the files even when different engines
+/// reach a shared snapshot directory through symlinks or relative paths.
+/// The root is created lazily, so resolve its deepest existing ancestor.
+pub(crate) async fn resolve_snapshot_root(path: &Path) -> Result<PathBuf> {
+    let absolute = std::path::absolute(path).map_err(|e| Error::io(path, e))?;
+    for ancestor in absolute.ancestors() {
+        match tokio::fs::canonicalize(ancestor).await {
+            Ok(resolved) => return Ok(resolved.join(absolute.strip_prefix(ancestor).unwrap())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(Error::io(ancestor, e)),
+        }
+    }
+    Ok(absolute)
+}
+
 impl Engine {
     /// Engines can share a snapshot root. Serialize deletion of a name with
     /// restores in this process, including the interval before their first poll
@@ -188,7 +203,7 @@ impl Engine {
         type Gates = HashMap<PathBuf, Weak<tokio::sync::RwLock<()>>>;
         static GATES: OnceLock<Mutex<Gates>> = OnceLock::new();
         let mut gates = GATES.get_or_init(Mutex::default).lock().unwrap();
-        let path = self.snapshot_dir.join(name);
+        let path = self.snapshot_root.join(name);
         if let Some(gate) = gates.get(&path).and_then(Weak::upgrade) {
             return gate;
         }
@@ -209,8 +224,8 @@ impl Engine {
     /// `<name>/<name>.json`, and `deleted_*` / `tmp_*` staging directories are
     /// not snapshots.
     pub fn snapshot_briefs(&self) -> Result<Vec<SnapshotBrief>> {
-        let root = self.snapshot_dir();
-        let Ok(entries) = std::fs::read_dir(&root) else {
+        let root = &self.snapshot_root;
+        let Ok(entries) = std::fs::read_dir(root) else {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
@@ -253,7 +268,7 @@ impl Engine {
         &self,
         name: Option<&str>,
     ) -> Result<Vec<SnapshotBrief>> {
-        let Ok(mut entries) = tokio::fs::read_dir(&self.snapshot_dir).await else {
+        let Ok(mut entries) = tokio::fs::read_dir(&self.snapshot_root).await else {
             return Ok(Vec::new());
         };
         let mut briefs = Vec::new();
@@ -340,7 +355,7 @@ impl Engine {
     /// Every snapshot the directory holds, sorted by name
     /// (`SnapshotBrief::GetSnapshots`).
     pub fn snapshot_names(&self) -> Result<Vec<String>> {
-        let mut out: Vec<String> = std::fs::read_dir(self.snapshot_dir())
+        let mut out: Vec<String> = std::fs::read_dir(&self.snapshot_root)
             .map(|entries| {
                 entries
                     .flatten()
@@ -362,22 +377,15 @@ impl Engine {
     /// metadata JSON, then logs `CREATE_TABLE_SNAPSHOT`. The reference refuses
     /// a name that already exists (`Status::SnapshotAlreadyExists`).
     pub async fn create_table_snapshot(&self, db: &str, table: &str, name: &str) -> Result<()> {
-        let db = db.to_string();
-        let table = table.to_string();
-        let name = name.to_string();
-        self.run_admitted(move |engine| {
-            Box::pin(async move { engine.create_table_snapshot_owned(&db, &table, &name).await })
-        })
-        .await
-    }
-
-    async fn create_table_snapshot_owned(&self, db: &str, table: &str, name: &str) -> Result<()> {
         let table = if table.contains('.') {
             table.to_ascii_lowercase()
         } else {
             format!("{}.{}", db.to_ascii_lowercase(), table.to_ascii_lowercase())
         };
-        let (db_name, table_name) = split_qualified(&table);
+        // Bind the source before dispatch. The same guard used by DROP TABLE
+        // stays with the worker across the mirror, file copy and WAL commit.
+        let source = self.table_ddl_lock(&table).await;
+        let (db_name, _) = split_qualified(&table);
         // Missing tables keep the port's usual wording, which the server
         // renders as the reference's `Table: {name} doesn't exist.` (3022).
         let meta = self
@@ -389,12 +397,45 @@ impl Engine {
         // The snapshot's ts is fixed before anything is written, so the
         // metadata and the WAL command carry the same number.
         let snapshot_ts = self.begin_ts();
+        let name = name.to_owned();
+        self.run_admitted(move |engine| {
+            Box::pin(async move {
+                let _source = source;
+                engine
+                    .create_table_snapshot_owned(&name, db_id, &meta, snapshot_ts)
+                    .await
+            })
+        })
+        .await
+    }
+
+    async fn create_table_snapshot_owned(
+        &self,
+        name: &str,
+        db_id: u64,
+        meta: &catalog::TableMeta,
+        snapshot_ts: TxnTimeStamp,
+    ) -> Result<()> {
+        let (db_name, table_name) = split_qualified(&meta.name);
         let dir = self.prepare_snapshot_dir(name).await?;
         let mut applied = false;
         let result = async {
             let json = self
-                .write_table_snapshot(&dir, name, db_id, &meta, snapshot_ts)
+                .write_table_snapshot(&dir, name, db_id, meta, snapshot_ts)
                 .await?;
+            // A database drop or rename can bypass the per-table DDL lock.
+            if self.database_id(&db_name) != db_id
+                || self
+                    .storage
+                    .catalog
+                    .get_table_by_name(&meta.name)?
+                    .is_none_or(|current| current.id != meta.id)
+            {
+                return Err(Error::TxnConflictNoRetry(format!(
+                    "snapshot source '{}' changed",
+                    meta.name
+                )));
+            }
             self.write_snapshot_json(&dir, name, &json).await?;
             let durability = self
                 .log_snapshot_result(WalCmd::CreateTableSnapshot {
@@ -546,7 +587,7 @@ impl Engine {
             .snapshot_gate(name)
             .try_write_owned()
             .map_err(|_| Error::TxnConflictNoRetry(format!("Snapshot {name} is in use")))?;
-        let root = self.snapshot_dir();
+        let root = &self.snapshot_root;
         let path = root.join(name);
         if !path.exists() {
             return Err(Error::SnapshotNotFound(format!(
@@ -1143,7 +1184,7 @@ impl Engine {
         bottom: &Arc<tokio::sync::OwnedMutexGuard<()>>,
     ) -> Result<Vec<String>> {
         let name = json_str(snapshot, "snapshot_name");
-        let root = self.snapshot_dir().join(&name);
+        let root = self.snapshot_root.join(&name);
         let data = self.blocks_root();
         let mut out = Vec::new();
         for file in snapshot_files(snapshot) {
@@ -1182,7 +1223,7 @@ impl Engine {
         let creating = self.snapshot_gate(name).try_write_owned().map_err(|_| {
             Error::SnapshotAlreadyExists(format!("Snapshot: {name} already exists"))
         })?;
-        let dir = self.snapshot_dir().join(name);
+        let dir = self.snapshot_root.join(name);
         let name = name.to_owned();
         crate::scheduler::scheduler()
             .spawn_blocking(move || {
@@ -1242,7 +1283,7 @@ impl Engine {
     }
 
     fn read_snapshot_json(&self, name: &str) -> Result<Json> {
-        let path = self.snapshot_dir().join(name).join(format!("{name}.json"));
+        let path = self.snapshot_root.join(name).join(format!("{name}.json"));
         if !path.exists() {
             return Err(Error::SnapshotNotFound(format!(
                 "Snapshot: {name} not found"

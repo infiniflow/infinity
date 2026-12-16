@@ -410,6 +410,30 @@ async fn a_restored_table_keeps_its_rows() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn a_restore_pin_protects_a_shared_snapshot_through_a_symlink() {
+    let (_dir, owner) = engine().await;
+    owner
+        .execute("CREATE TABLE t (id INT); CREATE SNAPSHOT pinned ON TABLE t;")
+        .await
+        .unwrap();
+    let other = scratch_tempdir("snapshot-alias-");
+    let alias = other.path().join("alias");
+    tokio::fs::symlink(owner.snapshot_dir(), &alias)
+        .await
+        .unwrap();
+    let options = crate::engine::EngineOptions {
+        snapshot_dir: Some(alias),
+        ..Default::default()
+    };
+    let peer = Engine::open_async(other.path(), options).await.unwrap();
+    let pending = owner.begin_restore_table_snapshot("pinned").unwrap();
+    assert!(peer.drop_snapshot("pinned").is_err());
+    pending.rollback();
+    peer.drop_snapshot("pinned").unwrap();
+}
+
+#[tokio::test]
 async fn restore_waits_for_a_checkpoint_before_publishing_its_table() {
     let (_dir, e) = engine().await;
     e.execute("CREATE TABLE restore_gate (id INT);")
@@ -702,16 +726,20 @@ async fn a_cancelled_snapshot_keeps_its_name_until_cleanup_finishes() {
     let writer = std::sync::Arc::clone(&staged);
     drop(staged);
     assert!(e.prepare_snapshot_dir("cancelled").await.is_err());
-    let path = e.snapshot_dir().join("cancelled");
     drop(writer);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while path.exists() {
-            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    let retried = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match e.prepare_snapshot_dir("cancelled").await {
+                Ok(dir) => break dir,
+                Err(common::Error::SnapshotAlreadyExists(_)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                Err(error) => panic!("snapshot reservation failed: {error}"),
+            }
         }
     })
     .await
-    .unwrap();
-    let retried = e.prepare_snapshot_dir("cancelled").await.unwrap();
+    .expect("cleanup did not release the snapshot name");
     retried.finish(Ok(()), false).await.unwrap();
 }
 
@@ -765,6 +793,11 @@ async fn cancelling_a_snapshot_create_after_admission_still_finishes_its_directo
     .expect("snapshot create must reserve a commit timestamp");
     task.abort();
     let _ = task.await;
+    tokio::select! {
+        biased;
+        _ = e.table_ddl_lock("default_db.snap_cancel") => panic!("cancel released the source table"),
+        _ = std::future::ready(()) => {}
+    }
     drop(held);
     tokio::time::timeout(std::time::Duration::from_secs(10), e.close())
         .await

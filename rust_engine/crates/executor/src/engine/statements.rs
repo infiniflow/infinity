@@ -719,7 +719,11 @@ impl Engine {
         let dir: PathBuf = dir.as_ref().to_path_buf();
         // `Config::SnapshotDir()`: snapshots live next to the data root unless
         // the caller names a directory (the CLI always does).
-        let dir_for = dir.clone();
+        let snapshot_dir = options
+            .snapshot_dir
+            .clone()
+            .unwrap_or_else(|| dir.join("snapshot"));
+        let snapshot_root = crate::snapshot::resolve_snapshot_root(&snapshot_dir).await?;
         // The catalog lives at `<dir>/catalog` by default: the path and the
         // substrate the C++ engine uses for its catalog RocksDB, so a C++ engine
         // can open the directory the port wrote. `[storage] catalog_dir` may
@@ -872,10 +876,8 @@ impl Engine {
                     last_cleanup_ts: std::sync::atomic::AtomicU64::new(0),
                 },
                 dir,
-                snapshot_dir: options
-                    .snapshot_dir
-                    .clone()
-                    .unwrap_or_else(|| dir_for.clone().join("snapshot")),
+                snapshot_dir,
+                snapshot_root,
                 persistence,
                 index_epoch: std::sync::atomic::AtomicU64::new(0),
                 mirrored_ts: std::sync::atomic::AtomicU64::new(0),
@@ -3204,7 +3206,7 @@ impl Engine {
     /// `WalCmdCreateIndexV2`, …). The catalog writes are still applied to the
     /// store by `commit_at`; replay deliberately skips typed DDL (the catalog
     /// is durable at commit), so this only changes the WAL's bytes.
-    async fn table_ddl_lock(&self, table: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn table_ddl_lock(&self, table: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let key = self.table_key(table);
         let lock = {
             let mut locks = self.table_ddl_locks.lock().unwrap();
