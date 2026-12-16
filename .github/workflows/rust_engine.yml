@@ -275,18 +275,29 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - name: Install tla2tools.jar
-        timeout-minutes: 3
+      - name: Prepare TLA+ directories
         run: |
-          sudo mkdir -p /opt/tlaplus
-          mkdir -p .scratch/tla/tmp .scratch/tla/TxnCommit \
+          mkdir -p .scratch/tlaplus .scratch/tla/tmp .scratch/tla/TxnCommit \
             .scratch/tla/CheckpointSchema .scratch/tla/WalRecovery \
             .scratch/tla/MvccConflict .scratch/tla/RowAllocator \
             .scratch/tla/MemIndexLifecycle
-          curl -fsSL --retry 3 -o .scratch/tla/tmp/tla2tools.jar \
-            https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
-          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  .scratch/tla/tmp/tla2tools.jar" | sha256sum -c -
-          sudo mv .scratch/tla/tmp/tla2tools.jar /opt/tlaplus/tla2tools.jar
+      - name: Cache tla2tools.jar
+        uses: actions/cache@v4
+        with:
+          path: .scratch/tlaplus/tla2tools.jar
+          key: ${{ runner.os }}-tla2tools-v1.8.0-b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7
+      - name: Install tla2tools.jar
+        timeout-minutes: 3
+        run: |
+          set -euo pipefail
+          jar=.scratch/tlaplus/tla2tools.jar
+          if [ ! -f "$jar" ]; then
+            curl -fsSL --retry 3 -o "$jar" \
+              https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar
+          fi
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  $jar" | sha256sum -c -
+          sudo mkdir -p /opt/tlaplus
+          sudo cp "$jar" /opt/tlaplus/tla2tools.jar
           sudo chmod 644 /opt/tlaplus/tla2tools.jar
       - name: TxnCommit
         timeout-minutes: 5

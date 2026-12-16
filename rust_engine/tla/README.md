@@ -48,9 +48,11 @@ java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC \
 
 CI runs the same commands in the `tla` job of
 `.github/workflows/rust_engine.yml`, with per-step timeouts and
-`-Djava.io.tmpdir` pointed at `.scratch/tla/tmp`. A run passes only when TLC
-reports `0 states left on queue` (`complete state graph search`); a timeout or
-a truncated exploration is not a pass.
+`-Djava.io.tmpdir` pointed at `.scratch/tla/tmp`. The pinned jar is restored
+from the GitHub Actions cache (keyed by its SHA-256) and downloaded only on a
+cache miss. A run passes only when TLC reports `0 states left on queue`
+(`complete state graph search`); a timeout or a truncated exploration is not a
+pass.
 
 ## Models
 
