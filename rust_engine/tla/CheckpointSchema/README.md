@@ -20,7 +20,7 @@ publication order.
 
 `TypeOK`, `MirrorComplete`, `EncodeMatchesBoundSchema`, `WrittenColsUseEncode`,
 `WrittenRowsFromInputs`, `WrittenCellsAvailable`,
-`CatalogReferencesWrittenFiles`, `CrashSafeCatalogFiles`,
+`CatalogReferencesWrittenFiles`, `CrashSafeCatalogFiles`, `LiveRowsReadable`,
 `SweepBeforeRewrite`, `NoBufferCellForAbsentRow`, `BufferExactAfterDone`,
 `UnpackableKeepsBufferAndFloor`, `MirroredFloorOnlyAfterCheckpoint`,
 `RetiredCellsKept`, `DdlEffectsBeforePublish`.

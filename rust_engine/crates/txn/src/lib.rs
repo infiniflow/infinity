@@ -331,6 +331,30 @@ impl WalLog {
 
 /// Owns the WAL + KV pair and hands out transactions.
 pub struct TxnManager {
+    inner: Arc<TxnManagerInner>,
+}
+
+impl std::ops::Deref for TxnManager {
+    type Target = TxnManagerInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+
+impl Clone for TxnManager {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+/// The shared state behind a [`TxnManager`] handle. A handle is cheap to
+/// clone, so an owned task can keep the manager alive while it finishes a
+/// commit or standalone WAL operation after the caller future is dropped.
+#[doc(hidden)]
+pub struct TxnManagerInner {
     store: Arc<dyn MetaStore>,
     /// Where a transaction's **catalog** records land.
     ///
@@ -451,6 +475,11 @@ pub struct TxnManager {
     /// ts, so a higher standalone write cannot publish past a reserved turn.
     bottom_txns: Mutex<std::collections::BTreeMap<TxnTimeStamp, BottomState>>,
     bottom_notify: tokio::sync::Notify,
+    /// Turns handed from a caller's [`WriteTurn`] to an owned commit task.
+    /// While a ts is in this set, `WriteTurn::drop` must not release the turn
+    /// or cancel its reserved bottom: the owned task will do both when the
+    /// commit finishes, so dropping the caller future cannot split the commit.
+    turn_handoff: Mutex<std::collections::HashSet<TxnTimeStamp>>,
 }
 
 /// One entry of `NewTxnManager::check_txn_map_`: what a transaction that took a
@@ -508,6 +537,11 @@ impl WriteTurn<'_> {
 
 impl Drop for WriteTurn<'_> {
     fn drop(&mut self) {
+        // An owned commit task may have taken over this turn: it must release
+        // the turn and its reserved bottom only after the commit finishes.
+        if self.manager.turn_is_handed_off(self.ts) {
+            return;
+        }
         // Release the turn first (so a larger writer cannot race the bottom
         // removal), then cancel a bottom reservation that never reached commit.
         // A committed transaction's entry is `Pending`/`Done`, so this is a
@@ -688,6 +722,27 @@ tokio::task_local! {
     static COMMIT_SYNC_PAUSE: (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>);
 }
 
+#[cfg(test)]
+async fn scope_commit_test_locals<F: std::future::Future>(
+    pause: Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>,
+    fail_after_sync: bool,
+    future: F,
+) -> F::Output {
+    if let Some(pair) = pause {
+        if fail_after_sync {
+            COMMIT_SYNC_PAUSE
+                .scope(pair, FAIL_AFTER_WAL_SYNC.scope((), future))
+                .await
+        } else {
+            COMMIT_SYNC_PAUSE.scope(pair, future).await
+        }
+    } else if fail_after_sync {
+        FAIL_AFTER_WAL_SYNC.scope((), future).await
+    } else {
+        future.await
+    }
+}
+
 /// Observes WAL admission for one statement. Commit results can distinguish a
 /// pre-WAL rejection from an error whose effect must be checked by the caller.
 pub async fn observe_wal<F: std::future::Future>(statement: F) -> (F::Output, WalProgress) {
@@ -798,41 +853,44 @@ impl TxnManager {
         // alone). The reservation is permanent: the startup checkpoint takes
         // `current + 4` and every later commit is offset by the same two.
         let start_ts = max_ts.max(applied_ts);
-        let manager = Self {
-            catalog_store: store.clone(),
-            store,
-            table_ids: Mutex::new(HashMap::new()),
-            wal: WalLog::new(wal),
-            wal_path,
-            next_txn_id: AtomicU64::new(max_id + 1),
-            // A checkpoint may have truncated the WAL, so the applied marker in
-            // the KV store is the other source of the timestamp high-water mark.
-            // The reference seeds both pointers from `start_ts`, the checkpoint
-            // frame's commit ts (`NewTxnManager(..., start_ts)`).
-            current_ts: AtomicU64::new(start_ts),
-            prepare_commit_ts: AtomicU64::new(start_ts + 2),
-            max_applied: AtomicU64::new(applied_ts),
-            last_appended: AtomicU64::new(max_ts),
-            last_appended_seq: AtomicU64::new(0),
-            wal_synced_seq: Arc::new(AtomicU64::new(0)),
-            synced: AtomicU64::new(applied_ts),
-            last_frame: AtomicU64::new(applied_ts),
-            wal_synced: Arc::new(AtomicU64::new(start_ts)),
-            sync_in_flight: std::sync::atomic::AtomicBool::new(false),
-            sync_notify: tokio::sync::Notify::new(),
-            wal_flush: AtomicU64::new(DEFAULT_WAL_FLUSH as u64),
-            last_wal_sync_ms: AtomicU64::new(0),
-            total_committed: AtomicU64::new(0),
-            total_rolled_back: AtomicU64::new(0),
-            write_ts: Mutex::new(write_ts),
-            active: Arc::new(Mutex::new(HashMap::new())),
-            kv_clock: Mutex::new((0, 0)),
-            candidates: Mutex::new(std::collections::BTreeMap::new()),
-            commit_lock: tokio::sync::Mutex::new(()),
-            turns: Mutex::new(std::collections::BTreeSet::new()),
-            turn_notify: tokio::sync::Notify::new(),
-            bottom_txns: Mutex::new(std::collections::BTreeMap::new()),
-            bottom_notify: tokio::sync::Notify::new(),
+        let manager = TxnManager {
+            inner: Arc::new(TxnManagerInner {
+                catalog_store: store.clone(),
+                store,
+                table_ids: Mutex::new(HashMap::new()),
+                wal: WalLog::new(wal),
+                wal_path,
+                next_txn_id: AtomicU64::new(max_id + 1),
+                // A checkpoint may have truncated the WAL, so the applied marker in
+                // the KV store is the other source of the timestamp high-water mark.
+                // The reference seeds both pointers from `start_ts`, the checkpoint
+                // frame's commit ts (`NewTxnManager(..., start_ts)`).
+                current_ts: AtomicU64::new(start_ts),
+                prepare_commit_ts: AtomicU64::new(start_ts + 2),
+                max_applied: AtomicU64::new(applied_ts),
+                last_appended: AtomicU64::new(max_ts),
+                last_appended_seq: AtomicU64::new(0),
+                wal_synced_seq: Arc::new(AtomicU64::new(0)),
+                synced: AtomicU64::new(applied_ts),
+                last_frame: AtomicU64::new(applied_ts),
+                wal_synced: Arc::new(AtomicU64::new(start_ts)),
+                sync_in_flight: std::sync::atomic::AtomicBool::new(false),
+                sync_notify: tokio::sync::Notify::new(),
+                wal_flush: AtomicU64::new(DEFAULT_WAL_FLUSH as u64),
+                last_wal_sync_ms: AtomicU64::new(0),
+                total_committed: AtomicU64::new(0),
+                total_rolled_back: AtomicU64::new(0),
+                write_ts: Mutex::new(write_ts),
+                active: Arc::new(Mutex::new(HashMap::new())),
+                kv_clock: Mutex::new((0, 0)),
+                candidates: Mutex::new(std::collections::BTreeMap::new()),
+                commit_lock: tokio::sync::Mutex::new(()),
+                turns: Mutex::new(std::collections::BTreeSet::new()),
+                turn_notify: tokio::sync::Notify::new(),
+                bottom_txns: Mutex::new(std::collections::BTreeMap::new()),
+                bottom_notify: tokio::sync::Notify::new(),
+                turn_handoff: Mutex::new(std::collections::HashSet::new()),
+            }),
         };
         // `Storage::Init` -> `RecoverMemIndex` -> `BeginRecoveryTxn`: the
         // reference begins one transaction before its startup checkpoint, so it
@@ -846,7 +904,9 @@ impl TxnManager {
     /// catalog records in (`<dir>/catalog` while rows live in
     /// `<dir>/persistence`).
     pub fn with_catalog_store(mut self, store: Arc<dyn MetaStore>) -> Self {
-        self.catalog_store = store;
+        Arc::get_mut(&mut self.inner)
+            .expect("TxnManager::with_catalog_store requires an unshared manager")
+            .catalog_store = store;
         self
     }
 
@@ -1359,12 +1419,50 @@ impl TxnManager {
             let _commit = self.commit_lock.lock().await;
             return Ok(self.current_ts() + 1);
         }
-        // `NewTxnManager::GetWriteCommitTS`: `prepare_commit_ts_ += 2`, taken
-        // *before* the conflict check, so a rolled-back transaction still spends
-        // its timestamp - the reference never hands the same value out twice.
-        let turn = self.reserve_commit_ts();
-        let commit_ts = turn.ts();
-        self.commit_at(txn, commit_ts).await
+        // The whole write commit runs in an owned task: once it takes a turn
+        // and reaches the WAL writer, dropping the caller future must not
+        // release the turn or drop the transaction while the detached append
+        // can still persist a frame. The task owns the turn until completion.
+        let manager = self.clone();
+        let observation = capture_wal_observation();
+        #[cfg(test)]
+        let (pause, fail_after_sync) = (
+            COMMIT_SYNC_PAUSE.try_with(|pair| pair.clone()).ok(),
+            FAIL_AFTER_WAL_SYNC.try_with(|_| ()).is_ok(),
+        );
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned commit must finish its turn, WAL append and apply after a cancelled caller"
+        )]
+        let handle = tokio::task::spawn(async move {
+            let result = with_wal_observation(observation, async {
+                // `NewTxnManager::GetWriteCommitTS`: `prepare_commit_ts_ += 2`,
+                // taken *before* the conflict check, so a rolled-back
+                // transaction still spends its timestamp - the reference never
+                // hands the same value out twice.
+                let turn = manager.reserve_commit_ts();
+                let commit_ts = turn.ts();
+                #[cfg(test)]
+                let result = scope_commit_test_locals(
+                    pause,
+                    fail_after_sync,
+                    manager.commit_at_owned(txn, commit_ts),
+                )
+                .await;
+                #[cfg(not(test))]
+                let result = manager.commit_at_owned(txn, commit_ts).await;
+                // Release the turn only after the commit has finished.
+                drop(turn);
+                result
+            })
+            .await;
+            let _ = sender.send(result);
+        });
+        drop(handle);
+        receiver
+            .await
+            .map_err(|_| Error::Txn("owned commit task dropped".into()))?
     }
 
     /// Takes the next write commit timestamp without committing anything.
@@ -1445,6 +1543,20 @@ impl TxnManager {
         }
     }
 
+    fn turn_is_handed_off(&self, commit_ts: TxnTimeStamp) -> bool {
+        self.turn_handoff.lock().unwrap().contains(&commit_ts)
+    }
+
+    fn hand_off_turn(&self, commit_ts: TxnTimeStamp) {
+        self.turn_handoff.lock().unwrap().insert(commit_ts);
+    }
+
+    fn finish_handed_off_turn(&self, commit_ts: TxnTimeStamp) {
+        self.turn_done(commit_ts);
+        self.cancel_reserved_bottom(commit_ts);
+        self.turn_handoff.lock().unwrap().remove(&commit_ts);
+    }
+
     /// Commits a write transaction whose commit timestamp was already taken by
     /// [`Self::reserve_commit_ts`].
     ///
@@ -1466,6 +1578,59 @@ impl TxnManager {
     }
 
     pub async fn commit_at(&self, txn: Txn, commit_ts: TxnTimeStamp) -> Result<TxnTimeStamp> {
+        // The caller owns a `WriteTurn` for this ts, which may be a separate
+        // local or task. Hand the turn to the owned commit task so dropping the
+        // caller future cannot release it while the commit is still running.
+        self.hand_off_turn(commit_ts);
+        let manager = self.clone();
+        let observation = capture_wal_observation();
+        #[cfg(test)]
+        let (pause, fail_after_sync) = (
+            COMMIT_SYNC_PAUSE.try_with(|pair| pair.clone()).ok(),
+            FAIL_AFTER_WAL_SYNC.try_with(|_| ()).is_ok(),
+        );
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned commit must finish WAL sync and bottom publication after a cancelled caller"
+        )]
+        let handle = tokio::task::spawn(async move {
+            struct TurnOwner {
+                manager: TxnManager,
+                ts: TxnTimeStamp,
+            }
+            impl Drop for TurnOwner {
+                fn drop(&mut self) {
+                    self.manager.finish_handed_off_turn(self.ts);
+                }
+            }
+            let _turn = TurnOwner {
+                manager: manager.clone(),
+                ts: commit_ts,
+            };
+            let result = with_wal_observation(observation, async {
+                #[cfg(test)]
+                let result = scope_commit_test_locals(
+                    pause,
+                    fail_after_sync,
+                    manager.commit_at_owned(txn, commit_ts),
+                )
+                .await;
+                #[cfg(not(test))]
+                let result = manager.commit_at_owned(txn, commit_ts).await;
+                result
+            })
+            .await;
+            drop(_turn);
+            let _ = sender.send(result);
+        });
+        drop(handle);
+        receiver
+            .await
+            .map_err(|_| Error::Txn("owned commit task dropped".into()))?
+    }
+
+    async fn commit_at_owned(&self, txn: Txn, commit_ts: TxnTimeStamp) -> Result<TxnTimeStamp> {
         let (ts, durability) = self
             .commit_at_deferred_with_inner(txn, commit_ts, async |_| Ok(()), true)
             .await?;
@@ -2184,6 +2349,27 @@ impl TxnManager {
     }
 
     async fn write_checkpoint(&self, frame_ts: TxnTimeStamp) -> Result<()> {
+        // The whole checkpoint transaction (turn, rotate+append and its
+        // standalone finalization) runs in an owned task: cancelling the
+        // caller cannot skip recording the frame or finalizing the turn while
+        // the detached WAL operation still rotates and appends.
+        let manager = self.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned checkpoint must finish rotation, append and bookkeeping after a cancelled caller"
+        )]
+        let handle = tokio::task::spawn(async move {
+            let result = manager.write_checkpoint_owned(frame_ts).await;
+            let _ = sender.send(result);
+        });
+        drop(handle);
+        receiver
+            .await
+            .map_err(|_| Error::Txn("owned checkpoint task dropped".into()))?
+    }
+
+    async fn write_checkpoint_owned(&self, frame_ts: TxnTimeStamp) -> Result<()> {
         let _commit = self.commit_lock.lock().await;
         // The manager's high-water marks are always current; a directory that
         // holds nothing yet has none of them set.
@@ -2260,6 +2446,23 @@ impl TxnManager {
     /// (`CleanupTxnStore::ToWalEntry`). Replay ignores it; the frame exists so
     /// a cleanup is visible in the log exactly as it is in the reference's.
     pub async fn append_cleanup(&self) -> Result<()> {
+        let manager = self.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned cleanup must finish its WAL append, sync and finalization after a cancelled caller"
+        )]
+        let handle = tokio::task::spawn(async move {
+            let result = manager.append_cleanup_owned().await;
+            let _ = sender.send(result);
+        });
+        drop(handle);
+        receiver
+            .await
+            .map_err(|_| Error::Txn("owned cleanup task dropped".into()))?
+    }
+
+    async fn append_cleanup_owned(&self) -> Result<()> {
         let _commit = self.commit_lock.lock().await;
         if self.current_ts.load(Ordering::SeqCst) == 0
             && self.prepare_commit_ts.load(Ordering::SeqCst) == 0

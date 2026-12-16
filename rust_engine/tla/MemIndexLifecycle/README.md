@@ -9,9 +9,9 @@ failure/retry, drop race and dump-batch queue accounting for in-memory indexes.
 |---|---|
 | `KeyProbe` / `TableProbeBytes` vs `OracleProbe`: HNSW max, SPANN tail+published, PLAID excluded, text counted, frozen rows separate | `index_build.rs` `memindex_bytes_probe` / `memindex_bytes_inner` |
 | `ProbeTable` delta update, `SweepAll` full refresh; failed probe retains cached charge/total | `refresh_memindex_charge`, `recompute_memindex_total` |
-| `QueueBatch`/`FinishBatch`, `MaxDumpBatches = 2 * workers` | `reclaim.rs:354` `dump_in_parallel` (`2 * scheduler().workers()`) |
-| `CheckpointWriteLock`/`Unlock`, `StageImport`/`FinishImport` (write-side marker, requires no claims), `BeginClaim` try_read, `CheckStaging4` decisive check | `flush_lock` write/read split, `stage_import` (write lock), `dump_index_transaction` |
-| `BeginClaim`/`EndClaim`, `ClaimKeys`, `MaxParallel`, `QueueBatch`/`FinishBatch` with `LiveClaimsHaveBatch` | `claim_dump_slot`, `dump_in_parallel` (active dump batch slot required; finish only when idle) |
+| `QueueBatch`/`FinishBatch`, `MaxDumpBatches = 2 * workers` | `reclaim.rs:354` `dump_in_parallel` (`2 * scheduler().workers()`, per invocation; direct `DumpIndex` requests bypass batches) |
+| `CheckpointWriteLock`/`Unlock`, `StageImport`/`FinishImport` (write-side marker, requires no claims), `BeginClaim`/`BeginDirectClaim` try_read, `CheckStaging4` decisive check | `flush_lock` write/read split, `stage_import` (write lock), `dump_index_transaction` |
+| `BeginClaim`/`EndClaim`, `BeginDirectClaim`, `ClaimKeys`, `MaxParallel`, `QueueBatch`/`FinishBatch` with `LiveClaimsHaveBatch` | `claim_dump_slot`, `dump_in_parallel` (batch-owned claims require an active batch slot; direct `DumpIndex` claims require none; `FinishBatch` waits only for batch-owned claims) |
 | `FreezeTail4`, `FailSeal4`, `PublishChunk(rows)`, `frozen_rows`, `covered4`, `seal_failed` | secondary seal / `write_frozen_secondary_tail`, failed-segment retention, chunk coverage as a row set with holes |
 | `DropIndex`, `NoLatePublish`, `NoPublishWhileStaging` | drop table/index vs queued/executing dump; no publish after drop or while staging |
 
@@ -36,11 +36,14 @@ failure/retry, drop race and dump-batch queue accounting for in-memory indexes.
   failed probe keeps cached charge and leaves other tables free to refresh. A
   full sweep re-probes every unlocked table even when another table fails.
 - Claims are counts capped at 1 per key and total concurrent claimed keys capped
-  at `MaxParallel = 2`; a claim requires an active batch slot, and a batch can
-  finish only when no claim is active. `batches` is capped at
-  `MaxDumpBatches = 2 * Workers` (the `reclaim.rs` fan-out limit). Dump file
-  contents and per-segment chunk offsets beyond the row-coverage abstraction
-  are not modeled.
+  at `MaxParallel = 2`; batch-owned claims require an active batch slot, and a
+  batch can finish only when no batch-owned claim is active. Direct `DumpIndex`
+  claims (`BeginDirectClaim`, `direct[k] = TRUE`) take no batch slot and do not
+  block `FinishBatch`. `batches` is capped at `MaxDumpBatches = 2 * Workers` for
+  one `dump_in_parallel` invocation (`reclaim.rs` fan-out limit); the model
+  represents one invocation at a time and does not assert a global cap across
+  overlapping invocations. Dump file contents and per-segment chunk offsets
+  beyond the row-coverage abstraction are not modeled.
 - `PublishChunk` publishes any nonempty subset of `frozen_rows` into
   `covered4`, so a hole is representable; remaining rows stay frozen for retry.
   `stage_import` takes the write side of `flush_lock` (mutually exclusive with
@@ -60,7 +63,7 @@ failure/retry, drop race and dump-batch queue accounting for in-memory indexes.
 
 | Config | Purpose | Result |
 |---|---|---|
-| `MemIndexLifecycle.cfg` | base invariants, Keys `{1,2,3,4}`, Tables `{1,2}`, MaxParallel 2, Workers 1, MaxDumpBatches 2 | exit 0, 1,731,672 distinct states, complete |
+| `MemIndexLifecycle.cfg` | base invariants, Keys `{1,2,3,4}`, Tables `{1,2}`, MaxParallel 2, Workers 1, MaxDumpBatches 2 | exit 0, 5,430,324 distinct states, complete |
 
 ## Mutation record
 

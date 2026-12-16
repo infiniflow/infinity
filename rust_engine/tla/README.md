@@ -80,7 +80,7 @@ Latest local complete-enumeration results (all on TLC
 | `MvccConflict.cfg` | 450,283 | exit 0, complete |
 | `RowAllocator.cfg` | 7,685 | exit 0, complete |
 | `RowAllocatorCompact.cfg` | 940 | exit 0, complete |
-| `MemIndexLifecycle.cfg` | 1,731,672 | exit 0, complete |
+| `MemIndexLifecycle.cfg` | 5,430,324 | exit 0, complete |
 
 Every config finished with `0 states left on queue`.
 

@@ -1078,12 +1078,69 @@ async fn cancelling_a_non_deferred_commit_during_post_append_sync_finishes_botto
     reached.acquire().await.unwrap().forget();
     task.abort();
     let _ = task.await;
+    // The commit is owned: cancelling its caller does not abandon the paused
+    // post-append sync or publish the bottom before it completes.
+    assert!(
+        m.current_ts() < ts,
+        "the bottom must not publish while the post-append sync is still paused"
+    );
+    release.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while m.current_ts() < ts {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the owned commit must finish its sync and publish the bottom after cancellation");
     assert_eq!(
         m.current_ts(),
         ts,
         "the cancellation guard must finish the applied commit's bottom"
     );
     drop(turn);
+}
+
+/// A direct `commit` caller cancelled while its post-append sync is paused
+/// must not publish the bottom early or abandon the durability step: the
+/// owned commit task finishes the sync and then publishes.
+#[tokio::test]
+async fn cancelling_a_direct_commit_keeps_it_owned_through_sync() {
+    let dir = scratch_dir("cancel-direct-commit-");
+    let m = std::sync::Arc::new(manager(dir.path()).await);
+    let reached = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let before = m.prepare_commit_ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 0), b"owned".to_vec());
+    let m_task = std::sync::Arc::clone(&m);
+    let reached_task = std::sync::Arc::clone(&reached);
+    let release_task = std::sync::Arc::clone(&release);
+    let task = tokio::spawn(async move {
+        COMMIT_SYNC_PAUSE
+            .scope((reached_task, release_task), m_task.commit(t))
+            .await
+    });
+
+    reached.acquire().await.unwrap().forget();
+    let ts = before + 2;
+    task.abort();
+    let _ = task.await;
+    assert!(
+        m.current_ts() < ts,
+        "a cancelled direct commit must stay unpublished while its sync is paused"
+    );
+    release.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while m.current_ts() < ts {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the owned direct commit must finish its sync and publish the bottom");
+    assert_eq!(
+        m.store.get(&row("default_db.t", 0)).unwrap(),
+        Some(b"owned".to_vec())
+    );
 }
 
 /// A deferred commit's bottom belongs to the caller's row/DDL effects. Dropping

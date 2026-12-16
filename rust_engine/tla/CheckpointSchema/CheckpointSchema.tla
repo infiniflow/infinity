@@ -451,6 +451,20 @@ CatalogReferencesWrittenFiles ==
 CrashSafeCatalogFiles ==
     catalog_cols \subseteq disk_files
 
+\* Live readability after a checkpoint: every committed row's live-schema cells
+\* are on disk (written_cols), still buffered, or a missing column file the
+\* reader reconstructs with the live schema's default (`ensure_block_columns`
+\* in blocks/engine.rs fills a missing live column for a block that has a
+\* version; in this model a live column missing from written_cols is exactly
+\* one added after the checkpoint bound).
+LiveRowsReadable ==
+    (ckpt_state = "done" /\ packable) =>
+    \A r \in Rows : row_ts[r] > 0 =>
+      \A c \in LiveSchema :
+        \/ (r \in mirror_rows /\ c \in written_cols)
+        \/ (r \in pending /\ c \in pending_cells[r])
+        \/ (r \in mirror_rows /\ create_ts[c] > bound)
+
 SweepBeforeRewrite ==
     (ckpt_state = "gate_held" => encode_cols \subseteq disk_files)
     /\ (ckpt_state = "swept" => encode_cols \subseteq disk_files)

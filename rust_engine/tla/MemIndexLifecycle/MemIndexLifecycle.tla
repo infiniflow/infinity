@@ -8,7 +8,8 @@
 (*   PLAID/SMVE not counted, secondary frozen sealing tail tracked         *)
 (*   separately), refresh_memindex_charge (delta cache),                   *)
 (*   recompute_memindex_total (full sweep), claim_dump_slot,               *)
-(*   dump_in_parallel (MaxDumpBatches = 2 * workers, reclaim.rs:354),      *)
+(*   dump_in_parallel (MaxDumpBatches = 2 * workers per invocation,          *)
+(*   reclaim.rs:354; direct DumpIndex claims bypass batch slots),          *)
 (*   dump_index_transaction (flush_lock try_read, staging import decisive  *)
 (*   check, seal, publish, late drop), failed seal retains frozen rows for *)
 (*   retry; chunk coverage is a row set with holes, not an interval.       *)
@@ -40,14 +41,14 @@ DropKeys == {1, 4}
 VARIABLES
     hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
     frozen_rows, covered4,
-    claim, locked, dropped, published4,
+    claim, direct, locked, dropped, published4,
     cache, total, last_op, probe_fail_total,
     seal_failed, staged_publish,
     flush_writer, staging, batches, checked4, seal_ok4
 
 vars == <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
           frozen_rows, covered4,
-          claim, locked, dropped, published4, cache, total, last_op,
+          claim, direct, locked, dropped, published4, cache, total, last_op,
           probe_fail_total, seal_failed, staged_publish,
           flush_writer, staging, batches, checked4, seal_ok4>>
 
@@ -70,6 +71,7 @@ TableLocked(t) ==
     IF t = 1 THEN locked[1] ELSE locked[4]
 
 ClaimedKeys == {k \in ClaimKeys : claim[k] > 0}
+BatchClaimedKeys == {k \in ClaimKeys : claim[k] > 0 /\ ~direct[k]}
 
 Init ==
     /\ hnsw_c = 0
@@ -81,6 +83,7 @@ Init ==
     /\ frozen_rows = {}
     /\ covered4 = {}
     /\ claim = [k \in Keys |-> 0]
+    /\ direct = [k \in Keys |-> FALSE]
     /\ locked = [k \in Keys |-> FALSE]
     /\ dropped = [k \in Keys |-> FALSE]
     /\ published4 = 0
@@ -105,7 +108,7 @@ GrowHnswC ==
     /\ UNCHANGED <<hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, staging, batches, checked4, seal_ok4>>
+                   flush_writer, staging, batches, checked4, seal_ok4, direct>>
 
 GrowHnswS ==
     /\ ~dropped[1]
@@ -115,7 +118,7 @@ GrowHnswS ==
     /\ UNCHANGED <<hnsw_c, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, staging, batches, checked4, seal_ok4>>
+                   flush_writer, staging, batches, checked4, seal_ok4, direct>>
 
 GrowSpannT ==
     /\ ~dropped[2]
@@ -125,7 +128,7 @@ GrowSpannT ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, staging, batches, checked4, seal_ok4>>
+                   flush_writer, staging, batches, checked4, seal_ok4, direct>>
 
 GrowSpannP ==
     /\ ~dropped[2]
@@ -135,7 +138,7 @@ GrowSpannP ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, staging, batches, checked4, seal_ok4>>
+                   flush_writer, staging, batches, checked4, seal_ok4, direct>>
 
 GrowText ==
     /\ ~dropped[4]
@@ -146,7 +149,7 @@ GrowText ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, staging, batches, checked4, seal_ok4>>
+                   flush_writer, staging, batches, checked4, seal_ok4, direct>>
 
 \* ---- probe contention / flush_lock --------------------------------------
 Lock(k) ==
@@ -157,7 +160,7 @@ Lock(k) ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, dropped, published4, cache,
                    total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, staging, batches, checked4, seal_ok4>>
+                   flush_writer, staging, batches, checked4, seal_ok4, direct>>
 
 Unlock(k) ==
     /\ k \in {1, 4}
@@ -167,7 +170,7 @@ Unlock(k) ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, dropped, published4, cache,
                    total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, staging, batches, checked4, seal_ok4>>
+                   flush_writer, staging, batches, checked4, seal_ok4, direct>>
 
 \* A checkpoint/merge takes flush_lock exclusively; no dump claim (read guard)
 \* may be outstanding, and a staging import's read acquisition fails/waits.
@@ -179,7 +182,7 @@ CheckpointWriteLock ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   staging, batches, checked4, seal_ok4>>
+                   staging, batches, checked4, seal_ok4, direct>>
 
 CheckpointWriteUnlock ==
     /\ flush_writer
@@ -188,7 +191,7 @@ CheckpointWriteUnlock ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   staging, batches, checked4, seal_ok4>>
+                   staging, batches, checked4, seal_ok4, direct>>
 
 \* stage_import raises the table's staging marker while holding the read side
 \* of flush_lock; a dump's decisive check is made under the same read-side
@@ -202,7 +205,7 @@ StageImport ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, batches, checked4, seal_ok4>>
+                   flush_writer, batches, checked4, seal_ok4, direct>>
 
 FinishImport ==
     /\ staging
@@ -211,7 +214,7 @@ FinishImport ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, batches, checked4, seal_ok4>>
+                   flush_writer, batches, checked4, seal_ok4, direct>>
 
 \* ---- probes, delta cache and full sweep ---------------------------------
 \* Delta update (refresh_memindex_charge): success replaces this table's
@@ -230,7 +233,7 @@ ProbeTable(t) ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    seal_failed, staged_publish, flush_writer, staging,
-                   batches, checked4, seal_ok4>>
+                   batches, checked4, seal_ok4, direct>>
 
 \* Full sweep (recompute_memindex_total): every unlocked table is re-probed
 \* and rewritten even if another table's probe fails; the locked table keeps
@@ -247,11 +250,12 @@ SweepAll ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    seal_failed, staged_publish, flush_writer, staging,
-                   batches, checked4, seal_ok4>>
+                   batches, checked4, seal_ok4, direct>>
 
 \* ---- dump batches queue / claims ----------------------------------------
-\* dump_in_parallel caps concurrent dump batches at 2 * workers
-\* (reclaim.rs:354).
+\* One invocation of dump_in_parallel caps its concurrent dump batches at
+\* 2 * workers (reclaim.rs:354). Direct DumpIndex requests do not enter
+\* dump_in_parallel and take no batch slot.
 QueueBatch ==
     /\ batches < MaxDumpBatches
     /\ batches' = batches + 1
@@ -259,20 +263,22 @@ QueueBatch ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, staging, checked4, seal_ok4>>
+                   flush_writer, staging, checked4, seal_ok4, direct>>
 
 FinishBatch ==
     /\ batches > 0
-    /\ Cardinality(ClaimedKeys) = 0
+    /\ Cardinality(BatchClaimedKeys) = 0
     /\ batches' = batches - 1
     /\ last_op' = "other"
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, staging, checked4, seal_ok4>>
+                   flush_writer, staging, checked4, seal_ok4, direct>>
 
 \* A dump early try_read fails (skips) while a checkpoint writer holds
 \* flush_lock; otherwise it takes a shared read guard (represented by claim).
+\* Batch-owned claims require an active dump batch; direct DumpIndex claims
+\* do not.
 BeginClaim(k) ==
     /\ k \in ClaimKeys
     /\ claim[k] = 0
@@ -281,6 +287,23 @@ BeginClaim(k) ==
     /\ batches > 0
     /\ Cardinality(ClaimedKeys) < MaxParallel
     /\ claim' = [claim EXCEPT ![k] = claim[k] + 1]
+    /\ direct' = [direct EXCEPT ![k] = FALSE]
+    /\ checked4' = (IF k = 4 THEN FALSE ELSE checked4)
+    /\ seal_ok4' = (IF k = 4 THEN FALSE ELSE seal_ok4)
+    /\ last_op' = "other"
+    /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
+                   frozen_rows, covered4, locked, dropped, published4, cache,
+                   total, probe_fail_total, seal_failed, staged_publish,
+                   flush_writer, staging, batches>>
+
+BeginDirectClaim(k) ==
+    /\ k \in ClaimKeys
+    /\ claim[k] = 0
+    /\ ~dropped[k]
+    /\ ~flush_writer
+    /\ Cardinality(ClaimedKeys) < MaxParallel
+    /\ claim' = [claim EXCEPT ![k] = claim[k] + 1]
+    /\ direct' = [direct EXCEPT ![k] = TRUE]
     /\ checked4' = (IF k = 4 THEN FALSE ELSE checked4)
     /\ seal_ok4' = (IF k = 4 THEN FALSE ELSE seal_ok4)
     /\ last_op' = "other"
@@ -293,6 +316,7 @@ EndClaim(k) ==
     /\ k \in ClaimKeys
     /\ claim[k] = 1
     /\ claim' = [claim EXCEPT ![k] = claim[k] - 1]
+    /\ direct' = [direct EXCEPT ![k] = FALSE]
     /\ checked4' = (IF k = 4 THEN FALSE ELSE checked4)
     /\ seal_ok4' = (IF k = 4 THEN FALSE ELSE seal_ok4)
     /\ last_op' = "other"
@@ -317,7 +341,7 @@ CheckStaging4 ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, staging, batches>>
+                   flush_writer, staging, batches, direct>>
 
 \* Seal moves the live text tail into the retained frozen row set; probe no
 \* longer counts it. Only rows not already covered enter the frozen set.
@@ -336,7 +360,7 @@ FreezeTail4 ==
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, covered4,
                    claim, locked, dropped, published4, cache, total,
                    probe_fail_total, seal_failed, staged_publish,
-                   flush_writer, staging, batches, checked4, seal_ok4>>
+                   flush_writer, staging, batches, checked4, seal_ok4, direct>>
 
 \* Failed seal releases the claim and retains the frozen rows for retry.
 FailSeal4 ==
@@ -344,6 +368,7 @@ FailSeal4 ==
     /\ ~dropped[4]
     /\ frozen_rows /= {}
     /\ claim' = [claim EXCEPT ![4] = claim[4] - 1]
+    /\ direct' = [direct EXCEPT ![4] = FALSE]
     /\ checked4' = FALSE
     /\ seal_ok4' = FALSE
     /\ seal_failed' = TRUE
@@ -374,7 +399,7 @@ PublishChunk(rows) ==
     /\ last_op' = "publish"
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    claim, locked, dropped, cache, total, probe_fail_total,
-                   flush_writer, staging, batches, checked4, seal_ok4>>
+                   flush_writer, staging, batches, checked4, seal_ok4, direct>>
 
 DropIndex(k) ==
     /\ k \in DropKeys
@@ -395,7 +420,7 @@ DropIndex(k) ==
     /\ last_op' = "other"
     /\ UNCHANGED <<spann_t, spann_p, plaid_t, claim, locked, cache, total,
                    probe_fail_total, staged_publish, flush_writer, staging,
-                   batches, checked4, seal_ok4>>
+                   batches, checked4, seal_ok4, direct>>
 
 Next ==
     \/ GrowHnswC
@@ -414,6 +439,7 @@ Next ==
     \/ QueueBatch
     \/ FinishBatch
     \/ \E k \in ClaimKeys : BeginClaim(k)
+    \/ \E k \in ClaimKeys : BeginDirectClaim(k)
     \/ \E k \in ClaimKeys : EndClaim(k)
     \/ CheckStaging4
     \/ FreezeTail4
@@ -437,6 +463,8 @@ TypeOK ==
     /\ covered4 \subseteq RowIds
     /\ published4 \in 0..2
     /\ claim \in [Keys -> 0..2]
+    /\ direct \in [Keys -> BOOLEAN]
+    /\ \A k \in Keys : direct[k] => claim[k] = 1
     /\ cache \in [Tables -> 0..4]
     /\ total \in 0..5
     /\ staged_publish \in BOOLEAN
@@ -471,7 +499,7 @@ DumpBatchesCapped ==
     batches <= MaxDumpBatches
 
 LiveClaimsHaveBatch ==
-    Cardinality(ClaimedKeys) > 0 => batches > 0
+    Cardinality(BatchClaimedKeys) > 0 => batches > 0
 
 \* The secondary index coverage set and the in-flight frozen set are disjoint:
 \* a chunk only covers rows it actually wrote, never a row still frozen.
