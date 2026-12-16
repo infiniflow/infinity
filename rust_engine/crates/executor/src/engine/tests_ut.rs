@@ -25859,6 +25859,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_bounded_rewrite_keeps_the_live_add_column_default() {
+        let scratch = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../.scratch/checkpoint-add");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE TABLE t (id INT); INSERT INTO t VALUES (1)")
+            .await
+            .unwrap();
+        let bound = engine.txn.current_ts();
+        engine
+            .execute("ALTER TABLE t ADD COLUMN c2 INT DEFAULT 7")
+            .await
+            .unwrap();
+        engine
+            .write_blocks_bounded_async("default_db.t", bound)
+            .await
+            .unwrap();
+        let got = rows(&engine, "SELECT id, c2 FROM t").await;
+        assert_eq!(got, vec![vec!["1".to_string(), "7".to_string()]]);
+    }
+
+    #[tokio::test]
     async fn cancelling_an_add_column_task_still_finishes_its_files_and_restarts() {
         let scratch =
             std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/c4-cancel");

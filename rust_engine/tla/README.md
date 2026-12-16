@@ -70,17 +70,17 @@ Latest local complete-enumeration results (all on TLC
 
 | Spec / config | Distinct | Result |
 |---|---:|---|
-| `TxnCommit.cfg` | 12,371 | exit 0, complete |
-| `CheckpointSchema.cfg` | 3,893 | exit 0, complete |
+| `TxnCommit.cfg` | 13,057 | exit 0, complete |
+| `CheckpointSchema.cfg` | 3,933 | exit 0, complete |
 | `WalRecovery.cfg` | 962,169 | exit 0, complete |
 | `WalRecoveryNonPackable.cfg` | 477,215 | exit 0, complete |
 | `WalRecoveryMode0.cfg` | 608,967 | exit 0, complete |
 | `WalRecoveryMode2.cfg` | 1,442,313 | exit 0, complete |
 | `WalRecoveryAfterReopen.cfg` | 962,169 | exit 0, complete |
-| `MvccConflict.cfg` | 450,283 | exit 0, complete |
+| `MvccConflict.cfg` | 478,501 | exit 0, complete |
 | `RowAllocator.cfg` | 7,685 | exit 0, complete |
 | `RowAllocatorCompact.cfg` | 940 | exit 0, complete |
-| `MemIndexLifecycle.cfg` | 5,430,324 | exit 0, complete |
+| `MemIndexLifecycle.cfg` | 9,299,408 | exit 0, complete |
 
 Every config finished with `0 states left on queue`.
 
@@ -134,7 +134,7 @@ atomic reservation and ordered bottom queue.
 ## Mutation verification
 
 Each spec README records the injected mutations, the expected violated
-invariant and the result. All 46 retained mutants were run against the specs by
+invariant and the result. All 49 retained mutants were run against the specs by
 mutating a copy under `.scratch/tla/mutants/<Spec>/<mutant>/` and invoking TLC
 directly; every mutant exited 12 with the named invariant violated. The
 harness is not committed (`.scratch/` only).

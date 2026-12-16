@@ -534,8 +534,14 @@ impl Engine {
     /// metadata and copies its files back, then logs
     /// `RESTORE_TABLE_SNAPSHOT`.
     pub async fn restore_table_snapshot(&self, name: &str) -> Result<()> {
-        self.log_snapshot(self.apply_table_snapshot(name, false).await?)
-            .await
+        let name = name.to_owned();
+        self.run_admitted(move |engine| {
+            Box::pin(async move {
+                let command = engine.apply_table_snapshot(&name, false).await?;
+                engine.log_snapshot(command).await
+            })
+        })
+        .await
     }
 
     /// The restore itself, without the log entry.
@@ -569,8 +575,14 @@ impl Engine {
     /// `RESTORE DATABASE SNAPSHOT <name>`, logged as
     /// `RESTORE_DATABASE_SNAPSHOT` with one nested table command per table.
     pub async fn restore_database_snapshot(&self, name: &str) -> Result<()> {
-        self.log_snapshot(self.apply_database_snapshot(name, false).await?)
-            .await
+        let name = name.to_owned();
+        self.run_admitted(move |engine| {
+            Box::pin(async move {
+                let command = engine.apply_database_snapshot(&name, false).await?;
+                engine.log_snapshot(command).await
+            })
+        })
+        .await
     }
 
     /// See [`Self::apply_table_snapshot`]: the database-level restore without
@@ -591,8 +603,14 @@ impl Engine {
     /// `RESTORE SYSTEM SNAPSHOT <name>`, logged as `RESTORE_SYSTEM_SNAPSHOT`
     /// with one nested database command per database.
     pub async fn restore_system_snapshot(&self, name: &str) -> Result<()> {
-        self.log_snapshot(self.apply_system_snapshot(name, false).await?)
-            .await
+        let name = name.to_owned();
+        self.run_admitted(move |engine| {
+            Box::pin(async move {
+                let command = engine.apply_system_snapshot(&name, false).await?;
+                engine.log_snapshot(command).await
+            })
+        })
+        .await
     }
 
     /// See [`Self::apply_table_snapshot`]: the system-level restore without the

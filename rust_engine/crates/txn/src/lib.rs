@@ -322,7 +322,7 @@ impl WalLog {
     async fn sync(&self) -> Result<(TxnTimeStamp, u64)> {
         let (handle, appended, seq) = {
             let wal = self.wal.lock().await;
-            (wal.sync_handle(), wal.appended_ts(), wal.appended_seq())
+            (wal.sync_handle()?, wal.appended_ts(), wal.appended_seq())
         };
         WalManager::sync_handle_to_disk(handle).await?;
         Ok((appended, seq))
@@ -716,6 +716,7 @@ tokio::task_local! {
 #[cfg(test)]
 tokio::task_local! {
     static FAIL_AFTER_WAL_SYNC: ();
+    static BEFORE_BEGIN_SAMPLE: Box<dyn Fn()>;
     /// Test-only pause after a commit is applied and before its post-append
     /// sync; `(reached, release)` semaphores let a test drop the future in the
     /// exact cancellation window.
@@ -982,6 +983,8 @@ impl TxnManager {
         // `begin_ts` at or above the prune watermark.
         let (begin_ts, begin_append_seq, last_system_kv_commit_ts, last_system_commit_ts) = {
             let mut active = self.active.lock().unwrap();
+            #[cfg(test)]
+            let _ = BEFORE_BEGIN_SAMPLE.try_with(|hook| hook());
             // `NewTxnManager::BeginTxnShared`: `begin_ts = current_ts_ + 1`. It is
             // one past the last completed commit, so it is *below* this
             // transaction's own commit timestamp (which is `current_ts_ + 2`) and
@@ -1268,7 +1271,7 @@ impl TxnManager {
         self.note_appended(commit_ts, append_seq);
         self.note_standalone(op.clone(), commit_ts, append_seq, begin_ts);
         // Published in commit-ts order, like any other commit: see
-        // [`Self::write_checkpoint`].
+        // [`Self::append_checkpoint_flushed`].
         self.register_bottom(commit_ts);
         self.finish_bottom(commit_ts);
     }
@@ -1419,50 +1422,8 @@ impl TxnManager {
             let _commit = self.commit_lock.lock().await;
             return Ok(self.current_ts() + 1);
         }
-        // The whole write commit runs in an owned task: once it takes a turn
-        // and reaches the WAL writer, dropping the caller future must not
-        // release the turn or drop the transaction while the detached append
-        // can still persist a frame. The task owns the turn until completion.
-        let manager = self.clone();
-        let observation = capture_wal_observation();
-        #[cfg(test)]
-        let (pause, fail_after_sync) = (
-            COMMIT_SYNC_PAUSE.try_with(|pair| pair.clone()).ok(),
-            FAIL_AFTER_WAL_SYNC.try_with(|_| ()).is_ok(),
-        );
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "owned commit must finish its turn, WAL append and apply after a cancelled caller"
-        )]
-        let handle = tokio::task::spawn(async move {
-            let result = with_wal_observation(observation, async {
-                // `NewTxnManager::GetWriteCommitTS`: `prepare_commit_ts_ += 2`,
-                // taken *before* the conflict check, so a rolled-back
-                // transaction still spends its timestamp - the reference never
-                // hands the same value out twice.
-                let turn = manager.reserve_commit_ts();
-                let commit_ts = turn.ts();
-                #[cfg(test)]
-                let result = scope_commit_test_locals(
-                    pause,
-                    fail_after_sync,
-                    manager.commit_at_owned(txn, commit_ts),
-                )
-                .await;
-                #[cfg(not(test))]
-                let result = manager.commit_at_owned(txn, commit_ts).await;
-                // Release the turn only after the commit has finished.
-                drop(turn);
-                result
-            })
-            .await;
-            let _ = sender.send(result);
-        });
-        drop(handle);
-        receiver
-            .await
-            .map_err(|_| Error::Txn("owned commit task dropped".into()))?
+        let turn = self.reserve_commit_ts();
+        self.commit_at(txn, turn.ts()).await
     }
 
     /// Takes the next write commit timestamp without committing anything.
@@ -1578,6 +1539,17 @@ impl TxnManager {
     }
 
     pub async fn commit_at(&self, txn: Txn, commit_ts: TxnTimeStamp) -> Result<TxnTimeStamp> {
+        let (ts, durability) = self.submit_commit(txn, commit_ts, true).await?;
+        durability?;
+        Ok(ts)
+    }
+
+    async fn submit_commit(
+        &self,
+        txn: Txn,
+        commit_ts: TxnTimeStamp,
+        publish: bool,
+    ) -> Result<(TxnTimeStamp, Result<()>)> {
         // The caller owns a `WriteTurn` for this ts, which may be a separate
         // local or task. Hand the turn to the owned commit task so dropping the
         // caller future cannot release it while the commit is still running.
@@ -1608,19 +1580,23 @@ impl TxnManager {
                 manager: manager.clone(),
                 ts: commit_ts,
             };
-            let result = with_wal_observation(observation, async {
-                #[cfg(test)]
-                let result = scope_commit_test_locals(
-                    pause,
-                    fail_after_sync,
-                    manager.commit_at_owned(txn, commit_ts),
-                )
-                .await;
-                #[cfg(not(test))]
-                let result = manager.commit_at_owned(txn, commit_ts).await;
-                result
-            })
-            .await;
+            // Cancellation can reject an unadmitted write. Once the WAL job
+            // is submitted, the same owner applies the batch and waits for sync.
+            // Deferred callers still own publication after their row/file effects.
+            let commit = manager.commit_at_deferred_with_inner(
+                txn,
+                commit_ts,
+                async |_| {
+                    if sender.is_closed() {
+                        return Err(Error::Cancelled);
+                    }
+                    Ok(())
+                },
+                publish,
+            );
+            #[cfg(test)]
+            let commit = scope_commit_test_locals(pause, fail_after_sync, commit);
+            let result = with_wal_observation(observation, commit).await;
             drop(_turn);
             let _ = sender.send(result);
         });
@@ -1628,14 +1604,6 @@ impl TxnManager {
         receiver
             .await
             .map_err(|_| Error::Txn("owned commit task dropped".into()))?
-    }
-
-    async fn commit_at_owned(&self, txn: Txn, commit_ts: TxnTimeStamp) -> Result<TxnTimeStamp> {
-        let (ts, durability) = self
-            .commit_at_deferred_with_inner(txn, commit_ts, async |_| Ok(()), true)
-            .await?;
-        durability?;
-        Ok(ts)
     }
 
     /// [`Self::commit_at`] without publishing the commit.
@@ -1652,8 +1620,7 @@ impl TxnManager {
         txn: Txn,
         commit_ts: TxnTimeStamp,
     ) -> Result<(TxnTimeStamp, Result<()>)> {
-        self.commit_at_deferred_with(txn, commit_ts, async |_| Ok(()))
-            .await
+        self.submit_commit(txn, commit_ts, false).await
     }
 
     /// [`Self::commit_at_deferred`] with a step that runs **after** the conflict
@@ -2328,6 +2295,30 @@ impl TxnManager {
     /// caller that only rotates the WAL needs no mirror because it writes no
     /// store either - the frame then simply repeats the last flush's floor.
     pub async fn append_checkpoint_flushed(&self) -> Result<()> {
+        // The whole checkpoint transaction (turn, rotate+append and its
+        // standalone finalization) runs in an owned task: cancelling the
+        // caller cannot skip recording the frame or finalizing the turn while
+        // the detached WAL operation still rotates and appends.
+        let manager = self.clone();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned checkpoint must finish rotation, append and bookkeeping after a cancelled caller"
+        )]
+        let handle = tokio::task::spawn(async move {
+            let result = manager.write_checkpoint_owned().await;
+            let _ = sender.send(result);
+        });
+        drop(handle);
+        receiver
+            .await
+            .map_err(|_| Error::Txn("owned checkpoint task dropped".into()))?
+    }
+
+    async fn write_checkpoint_owned(&self) -> Result<()> {
+        let _commit = self.commit_lock.lock().await;
+        // Sample the floor after serialization so a queued WAL-only checkpoint
+        // cannot overwrite a newer checkpoint with its earlier floor.
         let frame_ts = self.synced_ts() | 1;
         // The skip is decided on the **clock**, not on the payload: the
         // reference compares against `BeginTxnShared`'s begin ts
@@ -2345,32 +2336,6 @@ impl TxnManager {
         if last > 0 && last + 2 >= begin_ts {
             return Ok(());
         }
-        self.write_checkpoint(frame_ts).await
-    }
-
-    async fn write_checkpoint(&self, frame_ts: TxnTimeStamp) -> Result<()> {
-        // The whole checkpoint transaction (turn, rotate+append and its
-        // standalone finalization) runs in an owned task: cancelling the
-        // caller cannot skip recording the frame or finalizing the turn while
-        // the detached WAL operation still rotates and appends.
-        let manager = self.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        #[expect(
-            clippy::disallowed_methods,
-            reason = "owned checkpoint must finish rotation, append and bookkeeping after a cancelled caller"
-        )]
-        let handle = tokio::task::spawn(async move {
-            let result = manager.write_checkpoint_owned(frame_ts).await;
-            let _ = sender.send(result);
-        });
-        drop(handle);
-        receiver
-            .await
-            .map_err(|_| Error::Txn("owned checkpoint task dropped".into()))?
-    }
-
-    async fn write_checkpoint_owned(&self, frame_ts: TxnTimeStamp) -> Result<()> {
-        let _commit = self.commit_lock.lock().await;
         // The manager's high-water marks are always current; a directory that
         // holds nothing yet has none of them set.
         let floor = frame_ts
@@ -2397,7 +2362,6 @@ impl TxnManager {
         // startup. The frame's own commit ts is the even value one above it.
         // Reserve through the same path as a normal write so the bottom entry
         // is in the queue before this standalone frame can finish.
-        let begin_ts = self.current_ts.load(Ordering::SeqCst) + 1;
         let turn = self.reserve_commit_ts();
         let commit_ts = turn.ts();
         let entry = WalEntry::new(

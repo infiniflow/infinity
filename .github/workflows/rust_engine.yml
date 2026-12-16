@@ -390,7 +390,7 @@ jobs:
             -metadir .scratch/tla/RowAllocator/state-compact -workers 4 \
             rust_engine/tla/RowAllocator/RowAllocator.tla
       - name: MemIndexLifecycle
-        timeout-minutes: 5
+        timeout-minutes: 8
         run: |
           set -euo pipefail
           java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC -cp /opt/tlaplus/tla2tools.jar tlc2.TLC \

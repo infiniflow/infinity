@@ -273,6 +273,7 @@ DecisionRecAt(w, ts) ==
 \* append/finish while the snapshot still holds its reservation.
 ReserveSnapshot(w) ==
     /\ EnableStandalone
+    /\ next_ts + 2 <= MaxPrepare
     /\ wstate[w] = "idle"
     /\ wstate' = [wstate EXCEPT ![w] = "reserved"]
     /\ op' = [op EXCEPT ![w] = "Snapshot"]
@@ -297,6 +298,7 @@ ReserveSnapshot(w) ==
 \* takes the next physical append sequence.
 StandaloneCleanup(v) ==
     /\ EnableStandalone
+    /\ next_ts + 2 <= MaxPrepare
     /\ wstate[v] = "idle"
     /\ LET ts == next_ts + 2
            seq == last_appended_seq + 1
@@ -439,7 +441,7 @@ CommitReserved(w) ==
 FinishBottom(w) ==
     /\ wstate[w] = "applied"
     /\ \A v \in Writers :
-         (wstate[v] = "applied") => commit_ts[v] >= commit_ts[w]
+         (wstate[v] \in {"reserved", "applied"}) => commit_ts[v] >= commit_ts[w]
     /\ wstate' = [wstate EXCEPT ![w] = "committed"]
     /\ current_ts' = Max(current_ts, commit_ts[w])
     /\ UNCHANGED <<next_ts, last_appended_seq, kv_clock_kv, kv_clock_commit,
@@ -460,7 +462,7 @@ FinishBottom(w) ==
 Restart(w) ==
     /\ wstate[w] \in {"committed", "noretry", "exhausted", "overtaken"}
     /\ \A u \in Writers \ {w} :
-         ~(wstate[u] = "begun" /\ cand_ts[w] > 0 /\
+         ~(wstate[u] \in {"begun", "reserved"} /\ cand_ts[w] > 0 /\
            snap_last[u] < cand_ts[w] /\
            ~(cand_seq[w] > 0 /\ cand_seq[w] <= snap_seq[u]))
     /\ wstate' = [wstate EXCEPT ![w] = "begun"]
@@ -487,7 +489,7 @@ PruneCandidate(v) ==
     /\ cand_ts[v] > 0
     /\ cand_kv[v] < current_ts + 1
     /\ \A u \in Writers :
-         (wstate[u] \in {"begun", "applied"} /\ u /= v) =>
+         (wstate[u] \in {"begun", "reserved", "applied"} /\ u /= v) =>
          cand_kv[v] < snap_begin[u]
     /\ cand_valid' = [cand_valid EXCEPT ![v] = FALSE]
     /\ UNCHANGED <<next_ts, current_ts, last_appended_seq, kv_clock_kv,
@@ -562,9 +564,12 @@ VisibleSnapshotFields ==
          /\ snap_commit[w] = snap_begin[w] - 1)
 
 \* A candidate still needed by an active snapshot must not have been pruned.
+ReservedAboveClock ==
+    \A w \in Writers : wstate[w] = "reserved" => commit_ts[w] > current_ts
+
 NeededCandidatesPresent ==
     \A w \in Writers :
-        wstate[w] = "begun" =>
+        wstate[w] \in {"begun", "reserved"} =>
         \A v \in Writers \ {w} :
             (cand_ts[v] > 0 /\ cand_kv[v] > 0 /\
              cand_ts[v] > snap_last[w] /\

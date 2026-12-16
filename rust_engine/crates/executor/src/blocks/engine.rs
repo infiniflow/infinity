@@ -973,6 +973,8 @@ impl Engine {
                 .schema_at(&table, bound_ts)?
                 .unwrap_or_else(|| meta.clone())
         };
+        let repair_live_columns =
+            meta.ids != encode_meta.ids && meta.ids.iter().any(|id| !encode_meta.ids.contains(id));
         let types: Vec<i32> = encode_meta
             .types
             .iter()
@@ -1581,6 +1583,13 @@ impl Engine {
                     path: root.join(&block_dir),
                     source: e,
                 })?;
+                // The sweep used the bound schema. An ADD that finished before
+                // we took the gate may have lost its files, or this may be its
+                // first block. Rebuild those defaults from the live schema and
+                // the newly written version before releasing buffered rows.
+                if repair_live_columns {
+                    self.fill_missing_columns(&table, &meta, id, chunk.len())?;
+                }
                 // The files are the newest copy now: publish that to the mapping
                 // cache. Dropping the mapping is not enough - a reader that
                 // opened the directory while this write was in flight would
@@ -4093,7 +4102,6 @@ impl Engine {
         meta: &catalog::TableMeta,
         id: BlockId,
     ) -> Result<()> {
-        let root = self.blocks_root();
         let Some(version) = self.read_block_version(id) else {
             return Ok(());
         };
@@ -4102,6 +4110,17 @@ impl Engine {
             .last()
             .map(|c| c.cumulative_row_count as usize)
             .unwrap_or(0);
+        self.fill_missing_columns(table, meta, id, rows)
+    }
+
+    fn fill_missing_columns(
+        &self,
+        table: &str,
+        meta: &catalog::TableMeta,
+        id: BlockId,
+        rows: usize,
+    ) -> Result<()> {
+        let root = self.blocks_root();
         if rows == 0 {
             return Ok(());
         }
@@ -4139,7 +4158,7 @@ impl Engine {
                     .ok_or_else(|| Error::Invalid(format!("no .col layout for column type '{t}'")))
             })
             .collect::<Result<_>>()?;
-        let defaults = self.table_defaults(table)?;
+        let defaults = &meta.defaults;
         let columns = self.encode_block_columns(
             &missing
                 .iter()

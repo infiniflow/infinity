@@ -4,7 +4,7 @@
 (* split rows/catalog batches and cleanup pruning.                         *)
 (*                                                                         *)
 (* Mirrors:                                                                 *)
-(*   txn/src/lib.rs: applied_ts, append_checkpoint_flushed, write_checkpoint, *)
+(*   txn/src/lib.rs: applied_ts, append_checkpoint_flushed, write_checkpoint_owned, *)
 (*   recover_into_floors, apply_split, flush/synced;                        *)
 (*   storage/src/wal/*: torn tail vs mid-log corruption;                    *)
 (*   executor/src/engine/statements.rs cleanup: min(applied, mirrored, synced)*)

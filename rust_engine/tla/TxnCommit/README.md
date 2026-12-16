@@ -7,15 +7,16 @@ visibility protocol.
 
 | Model concept / action | Rust code |
 |---|---|
-| `Admit(w)`, `StopAdmission`, `BeginMaintenance` | `executor/src/engine/statements.rs` `run_admitted` takes a shared guard, `shutdown` queues the exclusive guard and closes admission before final maintenance |
+| `Admit(w)`, `StopAdmission`, `BeginMaintenance` | `executor/src/engine/statements.rs` `run_admitted` takes a shared guard, `shutdown` signals cancellation and drains permits before final maintenance |
+| `CancelStaging(w)` | `import.rs` interrupts pre-commit source reads and returns through `finish_copy_staging` for rollback |
 | `Reserve(w)`: one critical section takes the ts, inserts `turns` and reserves the bottom entry | `txn/src/lib.rs` `reserve_commit_ts` (`BottomState::Reserved`) |
 | `StartCommit(w)`: `turn_wait` then `commit_lock`, `register_bottom` (`Reserved` -> `Pending`) | `commit_deferred_locked`, `turn_wait`, `register_bottom` |
-| `AppendWal(w)`: serial WAL append and `last_appended` | `commit_deferred_locked`, `WalManager::append` |
+| `AppendWal(w)`: serial WAL append and `last_appended` | `submit_commit`, `commit_deferred_locked`, `WalManager::append` |
 | `ApplyCommit(w)`: `apply_split`, release of `commit_lock` and the turn while the bottom stays `Pending` | `commit_deferred_locked`, `CommitRelease` |
 | `SyncFinish(w)` / `SyncFail(w)`: post-append sync succeeded / failed; both finish the bottom entry | `commit_at_deferred_with`, `flush_after_commit`, `BottomFinishOnDrop` |
 | `ConflictAbort(w)`: conflict failure consumes ts and finishes the bottom entry | `commit_deferred_locked` conflict branch |
 | `DropTurn(w)`: `WriteTurn` drop releases `turns` and cancels a `Reserved` bottom entry | `WriteTurn::drop`, `turn_done`, `cancel_reserved_bottom` |
-| `AdmitStandalone` / `ReserveStandalone` / `AppendStandalone` / `FinishStandalone`: checkpoint/cleanup take `commit_lock`, then reserve through the same path (turn + `Reserved` bottom), append, and finish without waiting on `turns` | `write_checkpoint`, `append_cleanup` |
+| `AdmitStandalone` / `ReserveStandalone` / `AppendStandalone` / `FinishStandalone`: checkpoint/cleanup take `commit_lock`, then reserve through the same path (turn + `Reserved` bottom), append, and finish without waiting on `turns` | `write_checkpoint_owned`, `append_cleanup` |
 | `AdvanceClock`: `current_ts` advances over the contiguous `Done` prefix of all bottom entries (`Reserved`, `Pending`, `Done`) | `finish_bottom` / `advance_bottom_locked` |
 | `ReaderBegin`, `VisibleSet`: fixed `begin_ts = current_ts + 1` snapshot | `begin` / `wait_visible` and MVCC visibility |
 
@@ -39,7 +40,7 @@ move `current_ts` past the reserved ts, so `SnapshotStable` holds.
   snapshot. Each writer performs one statement.
 - Admission precedes reservation. Dropping the receiver is a stuttering step
   because the worker keeps its guard through sync and bottom publication.
-  A queued shutdown writer excludes new requests. The single standalone write
+  The shutdown signal excludes new requests. The single standalone write
   can represent either admitted background work or final maintenance under
   the host task. The model checks ordering and abstracts scheduler progress.
 - Table/row payloads are abstracted to commit timestamps; the conflict matrix
@@ -56,7 +57,7 @@ move `current_ts` past the reserved ts, so `SnapshotStable` holds.
 
 | Config | Purpose | Result |
 |---|---|---|
-| `TxnCommit.cfg` | base safety invariants incl. `SnapshotStable`, Writers `{1,2}` | exit 0, 12,371 distinct states, complete |
+| `TxnCommit.cfg` | base safety invariants incl. `SnapshotStable`, Writers `{1,2}` | exit 0, 13,057 distinct states, complete |
 | `TxnCommitSnapshot.cfg` | focused `SnapshotStable` regression | exit 0, complete |
 | `TxnCommitShutdownWitness.cfg` | shutdown queues while a worker still owes sync and publication | expected exit 12, `NotReachedShutdownDuringSync` violated |
 | `TxnCommitWitness.cfg` | reachability of standalone overtaking a smaller reserved turn | expected exit 12, `NotReachedStandaloneOvertake` violated |

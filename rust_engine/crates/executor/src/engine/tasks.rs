@@ -65,13 +65,13 @@ pub struct SpannRebuildTask {
 /// The engine is upgraded per tick and dropped before the sleep, so the task
 /// stops as soon as the last `Arc<Engine>` goes away instead of keeping the
 /// engine alive through a strong handle.
-pub(crate) async fn trigger_loop(
+pub(crate) fn trigger_loop(
     engine: EngineRef,
     checkpoint_interval: std::time::Duration,
     cleanup_interval: std::time::Duration,
     compact_interval: std::time::Duration,
     optimize_interval: std::time::Duration,
-) {
+) -> Vec<tokio::task::JoinHandle<()>> {
     // **Five chains, not one.** Everything used to run in a single tick, so a
     // checkpoint that took two minutes also stopped the memory governor and the
     // WAL flush for two minutes - and a long reclaim stopped the checkpoint.
@@ -96,16 +96,19 @@ pub(crate) async fn trigger_loop(
     // lock - but a slow member of one group no longer starves another. Each
     // chain keeps its own cadence, so a chain that overruns its interval simply
     // runs late; it does not delay the others.
-    crate::scheduler::scheduler().spawn_task(storage_chain(engine.clone(), checkpoint_interval));
-    crate::scheduler::scheduler().spawn_task(wal_chain(engine.clone()));
-    crate::scheduler::scheduler().spawn_task(dump_chain(engine.clone()));
-    crate::scheduler::scheduler().spawn_task(memory_chain(engine.clone()));
-    crate::scheduler::scheduler().spawn_task(index_chain(
-        engine,
-        cleanup_interval,
-        compact_interval,
-        optimize_interval,
-    ));
+    let scheduler = crate::scheduler::scheduler();
+    vec![
+        scheduler.spawn_task(storage_chain(engine.clone(), checkpoint_interval)),
+        scheduler.spawn_task(wal_chain(engine.clone())),
+        scheduler.spawn_task(dump_chain(engine.clone())),
+        scheduler.spawn_task(memory_chain(engine.clone())),
+        scheduler.spawn_task(index_chain(
+            engine,
+            cleanup_interval,
+            compact_interval,
+            optimize_interval,
+        )),
+    ]
 }
 
 /// One tick of a chain, in milliseconds. Shared so the three chains stay in
@@ -159,7 +162,7 @@ fn chain_interval(engine: &Engine, key: &str, default: std::time::Duration) -> s
 async fn storage_chain(engine: EngineRef, checkpoint_interval: std::time::Duration) {
     let mut last = std::time::Instant::now();
     loop {
-        let Some(engine) = engine.upgrade() else {
+        let Some(engine) = engine.upgrade().filter(|e| !*e.shutdown_requested.borrow()) else {
             return;
         };
         let interval = chain_interval(&engine, "checkpoint_interval", checkpoint_interval);
@@ -191,7 +194,7 @@ async fn storage_chain(engine: EngineRef, checkpoint_interval: std::time::Durati
 /// eats, and the case `a_wal_flush_is_not_blocked_by_a_checkpoint` pins.
 async fn wal_chain(engine: EngineRef) {
     loop {
-        let Some(engine) = engine.upgrade() else {
+        let Some(engine) = engine.upgrade().filter(|e| !*e.shutdown_requested.borrow()) else {
             return;
         };
         if let Err(err) = engine.txn.flush_wal_if_due().await {
@@ -222,7 +225,7 @@ async fn wal_chain(engine: EngineRef) {
 async fn dump_chain(engine: EngineRef) {
     let mut seen = 0u64;
     loop {
-        let Some(engine) = engine.upgrade() else {
+        let Some(engine) = engine.upgrade().filter(|e| !*e.shutdown_requested.borrow()) else {
             return;
         };
         let done = engine
@@ -253,7 +256,7 @@ async fn dump_chain(engine: EngineRef) {
 /// WAL flush nor the ceiling check.
 async fn memory_chain(engine: EngineRef) {
     loop {
-        let Some(engine) = engine.upgrade() else {
+        let Some(engine) = engine.upgrade().filter(|e| !*e.shutdown_requested.borrow()) else {
             return;
         };
         // One call: `memory_tick` runs the whole governor, and the unsealed
@@ -279,7 +282,7 @@ async fn index_chain(
     let mut last_compact = std::time::Instant::now();
     let mut last_optimize = std::time::Instant::now();
     loop {
-        let Some(engine) = engine.upgrade() else {
+        let Some(engine) = engine.upgrade().filter(|e| !*e.shutdown_requested.borrow()) else {
             return;
         };
         let cleanup = chain_interval(&engine, "cleanup_interval", cleanup_interval);

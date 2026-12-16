@@ -101,7 +101,18 @@ Admit(w) ==
                    wal, wts, lock_owner, standalone_state, standalone_ts,
                    reader_state, snap_begin, snap_initial, turn_violations, sync_failed>>
 
-\* A queued exclusive guard stops new admissions. Already admitted tasks can
+\* A pre-commit COPY waiting for input can roll back staging on shutdown.
+\* A writer that has already entered commit must finish its normal protocol.
+CancelStaging(w) ==
+    /\ host = "draining"
+    /\ wstate[w] = "admitted"
+    /\ wstate' = [wstate EXCEPT ![w] = "finished"]
+    /\ UNCHANGED <<prepare, spent, turns, bottom_reserved, bottom_pending,
+                   bottom_done, removed, current_ts, last_appended, committed,
+                   wal, wts, lock_owner, standalone_state, standalone_ts,
+                   reader_state, snap_begin, snap_initial, turn_violations, sync_failed>>
+
+\* The shutdown signal stops new admissions. Already admitted tasks can
 \* still reserve, apply and publish before the host acquires that guard.
 StopAdmission ==
     /\ host = "open"
@@ -303,6 +314,7 @@ ReaderBegin ==
 
 ProtocolStep ==
     \/ \E w \in Writers : Admit(w)
+    \/ \E w \in Writers : CancelStaging(w)
     \/ \E w \in Writers : Reserve(w)
     \/ \E w \in Writers : StartCommit(w)
     \/ \E w \in Writers : AppendWal(w)

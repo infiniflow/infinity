@@ -12,7 +12,7 @@ publication order.
 | `SchemaAt(bound)` stored as `encode_cols` | `blocks/engine.rs` `write_blocks_mode` (`schema_at(bound)`) |
 | `BeginAdd` / `PatchBufferAdd` / `AddColumnFiles` / `PublishAdd` | `query.rs` and `statements.rs` staged DDL: catalog/buffer patch, gated ADD-column files, publish before `finish_bottom` |
 | `BeginDrop` / `PatchBufferDrop` / `PublishDrop` | `drop_column` catalog/retire and `patch_buffered_drop_column` |
-| `Sweep` before `WriteBlock` (rows derived from buffered inputs at bound that hold all encoded cells; completeness checked independently), version/catalog publish | `blocks/engine.rs` block-dir sweep, `write_block_synced`, `publish_segments` |
+| `Sweep` before `WriteBlock` (rows derived from buffered inputs at bound that hold all encoded cells; completeness checked independently), version/catalog publish | `blocks/engine.rs` block-dir sweep, `write_block_synced`, `fill_missing_columns` for live ADD defaults on nonempty blocks, `publish_segments` |
 | `ClearBuffer` retains non-`written_ids` rows, forgets retired cells at/below bound | `blocks/engine.rs` `retain_buffered`, `forget_retired_before` |
 | `MirrorComplete`/completeness checks, `SkipUnpackable` | `flush_table` packable flag, `query.rs` snapshots merging buffered rows |
 
@@ -49,7 +49,7 @@ publication order.
 
 | Config | Purpose | Result |
 |---|---|---|
-| `CheckpointSchema.cfg` | base invariants | exit 0, 3,893 distinct states, complete |
+| `CheckpointSchema.cfg` | base invariants | exit 0, 3,933 distinct states, complete |
 | `CheckpointSchemaWitness.cfg` | bound sampled before the table gate while the live schema changes | expected exit 12, `NotReachedBoundBeforeGate` violated |
 | `CheckpointSchemaDdlWitness.cfg` | catalog/buffer DDL done while gated ADD-column files are still pending | expected exit 12, `NotReachedDdlSplitPending` violated |
 | `CheckpointSchemaGateDdlWitness.cfg` | checkpoint gate held while staged DDL is patched but its gated files are pending | expected exit 12, `NotReachedDdlSplitDuringGate` violated |
@@ -58,13 +58,14 @@ publication order.
 
 | Mutant | Injected change | Violated invariant |
 |---|---|---|
+| `skip_live_repair` | replace the default-file union in `WriteBlock` with `{}` | `LiveRowsReadable` |
 | `clear_all` | `ClearBuffer` sets `keep_rows = {}` (drops concurrent/unwritten rows) | `LiveRowsReadable`, also `BufferExactAfterDone` when checked separately |
 | `encode_live` | `AcquireGate` uses `LiveSchema` instead of `SchemaAt(bound)` | `EncodeMatchesBoundSchema` |
 | `write_live_schema` | `WriteBlock` records `version_cols = LiveSchema` instead of `encode_cols` | `CatalogReferencesWrittenFiles` |
 | `unpackable_floor` | `SkipUnpackable` advances `mirrored_floor` | `UnpackableKeepsBufferAndFloor` |
 | `retired_cells_clear` | `ClearBuffer` forgets all retired cells, ignoring `retired_at <= bound` | `RetiredCellsKept` |
 
-All five mutants exited 12 with the named invariant violated in local TLC runs.
+All six mutants exited 12 with the named invariant violated in local TLC runs.
 For `clear_all`, TLC reports `LiveRowsReadable` first. Removing that invariant
 from a scratch copy of the configuration exposes `BufferExactAfterDone` on
 the same mutant.

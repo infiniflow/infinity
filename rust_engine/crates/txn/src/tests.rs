@@ -1060,6 +1060,7 @@ async fn cleanup_append_does_not_hide_a_later_concurrent_candidate() {
 async fn cancelling_a_non_deferred_commit_during_post_append_sync_finishes_bottom() {
     let dir = scratch_dir("cancel-sync-");
     let m = std::sync::Arc::new(manager(dir.path()).await);
+    m.set_wal_flush(WalFlush::FlushAtOnce);
     let reached = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let turn = m.reserve_commit_ts();
@@ -1076,6 +1077,8 @@ async fn cancelling_a_non_deferred_commit_during_post_append_sync_finishes_botto
     });
 
     reached.acquire().await.unwrap().forget();
+    let seq = m.last_appended_seq.load(Ordering::SeqCst);
+    assert!(seq > m.wal_synced_seq.load(Ordering::SeqCst));
     task.abort();
     let _ = task.await;
     // The commit is owned: cancelling its caller does not abandon the paused
@@ -1092,6 +1095,7 @@ async fn cancelling_a_non_deferred_commit_during_post_append_sync_finishes_botto
     })
     .await
     .expect("the owned commit must finish its sync and publish the bottom after cancellation");
+    assert!(m.wal_synced_seq.load(Ordering::SeqCst) >= seq);
     assert_eq!(
         m.current_ts(),
         ts,
@@ -1107,6 +1111,7 @@ async fn cancelling_a_non_deferred_commit_during_post_append_sync_finishes_botto
 async fn cancelling_a_direct_commit_keeps_it_owned_through_sync() {
     let dir = scratch_dir("cancel-direct-commit-");
     let m = std::sync::Arc::new(manager(dir.path()).await);
+    m.set_wal_flush(WalFlush::FlushAtOnce);
     let reached = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let before = m.prepare_commit_ts();
@@ -1123,6 +1128,8 @@ async fn cancelling_a_direct_commit_keeps_it_owned_through_sync() {
 
     reached.acquire().await.unwrap().forget();
     let ts = before + 2;
+    let seq = m.last_appended_seq.load(Ordering::SeqCst);
+    assert!(seq > m.wal_synced_seq.load(Ordering::SeqCst));
     task.abort();
     let _ = task.await;
     assert!(
@@ -1137,10 +1144,52 @@ async fn cancelling_a_direct_commit_keeps_it_owned_through_sync() {
     })
     .await
     .expect("the owned direct commit must finish its sync and publish the bottom");
+    assert!(m.wal_synced_seq.load(Ordering::SeqCst) >= seq);
     assert_eq!(
         m.store.get(&row("default_db.t", 0)).unwrap(),
         Some(b"owned".to_vec())
     );
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_deferred_append_still_applies_the_batch() {
+    let dir = scratch_dir("cancel-queued-");
+    let m = manager(dir.path()).await;
+    m.set_wal_flush(WalFlush::FlushAtOnce);
+    let mut txn = m.begin();
+    let key = row("default_db.t", 0);
+    txn.put(key.clone(), b"queued".to_vec());
+    let writer = m.wal.wal.lock().await;
+    let progress = Arc::new(AtomicU64::new(0));
+    let context = WalObservationContext {
+        progress: progress.clone(),
+        cancellation: None,
+    };
+    let worker = m.clone();
+    let task = tokio::spawn(async move {
+        with_wal_observation(Some(context), worker.commit_deferred(txn)).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while progress.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let ts = m.prepare_commit_ts();
+    task.abort();
+    let _ = task.await;
+    drop(writer);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while m.wal_synced_seq.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(m.store.get(&key).unwrap(), Some(b"queued".to_vec()));
+    assert!(m.current_ts() < ts);
+    m.finish_bottom(ts);
 }
 
 /// A deferred commit's bottom belongs to the caller's row/DDL effects. Dropping
@@ -1150,6 +1199,7 @@ async fn cancelling_a_direct_commit_keeps_it_owned_through_sync() {
 async fn cancelling_a_deferred_commit_does_not_publish_before_effects() {
     let dir = scratch_dir("cancel-deferred-");
     let m = std::sync::Arc::new(manager(dir.path()).await);
+    m.set_wal_flush(WalFlush::FlushAtOnce);
     let before = m.current_ts();
     let reached = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
     let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
@@ -1170,6 +1220,8 @@ async fn cancelling_a_deferred_commit_does_not_publish_before_effects() {
     });
 
     reached.acquire().await.unwrap().forget();
+    let seq = m.last_appended_seq.load(Ordering::SeqCst);
+    assert!(seq > m.wal_synced_seq.load(Ordering::SeqCst));
     task.abort();
     let _ = task.await;
     assert_eq!(
@@ -1177,6 +1229,15 @@ async fn cancelling_a_deferred_commit_does_not_publish_before_effects() {
         before,
         "a cancelled deferred commit must stay unpublished until its bottom work finishes"
     );
+    release.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while m.wal_synced_seq.load(Ordering::SeqCst) < seq {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(m.current_ts(), before);
     m.finish_bottom(ts);
     assert!(m.current_ts() >= ts);
     drop(turn);
@@ -1777,22 +1838,20 @@ async fn begin_samples_current_ts_after_acquiring_the_active_lock() {
     let m = Arc::new(manager(dir.path()).await);
     let turn = m.reserve_commit_ts();
     let ts = turn.ts();
-    let active_guard = m.active.lock().unwrap();
-    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    // Advance the visible clock exactly at the sample boundary. An earlier
+    // sample would see the old clock, and an unlocked sample fails try_lock.
     let worker = Arc::clone(&m);
-    let handle = std::thread::spawn(move || {
-        started_tx.send(()).unwrap();
-        worker.begin().begin_ts
+    let hook = Box::new(move || {
+        assert!(matches!(
+            worker.active.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        worker.register_bottom(ts);
+        worker.finish_bottom(ts);
     });
-    started_rx.recv().unwrap();
-    // Let the worker reach the active lock before current_ts advances.
-    std::thread::sleep(std::time::Duration::from_millis(50));
-    m.register_bottom(ts);
-    m.finish_bottom(ts);
+    let begin_ts = BEFORE_BEGIN_SAMPLE.sync_scope(hook, || m.begin().begin_ts);
     let advanced = m.current_ts();
     assert!(advanced >= ts);
-    drop(active_guard);
-    let begin_ts = handle.join().unwrap();
     assert_eq!(
         begin_ts,
         advanced + 1,

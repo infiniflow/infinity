@@ -10,7 +10,7 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 |---|---|
 | `Commit`, `ApplyRows`, `ApplyCatalog`, `Ack` | `txn/src/lib.rs` commit pipeline, `apply_split`, `flush_after_commit` |
 | `Fsync` (Mode 1), `TimerFsync` (Mode 2), `FlushStore`, `synced` | `sync_wal_to_seq`/timer, `flush`, `wal_flush` modes |
-| `WriteCheckpointFrame`, `WalCheckpoint`, `frame` (odd payload) | `append_checkpoint_flushed`, `write_checkpoint` |
+| `WriteCheckpointFrame`, `WalCheckpoint`, `frame` (odd payload) | `append_checkpoint_flushed`, `write_checkpoint_owned` |
 | `MirrorAll`, per-table `block_floor` derived from `NewEvents(t)` (append create + delete stamp), `mirrored_ts` | `flush_blocks`, block version `create_ts`/`deleted` stamps, `admin.rs` |
 | `RecoveredRowsRule(t)` from per-table floor; `RecoveredCatalogRule` from frame | `recover_into_floors`, startup replay in `statements.rs` |
 | `Cleanup` pruning at `min(frame, mirrored_ts, synced)`, `protected_records` = the frame record (id 0) plus newer records in its segment (reset when a new frame starts a fresh protected set) | `cleanup`, `drop_sealed_wal_up_to`, `checkpoint_frame_segments` |
@@ -28,6 +28,9 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 
 ## Assumptions and omissions
 
+- The frame samples the synced floor under the commit lock. Rust tests cover
+  size rotation on reopen, failure to reopen or sync a rotated WAL, and the
+  physical append sequence. The model abstracts these file operations.
 - Three fixed transactions: tx1 appends table 1, tx2 appends table 2, tx3
   deletes in table 1 (so delete stamps can exceed an append-only floor).
 - Two tables; at most two crash/reopen cycles; `Mode` is 0=`OnlyWrite`,

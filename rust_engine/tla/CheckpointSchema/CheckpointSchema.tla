@@ -307,7 +307,11 @@ WriteBlock ==
        IN /\ written_rows' = written
           /\ written_cols' = encode_cols
           /\ mirror_rows' = written
-    /\ disk_files' = disk_files \cup encode_cols
+          \* After writing a nonempty version, fill_missing_columns restores
+          \* default files for completed ADDs missing from the bound schema.
+          \* ADDs still waiting for the gate create their own files later.
+          /\ disk_files' = disk_files \cup encode_cols \cup
+               (IF written /= {} THEN {c \in files_added : retired_at[c] = 0} ELSE {})
     /\ version_cols' = encode_cols
     /\ files_added' = files_added \cup encode_cols
     /\ ckpt_state' = "files_written"
@@ -451,19 +455,13 @@ CatalogReferencesWrittenFiles ==
 CrashSafeCatalogFiles ==
     catalog_cols \subseteq disk_files
 
-\* Live readability after a checkpoint: every committed row's live-schema cells
-\* are on disk (written_cols), still buffered, or a missing column file the
-\* reader reconstructs with the live schema's default (`ensure_block_columns`
-\* in blocks/engine.rs fills a missing live column for a block that has a
-\* version; in this model a live column missing from written_cols is exactly
-\* one added after the checkpoint bound).
+\* A post-bound ADD must have an actual column file for the mirrored rows.
 LiveRowsReadable ==
     (ckpt_state = "done" /\ packable) =>
     \A r \in Rows : row_ts[r] > 0 =>
       \A c \in LiveSchema :
-        \/ (r \in mirror_rows /\ c \in written_cols)
+        \/ (r \in mirror_rows /\ c \in disk_files)
         \/ (r \in pending /\ c \in pending_cells[r])
-        \/ (r \in mirror_rows /\ create_ts[c] > bound)
 
 SweepBeforeRewrite ==
     (ckpt_state = "gate_held" => encode_cols \subseteq disk_files)

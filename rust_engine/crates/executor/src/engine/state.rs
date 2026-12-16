@@ -7570,7 +7570,9 @@ pub struct EngineInner {
     pub(crate) bg_processor: Mutex<Option<Arc<BGTaskProcessor>>>,
     /// Each owned statement holds a read guard through its last effect. A host
     /// takes the write guard to drain those statements and close admission.
-    pub(crate) write_admission: Arc<tokio::sync::RwLock<bool>>,
+    pub(crate) write_admission: Arc<tokio::sync::RwLock<()>>,
+    pub(crate) shutdown_requested: tokio::sync::watch::Sender<bool>,
+    pub(crate) trigger_tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Spann rebuilds queued or running: `(table_id, index name)`.
     ///
     /// A rebuild is minutes on a large segment, and the checkpoint that found

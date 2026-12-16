@@ -83,6 +83,8 @@ pub struct WalManager {
     /// first checkpoint after a reopen skips sealing until a new append raises
     /// this writer's high-water mark.
     appended_ts: TxnTimeStamp,
+    /// Recovered records count toward size rotation before the first append.
+    recovered_ts: TxnTimeStamp,
     /// Physical append sequence of this writer (increments once per successful
     /// `append`); sync frontiers use it instead of `appended_ts` because
     /// standalone checkpoint/cleanup commits can append out of commit-ts order.
@@ -110,17 +112,19 @@ impl WalManager {
     /// that is a torn tail or mid-log damage. Damage is reported instead of
     /// silently repaired, and an intact file is left untouched (no write at
     /// all when the whole file decodes).
-    async fn truncate_torn_tail(path: &Path) -> Result<()> {
+    async fn truncate_torn_tail(path: &Path) -> Result<TxnTimeStamp> {
         let bytes = match tokio::fs::read(path).await {
             Ok(bytes) => bytes,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(0),
             Err(e) => return Err(Error::io(path, e)),
         };
         let mut rest = &bytes[..];
         let mut good = 0usize;
+        let mut recovered_ts = 0;
         while !rest.is_empty() {
             match WalEntry::read_adv(rest) {
-                Some((_, size)) => {
+                Some((entry, size)) => {
+                    recovered_ts = recovered_ts.max(entry.commit_ts);
                     rest = &rest[size..];
                     good += size;
                 }
@@ -128,7 +132,7 @@ impl WalManager {
             }
         }
         if good == bytes.len() {
-            return Ok(());
+            return Ok(recovered_ts);
         }
         // Suffix data must be written before the length is cut: a crash between
         // the two leaves a longer file whose extra bytes are still a prefix of
@@ -142,7 +146,7 @@ impl WalManager {
             .await
             .map_err(|e| Error::io(path, e))?;
         file.sync_data().await.map_err(|e| Error::io(path, e))?;
-        Ok(())
+        Ok(recovered_ts)
     }
 
     /// Opens (creating if needed) the WAL at `path` for appending.
@@ -154,7 +158,7 @@ impl WalManager {
         // the following recovery would read the pair as mid-log damage - a
         // failed open where the previous decoder silently dropped the new
         // commit. Repair the tail once, here, before any append.
-        Self::truncate_torn_tail(&path).await?;
+        let recovered_ts = Self::truncate_torn_tail(&path).await?;
         let open_path = path.clone();
         let (file, file_size) =
             tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
@@ -176,6 +180,7 @@ impl WalManager {
             path,
             file: Arc::new(file),
             appended_ts: 0,
+            recovered_ts,
             appended_seq: 0,
             file_size,
             last_swap: 0,
@@ -261,12 +266,17 @@ impl WalManager {
 
     /// Makes everything appended so far durable through the current file.
     pub async fn sync(&mut self) -> Result<()> {
-        Self::sync_handle_to_disk(self.sync_handle()).await
+        Self::sync_handle_to_disk(self.sync_handle()?).await
     }
 
     /// Shares the current inode with a caller flushing outside the write lock.
-    pub fn sync_handle(&self) -> Arc<std::fs::File> {
-        self.file.clone()
+    pub fn sync_handle(&self) -> Result<Arc<std::fs::File>> {
+        if self.rotate_poisoned {
+            return Err(Error::Wal(
+                "WAL sync disabled after a failed rotation".into(),
+            ));
+        }
+        Ok(self.file.clone())
     }
 
     /// Flushes the WAL file data and any metadata required to read it.
@@ -372,7 +382,7 @@ impl WalManager {
         if self.file_size < threshold {
             return Ok(false);
         }
-        let seal = self.appended_ts;
+        let seal = self.appended_ts.max(self.recovered_ts);
         self.rotate(seal).await
     }
 
@@ -608,8 +618,13 @@ fn damage_beyond(buf: &[u8]) -> Option<usize> {
 mod tests {
     use super::*;
     use crate::wal_entry::{WalCmd, WalRowId};
-    use tempfile::tempdir;
     use tokio::fs::OpenOptions;
+
+    fn tempdir() -> std::io::Result<tempfile::TempDir> {
+        let parent = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/wal-manager");
+        std::fs::create_dir_all(&parent)?;
+        tempfile::tempdir_in(parent)
+    }
 
     fn entry(txn_id: i64, commit_ts: u64) -> WalEntry {
         WalEntry::new(txn_id, commit_ts, vec![])
@@ -691,7 +706,7 @@ mod tests {
         wal.append(&WalEntry::new(3, 6, vec![create]))
             .await
             .unwrap();
-        WalManager::sync_handle_to_disk(wal.sync_handle())
+        WalManager::sync_handle_to_disk(wal.sync_handle().unwrap())
             .await
             .unwrap();
         assert_eq!(wal.appended_ts(), 6);
@@ -918,6 +933,22 @@ mod tests {
                 .len(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn recovered_size_rotation_and_poisoned_sync() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("wal.log");
+        let mut w = WalManager::open(&path).await.unwrap();
+        w.append(&entry(1, 6)).await.unwrap();
+        w.append(&entry(2, 4)).await.unwrap();
+        drop(w);
+        let mut w = WalManager::open(&path).await.unwrap();
+        assert!(!w.rotate_for_checkpoint().await.unwrap());
+        assert!(w.rotate_if_large(1).await.unwrap());
+        assert!(dir.path().join("wal.log.6").exists());
+        w.rotate_poisoned = true;
+        assert!(w.sync().await.is_err());
     }
 
     #[tokio::test]

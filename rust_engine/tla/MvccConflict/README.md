@@ -31,7 +31,7 @@ into violation flags rather than keeping an unbounded decision log.
 `EdgeSchemaAfterInflightAppendRetry`, `EdgeSnapshotAsPreviousRetry`,
 `EdgeSnapshotAfterSnapshotNoRetry`, `EdgeSnapshotAfterCleanupRetry`,
 `OrdinaryBeginSkipsAppended`, `VisibleSnapshotFields`,
-`NeededCandidatesPresent`, `RetryBounded`.
+`NeededCandidatesPresent`, `RetryBounded`, `ReservedAboveClock`.
 
 ## Assumptions and omissions
 
@@ -39,9 +39,9 @@ into violation flags rather than keeping an unbounded decision log.
   `Update`, `Compact`, `AddColumn`, `DropColumn`, `CreateIndex`, `DropIndex`,
   `Snapshot`, `Cleanup`; row sets all intersect, all operations name the same
   table/index/object. Each writer keeps one operation kind across restarts.
-- `EnableStandalone = FALSE` in the base and other witness configs keeps the
-  overtaking actor disabled; `MvccConflictOvertakeWitness.cfg` sets it TRUE to
-  reach the reserved-snapshot/standalone-cleanup interleaving. The overtaken
+- The base configuration and `MvccConflictOvertakeWitness.cfg` enable the
+  standalone cleanup actor and reserved snapshots. Other witnesses disable them to
+  isolate the ordinary conflict paths. The overtaken
   state requires `prevStandalone` (a genuine `StandaloneCleanup` candidate, not
   an ordinary `BeginNormal(Cleanup)` writer), `decision = "Retry"`, and
   `prevOp = "Cleanup"`, and the candidate carries its real begin timestamp
@@ -50,7 +50,7 @@ into violation flags rather than keeping an unbounded decision log.
   fallback key conflict are omitted from this bounded subset.
 - Commit attempts are serialized as atomic steps; each writer has at most one
   current candidate, and an older candidate is overwritten only when no
-  `begun` snapshot still needs it. Row payloads and actual data conflicts are
+  `begun` or `reserved` snapshot still needs it. Row payloads and actual data conflicts are
   abstracted to the matrix result.
 - `RetryLimit = 2` counts total attempts including the initial attempt (the
   model's `attempts` stores the current attempt number, so exhaustion happens
@@ -67,7 +67,7 @@ into violation flags rather than keeping an unbounded decision log.
 
 | Config | Purpose | Result |
 |---|---|---|
-| `MvccConflict.cfg` | base invariants, Writers `{1,2}`, RetryLimit 2 | exit 0, 450,283 distinct states, complete |
+| `MvccConflict.cfg` | base invariants, Writers `{1,2}`, RetryLimit 2 | exit 0, 478,501 distinct states, complete |
 | `MvccConflictEqualityWitness.cfg` | reachability of the equality boundary | exit 0 (`NotReachedEqualityWitness` holds; proves unreachable under this config) |
 | `MvccConflictSnapshotWitness.cfg` | reachability of a Snapshot conflict decision | expected exit 12, `NotReachedSnapshotConflict` violated |
 | `MvccConflictExhaustWitness.cfg` | recurring competitor makes bounded retry exhaustion reachable | expected exit 12, `NotReachedExhausted` violated |
@@ -80,7 +80,8 @@ into violation flags rather than keeping an unbounded decision log.
 | `ignore_append_seq` | `Eligible` drops `~(prevSeq > 0 /\ prevSeq <= thisBeginSeq)` | `DecisionOracleAgrees` |
 | `append_after_drop_rule_missing` | `MatrixConflict` removes Append-vs-DropColumn `NoRetry` | `DecisionOracleAgrees` |
 | `wrong_direction` | commit decision calls `MatrixConflict(prevOp, thisOp)` | `ObservedMatchesPlanner` |
+| `skip_reservation` | `FinishBottom` orders only `applied` writers, ignoring `reserved` snapshots | `ReservedAboveClock` |
 | `unsafe_prune` | `PruneCandidate` drops the age/active-snapshot guards | `NeededCandidatesPresent` |
 | `snapshot_rule_missing` | `MatrixConflict` removes Snapshot-vs-Cleanup `Retry` | `DecisionOracleAgrees` |
 
-All five mutants exited 12 with the named invariant violated in local TLC runs.
+All six mutants exited 12 with the named invariant violated in local TLC runs.

@@ -72,6 +72,10 @@ TableLocked(t) ==
 
 ClaimedKeys == {k \in ClaimKeys : claim[k] > 0}
 BatchClaimedKeys == {k \in ClaimKeys : claim[k] > 0 /\ ~direct[k]}
+\* One dump_table job per table. The third job represents a table with no
+\* modeled indexes and keeps the fan-out limit observable with two slots.
+BatchTables == Tables \cup {3}
+BatchIdle(t) == (KeysOf(t) \cap BatchClaimedKeys) = {}
 
 Init ==
     /\ hnsw_c = 0
@@ -95,7 +99,7 @@ Init ==
     /\ staged_publish = FALSE
     /\ flush_writer = FALSE
     /\ staging = FALSE
-    /\ batches = 0
+    /\ batches = {}
     /\ checked4 = FALSE
     /\ seal_ok4 = FALSE
 
@@ -255,19 +259,18 @@ SweepAll ==
 \* One invocation of dump_in_parallel caps its concurrent dump batches at
 \* 2 * workers (reclaim.rs:354). Direct DumpIndex requests do not enter
 \* dump_in_parallel and take no batch slot.
-QueueBatch ==
-    /\ batches < MaxDumpBatches
-    /\ batches' = batches + 1
+QueueBatch(t) ==
+    /\ Cardinality(batches) < MaxDumpBatches
+    /\ batches' = batches \cup {t}
     /\ last_op' = "other"
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
                    cache, total, probe_fail_total, seal_failed, staged_publish,
                    flush_writer, staging, checked4, seal_ok4, direct>>
 
-FinishBatch ==
-    /\ batches > 0
-    /\ Cardinality(BatchClaimedKeys) = 0
-    /\ batches' = batches - 1
+FinishBatch(t) ==
+    /\ BatchIdle(t)
+    /\ batches' = batches \ {t}
     /\ last_op' = "other"
     /\ UNCHANGED <<hnsw_c, hnsw_s, spann_t, spann_p, plaid_t, text_t,
                    frozen_rows, covered4, claim, locked, dropped, published4,
@@ -283,7 +286,8 @@ BeginClaim(k) ==
     /\ claim[k] = 0
     /\ ~dropped[k]
     /\ ~flush_writer
-    /\ batches > 0
+    /\ TableOf(k) \in batches
+    /\ BatchIdle(TableOf(k))
     /\ Cardinality(ClaimedKeys) < MaxParallel
     /\ claim' = [claim EXCEPT ![k] = claim[k] + 1]
     /\ direct' = [direct EXCEPT ![k] = FALSE]
@@ -435,8 +439,8 @@ Next ==
     \/ FinishImport
     \/ \E t \in Tables : ProbeTable(t)
     \/ SweepAll
-    \/ QueueBatch
-    \/ FinishBatch
+    \/ \E t \in BatchTables \ batches : QueueBatch(t)
+    \/ \E t \in batches : FinishBatch(t)
     \/ \E k \in ClaimKeys : BeginClaim(k)
     \/ \E k \in ClaimKeys : BeginDirectClaim(k)
     \/ \E k \in ClaimKeys : EndClaim(k)
@@ -495,10 +499,10 @@ FlushLockMutualExclusion ==
     ~(flush_writer /\ Cardinality(ClaimedKeys) > 0)
 
 DumpBatchesCapped ==
-    batches <= MaxDumpBatches
+    Cardinality(batches) <= MaxDumpBatches
 
 LiveClaimsHaveBatch ==
-    Cardinality(BatchClaimedKeys) > 0 => batches > 0
+    \A k \in BatchClaimedKeys : TableOf(k) \in batches
 
 \* The secondary index coverage set and the in-flight frozen set are disjoint:
 \* a chunk only covers rows it actually wrote, never a row still frozen.

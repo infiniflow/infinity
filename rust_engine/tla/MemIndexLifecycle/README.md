@@ -11,7 +11,7 @@ failure/retry, drop race and dump-batch queue accounting for in-memory indexes.
 | `ProbeTable` delta update, `SweepAll` full refresh; failed probe retains cached charge/total | `refresh_memindex_charge`, `recompute_memindex_total` |
 | `QueueBatch`/`FinishBatch`, `MaxDumpBatches = 2 * workers` | `reclaim.rs:354` `dump_in_parallel` (`2 * scheduler().workers()`, per invocation; direct `DumpIndex` requests bypass batches) |
 | `CheckpointWriteLock`/`Unlock`, `StageImport`/`FinishImport` (write-side marker, requires no claims), `BeginClaim`/`BeginDirectClaim` try_read, `CheckStaging4` decisive check | `flush_lock` write/read split, `stage_import` (write lock), `dump_index_transaction` |
-| `BeginClaim`/`EndClaim`, `BeginDirectClaim`, `ClaimKeys`, `MaxParallel`, `QueueBatch`/`FinishBatch` with `LiveClaimsHaveBatch` | `claim_dump_slot`, `dump_in_parallel` (batch-owned claims require an active batch slot; direct `DumpIndex` claims require none; `FinishBatch` waits only for batch-owned claims) |
+| `BeginClaim`/`EndClaim`, `BeginDirectClaim`, `BatchIdle(t)`, `LiveClaimsHaveBatch` | `claim_dump_slot` and `dump_table`. Each table job awaits its own indexes sequentially in `dump_every_table_index`. |
 | `FreezeTail4`, `FailSeal4`, `PublishChunk(rows)`, `frozen_rows`, `covered4`, `seal_failed` | secondary seal / `write_frozen_secondary_tail`, failed-segment retention, chunk coverage as a row set with holes |
 | `DropIndex`, `NoLatePublish`, `NoPublishWhileStaging` | drop table/index vs queued/executing dump; no publish after drop or while staging |
 
@@ -36,8 +36,10 @@ failure/retry, drop race and dump-batch queue accounting for in-memory indexes.
   failed probe keeps cached charge and leaves other tables free to refresh. A
   full sweep re-probes every unlocked table even when another table fails.
 - Rust enforces one claim per index. TLC bounds concurrent claimed keys
-  at `MaxParallel = 2` to limit the search. A batch-owned claim needs a slot. A
-  batch can finish only when no batch-owned claim is active. Direct `DumpIndex`
+  at `MaxParallel = 2` to limit the search. The active set `batches` contains
+  table IDs. Each batch owns only claims whose `TableOf(k)` matches it. A
+  batch can finish while another table holds a claim. A third job with no
+  modeled indexes can take the released slot. Direct `DumpIndex`
   claims (`BeginDirectClaim`, `direct[k] = TRUE`) take no batch slot and do not
   block `FinishBatch`. `batches` is capped at `MaxDumpBatches = 2 * Workers` for
   one `dump_in_parallel` invocation (`reclaim.rs` fan-out limit); the model
@@ -63,7 +65,7 @@ failure/retry, drop race and dump-batch queue accounting for in-memory indexes.
 
 | Config | Purpose | Result |
 |---|---|---|
-| `MemIndexLifecycle.cfg` | base invariants, Keys `{1,2,3,4}`, Tables `{1,2}`, MaxParallel 2, Workers 1, MaxDumpBatches 2 | exit 0, 5,430,324 distinct states, complete |
+| `MemIndexLifecycle.cfg` | base invariants, Keys `{1,2,3,4}`, Tables `{1,2}`, MaxParallel 2, Workers 1, MaxDumpBatches 2 | exit 0, 9,299,408 distinct states, complete |
 
 ## Mutation record
 
@@ -78,7 +80,8 @@ failure/retry, drop race and dump-batch queue accounting for in-memory indexes.
 | `double_claim` | `BeginClaim` removes the `claim[k]=0` guard | `ClaimSinglePerIndex` |
 | `parallel_over` | `BeginClaim` removes the `Cardinality < MaxParallel` guard | `ClaimParallelLimit` |
 | `claim_ignores_flush_lock` | `BeginClaim` ignores `flush_writer` | `FlushLockMutualExclusion` |
-| `uncapped_batches` | `QueueBatch` removes the `batches < MaxDumpBatches` guard | `DumpBatchesCapped` |
+| `uncapped_batches` | `QueueBatch` removes the `Cardinality(batches) < MaxDumpBatches` guard | `DumpBatchesCapped` |
+| `finish_while_claimed` | remove the `BatchIdle(t)` guard from `FinishBatch(t)` | `LiveClaimsHaveBatch` |
 | `seal_discards_frozen` | `FailSeal4` clears `frozen_rows` while marking failure | `SealFailureRetainsFrozen` |
 | `drop_keeps_charge` | `DropIndex(1)` leaves HNSW charge non-zero | `DroppedNoCharge` |
 | `late_publish` | `PublishChunk` ignores `dropped[4]` and really publishes after drop | `NoLatePublish` |
@@ -86,5 +89,5 @@ failure/retry, drop race and dump-batch queue accounting for in-memory indexes.
 | `coverage_fills_hole` | `PublishChunk` fills all `RowIds` into `covered4` instead of only written rows | `CoverageDisjoint` |
 | `delta_double_add` | successful probe adds new bytes without subtracting old cache | `TotalEqualsCacheSum` |
 
-All sixteen mutants exited 12 with the named invariant violated in local TLC
+All seventeen mutants exited 12 with the named invariant violated in local TLC
 runs.

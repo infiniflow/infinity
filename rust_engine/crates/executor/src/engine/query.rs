@@ -2036,7 +2036,13 @@ impl Engine {
                         .map(|i| (i.column, i.id))
                         .collect();
                     for (col, id) in remaining {
-                        engine.build_index_of(&table, &col, id)?;
+                        let build_table = table.clone();
+                        let build_engine = engine.clone_owned();
+                        crate::scheduler::scheduler()
+                            .spawn_blocking(move || {
+                                build_engine.build_index_of(&build_table, &col, id)
+                            })
+                            .await?;
                     }
                     Ok(())
                 })

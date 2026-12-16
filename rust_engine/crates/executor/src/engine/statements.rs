@@ -887,7 +887,9 @@ impl Engine {
                 ddl_lock: Arc::new(tokio::sync::Mutex::new(())),
                 table_ddl_locks: Mutex::new(HashMap::new()),
                 bg_processor: Mutex::new(None),
-                write_admission: Arc::new(tokio::sync::RwLock::new(true)),
+                write_admission: Arc::new(tokio::sync::RwLock::new(())),
+                shutdown_requested: tokio::sync::watch::Sender::new(false),
+                trigger_tasks: std::sync::Mutex::new(Vec::new()),
                 spann_builds_inflight: Mutex::new(std::collections::HashSet::new()),
                 batch_locks: Mutex::new(HashMap::new()),
                 import_gates: Mutex::new(HashMap::new()),
@@ -1767,7 +1769,7 @@ impl Engine {
         let admission = Arc::clone(&self.write_admission)
             .try_read_owned()
             .map_err(|_| Error::Cancelled)?;
-        if !*admission {
+        if *self.shutdown_requested.borrow() {
             return Err(Error::Cancelled);
         }
         let engine = self.clone_owned();
@@ -1812,7 +1814,14 @@ impl Engine {
     /// Stops all front ends from admitting writes, waits for owned effects,
     /// then performs the server and embedded host's final maintenance.
     pub async fn shutdown(&self) {
-        *self.write_admission.write().await = false;
+        // Wake pre-commit source reads first, then drain writes that already
+        // crossed admission. A reader checks the signal under its shared guard.
+        self.shutdown_requested.send_replace(true);
+        drop(self.write_admission.write().await);
+        let tasks = std::mem::take(&mut *self.trigger_tasks.lock().unwrap());
+        for task in tasks {
+            let _ = task.await;
+        }
         self.stop_background_tasks().await;
         // The host awaits this entire sequence before tearing down its runtime.
         // Only this task can enter the write paths after admission closes.
@@ -3424,12 +3433,10 @@ impl Engine {
             Some(table) => Some(self.table_ddl_lock(table).await),
             None => None,
         };
-        // Only the capture is serialised (`catalog.capture` has one overlay and
-        // one slot); the commit phase is ordered by the transaction manager.
-        let ((out, plan), mut batch) = {
-            let _ddl = self.ddl_lock.lock().await;
-            self.storage.catalog.capture(stage)?
-        };
+        // A database drop uses the global lock. Keep it through begin and turn
+        // reservation so no drop can commit between capture and this DDL.
+        let ddl = self.ddl_lock.clone().lock_owned().await;
+        let ((out, plan), mut batch) = self.storage.catalog.capture(stage)?;
         if batch.is_empty() || self.batch_is_noop(&batch)? {
             return Ok(out);
         }
@@ -3439,11 +3446,13 @@ impl Engine {
         self.run_admitted(move |engine| {
             Box::pin(async move {
                 let _table_guard = table_guard;
+                let publish_before_build = matches!(op, TxnOp::CreateIndex { .. });
+                let mut txn = engine.txn.begin();
                 let turn = engine.txn.reserve_commit_ts();
+                drop(ddl);
                 let commit_ts = turn.ts();
                 Catalog::restamp(&mut batch, commit_ts);
                 let typed = typed_builder(engine, &batch);
-                let mut txn = engine.txn.begin();
                 txn.set_op(op);
                 for (key, value) in batch {
                     match value {
@@ -3457,10 +3466,17 @@ impl Engine {
                 let committed = engine.txn.commit_at_deferred(txn, commit_ts).await;
                 engine.storage.catalog.invalidate_tables();
                 let (ts, durability) = committed?;
-                // The commit stays invisible until its data is in place; the
-                // publish runs only after the effects future completes (or
-                // fails), never merely because the statement future was dropped.
-                let _visible = crate::engine::state::BottomGuard::new(&engine.txn, ts);
+                // ADD/DROP COLUMN must publish after their file effects. A new
+                // index can serve a scan during construction, so publish its
+                // catalog entry before the build to unblock unrelated writers.
+                // Both paths keep the table guard and task through the effects.
+                let visible = crate::engine::state::BottomGuard::new(&engine.txn, ts);
+                let _until_effects = if publish_before_build {
+                    drop(visible);
+                    None
+                } else {
+                    Some(visible)
+                };
                 effects(engine, plan, commit_ts).await?;
                 durability?;
                 Ok(out)
@@ -9057,78 +9073,102 @@ impl Engine {
     /// CleanSegment` is what removes the segment's blocks, its index chunks and
     /// the mark itself. The port therefore keeps the source directories while
     /// the table is merely compacted (`write_blocks`) and drops them here.
-    pub(crate) fn reclaim_deprecated_segments(&self, checkpoint: TxnTimeStamp) -> Result<()> {
-        self.reclaim_dropped_entities(checkpoint)?;
-        for meta in self.storage.catalog.list_tables()? {
-            let db_id = self.database_id_of(&meta.name);
-            let dropped = self
-                .storage
-                .catalog
-                .dropped_segments(&db_id.to_string(), &meta.id.to_string())?;
-            if dropped.is_empty() {
-                continue;
-            }
-            let index_ids: Vec<u64> = self
-                .storage
-                .catalog
-                .indexes_of_table(&meta.name)?
-                .iter()
-                .map(|im| im.id)
-                .collect();
-            // The records being reclaimed live in the C++ key space, i.e. the
-            // catalog store, not in the row store.
-            let store = self.storage.catalog.store().clone();
-            let root = self.blocks_root();
-            for segment in &dropped {
-                for prefix in [
-                    format!("catalog|blk|{db_id}|{}|{segment}|", meta.id),
-                    format!("seg|{db_id}|{}|{segment}|", meta.id),
-                    format!("blk|{db_id}|{}|{segment}|", meta.id),
-                ] {
-                    for (k, _) in store.scan_prefix(prefix.as_bytes())? {
-                        store.delete(&k)?;
-                    }
-                }
-                store.delete(
-                    storage::catalog_format::catalog_segment_key(
-                        &db_id.to_string(),
-                        &meta.id.to_string(),
-                        *segment,
-                    )
-                    .as_bytes(),
-                )?;
-                for index_id in &index_ids {
-                    let prefix = format!("idx_chunk|{db_id}|{}|{index_id}|{segment}|", meta.id);
-                    for (k, _) in store.scan_prefix(prefix.as_bytes())? {
-                        store.delete(&k)?;
-                    }
-                    store.delete(
-                        catalog::layout::dropped_index_segment_key(
-                            &db_id.to_string(),
-                            &meta.id.to_string(),
-                            *index_id,
-                            *segment,
-                        )
-                        .as_bytes(),
-                    )?;
-                    storage::chunk_store::remove_tree(root.join(format!(
-                        "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
-                        meta.id
-                    )));
-                }
-                store.delete(
-                    catalog::layout::dropped_segment_key(
-                        &db_id.to_string(),
-                        &meta.id.to_string(),
-                        *segment,
-                    )
-                    .as_bytes(),
-                )?;
-                storage::chunk_store::remove_tree(
-                    root.join(format!("db_{db_id}/tbl_{}/seg_{segment}", meta.id)),
-                );
-            }
+    async fn reclaim_deprecated_segments(&self, checkpoint: TxnTimeStamp) -> Result<()> {
+        // The catalog and chunk-store APIs are synchronous. Preserve cleanup
+        // order while handing each table to the blocking pool separately.
+        let scheduler = crate::scheduler::scheduler();
+        let engine = self.clone_owned();
+        let tables = scheduler
+            .spawn_blocking(move || {
+                engine.reclaim_dropped_entities(checkpoint)?;
+                engine.storage.catalog.list_tables()
+            })
+            .await?;
+        for meta in tables {
+            let engine = self.clone_owned();
+            scheduler
+                .spawn_blocking(move || engine.reclaim_table_segments(&meta))
+                .await?;
         }
+        let engine = self.clone_owned();
+        scheduler
+            .spawn_blocking(move || engine.sweep_dropped_tables(checkpoint))
+            .await
+    }
+
+    fn reclaim_table_segments(&self, meta: &catalog::TableMeta) -> Result<()> {
+        let db_id = self.database_id_of(&meta.name);
+        let dropped = self
+            .storage
+            .catalog
+            .dropped_segments(&db_id.to_string(), &meta.id.to_string())?;
+        if dropped.is_empty() {
+            return Ok(());
+        }
+        let index_ids: Vec<u64> = self
+            .storage
+            .catalog
+            .indexes_of_table(&meta.name)?
+            .iter()
+            .map(|im| im.id)
+            .collect();
+        // The records being reclaimed live in the C++ key space, i.e. the
+        // catalog store, not in the row store.
+        let store = self.storage.catalog.store().clone();
+        let root = self.blocks_root();
+        for segment in &dropped {
+            for prefix in [
+                format!("catalog|blk|{db_id}|{}|{segment}|", meta.id),
+                format!("seg|{db_id}|{}|{segment}|", meta.id),
+                format!("blk|{db_id}|{}|{segment}|", meta.id),
+            ] {
+                for (k, _) in store.scan_prefix(prefix.as_bytes())? {
+                    store.delete(&k)?;
+                }
+            }
+            store.delete(
+                storage::catalog_format::catalog_segment_key(
+                    &db_id.to_string(),
+                    &meta.id.to_string(),
+                    *segment,
+                )
+                .as_bytes(),
+            )?;
+            for index_id in &index_ids {
+                let prefix = format!("idx_chunk|{db_id}|{}|{index_id}|{segment}|", meta.id);
+                for (k, _) in store.scan_prefix(prefix.as_bytes())? {
+                    store.delete(&k)?;
+                }
+                store.delete(
+                    catalog::layout::dropped_index_segment_key(
+                        &db_id.to_string(),
+                        &meta.id.to_string(),
+                        *index_id,
+                        *segment,
+                    )
+                    .as_bytes(),
+                )?;
+                storage::chunk_store::remove_tree(root.join(format!(
+                    "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
+                    meta.id
+                )));
+            }
+            store.delete(
+                catalog::layout::dropped_segment_key(
+                    &db_id.to_string(),
+                    &meta.id.to_string(),
+                    *segment,
+                )
+                .as_bytes(),
+            )?;
+            storage::chunk_store::remove_tree(
+                root.join(format!("db_{db_id}/tbl_{}/seg_{segment}", meta.id)),
+            );
+        }
+        Ok(())
+    }
+
+    fn sweep_dropped_tables(&self, checkpoint: TxnTimeStamp) -> Result<()> {
         // Directories of tables that no longer exist at all: `DROP TABLE` /
         // `DROP DATABASE` removes the catalog records, so the loop above never
         // hears about their segments and the files would stay behind for ever.
@@ -14254,17 +14294,16 @@ impl Engine {
         // `.await` or a pure enqueue, so between ticks it costs a future
         // instead of a parked OS thread. It runs on the engine's own runtime,
         // which is the same one the statements and the fan-outs use.
-        let engine = self.weak_ref();
-        crate::scheduler::scheduler().spawn_task(async move {
-            trigger_loop(
-                engine,
+        let mut tasks = self.trigger_tasks.lock().unwrap();
+        if !*self.shutdown_requested.borrow() {
+            tasks.extend(trigger_loop(
+                self.weak_ref(),
                 checkpoint_interval,
                 cleanup_interval,
                 compact_interval,
                 optimize_interval,
-            )
-            .await
-        });
+            ));
+        }
     }
 
     /// `ChunkIndexMetaInfo` of the sealed secondary chunks: `(base row id,
@@ -14802,7 +14841,7 @@ impl Engine {
             );
             return self.finish_cleanup().await;
         };
-        self.reclaim_deprecated_segments(checkpoint)?;
+        self.reclaim_deprecated_segments(checkpoint).await?;
         // The column files an `ALTER TABLE … DROP COLUMN` left behind: the
         // drop writes a marker per block and `Cleanup` removes the file, the
         // way the reference does (its marker stays).
@@ -14813,7 +14852,10 @@ impl Engine {
     /// bound: column drop files, index chunks, the trigger's timestamp and the
     /// `CLEANUP` frame.
     async fn finish_cleanup(&self) -> Result<()> {
-        let _ = self.reclaim_dropped_block_columns();
+        let engine = self.clone_owned();
+        let _ = crate::scheduler::scheduler()
+            .spawn_blocking(move || engine.reclaim_dropped_block_columns())
+            .await;
         let cleaned = self.cleanup_index_chunks().await;
         // `BGTaskProcessor` records the cleanup timestamp so the trigger can
         // skip ticks with nothing new to reclaim
