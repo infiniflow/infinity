@@ -1598,6 +1598,9 @@ impl TxnManager {
             let commit = scope_commit_test_locals(pause, fail_after_sync, commit);
             let result = with_wal_observation(observation, commit).await;
             drop(_turn);
+            // A woken caller can immediately reopen this directory. Release the
+            // task's RocksDB handles before the send makes the result visible.
+            drop(manager);
             let _ = sender.send(result);
         });
         drop(handle);
@@ -2300,17 +2303,14 @@ impl TxnManager {
         // caller cannot skip recording the frame or finalizing the turn while
         // the detached WAL operation still rotates and appends.
         let manager = self.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
         #[expect(
             clippy::disallowed_methods,
             reason = "owned checkpoint must finish rotation, append and bookkeeping after a cancelled caller"
         )]
-        let handle = tokio::task::spawn(async move {
-            let result = manager.write_checkpoint_owned().await;
-            let _ = sender.send(result);
-        });
-        drop(handle);
-        receiver
+        let handle = tokio::task::spawn(async move { manager.write_checkpoint_owned().await });
+        // Dropping the join handle detaches the task. A normal return waits
+        // for the task to release its manager before the caller can reopen.
+        handle
             .await
             .map_err(|_| Error::Txn("owned checkpoint task dropped".into()))?
     }
@@ -2411,17 +2411,14 @@ impl TxnManager {
     /// a cleanup is visible in the log exactly as it is in the reference's.
     pub async fn append_cleanup(&self) -> Result<()> {
         let manager = self.clone();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
         #[expect(
             clippy::disallowed_methods,
             reason = "owned cleanup must finish its WAL append, sync and finalization after a cancelled caller"
         )]
-        let handle = tokio::task::spawn(async move {
-            let result = manager.append_cleanup_owned().await;
-            let _ = sender.send(result);
-        });
-        drop(handle);
-        receiver
+        let handle = tokio::task::spawn(async move { manager.append_cleanup_owned().await });
+        // Dropping the join handle detaches the task. A normal return waits
+        // for the task to release its manager before the caller can reopen.
+        handle
             .await
             .map_err(|_| Error::Txn("owned cleanup task dropped".into()))?
     }

@@ -52,6 +52,10 @@ move `current_ts` past the reserved ts, so `SnapshotStable` holds.
 - `SyncFail` keeps the entry possibly durable and still advances the bottom
   queue, matching `flush_after_commit`'s error path.
 - Statement task-locals, WAL file layout and fsync batching details are omitted.
+- Rust releases the owned manager before reporting a commit, checkpoint or
+  cleanup result. This orders RocksDB handle release before a caller reopens
+  the directory. It leaves the modeled publication order intact. The executor
+  test `a_persisted_hnsw_index_answers_vector_search` reopens immediately.
 
 ## Configurations and results
 

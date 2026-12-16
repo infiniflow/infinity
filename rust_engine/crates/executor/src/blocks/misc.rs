@@ -2980,7 +2980,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_persisted_hnsw_index_answers_vector_search() {
-        let dir = tempfile::tempdir().unwrap();
+        let root =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/hnsw-reopen");
+        tokio::fs::create_dir_all(&root).await.unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
         {
             let e = Engine::open_async(dir.path(), Default::default())
                 .await
