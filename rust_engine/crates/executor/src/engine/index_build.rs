@@ -2277,6 +2277,15 @@ impl Engine {
     }
 
     pub async fn dump_index_transaction(&self, table: &str, index: &str) -> Result<()> {
+        let table = table.to_string();
+        let index = index.to_string();
+        self.run_admitted(move |engine| {
+            Box::pin(async move { engine.dump_index_transaction_owned(&table, &index).await })
+        })
+        .await
+    }
+
+    async fn dump_index_transaction_owned(&self, table: &str, index: &str) -> Result<()> {
         let version = self.dump_version(table, index)?;
         let table = self.qualified_table(table);
         // An `IMPORT` in flight owns its index tails: its rows belong to a

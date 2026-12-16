@@ -351,9 +351,6 @@ pub struct TxnManager {
     /// the checkpoint wrote into the fresh file (the swap keeps the previous
     /// records in `wal.log.<seal_ts>`).
     wal_path: PathBuf,
-    /// `WalManager::last_swap_wal_ts_`: the seal timestamp of the last swap, so
-    /// a checkpoint with nothing new does not rotate an empty log.
-    last_swap: AtomicU64,
     next_txn_id: AtomicU64,
     /// `NewTxnManager::current_ts_`: the timestamp of the last **completed**
     /// commit. A new transaction's `begin_ts` is `current_ts + 1`, so it sees
@@ -545,28 +542,17 @@ impl Drop for CommitRelease<'_> {
 struct BottomFinishOnDrop<'a> {
     manager: &'a TxnManager,
     ts: TxnTimeStamp,
-    armed: bool,
 }
 
 impl<'a> BottomFinishOnDrop<'a> {
     fn new(manager: &'a TxnManager, ts: TxnTimeStamp) -> Self {
-        Self {
-            manager,
-            ts,
-            armed: true,
-        }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
+        Self { manager, ts }
     }
 }
 
 impl Drop for BottomFinishOnDrop<'_> {
     fn drop(&mut self) {
-        if self.armed {
-            self.manager.finish_bottom(self.ts);
-        }
+        self.manager.finish_bottom(self.ts);
     }
 }
 
@@ -767,7 +753,6 @@ impl TxnManager {
             table_ids: Mutex::new(HashMap::new()),
             wal: WalLog::new(wal),
             wal_path,
-            last_swap: AtomicU64::new(0),
             next_txn_id: AtomicU64::new(max_id + 1),
             // A checkpoint may have truncated the WAL, so the applied marker in
             // the KV store is the other source of the timestamp high-water mark.
@@ -872,29 +857,49 @@ impl TxnManager {
         // The statement's id is taken by `begin_statement` when one is pending;
         // otherwise this call is its own statement.
         let id = take_pending().unwrap_or_else(|| self.next_txn_id.fetch_add(1, Ordering::SeqCst));
-        // `NewTxnManager::BeginTxnShared`: `begin_ts = current_ts_ + 1`. It is
-        // one past the last completed commit, so it is *below* this
-        // transaction's own commit timestamp (which is `current_ts_ + 2`) and
-        // above every commit that finished before it began.
-        let begin_ts = self.current_ts.load(Ordering::SeqCst) + 1;
-        // What had already reached the WAL when this statement began. It is the
-        // floor the conflict check uses: anything appended before this is
-        // committed history, however far behind `current_ts` is (see the field).
-        let last_appended_commit_ts = 0;
-        let begin_append_seq = self.last_appended_seq.load(Ordering::SeqCst);
-        // `BeginTxnShared` hands the transaction the manager's
-        // `last_kv_commit_ts_` / `last_commit_ts_` as they are right now.
-        let (last_system_kv_commit_ts, last_system_commit_ts) = *self.kv_clock.lock().unwrap();
-        let info = TxnInfo {
-            txn_id: id,
-            txn_text: txn_text.into(),
-            begin_ts,
+        let txn_text: String = txn_text.into();
+        // Sampling the visible snapshot and registering the transaction in
+        // `active` is one critical section with candidate pruning
+        // (`candidate_prune_watermark` also holds `active` while reading
+        // `current_ts`). Without that mutual exclusion a begin could read an
+        // old `current_ts`, pause before inserting itself, let two commits
+        // publish and a cleanup prune the first of their candidates, and then
+        // insert an active `begin_ts` older than the pruned candidate - so its
+        // conflict check would no longer see a writer that committed after it
+        // began. `current_ts` is monotonic, so once both sides sample under
+        // `active`, every transaction that begins after a prune has a
+        // `begin_ts` at or above the prune watermark.
+        let (begin_ts, begin_append_seq, last_system_kv_commit_ts, last_system_commit_ts) = {
+            let mut active = self.active.lock().unwrap();
+            // `NewTxnManager::BeginTxnShared`: `begin_ts = current_ts_ + 1`. It is
+            // one past the last completed commit, so it is *below* this
+            // transaction's own commit timestamp (which is `current_ts_ + 2`) and
+            // above every commit that finished before it began.
+            let begin_ts = self.current_ts.load(Ordering::SeqCst) + 1;
+            // What had already reached the WAL when this statement began. It is the
+            // floor the conflict check uses: anything appended before this is
+            // committed history, however far behind `current_ts` is (see the field).
+            let begin_append_seq = self.last_appended_seq.load(Ordering::SeqCst);
+            // `BeginTxnShared` hands the transaction the manager's
+            // `last_kv_commit_ts_` / `last_commit_ts_` as they are right now.
+            let (last_system_kv_commit_ts, last_system_commit_ts) = *self.kv_clock.lock().unwrap();
+            let info = TxnInfo {
+                txn_id: id,
+                txn_text: txn_text.clone(),
+                begin_ts,
+            };
+            active.insert(id, info);
+            (
+                begin_ts,
+                begin_append_seq,
+                last_system_kv_commit_ts,
+                last_system_commit_ts,
+            )
         };
-        self.active.lock().unwrap().insert(id, info.clone());
         Txn {
             id,
             begin_ts,
-            txn_text: info.txn_text,
+            txn_text,
             writes: Vec::new(),
             deletes: Vec::new(),
             deferred_deletes: Vec::new(),
@@ -903,7 +908,7 @@ impl TxnManager {
             op: TxnOp::Other,
             last_system_kv_commit_ts,
             last_system_commit_ts,
-            last_appended_commit_ts,
+            last_appended_commit_ts: 0,
             begin_append_seq,
             active: self.active.clone(),
         }
@@ -1070,10 +1075,12 @@ impl TxnManager {
     /// Candidates below this timestamp cannot conflict with any live or future
     /// snapshot: every future visible snapshot starts at `current_ts + 1`.
     fn candidate_prune_watermark(&self) -> TxnTimeStamp {
-        let alive = self
-            .active
-            .lock()
-            .unwrap()
+        // Hold `active` across both reads: a concurrent `begin_with_text`
+        // samples `current_ts` and inserts itself under the same lock, so it
+        // can neither sample a stale clock before this watermark nor become
+        // active with a begin_ts below it after the watermark is taken.
+        let active = self.active.lock().unwrap();
+        let alive = active
             .values()
             .map(|info| info.begin_ts)
             .min()
@@ -1255,7 +1262,7 @@ impl TxnManager {
 
     /// [`Self::commit`] without publishing the commit; the caller calls
     /// [`Self::finish_bottom`] when its bottom work is done.
-    pub async fn commit_deferred(&self, txn: Txn) -> Result<TxnTimeStamp> {
+    pub async fn commit_deferred(&self, txn: Txn) -> Result<(TxnTimeStamp, Result<()>)> {
         let turn = self.reserve_commit_ts();
         let commit_ts = turn.ts();
         self.commit_at_deferred(txn, commit_ts).await
@@ -1379,22 +1386,27 @@ impl TxnManager {
     }
 
     pub async fn commit_at(&self, txn: Txn, commit_ts: TxnTimeStamp) -> Result<TxnTimeStamp> {
-        let ts = self
+        let (ts, durability) = self
             .commit_at_deferred_with_inner(txn, commit_ts, async |_| Ok(()), true)
             .await?;
-        self.finish_bottom(ts);
+        durability?;
         Ok(ts)
     }
 
-    /// [`Self::commit_at`] without publishing the commit: the caller finishes
-    /// its own bottom work (in the executor: the index updates) and then calls
-    /// [`Self::finish_bottom`], so a transaction is visible only once its rows
-    /// *and* its index entries are in place.
+    /// [`Self::commit_at`] without publishing the commit.
+    ///
+    /// Returns the commit timestamp together with the durability result of
+    /// the post-append sync. A sync failure is **not** turned into an early
+    /// error here: the caller still owns the bottom work (rows, indexes, DDL
+    /// files) and must finish it before `finish_bottom`, then propagate the
+    /// durability error. This mirrors [`Self::commit_prepared`]; returning the
+    /// error before the effects would publish the commit early or abandon its
+    /// effects.
     pub async fn commit_at_deferred(
         &self,
         txn: Txn,
         commit_ts: TxnTimeStamp,
-    ) -> Result<TxnTimeStamp> {
+    ) -> Result<(TxnTimeStamp, Result<()>)> {
         self.commit_at_deferred_with(txn, commit_ts, async |_| Ok(()))
             .await
     }
@@ -1412,7 +1424,7 @@ impl TxnManager {
         txn: Txn,
         commit_ts: TxnTimeStamp,
         before_wal: F,
-    ) -> Result<TxnTimeStamp>
+    ) -> Result<(TxnTimeStamp, Result<()>)>
     where
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
     {
@@ -1426,20 +1438,25 @@ impl TxnManager {
     /// bottom work (`commit_at`): a deferred commit's caller owns the rows,
     /// index entries or DDL files and must run them to completion before
     /// `finish_bottom`; cancelling it must never publish a partial commit.
+    ///
+    /// The second element of the result is the durability outcome of the
+    /// post-append sync. For a non-deferred commit the bottom finishes on any
+    /// exit path; for a deferred commit a failure leaves the bottom `Pending`
+    /// so the caller can run its effects and publish through `BottomGuard`.
     async fn commit_at_deferred_with_inner<F>(
         &self,
         txn: Txn,
         commit_ts: TxnTimeStamp,
         before_wal: F,
         finish_on_cancel: bool,
-    ) -> Result<TxnTimeStamp>
+    ) -> Result<(TxnTimeStamp, Result<()>)>
     where
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
     {
         let (ts, append_seq) = self
             .commit_deferred_locked(txn, commit_ts, before_wal, async || Ok(()))
             .await?;
-        let mut finish_on_drop = finish_on_cancel.then(|| BottomFinishOnDrop::new(self, ts));
+        let _finish_on_drop = finish_on_cancel.then(|| BottomFinishOnDrop::new(self, ts));
         #[cfg(test)]
         if let Ok((reached, release)) = COMMIT_SYNC_PAUSE.try_with(|pair| pair.clone()) {
             reached.add_permits(1);
@@ -1456,23 +1473,18 @@ impl TxnManager {
         // timestamp and is registered in `bottom_txns`; `finish_bottom` only
         // advances the clock from the *front* of that queue, so an entry left
         // pending stalls every later commit on every table until a restart.
-        // The caller still sees the error - the row may not have survived a
-        // crash - but the barrier moves on, and the entry is on disk before the
-        // error returns in the common case (`try_clone` is what fails, not the
-        // write).
-        if let Err(err) = self.flush_after_commit(append_seq).await {
-            self.finish_bottom(ts);
-            return Err(err);
-        }
+        // For a non-deferred commit the caller sees the error - the row may not
+        // have survived a crash - but the barrier moves on. A deferred commit
+        // returns the durability error separately so its caller still runs the
+        // bottom work and publishes it through `BottomGuard`.
+        let durability = self.flush_after_commit(append_seq).await;
         #[cfg(test)]
-        if FAIL_AFTER_WAL_SYNC.try_with(|_| ()).is_ok() {
-            self.finish_bottom(ts);
-            return Err(Error::Txn("injected failure after WAL sync".into()));
-        }
-        if let Some(guard) = finish_on_drop.as_mut() {
-            guard.disarm();
-        }
-        Ok(ts)
+        let durability = if durability.is_ok() && FAIL_AFTER_WAL_SYNC.try_with(|_| ()).is_ok() {
+            Err(Error::Txn("injected failure after WAL sync".into()))
+        } else {
+            durability
+        };
+        Ok((ts, durability))
     }
 
     /// Commits prepared data that a WAL frame references by location. A
@@ -2122,11 +2134,6 @@ impl TxnManager {
         let begin_ts = self.current_ts.load(Ordering::SeqCst) + 1;
         let turn = self.reserve_commit_ts();
         let commit_ts = turn.ts();
-        // The reference swaps the file first (`kNewCheckpoint` commit path,
-        // `wal_manager_impl.cpp:288`), then writes the frame into the new
-        // `wal.log`; the records it covers stay in `wal.log.<seal_ts>`.
-        let seal = self.last_appended.load(Ordering::SeqCst);
-        let rotate = seal > self.last_swap.load(Ordering::SeqCst);
         let entry = WalEntry::new(
             // A checkpoint is an ordinary transaction in the reference
             // (`BeginTxnShared` with `kNewCheckpoint`), so its frame carries a
@@ -2141,24 +2148,23 @@ impl TxnManager {
         // its loop when it reaches the checkpoint entry
         // (`wal_manager_impl.cpp:288-294`): swapping and appending as two jobs
         // let a commit land in the fresh log before the frame, which put a row
-        // frame ahead of the checkpoint. The caller syncs the frame once the
-        // data it claims is on disk (`TxnManager::sync_wal`).
+        // frame ahead of the checkpoint. The seal timestamp is picked by the
+        // writer from its own maximum appended commit ts, so a delayed smaller
+        // commit cannot leave `seal` stale and reuse an existing file name. The
+        // caller syncs the frame once the data it claims is on disk
+        // (`TxnManager::sync_wal`).
         let append_seq = self
             .wal
             .run_owned(move |wal| {
                 Box::pin(async move {
-                    if rotate && wal.file_size().await? > 0 {
-                        wal.rotate(seal).await?;
-                    }
+                    wal.rotate_for_checkpoint().await?;
                     wal.append(&entry).await?;
                     Ok::<u64, Error>(wal.appended_seq())
                 })
             })
             .await?;
+        self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
         self.note_appended(commit_ts, append_seq);
-        if rotate {
-            self.last_swap.store(seal, Ordering::SeqCst);
-        }
         self.last_frame.store(frame_ts, Ordering::SeqCst);
         self.note_standalone(TxnOp::Checkpoint, commit_ts, append_seq, begin_ts);
         // The checkpoint transaction is committed, so its commit ts becomes the
@@ -2221,22 +2227,10 @@ impl TxnManager {
     /// [`Self::drop_sealed_wal_up_to`]).
     pub async fn rotate_wal_if_large(&self) -> Result<()> {
         const SEGMENT_BYTES: u64 = 64 * 1024 * 1024;
-        let seal = self.last_appended.load(Ordering::SeqCst);
-        let rotated = self
+        let _ = self
             .wal
-            .run_owned(move |wal| {
-                Box::pin(async move {
-                    if wal.file_size().await? >= SEGMENT_BYTES {
-                        wal.rotate(seal).await?;
-                        return Ok(true);
-                    }
-                    Ok(false)
-                })
-            })
+            .run_owned(move |wal| Box::pin(async move { wal.rotate_if_large(SEGMENT_BYTES).await }))
             .await?;
-        if rotated {
-            self.last_swap.store(seal, Ordering::SeqCst);
-        }
         Ok(())
     }
 

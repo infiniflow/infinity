@@ -25894,4 +25894,82 @@ mod tests {
         let got = rows(&reopened, "SELECT id, c2 FROM t").await;
         assert_eq!(got, vec![vec!["1".to_string(), "7".to_string()]]);
     }
+
+    #[tokio::test]
+    async fn shared_engine_allocator_serves_two_nonempty_copies() {
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/c4-copy");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("copy-alloc-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let engine = Arc::new(
+            Engine::open_async(directory.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.install_engine_handle();
+        engine
+            .execute("CREATE TABLE copy_alloc (id INT)")
+            .await
+            .unwrap();
+        for (part, value) in [(1, "1\n"), (2, "2\n")] {
+            let path = directory.path().join(format!("copy_{part}.csv"));
+            std::fs::write(&path, value).unwrap();
+            engine
+                .execute(&format!(
+                    "COPY copy_alloc FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+                    path.display()
+                ))
+                .await
+                .unwrap_or_else(|error| panic!("COPY {part} failed: {error}"));
+        }
+        let got = rows(&engine, "SELECT id FROM copy_alloc ORDER BY id;").await;
+        assert_eq!(got, vec![vec!["1".to_string()], vec!["2".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_create_database_task_still_commits_after_drain() {
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/c4-ddl");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("ddl-create-db-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let engine = Arc::new(
+            Engine::open_async(directory.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.install_engine_handle();
+        let before = engine.txn.prepare_commit_ts();
+        let worker = Arc::clone(&engine);
+        let task =
+            tokio::spawn(async move { worker.execute("CREATE DATABASE ddl_cancel_db").await });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while engine.txn.prepare_commit_ts() == before {
+                tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("CREATE DATABASE must reserve a commit timestamp");
+        task.abort();
+        let _ = task.await;
+        tokio::time::timeout(std::time::Duration::from_secs(10), engine.close())
+            .await
+            .expect("close must drain the owned DDL task")
+            .unwrap();
+        drop(engine);
+        let reopened = Engine::open_async(directory.path(), Default::default())
+            .await
+            .unwrap();
+        let got = rows(&reopened, "SHOW DATABASES;").await;
+        assert!(
+            got.iter()
+                .any(|row| row.iter().any(|v| v == "ddl_cancel_db")),
+            "cancelled CREATE DATABASE was not committed: {got:?}"
+        );
+    }
 }

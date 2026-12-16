@@ -790,7 +790,8 @@ impl Engine {
         let compact_ts = turn.ts();
         // Keep `compact_turn` through block publication and WAL append so the
         // source and merged segments stay ordered with other table writers.
-        self.txn
+        let (_, durability) = self
+            .txn
             .commit_at_deferred_with(t, compact_ts, async |_txn| {
                 // Drop every source position that no compacted row reuses. The
                 // destination positions are exactly `[base, base + rows.len())`; every
@@ -1103,6 +1104,7 @@ impl Engine {
             .catalog
             .indexes_of_table(&self.qualified_table(table))
         else {
+            durability?;
             return Ok(());
         };
         let tkey = self.table_key(table);
@@ -1134,6 +1136,7 @@ impl Engine {
                 .text_index_build(table, im.id, &im.column, tokenizer)
                 .await;
         }
+        durability?;
         Ok(())
     }
 

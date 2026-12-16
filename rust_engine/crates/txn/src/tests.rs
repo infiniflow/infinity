@@ -207,7 +207,9 @@ async fn cancellation_stops_at_commit_admission() {
             Some(cancel.clone()),
         )
         .await;
-        manager.finish_bottom(result.unwrap());
+        let (ts, durability) = result.unwrap();
+        durability.unwrap();
+        manager.finish_bottom(ts);
         assert_eq!(progress, WalProgress::Appended);
         assert_eq!(store.get(b"cancelled").unwrap(), None);
         assert_eq!(store.get(b"committed").unwrap(), Some(b"visible".to_vec()));
@@ -647,7 +649,8 @@ async fn a_commit_whose_bottom_half_still_runs_does_not_conflict_with_later_work
     a.put(row("default_db.other", 1), b"a".to_vec());
     let turn = m.reserve_commit_ts();
     let a_ts = turn.ts();
-    m.commit_at_deferred(a, a_ts).await.unwrap();
+    let (_, durability) = m.commit_at_deferred(a, a_ts).await.unwrap();
+    durability.unwrap();
     assert!(m.current_ts() < a_ts, "the clock waits for A's bottom half");
 
     // B drops the table and finishes its own bottom half - the clock still
@@ -942,7 +945,8 @@ async fn a_checkpoint_does_not_publish_an_in_flight_commit() {
     t.put(row("default_db.t", 0), b"v".to_vec());
     // The KV half is in the store; the bottom (the block and index writes) is
     // still open, as it is for every append until `BottomGuard` drops.
-    let pending = (m.commit_deferred(t)).await.unwrap();
+    let (pending, durability) = (m.commit_deferred(t)).await.unwrap();
+    durability.unwrap();
     assert!(m.current_ts() < pending);
     (m.append_checkpoint_flushed()).await.unwrap();
     assert!(
@@ -1549,4 +1553,122 @@ async fn spawned_admitted_work_shares_wal_observation() {
     )
     .await;
     assert_eq!(progress, WalProgress::Appended);
+}
+
+/// A deferred commit whose post-append sync fails returns the durability
+/// outcome separately and leaves the bottom `Pending`: the caller still owns
+/// its row/index/DDL effects and must run them before publishing.
+#[tokio::test]
+async fn deferred_sync_failure_returns_durability_without_publishing() {
+    let dir = scratch_dir("deferred-sync-fail-");
+    let m = manager(dir.path()).await;
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 0), b"v".to_vec());
+    let (committed_ts, durability) = FAIL_AFTER_WAL_SYNC
+        .scope((), m.commit_at_deferred(t, ts))
+        .await
+        .unwrap();
+    assert_eq!(committed_ts, ts);
+    assert!(
+        durability.is_err(),
+        "the injected sync failure must surface"
+    );
+    assert!(
+        m.current_ts() < ts,
+        "a deferred commit with failed durability must stay unpublished until its caller finishes the bottom"
+    );
+    m.finish_bottom(ts);
+    assert!(m.current_ts() >= ts);
+    drop(turn);
+}
+
+/// A live snapshot's candidate must survive a cleanup that prunes against the
+/// oldest active `begin_ts`; the conflict with the published writer is then
+/// still observed when the snapshot commits.
+#[tokio::test]
+async fn a_live_snapshot_keeps_its_conflict_candidate_across_cleanup() {
+    let dir = scratch_dir("live-snapshot-prune-");
+    let m = manager(dir.path()).await;
+    let mut live = m.begin();
+    live.set_op(TxnOp::Update {
+        table: "default_db.t".into(),
+        rows: vec![1],
+        segments: vec![0],
+    });
+    let mut writer = m.begin();
+    writer.set_op(TxnOp::Update {
+        table: "default_db.t".into(),
+        rows: vec![2],
+        segments: vec![0],
+    });
+    writer.put(row("default_db.t", 2), b"w".to_vec());
+    let writer_ts = m.commit(writer).await.unwrap();
+    m.append_cleanup().await.unwrap();
+    assert!(
+        m.candidates.lock().unwrap().contains_key(&writer_ts),
+        "cleanup pruned a candidate still needed by a live snapshot"
+    );
+    live.put(row("default_db.t", 1), b"l".to_vec());
+    assert!(
+        matches!(m.commit(live).await, Err(Error::TxnConflict(_))),
+        "the live snapshot must still conflict with the published writer"
+    );
+}
+
+/// A checkpoint seal must advance past the previous sealed name even when a
+/// delayed lower commit grows the active log to the size threshold. Otherwise
+/// the size rotation reuses the older file name and overwrites it.
+#[tokio::test]
+async fn wal_rotation_after_a_checkpoint_seal_does_not_overwrite_the_old_segment() {
+    use storage::wal::block::{BlockColumn, ColumnValues};
+    use storage::wal::ddl_def::{DataType, LogicalType};
+    const SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+    let dir = scratch_dir("seal-clobber-");
+    let m = manager(dir.path()).await;
+    let held = m.reserve_commit_ts();
+    let held_ts = held.ts();
+    m.append_cleanup().await.unwrap();
+    m.flush().await.unwrap();
+    m.append_checkpoint_flushed().await.unwrap();
+    let sealed_before: Vec<_> = sealed_segments(&dir.path().join("wal.log")).unwrap();
+    assert!(
+        !sealed_before.is_empty(),
+        "the checkpoint must have sealed the cleanup segment"
+    );
+    let old_path = sealed_before.last().unwrap().0.clone();
+    let old_bytes = std::fs::read(&old_path).unwrap();
+
+    // A delayed smaller commit carrying the bulk of the active log. Its
+    // commit ts is below the checkpoint's, so the rotation seal must use the
+    // writer's monotonic maximum instead of reusing the older sealed name.
+    let mut big = m.begin();
+    big.set_op(TxnOp::Append {
+        table: "default_db.t".into(),
+    });
+    big.set_typed_commands(vec![WalCmd::Append {
+        db_name: "default_db".to_string(),
+        db_id: "1".to_string(),
+        table_name: "t".to_string(),
+        table_id: "1".to_string(),
+        row_ranges: vec![(WalRowId::new(0, 0), 1)],
+        block: vec![BlockColumn::new(
+            DataType::new(LogicalType::Varchar),
+            ColumnValues::varchars(&[Some(&"x".repeat(SEGMENT_BYTES))]),
+        )],
+    }]);
+    m.commit_at(big, held_ts).await.unwrap();
+    m.rotate_wal_if_large().await.unwrap();
+    assert_eq!(
+        std::fs::read(&old_path).unwrap(),
+        old_bytes,
+        "size rotation overwrote the previously sealed WAL segment"
+    );
+    let sealed_after: Vec<_> = sealed_segments(&dir.path().join("wal.log")).unwrap();
+    assert!(
+        sealed_after.iter().any(|(p, _)| *p != old_path),
+        "the size rotation must seal under a strictly newer name"
+    );
+    drop(held);
 }

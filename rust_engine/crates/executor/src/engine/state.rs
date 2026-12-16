@@ -7559,7 +7559,7 @@ pub struct EngineInner {
     /// capture and applies its cells and column files after the conflict
     /// check (`ddl_commit_with_effects`), so those commit phases are ordered by
     /// the transaction manager's conflict matrix instead of this lock.
-    pub(crate) ddl_lock: tokio::sync::Mutex<()>,
+    pub(crate) ddl_lock: Arc<tokio::sync::Mutex<()>>,
     /// Per-table DDL lock held across `commit_at` for index DDLs (`CreateIndex`,
     /// `DropIndex`) so same-table index mutations serialize without blocking
     /// unrelated tables from coalescing in `sync_wal_grouped`.
@@ -7936,12 +7936,14 @@ pub(crate) async fn run_bottom(
     txn: Txn,
 ) -> Result<()> {
     let mut visible: Option<BottomGuard<'_>> = None;
+    let mut durability_result: Option<Result<()>> = None;
     if !txn.is_empty() {
         // The bottom half: rows first, index entries after (both are
         // inside `CommitBottom` in the reference). The commit becomes
         // visible only once the index entries are in place, so a reader
         // never sees rows their index does not know about yet.
-        let ts = engine.txn.commit_deferred(txn).await?;
+        let (ts, durability) = engine.txn.commit_deferred(txn).await?;
+        durability_result = Some(durability);
         visible = Some(BottomGuard::new(&engine.txn, ts));
         // The block's `version` carries each append's and each delete's
         // commit ts (`BlockVersion::Append` / `Delete`). Each staged append
@@ -8057,6 +8059,9 @@ pub(crate) async fn run_bottom(
     // `NewTxnManager::CommitBottom`: publishing happens when `visible` drops,
     // on the error path too, so the clock never waits on a half-done bottom.
     drop(visible);
+    if let Some(durability) = durability_result {
+        durability?;
+    }
     Ok(())
 }
 

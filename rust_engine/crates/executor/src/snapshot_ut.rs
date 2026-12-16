@@ -560,7 +560,8 @@ async fn acknowledged_writes_are_visible_on_the_restored_table() {
     ] {
         // The writer can stamp its journal, but readers still see the snapshot
         // before it until an earlier commit finishes its bottom half.
-        let earlier = e.txn.commit_deferred(e.txn.begin()).await.unwrap();
+        let (earlier, durability) = e.txn.commit_deferred(e.txn.begin()).await.unwrap();
+        durability.unwrap();
         let mut write = std::pin::pin!(e.execute(statement));
         tokio::select! {
             biased;

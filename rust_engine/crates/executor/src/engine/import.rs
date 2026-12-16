@@ -127,26 +127,17 @@ impl Engine {
         path: &str,
         opts: &[(String, String)],
     ) -> Result<QueryResult> {
-        let Some(engine) = self.engine_handle() else {
-            return Box::pin(self.run_copy_from(table, path, opts)).await;
-        };
         let table = self.qualified_table(table);
         let path = path.to_owned();
         let opts = opts.to_vec();
-        let session = super::statements::active_session();
-        let read_ts = super::state::read_ts();
-        let (result, finished) = tokio::sync::oneshot::channel();
-        // Dropping the request only drops its receiver. The task retains the
-        // table gates and either commits or cleans up the staged import.
-        crate::scheduler::scheduler().spawn_task(async move {
-            let copy = Box::pin(engine.run_copy_from(&table, &path, &opts));
-            let copy = super::state::with_pool_read_ts_async(read_ts, copy);
-            let outcome = super::statements::with_pool_session_async(session, copy).await;
-            let _ = result.send(outcome);
-        });
-        finished
-            .await
-            .map_err(|e| Error::Storage(format!("COPY task: {e}")))?
+        // The whole COPY (staging, commit, index population and rollback on
+        // error) is one owned task: dropping the request must not drop
+        // `ImportStaging` and undo its postings/row counter while the commit
+        // it started is still running.
+        self.run_admitted(move |engine| {
+            Box::pin(async move { engine.run_copy_from(&table, &path, &opts).await })
+        })
+        .await
     }
 
     async fn run_copy_from(

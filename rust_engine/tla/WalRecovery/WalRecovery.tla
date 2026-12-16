@@ -51,7 +51,7 @@ VARIABLES
     recovery_error,   \* mid-log corruption caused recovery to stop with error
     wal_checkpoint_done, \* a WAL-only checkpoint/rotation ran
     fault_survivors,  \* tx records retained by the latest fault's WAL prefix
-    protected_records,\* tx records in the segment holding the latest frame
+    protected_records,\* tx/frame records in the segment holding the latest frame
     cleanup_dropped,  \* records removed by Cleanup (for protection assertion)
     acked_at_fault,   \* acked set captured at the latest crash (per-fault history)
     expected_rows,    \* recovered rows visible before the latest crash
@@ -75,7 +75,11 @@ NewEvents(t) ==
     {tx \in Txs : tx \in committed /\ TxTable(tx) = t /\ tx_ts[tx] <= current_ts}
 
 Prefix(s, k) == IF k = 0 THEN <<>> ELSE SubSeq(s, 1, k)
-TxsIn(s, k) == {s[i] : i \in 1..k}
+TxsIn(s, k) == {s[i] : i \in {j \in 1..k : s[j] \in Txs}}
+\* The checkpoint frame is represented as record id 0 in the WAL; its
+\* timestamp is the current frame payload.
+RecordTs(x) == IF x = 0 THEN frame ELSE tx_ts[x]
+HasFrame == \E i \in 1..Len(wal) : wal[i] = 0
 
 CorruptionPresent == corrupt_pos > 0 /\ corrupt_pos <= Len(wal)
 
@@ -233,8 +237,9 @@ WriteCheckpointFrame ==
     /\ ~has_reopened
     /\ synced > 0
     /\ frame' = synced + 1
-    /\ protected_records' = {}
-    /\ UNCHANGED <<next_ts, tx_ts, tx_state, wal, fsync_len, catalog_persisted, synced, block_events, block_floor, rows_batch, catalog_batch, committed, current_ts, tx_acked, mirrored_ts, phase, last_fault, corrupt_pos, crash_count, has_reopened, recovered_rows, recovered_catalog, recovery_error, wal_checkpoint_done, fault_survivors, cleanup_dropped, acked_at_fault, expected_rows, expected_catalog>>
+    /\ wal' = IF HasFrame THEN wal ELSE Append(wal, 0)
+    /\ protected_records' = {0}
+    /\ UNCHANGED <<next_ts, tx_ts, tx_state, fsync_len, catalog_persisted, synced, block_events, block_floor, rows_batch, catalog_batch, committed, current_ts, tx_acked, mirrored_ts, phase, last_fault, corrupt_pos, crash_count, has_reopened, recovered_rows, recovered_catalog, recovery_error, wal_checkpoint_done, fault_survivors, cleanup_dropped, acked_at_fault, expected_rows, expected_catalog>>
 
 \* WAL-only checkpoint/rotation: writes the frame derived from `synced`,
 \* rotates WAL, but does not data-flush or advance the data floors.
@@ -243,9 +248,10 @@ WalCheckpoint ==
     /\ ~has_reopened
     /\ synced > 0
     /\ frame' = synced + 1
+    /\ wal' = IF HasFrame THEN wal ELSE Append(wal, 0)
     /\ wal_checkpoint_done' = TRUE
-    /\ protected_records' = {}
-    /\ UNCHANGED <<next_ts, tx_ts, tx_state, wal, fsync_len, catalog_persisted, synced, block_events, block_floor, rows_batch, catalog_batch, committed, current_ts, tx_acked, mirrored_ts, phase, last_fault, corrupt_pos, crash_count, has_reopened, recovered_rows, recovered_catalog, recovery_error, fault_survivors, cleanup_dropped, acked_at_fault, expected_rows, expected_catalog>>
+    /\ protected_records' = {0}
+    /\ UNCHANGED <<next_ts, tx_ts, tx_state, fsync_len, catalog_persisted, synced, block_events, block_floor, rows_batch, catalog_batch, committed, current_ts, tx_acked, mirrored_ts, phase, last_fault, corrupt_pos, crash_count, has_reopened, recovered_rows, recovered_catalog, recovery_error, fault_survivors, cleanup_dropped, acked_at_fault, expected_rows, expected_catalog>>
 
 MirrorAll ==
     /\ phase = "running"
@@ -276,7 +282,8 @@ MirrorAll ==
                    cleanup_dropped, acked_at_fault, expected_rows, expected_catalog>>
 
 \* Cleanup prunes sealed WAL records covered by
-\* min(applied_frame, mirrored_ts, synced).
+\* min(applied_frame, mirrored_ts, synced), preserving the frame and the
+\* records in its segment.
 Cleanup ==
     /\ phase = "running"
     /\ LET prune ==
@@ -287,10 +294,10 @@ Cleanup ==
           {tx \in Txs :
               (\E i \in 1..Len(wal) : wal[i] = tx) /\
               tx_ts[tx] <= prune /\ tx \notin protected_records}
-       IN /\ wal' = SelectSeq(wal, LAMBDA x : tx_ts[x] > prune \/ x \in protected_records)
+       IN /\ wal' = SelectSeq(wal, LAMBDA x : RecordTs(x) > prune \/ x \in protected_records)
           /\ fsync_len' =
                Cardinality({i \in 1..fsync_len :
-                   tx_ts[wal[i]] > prune \/ wal[i] \in protected_records})
+                   RecordTs(wal[i]) > prune \/ wal[i] \in protected_records})
           /\ cleanup_dropped' = cleanup_dropped \cup removed
     /\ UNCHANGED <<next_ts, tx_ts, tx_state, catalog_persisted, synced,
                    frame, block_events, block_floor, rows_batch,
@@ -321,6 +328,7 @@ CrashTornTail ==
     /\ Len(wal) > fsync_len
     /\ Len(wal) > 0
     /\ wal[Len(wal)] \notin tx_acked
+    /\ wal[Len(wal)] /= 0
     /\ phase' = "crashed"
     /\ last_fault' = "torn"
     /\ crash_count' = crash_count + 1
@@ -337,6 +345,7 @@ CrashPowerLoss ==
     /\ ~recovery_error
     /\ crash_count < 2
     /\ \E k \in fsync_len..Len(wal) :
+        /\ \A i \in (k + 1)..Len(wal) : wal[i] /= 0
         /\ phase' = "crashed"
         /\ last_fault' = "power"
         /\ crash_count' = crash_count + 1
@@ -412,7 +421,8 @@ TypeOK ==
     /\ mirrored_ts <= current_ts
     /\ crash_count <= 2
     /\ fault_survivors \subseteq Txs
-    /\ protected_records \subseteq Txs
+    /\ protected_records \subseteq Txs \cup {0}
+    /\ \A i \in 1..Len(wal) : wal[i] \in Txs \cup {0}
     /\ cleanup_dropped \subseteq Txs
     /\ acked_at_fault \subseteq Txs
     /\ expected_catalog \subseteq Txs
@@ -467,6 +477,11 @@ FaultHistoryRecovered ==
 
 ProtectedRecordsKept ==
     cleanup_dropped \cap protected_records = {}
+
+\* The newest checkpoint frame itself must survive cleanup: a sealed segment
+\* holding it is never dropped even when its records are below the prune floor.
+FrameRecordKept ==
+    frame = 0 \/ HasFrame
 
 RecoveredDoesNotLoseData ==
     (phase = "running" /\ has_reopened /\ crash_count >= 2 /\

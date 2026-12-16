@@ -7787,6 +7787,11 @@ impl Engine {
     /// appends and updates on its table. A failed pass is rolled back; a lost
     /// conflict is logged and left alone, which is what the processor does.
     pub async fn optimize_index_chunks(&self) -> Result<()> {
+        self.run_admitted(|engine| Box::pin(engine.optimize_index_chunks_owned()))
+            .await
+    }
+
+    async fn optimize_index_chunks_owned(&self) -> Result<()> {
         let turn = self.txn.reserve_commit_ts();
         let ts = turn.ts();
         let mut txn = self.txn.begin();

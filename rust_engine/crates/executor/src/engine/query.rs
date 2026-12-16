@@ -466,7 +466,7 @@ impl Engine {
                     table: name.to_string(),
                 },
                 || self.drop_table_all(name),
-                |_batch| drop_cmd.clone(),
+                move |_batch| drop_cmd,
             )
             .await?;
         if existed {
@@ -1368,10 +1368,13 @@ impl Engine {
                 name,
                 if_not_exists,
             } => {
+                let db_name = name.clone();
                 self.ddl_commit_typed(
                     TxnOp::CreateDatabase { db: name.clone() },
                     || self.storage.catalog.create_database(name, *if_not_exists),
-                    |batch| crate::wal_bridge::create_database_command_from_batch(batch, name),
+                    move |batch| {
+                        crate::wal_bridge::create_database_command_from_batch(batch, &db_name)
+                    },
                 )
                 .await?;
                 Ok(QueryResult::CreatedDatabase { name: name.clone() })
@@ -1480,15 +1483,18 @@ impl Engine {
                     }
                     first
                 };
-                let dropped = self
-                    .ddl_commit_typed_then(
+                let dropped = {
+                    let cmd_table = table.clone();
+                    let cmd_name = name.clone();
+                    let drop_table = table.clone();
+                    self.ddl_commit_typed_then(
                         TxnOp::DropIndex {
                             table: table.clone(),
                             index: name.clone(),
                         },
                         || self.storage.catalog.drop_index(&table, name),
-                        |batch| Self::drop_index_command(&table, name, batch),
-                        |dropped| {
+                        move |batch| Self::drop_index_command(&cmd_table, &cmd_name, batch),
+                        move |engine: &Engine, dropped| {
                             if let Some(id) = dropped.and_then(|d| d.index_id) {
                                 // Clear only the record actually marked under
                                 // the table DDL lock: an index id is unique
@@ -1496,11 +1502,12 @@ impl Engine {
                                 // commit rather than the pre-lock lookup avoids
                                 // clearing a superseded id after a concurrent
                                 // DROP + CREATE of the same name.
-                                self.drop_index_storage(&table, DropScope::Record(id));
+                                engine.drop_index_storage(&drop_table, DropScope::Record(id));
                             }
                         },
                     )
-                    .await?;
+                    .await?
+                };
                 Ok(QueryResult::DroppedIndex {
                     name: name.clone(),
                     existed: dropped.is_some(),
@@ -1792,6 +1799,7 @@ impl Engine {
             &types,
             name.rsplit('.').next().unwrap_or(name),
         )?;
+        let cmd_name = name.to_string();
         let t = self
             .ddl_commit_typed_opts(
                 TxnOp::CreateTable {
@@ -1812,8 +1820,8 @@ impl Engine {
                 // The reference puts the flag into the WAL command itself
                 // (`TableDef::WriteAdv` -> `ColumnDef::WriteAdv`), not into
                 // the catalog, whose `ColumnDef::ToJson` omits it.
-                |batch| {
-                    let (db, bare) = split_table_name(name);
+                move |batch| {
+                    let (db, bare) = split_table_name(&cmd_name);
                     let cmd =
                         crate::wal_bridge::create_table_command_from_batch(batch, &db, &bare)?;
                     match cmd {
@@ -1920,7 +1928,7 @@ impl Engine {
                 }
                 Ok(())
             },
-            |_| rename_cmd,
+            move |_| rename_cmd,
         )
         .await?;
         if let Some(meta) = self.storage.catalog.get_table_by_name(new_name)? {
@@ -2189,7 +2197,6 @@ impl Engine {
         // returned would run with no lock, so a `db2` and `db2.t`
         // re-created in that window (plus a write that registered the
         // new table) could have their entry removed by this statement.
-        let self_tables = &self.tables;
         let keys: Vec<String> = held.iter().map(|t| self.table_key(t)).collect();
         self.ddl_commit_typed_then(
             TxnOp::DropDatabase { db: name.clone() },
@@ -2197,12 +2204,12 @@ impl Engine {
             // `Cleanup` (`NewCatalog::CleanDB`), so the catalog write
             // is all this branch has to make.
             || self.storage.catalog.drop_database(name, *if_exists),
-            |_batch| drop_db_cmd,
-            move |dropped: &bool| {
+            move |_batch| drop_db_cmd,
+            move |engine: &Engine, dropped: &bool| {
                 if !*dropped {
                     return;
                 }
-                let mut tables = self_tables.lock().unwrap();
+                let mut tables = engine.tables.lock().unwrap();
                 for key in &keys {
                     tables.remove(key);
                 }
@@ -2728,6 +2735,10 @@ impl Engine {
                 index_opts[pos].1 = config.to_string();
             }
         }
+        let cmd_table = table.to_string();
+        let cmd_table_name = table_name.clone();
+        let cmd_table_key = table_key.clone();
+        let cmd_name = name.clone();
         let created_meta = self
             .ddl_commit_typed_opts(
                 TxnOp::CreateIndex {
@@ -2744,14 +2755,14 @@ impl Engine {
                         &index_opts,
                     )
                 },
-                |batch| {
-                    let (db, _) = split_table_name(table);
+                move |batch| {
+                    let (db, _) = split_table_name(&cmd_table);
                     crate::wal_bridge::create_index_command_from_batch(
                         batch,
                         &db,
-                        &table_name,
-                        &table_key,
-                        name,
+                        &cmd_table_name,
+                        &cmd_table_key,
+                        &cmd_name,
                     )
                 },
                 false,

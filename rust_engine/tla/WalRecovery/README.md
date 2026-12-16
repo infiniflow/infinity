@@ -13,7 +13,7 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 | `WriteCheckpointFrame`, `WalCheckpoint`, `frame` (odd payload) | `append_checkpoint_flushed`, `write_checkpoint` |
 | `MirrorAll`, per-table `block_floor` derived from `NewEvents(t)` (append create + delete stamp), `mirrored_ts` | `flush_blocks`, block version `create_ts`/`deleted` stamps, `admin.rs` |
 | `RecoveredRowsRule(t)` from per-table floor; `RecoveredCatalogRule` from frame | `recover_into_floors`, startup replay in `statements.rs` |
-| `Cleanup` pruning at `min(frame, mirrored_ts, synced)`, `protected_records` = records in the current frame segment (reset when a new frame rotates) | `cleanup`, `drop_sealed_wal_up_to`, `checkpoint_frame_segments` |
+| `Cleanup` pruning at `min(frame, mirrored_ts, synced)`, `protected_records` = the frame record (id 0) plus newer records in its segment (reset when a new frame starts a fresh protected set) | `cleanup`, `drop_sealed_wal_up_to`, `checkpoint_frame_segments` |
 | `ValidLen`/`CrashMidCorrupt` vs `CrashTornTail` | `decode_entries`, `truncate_torn_tail` |
 | `CrashProcess`, `CrashPowerLoss`, `acked_at_fault`, `fault_survivors` | kernel writes surviving process crash vs fsynced prefix on power loss; per-fault history |
 | `Reopen`, `ReopenResetsMirrored`, `expected_rows`/`expected_catalog` | reopen resets `mirrored_ts`; two-crash no-data-loss check |
@@ -23,8 +23,8 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 `TypeOK`, `RecoveredCatalogExact`, `RecoveredRowsExact`,
 `ReopenResetsMirrored`, `FrameFromSynced`, `SyncedDataFlushed`,
 `BlockFloorCoversEvents`, `FrameDoesNotSkipRows`, `AckedSurvivesProcess`,
-`FaultHistoryRecovered`, `ProtectedRecordsKept`, `RecoveredDoesNotLoseData`,
-`MidCorruptStops`.
+`FaultHistoryRecovered`, `ProtectedRecordsKept`, `FrameRecordKept`,
+`RecoveredDoesNotLoseData`, `MidCorruptStops`.
 
 ## Assumptions and omissions
 
@@ -36,11 +36,14 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
   power loss preserves at least the fsynced prefix and nondeterministically a
   later prefix. Torn tail drops only a non-acked trailing record; mid-log
   corruption stops replay before the bad record with an error.
-- WAL segments are collapsed to a record sequence; `protected_records` models
-  the segment holding the latest checkpoint frame so cleanup never removes it.
-  Writing a new frame rotates to its own segment and resets the protected set,
-  so older frames do not keep every later record immortal. Sealed-segment file
-  names and frame-segment scans themselves are not modeled.
+- WAL segments are collapsed to a record sequence; the newest checkpoint frame
+  itself is represented as record id 0 in that sequence, with timestamp equal
+  to `frame`. `protected_records` models the segment holding the latest frame,
+  so cleanup never removes the frame (or the records sharing its segment).
+  Writing a new frame resets the protected set to `{0}`, so older frames do not
+  keep every later record immortal. Sealed-segment file names and the
+  frame-segment scan itself are not modeled further; crashes preserve frame
+  records in the abstraction (as the frame is a durable recovery floor).
 - Mode 0 (`OnlyWrite`) never performs a background fsync; Mode 1 commits ack
   only a record in the fsynced prefix; Mode 2 acks on append while `TimerFsync`
   advances the durable prefix independently.
@@ -53,11 +56,11 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 
 | Config | Purpose | Result |
 |---|---|---|
-| `WalRecovery.cfg` | all packable (`Unpackable={}`), Mode 1 (`FlushAtOnce`) | exit 0, 387,153 distinct states, complete |
-| `WalRecoveryNonPackable.cfg` | table 2 unpackable, Mode 1 | exit 0, 206,033 distinct states, complete |
-| `WalRecoveryMode0.cfg` | all packable, Mode 0 (`OnlyWrite`, no background fsync) | exit 0, 325,983 distinct states, complete |
-| `WalRecoveryMode2.cfg` | all packable, Mode 2 (`FlushPerSecond`, `TimerFsync`) | exit 0, 587,661 distinct states, complete |
-| `WalRecoveryAfterReopen.cfg` | focused post-reopen cleanup/crash regression | exit 0, 387,153 distinct states, complete |
+| `WalRecovery.cfg` | all packable (`Unpackable={}`), Mode 1 (`FlushAtOnce`) | exit 0, 962,169 distinct states, complete |
+| `WalRecoveryNonPackable.cfg` | table 2 unpackable, Mode 1 | exit 0, 477,215 distinct states, complete |
+| `WalRecoveryMode0.cfg` | all packable, Mode 0 (`OnlyWrite`, no background fsync) | exit 0, 608,967 distinct states, complete |
+| `WalRecoveryMode2.cfg` | all packable, Mode 2 (`FlushPerSecond`, `TimerFsync`) | exit 0, 1,442,313 distinct states, complete |
+| `WalRecoveryAfterReopen.cfg` | focused post-reopen cleanup/crash regression | exit 0, 962,169 distinct states, complete |
 
 The all-packable config reaches a nonzero `mirrored_ts` before reopening (the
 `no_mirror_reset` mutant proves that path is reachable).
@@ -73,5 +76,6 @@ The all-packable config reaches a nonzero `mirrored_ts` before reopening (the
 | `no_mirror_reset` | `Reopen` leaves old `mirrored_ts` instead of resetting to 0 | `ReopenResetsMirrored` |
 | `walonly_advances_frame` | `WalCheckpoint` derives the frame from `current_ts` instead of `synced` | `FrameFromSynced` |
 | `floor_ignores_delete` | table 1 `block_floor` ignores tx3's delete stamp | `BlockFloorCoversEvents` |
+| `drop_frame_protection` | `Cleanup` drops the `protected_records` clause from the WAL filter | `FrameRecordKept` |
 
-All seven mutants exited 12 with the named invariant violated in local TLC runs.
+All eight mutants exited 12 with the named invariant violated in local TLC runs.

@@ -70,12 +70,12 @@ Latest local complete-enumeration results (all on TLC
 |---|---:|---|
 | `TxnCommit.cfg` | 4,611 | exit 0, complete |
 | `CheckpointSchema.cfg` | 3,893 | exit 0, complete |
-| `WalRecovery.cfg` | 387,153 | exit 0, complete |
-| `WalRecoveryNonPackable.cfg` | 206,033 | exit 0, complete |
-| `WalRecoveryMode0.cfg` | 325,983 | exit 0, complete |
-| `WalRecoveryMode2.cfg` | 587,661 | exit 0, complete |
-| `WalRecoveryAfterReopen.cfg` | 387,153 | exit 0, complete |
-| `MvccConflict.cfg` | 392,265 | exit 0, complete |
+| `WalRecovery.cfg` | 962,169 | exit 0, complete |
+| `WalRecoveryNonPackable.cfg` | 477,215 | exit 0, complete |
+| `WalRecoveryMode0.cfg` | 608,967 | exit 0, complete |
+| `WalRecoveryMode2.cfg` | 1,442,313 | exit 0, complete |
+| `WalRecoveryAfterReopen.cfg` | 962,169 | exit 0, complete |
+| `MvccConflict.cfg` | 450,283 | exit 0, complete |
 | `RowAllocator.cfg` | 7,685 | exit 0, complete |
 | `RowAllocatorCompact.cfg` | 940 | exit 0, complete |
 | `MemIndexLifecycle.cfg` | 1,731,672 | exit 0, complete |
@@ -102,7 +102,7 @@ apply the change, run the named `.cfg`).
 | `MvccConflict/MvccConflictEqualityWitness.cfg` | exit 0 (invariant holds) | under this bounded model the `candidate.kv_commit_ts == begin_ts` equality branch is unreachable, so the `<`->`<=` mutant is not retained |
 | `MvccConflict/MvccConflictSnapshotWitness.cfg` | exit 12, `NotReachedSnapshotConflict` violated | a Snapshot candidate reaches an eligible conflict decision |
 | `MvccConflict/MvccConflictExhaustWitness.cfg` | exit 12, `NotReachedExhausted` violated | a recurring competitor produces retry exhaustion under `RetryLimit = 2` |
-| `MvccConflict/MvccConflictOvertakeWitness.cfg` | exit 12, `NotReachedOvertake` violated | a snapshot reserved at 4 misses nothing: cleanup overtakes at 6 with real begin 1 and Snapshot-vs-Cleanup returns Retry |
+| `MvccConflict/MvccConflictOvertakeWitness.cfg` | exit 12, `NotReachedOvertake` violated | a snapshot reserved at model ts 2 is overtaken by cleanup at model ts 4 with real begin 1 (Rust's startup reservation shifts the pair to 4/6) and Snapshot-vs-Cleanup returns Retry |
 
 `TxnCommit.cfg` includes `SnapshotStable` as a base invariant: `reserve_commit_ts`
 takes the ts, joins `turns` and reserves the bottom entry in one critical
@@ -131,7 +131,7 @@ atomic reservation and ordered bottom queue.
 ## Mutation verification
 
 Each spec README records the injected mutations, the expected violated
-invariant and the result. All 43 retained mutants were run against the specs by
+invariant and the result. All 44 retained mutants were run against the specs by
 mutating a copy under `.scratch/tla/mutants/<Spec>/<mutant>/` and invoking TLC
 directly; every mutant exited 12 with the named invariant violated. The
 harness is not committed (`.scratch/` only).

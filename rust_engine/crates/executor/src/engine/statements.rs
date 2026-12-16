@@ -70,6 +70,9 @@ tokio::task_local! {
     /// take the table's gate a second time - the self-lock
     /// `docs/THREADS_TO_TOKIO.md` §5.8 records.
     static BOTTOM_HELD: std::cell::RefCell<std::collections::HashSet<String>>;
+    /// Set inside an owned admitted task; a nested `run_admitted` runs inline
+    /// because the outer owned task already carries the admission guarantees.
+    static ADMITTED_TASK: ();
 }
 
 fn index_text_build_row(
@@ -484,6 +487,24 @@ impl HeldBottom {
         held.insert(table.to_string());
         BOTTOM_HELD.scope(std::cell::RefCell::new(held), body).await
     }
+
+    /// Snapshot the table marks a child task must inherit. An owned task
+    /// spawned from inside a bottom half runs the same logical bottom.
+    pub(crate) fn capture() -> Vec<String> {
+        BOTTOM_HELD
+            .try_with(|held| held.borrow().iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Runs `body` with an inherited set of bottom marks.
+    pub(crate) async fn scope_all<F, T>(tables: Vec<String>, body: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        BOTTOM_HELD
+            .scope(std::cell::RefCell::new(tables.into_iter().collect()), body)
+            .await
+    }
 }
 
 tokio::task_local! {
@@ -630,6 +651,12 @@ struct TextQueryArgs<'a> {
     operator: crate::invertedindex::search::query_builder::OperatorOption,
     naive_scan: bool,
 }
+
+/// Turns a captured catalog batch into the typed WAL command of a DDL.
+type DdlTypedBuilder =
+    Box<dyn FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd> + Send>;
+/// Post-commit DDL work that must finish before the DDL lock is released.
+type DdlAfterCommit<T> = Box<dyn FnOnce(&Engine, &T) + Send>;
 
 impl Engine {
     /// Opens without a WAL: catalog writes are buffered behind an undo journal
@@ -857,7 +884,7 @@ impl Engine {
                 current_db: Mutex::new("default_db".to_string()),
                 sessions: Mutex::new(HashMap::new()),
                 tables: Arc::new(Mutex::new(HashMap::new())),
-                ddl_lock: tokio::sync::Mutex::new(()),
+                ddl_lock: Arc::new(tokio::sync::Mutex::new(())),
                 table_ddl_locks: Mutex::new(HashMap::new()),
                 bg_processor: Mutex::new(None),
                 admitted_inflight: std::sync::atomic::AtomicUsize::new(0),
@@ -1721,6 +1748,12 @@ impl Engine {
             > + Send
             + 'static,
     {
+        // Already inside an owned admitted task: that task already has the
+        // admission guarantees, so nesting runs inline and keeps the statement,
+        // session, observation and bottom marks intact.
+        if ADMITTED_TASK.try_with(|_| ()).is_ok() {
+            return work(self).await;
+        }
         let engine = self.clone_owned();
         let session = active_session();
         let read_ts = crate::engine::state::read_ts();
@@ -1729,6 +1762,7 @@ impl Engine {
         // two spawned batches.
         let pending = txn::take_current_pending_txn();
         let wal_observation = txn::capture_wal_observation();
+        let held_bottom = HeldBottom::capture();
         self.admitted_inflight
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let done_engine = engine.clone_owned();
@@ -1748,16 +1782,31 @@ impl Engine {
                 }
             }
             let _inflight = InflightDone(done_engine);
-            let result = with_pool_session_async(session, async move {
-                crate::engine::state::with_pool_read_ts_async(read_ts, async move {
-                    txn::with_wal_observation(wal_observation, async move {
-                        txn::with_pending_txn_value(pending, work(&engine)).await
-                    })
-                    .await
-                })
-                .await
-            })
-            .await;
+            let result = ADMITTED_TASK
+                .scope(
+                    (),
+                    with_pool_session_async(session, async move {
+                        crate::engine::state::with_pool_read_ts_async(read_ts, async move {
+                            txn::with_wal_observation(wal_observation, async move {
+                                HeldBottom::scope_all(
+                                    held_bottom,
+                                    txn::with_pending_txn_value(pending, work(&engine)),
+                                )
+                                .await
+                            })
+                            .await
+                        })
+                        .await
+                    }),
+                )
+                .await;
+            // Release the task's engine handles before reporting the result:
+            // the caller may drop the last engine and immediately reopen the
+            // same directory, and a handle still alive in this task would keep
+            // the RocksDB lock until it exits. The `engine` handle was moved
+            // into the awaited work future and drops when that future completes;
+            // `_inflight` holds the second handle and is dropped explicitly.
+            drop(_inflight);
             let _ = sender.send(result);
         });
         receiver
@@ -1867,7 +1916,7 @@ impl Engine {
         if let Some(allocator) = self.allocator.lock().unwrap().clone() {
             return Some(allocator);
         }
-        let engine = self.engine_handle()?;
+        self.engine_handle()?;
         // Bounded, like the reference's blocking queue: every append blocks on
         // its answer anyway, so a producer that outran the allocator would pile
         // jobs up with no upper limit. The cap is generous enough that the
@@ -1876,7 +1925,11 @@ impl Engine {
         // step 2), so the send can become `.await` when the statement path is
         // async; today both ends are blocking threads.
         let (jobs, mut queue) = tokio::sync::mpsc::channel::<AllocJob>(ALLOC_QUEUE_CAPACITY);
-        let weak = Arc::downgrade(&engine);
+        // Keep a weak reference to the shared `EngineInner`, not to the
+        // short-lived temporary `Arc<Engine>` returned by `engine_handle`:
+        // downgrading that local handle died as soon as this function returned
+        // and broke the allocator before its first job.
+        let weak = self.weak_ref();
         // The consumer is a **task**, not a blocking thread. Both ends of the
         // queue are async now (`send().await` here and in the committers, the
         // reply is a `oneshot`), and a job body only touches the in-memory row
@@ -3155,8 +3208,13 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
-    ) -> Result<T> {
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
+            + Send
+            + 'static,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+    {
         self.ddl_commit_typed_opts(op, f, typed_builder, true).await
     }
 
@@ -3171,9 +3229,14 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
-        after_commit: impl FnOnce(&T),
-    ) -> Result<T> {
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
+            + Send
+            + 'static,
+        after_commit: impl FnOnce(&Engine, &T) + Send + 'static,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+    {
         self.ddl_commit_typed_full(op, f, typed_builder, true, Some(after_commit))
             .await
     }
@@ -3182,10 +3245,15 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
+            + Send
+            + 'static,
         check_noop: bool,
-    ) -> Result<T> {
-        self.ddl_commit_typed_full(op, f, typed_builder, check_noop, None::<fn(&T)>)
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+    {
+        self.ddl_commit_typed_full(op, f, typed_builder, check_noop, None::<fn(&Engine, &T)>)
             .await
     }
 
@@ -3193,21 +3261,24 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
+            + Send
+            + 'static,
         check_noop: bool,
         after_commit: Option<A>,
     ) -> Result<T>
     where
-        A: FnOnce(&T),
+        T: Send + 'static,
+        A: FnOnce(&Engine, &T) + Send + 'static,
     {
         // Lock order: per-table `table_ddl_lock` (if any) -> global `ddl_lock`.
-        // Same-table DDL holds `table_ddl_lock` across `commit_at`
-        // so same-table index mutations cannot conflict on `CheckConflictTxnStore`.
-        // The global `ddl_lock` is held until the commit turn is reserved, then
-        // released before `commit_at`: table-id allocations and commit turns
-        // share one order, while unrelated tables can still coalesce in
-        // `sync_wal_grouped`.
-        let _table_guard = match &op {
+        // Same-table DDL holds `table_ddl_lock` across the commit so same-table
+        // index mutations cannot conflict on `CheckConflictTxnStore`. The global
+        // `ddl_lock` is held until the commit turn is reserved (or through the
+        // commit for `DropDatabase`), then released before the commit for the
+        // per-table DDLs: table-id allocations and commit turns share one order,
+        // while unrelated tables can still coalesce in `sync_wal_grouped`.
+        let table_guard = match &op {
             TxnOp::CreateTable { table, .. }
             | TxnOp::DropTable { table, .. }
             | TxnOp::CreateIndex { table, .. }
@@ -3221,7 +3292,7 @@ impl Engine {
                 | TxnOp::CreateIndex { .. }
                 | TxnOp::DropIndex { .. }
         );
-        let mut ddl_guard = Some(self.ddl_lock.lock().await);
+        let ddl_guard = Some(self.ddl_lock.clone().lock_owned().await);
         let (out, mut batch) = self.storage.catalog.capture(f)?;
         // A statement that changes nothing must not spend a timestamp. The
         // reference commits such a transaction through `GetReadCommitTS` — an
@@ -3234,17 +3305,6 @@ impl Engine {
         if batch.is_empty() || (check_noop && self.batch_is_noop(&batch)?) {
             return Ok(out);
         }
-        let turn = self.txn.reserve_commit_ts();
-        let commit_ts = turn.ts();
-        if release_before_commit {
-            ddl_guard.take();
-        }
-        Catalog::restamp(&mut batch, commit_ts);
-        let typed = typed_builder(&batch);
-        let mut txn = self.txn.begin();
-        // The reference's store type: the conflict matrix reads it, so a DDL
-        // meets the appends/updates/compactions that overlap with it
-        // (`NewTxn::CheckConflictTxnStore`).
         let (invalidate_table_name, index_only) = match &op {
             TxnOp::CreateTable { table, .. } | TxnOp::DropTable { table, .. } => {
                 (Some(table.clone()), false)
@@ -3254,42 +3314,67 @@ impl Engine {
             }
             _ => (None, false),
         };
-        txn.set_op(op);
-        for (key, value) in batch {
-            match value {
-                Some(value) => txn.put(key, value),
-                None => txn.delete(key),
-            }
-        }
-        if let Some(cmd) = typed {
-            txn.set_typed_commands(vec![cmd]);
-        }
-        // A DDL's catalog method returns before its transaction commits (it
-        // hands the batch back for the WAL and the commit), so the cache has to
-        // be dropped again here: a reader between the two would otherwise
-        // repopulate it with the pre-commit schema.
-        let committed = self.txn.commit_at(txn, commit_ts).await;
-        if let Some(tbl) = invalidate_table_name.as_deref() {
-            if index_only {
-                self.storage.catalog.invalidate_table_indexes(tbl);
-            } else {
-                self.storage.catalog.invalidate_table(tbl);
-            }
-        } else {
-            self.storage.catalog.invalidate_tables();
-        }
-        committed?;
-        // Still under `ddl_guard` (a `DropDatabase` never releases it early):
-        // the post-commit work runs while no other DDL can interleave.
-        if let Some(after) = after_commit {
-            after(&out);
-        }
-        // The catalog records this DDL wrote are made durable by the commit
-        // (`apply_split` flushes the store the moment it takes a batch without
-        // RocksDB's log). A directory with `checkpoint_interval = "0s"` keeps
-        // its schema across a `kill -9` for that reason, as the reference's
-        // does by replaying the typed DDL command.
-        Ok(out)
+        let typed_builder: DdlTypedBuilder = Box::new(typed_builder);
+        let after_commit: Option<DdlAfterCommit<T>> =
+            after_commit.map(|after| Box::new(after) as DdlAfterCommit<T>);
+        // The whole commit (turn reservation, WAL append, apply, sync and
+        // cache invalidation) runs in an owned task: cancelling the statement
+        // future must not drop `CommitRelease` while a detached WAL append is
+        // still persisting a replayable frame.
+        self.run_admitted(move |engine| {
+            Box::pin(async move {
+                let _table_guard = table_guard;
+                let mut ddl_guard = ddl_guard;
+                let turn = engine.txn.reserve_commit_ts();
+                let commit_ts = turn.ts();
+                if release_before_commit {
+                    ddl_guard.take();
+                }
+                Catalog::restamp(&mut batch, commit_ts);
+                let typed = typed_builder(&batch);
+                let mut txn = engine.txn.begin();
+                // The reference's store type: the conflict matrix reads it, so a DDL
+                // meets the appends/updates/compactions that overlap with it
+                // (`NewTxn::CheckConflictTxnStore`).
+                txn.set_op(op);
+                for (key, value) in batch {
+                    match value {
+                        Some(value) => txn.put(key, value),
+                        None => txn.delete(key),
+                    }
+                }
+                if let Some(cmd) = typed {
+                    txn.set_typed_commands(vec![cmd]);
+                }
+                // A DDL's catalog method returns before its transaction commits (it
+                // hands the batch back for the WAL and the commit), so the cache has to
+                // be dropped again here: a reader between the two would otherwise
+                // repopulate it with the pre-commit schema.
+                let committed = engine.txn.commit_at(txn, commit_ts).await;
+                if let Some(tbl) = invalidate_table_name.as_deref() {
+                    if index_only {
+                        engine.storage.catalog.invalidate_table_indexes(tbl);
+                    } else {
+                        engine.storage.catalog.invalidate_table(tbl);
+                    }
+                } else {
+                    engine.storage.catalog.invalidate_tables();
+                }
+                committed?;
+                // Still under `ddl_guard` (a `DropDatabase` never releases it early):
+                // the post-commit work runs while no other DDL can interleave.
+                if let Some(after) = after_commit {
+                    after(engine, &out);
+                }
+                // The catalog records this DDL wrote are made durable by the commit
+                // (`apply_split` flushes the store the moment it takes a batch without
+                // RocksDB's log). A directory with `checkpoint_interval = "0s"` keeps
+                // its schema across a `kill -9` for that reason, as the reference's
+                // does by replaying the typed DDL command.
+                Ok(out)
+            })
+        })
+        .await
     }
 
     /// [`Self::ddl_commit_typed`] for a statement whose data side effects must
@@ -3354,12 +3439,13 @@ impl Engine {
                 }
                 let committed = engine.txn.commit_at_deferred(txn, commit_ts).await;
                 engine.storage.catalog.invalidate_tables();
-                let ts = committed?;
+                let (ts, durability) = committed?;
                 // The commit stays invisible until its data is in place; the
                 // publish runs only after the effects future completes (or
                 // fails), never merely because the statement future was dropped.
                 let _visible = crate::engine::state::BottomGuard::new(&engine.txn, ts);
                 effects(engine, plan, commit_ts).await?;
+                durability?;
                 Ok(out)
             })
         })

@@ -13,7 +13,7 @@ exhaustion, with an independent oracle for every attempt.
 
 | Model concept / action | Rust code |
 |---|---|
-| `BeginNormal` / `BeginVisible` snapshot clocks | `txn/src/lib.rs` `begin`, `begin_visible_snapshot`, `last_appended`, `kv_clock` |
+| `BeginNormal` / `BeginVisible` snapshot clocks | `txn/src/lib.rs` `begin`, `begin_visible_snapshot`, `begin_append_seq`, `last_appended_commit_ts`, `kv_clock` |
 | `CommitAttempt` candidate filter + decision + candidate record | `matrix_conflict`, `conflict_between`, `note_candidate`, `finish_candidate`, `note_kv_commit` |
 | `Eligible`, `PlannerDecisionRec` vs `OracleDecisionRec` | filter order and direction in `matrix_conflict` / `conflict.rs` |
 | `FinishBottom`, `PruneCandidate` | bottom completion and candidate cleanup (`cleanup_nolock`) |
@@ -52,29 +52,32 @@ into violation flags rather than keeping an unbounded decision log.
   current candidate, and an older candidate is overwritten only when no
   `begun` snapshot still needs it. Row payloads and actual data conflicts are
   abstracted to the matrix result.
-- `RetryLimit = 2`; retries refresh a normal snapshot and exhaustion is a
+- `RetryLimit = 2` counts total attempts including the initial attempt (the
+  model's `attempts` stores the current attempt number, so exhaustion happens
+  after two attempts); retries refresh a normal snapshot and exhaustion is a
   valid terminal result (reachable witness below).
 - The equality boundary witness (`candidate.kv_commit_ts == begin_ts` with
-  `candidate.ts > last_appended`) is unreachable under this bounded config:
-  `MvccConflictEqualityWitness.cfg` passes with `NotReachedEqualityWitness`.
-  The `<` -> `<=` equality mutant is therefore not retained; reachable
-  mutants below are used instead.
+  `candidate.ts > last_appended_commit_ts` and
+  `candidate.append_seq > begin_append_seq`) is unreachable under this bounded
+  config: `MvccConflictEqualityWitness.cfg` passes with
+  `NotReachedEqualityWitness`. The `<` -> `<=` equality mutant is therefore
+  not retained; reachable mutants below are used instead.
 
 ## Configurations and results
 
 | Config | Purpose | Result |
 |---|---|---|
-| `MvccConflict.cfg` | base invariants, Writers `{1,2}`, RetryLimit 2 | exit 0, 392,265 distinct states, complete |
+| `MvccConflict.cfg` | base invariants, Writers `{1,2}`, RetryLimit 2 | exit 0, 450,283 distinct states, complete |
 | `MvccConflictEqualityWitness.cfg` | reachability of the equality boundary | exit 0 (`NotReachedEqualityWitness` holds; proves unreachable under this config) |
 | `MvccConflictSnapshotWitness.cfg` | reachability of a Snapshot conflict decision | expected exit 12, `NotReachedSnapshotConflict` violated |
 | `MvccConflictExhaustWitness.cfg` | recurring competitor makes bounded retry exhaustion reachable | expected exit 12, `NotReachedExhausted` violated |
-| `MvccConflictOvertakeWitness.cfg` | snapshot reserved at 4 vs standalone cleanup at 6 with real begin 1 (requires `EnableStandalone = TRUE`); the witness requires the candidate to be standalone-origin and the decision `Retry` | expected exit 12, `NotReachedOvertake` violated |
+| `MvccConflictOvertakeWitness.cfg` | snapshot reserved at model ts 2 vs standalone cleanup at model ts 4 with real begin 1 (Rust's startup reservation shifts the same pair to 4 and 6; requires `EnableStandalone = TRUE`); the witness requires the candidate to be standalone-origin and the decision `Retry` | expected exit 12, `NotReachedOvertake` violated |
 
 ## Mutation record
 
 | Mutant | Injected change | Violated invariant |
 |---|---|---|
-| `ignore_last_appended` | `Eligible` drops `~(prevTs <= thisLastApp)` | `DecisionOracleAgrees` |
+| `ignore_append_seq` | `Eligible` drops `~(prevSeq > 0 /\ prevSeq <= thisBeginSeq)` | `DecisionOracleAgrees` |
 | `append_after_drop_rule_missing` | `MatrixConflict` removes Append-vs-DropColumn `NoRetry` | `DecisionOracleAgrees` |
 | `wrong_direction` | commit decision calls `MatrixConflict(prevOp, thisOp)` | `ObservedMatchesPlanner` |
 | `unsafe_prune` | `PruneCandidate` drops the age/active-snapshot guards | `NeededCandidatesPresent` |

@@ -971,7 +971,7 @@ impl Engine {
         // the mutex. This future only acquires one lock.
         let mut batch_turn = std::pin::pin!(tokio::task::unconstrained(gate.lock()));
         let mut acquired = None;
-        let ts = self
+        let (ts, durability) = self
             .txn
             .commit_at_deferred_with(t, ts, async |txn| {
                 // Allocated **inline**: this callback runs on a runtime worker
@@ -1166,6 +1166,7 @@ impl Engine {
         drop(batch);
         drop(visible);
         self.txn.wait_visible(ts).await;
+        durability?;
         Ok(QueryResult::Inserted { count: row_count })
     }
 
@@ -1264,7 +1265,7 @@ impl Engine {
             table: table.clone(),
             rows: deletes.iter().map(|seq| *seq as u64).collect(),
         });
-        let ts = self.txn.commit_deferred(txn).await?;
+        let (ts, durability) = self.txn.commit_deferred(txn).await?;
         self.note_live_rows(&table, -(deletes.len() as isize));
         let _visible = BottomGuard::new(&self.txn, ts);
         // `CommitBottomDelete` on the table's worker: the block's `version`
@@ -1274,6 +1275,7 @@ impl Engine {
         // `create` a previous process had written with this delete's ts.
         self.delete_bottom(&table, &deletes, None, extra, ts)
             .await?;
+        durability?;
         Ok(ts)
     }
 
@@ -1411,7 +1413,7 @@ impl Engine {
         // stamps **that** one; `None` when the statement rewrote no rows.
         let record = std::sync::Mutex::new(None);
         let table_for_wal = table.clone();
-        let ts = self
+        let (ts, durability) = self
             .txn
             .commit_at_deferred_with(txn, ts, async |txn| {
                 let range = self.reserve_rows_at(&table_for_wal, count, false, ts)?;
@@ -1444,6 +1446,7 @@ impl Engine {
         // before a reader can see the rewritten rows.
         drop(visible);
         self.txn.wait_visible(ts).await;
+        durability?;
         Ok(range)
     }
 
