@@ -22,6 +22,8 @@ CONSTANTS
 ASSUME Writers /= {}
 
 VARIABLES
+    host,             \* "open", "draining", "maintenance"
+    closed_to,        \* writers that had no admission guard at shutdown
     prepare,          \* last even ts handed out (prepare_commit_ts)
     spent,            \* every ts ever handed out
     turns,            \* ts currently registered in turns (WriteTurn)
@@ -36,7 +38,7 @@ VARIABLES
     wstate,           \* per-writer state
     wts,              \* per-writer reserved commit ts (0 when idle)
     lock_owner,       \* 0 = none, w \in Writers, -1 = standalone
-    standalone_state, \* "idle", "reserved", "appended", "done"
+    standalone_state, \* "idle", "admitted", "reserved", "appended", "done"
     standalone_ts,    \* ts reserved by the standalone checkpoint/cleanup
     reader_state,     \* "idle" or "begun"
     snap_begin,       \* begin_ts captured by the reader
@@ -44,15 +46,17 @@ VARIABLES
     turn_violations,  \* monitor: normal appends that bypassed turn_wait
     sync_failed       \* applied ts whose post-append fsync failed
 
-vars == <<prepare, spent, turns, bottom_reserved, bottom_pending, bottom_done,
+protocol == <<prepare, spent, turns, bottom_reserved, bottom_pending, bottom_done,
           removed, current_ts, last_appended, committed, wal, wstate, wts,
           lock_owner, standalone_state, standalone_ts, reader_state,
           snap_begin, snap_initial, turn_violations, sync_failed>>
 
+vars == <<host, closed_to, protocol>>
+
 Min(S) == CHOOSE x \in S : \A y \in S : x <= y
 Max(a, b) == IF a >= b THEN a ELSE b
 
-WriterStates == {"idle", "waiting", "in_commit", "appended", "applied",
+WriterStates == {"idle", "admitted", "waiting", "in_commit", "appended", "applied",
                  "finished"}
 
 VisibleSet(b) == {ts \in committed : ts < b}
@@ -62,6 +66,8 @@ ActiveBottom ==
     bottom_reserved \cup bottom_pending \cup (bottom_done \ removed)
 
 Init ==
+    /\ host = "open"
+    /\ closed_to = {}
     /\ prepare = 0
     /\ spent = {}
     /\ turns = {}
@@ -84,9 +90,36 @@ Init ==
     /\ turn_violations = {}
     /\ sync_failed = {}
 
+\* run_admitted takes a shared permit before spawning work. Dropping the
+\* receiver does not change the worker's state or release the permit.
+Admit(w) ==
+    /\ host = "open"
+    /\ wstate[w] = "idle"
+    /\ wstate' = [wstate EXCEPT ![w] = "admitted"]
+    /\ UNCHANGED <<prepare, spent, turns, bottom_reserved, bottom_pending,
+                   bottom_done, removed, current_ts, last_appended, committed,
+                   wal, wts, lock_owner, standalone_state, standalone_ts,
+                   reader_state, snap_begin, snap_initial, turn_violations, sync_failed>>
+
+\* A queued exclusive guard stops new admissions. Already admitted tasks can
+\* still reserve, apply and publish before the host acquires that guard.
+StopAdmission ==
+    /\ host = "open"
+    /\ host' = "draining"
+    /\ closed_to' = {w \in Writers : wstate[w] = "idle"}
+    /\ UNCHANGED protocol
+
+BeginMaintenance ==
+    /\ host = "draining"
+    /\ \A w \in Writers : wstate[w] \in {"idle", "finished"}
+    /\ standalone_state \in {"idle", "done"}
+    /\ ActiveBottom = {}
+    /\ host' = "maintenance"
+    /\ UNCHANGED <<closed_to, protocol>>
+
 \* GetWriteCommitTS: take the ts, join turns and reserve bottom in ONE step.
 Reserve(w) ==
-    /\ wstate[w] = "idle"
+    /\ wstate[w] = "admitted"
     /\ wstate' = [wstate EXCEPT ![w] = "waiting"]
     /\ wts' = [wts EXCEPT ![w] = prepare + 2]
     /\ prepare' = prepare + 2
@@ -193,11 +226,23 @@ DropTurn(w) ==
                    lock_owner, standalone_state, standalone_ts, reader_state,
                    snap_begin, snap_initial, turn_violations, sync_failed>>
 
+\* A background checkpoint can already hold admission while waiting for
+\* commit_lock. Final maintenance enters directly on the shutdown task.
+AdmitStandalone ==
+    /\ host = "open"
+    /\ standalone_state = "idle"
+    /\ standalone_state' = "admitted"
+    /\ UNCHANGED <<prepare, spent, turns, bottom_reserved, bottom_pending,
+                   bottom_done, removed, current_ts, last_appended, committed,
+                   wal, wstate, wts, lock_owner, standalone_ts, reader_state,
+                   snap_begin, snap_initial, turn_violations, sync_failed>>
+
 \* Standalone checkpoint/cleanup takes commit_lock, reserves through the same
 \* path (turn + Reserved bottom) but does NOT wait on turns, then appends its
 \* frame (which also advances last_appended, the cleanup behavior) and finishes.
 ReserveStandalone ==
-    /\ standalone_state = "idle"
+    /\ \/ standalone_state = "admitted"
+       \/ host = "maintenance" /\ standalone_state = "idle"
     /\ lock_owner = 0
     /\ standalone_state' = "reserved"
     /\ lock_owner' = -1
@@ -256,7 +301,8 @@ ReaderBegin ==
                    wal, wstate, wts, lock_owner, standalone_state,
                    standalone_ts, turn_violations, sync_failed>>
 
-Next ==
+ProtocolStep ==
+    \/ \E w \in Writers : Admit(w)
     \/ \E w \in Writers : Reserve(w)
     \/ \E w \in Writers : StartCommit(w)
     \/ \E w \in Writers : AppendWal(w)
@@ -265,11 +311,17 @@ Next ==
     \/ \E w \in Writers : SyncFail(w)
     \/ \E w \in Writers : ConflictAbort(w)
     \/ \E w \in Writers : DropTurn(w)
+    \/ AdmitStandalone
     \/ ReserveStandalone
     \/ AppendStandalone
     \/ FinishStandalone
     \/ AdvanceClock
     \/ ReaderBegin
+
+Next ==
+    \/ StopAdmission
+    \/ BeginMaintenance
+    \/ ProtocolStep /\ UNCHANGED <<host, closed_to>>
 
 Spec == Init /\ [][Next]_vars
 
@@ -277,6 +329,8 @@ Spec == Init /\ [][Next]_vars
 \* Safety invariants
 -----------------------------------------------------------------------------
 TypeOK ==
+    /\ host \in {"open", "draining", "maintenance"}
+    /\ closed_to \subseteq Writers
     /\ prepare >= 0
     /\ prepare <= 2 * (Cardinality(Writers) + 2)
     /\ current_ts <= prepare
@@ -285,7 +339,7 @@ TypeOK ==
     /\ wstate \in [Writers -> WriterStates]
     /\ wts \in [Writers -> (0..prepare)]
     /\ lock_owner \in (Writers \cup {0, -1})
-    /\ standalone_state \in {"idle", "reserved", "appended", "done"}
+    /\ standalone_state \in {"idle", "admitted", "reserved", "appended", "done"}
     /\ turns \subseteq spent
     /\ bottom_reserved \subseteq spent
     /\ bottom_pending \subseteq spent
@@ -294,6 +348,14 @@ TypeOK ==
     /\ (bottom_reserved \cap bottom_done) = {}
     /\ (bottom_pending \cap bottom_done) = {}
     /\ turn_violations = {}
+
+NoLateAdmission ==
+    \A w \in closed_to : wstate[w] = "idle"
+
+MaintenanceAfterDrain ==
+    host = "maintenance" =>
+        /\ standalone_state /= "admitted"
+        /\ \A w \in Writers : wstate[w] = "finished" \/ w \in closed_to
 
 ReservedTsContiguous ==
     spent = {2 * n : n \in 1..(prepare \div 2)}
@@ -347,5 +409,10 @@ StandaloneOvertook ==
     (\E w \in Writers : wstate[w] = "waiting" /\ wts[w] < standalone_ts)
 
 NotReachedStandaloneOvertake == ~StandaloneOvertook
+
+\* Shutdown can queue after apply while an owned worker still owes its sync
+\* and publication. A dropped receiver leaves exactly this state reachable.
+NotReachedShutdownDuringSync ==
+    ~(host = "draining" /\ (\E w \in Writers : wstate[w] = "applied"))
 
 =============================================================================

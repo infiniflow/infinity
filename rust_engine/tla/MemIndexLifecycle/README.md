@@ -35,8 +35,8 @@ failure/retry, drop race and dump-batch queue accounting for in-memory indexes.
 - Probe misses are modeled by per-index `locked` flags on keys 1 and 4; a
   failed probe keeps cached charge and leaves other tables free to refresh. A
   full sweep re-probes every unlocked table even when another table fails.
-- Claims are counts capped at 1 per key and total concurrent claimed keys capped
-  at `MaxParallel = 2`; batch-owned claims require an active batch slot, and a
+- Rust enforces one claim per index. TLC bounds concurrent claimed keys
+  at `MaxParallel = 2` to limit the search. A batch-owned claim needs a slot. A
   batch can finish only when no batch-owned claim is active. Direct `DumpIndex`
   claims (`BeginDirectClaim`, `direct[k] = TRUE`) take no batch slot and do not
   block `FinishBatch`. `batches` is capped at `MaxDumpBatches = 2 * Workers` for

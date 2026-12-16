@@ -887,8 +887,7 @@ impl Engine {
                 ddl_lock: Arc::new(tokio::sync::Mutex::new(())),
                 table_ddl_locks: Mutex::new(HashMap::new()),
                 bg_processor: Mutex::new(None),
-                admitted_inflight: std::sync::atomic::AtomicUsize::new(0),
-                admitted_notify: tokio::sync::Notify::new(),
+                write_admission: Arc::new(tokio::sync::RwLock::new(true)),
                 spann_builds_inflight: Mutex::new(std::collections::HashSet::new()),
                 batch_locks: Mutex::new(HashMap::new()),
                 import_gates: Mutex::new(HashMap::new()),
@@ -1746,8 +1745,7 @@ impl Engine {
     /// must all finish before the bottom entry is published. Moving the whole
     /// admitted sequence (commit + effects + `BottomGuard`) into this task
     /// keeps the caller's cancellation limited to dropping the result channel.
-    /// Without an engine handle (embedded/test `Engine` values not held in an
-    /// `Arc`) the work runs inline.
+    /// The task holds admission even if its caller drops the receiver.
     pub(crate) async fn run_admitted<T, F>(&self, work: F) -> Result<T>
     where
         T: Send + 'static,
@@ -1764,6 +1762,14 @@ impl Engine {
         if ADMITTED_TASK.try_with(|_| ()).is_ok() {
             return work(self).await;
         }
+        // A queued shutdown writer excludes new readers. Never wait behind it:
+        // a bottom task may itself be part of the work shutdown is draining.
+        let admission = Arc::clone(&self.write_admission)
+            .try_read_owned()
+            .map_err(|_| Error::Cancelled)?;
+        if !*admission {
+            return Err(Error::Cancelled);
+        }
         let engine = self.clone_owned();
         let session = active_session();
         let read_ts = crate::engine::state::read_ts();
@@ -1773,25 +1779,8 @@ impl Engine {
         let pending = txn::take_current_pending_txn();
         let wal_observation = txn::capture_wal_observation();
         let held_bottom = HeldBottom::capture();
-        self.admitted_inflight
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let done_engine = engine.clone_owned();
         let (sender, receiver) = tokio::sync::oneshot::channel();
         crate::scheduler::scheduler().spawn_task(async move {
-            struct InflightDone(Engine);
-            impl Drop for InflightDone {
-                fn drop(&mut self) {
-                    if self
-                        .0
-                        .admitted_inflight
-                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
-                        == 1
-                    {
-                        self.0.admitted_notify.notify_waiters();
-                    }
-                }
-            }
-            let _inflight = InflightDone(done_engine);
             let result = ADMITTED_TASK
                 .scope(
                     (),
@@ -1810,13 +1799,9 @@ impl Engine {
                     }),
                 )
                 .await;
-            // Release the task's engine handles before reporting the result:
-            // the caller may drop the last engine and immediately reopen the
-            // same directory, and a handle still alive in this task would keep
-            // the RocksDB lock until it exits. The `engine` handle was moved
-            // into the awaited work future and drops when that future completes;
-            // `_inflight` holds the second handle and is dropped explicitly.
-            drop(_inflight);
+            // The work future has dropped its engine handle. Release admission
+            // before replying so the caller can shut down or reopen immediately.
+            drop(admission);
             let _ = sender.send(result);
         });
         receiver
@@ -1824,21 +1809,29 @@ impl Engine {
             .unwrap_or_else(|_| Err(Error::Txn("admitted statement task dropped".into())))
     }
 
-    /// Waits for every owned admitted statement task to finish.
-    pub(crate) async fn drain_admitted_tasks(&self) {
-        loop {
-            let notified = self.admitted_notify.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self
-                .admitted_inflight
-                .load(std::sync::atomic::Ordering::SeqCst)
-                == 0
-            {
-                return;
-            }
-            notified.await;
-        }
+    /// Stops all front ends from admitting writes, waits for owned effects,
+    /// then performs the server and embedded host's final maintenance.
+    pub async fn shutdown(&self) {
+        *self.write_admission.write().await = false;
+        self.stop_background_tasks().await;
+        // The host awaits this entire sequence before tearing down its runtime.
+        // Only this task can enter the write paths after admission closes.
+        ADMITTED_TASK
+            .scope((), async {
+                if self.has_work_since_checkpoint().await {
+                    self.set_flush_dumps_mem_index(true);
+                    if let Err(e) = self.flush().await {
+                        common::log_error!("shutdown: final checkpoint failed: {e}");
+                    }
+                }
+                // Seal secondary tails even on a read-only session so the next
+                // open can skip a table scan. Cleanup prunes sealed WAL segments.
+                self.dump_secondary_indexes().await;
+                if let Err(e) = self.cleanup().await {
+                    common::log_error!("shutdown: final cleanup failed: {e}");
+                }
+            })
+            .await;
     }
 
     /// Runs one statement's post-commit work the way `NewTxnManager::
@@ -3287,7 +3280,7 @@ impl Engine {
         // `ddl_lock` is held until the commit turn is reserved (or through the
         // commit for `DropDatabase`), then released before the commit for the
         // per-table DDLs: table-id allocations and commit turns share one order,
-        // while unrelated tables can still coalesce in `sync_wal_grouped`.
+        // while unrelated tables can still coalesce in `sync_wal_to_seq`.
         let table_guard = match &op {
             TxnOp::CreateTable { table, .. }
             | TxnOp::DropTable { table, .. }
@@ -14070,8 +14063,9 @@ impl Engine {
     /// Shuts the engine down: stops the background processor after the tasks it
     /// already queued have run, then checkpoints.
     ///
-    /// This is the **explicit** shutdown, and the only place that waits for
-    /// background work to finish. `Drop` cannot do it - it cannot await, and a
+    /// Hosts use [`Self::shutdown`] to permanently close write admission.
+    /// This method waits for admitted work and allows subsequent checkpoints.
+    /// `Drop` cannot wait for background work to finish. A
     /// destructor that parks a runtime worker to wait is exactly what §7.2
     /// forbids - so dropping an `Engine` closes the processor's queue without
     /// waiting for the tasks already running (see `BGTaskProcessor::drop`).
@@ -14081,12 +14075,16 @@ impl Engine {
     /// Idempotent: a second call finds the processor already stopped and only
     /// re-runs the checkpoint.
     pub async fn close(&self) -> Result<()> {
-        self.drain_admitted_tasks().await;
+        drop(self.write_admission.write().await);
+        self.stop_background_tasks().await;
+        self.flush_storage().await
+    }
+
+    async fn stop_background_tasks(&self) {
         let processor = self.bg_processor.lock().unwrap().clone();
         if let Some(processor) = processor {
             processor.stop().await;
         }
-        self.flush_storage().await
     }
 
     /// Queues a [`CleanupTask`]. Returns `false` when no processor is attached

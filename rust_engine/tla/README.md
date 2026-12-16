@@ -70,7 +70,7 @@ Latest local complete-enumeration results (all on TLC
 
 | Spec / config | Distinct | Result |
 |---|---:|---|
-| `TxnCommit.cfg` | 4,611 | exit 0, complete |
+| `TxnCommit.cfg` | 12,371 | exit 0, complete |
 | `CheckpointSchema.cfg` | 3,893 | exit 0, complete |
 | `WalRecovery.cfg` | 962,169 | exit 0, complete |
 | `WalRecoveryNonPackable.cfg` | 477,215 | exit 0, complete |
@@ -97,6 +97,7 @@ apply the change, run the named `.cfg`).
 | Config | Expected TLC result | Meaning |
 |---|---|---|
 | `TxnCommit/TxnCommitSnapshot.cfg` | exit 0 (`SnapshotStable` holds) | focused regression for the fixed reservation/bottom protocol |
+| `TxnCommit/TxnCommitShutdownWitness.cfg` | exit 12, `NotReachedShutdownDuringSync` violated | shutdown waits for an applied write that has yet to finish sync and publication |
 | `TxnCommit/TxnCommitWitness.cfg` | exit 12, `NotReachedStandaloneOvertake` violated | standalone checkpoint/cleanup can append a larger ts while a smaller turn is still reserved |
 | `CheckpointSchema/CheckpointSchemaWitness.cfg` | exit 12, `NotReachedBoundBeforeGate` violated | `bound_ts` sampled before the table gate with a DDL in between |
 | `CheckpointSchema/CheckpointSchemaDdlWitness.cfg` | exit 12, `NotReachedDdlSplitPending` violated | catalog/buffer DDL completed while gated ADD-column files were still pending |
@@ -133,7 +134,7 @@ atomic reservation and ordered bottom queue.
 ## Mutation verification
 
 Each spec README records the injected mutations, the expected violated
-invariant and the result. All 44 retained mutants were run against the specs by
+invariant and the result. All 46 retained mutants were run against the specs by
 mutating a copy under `.scratch/tla/mutants/<Spec>/<mutant>/` and invoking TLC
 directly; every mutant exited 12 with the named invariant violated. The
 harness is not committed (`.scratch/` only).

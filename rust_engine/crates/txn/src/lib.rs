@@ -2621,7 +2621,7 @@ impl TxnManager {
     /// (this engine's and the reference's) needs, and a checkpoint that lost it
     /// would reopen at an older position — or, once the older sealed segment
     /// has been pruned, not open at all. Commit entries are synced in batches
-    /// by [`Self::sync_wal_grouped`], as `WalManager::NewFlush` does.
+    /// by [`Self::sync_wal_to_seq`], as `WalManager::NewFlush` does.
     pub async fn sync_wal(&self) -> Result<()> {
         // The ts and physical sequence are read under the same guard the fsync
         // handle is taken from, so they name exactly the entries this fsync
@@ -2692,7 +2692,7 @@ impl TxnManager {
     /// `flush_per_second`'s timer half: syncs whatever the commit path left
     /// un-synced, so a quiet engine still reaches its one-second bound.
     ///
-    /// Only the last append's timestamp matters: `sync_wal_grouped` fsyncs the
+    /// The target is the last append's physical sequence. `sync_wal_to_seq` fsyncs the
     /// whole file, so one call covers every entry behind it. It is a no-op in
     /// the other two modes, and when an earlier sync already covered the tail.
     pub async fn flush_wal_if_due(&self) -> Result<()> {

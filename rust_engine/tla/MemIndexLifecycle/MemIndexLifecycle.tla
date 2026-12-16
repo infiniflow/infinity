@@ -173,7 +173,7 @@ Unlock(k) ==
                    flush_writer, staging, batches, checked4, seal_ok4, direct>>
 
 \* A checkpoint/merge takes flush_lock exclusively; no dump claim (read guard)
-\* may be outstanding, and a staging import's read acquisition fails/waits.
+\* may be outstanding, and a staging import's write acquisition waits.
 CheckpointWriteLock ==
     /\ ~flush_writer
     /\ Cardinality(ClaimedKeys) = 0
@@ -193,9 +193,8 @@ CheckpointWriteUnlock ==
                    cache, total, probe_fail_total, seal_failed, staged_publish,
                    staging, batches, checked4, seal_ok4, direct>>
 
-\* stage_import raises the table's staging marker while holding the read side
-\* of flush_lock; a dump's decisive check is made under the same read-side
-\* ownership and must skip the seal while the marker is set.
+\* stage_import raises the table's staging marker under the write side of
+\* flush_lock. A dump checks it under the read side before sealing.
 StageImport ==
     /\ ~flush_writer
     /\ Cardinality(ClaimedKeys) = 0

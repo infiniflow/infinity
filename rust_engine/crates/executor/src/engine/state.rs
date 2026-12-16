@@ -7562,15 +7562,15 @@ pub struct EngineInner {
     pub(crate) ddl_lock: Arc<tokio::sync::Mutex<()>>,
     /// Per-table DDL lock held across `commit_at` for index DDLs (`CreateIndex`,
     /// `DropIndex`) so same-table index mutations serialize without blocking
-    /// unrelated tables from coalescing in `sync_wal_grouped`.
+    /// unrelated tables from coalescing in `sync_wal_to_seq`.
     pub(crate) table_ddl_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Optional background task processor (`BGTaskProcessor`). When attached,
     /// the memindex quota queues a real `DumpMemIndexTask`; otherwise the
     /// quota is enforced synchronously.
     pub(crate) bg_processor: Mutex<Option<Arc<BGTaskProcessor>>>,
-    /// Admitted statement tasks still running after their caller moved on.
-    pub(crate) admitted_inflight: std::sync::atomic::AtomicUsize,
-    pub(crate) admitted_notify: tokio::sync::Notify,
+    /// Each owned statement holds a read guard through its last effect. A host
+    /// takes the write guard to drain those statements and close admission.
+    pub(crate) write_admission: Arc<tokio::sync::RwLock<bool>>,
     /// Spann rebuilds queued or running: `(table_id, index name)`.
     ///
     /// A rebuild is minutes on a large segment, and the checkpoint that found

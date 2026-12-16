@@ -1376,7 +1376,7 @@ async fn a_checkpoint_swaps_and_frames_in_one_step() {
 /// caller instead of being swallowed by the writer thread.
 #[tokio::test]
 async fn a_writer_job_error_reaches_the_caller() {
-    let dir = tempdir().unwrap();
+    let dir = scratch_dir("writer-error-");
     let m = manager(dir.path()).await;
     let error = m
         .wal
@@ -1387,8 +1387,11 @@ async fn a_writer_job_error_reaches_the_caller() {
         error.to_string().contains("rotate failed"),
         "unexpected error: {error}"
     );
-    // And the writer is still usable afterwards.
-    m.flush().await.unwrap();
+    // Cleanup submits another job through the same WAL writer.
+    tokio::time::timeout(std::time::Duration::from_secs(5), m.append_cleanup())
+        .await
+        .expect("the failed job retained the WAL writer lock")
+        .unwrap();
 }
 
 /// The replay hands the commands out in commit order, counts them, and

@@ -9,7 +9,7 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 | Model concept / action | Rust code |
 |---|---|
 | `Commit`, `ApplyRows`, `ApplyCatalog`, `Ack` | `txn/src/lib.rs` commit pipeline, `apply_split`, `flush_after_commit` |
-| `Fsync` (Mode 1), `TimerFsync` (Mode 2), `FlushStore`, `synced` | `sync_wal_grouped`/timer, `flush`, `wal_flush` modes |
+| `Fsync` (Mode 1), `TimerFsync` (Mode 2), `FlushStore`, `synced` | `sync_wal_to_seq`/timer, `flush`, `wal_flush` modes |
 | `WriteCheckpointFrame`, `WalCheckpoint`, `frame` (odd payload) | `append_checkpoint_flushed`, `write_checkpoint` |
 | `MirrorAll`, per-table `block_floor` derived from `NewEvents(t)` (append create + delete stamp), `mirrored_ts` | `flush_blocks`, block version `create_ts`/`deleted` stamps, `admin.rs` |
 | `RecoveredRowsRule(t)` from per-table floor; `RecoveredCatalogRule` from frame | `recover_into_floors`, startup replay in `statements.rs` |

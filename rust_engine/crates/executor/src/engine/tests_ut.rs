@@ -25825,13 +25825,29 @@ mod tests {
             engine.txn.current_ts() < ts,
             "the cancelled statement must not publish before its bottom work"
         );
-        drop(held);
-        // `close` drains the owned admitted task even though its caller was
-        // cancelled; the rows and their bottom are complete before return.
-        tokio::time::timeout(std::time::Duration::from_secs(10), engine.close())
-            .await
-            .expect("close must not wait forever for a cancelled admitted task")
-            .unwrap();
+        {
+            // Poll shutdown while the admitted insert still holds its permit.
+            // A second front end must be rejected even before the drain ends.
+            let shutdown = engine.shutdown();
+            tokio::pin!(shutdown);
+            tokio::select! {
+                biased;
+                _ = &mut shutdown => panic!("shutdown skipped the cancelled insert"),
+                _ = std::future::ready(()) => {}
+            }
+            assert!(matches!(
+                engine.execute("CREATE DATABASE late_write").await,
+                Err(Error::Cancelled)
+            ));
+            drop(held);
+            tokio::time::timeout(std::time::Duration::from_secs(10), shutdown)
+                .await
+                .expect("shutdown must drain the insert and finish maintenance");
+        }
+        assert!(matches!(
+            engine.execute("INSERT INTO t VALUES (2, 'late')").await,
+            Err(Error::Cancelled)
+        ));
         let got = rows(&engine, "SELECT id, v FROM t").await;
         assert_eq!(got, vec![vec!["1".to_string(), "x".to_string()]]);
         drop(engine);
