@@ -121,6 +121,30 @@ fn take_pending() -> Option<u64> {
     }
 }
 
+/// Takes the statement id bound to this task (or the unscoped fallback), so a
+/// caller can move it into exactly one owned task.
+pub fn take_current_pending_txn() -> Option<u64> {
+    take_pending()
+}
+
+/// The statement id currently bound to this task, without taking it.
+pub fn current_pending_txn() -> Option<u64> {
+    match PENDING_TXN_ID.try_with(|slot| *slot.borrow()) {
+        Ok(value) => value,
+        Err(_) => PENDING_TXN_ID_UNSCOPED.with(|slot| *slot.borrow()),
+    }
+}
+
+/// Runs `future` with the statement id `pending` bound to the task.
+pub async fn with_pending_txn_value<F: std::future::Future>(
+    pending: Option<u64>,
+    future: F,
+) -> F::Output {
+    PENDING_TXN_ID
+        .scope(std::cell::RefCell::new(pending), future)
+        .await
+}
+
 /// Keys a transaction read, for the conflict check (`NewTxn`'s read set).
 #[derive(Default)]
 struct ReadSet {
@@ -160,18 +184,19 @@ pub struct Txn {
     /// (`NewTxnManager::GetCheckCandidateTxns`).
     last_system_kv_commit_ts: TxnTimeStamp,
     last_system_commit_ts: TxnTimeStamp,
-    /// The highest commit ts whose WAL record had been appended when this
-    /// transaction began (`TxnManager::last_appended`).
-    ///
-    /// `begin_ts` is `current_ts + 1`, and `current_ts` only moves when the
-    /// bottom halves finish **in commit-ts order** (`finish_bottom` walks the
-    /// chain from the front), so a bottom half that is still running leaves
-    /// `begin_ts` *below* commits that already reached the WAL. A transaction
-    /// that appended before this one began is committed history and cannot be a
-    /// conflict; the matrix needs this watermark to say so, because the pair
-    /// frozen at begin (`last_system_*`) is read from `kv_clock` and moves with
-    /// the same lag.
+    /// For `begin_visible_snapshot`, the published commit-ts limit; 0 for a
+    /// normal begin (which uses [`Self::begin_append_seq`] instead).
     last_appended_commit_ts: TxnTimeStamp,
+    /// Physical WAL append sequence observed when this transaction began.
+    ///
+    /// `current_ts` only moves when bottom halves finish, so a commit whose
+    /// WAL record was already appended before this transaction began is
+    /// committed history even if its `commit_ts` is above `begin_ts`.  The
+    /// timestamp frontier cannot answer that when a standalone checkpoint /
+    /// cleanup with a larger ts appends before a smaller reserved turn; the
+    /// physical append sequence can: a candidate with `append_seq` in this
+    /// snapshot was appended before this transaction began.
+    begin_append_seq: u64,
     /// The manager's active-transaction registry (C++ `txn_map_`). Dropping a
     /// transaction that was neither committed nor rolled back releases its
     /// slot, as `~NewTxn` calls `RollBackTxn` in the reference.
@@ -256,41 +281,59 @@ impl Drop for Txn {
 /// the same inode is cloned under the guard and `sync_data`-ed on the blocking
 /// pool, so a slow disk never occupies a runtime worker.
 struct WalLog {
-    wal: tokio::sync::Mutex<WalManager>,
+    wal: Arc<tokio::sync::Mutex<WalManager>>,
 }
 
 impl WalLog {
     fn new(wal: WalManager) -> Self {
         Self {
-            wal: tokio::sync::Mutex::new(wal),
+            wal: Arc::new(tokio::sync::Mutex::new(wal)),
         }
     }
 
-    /// Runs `f` as the one writer (`SubmitTxn` + the job `NewFlush` would run).
+    /// Runs `f` as one owned WAL writer operation on the engine runtime.
     ///
-    /// The ordering is unchanged - the closure still runs as the one writer,
-    /// under the same guard - and every file operation it performs is async:
-    /// `tokio::fs` runs the syscall on the blocking pool, so neither an append
-    /// nor a rotation's `fsync` holds a runtime worker (`AGENTS.md` §7.8). The
-    /// guard is held across the awaits, which is what keeps one writer; it is a
-    /// `tokio::sync::Mutex` guard precisely so that is legal (§7.6).
-    async fn run<T, F>(&self, f: F) -> Result<T>
+    /// The guard is taken inside the spawned task and held until the file
+    /// operation completes, so cancelling the caller future neither releases
+    /// the writer during an in-flight write nor interrupts the operation.
+    async fn run_owned<T, F>(&self, f: F) -> Result<T>
     where
-        F: for<'a> AsyncFnOnce(&'a mut WalManager) -> Result<T>,
+        T: Send + 'static,
+        F: for<'a> FnOnce(
+                &'a mut WalManager,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<T>> + Send + 'a>,
+            > + Send
+            + 'static,
     {
-        let mut wal = self.wal.lock().await;
-        f(&mut wal).await
+        let wal = Arc::clone(&self.wal);
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        #[expect(
+            clippy::disallowed_methods,
+            reason = "owned serialized WAL operation must outlive a cancelled caller on the engine runtime"
+        )]
+        let handle = tokio::task::spawn(async move {
+            let mut guard = wal.lock_owned().await;
+            let result = f(&mut guard).await;
+            let _ = sender.send(result);
+        });
+        // Detached on purpose: the WAL operation owns its serialization and
+        // must finish even if this caller future is dropped.
+        drop(handle);
+        receiver
+            .await
+            .map_err(|_| Error::Wal("owned WAL operation dropped".into()))?
     }
 
     /// Syncs the current WAL inode through at least the captured commit ts.
     /// The write lock is released while the file sync runs on the blocking pool.
-    async fn sync(&self) -> Result<TxnTimeStamp> {
-        let (handle, appended) = {
+    async fn sync(&self) -> Result<(TxnTimeStamp, u64)> {
+        let (handle, appended, seq) = {
             let wal = self.wal.lock().await;
-            (wal.sync_handle(), wal.appended_ts())
+            (wal.sync_handle(), wal.appended_ts(), wal.appended_seq())
         };
         WalManager::sync_handle_to_disk(handle).await?;
-        Ok(appended)
+        Ok((appended, seq))
     }
 }
 
@@ -345,6 +388,10 @@ pub struct TxnManager {
     last_wal_sync_ms: AtomicU64,
     /// Highest commit timestamp appended to the active log (rotation seal).
     last_appended: AtomicU64,
+    /// Highest physical WAL append sequence handed out by the writer.
+    last_appended_seq: AtomicU64,
+    /// Physical append sequence captured by the newest successful fsync.
+    wal_synced_seq: Arc<AtomicU64>,
     /// Payload of the newest checkpoint frame on disk (the replay floor). The
     /// reference reads it from the WAL as `last_ckp_ts` and **skips** a
     /// checkpoint that would land within 2 of it (`NewTxn::Checkpoint`,
@@ -407,10 +454,13 @@ pub struct TxnManager {
     /// waiters register with `notified().enable()` before re-checking, so a
     /// release between the check and the await cannot be lost.
     turn_notify: tokio::sync::Notify,
-    /// C++ `NewTxnManager::bottom_txns_`: transactions whose bottom half has
-    /// been taken, keyed by commit ts. `true` when the bottom finished, so the
-    /// clock can only advance past the **smallest** unfinished ts.
-    bottom_txns: Mutex<std::collections::BTreeMap<TxnTimeStamp, bool>>,
+    /// C++ `NewTxnManager::bottom_txns_`: transactions whose commit ts has
+    /// been reserved, keyed by commit ts. The state starts as `Reserved`
+    /// (`GetWriteCommitTS` registers the bottom before the txn can commit),
+    /// moves to `Pending` when the commit takes the bottom, and to `Done` when
+    /// it finishes. The clock can only advance past the **smallest** unfinished
+    /// ts, so a higher standalone write cannot publish past a reserved turn.
+    bottom_txns: Mutex<std::collections::BTreeMap<TxnTimeStamp, BottomState>>,
     bottom_notify: tokio::sync::Notify,
 }
 
@@ -423,10 +473,27 @@ struct Candidate {
     /// `TxnContext::kv_commit_ts_`: when the transaction's KV batch became
     /// visible to new snapshots, or [`UNCOMMIT_TS`] while it is still in flight.
     kv_commit_ts: TxnTimeStamp,
+    /// Physical WAL append sequence once the record was appended (0 while
+    /// still in flight).  This is the candidate's history frontier; commit
+    /// timestamps can arrive out of order with a standalone write.
+    append_seq: u64,
 }
 
 /// C++ `UNCOMMIT_TS` (`default_values.cppm:83`): "not yet".
 const UNCOMMIT_TS: TxnTimeStamp = TxnTimeStamp::MAX;
+
+/// Entry state in [`TxnManager::bottom_txns`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BottomState {
+    /// `reserve_commit_ts` handed the ts out; the transaction has not yet
+    /// reached `commit_deferred_locked` (or was abandoned and its `WriteTurn`
+    /// is about to remove this entry).
+    Reserved,
+    /// `register_bottom` took the bottom half; waiting for `finish_bottom`.
+    Pending,
+    /// `finish_bottom` finished it; removable once all smaller entries are gone.
+    Done,
+}
 
 /// One write transaction's place in commit-ts order (`NewTxnManager::
 /// GetWriteCommitTS` -> `wait_conflict_ck_`).
@@ -452,7 +519,12 @@ impl WriteTurn<'_> {
 
 impl Drop for WriteTurn<'_> {
     fn drop(&mut self) {
+        // Release the turn first (so a larger writer cannot race the bottom
+        // removal), then cancel a bottom reservation that never reached commit.
+        // A committed transaction's entry is `Pending`/`Done`, so this is a
+        // no-op for it; `register_bottom`/`finish_bottom` stay the owner.
         self.manager.turn_done(self.ts);
+        self.manager.cancel_reserved_bottom(self.ts);
     }
 }
 
@@ -475,6 +547,37 @@ impl Drop for CommitRelease<'_> {
     }
 }
 
+/// Finishes a committed transaction's bottom entry if the committing future is
+/// cancelled after `commit_deferred_locked` handed the commit off but before
+/// the caller received the timestamp and could install its own bottom guard.
+struct BottomFinishOnDrop<'a> {
+    manager: &'a TxnManager,
+    ts: TxnTimeStamp,
+    armed: bool,
+}
+
+impl<'a> BottomFinishOnDrop<'a> {
+    fn new(manager: &'a TxnManager, ts: TxnTimeStamp) -> Self {
+        Self {
+            manager,
+            ts,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for BottomFinishOnDrop<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.manager.finish_bottom(self.ts);
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WalProgress {
     BeforeAppend,
@@ -482,9 +585,31 @@ pub enum WalProgress {
     Appended,
 }
 
-struct WalObservation {
-    progress: std::cell::Cell<WalProgress>,
+/// Shared progress/cancellation state for one observed statement request.
+#[derive(Clone)]
+pub struct WalObservationContext {
+    progress: Arc<std::sync::atomic::AtomicU64>,
     cancellation: Option<CommitCancellation>,
+}
+
+fn progress_to_u64(stage: WalProgress) -> u64 {
+    match stage {
+        WalProgress::BeforeAppend => 0,
+        WalProgress::Appending => 1,
+        WalProgress::Appended => 2,
+    }
+}
+
+fn progress_from_u64(value: u64) -> WalProgress {
+    match value {
+        1 => WalProgress::Appending,
+        2 => WalProgress::Appended,
+        _ => WalProgress::BeforeAppend,
+    }
+}
+
+struct WalObservation {
+    context: WalObservationContext,
 }
 
 /// A request may be cancelled until the commit takes its ordered WAL turn.
@@ -528,6 +653,10 @@ tokio::task_local! {
 #[cfg(test)]
 tokio::task_local! {
     static FAIL_AFTER_WAL_SYNC: ();
+    /// Test-only pause after a commit is applied and before its post-append
+    /// sync; `(reached, release)` semaphores let a test drop the future in the
+    /// exact cancellation window.
+    static COMMIT_SYNC_PAUSE: (Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>);
 }
 
 /// Observes WAL admission for one statement. Commit results can distinguish a
@@ -540,31 +669,54 @@ pub async fn observe_wal_with_cancellation<F: std::future::Future>(
     statement: F,
     cancellation: Option<CommitCancellation>,
 ) -> (F::Output, WalProgress) {
+    let context = WalObservationContext {
+        progress: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+        cancellation,
+    };
+    let observed = context.clone();
+    let result = with_wal_observation(Some(context), statement).await;
+    (
+        result,
+        progress_from_u64(observed.progress.load(Ordering::Relaxed)),
+    )
+}
+
+/// Captures the current observed-WAL context (if any) so an owned child task
+/// can share progress and cancellation with its caller.
+pub fn capture_wal_observation() -> Option<WalObservationContext> {
     OBSERVED_WAL_PROGRESS
-        .scope(
-            WalObservation {
-                progress: std::cell::Cell::new(WalProgress::BeforeAppend),
-                cancellation,
-            },
-            async {
-                let result = statement.await;
-                (
-                    result,
-                    OBSERVED_WAL_PROGRESS.with(|observation| observation.progress.get()),
-                )
-            },
-        )
-        .await
+        .try_with(|observation| observation.context.clone())
+        .ok()
+}
+
+/// Runs `future` under a captured observation context; a no-op when `None`.
+pub async fn with_wal_observation<F: std::future::Future>(
+    context: Option<WalObservationContext>,
+    future: F,
+) -> F::Output {
+    match context {
+        Some(context) => {
+            OBSERVED_WAL_PROGRESS
+                .scope(WalObservation { context }, future)
+                .await
+        }
+        None => future.await,
+    }
 }
 
 pub fn observed_wal_attempt() -> bool {
     OBSERVED_WAL_PROGRESS
-        .try_with(|observation| observation.progress.get() != WalProgress::BeforeAppend)
+        .try_with(|observation| observation.context.progress.load(Ordering::Relaxed) != 0)
         .unwrap_or(false)
 }
 
 fn note_wal_progress(stage: WalProgress) {
-    let _ = OBSERVED_WAL_PROGRESS.try_with(|observation| observation.progress.set(stage));
+    let _ = OBSERVED_WAL_PROGRESS.try_with(|observation| {
+        observation
+            .context
+            .progress
+            .store(progress_to_u64(stage), Ordering::Relaxed);
+    });
 }
 
 impl TxnManager {
@@ -633,6 +785,8 @@ impl TxnManager {
             prepare_commit_ts: AtomicU64::new(start_ts + 2),
             max_applied: AtomicU64::new(applied_ts),
             last_appended: AtomicU64::new(max_ts),
+            last_appended_seq: AtomicU64::new(0),
+            wal_synced_seq: Arc::new(AtomicU64::new(0)),
             synced: AtomicU64::new(applied_ts),
             last_frame: AtomicU64::new(applied_ts),
             wal_synced: Arc::new(AtomicU64::new(start_ts)),
@@ -734,7 +888,8 @@ impl TxnManager {
         // What had already reached the WAL when this statement began. It is the
         // floor the conflict check uses: anything appended before this is
         // committed history, however far behind `current_ts` is (see the field).
-        let last_appended_commit_ts = self.last_appended.load(Ordering::SeqCst);
+        let last_appended_commit_ts = 0;
+        let begin_append_seq = self.last_appended_seq.load(Ordering::SeqCst);
         // `BeginTxnShared` hands the transaction the manager's
         // `last_kv_commit_ts_` / `last_commit_ts_` as they are right now.
         let (last_system_kv_commit_ts, last_system_commit_ts) = *self.kv_clock.lock().unwrap();
@@ -757,6 +912,7 @@ impl TxnManager {
             last_system_kv_commit_ts,
             last_system_commit_ts,
             last_appended_commit_ts,
+            begin_append_seq,
             active: self.active.clone(),
         }
     }
@@ -767,6 +923,7 @@ impl TxnManager {
         let mut txn = self.begin();
         let published = txn.begin_ts - 1;
         txn.last_appended_commit_ts = published;
+        txn.begin_append_seq = 0;
         txn.last_system_kv_commit_ts = txn.begin_ts;
         txn.last_system_commit_ts = published;
         txn
@@ -818,7 +975,9 @@ impl TxnManager {
             if candidate.txn_id == txn.id {
                 continue;
             }
-            if *ts <= txn.last_appended_commit_ts {
+            let appended_before_begin =
+                candidate.append_seq > 0 && candidate.append_seq <= txn.begin_append_seq;
+            if *ts <= txn.last_appended_commit_ts || appended_before_begin {
                 // Its WAL record was appended before this transaction began, so
                 // it is committed history rather than a concurrent writer.
                 //
@@ -916,8 +1075,10 @@ impl TxnManager {
 
     /// `GetWriteCommitTS` -> `check_txn_map_.emplace`: the transaction becomes a
     /// conflict candidate for everything that is still running.
-    fn note_candidate(&self, txn: &Txn, commit_ts: TxnTimeStamp) {
-        let oldest = self
+    /// Candidates below this timestamp cannot conflict with any live or future
+    /// snapshot: every future visible snapshot starts at `current_ts + 1`.
+    fn candidate_prune_watermark(&self) -> TxnTimeStamp {
+        let alive = self
             .active
             .lock()
             .unwrap()
@@ -925,6 +1086,11 @@ impl TxnManager {
             .map(|info| info.begin_ts)
             .min()
             .unwrap_or(TxnTimeStamp::MAX);
+        alive.min(self.current_ts.load(Ordering::SeqCst) + 1)
+    }
+
+    fn note_candidate(&self, txn: &Txn, commit_ts: TxnTimeStamp) {
+        let oldest = self.candidate_prune_watermark();
         // The key log `CleanupTxnBottomNolock` prunes too: a write older than
         // every live transaction's snapshot can never conflict again.
         self.write_ts.lock().unwrap().retain(|_, ts| *ts >= oldest);
@@ -942,6 +1108,7 @@ impl TxnManager {
                 op: txn.op.clone(),
                 // `TxnContext::kv_commit_ts_` starts at `UNCOMMIT_TS`.
                 kv_commit_ts: UNCOMMIT_TS,
+                append_seq: 0,
             },
         );
     }
@@ -951,15 +1118,14 @@ impl TxnManager {
     /// a commit ts and take part in the conflict matrix (`Cleanup` versus a
     /// snapshot, `new_txn_impl.cpp:4410-4466`), but there is no `Txn` handle -
     /// by the time the frame is written the transaction is finished.
-    fn note_standalone(&self, op: TxnOp, commit_ts: TxnTimeStamp) {
-        let oldest = self
-            .active
-            .lock()
-            .unwrap()
-            .values()
-            .map(|info| info.begin_ts)
-            .min()
-            .unwrap_or(TxnTimeStamp::MAX);
+    fn note_standalone(
+        &self,
+        op: TxnOp,
+        commit_ts: TxnTimeStamp,
+        append_seq: u64,
+        begin_ts: TxnTimeStamp,
+    ) {
+        let oldest = self.candidate_prune_watermark();
         let mut candidates = self.candidates.lock().unwrap();
         candidates.retain(|_, candidate| candidate.kv_commit_ts >= oldest);
         candidates.insert(
@@ -968,11 +1134,23 @@ impl TxnManager {
                 // The manager's own transactions have no id of their own in
                 // `txn_map_`; `u64::MAX` can never equal a live transaction's.
                 txn_id: u64::MAX,
-                begin_ts: commit_ts - 1,
+                begin_ts,
                 op,
                 kv_commit_ts: self.note_kv_commit(commit_ts),
+                append_seq,
             },
         );
+    }
+
+    /// Records a successful physical WAL append: remembers the sequence for
+    /// sync waiters and attaches it to the candidate (if any) so a later
+    /// transaction can tell whether this write was appended before its begin.
+    fn note_appended(&self, commit_ts: TxnTimeStamp, append_seq: u64) {
+        self.last_appended_seq
+            .fetch_max(append_seq, Ordering::SeqCst);
+        if let Some(candidate) = self.candidates.lock().unwrap().get_mut(&commit_ts) {
+            candidate.append_seq = append_seq;
+        }
     }
 
     /// A committed transaction stays a candidate (older snapshots still have to
@@ -1007,7 +1185,51 @@ impl TxnManager {
     /// in the bottom-half queue *before* it commits, so a later transaction
     /// cannot publish its writes first.
     pub fn register_bottom(&self, commit_ts: TxnTimeStamp) {
-        self.bottom_txns.lock().unwrap().insert(commit_ts, false);
+        use std::collections::btree_map::Entry;
+        let mut bottom = self.bottom_txns.lock().unwrap();
+        match bottom.entry(commit_ts) {
+            Entry::Occupied(mut entry) => {
+                if *entry.get() == BottomState::Reserved {
+                    entry.insert(BottomState::Pending);
+                }
+            }
+            Entry::Vacant(entry) => {
+                entry.insert(BottomState::Pending);
+            }
+        }
+    }
+
+    /// Removes a `Reserved` bottom entry if the reservation never reached a
+    /// commit (a dropped `WriteTurn`). A committed entry is `Pending`/`Done`
+    /// and is left to `finish_bottom`.
+    fn cancel_reserved_bottom(&self, commit_ts: TxnTimeStamp) {
+        let mut bottom = self.bottom_txns.lock().unwrap();
+        let removed = bottom.get(&commit_ts) == Some(&BottomState::Reserved);
+        if removed {
+            bottom.remove(&commit_ts);
+            self.advance_bottom_locked(&mut bottom);
+        }
+        drop(bottom);
+        if removed {
+            self.bottom_notify.notify_waiters();
+        }
+    }
+
+    /// Advances `current_ts` over the contiguous `Done` prefix of the bottom
+    /// queue. Caller holds `bottom_txns`.
+    fn advance_bottom_locked(
+        &self,
+        bottom: &mut std::collections::BTreeMap<TxnTimeStamp, BottomState>,
+    ) {
+        while bottom
+            .iter()
+            .next()
+            .is_some_and(|(_, state)| *state == BottomState::Done)
+        {
+            let front = *bottom.keys().next().unwrap();
+            bottom.remove(&front);
+            self.current_ts.fetch_max(front, Ordering::SeqCst);
+        }
     }
 
     /// C++ `NewTxnManager::CommitBottom`: mark this transaction's bottom done
@@ -1016,14 +1238,10 @@ impl TxnManager {
     /// themselves finished the other way round.
     pub fn finish_bottom(&self, commit_ts: TxnTimeStamp) {
         let mut bottom = self.bottom_txns.lock().unwrap();
-        if let Some(done) = bottom.get_mut(&commit_ts) {
-            *done = true;
+        if let Some(state) = bottom.get_mut(&commit_ts) {
+            *state = BottomState::Done;
         }
-        while bottom.iter().next().is_some_and(|(_, done)| *done) {
-            let front = *bottom.keys().next().unwrap();
-            bottom.remove(&front);
-            self.current_ts.fetch_max(front, Ordering::SeqCst);
-        }
+        self.advance_bottom_locked(&mut bottom);
         drop(bottom);
         self.bottom_notify.notify_waiters();
     }
@@ -1083,8 +1301,19 @@ impl TxnManager {
     /// order; holding it until the commit (or dropping it, if the statement
     /// fails first) is what keeps every later commit behind this one.
     pub fn reserve_commit_ts(&self) -> WriteTurn<'_> {
+        // `GetWriteCommitTS` takes the ts, enters the commit-ts turn and
+        // registers the bottom entry in one critical section.  Splitting the
+        // fetch_add from turns.insert let a larger writer pass a paused
+        // reservation, and registering bottom only at commit let a standalone
+        // checkpoint/cleanup publish past a smaller reserved ts - both exposed
+        // a fixed `begin_ts` snapshot to a late smaller commit.
+        let mut turns = self.turns.lock().unwrap();
         let ts = self.prepare_commit_ts.fetch_add(2, Ordering::SeqCst) + 2;
-        self.turns.lock().unwrap().insert(ts);
+        turns.insert(ts);
+        self.bottom_txns
+            .lock()
+            .unwrap()
+            .insert(ts, BottomState::Reserved);
         WriteTurn { manager: self, ts }
     }
 
@@ -1158,11 +1387,11 @@ impl TxnManager {
     }
 
     pub async fn commit_at(&self, txn: Txn, commit_ts: TxnTimeStamp) -> Result<TxnTimeStamp> {
-        self.commit_at_deferred(txn, commit_ts)
-            .await
-            .inspect(|&ts| {
-                self.finish_bottom(ts);
-            })
+        let ts = self
+            .commit_at_deferred_with_inner(txn, commit_ts, async |_| Ok(()), true)
+            .await?;
+        self.finish_bottom(ts);
+        Ok(ts)
     }
 
     /// [`Self::commit_at`] without publishing the commit: the caller finishes
@@ -1195,9 +1424,35 @@ impl TxnManager {
     where
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
     {
-        let ts = self
+        self.commit_at_deferred_with_inner(txn, commit_ts, before_wal, false)
+            .await
+    }
+
+    /// Shared body of [`Self::commit_at_deferred_with`] and [`Self::commit_at`].
+    ///
+    /// `finish_on_cancel` is only true for a transaction that has no deferred
+    /// bottom work (`commit_at`): a deferred commit's caller owns the rows,
+    /// index entries or DDL files and must run them to completion before
+    /// `finish_bottom`; cancelling it must never publish a partial commit.
+    async fn commit_at_deferred_with_inner<F>(
+        &self,
+        txn: Txn,
+        commit_ts: TxnTimeStamp,
+        before_wal: F,
+        finish_on_cancel: bool,
+    ) -> Result<TxnTimeStamp>
+    where
+        F: AsyncFnOnce(&mut Txn) -> Result<()>,
+    {
+        let (ts, append_seq) = self
             .commit_deferred_locked(txn, commit_ts, before_wal, async || Ok(()))
             .await?;
+        let mut finish_on_drop = finish_on_cancel.then(|| BottomFinishOnDrop::new(self, ts));
+        #[cfg(test)]
+        if let Ok((reached, release)) = COMMIT_SYNC_PAUSE.try_with(|pair| pair.clone()) {
+            reached.add_permits(1);
+            let _ = release.acquire().await;
+        }
         // The entry is appended inside the commit-ts turn; the fsync happens
         // here, after the turn is released, so commits that arrive together
         // share one `Sync()` - `WalManager::NewFlush` syncs a whole batch from
@@ -1213,7 +1468,7 @@ impl TxnManager {
         // crash - but the barrier moves on, and the entry is on disk before the
         // error returns in the common case (`try_clone` is what fails, not the
         // write).
-        if let Err(err) = self.flush_after_commit(ts).await {
+        if let Err(err) = self.flush_after_commit(append_seq).await {
             self.finish_bottom(ts);
             return Err(err);
         }
@@ -1221,6 +1476,9 @@ impl TxnManager {
         if FAIL_AFTER_WAL_SYNC.try_with(|_| ()).is_ok() {
             self.finish_bottom(ts);
             return Err(Error::Txn("injected failure after WAL sync".into()));
+        }
+        if let Some(guard) = finish_on_drop.as_mut() {
+            guard.disarm();
         }
         Ok(ts)
     }
@@ -1240,10 +1498,13 @@ impl TxnManager {
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
         R: AsyncFnOnce() -> Result<()>,
     {
-        let ts = self
+        let (ts, append_seq) = self
             .commit_deferred_locked(txn, commit_ts, before_wal, on_rejection)
             .await?;
-        Ok((ts, self.flush_after_commit(ts).await))
+        let durability = self.flush_after_commit(append_seq).await;
+        // The caller owns the bottom work (the import's staged blocks and
+        // index population) and installs its own guard on a normal return.
+        Ok((ts, durability))
     }
 
     /// The commit proper: ordered by commit ts, holding `commit_lock` and the
@@ -1254,7 +1515,7 @@ impl TxnManager {
         commit_ts: TxnTimeStamp,
         before_wal: F,
         on_rejection: R,
-    ) -> Result<TxnTimeStamp>
+    ) -> Result<(TxnTimeStamp, u64)>
     where
         F: AsyncFnOnce(&mut Txn) -> Result<()>,
         R: AsyncFnOnce() -> Result<()>,
@@ -1299,6 +1560,7 @@ impl TxnManager {
         let cancelled = OBSERVED_WAL_PROGRESS
             .try_with(|observation| {
                 observation
+                    .context
                     .cancellation
                     .as_ref()
                     .is_some_and(|cancel| !cancel.admit())
@@ -1329,16 +1591,25 @@ impl TxnManager {
         // in the caller, after the turn is released, so commits that arrive
         // together share one `Sync()`.
         note_wal_progress(WalProgress::Appending);
-        if let Err(error) = self
+        let append_seq = match self
             .wal
-            .run(async move |wal| wal.append(&entry).await.map(|_| ()))
+            .run_owned(move |wal| {
+                Box::pin(async move {
+                    wal.append(&entry).await?;
+                    Ok::<u64, Error>(wal.appended_seq())
+                })
+            })
             .await
         {
-            on_rejection().await?;
-            return Err(error);
-        }
+            Ok(seq) => seq,
+            Err(error) => {
+                on_rejection().await?;
+                return Err(error);
+            }
+        };
         note_wal_progress(WalProgress::Appended);
         self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
+        self.note_appended(commit_ts, append_seq);
         let mut writes: Vec<(Vec<u8>, Option<Vec<u8>>)> = txn
             .writes
             .iter()
@@ -1390,7 +1661,7 @@ impl TxnManager {
         self.total_committed.fetch_add(1, Ordering::Relaxed);
         self.finish_candidate(commit_ts, true);
         committed.store(true, Ordering::SeqCst);
-        Ok(commit_ts)
+        Ok((commit_ts, append_seq))
     }
 
     /// C++: `NewTxnManager::RollBackTxn`. Drops the transaction's writes and
@@ -1466,7 +1737,7 @@ impl TxnManager {
             .lock()
             .unwrap()
             .iter()
-            .find(|(_, done)| !**done)
+            .find(|(_, state)| **state != BottomState::Done)
             .map(|(ts, _)| *ts);
         match pending {
             Some(ts) => format!(
@@ -1854,7 +2125,11 @@ impl TxnManager {
         // ts isn't correct", `new_txn_impl.cpp:1754`); a directory whose
         // checkpoint frame names an even ts makes the reference abort on
         // startup. The frame's own commit ts is the even value one above it.
-        let commit_ts = self.prepare_commit_ts.fetch_add(2, Ordering::SeqCst) + 2;
+        // Reserve through the same path as a normal write so the bottom entry
+        // is in the queue before this standalone frame can finish.
+        let begin_ts = self.current_ts.load(Ordering::SeqCst) + 1;
+        let turn = self.reserve_commit_ts();
+        let commit_ts = turn.ts();
         // The reference swaps the file first (`kNewCheckpoint` commit path,
         // `wal_manager_impl.cpp:288`), then writes the frame into the new
         // `wal.log`; the records it covers stay in `wal.log.<seal_ts>`.
@@ -1876,19 +2151,24 @@ impl TxnManager {
         // let a commit land in the fresh log before the frame, which put a row
         // frame ahead of the checkpoint. The caller syncs the frame once the
         // data it claims is on disk (`TxnManager::sync_wal`).
-        self.wal
-            .run(async move |wal| {
-                if rotate && wal.file_size().await? > 0 {
-                    wal.rotate(seal).await?;
-                }
-                wal.append(&entry).await.map(|_| ())
+        let append_seq = self
+            .wal
+            .run_owned(move |wal| {
+                Box::pin(async move {
+                    if rotate && wal.file_size().await? > 0 {
+                        wal.rotate(seal).await?;
+                    }
+                    wal.append(&entry).await?;
+                    Ok::<u64, Error>(wal.appended_seq())
+                })
             })
             .await?;
+        self.note_appended(commit_ts, append_seq);
         if rotate {
             self.last_swap.store(seal, Ordering::SeqCst);
         }
         self.last_frame.store(frame_ts, Ordering::SeqCst);
-        self.note_standalone(TxnOp::Checkpoint, commit_ts);
+        self.note_standalone(TxnOp::Checkpoint, commit_ts, append_seq, begin_ts);
         // The checkpoint transaction is committed, so its commit ts becomes the
         // clock's new position - through `CommitBottom`'s ordered publication,
         // not a store: a commit that reserved a smaller ts may still be in
@@ -1913,7 +2193,8 @@ impl TxnManager {
             return Ok(());
         }
         let begin_ts = self.current_ts.load(Ordering::SeqCst) + 1;
-        let commit_ts = self.prepare_commit_ts.fetch_add(2, Ordering::SeqCst) + 2;
+        let turn = self.reserve_commit_ts();
+        let commit_ts = turn.ts();
         let entry = WalEntry::new(
             self.next_txn_id.fetch_add(1, Ordering::SeqCst) as i64,
             commit_ts,
@@ -1921,12 +2202,19 @@ impl TxnManager {
                 timestamp: begin_ts,
             }],
         );
-        self.wal
-            .run(async move |wal| wal.append(&entry).await.map(|_| ()))
+        let append_seq = self
+            .wal
+            .run_owned(move |wal| {
+                Box::pin(async move {
+                    wal.append(&entry).await?;
+                    Ok::<u64, Error>(wal.appended_seq())
+                })
+            })
             .await?;
         self.last_appended.fetch_max(commit_ts, Ordering::SeqCst);
-        self.sync_wal_grouped(commit_ts).await?;
-        self.note_standalone(TxnOp::Cleanup, commit_ts);
+        self.note_appended(commit_ts, append_seq);
+        self.sync_wal_to_seq(append_seq).await?;
+        self.note_standalone(TxnOp::Cleanup, commit_ts, append_seq, begin_ts);
         // Published in commit-ts order, like any other commit: see
         // [`Self::write_checkpoint`].
         self.register_bottom(commit_ts);
@@ -1944,12 +2232,14 @@ impl TxnManager {
         let seal = self.last_appended.load(Ordering::SeqCst);
         let rotated = self
             .wal
-            .run(async move |wal| {
-                if wal.file_size().await? >= SEGMENT_BYTES {
-                    wal.rotate(seal).await?;
-                    return Ok(true);
-                }
-                Ok(false)
+            .run_owned(move |wal| {
+                Box::pin(async move {
+                    if wal.file_size().await? >= SEGMENT_BYTES {
+                        wal.rotate(seal).await?;
+                        return Ok(true);
+                    }
+                    Ok(false)
+                })
             })
             .await?;
         if rotated {
@@ -2064,10 +2354,14 @@ impl TxnManager {
     /// has been pruned, not open at all. Commit entries are synced in batches
     /// by [`Self::sync_wal_grouped`], as `WalManager::NewFlush` does.
     pub async fn sync_wal(&self) -> Result<()> {
-        // The ts is read under the same guard the fsync was taken from, so it
-        // names exactly the entries that fsync covers.
-        let covered = self.wal.sync().await?;
-        self.wal_synced.fetch_max(covered, Ordering::SeqCst);
+        // The ts and physical sequence are read under the same guard the fsync
+        // handle is taken from, so they name exactly the entries this fsync
+        // covers.  The sequence is the durability frontier: commit ts can be
+        // appended out of order when a standalone checkpoint/cleanup overtakes
+        // a reserved turn.
+        let (covered_ts, covered_seq) = self.wal.sync().await?;
+        self.wal_synced_seq.fetch_max(covered_seq, Ordering::SeqCst);
+        self.wal_synced.fetch_max(covered_ts, Ordering::SeqCst);
         Ok(())
     }
 
@@ -2078,10 +2372,10 @@ impl TxnManager {
     }
 
     /// The commit path's durability step, per `[wal] wal_flush`.
-    async fn flush_after_commit(&self, target_ts: TxnTimeStamp) -> Result<()> {
+    async fn flush_after_commit(&self, target_seq: u64) -> Result<()> {
         match self.wal_flush() {
             // `flush_at_once`: the entry is on disk when the commit returns.
-            WalFlush::FlushAtOnce => self.sync_wal_grouped(target_ts).await,
+            WalFlush::FlushAtOnce => self.sync_wal_to_seq(target_seq).await,
             // `only_write`: the append reaches the kernel and the OS flushes
             // when it wants. A crash of this process does not lose it; the
             // checkpoint is the durability boundary.
@@ -2095,7 +2389,7 @@ impl TxnManager {
                 if !self.sync_window_is_open() {
                     return Ok(());
                 }
-                self.sync_wal_grouped(target_ts).await
+                self.sync_wal_to_seq(target_seq).await
             }
         }
     }
@@ -2139,11 +2433,11 @@ impl TxnManager {
         if !self.sync_window_is_open() {
             return Ok(());
         }
-        let target = self.last_appended.load(Ordering::SeqCst);
-        if target == 0 || self.wal_synced.load(Ordering::SeqCst) >= target {
+        let target_seq = self.last_appended_seq.load(Ordering::SeqCst);
+        if target_seq == 0 || self.wal_synced_seq.load(Ordering::SeqCst) >= target_seq {
             return Ok(());
         }
-        self.sync_wal_grouped(target).await
+        self.sync_wal_to_seq(target_seq).await
     }
 
     /// The mode in effect, for `SHOW CONFIGS` (`wal_flush`).
@@ -2155,23 +2449,15 @@ impl TxnManager {
         }
     }
 
-    /// The batch sync of the commit path: one fsync covers every entry
-    /// appended up to `target_ts` (`WalManager::NewFlush`,
-    /// `wal_manager_impl.cpp:350`).
-    ///
-    /// A committer checks whether its own `target_ts` is already durable in
-    /// `wal_synced`. If not, it takes `sync_lock` and re-checks `wal_synced >=
-    /// target_ts` so waiters woken after an earlier leader's `Sync()` return
-    /// immediately without issuing redundant fsyncs for newer concurrent appends.
-    async fn sync_wal_grouped(&self, target_ts: TxnTimeStamp) -> Result<()> {
+    async fn sync_wal_to_seq(&self, target_seq: u64) -> Result<()> {
         loop {
-            if self.wal_synced.load(Ordering::SeqCst) >= target_ts {
+            if self.wal_synced_seq.load(Ordering::SeqCst) >= target_seq {
                 return Ok(());
             }
             let notified = self.sync_notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.wal_synced.load(Ordering::SeqCst) >= target_ts {
+            if self.wal_synced_seq.load(Ordering::SeqCst) >= target_seq {
                 return Ok(());
             }
             if self
@@ -2187,13 +2473,13 @@ impl TxnManager {
                     }
                 }
                 let _guard = LeaderGuard(self);
-                if self.wal_synced.load(Ordering::SeqCst) >= target_ts {
+                if self.wal_synced_seq.load(Ordering::SeqCst) >= target_seq {
                     return Ok(());
                 }
                 return self.sync_wal().await;
             }
             notified.await;
-            if self.wal_synced.load(Ordering::SeqCst) >= target_ts {
+            if self.wal_synced_seq.load(Ordering::SeqCst) >= target_seq {
                 return Ok(());
             }
         }
@@ -2861,69 +3147,124 @@ mod tests;
 /// Loom concurrency-model test (run with `RUSTFLAGS="--cfg loom"`):
 ///   RUSTFLAGS="--cfg loom" cargo test -p txn --lib loom
 ///
-/// Models the **commit-ts allocation** this crate commits to, which is the
-/// part `TxnManager` cannot be instantiated for under loom (it owns a
-/// `MetaStore`, a WAL file and a tokio `Notify`). Two invariants are checked
-/// over every interleaving loom can produce:
+/// Models the **commit-ts reservation and ordered bottom queue** this crate
+/// commits to, which is the part `TxnManager` cannot be instantiated for under
+/// loom (it owns a `MetaStore`, a WAL file and a tokio `Notify`). Every
+/// interleaving loom produces must satisfy:
 ///
-/// 1. `reserve_commit_ts` hands out a **unique** ts per reservation. The step
-///    is 2 - even values are commits, odd ones their begin ts - so with N
-///    reservations the set must be exactly `{2, 4, …, 2N}` with no repeat.
-/// 2. At any point while reservations are outstanding, `min(turns)` is one of
-///    them: a `turn_done` may only remove a ts that is still there, so the
-///    smallest unfinished ts never runs ahead of the reservations that
-///    preceded it. That is what makes a commit's place in the order stable
-///    until it finishes.
+/// 1. `reserve` hands out a unique even ts, and in one critical section joins
+///    `turns` and inserts a `Reserved` bottom entry (the atomic
+///    `GetWriteCommitTS` contract). With N reservations the set is exactly
+///    `{2, 4, …, 2N}` with no repeat.
+/// 2. A bottom entry becomes `Done` only when its ts is present, and the clock
+///    advances only over the contiguous `Done` prefix of `bottom`; no entry
+///    left in the queue can be at or below the clock. Reservations that have
+///    not finished keep their entry and block later `Done` entries behind them.
 #[cfg(loom)]
 mod loom_model {
-    use std::collections::BTreeSet;
-
     use loom::sync::atomic::{AtomicU64, Ordering};
     use loom::sync::{Arc, Mutex};
 
-    /// The protocol [`TxnManager::reserve_commit_ts`] implements: take the next
-    /// even ts, and join the set of unfinished turns.
-    struct Turns {
-        next: AtomicU64,
-        live: Mutex<BTreeSet<u64>>,
+    #[derive(Default)]
+    struct State {
+        /// Unfinished turns (the ts of each is in `bottom` as Reserved/Pending).
+        turns: Vec<u64>,
+        /// `(ts, 0 = Reserved/Pending, 1 = Done)` sorted by ts.
+        bottom: Vec<(u64, u8)>,
+        clock: u64,
     }
 
-    impl Turns {
+    struct Protocol {
+        next: AtomicU64,
+        state: Mutex<State>,
+    }
+
+    impl Protocol {
         fn reserve(&self) -> u64 {
+            // The real `reserve_commit_ts` takes the turns lock **before**
+            // `prepare_commit_ts.fetch_add`, then registers the bottom entry in
+            // the same critical section. Mirror that order: no fetch_add can
+            // run after another thread has advanced past this reservation.
+            let mut state = self.state.lock().unwrap();
             let ts = self.next.fetch_add(2, Ordering::SeqCst) + 2;
-            self.live.lock().unwrap().insert(ts);
+            assert!(ts > state.clock, "reserved ts must be above the clock");
+            assert!(!state.turns.contains(&ts));
+            assert!(!state.bottom.iter().any(|(t, _)| *t == ts));
+            state.turns.push(ts);
+            state.bottom.push((ts, 0));
+            state.bottom.sort_by_key(|(t, _)| *t);
             ts
         }
 
-        fn done(&self, ts: u64) {
-            self.live.lock().unwrap().remove(&ts);
+        fn is_reserved(&self, ts: u64) -> bool {
+            let state = self.state.lock().unwrap();
+            state.turns.contains(&ts) && state.bottom.iter().any(|(t, done)| *t == ts && *done == 0)
         }
 
-        fn smallest(&self) -> Option<u64> {
-            self.live.lock().unwrap().first().copied()
+        fn smallest_turn(&self) -> Option<u64> {
+            self.state.lock().unwrap().turns.iter().copied().min()
+        }
+
+        /// Finishes the bottom half for `ts`: release its turn, mark Done, and
+        /// advance the clock over the contiguous Done prefix.
+        fn finish(&self, ts: u64) {
+            let mut state = self.state.lock().unwrap();
+            state.turns.retain(|t| *t != ts);
+            let entry = state
+                .bottom
+                .iter_mut()
+                .find(|(t, _)| *t == ts)
+                .expect("finish requires a bottom entry");
+            assert_eq!(entry.1, 0, "bottom finished twice");
+            entry.1 = 1;
+            while state.bottom.first().is_some_and(|(_, done)| *done == 1) {
+                let (front, _) = state.bottom.remove(0);
+                state.clock = state.clock.max(front);
+            }
+            // Ordered prefix: nothing left in the queue is <= the clock.
+            assert!(
+                state.bottom.iter().all(|(t, _)| *t > state.clock),
+                "bottom queue left an entry at or below the clock"
+            );
+            // Every live turn still has a pending/reserved bottom entry.
+            for turn in &state.turns {
+                assert!(
+                    state.bottom.iter().any(|(t, done)| t == turn && *done == 0),
+                    "live turn lost its bottom entry"
+                );
+            }
+        }
+
+        fn clock(&self) -> u64 {
+            self.state.lock().unwrap().clock
+        }
+
+        fn is_empty(&self) -> bool {
+            self.state.lock().unwrap().bottom.is_empty()
         }
     }
 
     #[test]
     fn commit_ts_allocation_is_unique_and_ordered() {
         loom::model(|| {
-            let turns = Arc::new(Turns {
+            let proto = Arc::new(Protocol {
                 next: AtomicU64::new(0),
-                live: Mutex::new(BTreeSet::new()),
+                state: Mutex::new(State::default()),
             });
             let handles: Vec<_> = (0..2)
                 .map(|_| {
-                    let turns = turns.clone();
+                    let proto = proto.clone();
                     loom::thread::spawn(move || {
                         let mut taken = Vec::new();
                         for _ in 0..2 {
-                            let ts = turns.reserve();
-                            // While this reservation is live it cannot be
-                            // behind the smallest unfinished turn.
-                            let smallest = turns.smallest().expect("this ts is live");
+                            let ts = proto.reserve();
+                            assert!(proto.is_reserved(ts), "reserve must register bottom");
+                            let smallest = proto
+                                .smallest_turn()
+                                .expect("this reservation is a live turn");
                             assert!(smallest <= ts, "the order ran ahead of a live turn");
                             taken.push(ts);
-                            turns.done(ts);
+                            proto.finish(ts);
                         }
                         taken
                     })
@@ -2941,6 +3282,8 @@ mod loom_model {
                 vec![2, 4, 6, 8],
                 "every reservation must get its own even commit ts"
             );
+            assert_eq!(proto.clock(), 8, "the clock advances over the full prefix");
+            assert!(proto.is_empty(), "all bottom entries were drained");
         });
     }
 }

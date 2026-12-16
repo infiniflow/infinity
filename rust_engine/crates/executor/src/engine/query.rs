@@ -1975,6 +1975,8 @@ impl Engine {
             .into_iter()
             .map(|b| (b.segment_id, b.block_id))
             .collect();
+        let effect_table = table.to_string();
+        let effect_column = column.to_string();
         self.ddl_commit_with_effects(
             TxnOp::DropColumn {
                 table: table.to_string(),
@@ -1993,45 +1995,46 @@ impl Engine {
                 }
                 Ok(((), drop_id))
             },
-            |id, commit_ts| async move {
-                // A buffered row has no block file to leave alone. The
-                // column is **retired by id**, not removed: its cells
-                // stay until a checkpoint bounded at or after this
-                // commit has written them, because a bound before the
-                // DROP still has to write that column and the buffer is
-                // the only copy of its unreached rows.
-                //
-                // The retirement is stamped with the DROP's own commit
-                // ts, which is finite: `u64::MAX` was a value no
-                // checkpoint bound ever reaches, so the cells stayed for
-                // the life of the process and every later insert kept
-                // writing a default for them.
-                if let Some(id) = id {
-                    self.patch_buffered_drop_column(table, id, commit_ts);
-                }
-                Ok(())
+            move |engine: &Engine, id, commit_ts| {
+                let table = effect_table;
+                let column = effect_column;
+                Box::pin(async move {
+                    // A buffered row has no block file to leave alone. The
+                    // column is **retired by id**, not removed: its cells
+                    // stay until a checkpoint bounded at or after this
+                    // commit has written them, because a bound before the
+                    // DROP still has to write that column and the buffer is
+                    // the only copy of its unreached rows.
+                    //
+                    // The retirement is stamped with the DROP's own commit
+                    // ts, which is finite: `u64::MAX` was a value no
+                    // checkpoint bound ever reaches, so the cells stayed for
+                    // the life of the process and every later insert kept
+                    // writing a default for them.
+                    if let Some(id) = id {
+                        engine.patch_buffered_drop_column(&table, id, commit_ts);
+                    }
+                    // Registry cleanup and index rebuilds are part of the
+                    // DROP's bottom work and stay inside the owned task until
+                    // publication.
+                    engine.drop_index_storage(&table, DropScope::Column(&column));
+                    let remaining: Vec<(String, u64)> = engine
+                        .storage
+                        .catalog
+                        .indexes_of_table(&table)?
+                        .into_iter()
+                        .filter(|i| is_secondary_kind(&i.index_type))
+                        .map(|i| (i.column, i.id))
+                        .collect();
+                    for (col, id) in remaining {
+                        engine.build_index_of(&table, &col, id)?;
+                    }
+                    Ok(())
+                })
             },
-            |_| dc_cmd,
+            move |_engine: &Engine, _batch| dc_cmd,
         )
         .await?;
-        // The dropped column's own index records went with the column;
-        // its registry entries are keyed by id, so each kind's drop
-        // resolves them against what the catalog recorded *before* the
-        // drop (it scopes itself to its own kind's records).
-        self.drop_index_storage(table, DropScope::Column(column));
-        // remaining indexes now hold stale row ids: rebuild them, one
-        // catalog record at a time (a column may carry several).
-        let remaining: Vec<(String, u64)> = self
-            .storage
-            .catalog
-            .indexes_of_table(table)?
-            .into_iter()
-            .filter(|i| is_secondary_kind(&i.index_type))
-            .map(|i| (i.column, i.id))
-            .collect();
-        for (col, id) in remaining {
-            self.build_index_of(table, &col, id)?;
-        }
         Ok(QueryResult::CreatedTable {
             id: 0,
             name: table.clone(),
@@ -2089,6 +2092,8 @@ impl Engine {
                 _ => Value::Null,
             })
             .collect();
+        let effect_table = table.to_string();
+        let typed_table = table.to_string();
         self.ddl_commit_with_effects(
             TxnOp::AddColumn {
                 table: table.to_string(),
@@ -2105,34 +2110,39 @@ impl Engine {
                 )?;
                 Ok(((), ac_blocks))
             },
-            |blocks, _commit_ts| async move {
-                // Rows still in the append buffer have no block file
-                // yet (`AddColumnsData` walks the segments and would
-                // skip them): the reference's block *buffer* gains the
-                // column, so they get the default cell here.
-                //
-                // Keyed by the ids the DDL just handed out (the table's
-                // live id list from `base_index` on), so this is one new
-                // vector per column instead of a positional rewrite of
-                // every buffered row.
-                let added_ids: Vec<u64> = self
-                    .storage
-                    .catalog
-                    .get_table_by_name(table)?
-                    .map(|m| m.ids.iter().copied().skip(base_index as usize).collect())
-                    .unwrap_or_default();
-                self.patch_buffered_add_columns(table, &added_ids, &added);
-                // And the blocks that already exist get one file for
-                // each new column, before the commit is visible.
-                // `add_column_files_async` awaits the table's bottom
-                // gate instead of bridging it with `block_on` on the
-                // worker that is running this statement.
-                self.add_column_files_async(table, base_index as usize, &blocks)
-                    .await
+            move |engine: &Engine, blocks, _commit_ts| {
+                let table = effect_table;
+                let added = added;
+                Box::pin(async move {
+                    // Rows still in the append buffer have no block file
+                    // yet (`AddColumnsData` walks the segments and would
+                    // skip them): the reference's block *buffer* gains the
+                    // column, so they get the default cell here.
+                    //
+                    // Keyed by the ids the DDL just handed out (the table's
+                    // live id list from `base_index` on), so this is one new
+                    // vector per column instead of a positional rewrite of
+                    // every buffered row.
+                    let added_ids: Vec<u64> = engine
+                        .storage
+                        .catalog
+                        .get_table_by_name(&table)?
+                        .map(|m| m.ids.iter().copied().skip(base_index as usize).collect())
+                        .unwrap_or_default();
+                    engine.patch_buffered_add_columns(&table, &added_ids, &added);
+                    // And the blocks that already exist get one file for
+                    // each new column, before the commit is visible.
+                    // `add_column_files_async` awaits the table's bottom
+                    // gate instead of bridging it with `block_on` on the
+                    // worker that is running this statement.
+                    engine
+                        .add_column_files_async(&table, base_index as usize, &blocks)
+                        .await
+                })
             },
-            move |b| match &ac_ident {
+            move |_engine: &Engine, b| match &ac_ident {
                 Some((db_id, table_id, table_key)) => {
-                    let (db, _) = split_table_name(table);
+                    let (db, _) = split_table_name(&typed_table);
                     crate::wal_bridge::add_columns_command_from_batch(
                         b, &db, db_id, table_id, &bare, table_key, base_index, &ac_names,
                     )
@@ -3200,8 +3210,15 @@ impl Engine {
             let block = typed_append_block(&literals, &types);
             let table_name = table.to_string();
             let table_ident = self.table_ident(table)?;
-            let allocation = self
-                .commit_rewritten_rows(table, &to_del, &new_rows, t, move |txn, range| {
+            let updated_count = to_del.len();
+            let index_table = table.to_string();
+            let index_rows = new_rows.clone();
+            self.commit_rewritten_rows(
+                table,
+                &to_del,
+                &new_rows,
+                t,
+                move |engine, txn, range| {
                     if let Some((_, table_id, _)) = table_ident {
                         // A row the WAL encoder cannot express keeps
                         // its `DeleteV2` only: the new cells reach the
@@ -3212,57 +3229,65 @@ impl Engine {
                             // for its tail, and the frame says so
                             // (`WalCmdAppendV2::row_ranges_`).
                             txn.set_typed_commands(vec![
-                                self.delete_command(&table_name, &table_id, &delete_ids),
-                                self.append_command(&table_name, &table_id, range.ranges(), block),
+                                engine.delete_command(&table_name, &table_id, &delete_ids),
+                                engine.append_command(
+                                    &table_name,
+                                    &table_id,
+                                    range.ranges(),
+                                    block,
+                                ),
                             ]);
                         }
                     }
                     Ok(())
-                })
-                .await?;
-            // A table with no index has nothing to feed: rendering every
-            // cell to text for the hooks cost a `format!` per cell on
-            // every rewritten row.
-            if self.has_index_declaration(table) || self.any_in_memory_index() {
-                let schema = self.table_schema(table).unwrap_or_default();
-                // `PrepareCommitUpdate` commits delete + append, so every
-                // index kind takes the rewritten rows - the secondary tail
-                // included (`AppendIndex` dispatches over them all). Nothing
-                // removes a posting: a delete is a mark in the block's
-                // `version`, and a reader drops the slot
-                // (`BlockCursor::rows` / `row`), which is the reference's
-                // `CheckSegmentRowsVisible`.
-                if self.table_has_memory_index(table) || self.has_index_declaration(table) {
-                    // The same **one-builder-per-table** gate an insert
-                    // takes (`Engine::apply_index_batch`): an UPDATE is a
-                    // delete plus an append, so its index work must not
-                    // run beside another write's on the same table - the
-                    // two would interleave their hunks and could both
-                    // build the same index.
-                    let gate = {
-                        let mut gates = self.context.index_builder_gates.lock().unwrap();
-                        std::sync::Arc::clone(gates.entry(self.table_key(table)).or_default())
-                    };
-                    let _turn = gate.lock().await;
-                    let mut row_texts: Vec<(usize, Vec<String>)> =
-                        Vec::with_capacity(new_rows.len());
-                    for (k, nr) in new_rows.iter().enumerate() {
-                        let seq = allocation.seq_at(k);
-                        self.update_indexes_on_insert_text(table, seq, nr, &schema)?;
-                        let texts: Vec<String> = nr.iter().map(|v| v.to_slt_string()).collect();
-                        row_texts.push((seq, texts));
-                    }
-                    let batch: Vec<(usize, &[String])> = row_texts
-                        .iter()
-                        .map(|(seq, cells)| (*seq, cells.as_slice()))
-                        .collect();
-                    self.update_text_indexes_batch_async(table, &batch, &schema, None)
-                        .await;
-                    for (seq, texts) in &row_texts {
-                        self.update_vector_caches(table, *seq, texts).await;
-                    }
-                }
-            }
+                },
+                move |engine, allocation| {
+                    let table = index_table;
+                    Box::pin(async move {
+                        // A table with no index has nothing to feed.
+                        if engine.has_index_declaration(&table) || engine.any_in_memory_index() {
+                            let schema = engine.table_schema(&table).unwrap_or_default();
+                            if engine.table_has_memory_index(&table)
+                                || engine.has_index_declaration(&table)
+                            {
+                                let gate = {
+                                    let mut gates =
+                                        engine.context.index_builder_gates.lock().unwrap();
+                                    std::sync::Arc::clone(
+                                        gates.entry(engine.table_key(&table)).or_default(),
+                                    )
+                                };
+                                let _turn = gate.lock().await;
+                                let mut row_texts: Vec<(usize, Vec<String>)> =
+                                    Vec::with_capacity(index_rows.len());
+                                for (k, nr) in index_rows.iter().enumerate() {
+                                    let seq = allocation.seq_at(k);
+                                    engine
+                                        .update_indexes_on_insert_text(&table, seq, nr, &schema)?;
+                                    let texts: Vec<String> =
+                                        nr.iter().map(|v| v.to_slt_string()).collect();
+                                    row_texts.push((seq, texts));
+                                }
+                                let batch: Vec<(usize, &[String])> = row_texts
+                                    .iter()
+                                    .map(|(seq, cells)| (*seq, cells.as_slice()))
+                                    .collect();
+                                engine
+                                    .update_text_indexes_batch_async(&table, &batch, &schema, None)
+                                    .await;
+                                for (seq, texts) in &row_texts {
+                                    engine.update_vector_caches(&table, *seq, texts).await;
+                                }
+                            }
+                        }
+                        Ok(())
+                    })
+                },
+            )
+            .await?;
+            return Ok(QueryResult::Updated {
+                count: updated_count,
+            });
         }
         Ok(QueryResult::Updated {
             count: to_del.len(),

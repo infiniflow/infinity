@@ -668,6 +668,15 @@ impl Engine {
     /// segment takes the next id after **every** segment, not after the picked
     /// ones (`SystemCache::ApplySegmentIDs`).
     pub(crate) async fn compact_segments(&self, table: &str, sources: &[u32]) -> Result<()> {
+        let table = table.to_string();
+        let sources = sources.to_vec();
+        self.run_admitted(move |engine| Box::pin(engine.compact_segments_owned(table, sources)))
+            .await
+    }
+
+    async fn compact_segments_owned(&self, table: String, sources: Vec<u32>) -> Result<()> {
+        let table: &str = &table;
+        let sources: &[u32] = &sources;
         // Compaction rewrites segments, so both the manual and the periodic
         // task require `kWritable` (`compaction_process_impl.cpp:270-295`).
         self.ensure_writable()?;

@@ -78,6 +78,10 @@ pub struct WalManager {
     /// `NewFlush` appends a batch of entries and then fsyncs once, so the
     /// commit ts of the newest entry in the file is what that `Sync()` covers.
     appended_ts: TxnTimeStamp,
+    /// Physical append sequence of this writer (increments once per successful
+    /// `append`); sync frontiers use it instead of `appended_ts` because
+    /// standalone checkpoint/cleanup commits can append out of commit-ts order.
+    appended_seq: u64,
     /// Tracked byte length of the active WAL file to avoid an async `fstat`
     /// (`metadata().await`) on every `append`.
     file_size: u64,
@@ -158,6 +162,7 @@ impl WalManager {
             path,
             file: Arc::new(file),
             appended_ts: 0,
+            appended_seq: 0,
             file_size,
             append_repair_failed: false,
         })
@@ -168,6 +173,12 @@ impl WalManager {
     }
 
     /// Appends one entry and returns the byte offset it started at.
+    ///
+    /// The actual file write runs on the blocking pool while the caller (an
+    /// owned, serialized WAL operation) keeps the writer lock. Cancelling an
+    /// outer request cannot drop that operation or release the writer while
+    /// the kernel write is still in flight, and a runtime worker is never
+    /// parked in `write`.
     pub async fn append(&mut self, entry: &WalEntry) -> Result<u64> {
         if self.append_repair_failed {
             return Err(Error::Wal(
@@ -210,6 +221,7 @@ impl WalManager {
         }
         self.file_size += len;
         self.appended_ts = self.appended_ts.max(entry.commit_ts);
+        self.appended_seq += 1;
         // The write itself is not synced: the transaction manager owns the WAL
         // flush policy and can sync multiple appends together.
         Ok(offset)
@@ -218,6 +230,12 @@ impl WalManager {
     /// The highest commit ts appended by this writer, including sealed files.
     pub fn appended_ts(&self) -> TxnTimeStamp {
         self.appended_ts
+    }
+
+    /// Physical append sequence: increments on every successful `append`,
+    /// independent of the entry's commit ts.
+    pub fn appended_seq(&self) -> u64 {
+        self.appended_seq
     }
 
     /// Makes everything appended so far durable through the current file.

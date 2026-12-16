@@ -25776,4 +25776,122 @@ mod tests {
             "the rows answer after the reopen"
         );
     }
+
+    #[tokio::test]
+    async fn cancelling_an_insert_after_admission_still_commits_rows_and_restarts() {
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/c4-cancel");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("insert-cancel-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let engine = Arc::new(
+            Engine::open_async(directory.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.install_engine_handle();
+        engine
+            .execute("CREATE TABLE t (id INT, v VARCHAR)")
+            .await
+            .unwrap();
+        let before = engine.txn.prepare_commit_ts();
+        // Hold the table's bottom gate so the owned task blocks after its
+        // commit and before publishing the rows.
+        let gate = engine.bottom_gate("t");
+        let held = gate.lock().await;
+        let worker = Arc::clone(&engine);
+        let task = tokio::spawn(async move {
+            worker
+                .insert_literals(
+                    "default_db.t",
+                    None,
+                    vec![vec![Literal::Int(1), Literal::Str("x".into())]],
+                )
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while engine.txn.prepare_commit_ts() == before {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("insert must reserve a commit timestamp");
+        let ts = engine.txn.prepare_commit_ts();
+        task.abort();
+        let _ = task.await;
+        assert!(
+            engine.txn.current_ts() < ts,
+            "the cancelled statement must not publish before its bottom work"
+        );
+        drop(held);
+        // `close` drains the owned admitted task even though its caller was
+        // cancelled; the rows and their bottom are complete before return.
+        tokio::time::timeout(std::time::Duration::from_secs(10), engine.close())
+            .await
+            .expect("close must not wait forever for a cancelled admitted task")
+            .unwrap();
+        let got = rows(&engine, "SELECT id, v FROM t").await;
+        assert_eq!(got, vec![vec!["1".to_string(), "x".to_string()]]);
+        drop(engine);
+        let reopened = Engine::open_async(directory.path(), Default::default())
+            .await
+            .unwrap();
+        let got = rows(&reopened, "SELECT id, v FROM t").await;
+        assert_eq!(got, vec![vec!["1".to_string(), "x".to_string()]]);
+    }
+
+    #[tokio::test]
+    async fn cancelling_an_add_column_task_still_finishes_its_files_and_restarts() {
+        let scratch =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/c4-cancel");
+        tokio::fs::create_dir_all(&scratch).await.unwrap();
+        let directory = tempfile::Builder::new()
+            .prefix("ddl-cancel-")
+            .tempdir_in(scratch)
+            .unwrap();
+        let engine = Arc::new(
+            Engine::open_async(directory.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.install_engine_handle();
+        engine.execute("CREATE TABLE t (id INT)").await.unwrap();
+        engine
+            .execute("INSERT INTO t VALUES (1); FLUSH DATA")
+            .await
+            .unwrap();
+        let before = engine.txn.prepare_commit_ts();
+        let gate = engine.bottom_gate("t");
+        let held = gate.lock().await;
+        let worker = Arc::clone(&engine);
+        let task = tokio::spawn(async move {
+            worker
+                .execute("ALTER TABLE t ADD COLUMN c2 INT DEFAULT 7")
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while engine.txn.prepare_commit_ts() == before {
+                tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("ALTER must reserve a commit timestamp");
+        task.abort();
+        let _ = task.await;
+        drop(held);
+        tokio::time::timeout(std::time::Duration::from_secs(10), engine.close())
+            .await
+            .expect("close must drain the owned ALTER task")
+            .unwrap();
+        let got = rows(&engine, "SELECT id, c2 FROM t").await;
+        assert_eq!(got, vec![vec!["1".to_string(), "7".to_string()]]);
+        drop(engine);
+        let reopened = Engine::open_async(directory.path(), Default::default())
+            .await
+            .unwrap();
+        let got = rows(&reopened, "SELECT id, c2 FROM t").await;
+        assert_eq!(got, vec![vec!["1".to_string(), "7".to_string()]]);
+    }
 }

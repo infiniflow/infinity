@@ -782,95 +782,101 @@ impl Engine {
         let txn = TxnManager::open(wal_dir.join("wal.log"), catalog.store().clone())
             .await?
             .with_catalog_store(catalog.store().clone());
-        let engine = Self {
-            storage: Storage {
-                catalog,
-                flush_lock: Default::default(),
-                checkpoint_lock: tokio::sync::Mutex::new(()),
-                derived_dump_locks: Default::default(),
-                dumps_in_flight: Default::default(),
-                // The subsystems are built above, so the storage is writable
-                // the moment it exists: the reference's standalone/leader
-                // startup path reaches `kWritable` in `AdminToWriter` before
-                // it serves a request, and every caller of `open` expects to
-                // write. `set_storage_mode` moves it elsewhere.
-                mode: Mutex::new(StorageMode::Writable),
-            },
-            txn,
-            context: Context {
-                block_maps: Mutex::new(BlockMapCache::new()),
-                buffer_budget: std::sync::atomic::AtomicUsize::new(8 * 1024 * 1024 * 1024),
-                block_map_hits: std::sync::atomic::AtomicU64::new(0),
-                block_map_misses: std::sync::atomic::AtomicU64::new(0),
-                config: Mutex::new(HashMap::new()),
-                unsealed_reclaim_lock: tokio::sync::Mutex::new(()),
-                #[cfg(test)]
-                dump_probe: Mutex::new(None),
-                memindex_total: std::sync::atomic::AtomicUsize::new(0),
-                memindex_capacity: std::sync::atomic::AtomicUsize::new(64 * 1024),
-                flush_dumps_mem_index: std::sync::atomic::AtomicBool::new(false),
-                unsealed_backoff_until: std::sync::atomic::AtomicU64::new(0),
-                unsealed_reclaim_requested: std::sync::atomic::AtomicBool::new(false),
-                checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
-                recall: std::sync::Mutex::new(std::collections::HashMap::new()),
-                object_store: Mutex::new(None),
-                hnsw_budget: std::sync::atomic::AtomicUsize::new(8 * 1024 * 1024 * 1024),
-                spann_stats: Mutex::new(std::collections::HashMap::new()),
-                // 8, not the reference's 6: this is the **same** number the
-                // checkpoint uses as a segment's layer cap, so the value
-                // `SHOW INDEX` prints is the one that decides a rebuild.
-                max_open_chunks_per_index: std::sync::atomic::AtomicUsize::new(8),
-                plaid_chunk_target_rows: std::sync::atomic::AtomicUsize::new(
-                    crate::blocks::index_chunk::PLAID_CHUNK_TARGET_ROWS,
-                ),
-                memory_limit: std::sync::atomic::AtomicU64::new(0),
-                memory_checked_at: std::sync::atomic::AtomicU64::new(0),
-                memory_pressure_level: std::sync::atomic::AtomicU8::new(0),
-                memory_ceiling_generation: std::sync::atomic::AtomicU64::new(0),
-                memory_reclaim_passes: std::sync::atomic::AtomicU64::new(0),
-                memory_reclaimed_bytes: std::sync::atomic::AtomicU64::new(0),
-                spann_async_build: std::sync::atomic::AtomicBool::new(false),
-                spann_page_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_PAGE_BUDGET),
-                spann_dirty_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_DIRTY_BUDGET),
-                pending_budget: std::sync::atomic::AtomicUsize::new(512 * 1024 * 1024),
-                index_builder_gates: Mutex::new(Default::default()),
-                query_count: std::sync::atomic::AtomicU64::new(0),
-                connected_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs().to_string())
-                    .unwrap_or_default(),
-                last_cleanup_ts: std::sync::atomic::AtomicU64::new(0),
-            },
-            dir,
-            snapshot_dir: options
-                .snapshot_dir
-                .clone()
-                .unwrap_or_else(|| dir_for.clone().join("snapshot")),
-            persistence,
-            index_epoch: std::sync::atomic::AtomicU64::new(0),
-            mirrored_ts: std::sync::atomic::AtomicU64::new(0),
-            result_cache: Mutex::new(HashMap::new()),
-            plan_cache: Arc::new(planner::result_cache::SharedCache::new()),
-            current_db: Mutex::new("default_db".to_string()),
-            sessions: Mutex::new(HashMap::new()),
-            tables: Arc::new(Mutex::new(HashMap::new())),
-            ddl_lock: tokio::sync::Mutex::new(()),
-            table_ddl_locks: Mutex::new(HashMap::new()),
-            bg_processor: Mutex::new(None),
-            self_weak: Mutex::new(std::sync::Weak::new()),
-            spann_builds_inflight: Mutex::new(std::collections::HashSet::new()),
-            batch_locks: Mutex::new(HashMap::new()),
-            import_gates: Mutex::new(HashMap::new()),
-            bottom_gates: Mutex::new(HashMap::new()),
-            bottom_queues: Mutex::new(BottomQueues::default()),
-            allocator: Mutex::new(None),
-            allocator_jobs: std::sync::atomic::AtomicUsize::new(0),
-            batches_since_trim: std::sync::atomic::AtomicUsize::new(0),
-            cpu_sample: Mutex::new(None),
-            queries: Mutex::new(diagnostics::QueryRegistry::default()),
-            profile_enabled: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(feature = "testing")]
-            armed_panic: std::sync::atomic::AtomicBool::new(false),
+        let engine = Engine {
+            inner: Arc::new(EngineInner {
+                storage: Storage {
+                    catalog,
+                    flush_lock: Default::default(),
+                    checkpoint_lock: tokio::sync::Mutex::new(()),
+                    derived_dump_locks: Default::default(),
+                    dumps_in_flight: Default::default(),
+                    // The subsystems are built above, so the storage is writable
+                    // the moment it exists: the reference's standalone/leader
+                    // startup path reaches `kWritable` in `AdminToWriter` before
+                    // it serves a request, and every caller of `open` expects to
+                    // write. `set_storage_mode` moves it elsewhere.
+                    mode: Mutex::new(StorageMode::Writable),
+                },
+                txn,
+                context: Context {
+                    block_maps: Mutex::new(BlockMapCache::new()),
+                    buffer_budget: std::sync::atomic::AtomicUsize::new(8 * 1024 * 1024 * 1024),
+                    block_map_hits: std::sync::atomic::AtomicU64::new(0),
+                    block_map_misses: std::sync::atomic::AtomicU64::new(0),
+                    config: Mutex::new(HashMap::new()),
+                    unsealed_reclaim_lock: tokio::sync::Mutex::new(()),
+                    #[cfg(test)]
+                    dump_probe: Mutex::new(None),
+                    memindex_total: std::sync::atomic::AtomicUsize::new(0),
+                    memindex_capacity: std::sync::atomic::AtomicUsize::new(64 * 1024),
+                    flush_dumps_mem_index: std::sync::atomic::AtomicBool::new(false),
+                    unsealed_backoff_until: std::sync::atomic::AtomicU64::new(0),
+                    unsealed_reclaim_requested: std::sync::atomic::AtomicBool::new(false),
+                    checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
+                    recall: std::sync::Mutex::new(std::collections::HashMap::new()),
+                    object_store: Mutex::new(None),
+                    hnsw_budget: std::sync::atomic::AtomicUsize::new(8 * 1024 * 1024 * 1024),
+                    spann_stats: Mutex::new(std::collections::HashMap::new()),
+                    // 8, not the reference's 6: this is the **same** number the
+                    // checkpoint uses as a segment's layer cap, so the value
+                    // `SHOW INDEX` prints is the one that decides a rebuild.
+                    max_open_chunks_per_index: std::sync::atomic::AtomicUsize::new(8),
+                    plaid_chunk_target_rows: std::sync::atomic::AtomicUsize::new(
+                        crate::blocks::index_chunk::PLAID_CHUNK_TARGET_ROWS,
+                    ),
+                    memory_limit: std::sync::atomic::AtomicU64::new(0),
+                    memory_checked_at: std::sync::atomic::AtomicU64::new(0),
+                    memory_pressure_level: std::sync::atomic::AtomicU8::new(0),
+                    memory_ceiling_generation: std::sync::atomic::AtomicU64::new(0),
+                    memory_reclaim_passes: std::sync::atomic::AtomicU64::new(0),
+                    memory_reclaimed_bytes: std::sync::atomic::AtomicU64::new(0),
+                    spann_async_build: std::sync::atomic::AtomicBool::new(false),
+                    spann_page_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_PAGE_BUDGET),
+                    spann_dirty_budget: std::sync::atomic::AtomicUsize::new(
+                        Self::SPANN_DIRTY_BUDGET,
+                    ),
+                    pending_budget: std::sync::atomic::AtomicUsize::new(512 * 1024 * 1024),
+                    index_builder_gates: Mutex::new(Default::default()),
+                    query_count: std::sync::atomic::AtomicU64::new(0),
+                    connected_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs().to_string())
+                        .unwrap_or_default(),
+                    last_cleanup_ts: std::sync::atomic::AtomicU64::new(0),
+                },
+                dir,
+                snapshot_dir: options
+                    .snapshot_dir
+                    .clone()
+                    .unwrap_or_else(|| dir_for.clone().join("snapshot")),
+                persistence,
+                index_epoch: std::sync::atomic::AtomicU64::new(0),
+                mirrored_ts: std::sync::atomic::AtomicU64::new(0),
+                result_cache: Mutex::new(HashMap::new()),
+                plan_cache: Arc::new(planner::result_cache::SharedCache::new()),
+                current_db: Mutex::new("default_db".to_string()),
+                sessions: Mutex::new(HashMap::new()),
+                tables: Arc::new(Mutex::new(HashMap::new())),
+                ddl_lock: tokio::sync::Mutex::new(()),
+                table_ddl_locks: Mutex::new(HashMap::new()),
+                bg_processor: Mutex::new(None),
+                admitted_inflight: std::sync::atomic::AtomicUsize::new(0),
+                admitted_notify: tokio::sync::Notify::new(),
+                spann_builds_inflight: Mutex::new(std::collections::HashSet::new()),
+                batch_locks: Mutex::new(HashMap::new()),
+                import_gates: Mutex::new(HashMap::new()),
+                bottom_gates: Mutex::new(HashMap::new()),
+                bottom_queues: Mutex::new(BottomQueues::default()),
+                allocator: Mutex::new(None),
+                allocator_jobs: std::sync::atomic::AtomicUsize::new(0),
+                batches_since_trim: std::sync::atomic::AtomicUsize::new(0),
+                cpu_sample: Mutex::new(None),
+                queries: Mutex::new(diagnostics::QueryRegistry::default()),
+                profile_enabled: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "testing")]
+                armed_panic: std::sync::atomic::AtomicBool::new(false),
+            }),
+            self_weak: Arc::new(Mutex::new(std::sync::Weak::new())),
         };
         // The catalog records first: the reference keeps its catalog store
         // log-less and recovers every committed DDL and every segment/chunk
@@ -1614,13 +1620,17 @@ impl Engine {
     /// `Weak::upgrade` fails for an engine created without an `Arc`; callers
     /// then fall back to running the work on their own thread.
     pub fn engine_handle(&self) -> Option<Arc<Engine>> {
-        self.self_weak.lock().unwrap().upgrade()
+        let inner = self.self_weak.lock().unwrap().upgrade()?;
+        Some(Arc::new(Engine {
+            inner,
+            self_weak: Arc::clone(&self.self_weak),
+        }))
     }
 
     /// Records the engine's own handle so it can be handed to worker threads
     /// (`BottomExecutor`, `MemIndexAppender`, `TxnAllocator`).
     pub fn install_engine_handle(self: &Arc<Self>) {
-        *self.self_weak.lock().unwrap() = Arc::downgrade(self);
+        *self.self_weak.lock().unwrap() = Arc::downgrade(&self.inner);
     }
 
     /// Runs bottom halves on the shared blocking pool (`Engine::submit_bottom`).
@@ -1691,6 +1701,87 @@ impl Engine {
         true
     }
 
+    /// Runs `work` as an owned task so that dropping the caller's future
+    /// cannot abandon an admitted commit partway through its bottom work.
+    ///
+    /// Once a write passes the conflict check its timestamp, WAL entry and
+    /// catalog/row batch are committed; its row, index and DDL-file effects
+    /// must all finish before the bottom entry is published. Moving the whole
+    /// admitted sequence (commit + effects + `BottomGuard`) into this task
+    /// keeps the caller's cancellation limited to dropping the result channel.
+    /// Without an engine handle (embedded/test `Engine` values not held in an
+    /// `Arc`) the work runs inline.
+    pub(crate) async fn run_admitted<T, F>(&self, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: for<'x> FnOnce(
+                &'x Engine,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<T>> + Send + 'x>,
+            > + Send
+            + 'static,
+    {
+        let engine = self.clone_owned();
+        let session = active_session();
+        let read_ts = crate::engine::state::read_ts();
+        // Move the statement id out of the caller exactly once: batching
+        // loops that call back into this hook must not hand the same id to
+        // two spawned batches.
+        let pending = txn::take_current_pending_txn();
+        let wal_observation = txn::capture_wal_observation();
+        self.admitted_inflight
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let done_engine = engine.clone_owned();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        crate::scheduler::scheduler().spawn_task(async move {
+            struct InflightDone(Engine);
+            impl Drop for InflightDone {
+                fn drop(&mut self) {
+                    if self
+                        .0
+                        .admitted_inflight
+                        .fetch_sub(1, std::sync::atomic::Ordering::SeqCst)
+                        == 1
+                    {
+                        self.0.admitted_notify.notify_waiters();
+                    }
+                }
+            }
+            let _inflight = InflightDone(done_engine);
+            let result = with_pool_session_async(session, async move {
+                crate::engine::state::with_pool_read_ts_async(read_ts, async move {
+                    txn::with_wal_observation(wal_observation, async move {
+                        txn::with_pending_txn_value(pending, work(&engine)).await
+                    })
+                    .await
+                })
+                .await
+            })
+            .await;
+            let _ = sender.send(result);
+        });
+        receiver
+            .await
+            .unwrap_or_else(|_| Err(Error::Txn("admitted statement task dropped".into())))
+    }
+
+    /// Waits for every owned admitted statement task to finish.
+    pub(crate) async fn drain_admitted_tasks(&self) {
+        loop {
+            let notified = self.admitted_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self
+                .admitted_inflight
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                return;
+            }
+            notified.await;
+        }
+    }
+
     /// Runs one statement's post-commit work the way `NewTxnManager::
     /// CommitBottom` does: on the `BottomExecutor` worker that owns `table`,
     /// the caller waiting for it, or inline when no pool is attached.
@@ -1754,7 +1845,6 @@ impl Engine {
         });
         let (done, finished) = tokio::sync::oneshot::channel();
         let task = Arc::new(BottomWork {
-            engine,
             table_id: key.clone(),
             gates: vec![self.bottom_gate(table)],
             work: std::sync::Mutex::new(Some(job)),
@@ -3211,15 +3301,27 @@ impl Engine {
     /// before `finish_bottom` makes the commit visible: a statement that loses
     /// a conflict leaves no buffer cell and no `{id}.col` behind, which is what
     /// lets two DDLs commit without serialising their whole commit phase.
-    pub(crate) async fn ddl_commit_with_effects<T, E, Fut>(
+    pub(crate) async fn ddl_commit_with_effects<T, E, F, G>(
         &self,
         op: TxnOp,
         stage: impl FnOnce() -> Result<(T, E)>,
-        effects: impl FnOnce(E, u64) -> Fut,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
+        effects: F,
+        typed_builder: G,
     ) -> Result<T>
     where
-        Fut: std::future::Future<Output = Result<()>>,
+        T: Send + 'static,
+        E: Send + 'static,
+        F: for<'x> FnOnce(
+                &'x Engine,
+                E,
+                u64,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<()>> + Send + 'x>,
+            > + Send
+            + 'static,
+        G: for<'x> FnOnce(&'x Engine, &'x [(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
+            + Send
+            + 'static,
     {
         // Only the capture is serialised (`catalog.capture` has one overlay and
         // one slot); the commit phase is ordered by the transaction manager.
@@ -3230,34 +3332,38 @@ impl Engine {
         if batch.is_empty() || self.batch_is_noop(&batch)? {
             return Ok(out);
         }
-        let turn = self.txn.reserve_commit_ts();
-        let commit_ts = turn.ts();
-        Catalog::restamp(&mut batch, commit_ts);
-        let typed = typed_builder(&batch);
-        let mut txn = self.txn.begin();
-        txn.set_op(op);
-        for (key, value) in batch {
-            match value {
-                Some(value) => txn.put(key, value),
-                None => txn.delete(key),
-            }
-        }
-        if let Some(cmd) = typed {
-            txn.set_typed_commands(vec![cmd]);
-        }
-        let committed = self.txn.commit_at_deferred(txn, commit_ts).await;
-        self.storage.catalog.invalidate_tables();
-        let ts = committed?;
-        // The commit stays invisible until its data is in place; the publish
-        // runs even when the effects fail, or the commit barrier would wait for
-        // a transaction that already owns a timestamp.
-        // The effects see the commit ts: an effect that has to say "this is
-        // safe to drop once a checkpoint has passed me" needs a finite value,
-        // and `u64::MAX` is one no checkpoint ever reaches.
-        let effect_result = effects(plan, commit_ts).await;
-        self.txn.finish_bottom(ts);
-        effect_result?;
-        Ok(out)
+        // The commit, its durability wait and the data-file effects are one
+        // owned task: cancelling the statement future must not publish a
+        // timestamp whose ADD COLUMN files never reached the blocks.
+        self.run_admitted(move |engine| {
+            Box::pin(async move {
+                let turn = engine.txn.reserve_commit_ts();
+                let commit_ts = turn.ts();
+                Catalog::restamp(&mut batch, commit_ts);
+                let typed = typed_builder(engine, &batch);
+                let mut txn = engine.txn.begin();
+                txn.set_op(op);
+                for (key, value) in batch {
+                    match value {
+                        Some(value) => txn.put(key, value),
+                        None => txn.delete(key),
+                    }
+                }
+                if let Some(cmd) = typed {
+                    txn.set_typed_commands(vec![cmd]);
+                }
+                let committed = engine.txn.commit_at_deferred(txn, commit_ts).await;
+                engine.storage.catalog.invalidate_tables();
+                let ts = committed?;
+                // The commit stays invisible until its data is in place; the
+                // publish runs only after the effects future completes (or
+                // fails), never merely because the statement future was dropped.
+                let _visible = crate::engine::state::BottomGuard::new(&engine.txn, ts);
+                effects(engine, plan, commit_ts).await?;
+                Ok(out)
+            })
+        })
+        .await
     }
 
     /// Registers a statement with the query registry and returns the guard that
@@ -13839,7 +13945,7 @@ impl Engine {
     /// attached, exceeding the memindex quota queues a real
     /// [`DumpMemIndexTask`] instead of dumping synchronously.
     pub fn attach_bg_task_processor(self: &Arc<Self>, processor: Arc<BGTaskProcessor>) {
-        *self.self_weak.lock().unwrap() = Arc::downgrade(self);
+        *self.self_weak.lock().unwrap() = Arc::downgrade(&self.inner);
         *self.bg_processor.lock().unwrap() = Some(processor);
     }
 
@@ -13865,6 +13971,7 @@ impl Engine {
     /// Idempotent: a second call finds the processor already stopped and only
     /// re-runs the checkpoint.
     pub async fn close(&self) -> Result<()> {
+        self.drain_admitted_tasks().await;
         let processor = self.bg_processor.lock().unwrap().clone();
         if let Some(processor) = processor {
             processor.stop().await;
@@ -13967,15 +14074,11 @@ impl Engine {
         queued
     }
 
-    pub(crate) fn submit_task(
-        &self,
-        make: impl FnOnce(std::sync::Weak<Engine>) -> Box<dyn BgTask>,
-    ) -> bool {
+    pub(crate) fn submit_task(&self, make: impl FnOnce(EngineRef) -> Box<dyn BgTask>) -> bool {
         let Some(processor) = self.bg_processor.lock().unwrap().clone() else {
             return false;
         };
-        let engine = self.self_weak.lock().unwrap().clone();
-        processor.submit(make(engine))
+        processor.submit(make(self.weak_ref()))
     }
 
     /// Whether a transaction committed since the last cleanup.
@@ -14043,7 +14146,7 @@ impl Engine {
         // `.await` or a pure enqueue, so between ticks it costs a future
         // instead of a parked OS thread. It runs on the engine's own runtime,
         // which is the same one the statements and the fan-outs use.
-        let engine = Arc::downgrade(self);
+        let engine = self.weak_ref();
         crate::scheduler::scheduler().spawn_task(async move {
             trigger_loop(
                 engine,

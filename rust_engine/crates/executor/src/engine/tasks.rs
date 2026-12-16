@@ -22,7 +22,7 @@ use super::*;
 /// rather than propagated: the reference calls `UnrecoverableError`, and the
 /// port has no process-wide abort for a background task.
 pub struct CleanupTask {
-    pub(crate) engine: std::sync::Weak<Engine>,
+    pub(crate) engine: EngineRef,
 }
 
 /// Background `NotifyOptimizeTask` (`src/storage/bg_task/bg_task.cppm:136-143`),
@@ -30,7 +30,7 @@ pub struct CleanupTask {
 /// `txn->OptimizeAllIndexes()` (`optimization_process_impl.cpp:91-145`), which
 /// [`Engine::optimize_indexes`] mirrors for the index mirrors it ports.
 pub struct OptimizeTask {
-    pub(crate) engine: std::sync::Weak<Engine>,
+    pub(crate) engine: EngineRef,
 }
 
 /// A spann segment the checkpoint declined to rebuild on its own thread.
@@ -43,7 +43,7 @@ pub struct OptimizeTask {
 /// stall. `publish_index_chunks_forced` is the rebuild, and it runs on the
 /// blocking pool so a query keeps its runtime worker.
 pub struct SpannRebuildTask {
-    pub(crate) engine: std::sync::Weak<Engine>,
+    pub(crate) engine: EngineRef,
     pub(crate) table: String,
     pub(crate) table_id: u64,
     pub(crate) index: String,
@@ -66,7 +66,7 @@ pub struct SpannRebuildTask {
 /// stops as soon as the last `Arc<Engine>` goes away instead of keeping the
 /// engine alive through a strong handle.
 pub(crate) async fn trigger_loop(
-    engine: std::sync::Weak<Engine>,
+    engine: EngineRef,
     checkpoint_interval: std::time::Duration,
     cleanup_interval: std::time::Duration,
     compact_interval: std::time::Duration,
@@ -156,7 +156,7 @@ fn chain_interval(engine: &Engine, key: &str, default: std::time::Duration) -> s
 /// its own: the WAL timer (`wal_chain`) and the dump (`dump_chain`) both take
 /// locks a checkpoint holds, and minutes of block-mirror rewrite must not push
 /// either past its deadline.
-async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std::time::Duration) {
+async fn storage_chain(engine: EngineRef, checkpoint_interval: std::time::Duration) {
     let mut last = std::time::Instant::now();
     loop {
         let Some(engine) = engine.upgrade() else {
@@ -189,7 +189,7 @@ async fn storage_chain(engine: std::sync::Weak<Engine>, checkpoint_interval: std
 /// the checkpoint's chain (the previous shape) left every commit of a
 /// two-minute checkpoint unsynced for two minutes - exactly the window a crash
 /// eats, and the case `a_wal_flush_is_not_blocked_by_a_checkpoint` pins.
-async fn wal_chain(engine: std::sync::Weak<Engine>) {
+async fn wal_chain(engine: EngineRef) {
     loop {
         let Some(engine) = engine.upgrade() else {
             return;
@@ -219,7 +219,7 @@ async fn wal_chain(engine: std::sync::Weak<Engine>) {
 /// dump at all: the reference's `PhysicalFlush` only checkpoints, which is why
 /// `[storage] flush_dumps_mem_index` remains the sole switch for it and the
 /// cross-engine byte tables keep matching.
-async fn dump_chain(engine: std::sync::Weak<Engine>) {
+async fn dump_chain(engine: EngineRef) {
     let mut seen = 0u64;
     loop {
         let Some(engine) = engine.upgrade() else {
@@ -251,7 +251,7 @@ async fn dump_chain(engine: std::sync::Weak<Engine>) {
 /// chain's. A drain takes `flush_lock` for reading and writes blocks, so it
 /// stays here rather than on the storage chain: a long drain delays neither the
 /// WAL flush nor the ceiling check.
-async fn memory_chain(engine: std::sync::Weak<Engine>) {
+async fn memory_chain(engine: EngineRef) {
     loop {
         let Some(engine) = engine.upgrade() else {
             return;
@@ -270,7 +270,7 @@ async fn memory_chain(engine: std::sync::Weak<Engine>) {
 /// `Pressure::Ok`, which is the check this chain shares with the memory one
 /// through `memory_pressure`'s cached verdict. Cleanup is a pure enqueue.
 async fn index_chain(
-    engine: std::sync::Weak<Engine>,
+    engine: EngineRef,
     cleanup_interval: std::time::Duration,
     compact_interval: std::time::Duration,
     optimize_interval: std::time::Duration,
@@ -304,7 +304,7 @@ async fn index_chain(
             engine.submit_cleanup();
         }
         if engine.has_spann_fixups() {
-            let engine = engine.clone();
+            let engine = engine.clone_owned();
             // The background chain has no statement and therefore no session or
             // read timestamp to carry: it runs on the engine's runtime but
             // outside any statement's scope, so the raw pool job is the whole
@@ -366,8 +366,7 @@ mod tests {
         // A checkpoint in progress: it holds `checkpoint_lock` for its whole
         // run, so anything sharing its chain would not run until it finished.
         let held = e.storage.checkpoint_lock.lock().await;
-        let timer =
-            crate::scheduler::scheduler().spawn_task(wal_chain(std::sync::Arc::downgrade(&e)));
+        let timer = crate::scheduler::scheduler().spawn_task(wal_chain(e.weak_ref()));
         // Two ticks is the timer's cadence plus slack; the point is that it runs
         // at all while the checkpoint is still holding its lock.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);

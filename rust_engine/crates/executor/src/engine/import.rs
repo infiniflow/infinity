@@ -51,7 +51,11 @@ impl Engine {
     async fn stage_import(&self, table: &str, txn_id: u64) -> ImportStaging<'_> {
         let key = self.table_key(table);
         let row_counter = {
-            let _serial = self.storage.flush_lock.read().await;
+            // Exclusive: a dump holds the read side of `flush_lock` across its
+            // decisive marker check, seal and publish, so only a writer-side
+            // acquisition excludes it. A shared read here let the marker be
+            // raised after the dump's check while its read guard was held.
+            let _serial = self.storage.flush_lock.write().await;
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(key.clone()).or_default();
             entry.staging_imports += 1;

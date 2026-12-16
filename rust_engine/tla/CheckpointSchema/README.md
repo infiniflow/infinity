@@ -1,0 +1,67 @@
+# CheckpointSchema
+
+Protocol model of checkpoint against concurrent append, ADD/DROP COLUMN and
+buffer clearing, including the schema-at-bound rule and file/catalog
+publication order.
+
+## Code mapping
+
+| Model concept / action | Rust code |
+|---|---|
+| `SampleBound` (global `bound_ts` before per-table gate) then `AcquireGate` (no `DdlReady` gate, so a staged DDL can overlap the gate) | `admin.rs` `flush_storage`, `flush_table` |
+| `SchemaAt(bound)` stored as `encode_cols` | `blocks/engine.rs` `write_blocks_mode` (`schema_at(bound)`) |
+| `BeginAdd` / `PatchBufferAdd` / `AddColumnFiles` / `PublishAdd` | `query.rs` and `statements.rs` staged DDL: catalog/buffer patch, gated ADD-column files, publish before `finish_bottom` |
+| `BeginDrop` / `PatchBufferDrop` / `PublishDrop` | `drop_column` catalog/retire and `patch_buffered_drop_column` |
+| `Sweep` before `WriteBlock` (rows derived from buffered inputs at bound that hold all encoded cells; completeness checked independently), version/catalog publish | `blocks/engine.rs` block-dir sweep, `write_block_synced`, `publish_segments` |
+| `ClearBuffer` retains non-`written_ids` rows, forgets retired cells at/below bound | `blocks/engine.rs` `retain_buffered`, `forget_retired_before` |
+| `MirrorComplete`/completeness checks, `SkipUnpackable` | `flush_table` packable flag, `query.rs` snapshots merging buffered rows |
+
+## Invariants
+
+`TypeOK`, `MirrorComplete`, `EncodeMatchesBoundSchema`, `WrittenColsUseEncode`,
+`WrittenRowsFromInputs`, `WrittenCellsAvailable`,
+`CatalogReferencesWrittenFiles`, `CrashSafeCatalogFiles`,
+`SweepBeforeRewrite`, `NoBufferCellForAbsentRow`, `BufferExactAfterDone`,
+`UnpackableKeepsBufferAndFloor`, `MirroredFloorOnlyAfterCheckpoint`,
+`RetiredCellsKept`, `DdlEffectsBeforePublish`.
+
+## Assumptions and omissions
+
+- One table, two rows, two columns, one checkpoint, one ADD and one DROP
+  interaction; column ids are 1/2; files are represented by column id sets.
+- `bound_ts` is sampled before the table gate; catalog/buffer-side DDL and the
+  gated ADD-column file step are separate actions, and a checkpoint can sample
+  or acquire the gate while a staged DDL is between its buffer patch and gated
+  files. `DdlReady` only serializes append/DDL with the staged DDL actions
+  (conflict matrix is S4). `witness_bound_before_gate` latches whether
+  `schema_at(bound)` differed from the live schema at gate acquisition;
+  `witness_ddl_during_gate` latches the overlapping staged-DDL window.
+- `mirrored_floor` advances per the actual `flush_table` packable return; a
+  separate `MirrorComplete` assertion checks completeness independently.
+- Retained retired files outside the modeled block are allowed; the invariant
+  only forbids catalog references to missing files or exposing a dead file as
+  live.
+- `ALTER_CHECKPOINT_RACE.md`'s three-read column misread is represented by the
+  schema-at-bound + encode/keep consistency; actual commit replay/block write
+  helpers are abstracted. Compaction and indexes belong to other specs.
+
+## Configurations and witness results
+
+| Config | Purpose | Result |
+|---|---|---|
+| `CheckpointSchema.cfg` | base invariants | exit 0, 3,893 distinct states, complete |
+| `CheckpointSchemaWitness.cfg` | bound sampled before the table gate while the live schema changes | expected exit 12, `NotReachedBoundBeforeGate` violated |
+| `CheckpointSchemaDdlWitness.cfg` | catalog/buffer DDL done while gated ADD-column files are still pending | expected exit 12, `NotReachedDdlSplitPending` violated |
+| `CheckpointSchemaGateDdlWitness.cfg` | checkpoint gate held while staged DDL is patched but its gated files are pending | expected exit 12, `NotReachedDdlSplitDuringGate` violated |
+
+## Mutation record
+
+| Mutant | Injected change | Violated invariant |
+|---|---|---|
+| `clear_all` | `ClearBuffer` sets `keep_rows = {}` (drops concurrent/unwritten rows) | `BufferExactAfterDone` |
+| `encode_live` | `AcquireGate` uses `LiveSchema` instead of `SchemaAt(bound)` | `EncodeMatchesBoundSchema` |
+| `write_live_schema` | `WriteBlock` records `version_cols = LiveSchema` instead of `encode_cols` | `CatalogReferencesWrittenFiles` |
+| `unpackable_floor` | `SkipUnpackable` advances `mirrored_floor` | `UnpackableKeepsBufferAndFloor` |
+| `retired_cells_clear` | `ClearBuffer` forgets all retired cells, ignoring `retired_at <= bound` | `RetiredCellsKept` |
+
+All five mutants exited 12 with the named invariant violated in local TLC runs.
