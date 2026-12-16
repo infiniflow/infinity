@@ -1072,15 +1072,25 @@ impl Engine {
         // and the frame would hide the WAL entries that recreate them.
         // Through the transaction manager, not the store alone: the flush also
         // records how far the SST goes (`synced`), which is what a WAL-only
-        // checkpoint frame is allowed to claim.
-        engine.txn.flush().await?;
-        engine.txn.append_checkpoint_flushed().await?;
-        // The frame is appended unsynced (the commit path syncs in batches, as
-        // NewFlush does); the startup checkpoint is its own batch, so sync it
-        // here. Without this a directory whose only frame is this one would
-        // reopen at an older position - or not at all once that segment is
-        // pruned - after a power loss.
-        engine.txn.sync_wal().await?;
+        // checkpoint frame is allowed to claim. The whole startup checkpoint
+        // runs in one owned task so cancelling the open future cannot drop the
+        // standalone frame's finalization while its detached WAL append runs.
+        engine
+            .run_admitted(|engine| {
+                Box::pin(async move {
+                    engine.txn.flush().await?;
+                    engine.txn.append_checkpoint_flushed().await?;
+                    // The frame is appended unsynced (the commit path syncs in
+                    // batches, as NewFlush does); the startup checkpoint is its
+                    // own batch, so sync it here. Without this a directory whose
+                    // only frame is this one would reopen at an older position -
+                    // or not at all once that segment is pruned - after a power
+                    // loss.
+                    engine.txn.sync_wal().await?;
+                    Ok(())
+                })
+            })
+            .await?;
         mark("startup_checkpoint");
         if !engine.storage.catalog.has_database_record("default_db")? {
             engine
@@ -3393,6 +3403,7 @@ impl Engine {
     /// lets two DDLs commit without serialising their whole commit phase.
     pub(crate) async fn ddl_commit_with_effects<T, E, F, G>(
         &self,
+        table_lock: Option<&str>,
         op: TxnOp,
         stage: impl FnOnce() -> Result<(T, E)>,
         effects: F,
@@ -3413,6 +3424,13 @@ impl Engine {
             + Send
             + 'static,
     {
+        // Same-table DDLs (`CREATE TABLE`/`DROP TABLE`/`CREATE INDEX`/`DROP
+        // INDEX`) hold the per-table lock across the commit and its effects;
+        // the lock order stays per-table -> global `ddl_lock`.
+        let table_guard = match table_lock {
+            Some(table) => Some(self.table_ddl_lock(table).await),
+            None => None,
+        };
         // Only the capture is serialised (`catalog.capture` has one overlay and
         // one slot); the commit phase is ordered by the transaction manager.
         let ((out, plan), mut batch) = {
@@ -3427,6 +3445,7 @@ impl Engine {
         // timestamp whose ADD COLUMN files never reached the blocks.
         self.run_admitted(move |engine| {
             Box::pin(async move {
+                let _table_guard = table_guard;
                 let turn = engine.txn.reserve_commit_ts();
                 let commit_ts = turn.ts();
                 Catalog::restamp(&mut batch, commit_ts);

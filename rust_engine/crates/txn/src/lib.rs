@@ -1217,11 +1217,19 @@ impl TxnManager {
     /// sync waiters and attaches it to the candidate (if any) so a later
     /// transaction can tell whether this write was appended before its begin.
     fn note_appended(&self, commit_ts: TxnTimeStamp, append_seq: u64) {
-        self.last_appended_seq
-            .fetch_max(append_seq, Ordering::SeqCst);
+        self.publish_appended_seq(append_seq);
         if let Some(candidate) = self.candidates.lock().unwrap().get_mut(&commit_ts) {
             candidate.append_seq = append_seq;
         }
+    }
+
+    /// Publishes the physical append frontier. Transactions beginning after
+    /// this see the append as ordered before their `begin_ts`, so a cleanup or
+    /// commit whose record is already in the WAL is not mistaken for a
+    /// concurrent writer while its post-append fsync is still in flight.
+    fn publish_appended_seq(&self, append_seq: u64) {
+        self.last_appended_seq
+            .fetch_max(append_seq, Ordering::SeqCst);
     }
 
     /// A committed transaction stays a candidate (older snapshots still have to
@@ -2279,6 +2287,13 @@ impl TxnManager {
             .await?;
         let finalize =
             StandaloneFinalize::new(self, TxnOp::Cleanup, commit_ts, append_seq, begin_ts);
+        // Publish the append frontier before waiting for the fsync: a
+        // transaction beginning while the cleanup sync is in flight must see
+        // this cleanup as already appended before its begin_ts, or it would
+        // retry against a cleanup that was ordered before it. The conflict
+        // candidate and bottom entry still wait for the guard so an error or
+        // cancellation finalizes them in one place.
+        self.publish_appended_seq(append_seq);
         let durability = self.sync_wal_to_seq(append_seq).await;
         finalize.finish();
         durability?;
