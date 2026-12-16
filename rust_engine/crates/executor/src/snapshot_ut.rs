@@ -17,10 +17,19 @@
 //! directory and `DROP SNAPSHOT` staging through `deleted_<name>`.
 
 use crate::Engine;
-use tempfile::tempdir;
+
+fn scratch_tempdir(prefix: &str) -> tempfile::TempDir {
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/snapshot-ut");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(root)
+        .unwrap()
+}
 
 async fn engine() -> (tempfile::TempDir, Engine) {
-    let dir = tempdir().unwrap();
+    let dir = scratch_tempdir("snapshot-");
     let e = Engine::open_async(dir.path(), Default::default())
         .await
         .unwrap();
@@ -591,8 +600,8 @@ async fn acknowledged_writes_are_visible_on_the_restored_table() {
 /// post-snapshot rows come back.
 #[tokio::test]
 async fn a_restore_does_not_bring_back_rows_written_after_the_snapshot() {
-    let dir = tempdir().unwrap();
-    let snaps = tempdir().unwrap();
+    let dir = scratch_tempdir("snapshot-restore-");
+    let snaps = scratch_tempdir("snapshot-restore-snaps-");
     let opts = || crate::engine::EngineOptions {
         snapshot_dir: Some(snaps.path().to_path_buf()),
         ..Default::default()
@@ -722,7 +731,7 @@ async fn applied_but_uncertain_snapshot_commit_keeps_its_directory() {
 #[allow(clippy::disallowed_methods)] // the test aborts the caller task to cancel the statement
 #[tokio::test]
 async fn cancelling_a_snapshot_create_after_admission_still_finishes_its_directory() {
-    let dir = tempdir().unwrap();
+    let dir = scratch_tempdir("snapshot-cancel-");
     let e = std::sync::Arc::new(
         Engine::open_async(dir.path(), Default::default())
             .await
