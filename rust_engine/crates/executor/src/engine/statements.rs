@@ -939,10 +939,8 @@ impl Engine {
         // nowhere, so "the row count is wrong after a kill -9" could only be
         // investigated by reproducing it.
         let mut replayed_commands = 0usize;
-        let mut mirror_stamps = std::collections::HashSet::new();
-        let mut oldest_record = u64::MAX;
+        let mut stamps = import::BlockStamps::default();
         if wal_enabled {
-            let mut logged_imports = std::collections::HashSet::new();
             // The async replay: a replayed restore awaits the DDL turn and an
             // index publish awaits its chunk write, so the loop is a future.
             // The handler borrows `engine` immutably while `replay_commands`
@@ -955,28 +953,15 @@ impl Engine {
             engine
                 .txn
                 .replay_commands(0, async |cmd: &storage::WalCmd, ts| {
-                    oldest_record = oldest_record.min(ts);
-                    if matches!(
-                        cmd,
-                        storage::WalCmd::Append { .. } | storage::WalCmd::Compact { .. }
-                    ) {
-                        mirror_stamps.insert(ts);
-                    }
+                    stamps.record(cmd, ts);
                     if ts > applied {
-                        if matches!(cmd, storage::WalCmd::Import { .. }) {
-                            logged_imports.insert(ts);
-                        }
                         crate::wal_bridge::replay_async(&engine, cmd, ts).await?;
                         replayed_commands += 1;
                     }
                     Ok(())
                 })
                 .await?;
-            engine
-                .recover_import_staging(|ts| {
-                    ts <= applied || mirror_stamps.contains(&ts) || logged_imports.contains(&ts)
-                })
-                .await?;
+            engine.recover_import_staging(applied, &stamps).await?;
             // A replayed restore builds the indexes it restores, which fills the
             // table's analyzer maps from the catalog as the log stood then. A
             // `CREATE INDEX` or `DROP INDEX` replayed after it writes only the
@@ -994,9 +979,8 @@ impl Engine {
         // checkpoint raised it above another table's rows that were still only
         // in the append buffer, and the replay then skipped their tail
         // (`ix_08: 238 rows after restart, expected 325`).
-        let floors =
-            engine.replay_block_floors(|ts| ts < oldest_record || mirror_stamps.contains(&ts))?;
-        drop(mirror_stamps);
+        let floors = engine.replay_block_floors(|id, ts| stamps.mirrored(id, ts))?;
+        drop(stamps);
         mark("recover_blocks");
         // Two floors, because the two halves of a commit reach the disk in
         // sequence: the KV batch is written first, the block in `CommitBottom`

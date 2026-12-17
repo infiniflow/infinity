@@ -188,6 +188,85 @@ async fn replay_populate_index() {
 }
 
 #[tokio::test]
+async fn deferred_copy_keeps_its_original_commit_evidence() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    create_table(&e).await;
+    h::ok(&e, "CREATE TABLE healthy (n INT);").await;
+    e.flush().await.unwrap();
+    let csv = dir.path().join("rows.csv");
+    tokio::fs::write(&csv, "3,imported\n").await.unwrap();
+    let copy = format!("COPY tb1 FROM '{}' WITH (FORMAT CSV);", csv.display());
+    h::ok(&e, &copy).await;
+    let wal = dir.path().join("wal/wal.log");
+    let before = tokio::fs::metadata(&wal).await.unwrap().len();
+    h::ok(&e, &copy).await;
+    let table = "default_db.tb1";
+    let ids = e.visible_block_ids(table);
+    assert_eq!(ids.len(), 2);
+    let data = e.blocks_root();
+    let staging = e.import_staging_root(98);
+    let table_dir = staging.join(format!("db_{}/tbl_{}", ids[0].db_id, ids[0].table_id));
+    drop(e);
+    // Only the first COPY has a surviving frame. Both version reads fail
+    // during the first recovery, then succeed after an unrelated checkpoint.
+    let mut versions = Vec::new();
+    for id in ids {
+        let rel = format!("db_{}/tbl_{}/seg_{}", id.db_id, id.table_id, id.segment_id);
+        tokio::fs::create_dir_all(staging.join(&rel)).await.unwrap();
+        let path = data.join(rel).join("blk_0/version");
+        let bytes = tokio::fs::read(&path).await.unwrap();
+        tokio::fs::write(&path, b"bad").await.unwrap();
+        versions.push((path, bytes));
+    }
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(wal)
+        .await
+        .unwrap()
+        .set_len(before)
+        .await
+        .unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    h::ok(&e, "INSERT INTO healthy VALUES (1);").await;
+    h::ok(&e, "INSERT INTO tb1 VALUES (5, 'live');").await;
+    e.flush().await.unwrap();
+    e.cleanup().await.unwrap();
+    drop(e);
+    for (path, bytes) in versions {
+        tokio::fs::write(path, bytes).await.unwrap();
+    }
+    // A staging subtree can become inaccessible independently of data and WAL.
+    // Keep the committed segment readable and withhold the undecided one.
+    let saved = staging.join("inaccessible");
+    tokio::fs::rename(&table_dir, &saved).await.unwrap();
+    tokio::fs::write(&table_dir, b"blocked").await.unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(h::count(&e, "healthy").await, 1);
+    assert_eq!(h::count(&e, table).await, 2);
+    drop(e);
+    tokio::fs::remove_file(&table_dir).await.unwrap();
+    tokio::fs::rename(saved, &table_dir).await.unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert!(!tokio::fs::try_exists(table_dir.join("seg_1"))
+        .await
+        .unwrap());
+    assert_eq!(
+        h::rows(&e, "SELECT col1 FROM tb1 ORDER BY col1;").await,
+        vec![vec!["3"], vec!["5"]]
+    );
+    assert_eq!(h::count(&e, "healthy").await, 1);
+}
+
+#[tokio::test]
 async fn interrupted_copy_isolated_when_its_version_or_cleanup_fails() {
     let dir = tempdir().unwrap();
     let e = Engine::open_async(dir.path(), Default::default())
@@ -298,6 +377,8 @@ async fn a_prepared_import_needs_a_wal_record_to_become_visible() {
         1,
     ));
     drop(e);
+    assert!(!tokio::fs::try_exists(&staging).await.unwrap());
+    tokio::fs::create_dir_all(&staging).await.unwrap();
     tokio::fs::create_dir_all(&leftover).await.unwrap();
     let marker = staging.join("rollback");
     tokio::fs::write(&marker, b"rollback").await.unwrap();

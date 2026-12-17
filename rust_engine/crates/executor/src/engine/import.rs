@@ -48,46 +48,232 @@ async fn numbered_directories(root: &std::path::Path, prefix: &str) -> Result<Ve
     Ok(ids)
 }
 
+type SegmentKey = (u64, u64, u32);
+
+/// A commit stamp is evidence only for the segment that the command created.
+/// A crash before WAL append can leave the same stamp available to a later writer.
+#[derive(Default)]
+pub(super) struct BlockStamps {
+    oldest: Option<u64>,
+    mirrored: std::collections::HashSet<(SegmentKey, u64)>,
+    creations: HashMap<SegmentKey, u64>,
+}
+
+impl BlockStamps {
+    pub(super) fn record(&mut self, cmd: &storage::WalCmd, ts: u64) {
+        self.oldest = Some(self.oldest.map_or(ts, |oldest| oldest.min(ts)));
+        let mut record = |db: &str, table: &str, segment, first: bool| {
+            let (Ok(db), Ok(table)) = (db.parse(), table.parse()) else {
+                return;
+            };
+            let key = (db, table, segment);
+            if first {
+                self.creations.insert(key, ts);
+            }
+            if !matches!(cmd, storage::WalCmd::Import { .. }) {
+                self.mirrored.insert((key, ts));
+            }
+        };
+        match cmd {
+            storage::WalCmd::Import {
+                db_id,
+                table_id,
+                segment_info,
+                ..
+            } => {
+                record(db_id, table_id, segment_info.segment_id, true);
+            }
+            storage::WalCmd::Append {
+                db_id,
+                table_id,
+                row_ranges,
+                ..
+            } => {
+                for (row, _) in row_ranges {
+                    record(db_id, table_id, row.segment_id, row.segment_offset == 0);
+                }
+            }
+            storage::WalCmd::Compact {
+                db_id,
+                table_id,
+                new_segment_infos,
+                ..
+            } => {
+                for info in new_segment_infos {
+                    record(db_id, table_id, info.segment_id, true);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn mirrored(&self, id: storage::format::BlockId, ts: u64) -> bool {
+        self.oldest.is_none_or(|oldest| ts < oldest)
+            || self
+                .mirrored
+                .contains(&((id.db_id, id.table_id, id.segment_id), ts))
+    }
+}
+
+/// Freeze the evidence from the first open. Later checkpoints can cover
+/// unrelated writes and cleanup may prune the original COPY frame.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CopyEvidence {
+    checkpoint: u64,
+    creation: Option<u64>,
+}
+
+impl CopyEvidence {
+    fn covers(self, ts: u64) -> bool {
+        ts <= self.checkpoint || self.creation == Some(ts)
+    }
+
+    async fn read(path: &Path) -> Result<HashMap<SegmentKey, Self>> {
+        let contents = match tokio::fs::read_to_string(path).await {
+            Ok(contents) => contents,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(err) => return Err(Error::io(path, err)),
+        };
+        let invalid = || Error::Storage(format!("invalid COPY recovery file {}", path.display()));
+        let (header, body) = contents.split_once('\n').ok_or_else(invalid)?;
+        if header != format!("COPY1 {:08x}", storage::crc32_ieee(body.as_bytes())) {
+            return Err(invalid());
+        }
+        let mut records = HashMap::new();
+        for line in body.lines() {
+            let mut fields = line.split_ascii_whitespace();
+            let mut number = || {
+                fields
+                    .next()
+                    .and_then(|field| field.parse::<u64>().ok())
+                    .ok_or_else(invalid)
+            };
+            let key = (
+                number()?,
+                number()?,
+                u32::try_from(number()?).map_err(|_| invalid())?,
+            );
+            let checkpoint = number()?;
+            let creation = match number()? {
+                0 => None,
+                ts => Some(ts),
+            };
+            let evidence = Self {
+                checkpoint,
+                creation,
+            };
+            if fields.next().is_some() || records.insert(key, evidence).is_some() {
+                return Err(invalid());
+            }
+        }
+        Ok(records)
+    }
+
+    async fn save(path: PathBuf, records: HashMap<SegmentKey, Self>) -> Result<()> {
+        // Publish atomically before the startup checkpoint. The WAL directory
+        // is independent of the staging tree that may be inaccessible.
+        crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                let mut contents = String::new();
+                for ((db, table, id), evidence) in records {
+                    let creation = evidence.creation.unwrap_or_default();
+                    contents.push_str(&format!(
+                        "{db} {table} {id} {} {creation}\n",
+                        evidence.checkpoint
+                    ));
+                }
+                let checksum = storage::crc32_ieee(contents.as_bytes());
+                let header = format!("COPY1 {checksum:08x}\n");
+                storage::format::publish_parts(&path, &[header.as_bytes(), contents.as_bytes()])
+                    .map_err(|err| Error::io(&path, err))
+            })
+            .await
+    }
+}
+
 impl Engine {
-    /// A killed COPY leaves its staging directory behind. Only its adopted
-    /// segments without a checkpoint or a surviving WAL record need rollback.
     pub(super) async fn recover_import_staging(
         &self,
-        committed: impl Fn(u64) -> bool,
+        checkpoint: u64,
+        stamps: &BlockStamps,
     ) -> Result<()> {
+        let evidence_path = self.txn.wal_path().with_file_name("copy-recovery");
+        let previous = CopyEvidence::read(&evidence_path).await?;
+        let mut pending = HashMap::new();
         let root = self.dir.join("import");
-        let staging = numbered_directories(&root, "import").await?;
-        if staging.is_empty() {
+        let staging = numbered_directories(&root, "import").await;
+        if let Err(err) = &staging {
+            common::log_warn!("COPY staging scan failed: {err}");
+        }
+        if staging.as_ref().is_ok_and(Vec::is_empty) && previous.is_empty() {
             return Ok(());
         }
         let mut deferred: HashMap<(u64, u64), Vec<u32>> = HashMap::new();
         for meta in self.storage.catalog.list_tables()? {
             let db = self.database_id_of(&meta.name);
             let table = format!("db_{db}/tbl_{}", meta.id);
-            for txn_id in &staging {
-                let dir = self.import_staging_root(*txn_id).join(&table);
-                for segment in numbered_directories(&dir, "seg_").await? {
-                    let Ok(id) = u32::try_from(segment) else {
-                        continue;
-                    };
-                    let marker = dir.join(format!("seg_{id}/rollback"));
-                    let version = self
-                        .blocks_root()
-                        .join(storage::format::block_dir(db, meta.id, id, 0))
-                        .join(storage::format::VERSION_FILE);
-                    if let Err(err) = self
-                        .recover_import_segment(&meta.name, id, marker, &version, &committed)
-                        .await
-                    {
-                        // An unreadable version is not permission to delete. A
-                        // failed rollback must also keep its files and segment ID
-                        // isolated until a subsequent open retries the marker.
-                        common::log_warn!("deferring COPY recovery for {table}/seg_{id}: {err}");
-                        deferred.entry((db, meta.id)).or_default().push(id);
-                        self.txn.observe_staging_txn(*txn_id)?;
+            let mut candidates: HashMap<u32, Vec<PathBuf>> = HashMap::new();
+            let mut incomplete = staging.is_err();
+            for &txn_id in staging.iter().flatten() {
+                let dir = self.import_staging_root(txn_id).join(&table);
+                match numbered_directories(&dir, "seg_").await {
+                    Ok(ids) => {
+                        for id in ids.into_iter().filter_map(|id| u32::try_from(id).ok()) {
+                            candidates
+                                .entry(id)
+                                .or_default()
+                                .push(dir.join(format!("seg_{id}")));
+                        }
+                    }
+                    Err(err) => {
+                        common::log_warn!("COPY staging scan failed for {table}: {err}");
+                        incomplete = true;
                     }
                 }
             }
+            // An incomplete list cannot prove a block belongs to a COPY. Keep
+            // every verifiable segment available and defer the ambiguous ones.
+            if incomplete {
+                for segment in
+                    numbered_directories(&self.blocks_root().join(&table), "seg_").await?
+                {
+                    if let Ok(id) = u32::try_from(segment) {
+                        candidates.entry(id).or_default();
+                    }
+                }
+            }
+            for &(database, owner, id) in previous.keys() {
+                if (database, owner) == (db, meta.id) {
+                    candidates.entry(id).or_default();
+                }
+            }
+            for (id, dirs) in candidates {
+                let key = (db, meta.id, id);
+                let evidence = previous.get(&key).copied().unwrap_or(CopyEvidence {
+                    checkpoint,
+                    creation: stamps.creations.get(&key).copied(),
+                });
+                let version = self
+                    .blocks_root()
+                    .join(storage::format::block_dir(db, meta.id, id, 0))
+                    .join(storage::format::VERSION_FILE);
+                if let Err(err) = self
+                    .recover_import_segment(&meta.name, id, &dirs, &version, evidence, incomplete)
+                    .await
+                {
+                    common::log_warn!("deferring COPY recovery for {table}/seg_{id}: {err}");
+                    deferred.entry((db, meta.id)).or_default().push(id);
+                    pending.insert(key, evidence);
+                }
+            }
+        }
+        if !pending.is_empty() {
+            if let Some(&last) = staging.iter().flatten().max() {
+                self.txn.observe_staging_txn(last)?;
+            }
+        }
+        if pending != previous {
+            CopyEvidence::save(evidence_path, pending).await?;
         }
         self.deferred_imports
             .set(deferred)
@@ -107,43 +293,62 @@ impl Engine {
         &self,
         table: &str,
         id: u32,
-        marker: std::path::PathBuf,
-        version: &std::path::Path,
-        committed: &impl Fn(u64) -> bool,
+        dirs: &[PathBuf],
+        version: &Path,
+        evidence: CopyEvidence,
+        incomplete: bool,
     ) -> Result<()> {
-        if !tokio::fs::try_exists(&marker)
-            .await
-            .map_err(|e| Error::io(&marker, e))?
-        {
-            let bytes = match tokio::fs::read(version).await {
-                Ok(bytes) => bytes,
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        let scheduler = crate::scheduler::scheduler();
+        let mut rollback = false;
+        for dir in dirs {
+            let marker = dir.join("rollback");
+            rollback |= tokio::fs::try_exists(&marker)
+                .await
+                .map_err(|e| Error::io(&marker, e))?;
+        }
+        if !rollback {
+            match tokio::fs::read(version).await {
+                Ok(bytes) => {
+                    let block = storage::format::BlockVersionFile::decode(&bytes)
+                        .map_err(|err| Error::Storage(format!("{}: {err}", version.display())))?;
+                    if let Some(first) = block.created.get(0) {
+                        self.txn.observe_recovered_ts(first.create_ts);
+                        rollback = !evidence.covers(first.create_ts);
+                    }
+                }
+                Err(err) if !incomplete && err.kind() == std::io::ErrorKind::NotFound => {}
                 Err(err) => return Err(Error::io(version, err)),
-            };
-            let block = storage::format::BlockVersionFile::decode(&bytes)
-                .map_err(|err| Error::Storage(format!("{}: {err}", version.display())))?;
-            if block.created.get(0).is_none_or(|c| committed(c.create_ts)) {
-                return Ok(());
             }
         }
-        // Persist intent before any block is removed. On restart the first
-        // block's version may already be gone. Directory sync has no async API.
-        let scheduler = crate::scheduler::scheduler();
-        let intent = marker.clone();
-        scheduler
-            .spawn_blocking(move || storage::format::write_synced_direct(&intent, b"rollback"))
-            .await
-            .map_err(|e| Error::io(&marker, e))?;
-        self.remove_import_segments(table, &[id], None).await?;
-        self.invalidate_block_mirror(table);
-        tokio::fs::remove_file(&marker)
-            .await
-            .map_err(|e| Error::io(&marker, e))?;
-        let removed = marker.clone();
-        scheduler
-            .spawn_blocking(move || storage::format::sync_parent(&removed))
-            .await
-            .map_err(|e| Error::io(&marker, e))
+        if incomplete && rollback {
+            return Err(Error::Storage("incomplete COPY staging scan".into()));
+        }
+        if rollback {
+            let dir = dirs
+                .first()
+                .ok_or_else(|| Error::Storage("missing COPY staging association".into()))?;
+            let marker = dir.join("rollback");
+            let intent = marker.clone();
+            scheduler
+                .spawn_blocking(move || storage::format::write_synced_direct(&intent, b"rollback"))
+                .await
+                .map_err(|e| Error::io(&marker, e))?;
+            self.remove_import_segments(table, &[id], None).await?;
+            self.invalidate_block_mirror(table);
+        }
+        // Retire the association before the allocator can reuse the ID. A
+        // stale staging directory must never act on a successor's block zero.
+        for dir in dirs {
+            tokio::fs::remove_dir_all(dir)
+                .await
+                .map_err(|e| Error::io(dir, e))?;
+            let removed = dir.clone();
+            scheduler
+                .spawn_blocking(move || storage::format::sync_parent(&removed))
+                .await
+                .map_err(|e| Error::io(dir, e))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn import_gate(&self, table: &str) -> Arc<tokio::sync::RwLock<()>> {

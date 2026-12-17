@@ -3671,12 +3671,12 @@ impl Engine {
     /// them - a tail of B lost at every reopen that raced a checkpoint
     /// (`ix_08: 238 rows after restart, expected 325`).
     pub fn recover_block_floors(&self) -> Result<std::collections::HashMap<String, u64>> {
-        self.replay_block_floors(|_| true)
+        self.replay_block_floors(|_, _| true)
     }
 
     pub(crate) fn replay_block_floors(
         &self,
-        mirrored: impl Fn(u64) -> bool,
+        mirrored: impl Fn(BlockId, u64) -> bool,
     ) -> Result<std::collections::HashMap<String, u64>> {
         let mut floors = std::collections::HashMap::new();
         for meta in self.storage.catalog.list_tables()? {
@@ -3700,10 +3700,14 @@ impl Engine {
     /// bytes, and it is why `appends:`/`append_ts:`/`deletes:` do not have to be
     /// persisted anywhere the reference would not have them.
     pub(crate) fn restore_blocks(&self, table: &str) -> Result<u64> {
-        self.block_replay_floor(table, &|_| true)
+        self.block_replay_floor(table, &|_, _| true)
     }
 
-    fn block_replay_floor(&self, table: &str, mirrored: &impl Fn(u64) -> bool) -> Result<u64> {
+    fn block_replay_floor(
+        &self,
+        table: &str,
+        mirrored: &impl Fn(BlockId, u64) -> bool,
+    ) -> Result<u64> {
         let table = self.qualified_table(table);
         let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
             return Ok(0);
@@ -3752,7 +3756,7 @@ impl Engine {
                 appends_copy.push(0);
                 // An import proves only that its own segment is durable. Its
                 // timestamp cannot cover earlier buffered rows in other segments.
-                if mirrored(create.create_ts) {
+                if mirrored(*id, create.create_ts) {
                     newest = newest.max(create.create_ts);
                 } else {
                     self.txn.observe_recovered_ts(create.create_ts);

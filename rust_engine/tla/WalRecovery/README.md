@@ -46,7 +46,7 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
   and a full flush. `ImportHasCommitEvidence` checks recovered COPY visibility
   independently against the persisted catalog and valid WAL prefix.
   `recover_import_staging` rolls back adopted segments left by interrupted COPY.
-  `a_prepared_import_needs_a_wal_record_to_become_visible` exercises both
+  `a_prepared_import_needs_a_wal_record_to_become_visible` exercises
   a missing WAL frame, interrupted rollback after removing the first block,
   and a surviving frame with residual staging directories. The model treats
   rollback as one step. Rust persists the rollback marker before deleting any
@@ -55,6 +55,16 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
   engine keeps the segment out of reads and allocation and retries on reopen.
   The Rust regression `interrupted_copy_isolated_when_its_version_or_cleanup_fails`
   covers these filesystem faults outside the model's readable-block assumption.
+- The model identifies an import by transaction. Rust matches a segment creation
+  by database, table, segment and timestamp. Before the startup checkpoint,
+  `wal/copy-recovery` records the first checkpoint and matching WAL creation
+  stamp for each deferred segment. The file uses an atomic replacement and a
+  checksum. Each retry uses that original evidence, so an unrelated checkpoint
+  cannot make an unlogged import visible. Recovery retires staging directories
+  before releasing the segment ID. `deferred_copy_keeps_its_original_commit_evidence`
+  tests a logged COPY and an unlogged COPY across damaged versions, a checkpoint,
+  cleanup, a failed staging scan and another reopen. TLC abstracts filesystem
+  retries into the visibility decision in `ImportHasCommitEvidence`.
 - The other configurations use three fixed transactions. Tx1 appends table 1, tx2 appends table 2, tx3
   deletes in table 1 (so delete stamps can exceed an append-only floor).
 - Two tables; at most two crash/reopen cycles; `Mode` is 0=`OnlyWrite`,
