@@ -3435,7 +3435,7 @@ impl Engine {
             .await
     }
 
-    async fn remove_import_segments(
+    pub(super) async fn remove_import_segments(
         &self,
         table: &str,
         segments: &[u32],

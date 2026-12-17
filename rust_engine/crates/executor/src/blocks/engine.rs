@@ -3801,11 +3801,10 @@ impl Engine {
         let mut order: Vec<String> = Vec::new();
         let mut rows: std::collections::HashMap<String, Vec<(usize, Vec<Value>)>> =
             Default::default();
-        // The block files do not change while this replay runs (it only fills
-        // the append buffer), so the ids they already hold are computed once
-        // per table. Re-reading them per frame made a directory with a few
-        // hundred import frames quadratic: the 100k-row insert suite never got
-        // past its restart.
+        // Keep physical row order for the journal. COPY can put a later
+        // segment on disk while earlier INSERTs still live only in the WAL.
+        let mut recovered_batches: std::collections::HashMap<String, Vec<(usize, u64, u64)>> =
+            Default::default();
         let mut on_disk_by_table: std::collections::HashMap<
             String,
             std::collections::HashSet<usize>,
@@ -3981,9 +3980,14 @@ impl Engine {
                     }
                 }
             }
-            // One `create` per append transaction, stamped with its commit ts.
-            let record = self.note_append(&table, attributed.len(), false, None);
-            self.settle_append_at(&table, record, append.commit_ts);
+            let Some((first, _)) = attributed.first() else {
+                continue;
+            };
+            recovered_batches.entry(table.clone()).or_default().push((
+                *first,
+                attributed.len() as u64,
+                append.commit_ts,
+            ));
             // Straight into the columnar buffer, with the attribution the frame
             // gave: the live schema only supplies the defaults a row's own
             // schema could not.
@@ -4012,6 +4016,9 @@ impl Engine {
             if !rows.contains_key(&table) {
                 order.push(table.clone());
             }
+        }
+        for (table, batches) in recovered_batches {
+            self.load_journals(&table, batches);
         }
         for delete in &deletes {
             let table = self.qualified_table(&delete.table);
@@ -5076,6 +5083,7 @@ impl Engine {
     pub(crate) fn journals_from_blocks(
         &self,
         table: &str,
+        mut replayed: Vec<(usize, u64, u64)>,
     ) -> (
         Vec<u64>,
         Vec<u64>,
@@ -5090,6 +5098,7 @@ impl Engine {
             return Default::default();
         };
         let root = self.blocks_root();
+        let merging = !replayed.is_empty();
         let mut appends = Vec::new();
         let mut append_ts = Vec::new();
         let mut append_copy = Vec::new();
@@ -5119,10 +5128,17 @@ impl Engine {
                 let cumulative = create.cumulative_row_count.max(0) as u64;
                 let added = cumulative.saturating_sub(seen);
                 seen = cumulative;
-                total += added;
-                appends.push(total);
-                append_ts.push(create.create_ts);
-                append_copy.push(0);
+                if merging {
+                    let start = ((id.segment_id as usize) << 32)
+                        + id.block_id as usize * DEFAULT_BLOCK_CAPACITY
+                        + (cumulative - added) as usize;
+                    replayed.push((start, added, create.create_ts));
+                } else {
+                    total += added;
+                    appends.push(total);
+                    append_ts.push(create.create_ts);
+                    append_copy.push(0);
+                }
                 segment_first_ts
                     .entry(id.segment_id)
                     .or_insert(create.create_ts);
@@ -5136,6 +5152,13 @@ impl Engine {
                     delete_ts.push(ts);
                 }
             }
+        }
+        replayed.sort_unstable_by_key(|&(first, _, _)| first);
+        for (_, added, ts) in replayed {
+            total += added;
+            appends.push(total);
+            append_ts.push(ts);
+            append_copy.push(0);
         }
         let mut imports = Vec::new();
         for (segment, rows) in &segment_rows {

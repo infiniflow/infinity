@@ -188,6 +188,50 @@ async fn replay_populate_index() {
 }
 
 #[tokio::test]
+async fn a_prepared_import_needs_a_wal_record_to_become_visible() {
+    let dir = tempdir().unwrap();
+    let csv = dir.path().join("rows.csv");
+    tokio::fs::write(&csv, "3,imported\n").await.unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    create_table(&e).await;
+    e.flush().await.unwrap();
+    let wal = dir.path().join("wal/wal.log");
+    let before = tokio::fs::metadata(&wal).await.unwrap().len();
+    let copy = format!("COPY tb1 FROM '{}' WITH (FORMAT CSV);", csv.display());
+    h::ok(&e, &copy).await;
+    let id = e.visible_block_ids("default_db.tb1")[0];
+    // Simulate a crash after adoption. The staging segment directory remains
+    // empty and the version file is in data, but the frame never reached disk.
+    let staging = e.import_staging_root(99).join(format!(
+        "db_{}/tbl_{}/seg_{}",
+        id.db_id, id.table_id, id.segment_id
+    ));
+    drop(e);
+    tokio::fs::create_dir_all(&staging).await.unwrap();
+    tokio::fs::OpenOptions::new()
+        .write(true)
+        .open(&wal)
+        .await
+        .unwrap()
+        .set_len(before)
+        .await
+        .unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(h::count(&e, "tb1").await, 0);
+    h::ok(&e, &copy).await;
+    drop(e);
+    tokio::fs::create_dir_all(staging).await.unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(h::count(&e, "tb1").await, 1);
+}
+
+#[tokio::test]
 async fn replay_insert_before_a_later_copy_survives_two_reopens() {
     let dir = tempdir().unwrap();
     let csv = dir.path().join("rows.csv");
@@ -204,6 +248,7 @@ async fn replay_insert_before_a_later_copy_survives_two_reopens() {
     e.flush().await.unwrap();
     h::ok(&e, "DELETE FROM tb1 WHERE col1 = 0;").await;
     h::ok(&e, "INSERT INTO tb1 VALUES (2, 'buffered');").await;
+    let inserted_at = e.current_ts();
     h::ok(
         &e,
         &format!("COPY tb1 FROM '{}' WITH (FORMAT CSV);", csv.display()),
@@ -221,6 +266,14 @@ async fn replay_insert_before_a_later_copy_survives_two_reopens() {
         );
         if attempt == 1 {
             reopened.flush().await.unwrap();
+        }
+        if attempt > 0 {
+            let stamps = h::rows(
+                &reopened,
+                "SELECT CREATE_TIMESTAMP() FROM tb1 WHERE col1 = 2;",
+            )
+            .await;
+            assert_eq!(stamps, vec![vec![inserted_at.to_string()]]);
         }
     }
 }

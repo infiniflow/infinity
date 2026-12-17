@@ -23,7 +23,7 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 
 `TypeOK`, `RecoveredCatalogExact`, `RecoveredRowsExact`,
 `ReopenResetsMirrored`, `FrameFromSynced`, `SyncedDataFlushed`,
-`BlockFloorCoversEvents`, `ReplayFloorIsPrefix` (import configuration), `FrameDoesNotSkipRows`, `AckedSurvivesProcess`,
+`BlockFloorCoversEvents`, `ReplayFloorIsPrefix` and `ImportHasCommitEvidence` (import configuration), `FrameDoesNotSkipRows`, `AckedSurvivesProcess`,
 `FaultHistoryRecovered`, `ProtectedRecordsKept`, `FrameRecordKept`,
 `RecoveredDoesNotLoseData`, `MidCorruptStops`.
 
@@ -42,7 +42,12 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
   checks the retained WAL for ordinary append and compaction stamps in
   `replay_block_floors`. The model abstracts individual files and staging
   directories. The Rust test `replay_insert_before_a_later_copy_survives_two_reopens`
-  checks inserts and deletes across startup checkpoints and a full flush.
+  checks inserts, deletes and creation timestamps across startup checkpoints
+  and a full flush. `ImportHasCommitEvidence` checks recovered COPY visibility
+  independently against the persisted catalog and valid WAL prefix.
+  `recover_import_staging` rolls back adopted segments left by interrupted COPY.
+  `a_prepared_import_needs_a_wal_record_to_become_visible` exercises both
+  a missing WAL frame and a surviving frame with residual staging directories.
 - The other configurations use three fixed transactions. Tx1 appends table 1, tx2 appends table 2, tx3
   deletes in table 1 (so delete stamps can exceed an append-only floor).
 - Two tables; at most two crash/reopen cycles; `Mode` is 0=`OnlyWrite`,
@@ -87,6 +92,7 @@ The all-packable config reaches a nonzero `mirrored_ts` before reopening (the
 |---|---|---|
 | `frame_only_cleanup` | `Cleanup` prunes by `min(frame, synced)`, ignoring `mirrored_ts` | `RecoveredRowsExact` |
 | `frame_only_cleanup_after_reopen` | same cleanup mutation run with `WalRecoveryAfterReopen.cfg` (two-crash history) | `RecoveredDoesNotLoseData` |
+| `unlogged_import_visible` | include all of `block_events[t]` unconditionally in `RecoveredRowsRule` and run `WalRecoveryImport.cfg` | `ImportHasCommitEvidence` |
 | `import_advances_floor` | in `PrepareImport` replace the unchanged floor with `block_floor' = [block_floor EXCEPT ![TxTable(tx)] = next_ts + 2]` and run `WalRecoveryImport.cfg` | `ReplayFloorIsPrefix` |
 | `global_floor` | `RecoveredRowsRule` uses max of both table floors (run with `WalRecoveryNonPackable.cfg`) | `FaultHistoryRecovered` |
 | `skip_bad_record` | `ValidLen = Len(wal)` (reads past mid-log corruption) | `MidCorruptStops` |

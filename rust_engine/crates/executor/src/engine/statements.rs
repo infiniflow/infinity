@@ -941,6 +941,7 @@ impl Engine {
         let mut mirror_stamps = std::collections::HashSet::new();
         let mut oldest_record = u64::MAX;
         if wal_enabled {
+            let mut logged_imports = std::collections::HashSet::new();
             // The async replay: a replayed restore awaits the DDL turn and an
             // index publish awaits its chunk write, so the loop is a future.
             // The handler borrows `engine` immutably while `replay_commands`
@@ -961,10 +962,18 @@ impl Engine {
                         mirror_stamps.insert(ts);
                     }
                     if ts > applied {
+                        if matches!(cmd, storage::WalCmd::Import { .. }) {
+                            logged_imports.insert(ts);
+                        }
                         crate::wal_bridge::replay_async(&engine, cmd, ts).await?;
                         replayed_commands += 1;
                     }
                     Ok(())
+                })
+                .await?;
+            engine
+                .recover_import_staging(|ts| {
+                    ts <= applied || mirror_stamps.contains(&ts) || logged_imports.contains(&ts)
                 })
                 .await?;
             // A replayed restore builds the indexes it restores, which fills the
@@ -2301,8 +2310,13 @@ impl Engine {
                 delete_ts,
             };
         }
+        self.load_journals(table, Vec::new())
+    }
+
+    pub(crate) fn load_journals(&self, table: &str, replayed: Vec<(usize, u64, u64)>) -> Journals {
+        let tkey = self.table_key(table);
         let (appends, append_ts, append_copy, deletes, delete_ts, imports) =
-            self.journals_from_blocks(&tkey);
+            self.journals_from_blocks(&tkey, replayed);
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
         entry.append_totals = Some(appends);

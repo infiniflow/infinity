@@ -94,7 +94,8 @@ RecoveredCatalogRule ==
         (\E i \in 1..ValidLen : wal[i] = tx) /\ tx_ts[tx] > frame}
 
 RecoveredRowsRule(t) ==
-    block_events[t] \cup
+    \* An adopted COPY block needs a surviving catalog entry or WAL frame.
+    (block_events[t] \ ( {ImportTx} \ RecoveredCatalogRule )) \cup
     {tx \in Txs :
         TxTable(tx) = t /\
         (\E i \in 1..ValidLen : wal[i] = tx) /\
@@ -480,6 +481,10 @@ BlockFloorCoversEvents ==
 ReplayFloorIsPrefix ==
     \A t \in Tables : \A tx \in committed :
         (TxTable(tx) = t /\ tx_ts[tx] <= block_floor[t]) => tx \in block_events[t]
+
+ImportHasCommitEvidence ==
+    (phase = "running" /\ has_reopened /\ ImportTx \in recovered_rows[1]) =>
+        (ImportTx \in catalog_persisted \/ ImportTx \in TxsIn(wal, ValidLen))
 
 \* A frame covering a row must not let row replay skip it when the table's
 \* block floor is still behind.

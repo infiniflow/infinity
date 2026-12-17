@@ -18,7 +18,89 @@
 
 use super::*;
 
+/// Enumerate canonical import or segment directories left by interrupted COPY.
+async fn numbered_directories(root: &std::path::Path, prefix: &str) -> Result<Vec<u64>> {
+    let mut entries = match tokio::fs::read_dir(root).await {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(Error::io(root, err)),
+    };
+    let mut ids = Vec::new();
+    while let Some(entry) = entries.next_entry().await.map_err(|e| Error::io(root, e))? {
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|s| s.strip_prefix(prefix))
+            .and_then(|s| s.parse::<u64>().ok())
+        else {
+            continue;
+        };
+        if name == format!("{prefix}{id}").as_str()
+            && entry
+                .file_type()
+                .await
+                .map_err(|e| Error::io(root, e))?
+                .is_dir()
+        {
+            ids.push(id);
+        }
+    }
+    Ok(ids)
+}
+
 impl Engine {
+    /// A killed COPY leaves its staging directory behind. Only its adopted
+    /// segments without a checkpoint or a surviving WAL record need rollback.
+    pub(super) async fn recover_import_staging(
+        &self,
+        committed: impl Fn(u64) -> bool,
+    ) -> Result<()> {
+        let root = self.dir.join("import");
+        let staging = numbered_directories(&root, "import").await?;
+        if staging.is_empty() {
+            return Ok(());
+        }
+        for meta in self.storage.catalog.list_tables()? {
+            let mut abandoned = Vec::new();
+            let db = self.database_id_of(&meta.name);
+            let table = format!("db_{db}/tbl_{}", meta.id);
+            for txn_id in &staging {
+                let dir = self.import_staging_root(*txn_id).join(&table);
+                for segment in numbered_directories(&dir, "seg_").await? {
+                    let Ok(id) = u32::try_from(segment) else {
+                        continue;
+                    };
+                    // Adoption renames blk_* into data, leaving the empty staging
+                    // segment behind. Unrelated files may come from a restore.
+                    let version = self
+                        .blocks_root()
+                        .join(storage::format::block_dir(db, meta.id, id, 0))
+                        .join(storage::format::VERSION_FILE);
+                    let bytes = match tokio::fs::read(&version).await {
+                        Ok(bytes) => bytes,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(Error::io(&version, err)),
+                    };
+                    let block = storage::format::BlockVersionFile::decode(&bytes)
+                        .map_err(|err| Error::Storage(format!("{}: {err}", version.display())))?;
+                    if block
+                        .created
+                        .get(0)
+                        .is_some_and(|c| !committed(c.create_ts))
+                    {
+                        abandoned.push(id);
+                    }
+                }
+            }
+            if !abandoned.is_empty() {
+                self.remove_import_segments(&meta.name, &abandoned, None)
+                    .await?;
+                self.invalidate_block_mirror(&meta.name);
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn import_gate(&self, table: &str) -> Arc<tokio::sync::RwLock<()>> {
         let key = self.table_key(table);
         let mut gates = self.import_gates.lock().unwrap();
