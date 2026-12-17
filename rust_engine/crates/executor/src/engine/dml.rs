@@ -151,6 +151,38 @@ struct TextIndexJob<'a> {
     prepared: Option<&'a PreparedText>,
 }
 
+/// Rows handed to the index pass: canonical values when the table is
+/// canonicalized, or the original literals otherwise. Legacy rows stay
+/// literals until an index actually reads the indexed column.
+pub(crate) enum IndexRows {
+    Values(Arc<Vec<Vec<Value>>>),
+    Literals(Arc<Vec<Vec<Literal>>>),
+}
+
+impl IndexRows {
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Values(rows) => rows.len(),
+            Self::Literals(rows) => rows.len(),
+        }
+    }
+
+    fn with_value<T>(&self, row: usize, pos: usize, f: impl FnOnce(&Value) -> T) -> Option<T> {
+        match self {
+            Self::Values(rows) => rows.get(row)?.get(pos).map(f),
+            Self::Literals(rows) => {
+                let lit = rows.get(row)?.get(pos)?;
+                let value = Value::from_literal(lit);
+                Some(f(&value))
+            }
+        }
+    }
+}
+
 impl Engine {
     /// Writes one `keys + offsets + PGM` chunk per `ROW_ID` segment and returns
     /// the readers (the reference's high-cardinality `SaveIndexInner`).
@@ -1095,16 +1127,9 @@ impl Engine {
         // the secondary/vector hooks (or legacy Value::from_literal rows for
         // schemas outside the canonical set) and the rendered cells (full text).
         let index_cells = cells.clone();
-        let index_values: Arc<Vec<Vec<Value>>> = match canonical_values.as_ref() {
-            Some(values) => Arc::clone(values),
-            None => Arc::new(
-                legacy_rows
-                    .as_ref()
-                    .expect("legacy rows")
-                    .iter()
-                    .map(|row| row.iter().map(Value::from_literal).collect())
-                    .collect(),
-            ),
+        let index_rows = match canonical_values.as_ref() {
+            Some(values) => IndexRows::Values(Arc::clone(values)),
+            None => IndexRows::Literals(Arc::clone(legacy_rows.as_ref().expect("legacy rows"))),
         };
         // The row ids as the index hooks number them; `range` itself moves into
         // the closure below, so the mapping is copied out first.
@@ -1194,7 +1219,7 @@ impl Engine {
             let _turn = gate.lock().await;
             self.apply_index_batch(
                 &table,
-                &index_values,
+                &index_rows,
                 &index_cells,
                 row_count,
                 &|k: usize| allocated_seq(k),
@@ -1705,7 +1730,7 @@ impl Engine {
     pub(crate) fn update_secondary_indexes_batch_rows(
         &self,
         table: &str,
-        rows: &[Vec<Value>],
+        rows: &IndexRows,
         schema: &[String],
         seq_of: impl Fn(usize) -> usize,
     ) {
@@ -1716,18 +1741,18 @@ impl Engine {
         if targets.is_empty() {
             return;
         }
-        for (k, row) in rows.iter().enumerate() {
+        for k in 0..rows.len() {
             // The id of the k-th row: `base + k` only while the allocation is
             // one contiguous range (a segment boundary splits it).
             let seq = seq_of(k) as u64;
             for target in &targets {
-                let Some(value) = row.get(target.pos) else {
-                    continue;
-                };
                 // `NULL` stays `Value::Null` (`value_to_tail_keys` skips it)
                 // and a float keeps its exact digits; the row already carries
                 // the declaration-converted value shared with the block/WAL.
-                let keys = match &target.func {
+                // Legacy literal rows convert only this indexed column, not the
+                // whole row (a vector column would otherwise be rendered as
+                // text for every row even when unindexed).
+                let keys = rows.with_value(k, target.pos, |value| match &target.func {
                     None => value_to_tail_keys(&target.declared, value),
                     Some(func) => {
                         // A functional index reads one column
@@ -1740,6 +1765,9 @@ impl Engine {
                             None => Vec::new(),
                         }
                     }
+                });
+                let Some(keys) = keys else {
+                    continue;
                 };
                 if keys.is_empty() {
                     target.index.note_unindexed(seq);
@@ -2600,7 +2628,7 @@ impl Engine {
     async fn apply_index_batch(
         &self,
         table: &str,
-        rows: &[Vec<Value>],
+        rows: &IndexRows,
         cells: &[Vec<String>],
         batch_len: usize,
         range_seq: &impl Fn(usize) -> usize,

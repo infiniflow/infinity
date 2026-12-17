@@ -468,3 +468,135 @@ async fn out_of_range_integer_wrap_matches_existing_rule() {
     )
     .await;
 }
+
+#[tokio::test]
+async fn numeric_text_with_whitespace_is_trimmed_for_scalar_columns() {
+    check_memory_block_wal(
+        &[
+            "CREATE TABLE t (id INT, score DOUBLE, content VARCHAR);",
+            "INSERT INTO t VALUES (1, 1.5, 'seed');",
+        ],
+        "INSERT INTO t VALUES (' 7 ', ' 2.5 ', ' keep ');",
+        &[
+            vec![Value::Int(1), Value::Float(1.5), Value::Str("seed".into())],
+            vec![
+                Value::Int(7),
+                Value::Float(2.5),
+                Value::Str(" keep ".into()),
+            ],
+        ],
+    )
+    .await;
+
+    // UPDATE goes through the same normalization and keeps VARCHAR whitespace.
+    check_memory_block_wal(
+        &[
+            "CREATE TABLE t (id INT, content VARCHAR);",
+            "INSERT INTO t VALUES (1, 'seed');",
+        ],
+        "UPDATE t SET id = ' 7 ', content = '  updated  ' WHERE id = 1;",
+        &[vec![Value::Int(7), Value::Str("  updated  ".into())]],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn json_scalar_text_is_preserved_across_memory_block_and_wal() {
+    let json = "JSON".to_string();
+    assert_eq!(
+        crate::engine::state::literal_cell_value(
+            &parser::Literal::Str("123".into()),
+            "123",
+            Some(&json),
+        ),
+        Value::Str("123".into())
+    );
+    assert_eq!(
+        crate::engine::state::literal_cell_value(
+            &parser::Literal::Str("null".into()),
+            "null",
+            Some(&json),
+        ),
+        Value::Str("null".into())
+    );
+    assert_eq!(
+        crate::engine::state::literal_cell_value(&parser::Literal::Null, "null", Some(&json)),
+        Value::Null
+    );
+
+    check_memory_block_wal(
+        &["CREATE TABLE t (id INT, doc JSON);"],
+        "INSERT INTO t VALUES (1, '123'), (2, 'null'), (3, 'true'), (4, NULL);",
+        &[
+            vec![Value::Int(1), Value::Str("123".into())],
+            vec![Value::Int(2), Value::Str("null".into())],
+            vec![Value::Int(3), Value::Str("true".into())],
+            vec![Value::Int(4), Value::Null],
+        ],
+    )
+    .await;
+
+    check_memory_block_wal(
+        &[
+            "CREATE TABLE t (id INT, doc JSON);",
+            "INSERT INTO t VALUES (1, '{}'), (2, NULL);",
+        ],
+        "UPDATE t SET doc = '123' WHERE id = 1;",
+        &[
+            vec![Value::Int(1), Value::Str("123".into())],
+            vec![Value::Int(2), Value::Null],
+        ],
+    )
+    .await;
+
+    check_memory_block_wal(
+        &[
+            "CREATE TABLE t (id INT, doc JSON);",
+            "INSERT INTO t VALUES (1, '{}'), (2, NULL);",
+        ],
+        "UPDATE t SET doc = 'null' WHERE id = 1;",
+        &[
+            vec![Value::Int(1), Value::Str("null".into())],
+            vec![Value::Int(2), Value::Null],
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn float_text_narrow_integer_matches_block_and_wal() {
+    check_memory_block_wal(
+        &["CREATE TABLE t (id INT, t TINYINT, s SMALLINT, i INT);"],
+        "INSERT INTO t (id, t, s, i) VALUES (1, '128.0', '32768.0', '2147483648.0'), (2, '127.0', '32767.0', '2147483647.0');",
+        &[
+            vec![
+                Value::Int(1),
+                Value::Int(-128),
+                Value::Int(-32768),
+                Value::Int(-2147483648),
+            ],
+            vec![
+                Value::Int(2),
+                Value::Int(127),
+                Value::Int(32767),
+                Value::Int(2147483647),
+            ],
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn legacy_schema_secondary_index_still_sees_indexed_columns() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    h::ok(&e, "CREATE TABLE t (id INT, v EMBEDDING(DOUBLE,2));").await;
+    h::ok(&e, "CREATE INDEX idx_id ON t (id);").await;
+    h::ok(&e, "INSERT INTO t VALUES (1, [1.0,2.0]), (2, [3.0,4.0]);").await;
+    assert_eq!(
+        h::rows(&e, "SELECT id FROM t WHERE id = 2 ORDER BY id;").await,
+        vec![vec!["2".to_string()]]
+    );
+}

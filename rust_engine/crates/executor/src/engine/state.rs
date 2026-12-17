@@ -1073,6 +1073,40 @@ pub(crate) fn stored_text_is_display(ty: &str) -> bool {
 /// both see the same canonical value (and the same VARCHAR NULL / 'null'
 /// distinction).
 pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&String>) -> Value {
+    if let Some(t) = ty {
+        // JSON cells are stored and rendered as compact JSON text. Running
+        // them through `parse_value` would turn `123` into an integer and
+        // `null` into SQL NULL; only a real NULL literal is SQL NULL.
+        if is_json_type(t) {
+            return match lit {
+                Literal::Null => Value::Null,
+                _ => Value::Str(encode_cell_stored(lit, Some(t))),
+            };
+        }
+        // Narrow integer columns use the append buffer's conversion: float to
+        // i64 first, then narrow (wrap) to the column width. The typed WAL
+        // casts floats directly to the narrow type and saturates, so
+        // canonicalizing here keeps memory, Block and WAL identical.
+        if let crate::blocks::engine::Coercion::Narrow(narrow) =
+            crate::blocks::engine::coercion_of(t)
+        {
+            let parsed = match lit {
+                Literal::Null => return Value::Null,
+                Literal::Int(v) => Some(*v),
+                Literal::Float(v) => Some(*v as i64),
+                Literal::Str(s) => {
+                    let s = s.trim();
+                    s.parse::<i64>()
+                        .ok()
+                        .or_else(|| s.parse::<f64>().ok().map(|f| f as i64))
+                }
+                Literal::Array(_) | Literal::Vector(_) => None,
+            };
+            if let Some(v) = parsed {
+                return Value::Int(narrow(v));
+            }
+        }
+    }
     let keeps_text = ty.is_some_and(|t| crate::blocks::keeps_cell_text(t));
     match lit {
         Literal::Null => Value::Null,
@@ -1097,6 +1131,12 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
                 Value::Str(s.clone())
             } else if ty.is_some_and(|t| !stored_text_is_display(t)) {
                 parse_value(&encode_cell_stored(lit, ty))
+            } else if ty
+                .is_some_and(|t| is_int_type_text(t) || is_float_type(t) || is_bool_type_text(t))
+            {
+                // Scalar validation trims numeric/boolean text; storage must
+                // trim it too or `' 7 '` stays a string the typed WAL rejects.
+                parse_value(s.trim())
             } else {
                 parse_value(s)
             }
