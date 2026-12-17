@@ -907,6 +907,8 @@ impl Engine {
                 armed_panic: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
                 force_typed_wal_failure: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                fail_insert_after_publish: std::sync::atomic::AtomicUsize::new(0),
             }),
             self_weak: Arc::new(Mutex::new(std::sync::Weak::new())),
         };

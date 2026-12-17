@@ -692,7 +692,7 @@ async fn batched_encoder_failure_reports_progress(retry_entry: bool) {
         .to_string();
     assert!(
         err.contains(&format!(
-            "{} of {total} rows are committed - resubmit from row {total}",
+            "{} of {total} request rows completed successfully",
             Engine::MAX_APPEND_ROWS
         )),
         "{err}"
@@ -708,4 +708,32 @@ async fn later_batch_encoder_failure_reports_committed_prefix() {
 #[tokio::test]
 async fn retrying_batch_encoder_failure_reports_committed_prefix() {
     batched_encoder_failure_reports_progress(true).await;
+}
+
+#[tokio::test]
+async fn later_batch_post_commit_error_does_not_advise_duplicate_resubmission() {
+    let scratch = std::path::Path::new(".scratch/wal-write-progress");
+    std::fs::create_dir_all(scratch).unwrap();
+    let dir = tempfile::tempdir_in(scratch).unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    h::ok(&e, "CREATE TABLE t (id INT);").await;
+    let total = Engine::MAX_APPEND_ROWS + 1;
+    let rows = (0..total)
+        .map(|i| vec![parser::Literal::Int(i as i64)])
+        .collect();
+    e.fail_insert_after_publish.store(2, Ordering::SeqCst);
+    let error = e
+        .insert_literals_retrying("default_db.t", None, rows)
+        .await
+        .expect_err("second batch reports failure after publication");
+    assert_eq!(e.row_count("t").unwrap(), total);
+    assert_eq!(
+        error.status_code(),
+        common::Error::Txn(String::new()).status_code()
+    );
+    let message = error.to_string();
+    assert!(message.contains("may also have applied rows"), "{message}");
+    assert!(!message.contains("resubmit from row"), "{message}");
 }

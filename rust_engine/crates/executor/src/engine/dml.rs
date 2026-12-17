@@ -673,17 +673,10 @@ impl Engine {
         )))
     }
 
-    /// Marks an error raised after some batches of one request committed. The
-    /// committed prefix is durable, so the caller must know it exists and where
-    /// to resume; otherwise a whole-request retry duplicates those rows.
+    /// Report only the batches that returned success. A failing batch can
+    /// already be visible when its durability error is returned.
     fn batched_error(error: Error, inserted: usize, total: usize) -> Error {
-        if inserted == 0 {
-            return error;
-        }
-        Error::Invalid(format!(
-            "{error}; {inserted} of {total} rows are committed - resubmit from row {}",
-            inserted + 1
-        ))
+        error.with_write_progress(inserted, total)
     }
 
     /// Inserts literal rows into `table`. Every front end calls this directly -
@@ -1266,6 +1259,15 @@ impl Engine {
         drop(batch);
         drop(visible);
         self.txn.wait_visible(ts).await;
+        #[cfg(test)]
+        if self.fail_insert_after_publish.try_update(
+            std::sync::atomic::Ordering::SeqCst,
+            std::sync::atomic::Ordering::SeqCst,
+            |n| n.checked_sub(1),
+        ) == Ok(1)
+        {
+            return Err(Error::Txn("injected post-publication failure".into()));
+        }
         durability?;
         Ok(QueryResult::Inserted { count: row_count })
     }

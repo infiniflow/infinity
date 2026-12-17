@@ -7829,6 +7829,8 @@ pub struct EngineInner {
     /// pre-commit rejection leaves updated rows intact.
     #[cfg(test)]
     pub(crate) force_typed_wal_failure: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_insert_after_publish: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for EngineInner {
