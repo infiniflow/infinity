@@ -378,18 +378,18 @@ async fn populate_index() {
     // `PopulateIndex` + `DumpSegmentMemIndex` the tail starts at row 16384 with
     // one block, and the chunk holds the first two blocks from base row id 0.
     //
-    // Four of the six kinds already land there. The two that do not are the
-    // ones whose populate path in this port builds the index in memory and
-    // leaves the seal to `DumpMemIndex` (see GAPS.md §2.9): HNSW and full-text
-    // hold all 24576 rows in their tail, so their first chunk appears on the
-    // first dump rather than inside the create-index statement.
+    // Full-text seals the pre-existing rows at the end of text_index_build.
+    // HNSW still keeps all three blocks in memory until its first dump
+    // (see GAPS.md §2.9).
     assert_eq!(e.secondary_tail("db1.tb1", "col1"), Some((16384, 8192)));
     assert_eq!(e.secondary_chunks("db1.tb1", "col1"), vec![(0, 16384)]);
     assert_eq!(e.ivf_tail("db1.tb1", "col3"), Some((16384, 8192)));
     assert_eq!(e.sparse_tail("db1.tb1", "col4"), Some((16384, 8192)));
     assert_eq!(e.mv_tail("db1.tb1", "col5"), Some((16384, 8192)));
     assert_eq!(e.hnsw_tail("db1.tb1", "col3"), Some((0, 24576)));
-    assert_eq!(e.fulltext_tail("db1.tb1", "col2"), Some((0, 24576)));
+    assert_eq!(e.fulltext_tail("db1.tb1", "col2"), Some((16384, 8192)));
+    let text = e.cached_text_index_for("db1.tb1", "col2").await.unwrap();
+    assert_eq!(text.read().await.reader.doc_count(), 16384);
     for index in ["index1", "index2", "index3", "index4", "index5", "index6"] {
         assert!(e
             .execute(&format!("SHOW TABLE db1.tb1 INDEX {index};"))

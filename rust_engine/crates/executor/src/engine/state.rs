@@ -7495,6 +7495,9 @@ impl EngineRef {
 
 #[doc(hidden)]
 pub struct EngineInner {
+    /// Physical IDs withheld from reads, allocation and cleanup until the
+    /// next startup can resolve an interrupted COPY. A rename keeps the IDs.
+    pub(crate) deferred_imports: std::sync::OnceLock<HashMap<(u64, u64), Vec<u32>>>,
     /// Catalog + KV store (the reference's `Storage`).
     pub(crate) storage: Storage,
     pub(crate) txn: TxnManager,

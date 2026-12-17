@@ -815,6 +815,7 @@ impl Engine {
             .with_catalog_store(catalog.store().clone());
         let engine = Engine {
             inner: Arc::new(EngineInner {
+                deferred_imports: Default::default(),
                 storage: Storage {
                     catalog,
                     flush_lock: Default::default(),
@@ -938,18 +939,29 @@ impl Engine {
         // nowhere, so "the row count is wrong after a kill -9" could only be
         // investigated by reproducing it.
         let mut replayed_commands = 0usize;
+        let mut stamps = import::BlockStamps::default();
         if wal_enabled {
             // The async replay: a replayed restore awaits the DDL turn and an
             // index publish awaits its chunk write, so the loop is a future.
             // The handler borrows `engine` immutably while `replay_commands`
             // borrows `engine.txn` - two disjoint immutable borrows, which is
             // why this needs no clone of the engine.
-            replayed_commands = engine
+            // COPY publishes its own blocks before its WAL append. Even a
+            // create stamp with no matching frame can therefore be an import.
+            // Identify ordinary appends and compactions in the retained log,
+            // including records below a catalog-only startup checkpoint.
+            engine
                 .txn
-                .replay_commands(applied, async |cmd: &storage::WalCmd, ts| {
-                    crate::wal_bridge::replay_async(&engine, cmd, ts).await
+                .replay_commands(0, async |cmd: &storage::WalCmd, ts| {
+                    stamps.record(cmd, ts);
+                    if ts > applied {
+                        crate::wal_bridge::replay_async(&engine, cmd, ts).await?;
+                        replayed_commands += 1;
+                    }
+                    Ok(())
                 })
                 .await?;
+            engine.recover_import_staging(applied, &stamps).await?;
             // A replayed restore builds the indexes it restores, which fills the
             // table's analyzer maps from the catalog as the log stood then. A
             // `CREATE INDEX` or `DROP INDEX` replayed after it writes only the
@@ -967,7 +979,8 @@ impl Engine {
         // checkpoint raised it above another table's rows that were still only
         // in the append buffer, and the replay then skipped their tail
         // (`ix_08: 238 rows after restart, expected 325`).
-        let floors = engine.recover_block_floors()?;
+        let floors = engine.replay_block_floors(|id, ts| stamps.mirrored(id, ts))?;
+        drop(stamps);
         mark("recover_blocks");
         // Two floors, because the two halves of a commit reach the disk in
         // sequence: the KV batch is written first, the block in `CommitBottom`
@@ -2282,8 +2295,13 @@ impl Engine {
                 delete_ts,
             };
         }
+        self.load_journals(table, Vec::new())
+    }
+
+    pub(crate) fn load_journals(&self, table: &str, replayed: Vec<(usize, u64, u64)>) -> Journals {
+        let tkey = self.table_key(table);
         let (appends, append_ts, append_copy, deletes, delete_ts, imports) =
-            self.journals_from_blocks(&tkey);
+            self.journals_from_blocks(&tkey, replayed);
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
         entry.append_totals = Some(appends);
@@ -8184,13 +8202,16 @@ impl Engine {
         // renumbered into the merged segment, so counting its chunks made the
         // merged segment's rows look sealed and the rebuild left the tail empty
         // - the merged segment then got no chunk at all.
-        let dropped: std::collections::HashSet<u32> = self
+        let mut dropped: std::collections::HashSet<u32> = self
             .storage
             .catalog
             .dropped_segments(&db_id, &table_id)
             .unwrap_or_default()
             .into_iter()
             .collect();
+        if let (Ok(db), Ok(id)) = (db_id.parse(), table_id.parse()) {
+            dropped.extend(self.deferred_import_segments(db, id));
+        }
         if let Ok(layers) = catalog::layout::read_index_chunks(
             self.storage.catalog.store().as_ref(),
             &db_id,
@@ -8713,14 +8734,15 @@ impl Engine {
             .get_table_by_name(&qualified)
             .ok()
             .flatten()
-            .and_then(|meta| {
-                self.storage
+            .map(|meta| {
+                let db = self.database_id_of(&qualified);
+                let mut unavailable = self
+                    .storage
                     .catalog
-                    .dropped_segments(
-                        &self.database_id_of(&qualified).to_string(),
-                        &meta.id.to_string(),
-                    )
-                    .ok()
+                    .dropped_segments(&db.to_string(), &meta.id.to_string())
+                    .unwrap_or_default();
+                unavailable.extend_from_slice(self.deferred_import_segments(db, meta.id));
+                unavailable
             })
             .unwrap_or_default()
             .into_iter()

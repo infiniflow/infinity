@@ -17,17 +17,19 @@
 EXTENDS Naturals, FiniteSets, Sequences, TLC
 
 CONSTANTS
-    Txs, Tables, Mode, Unpackable
+    Txs, Tables, Mode, Unpackable, ImportTx
 
 ASSUME Txs = {1, 2, 3} /\ Tables = {1, 2} /\ Mode \in {0, 1, 2} /\ Unpackable \subseteq Tables
 
-TxTable(tx) == IF tx = 2 THEN 2 ELSE 1
+\* The import configuration replaces tx 2 with a COPY into table 1.
+ASSUME ImportTx \in {0, 2}
+TxTable(tx) == IF tx = 2 /\ tx /= ImportTx THEN 2 ELSE 1
 TxIsDelete(tx) == tx = 3
 
 VARIABLES
     next_ts,          \* last reserved even commit timestamp
     tx_ts,            \* per-transaction commit timestamp (0 = not reserved)
-    tx_state,         \* "idle", "wal", "rows", "applied"
+    tx_state,         \* "idle", "prepared" (COPY), "wal", "rows", "applied"
     wal,              \* WAL file: sequence of transaction ids (one record each)
     fsync_len,        \* prefix of wal already fsynced
     catalog_persisted,\* tx whose catalog batch is in the flushed store
@@ -92,7 +94,8 @@ RecoveredCatalogRule ==
         (\E i \in 1..ValidLen : wal[i] = tx) /\ tx_ts[tx] > frame}
 
 RecoveredRowsRule(t) ==
-    block_events[t] \cup
+    \* An adopted COPY block needs a surviving catalog entry or WAL frame.
+    (block_events[t] \ ( {ImportTx} \ RecoveredCatalogRule )) \cup
     {tx \in Txs :
         TxTable(tx) = t /\
         (\E i \in 1..ValidLen : wal[i] = tx) /\
@@ -132,12 +135,33 @@ Init ==
     /\ expected_catalog = {}
 
 \* ---- commit pipeline ----------------------------------------------------
-Commit(tx) ==
-    /\ phase = "running"
-    /\ ~has_reopened
+\* COPY writes the version file before its WAL frame. A crash can leave
+\* this stamp on disk even when the retained log has no matching Import.
+PrepareImport(tx) ==
+    /\ tx = ImportTx
+    /\ phase = "running" /\ ~has_reopened
     /\ tx_state[tx] = "idle"
     /\ next_ts' = next_ts + 2
     /\ tx_ts' = [tx_ts EXCEPT ![tx] = next_ts + 2]
+    /\ tx_state' = [tx_state EXCEPT ![tx] = "prepared"]
+    /\ block_events' = [block_events EXCEPT ![TxTable(tx)] = @ \cup {tx}]
+    /\ UNCHANGED <<wal, fsync_len, catalog_persisted, synced, frame, block_floor,
+                   rows_batch, catalog_batch, committed, current_ts, tx_acked,
+                   mirrored_ts, phase, last_fault, corrupt_pos, crash_count,
+                   has_reopened, recovered_rows, recovered_catalog, recovery_error,
+                   wal_checkpoint_done, fault_survivors, protected_records,
+                   cleanup_dropped, acked_at_fault, expected_rows, expected_catalog>>
+
+Commit(tx) ==
+    /\ phase = "running"
+    /\ ~has_reopened
+    /\ IF tx = ImportTx
+       THEN /\ tx_state[tx] = "prepared"
+            /\ UNCHANGED <<next_ts, tx_ts>>
+       ELSE /\ tx_state[tx] = "idle"
+            /\ \A other \in Txs : tx_state[other] /= "prepared"
+            /\ next_ts' = next_ts + 2
+            /\ tx_ts' = [tx_ts EXCEPT ![tx] = next_ts + 2]
     /\ wal' = Append(wal, tx)
     /\ tx_state' = [tx_state EXCEPT ![tx] = "wal"]
     /\ protected_records' = IF frame > 0 THEN protected_records \cup {tx} ELSE protected_records
@@ -260,7 +284,7 @@ MirrorAll ==
     /\ \/ (Unpackable = {} /\ mirrored_ts < current_ts)
        \/ (\E t \in Tables :
               t \notin Unpackable /\
-              \E tx \in NewEvents(t) : tx_ts[tx] > block_floor[t])
+              \E tx \in NewEvents(t) \ {ImportTx} : tx_ts[tx] > block_floor[t])
     /\ block_events' =
         [t \in Tables |->
             IF t \notin Unpackable
@@ -269,7 +293,7 @@ MirrorAll ==
     /\ block_floor' =
         [t \in Tables |->
             IF t \notin Unpackable
-            THEN Max(block_floor[t], MaxTs({tx_ts[tx] : tx \in NewEvents(t)}))
+            THEN Max(block_floor[t], MaxTs({tx_ts[tx] : tx \in NewEvents(t) \ {ImportTx}}))
             ELSE block_floor[t]]
     /\ mirrored_ts' = IF Unpackable = {} THEN Max(mirrored_ts, current_ts)
                       ELSE mirrored_ts
@@ -388,6 +412,7 @@ Reopen ==
     /\ UNCHANGED <<next_ts, tx_ts, tx_state, wal, catalog_persisted, synced, frame, block_events, block_floor, catalog_batch, committed, current_ts, last_fault, corrupt_pos, crash_count, wal_checkpoint_done, fault_survivors, protected_records, cleanup_dropped, acked_at_fault, expected_rows, expected_catalog>>
 
 Next ==
+    \/ \E tx \in Txs : PrepareImport(tx)
     \/ \E tx \in Txs : Commit(tx)
     \/ \E tx \in Txs : ApplyRows(tx)
     \/ \E tx \in Txs : ApplyCatalog(tx)
@@ -413,7 +438,7 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ next_ts <= 6
     /\ tx_ts \in [Txs -> (0..6)]
-    /\ tx_state \in [Txs -> {"idle", "wal", "rows", "applied"}]
+    /\ tx_state \in [Txs -> {"idle", "prepared", "wal", "rows", "applied"}]
     /\ fsync_len <= Len(wal)
     /\ frame = 0 \/ (\E k \in 0..4 : frame = 2 * k + 1)
     /\ phase \in {"running", "crashed"}
@@ -450,7 +475,16 @@ SyncedDataFlushed ==
 
 \* Block floors cover both append creates and delete stamps.
 BlockFloorCoversEvents ==
-    \A t \in Tables : \A tx \in block_events[t] : tx_ts[tx] <= block_floor[t]
+    \A t \in Tables : \A tx \in block_events[t] \ {ImportTx} : tx_ts[tx] <= block_floor[t]
+
+\* The table may skip WAL records only up to a fully durable prefix.
+ReplayFloorIsPrefix ==
+    \A t \in Tables : \A tx \in committed :
+        (TxTable(tx) = t /\ tx_ts[tx] <= block_floor[t]) => tx \in block_events[t]
+
+ImportHasCommitEvidence ==
+    (phase = "running" /\ has_reopened /\ ImportTx \in recovered_rows[1]) =>
+        (ImportTx \in catalog_persisted \/ ImportTx \in TxsIn(wal, ValidLen))
 
 \* A frame covering a row must not let row replay skip it when the table's
 \* block floor is still behind.

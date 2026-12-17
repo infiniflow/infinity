@@ -383,7 +383,12 @@ pub fn set_level(level: Level) {
 /// [`FieldValue::string`] (quoted) or [`FieldValue::raw`] (already JSON, e.g.
 /// [`json_array`]):
 ///
-/// ```ignore
+/// ```
+/// use common::log::{json_array, FieldValue};
+/// use common::log_info;
+///
+/// let rows = [r#"{"id":1}"#, r#"{"id":2}"#];
+/// let n = rows.len();
 /// log_info!("reclaim plan: {} table(s)", n; tables = n, total_mib = 476u64);
 /// log_info!("reclaim plan"; tables = FieldValue::raw(&json_array(rows)));
 /// ```

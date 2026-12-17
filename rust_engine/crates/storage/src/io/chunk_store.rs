@@ -496,10 +496,13 @@ fn remove_local_file(path: &Path) -> std::io::Result<()> {
 
 fn remove_local_tree(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_dir_all(path) {
-        Ok(()) => crate::format::sync_parent(path),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
     }
+    // A previous attempt may have stopped between unlink and fsync. Confirm
+    // the deletion before the caller clears its durable rollback marker.
+    crate::format::sync_parent(path)
 }
 
 /// The process-wide slot's value: one backend per engine root, plus a default

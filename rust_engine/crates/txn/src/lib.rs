@@ -961,6 +961,16 @@ impl TxnManager {
         self.next_txn_id.load(Ordering::Relaxed)
     }
 
+    /// A COPY interrupted before WAL append can still own a staging directory.
+    /// Keep new transactions from reusing it while recovery is deferred.
+    pub fn observe_staging_txn(&self, id: u64) -> Result<()> {
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| Error::Invalid("invalid staging transaction ID".into()))?;
+        self.next_txn_id.fetch_max(next, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// C++: `NewTxnManager::BeginTxnShared` — registers the transaction in
     /// `txn_map_` so `SHOW TRANSACTIONS` and `active_txn_count` see it.
     pub fn begin_with_text(&self, txn_text: impl Into<String>) -> Txn {
@@ -2229,9 +2239,7 @@ impl TxnManager {
                     .fetch_max(entry.commit_ts, Ordering::SeqCst);
                 // `CommitReplayTxn`: a replayed entry moves both pointers to its
                 // own commit ts, so the live clock resumes above it.
-                self.current_ts.fetch_max(entry.commit_ts, Ordering::SeqCst);
-                self.prepare_commit_ts
-                    .fetch_max(entry.commit_ts, Ordering::SeqCst);
+                self.observe_recovered_ts(entry.commit_ts);
                 applied += 1;
             }
         }
@@ -2239,10 +2247,16 @@ impl TxnManager {
         // without a WAL. Resume above the timestamps stored in those blocks
         // so the restored rows are visible and new commits cannot reuse them.
         if let Some(&block_ts) = block_floors.values().max() {
-            self.current_ts.fetch_max(block_ts, Ordering::SeqCst);
-            self.prepare_commit_ts.fetch_max(block_ts, Ordering::SeqCst);
+            self.observe_recovered_ts(block_ts);
         }
         Ok(applied)
+    }
+
+    /// Startup only. A durable block stamp must never be reused, even if its
+    /// segment was published independently of the table's replay floor.
+    pub fn observe_recovered_ts(&self, ts: TxnTimeStamp) {
+        self.current_ts.fetch_max(ts, Ordering::SeqCst);
+        self.prepare_commit_ts.fetch_max(ts, Ordering::SeqCst);
     }
 
     /// The replay floor: the timestamp the newest checkpoint frame covers.
@@ -3374,8 +3388,7 @@ async fn read_all_segments(wal_path: &std::path::Path) -> Result<Vec<WalEntry>> 
 #[cfg(test)]
 mod tests;
 
-/// Loom concurrency-model test (run with `RUSTFLAGS="--cfg loom"`):
-///   RUSTFLAGS="--cfg loom" cargo test -p txn --lib loom
+/// Run with `cargo test -p txn --features loom --lib loom_model`.
 ///
 /// Models the **commit-ts reservation and ordered bottom queue** this crate
 /// commits to, which is the part `TxnManager` cannot be instantiated for under
@@ -3390,7 +3403,7 @@ mod tests;
 ///    advances only over the contiguous `Done` prefix of `bottom`; no entry
 ///    left in the queue can be at or below the clock. Reservations that have
 ///    not finished keep their entry and block later `Done` entries behind them.
-#[cfg(loom)]
+#[cfg(all(test, feature = "loom"))]
 mod loom_model {
     use loom::sync::atomic::{AtomicU64, Ordering};
     use loom::sync::{Arc, Mutex};

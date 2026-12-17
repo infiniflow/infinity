@@ -11,7 +11,7 @@ COPY/IMPORT, block windows, compaction rekeying and table-incarnation reset.
 | `InlineAlloc` (`reserve_rows_at` inside commit turn) | `statements.rs` `reserve_rows_at` / `reserve_rows_inline` |
 | `CopyAlloc` (queued `reserve_rows_from`, `ImportCursor` whole segment) | `statements.rs` `reserve_rows_from` and `ImportCursor` |
 | `AdvanceClock`, `Checkpoint`, `RowsAtBound` | commit-order dense prefix and block mirror `first_id + slot`; checkpoint can run with in-flight allocations and mirrors only committed rows at the bound (`wts <= current_ts`) |
-| `Compact` rekeying into fresh segment + retired ids, only after all committed writers published (`wts <= current_ts`) | `admin.rs` `compact_segments` |
+| `Compact` rekeying into fresh segment + retired ids, only after all committed writers published (`wts <= current_ts`) | `compact_segments_owned` in `admin.rs` holds the exclusive `import_gate` through segment allocation and publication. INSERT and UPDATE take the shared guard before reservation. |
 | `DropRecreate` incarnation reset and `FreshIncarnationClean` | table drop/recreate segment/allocator reset |
 
 ## Invariants

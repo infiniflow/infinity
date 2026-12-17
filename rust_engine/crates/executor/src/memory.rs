@@ -1470,6 +1470,9 @@ mod tests {
         // One pass over the ceiling: pages advised away, mappings dropped.
         e.set_memory_limit(1);
         let released = e.memory_tick().await;
+        // SEARCH also checks admission. Restore the normal limit before timing
+        // the remap so the forced pressure only applies to the reclaim pass.
+        e.set_memory_limit(0);
         println!(
             "reclaim:         released {} MB, mapped {} MB left",
             released / (1024 * 1024),
@@ -1534,13 +1537,14 @@ mod tests {
         for _ in 0..3 {
             e.execute(&q).await.unwrap();
         }
-        e.set_memory_limit(1);
         let mut lat = Vec::new();
         for i in 0..24 {
             // The tick runs once a second; queries here are a few ms, so every
             // eighth query stands in for "one query fell in the tick's window".
             if i % 8 == 0 {
+                e.set_memory_limit(1);
                 e.memory_tick().await;
+                e.set_memory_limit(0);
             }
             let t0 = std::time::Instant::now();
             e.execute(&q).await.unwrap();

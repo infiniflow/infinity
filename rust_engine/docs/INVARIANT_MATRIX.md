@@ -29,7 +29,7 @@ Rust 侧只登记**已存在**的测试，名称与 `cargo test` 输出一致；
 | A4 提交管线 `Prepare→WriteWAL(串行)→CommitBottom` | `txn: concurrent_commits_are_serialized_and_durable`、`commit_applies_to_kv` | ✅ |
 | WAL 回放**幂等**（重复回放不产生副作用） | `txn: recovery_replays_wal_after_reopen` | ✅ |
 | WAL 截断后恢复**恰好**有效前缀 | `txn: truncated_wal_recovers_exactly_the_valid_prefix`；`storage: replay_since_filters_by_commit_ts`、`truncate_keeps_tail` | ✅ |
-| `commit_ts` 分配在任意交错下**唯一无缺口** | `txn: commit_ts_allocation_is_unique`（+ `--cfg loom` 的 `loom_model`） | ✅ |
+| `commit_ts` 分配在任意交错下**唯一无缺口** | `txn` 的 `loom` feature 启用 `loom_model::commit_ts_allocation_is_unique_and_ordered` | ✅ |
 | 元数据 KV 原子批写「全有或全无」 | `storage: atomic_write_is_all_or_nothing` | ✅ |
 | 元数据跨重开**持久**，前缀扫描**有序** | `storage: survives_reopen_after_flush`、`scan_prefix_is_ordered`；catalog `survives_reopen_with_columns`；executor `persists_across_restart` | ✅ |
 | CRC-32/IEEE 与 C++ **逐字节一致** | `storage: standard_check_value`、`differs_on_one_bit`；WAL 帧级：`test_the_wal_entries_match_byte_for_byte`（整帧，含 CRC） | ✅ |
@@ -65,7 +65,7 @@ Rust 侧只登记**已存在**的测试，名称与 `cargo test` 输出一致；
 # 全部登记项（Rust 侧）
 cd rust_engine && cargo test --workspace
 # Loom 模型（commit_ts 分配唯一性）
-RUSTFLAGS="--cfg loom" cargo test -p txn --lib loom
+cargo test -p txn --features loom --lib loom_model
 ```
 
 本清单的例外只有 §4 三条：E1 是工具链限制，E2/E3 说明了测试的形态与归属。§1–§3 的每一行都有对应的

@@ -3435,7 +3435,7 @@ impl Engine {
             .await
     }
 
-    async fn remove_import_segments(
+    pub(super) async fn remove_import_segments(
         &self,
         table: &str,
         segments: &[u32],
@@ -3446,7 +3446,11 @@ impl Engine {
         }
         let table = table.to_owned();
         let segments = segments.to_vec();
-        self.flush_leaf(move |engine| {
+        let engine = self.clone_owned();
+        // Startup has no installed engine handle. The chunk store can also own
+        // persistent mappings. Keep its directory sync and the synchronous
+        // catalog batch off the runtime worker.
+        let cleanup = move || {
             let Some((db, id, _)) = engine.storage.catalog.table_record_cached(&table)? else {
                 return Ok(());
             };
@@ -3519,8 +3523,8 @@ impl Engine {
             store.flush()?;
             engine.drop_block_maps(id);
             failed.map_or(Ok(()), Err)
-        })
-        .await
+        };
+        crate::scheduler::scheduler().spawn_blocking(cleanup).await
     }
 
     /// Commits the extents named by COPY. Its columns are already staged, so
