@@ -13,7 +13,7 @@ echo "== Gate D =="
 cd "$here/.." || exit 1
 
 # 1. loom: the commit-ts allocation protocol (exhaustive interleavings)
-RUSTFLAGS="--cfg loom" cargo test -q -p txn --lib loom || status=1
+cargo test -q -p txn --features loom --lib loom_model || status=1
 
 # 2. miri on the FFI-free core (parser/expression/planner are pure Rust)
 #    miri needs a nightly toolchain; the repo pins `nightly-2025-04-04` for it.

@@ -51,9 +51,8 @@ env:
   # These are the *target-scoped* variables, not `RUSTFLAGS`: cargo appends them
   # to the section's list, so the `link-arg=-fuse-ld=mold` in `config.toml`
   # survives and the later `-C target-cpu=` wins. `RUSTFLAGS` would replace the
-  # list wholesale and drop mold. The loom and sanitizer steps set `RUSTFLAGS`
-  # deliberately - they want a clean slate - and pass the linker flag themselves
-  # where it matters.
+  # list wholesale and drop mold. The sanitizer step sets `RUSTFLAGS`
+  # deliberately to instrument the target build.
   #
   # AVX2 baseline (Haswell, 2013). The binary carries no AVX-512: `crc32fast`
   # was the only source of it, and it is patched to a slicing-by-8 stand-in
@@ -1258,8 +1257,9 @@ jobs:
         working-directory: rust_engine
         # Exhaustive interleavings of the `prepare_commit_ts_ += 2` protocol
         # `TxnManager::reserve_commit_ts` / `turn_done` implement, including the
-        # "smallest unfinished ts never runs ahead" rule. Takes ~15 s.
-        run: RUSTFLAGS="--cfg loom" cargo test -p txn --lib loom
+        # "smallest unfinished ts never runs ahead" rule. Scope Loom to txn
+        # because a global --cfg loom disables tokio::fs in storage.
+        run: cargo test -p txn --features loom --lib loom_model
       - name: Miri (pure-Rust front end)
         working-directory: rust_engine
         run: |

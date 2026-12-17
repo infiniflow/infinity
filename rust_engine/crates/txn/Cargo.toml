@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 common.workspace = true
+# Enable the model only in txn. Global --cfg loom disables tokio::fs in storage.
+loom = { version = "0.7", optional = true }
 storage.workspace = true
 tokio.workspace = true
 
@@ -14,12 +16,5 @@ tempfile.workspace = true
 # `#[tokio::test]`: the commit API is async, so a test drives it with `.await`.
 tokio.workspace = true
 
-[target.'cfg(loom)'.dependencies]
-loom = "0.7"
-
-# This crate cannot inherit [workspace.lints] (Cargo forbids mixing the
-# inheritance with an override), so it restates the workspace rule plus its own
-# `loom` cfg, which is only built under `--cfg loom`.
-[lints.rust]
-warnings = "deny"
-unexpected_cfgs = { level = "warn", check-cfg = ['cfg(loom)'] }
+[lints]
+workspace = true

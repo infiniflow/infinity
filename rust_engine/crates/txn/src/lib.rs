@@ -3374,8 +3374,7 @@ async fn read_all_segments(wal_path: &std::path::Path) -> Result<Vec<WalEntry>> 
 #[cfg(test)]
 mod tests;
 
-/// Loom concurrency-model test (run with `RUSTFLAGS="--cfg loom"`):
-///   RUSTFLAGS="--cfg loom" cargo test -p txn --lib loom
+/// Run with `cargo test -p txn --features loom --lib loom_model`.
 ///
 /// Models the **commit-ts reservation and ordered bottom queue** this crate
 /// commits to, which is the part `TxnManager` cannot be instantiated for under
@@ -3390,7 +3389,7 @@ mod tests;
 ///    advances only over the contiguous `Done` prefix of `bottom`; no entry
 ///    left in the queue can be at or below the clock. Reservations that have
 ///    not finished keep their entry and block later `Done` entries behind them.
-#[cfg(loom)]
+#[cfg(all(test, feature = "loom"))]
 mod loom_model {
     use loom::sync::atomic::{AtomicU64, Ordering};
     use loom::sync::{Arc, Mutex};
