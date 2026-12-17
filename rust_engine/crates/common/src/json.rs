@@ -97,10 +97,18 @@ impl Json {
 }
 
 fn fmt_json_float(f: f64) -> String {
-    if f.fract() == 0.0 && f.abs() < 1e15 {
+    let text = if f.fract() == 0.0 && f.abs() < 1e15 {
         format!("{f:.1}")
     } else {
         format!("{f}")
+    };
+    // A float must still parse as a float: an integral rendering such as
+    // 10000000000000000000 would otherwise be re-read as an unsigned integer,
+    // which BSON cannot represent.
+    if text.contains(['.', 'e', 'E']) {
+        text
+    } else {
+        format!("{text}.0")
     }
 }
 
@@ -1061,6 +1069,23 @@ mod tests {
         let text = "some string".to_string();
         let json = Json::Str(text.clone());
         assert_eq!(parse(&json.compact()), Some(Json::Str(text)));
+    }
+
+    #[test]
+    fn compact_keeps_float_numbers_as_floats() {
+        for value in [1e19_f64, -1e19_f64, 1e100_f64, 1e-20_f64] {
+            let json = Json::Float(value);
+            let compact = json.compact();
+            assert!(
+                compact.contains(['.', 'e', 'E']),
+                "a float rendering needs a float marker: {compact}"
+            );
+            match parse(&compact) {
+                Some(Json::Float(got)) => assert_eq!(got, value, "roundtrip: {compact}"),
+                other => panic!("{compact} reparsed as {other:?}"),
+            }
+            assert!(json.to_bson().is_some(), "BSON double for {compact}");
+        }
     }
 
     fn get<'a>(value: &'a Json, key: &str) -> Option<&'a Json> {

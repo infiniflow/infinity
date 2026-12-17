@@ -8362,7 +8362,6 @@ impl Engine {
         if idxs.is_empty() {
             return Ok(Vec::new());
         }
-        let types = self.column_types(table).unwrap_or_default();
         let width = idxs.iter().copied().max().map(|i| i + 1).unwrap_or(0);
         let project = |cells: &[Value]| -> Vec<Value> {
             let mut out = vec![Value::Null; width];
@@ -8374,18 +8373,14 @@ impl Engine {
             out
         };
         if !self.mirror_dirty(table) {
-            if let Ok((_, rows)) = self.read_blocks_pruned(table, idxs, &[]).await {
-                let mut out = Vec::with_capacity(rows.len());
-                for (seq, cells) in rows {
-                    let mut row = vec![Value::Null; width];
-                    for &i in idxs {
-                        if let Some(cell) = cells.get(i) {
-                            row[i] = self.decode_cell(table, &types, i, cell)?;
-                        }
-                    }
-                    out.push((seq, row));
-                }
-                return Ok(out);
+            // Read values, not text: the block's null bitmap is what separates
+            // SQL NULL from a stored text "null" (a JSON null scalar or a
+            // VARCHAR value); decoding the rendered text collapses both.
+            if let Ok((_, rows)) = self.read_blocks_pruned_values(table, idxs, &[]).await {
+                return Ok(rows
+                    .into_iter()
+                    .map(|(seq, cells)| (seq, project(&cells)))
+                    .collect());
             }
         }
         Ok(self

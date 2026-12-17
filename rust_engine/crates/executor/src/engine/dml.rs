@@ -633,17 +633,7 @@ impl Engine {
                 let result =
                     match Box::pin(self.insert_literals_retrying(table, columns, batch)).await {
                         Ok(result) => result,
-                        // A refusal after some batches committed has to say so:
-                        // the committed prefix is durable, and a caller that
-                        // resubmitted the whole request would duplicate it.
-                        Err(error) if inserted > 0 && Self::is_admission_refusal(&error) => {
-                            return Err(Error::Invalid(format!(
-                                "{error}; {inserted} of {total} rows are committed - resubmit \
-                                 from row {}",
-                                inserted + 1
-                            )));
-                        }
-                        Err(error) => return Err(error),
+                        Err(error) => return Err(Self::batched_error(error, inserted, total)),
                     };
                 match result {
                     QueryResult::Inserted { count } => inserted += count,
@@ -681,6 +671,19 @@ impl Engine {
             "the insert kept conflicting for {RETRY_LIMIT} attempts (last: {last}; {})",
             self.txn.conflict_give_up_context()
         )))
+    }
+
+    /// Marks an error raised after some batches of one request committed. The
+    /// committed prefix is durable, so the caller must know it exists and where
+    /// to resume; otherwise a whole-request retry duplicates those rows.
+    fn batched_error(error: Error, inserted: usize, total: usize) -> Error {
+        if inserted == 0 {
+            return error;
+        }
+        Error::Invalid(format!(
+            "{error}; {inserted} of {total} rows are committed - resubmit from row {}",
+            inserted + 1
+        ))
     }
 
     /// Inserts literal rows into `table`. Every front end calls this directly -
@@ -735,18 +738,7 @@ impl Engine {
             match result {
                 Ok(QueryResult::Inserted { count }) => inserted += count,
                 Ok(other) => return Ok(other),
-                // The memory governor refuses per batch, so the batches before
-                // this one are durable: a plain refusal here would leave the
-                // caller unable to tell that from "nothing was written", and a
-                // retry of the whole request would duplicate them.
-                Err(error) if inserted > 0 && Self::is_admission_refusal(&error) => {
-                    return Err(Error::Invalid(format!(
-                        "{error}; {inserted} of {total} rows are committed - resubmit \
-                         from row {}",
-                        inserted + 1
-                    )));
-                }
-                Err(error) => return Err(error),
+                Err(error) => return Err(Self::batched_error(error, inserted, total)),
             }
         }
         Ok(QueryResult::Inserted { count: inserted })

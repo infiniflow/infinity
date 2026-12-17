@@ -600,3 +600,112 @@ async fn legacy_schema_secondary_index_still_sees_indexed_columns() {
         vec![vec!["2".to_string()]]
     );
 }
+
+#[tokio::test]
+async fn exponent_form_json_numbers_survive_memory_block_and_wal() {
+    let compact = |text: &str| common::json::parse(text).unwrap().compact();
+    check_memory_block_wal(
+        &["CREATE TABLE t (id INT, doc JSON);"],
+        "INSERT INTO t VALUES (1, '1e19'), (2, '-1e19'), (3, '1e100');",
+        &[
+            vec![Value::Int(1), Value::Str(compact("1e19"))],
+            vec![Value::Int(2), Value::Str(compact("-1e19"))],
+            vec![Value::Int(3), Value::Str(compact("1e100"))],
+        ],
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn json_null_is_not_sql_null_in_filters() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    h::ok(&e, "CREATE TABLE t (id INT, doc JSON);").await;
+    h::ok(
+        &e,
+        "INSERT INTO t VALUES (1, 'null'), (2, NULL), (3, '{}');",
+    )
+    .await;
+
+    let is_not_null = "SELECT id FROM t WHERE doc IS NOT NULL ORDER BY id;";
+    let is_null = "SELECT id FROM t WHERE doc IS NULL ORDER BY id;";
+    assert_eq!(
+        h::rows(&e, is_not_null).await,
+        vec![vec!["1".to_string()], vec!["3".to_string()]]
+    );
+    assert_eq!(h::rows(&e, is_null).await, vec![vec!["2".to_string()]]);
+
+    // A clean table reads blocks instead of the dirty row-set path.
+    e.flush().await.unwrap();
+    assert_eq!(
+        h::rows(&e, is_not_null).await,
+        vec![vec!["1".to_string()], vec!["3".to_string()]]
+    );
+    assert_eq!(h::rows(&e, is_null).await, vec![vec!["2".to_string()]]);
+
+    // The WAL-only tail after the checkpoint must keep the distinction too.
+    h::ok(&e, "INSERT INTO t VALUES (4, 'null'), (5, NULL);").await;
+    e.txn.sync_wal().await.unwrap();
+    drop(e);
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        h::rows(&e, is_not_null).await,
+        vec![
+            vec!["1".to_string()],
+            vec!["3".to_string()],
+            vec!["4".to_string()],
+        ]
+    );
+    assert_eq!(
+        h::rows(&e, is_null).await,
+        vec![vec!["2".to_string()], vec!["5".to_string()]]
+    );
+}
+
+async fn batched_encoder_failure_reports_progress(retry_entry: bool) {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    h::ok(&e, "CREATE TABLE t (id INT, doc JSON);").await;
+    let total = Engine::MAX_APPEND_ROWS + 1;
+    let mut rows: Vec<Vec<parser::Literal>> = (0..total)
+        .map(|i| {
+            vec![
+                parser::Literal::Int(i as i64),
+                parser::Literal::Str("1".to_string()),
+            ]
+        })
+        .collect();
+    rows[total - 1][1] = parser::Literal::Str("18446744073709551615".to_string());
+    let result = if retry_entry {
+        e.insert_literals_retrying("default_db.t", None, rows).await
+    } else {
+        e.insert_literals("default_db.t", None, rows).await
+    };
+    let err = result
+        .expect_err("the later batch cannot be encoded")
+        .to_string();
+    assert!(
+        err.contains(&format!(
+            "{} of {total} rows are committed - resubmit from row {total}",
+            Engine::MAX_APPEND_ROWS
+        )),
+        "{err}"
+    );
+    assert_eq!(e.row_count("t").unwrap(), Engine::MAX_APPEND_ROWS);
+}
+
+#[tokio::test]
+async fn later_batch_encoder_failure_reports_committed_prefix() {
+    batched_encoder_failure_reports_progress(false).await;
+}
+
+#[tokio::test]
+async fn retrying_batch_encoder_failure_reports_committed_prefix() {
+    batched_encoder_failure_reports_progress(true).await;
+}
