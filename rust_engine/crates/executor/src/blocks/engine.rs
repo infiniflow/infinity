@@ -3670,9 +3670,16 @@ impl Engine {
     /// them - a tail of B lost at every reopen that raced a checkpoint
     /// (`ix_08: 238 rows after restart, expected 325`).
     pub fn recover_block_floors(&self) -> Result<std::collections::HashMap<String, u64>> {
+        self.replay_block_floors(|_| true)
+    }
+
+    pub(crate) fn replay_block_floors(
+        &self,
+        mirrored: impl Fn(u64) -> bool,
+    ) -> Result<std::collections::HashMap<String, u64>> {
         let mut floors = std::collections::HashMap::new();
         for meta in self.storage.catalog.list_tables()? {
-            let floor = self.restore_blocks(&meta.name)?;
+            let floor = self.block_replay_floor(&meta.name, &mirrored)?;
             // The replay names a table the way the WAL does (`default_db.t`), so
             // the key has to be that form even when the catalog lists a bare one.
             floors.insert(self.qualified_table(&meta.name), floor);
@@ -3692,6 +3699,10 @@ impl Engine {
     /// bytes, and it is why `appends:`/`append_ts:`/`deletes:` do not have to be
     /// persisted anywhere the reference would not have them.
     pub(crate) fn restore_blocks(&self, table: &str) -> Result<u64> {
+        self.block_replay_floor(table, &|_| true)
+    }
+
+    fn block_replay_floor(&self, table: &str, mirrored: &impl Fn(u64) -> bool) -> Result<u64> {
         let table = self.qualified_table(table);
         let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
             return Ok(0);
@@ -3738,7 +3749,13 @@ impl Engine {
                 appends.push(total);
                 append_ts.push(create.create_ts);
                 appends_copy.push(0);
-                newest = newest.max(create.create_ts);
+                // An import proves only that its own segment is durable. Its
+                // timestamp cannot cover earlier buffered rows in other segments.
+                if mirrored(create.create_ts) {
+                    newest = newest.max(create.create_ts);
+                } else {
+                    self.txn.observe_recovered_ts(create.create_ts);
+                }
                 segment_first_ts
                     .entry(id.segment_id)
                     .or_insert(create.create_ts);

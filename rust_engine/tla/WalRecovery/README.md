@@ -11,8 +11,9 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 | `Commit`, `ApplyRows`, `ApplyCatalog`, `Ack` | `txn/src/lib.rs` commit pipeline, `apply_split`, `flush_after_commit` |
 | `Fsync` (Mode 1), `TimerFsync` (Mode 2), `FlushStore`, `synced` | `sync_wal_to_seq`/timer, `flush`, `wal_flush` modes |
 | `WriteCheckpointFrame`, `WalCheckpoint`, `frame` (odd payload) | `append_checkpoint_flushed`, `write_checkpoint_owned` |
+| `PrepareImport` publishes a segment independently of the mirror | `commit_import_chunk_owned` and `publish_import_blocks` before the WAL append |
 | `MirrorAll`, per-table `block_floor` derived from `NewEvents(t)` (append create + delete stamp), `mirrored_ts` | `flush_blocks`, block version `create_ts`/`deleted` stamps, `admin.rs` |
-| `RecoveredRowsRule(t)` from per-table floor; `RecoveredCatalogRule` from frame | `recover_into_floors`, startup replay in `statements.rs` |
+| `RecoveredRowsRule(t)` from per-table floor and `RecoveredCatalogRule` from frame | `recover_into_floors`, startup replay in `statements.rs` |
 | `Cleanup` pruning at `min(frame, mirrored_ts, synced)`, `protected_records` = the frame record (id 0) plus newer records in its segment (reset when a new frame starts a fresh protected set) | `cleanup`, `drop_sealed_wal_up_to`, `checkpoint_frame_segments` |
 | `ValidLen`/`CrashMidCorrupt` vs `CrashTornTail` | `decode_entries`, `truncate_torn_tail` |
 | `CrashProcess`, `CrashPowerLoss`, `acked_at_fault`, `fault_survivors` | kernel writes surviving process crash vs fsynced prefix on power loss; per-fault history |
@@ -22,7 +23,7 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 
 `TypeOK`, `RecoveredCatalogExact`, `RecoveredRowsExact`,
 `ReopenResetsMirrored`, `FrameFromSynced`, `SyncedDataFlushed`,
-`BlockFloorCoversEvents`, `FrameDoesNotSkipRows`, `AckedSurvivesProcess`,
+`BlockFloorCoversEvents`, `ReplayFloorIsPrefix` (import configuration), `FrameDoesNotSkipRows`, `AckedSurvivesProcess`,
 `FaultHistoryRecovered`, `ProtectedRecordsKept`, `FrameRecordKept`,
 `RecoveredDoesNotLoseData`, `MidCorruptStops`.
 
@@ -35,7 +36,14 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 - The frame samples the synced floor under the commit lock. Rust tests cover
   size rotation on reopen, failure to reopen or sync a rotated WAL, and the
   physical append sequence. The model abstracts these file operations.
-- Three fixed transactions: tx1 appends table 1, tx2 appends table 2, tx3
+- `WalRecoveryImport.cfg` uses tx2 for COPY on table 1. A version file may
+  survive a crash before the WAL append. Its timestamp covers that segment
+  alone. The replay floor covers a contiguous prefix of row changes. Rust
+  checks the retained WAL for ordinary append and compaction stamps in
+  `replay_block_floors`. The model abstracts individual files and staging
+  directories. The Rust test `replay_insert_before_a_later_copy_survives_two_reopens`
+  checks inserts and deletes across startup checkpoints and a full flush.
+- The other configurations use three fixed transactions. Tx1 appends table 1, tx2 appends table 2, tx3
   deletes in table 1 (so delete stamps can exceed an append-only floor).
 - Two tables; at most two crash/reopen cycles; `Mode` is 0=`OnlyWrite`,
   1=`FlushAtOnce`, 2=`FlushPerSecond`.
@@ -67,6 +75,7 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
 | `WalRecoveryNonPackable.cfg` | table 2 unpackable, Mode 1 | exit 0, 477,215 distinct states, complete |
 | `WalRecoveryMode0.cfg` | all packable, Mode 0 (`OnlyWrite`, no background fsync) | exit 0, 608,967 distinct states, complete |
 | `WalRecoveryMode2.cfg` | all packable, Mode 2 (`FlushPerSecond`, `TimerFsync`) | exit 0, 1,442,313 distinct states, complete |
+| `WalRecoveryImport.cfg` | COPY on table 1, Mode 1 | exit 0, 913,926 distinct states, complete |
 | `WalRecoveryAfterReopen.cfg` | focused post-reopen cleanup/crash regression | exit 0, 962,169 distinct states, complete |
 
 The all-packable config reaches a nonzero `mirrored_ts` before reopening (the
@@ -78,6 +87,7 @@ The all-packable config reaches a nonzero `mirrored_ts` before reopening (the
 |---|---|---|
 | `frame_only_cleanup` | `Cleanup` prunes by `min(frame, synced)`, ignoring `mirrored_ts` | `RecoveredRowsExact` |
 | `frame_only_cleanup_after_reopen` | same cleanup mutation run with `WalRecoveryAfterReopen.cfg` (two-crash history) | `RecoveredDoesNotLoseData` |
+| `import_advances_floor` | in `PrepareImport` replace the unchanged floor with `block_floor' = [block_floor EXCEPT ![TxTable(tx)] = next_ts + 2]` and run `WalRecoveryImport.cfg` | `ReplayFloorIsPrefix` |
 | `global_floor` | `RecoveredRowsRule` uses max of both table floors (run with `WalRecoveryNonPackable.cfg`) | `FaultHistoryRecovered` |
 | `skip_bad_record` | `ValidLen = Len(wal)` (reads past mid-log corruption) | `MidCorruptStops` |
 | `no_mirror_reset` | `Reopen` leaves old `mirrored_ts` instead of resetting to 0 | `ReopenResetsMirrored` |

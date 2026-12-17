@@ -187,6 +187,44 @@ async fn replay_populate_index() {
     h::ok(&e, "SHOW TABLE default_db.tb1 INDEX index1;").await;
 }
 
+#[tokio::test]
+async fn replay_insert_before_a_later_copy_survives_two_reopens() {
+    let dir = tempdir().unwrap();
+    let csv = dir.path().join("rows.csv");
+    tokio::fs::write(&csv, "3,imported\n").await.unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    create_table(&e).await;
+    h::ok(
+        &e,
+        "INSERT INTO tb1 VALUES (0, 'removed'), (1, 'original');",
+    )
+    .await;
+    e.flush().await.unwrap();
+    h::ok(&e, "DELETE FROM tb1 WHERE col1 = 0;").await;
+    h::ok(&e, "INSERT INTO tb1 VALUES (2, 'buffered');").await;
+    h::ok(
+        &e,
+        &format!("COPY tb1 FROM '{}' WITH (FORMAT CSV);", csv.display()),
+    )
+    .await;
+    // A startup checkpoint flushes the catalog but leaves replayed rows buffered.
+    drop(e);
+    for attempt in 0..3 {
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            h::rows(&reopened, "SELECT col1 FROM tb1 ORDER BY col1;").await,
+            vec![vec!["1"], vec!["2"], vec!["3"]]
+        );
+        if attempt == 1 {
+            reopened.flush().await.unwrap();
+        }
+    }
+}
+
 /// C++ `src/unit_test/storage/new_catalog/replay_import_ut.cpp:65`
 /// (`TestTxnReplayImport.test_import0`): two imports of two 8192-row blocks
 /// replay to 32768 rows.

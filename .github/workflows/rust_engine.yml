@@ -336,6 +336,11 @@ jobs:
             -config rust_engine/tla/WalRecovery/WalRecovery.cfg \
             -metadir .scratch/tla/WalRecovery/state -workers 4 \
             rust_engine/tla/WalRecovery/WalRecovery.tla
+          run_tlc .scratch/tla/WalRecovery/tlc-import.log \
+            -cleanup -teSpecOutDir .scratch/tla/WalRecovery \
+            -config rust_engine/tla/WalRecovery/WalRecoveryImport.cfg \
+            -metadir .scratch/tla/WalRecovery/state-import -workers 4 \
+            rust_engine/tla/WalRecovery/WalRecovery.tla
           run_tlc .scratch/tla/WalRecovery/tlc-nonpackable.log \
             -cleanup -teSpecOutDir .scratch/tla/WalRecovery \
             -config rust_engine/tla/WalRecovery/WalRecoveryNonPackable.cfg \

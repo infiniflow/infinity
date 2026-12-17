@@ -2229,9 +2229,7 @@ impl TxnManager {
                     .fetch_max(entry.commit_ts, Ordering::SeqCst);
                 // `CommitReplayTxn`: a replayed entry moves both pointers to its
                 // own commit ts, so the live clock resumes above it.
-                self.current_ts.fetch_max(entry.commit_ts, Ordering::SeqCst);
-                self.prepare_commit_ts
-                    .fetch_max(entry.commit_ts, Ordering::SeqCst);
+                self.observe_recovered_ts(entry.commit_ts);
                 applied += 1;
             }
         }
@@ -2239,10 +2237,16 @@ impl TxnManager {
         // without a WAL. Resume above the timestamps stored in those blocks
         // so the restored rows are visible and new commits cannot reuse them.
         if let Some(&block_ts) = block_floors.values().max() {
-            self.current_ts.fetch_max(block_ts, Ordering::SeqCst);
-            self.prepare_commit_ts.fetch_max(block_ts, Ordering::SeqCst);
+            self.observe_recovered_ts(block_ts);
         }
         Ok(applied)
+    }
+
+    /// Startup only. A durable block stamp must never be reused, even if its
+    /// segment was published independently of the table's replay floor.
+    pub fn observe_recovered_ts(&self, ts: TxnTimeStamp) {
+        self.current_ts.fetch_max(ts, Ordering::SeqCst);
+        self.prepare_commit_ts.fetch_max(ts, Ordering::SeqCst);
     }
 
     /// The replay floor: the timestamp the newest checkpoint frame covers.

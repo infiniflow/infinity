@@ -60,7 +60,7 @@ pass.
 |---|---|---|---|
 | [`TxnCommit`](TxnCommit/README.md) | S1 | `txn/src/lib.rs` commit/turn/bottom/visibility | `TxnCommit.cfg` |
 | [`CheckpointSchema`](CheckpointSchema/README.md) | S2 | `executor/src/engine/admin.rs`, `blocks/engine.rs`, `query.rs`, `statements.rs` | `CheckpointSchema.cfg` |
-| [`WalRecovery`](WalRecovery/README.md) | S3 | `storage/src/wal/*`, `txn/src/lib.rs`, `executor/src/engine/statements.rs` | `WalRecovery.cfg`, `WalRecoveryNonPackable.cfg`, `WalRecoveryMode0.cfg`, `WalRecoveryMode2.cfg`, `WalRecoveryAfterReopen.cfg` |
+| [`WalRecovery`](WalRecovery/README.md) | S3 | `storage/src/wal/*`, `txn/src/lib.rs`, `executor/src/engine/statements.rs` | `WalRecovery.cfg`, `WalRecoveryNonPackable.cfg`, `WalRecoveryMode0.cfg`, `WalRecoveryMode2.cfg`, `WalRecoveryImport.cfg`, `WalRecoveryAfterReopen.cfg` |
 | [`MvccConflict`](MvccConflict/README.md) | S4 | `txn/src/conflict.rs`, `txn/src/lib.rs`, `executor/src/engine/dml.rs` | `MvccConflict.cfg` |
 | [`RowAllocator`](RowAllocator/README.md) | S5 | `executor/src/engine/state.rs`, `statements.rs`, `admin.rs` | `RowAllocator.cfg`, `RowAllocatorCompact.cfg` |
 | [`MemIndexLifecycle`](MemIndexLifecycle/README.md) | S6 | `executor/src/engine/index_build.rs`, `reclaim.rs`, `bg_task.rs`, `import.rs` | `MemIndexLifecycle.cfg` |
@@ -76,6 +76,7 @@ Latest local complete-enumeration results (all on TLC
 | `WalRecoveryNonPackable.cfg` | 477,215 | exit 0, complete |
 | `WalRecoveryMode0.cfg` | 608,967 | exit 0, complete |
 | `WalRecoveryMode2.cfg` | 1,442,313 | exit 0, complete |
+| `WalRecoveryImport.cfg` | 913,926 | exit 0, complete |
 | `WalRecoveryAfterReopen.cfg` | 962,169 | exit 0, complete |
 | `MvccConflict.cfg` | 478,501 | exit 0, complete |
 | `RowAllocator.cfg` | 7,685 | exit 0, complete |

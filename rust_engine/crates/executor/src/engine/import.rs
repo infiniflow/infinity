@@ -48,7 +48,15 @@ impl Engine {
     /// the import commits before it inserts into the tails (`import_literal_rows`
     /// commits, then stages). What it protects is the segment's shape, so a
     /// partial chunk cannot be published under it.
-    async fn stage_import(&self, table: &str, txn_id: u64) -> ImportStaging<'_> {
+    async fn stage_import(&self, table: &str, txn_id: u64) -> Result<ImportStaging<'_>> {
+        // An interrupted COPY can leave partial blocks before its transaction
+        // ID reaches the WAL. Never adopt them when a new process reuses the ID.
+        let root = self.import_staging_root(txn_id);
+        if let Err(err) = tokio::fs::remove_dir_all(&root).await {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err(Error::io(&root, err));
+            }
+        }
         let key = self.table_key(table);
         let row_counter = {
             // Exclusive: a dump holds the read side of `flush_lock` across its
@@ -61,18 +69,18 @@ impl Engine {
             entry.staging_imports += 1;
             entry.row_counter
         };
-        ImportStaging {
+        Ok(ImportStaging {
             engine: self,
             key,
             table: self.qualified_table(table),
-            root: self.import_staging_root(txn_id),
+            root,
             cursor: None,
             row_counter,
             segments: Vec::new(),
             batches: Vec::new(),
             staged: Vec::new(),
             committed: false,
-        }
+        })
     }
 
     async fn finish_copy_staging(
@@ -292,7 +300,7 @@ impl Engine {
         // dumps from the staging loop. Marking the table for the duration keeps
         // the append path's capacity/quota triggers off - see
         // `TableEntry::staging_imports`.
-        let mut staging = self.stage_import(table, txn.id).await;
+        let mut staging = self.stage_import(table, txn.id).await?;
         let staged = async {
             loop {
                 let mut batch: Vec<Vec<Literal>> = Vec::with_capacity(Self::COPY_BATCH_ROWS);
@@ -543,7 +551,7 @@ impl Engine {
     ) -> Result<QueryResult> {
         let txn = self.txn.begin();
         let types = self.column_types(table)?;
-        let mut staging = self.stage_import(table, txn.id).await;
+        let mut staging = self.stage_import(table, txn.id).await?;
         let staged = async {
             for batch in rows.chunks(Self::COPY_BATCH_ROWS) {
                 self.stage_import_batch(table, batch, &[], &types, &mut staging)
@@ -743,7 +751,7 @@ impl Engine {
             .read_import_source(self.open_binary_vector_reader(table, path, elem_width))
             .await?;
         let txn = self.txn.begin();
-        let mut staging = self.stage_import(table, txn.id).await;
+        let mut staging = self.stage_import(table, txn.id).await?;
         let staged = async {
             loop {
                 // The records as their block-file bytes. A complete block is
@@ -930,7 +938,7 @@ impl Engine {
             .build()
             .map_err(|e| Error::Invalid(format!("import: {e}")))?;
         let txn = self.txn.begin();
-        let mut staging = self.stage_import(table, txn.id).await;
+        let mut staging = self.stage_import(table, txn.id).await?;
         let staged = async {
             // Row groups can end in the middle of a storage block. Carry
             // that suffix into the next group and stage only one final tail.
@@ -1403,6 +1411,24 @@ mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn a_reused_import_id_discards_partial_blocks_before_staging() {
+        let dir = tempfile::tempdir().unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let txn = engine.txn.begin();
+        let stale = engine
+            .import_staging_root(txn.id)
+            .join("db_1/tbl_0/seg_0/blk_0");
+        tokio::fs::create_dir_all(&stale).await.unwrap();
+        tokio::fs::write(stale.join(".0.col.tmp"), b"partial")
+            .await
+            .unwrap();
+        let _staging = engine.stage_import("default_db.t", txn.id).await.unwrap();
+        assert!(!tokio::fs::try_exists(stale).await.unwrap());
+    }
+
+    #[tokio::test]
     async fn copy_publishes_its_extent_past_an_unstamped_reservation() {
         let dir = tempfile::tempdir().unwrap();
         let engine = Engine::open_async(dir.path(), Default::default())
@@ -1423,7 +1449,7 @@ mod tests {
         // ends at that unstamped entry.
         engine.reserve_rows(table, 1, false).await.unwrap();
         let txn = engine.txn.begin();
-        let mut staging = engine.stage_import(table, txn.id).await;
+        let mut staging = engine.stage_import(table, txn.id).await.unwrap();
         engine
             .stage_import_batch(
                 table,
