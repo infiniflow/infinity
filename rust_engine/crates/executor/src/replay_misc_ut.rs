@@ -222,6 +222,23 @@ async fn a_prepared_import_needs_a_wal_record_to_become_visible() {
         .await
         .unwrap();
     assert_eq!(h::count(&e, "tb1").await, 0);
+    // Restart halfway through rollback, after blk_0 was removed. The remaining
+    // block must be gone before the same segment ID becomes available again.
+    let leftover = e.blocks_root().join(storage::format::block_dir(
+        id.db_id,
+        id.table_id,
+        id.segment_id,
+        1,
+    ));
+    drop(e);
+    tokio::fs::create_dir_all(&leftover).await.unwrap();
+    let marker = staging.join("rollback");
+    tokio::fs::write(&marker, b"rollback").await.unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert!(!tokio::fs::try_exists(leftover).await.unwrap());
+    assert!(!tokio::fs::try_exists(marker).await.unwrap());
     h::ok(&e, &copy).await;
     drop(e);
     tokio::fs::create_dir_all(staging).await.unwrap();

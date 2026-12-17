@@ -61,7 +61,6 @@ impl Engine {
             return Ok(());
         }
         for meta in self.storage.catalog.list_tables()? {
-            let mut abandoned = Vec::new();
             let db = self.database_id_of(&meta.name);
             let table = format!("db_{db}/tbl_{}", meta.id);
             for txn_id in &staging {
@@ -72,33 +71,60 @@ impl Engine {
                     };
                     // Adoption renames blk_* into data, leaving the empty staging
                     // segment behind. Unrelated files may come from a restore.
-                    let version = self
-                        .blocks_root()
-                        .join(storage::format::block_dir(db, meta.id, id, 0))
-                        .join(storage::format::VERSION_FILE);
-                    let bytes = match tokio::fs::read(&version).await {
-                        Ok(bytes) => bytes,
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                        Err(err) => return Err(Error::io(&version, err)),
-                    };
-                    let block = storage::format::BlockVersionFile::decode(&bytes)
-                        .map_err(|err| Error::Storage(format!("{}: {err}", version.display())))?;
-                    if block
-                        .created
-                        .get(0)
-                        .is_some_and(|c| !committed(c.create_ts))
+                    let marker = dir.join(format!("seg_{id}/rollback"));
+                    if !tokio::fs::try_exists(&marker)
+                        .await
+                        .map_err(|e| Error::io(&marker, e))?
                     {
-                        abandoned.push(id);
+                        let version = self
+                            .blocks_root()
+                            .join(storage::format::block_dir(db, meta.id, id, 0))
+                            .join(storage::format::VERSION_FILE);
+                        let bytes = match tokio::fs::read(&version).await {
+                            Ok(bytes) => bytes,
+                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                            Err(err) => return Err(Error::io(&version, err)),
+                        };
+                        let block =
+                            storage::format::BlockVersionFile::decode(&bytes).map_err(|err| {
+                                Error::Storage(format!("{}: {err}", version.display()))
+                            })?;
+                        if block.created.get(0).is_none_or(|c| committed(c.create_ts)) {
+                            continue;
+                        }
                     }
+                    self.rollback_adopted_segment(&meta.name, id, marker)
+                        .await?;
                 }
-            }
-            if !abandoned.is_empty() {
-                self.remove_import_segments(&meta.name, &abandoned, None)
-                    .await?;
-                self.invalidate_block_mirror(&meta.name);
             }
         }
         Ok(())
+    }
+
+    async fn rollback_adopted_segment(
+        &self,
+        table: &str,
+        id: u32,
+        marker: std::path::PathBuf,
+    ) -> Result<()> {
+        // Persist intent before any block is removed. On restart the first
+        // block's version may already be gone. Directory sync has no async API.
+        let scheduler = crate::scheduler::scheduler();
+        let intent = marker.clone();
+        scheduler
+            .spawn_blocking(move || storage::format::write_synced_direct(&intent, b"rollback"))
+            .await
+            .map_err(|e| Error::io(&marker, e))?;
+        self.remove_import_segments(table, &[id], None).await?;
+        self.invalidate_block_mirror(table);
+        tokio::fs::remove_file(&marker)
+            .await
+            .map_err(|e| Error::io(&marker, e))?;
+        let removed = marker.clone();
+        scheduler
+            .spawn_blocking(move || storage::format::sync_parent(&removed))
+            .await
+            .map_err(|e| Error::io(&marker, e))
     }
 
     pub(crate) fn import_gate(&self, table: &str) -> Arc<tokio::sync::RwLock<()>> {

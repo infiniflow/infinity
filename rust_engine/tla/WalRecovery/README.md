@@ -47,7 +47,10 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
   independently against the persisted catalog and valid WAL prefix.
   `recover_import_staging` rolls back adopted segments left by interrupted COPY.
   `a_prepared_import_needs_a_wal_record_to_become_visible` exercises both
-  a missing WAL frame and a surviving frame with residual staging directories.
+  a missing WAL frame, interrupted rollback after removing the first block,
+  and a surviving frame with residual staging directories. The model treats
+  rollback as one step. Rust persists the rollback marker before deleting any
+  blocks and clears it after cleanup so a second restart can resume the work.
 - The other configurations use three fixed transactions. Tx1 appends table 1, tx2 appends table 2, tx3
   deletes in table 1 (so delete stamps can exceed an append-only floor).
 - Two tables; at most two crash/reopen cycles; `Mode` is 0=`OnlyWrite`,
