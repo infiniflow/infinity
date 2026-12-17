@@ -451,6 +451,12 @@ impl Engine {
             // this map, so without it a reopened table never indexes the rows
             // written after the restart and their dump finds nothing to seal.
             entry.secondary.indexes.entry(im.id).or_default();
+            // A patch committed earlier changed a column this index reads and
+            // may have left its chunks/tail inexact: keep skipping the index
+            // until a full rebuild clears the mark.
+            if dir.join("stale_postings").is_file() {
+                entry.secondary.stale.insert(im.id);
+            }
         }
         // The rows no chunk covers go into the memory tail; the normal
         // capacity/quota rules dump them later.
@@ -1379,6 +1385,11 @@ impl Engine {
         } else {
             self.install_secondary_build(build);
         }
+        // A build over every segment replaces the index from the rows (which
+        // already carry the patched values), so its postings are exact again.
+        if only_segment.is_none() {
+            self.clear_secondary_index_stale(table, index_id);
+        }
         Ok(())
     }
 
@@ -1392,6 +1403,7 @@ impl Engine {
     ) -> Result<()> {
         let scheduler = crate::scheduler::scheduler();
         let engine = self.clone_owned();
+        let clear_table = table.clone();
         let (mut build, spans) = scheduler
             .spawn_blocking(move || engine.start_secondary_build(&table, &column, index_id))
             .await?;
@@ -1405,6 +1417,7 @@ impl Engine {
                 .await?;
         }
         self.install_secondary_build(build);
+        self.clear_secondary_index_stale(&clear_table, index_id);
         Ok(())
     }
 
@@ -4808,6 +4821,124 @@ impl Engine {
         );
     }
 
+    /// Where a secondary index records that its published postings are no
+    /// longer exact (an in-place update changed a low-cardinality column).
+    pub(crate) fn stale_marker_path(
+        &self,
+        table: &str,
+        index_id: u64,
+    ) -> Option<std::path::PathBuf> {
+        let qualified = self.qualified_table(table);
+        let meta = self.storage.catalog.get_table_by_name(&qualified).ok()??;
+        let db_id = self.database_id_of(&qualified);
+        Some(self.blocks_root().join(format!(
+            "db_{db_id}/tbl_{}/idx_{index_id}/stale_postings",
+            meta.id
+        )))
+    }
+
+    /// Marks every secondary index reading one of `columns` stale, durably:
+    /// a lookup on a marked index skips its chunks/tail and lets the caller
+    /// decode rows instead. Called before an in-place update commits and again
+    /// when its `WalCmd::Patch` frame is replayed.
+    pub(crate) fn mark_secondary_indexes_stale_for_columns(
+        &self,
+        table: &str,
+        columns: &[String],
+    ) -> Result<()> {
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let qualified = self.qualified_table(table);
+        let indexes = self
+            .storage
+            .catalog
+            .indexes_of_table(&qualified)
+            .unwrap_or_default();
+        if indexes.is_empty() {
+            return Ok(());
+        }
+        let tkey = self.table_key(&qualified);
+        let targets: Vec<u64> = indexes
+            .iter()
+            .filter(|im| {
+                is_secondary_kind(&im.index_type)
+                    && columns.iter().any(|column| column == &im.column)
+            })
+            .map(|im| im.id)
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        // Write every missing marker before touching the in-memory flag. A
+        // previous attempt can have set the flag and failed before its file
+        // write; a retry must write the file again rather than skipping an
+        // already-marked index (otherwise a crash after the retry's commit
+        // would reopen without the stale mark).
+        for &id in &targets {
+            let Some(path) = self.stale_marker_path(&qualified, id) else {
+                continue;
+            };
+            if path.is_file() {
+                continue;
+            }
+            if let Some(parent) = path.parent() {
+                storage::format::create_dir_all_synced(parent)
+                    .map_err(|e| Error::Storage(format!("stale marker dir: {e}")))?;
+            }
+            storage::definition::format::write_synced(&path, b"")
+                .map_err(|e| Error::Storage(format!("stale marker {}: {e}", path.display())))?;
+        }
+        let mut tables = self.tables.lock().unwrap();
+        let entry = tables.entry(tkey).or_default();
+        for id in targets {
+            entry.secondary.stale.insert(id);
+        }
+        Ok(())
+    }
+
+    /// Drops `index_id`'s stale mark after a full rebuild from the rows (and
+    /// removes its persisted marker).
+    pub(crate) fn clear_secondary_index_stale(&self, table: &str, index_id: u64) {
+        let qualified = self.qualified_table(table);
+        let tkey = self.table_key(&qualified);
+        {
+            let mut tables = self.tables.lock().unwrap();
+            if let Some(entry) = tables.get_mut(&tkey) {
+                entry.secondary.stale.remove(&index_id);
+            }
+        }
+        if let Some(path) = self.stale_marker_path(&qualified, index_id) {
+            let _ = storage::chunk_store::chunk_store().remove(&path);
+        }
+    }
+
+    /// Whether `column`'s secondary index may hold a stale/missing posting; a
+    /// lookup on it returns `None` so the caller decodes rows with the patch
+    /// overlay instead.
+    pub(crate) fn secondary_column_stale(&self, table: &str, column: &str) -> bool {
+        let tkey = self.table_key(table);
+        // The hot path (a table that never patched an indexed column) answers
+        // from the in-memory registry without reading the catalog.
+        {
+            let tables = self.tables.lock().unwrap();
+            let Some(entry) = tables.get(&tkey) else {
+                return false;
+            };
+            if entry.secondary.stale.is_empty() {
+                return false;
+            }
+        }
+        let ids = self.secondary_index_ids_on_column(table, column);
+        if ids.is_empty() {
+            return false;
+        }
+        let tables = self.tables.lock().unwrap();
+        tables
+            .get(&tkey)
+            .is_some_and(|entry| ids.iter().any(|id| entry.secondary.stale.contains(id)))
+    }
+
     pub(crate) fn index_lookup(
         &self,
         table: &str,
@@ -4875,6 +5006,9 @@ impl Engine {
 
     /// One column's (or one functional expression's) rows whose key is `value`.
     fn index_lookup_one(&self, table: &str, column: &str, value: &Literal) -> Option<Vec<u64>> {
+        if self.secondary_column_stale(table, column) {
+            return None;
+        }
         if self.float_secondary_index(table, column) {
             // A float equality is the interval `[v, v]`, which
             // `float_key_range` widens to the keys earlier builds rounded.
@@ -5150,6 +5284,9 @@ impl Engine {
         column: &str,
         ranges: &[(Value, Value)],
     ) -> Option<Vec<u64>> {
+        if self.secondary_column_stale(table, column) {
+            return None;
+        }
         let tkey = self.table_key(table);
         let schema = self.table_schema(table).unwrap_or_default();
         let col = schema.iter().position(|c| c == column);
@@ -5304,6 +5441,9 @@ impl Engine {
         ranges: &[(Value, Value)],
     ) -> Option<Vec<u64>> {
         use storage::secondary_lowcard::LowCardKey;
+        if self.secondary_column_stale(table, column) {
+            return None;
+        }
         let mut terms: Vec<(Vec<u8>, Vec<u8>)> = ranges
             .iter()
             .filter_map(|(lo, hi)| match (lo, hi) {

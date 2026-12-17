@@ -1,0 +1,95 @@
+# name: test/sql/dml/update_patches.slt
+# description: In-place UPDATE (column patch) for unindexed and low-cardinality indexed columns
+# group: [dml, update]
+
+statement ok
+SET CONFIG patch_update on;
+
+statement ok
+DROP TABLE IF EXISTS up;
+
+statement ok
+CREATE TABLE up (id INT, a INT, s VARCHAR, flag BOOL);
+
+statement ok
+INSERT INTO up VALUES (1,10,'x',true),(2,20,'y',false),(3,30,'z',true),(4,40,'w',false);
+
+statement ok
+FLUSH DATA;
+
+statement ok
+CREATE INDEX up_flag ON up (flag);
+
+# Unindexed columns patch in place: rows, values and filtering stay exact.
+statement ok
+UPDATE up SET a = a + 100, s = 'patched' WHERE id = 2;
+
+query IIT rowsort
+SELECT id, a, s FROM up;
+----
+1 10 x
+2 120 patched
+3 30 z
+4 40 w
+
+query I
+SELECT count(*) FROM up WHERE a >= 120;
+----
+1
+
+# A second update whose WHERE reads the already patched column.
+statement ok
+UPDATE up SET a = 300 WHERE a >= 120;
+
+query IIT rowsort
+SELECT id, a, s FROM up;
+----
+1 10 x
+2 300 patched
+3 30 z
+4 40 w
+
+# A low-cardinality secondary index column patches in place; the dirty index
+# is skipped by lookups while scans decode the patched rows.
+statement ok
+UPDATE up SET flag = false WHERE id = 1;
+
+statement ok
+UPDATE up SET flag = true WHERE id = 2;
+
+query I
+SELECT count(*) FROM up WHERE flag = false;
+----
+2
+
+query I
+SELECT count(*) FROM up WHERE flag = true;
+----
+2
+
+statement ok
+FLUSH DATA;
+
+query IIT rowsort
+SELECT id, a, s FROM up;
+----
+1 10 x
+2 300 patched
+3 30 z
+4 40 w
+
+query I
+SELECT count(*) FROM up WHERE flag = false;
+----
+2
+
+query I
+SELECT count(*) FROM up WHERE flag = true;
+----
+2
+
+statement ok
+DROP TABLE up;
+
+statement ok
+SET CONFIG patch_update off;

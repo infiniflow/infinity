@@ -5751,6 +5751,12 @@ pub(crate) struct SecondaryIndexes {
     pub(crate) chunk_meta: HashMap<u64, Vec<(u64, usize)>>,
     /// Indexes whose memory map is a tail backed by on-disk chunks.
     pub(crate) disk_backed: std::collections::HashSet<u64>,
+    /// Index ids whose sealed chunks/tail may hold a stale posting (an
+    /// in-place update changed a low-cardinality column a secondary index
+    /// reads). Lookups skip a stale index and fall back to decoding rows; a
+    /// full rebuild clears the mark. Persisted next to the index's chunks
+    /// (`idx_{id}/stale_postings`) so a restart does not trust the old chunks.
+    pub(crate) stale: std::collections::HashSet<u64>,
     /// Functional indexes of this table, keyed by the expression the catalog
     /// stores as the index's column (`lower(name)`).
     pub(crate) functional: HashMap<String, FunctionalIndex>,
@@ -5823,6 +5829,7 @@ impl Default for TableEntry {
             mirror_dirty: false,
             mirror_epoch: 0,
             mirror_rows: None,
+            patches: Default::default(),
         }
     }
 }
@@ -5976,11 +5983,22 @@ impl TableEntry {
         // The buffer is columnar, so the structure's own overhead is a small
         // fixed amount per column - and **nothing** when no row is buffered:
         // an empty table must report zero, or every quota check counts the
-        // columns of every table it has ever seen.
-        if self.pending_rows.is_empty() {
-            return 0;
-        }
-        self.pending_bytes + self.pending_rows.column_count() * std::mem::size_of::<Vec<Value>>()
+        // columns of every table it has ever seen. In-place update cells are
+        // unsealed memory too: their journal bytes join the ledger so the
+        // memory governor dumps (and folds) a table whose only resident write
+        // is a patch journal.
+        let pending = if self.pending_rows.is_empty() {
+            0
+        } else {
+            self.pending_bytes
+                + self.pending_rows.column_count() * std::mem::size_of::<Vec<Value>>()
+        };
+        let patches = self
+            .patches
+            .read()
+            .map(|journal| journal.bytes())
+            .unwrap_or(0);
+        pending.saturating_add(patches)
     }
 
     /// Records that this table's rows changed.
@@ -6407,6 +6425,10 @@ pub(crate) struct TableEntry {
     /// count is what tells "everything else is already on disk" apart from
     /// "another transaction reserved ids that are not".
     pub(crate) mirror_rows: Option<u64>,
+    /// In-place `UPDATE` cells committed since the blocks were written, shared
+    /// behind an `Arc` so a decode fan-out can read the overlay without the
+    /// table registry lock. See `blocks/patch.rs`.
+    pub(crate) patches: crate::blocks::PatchHandle,
 }
 
 /// One segment of a table: its id and the highest row offset ever allocated.
@@ -7013,6 +7035,47 @@ thread_local! {
     static POOL_READ_TS: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
 }
 
+/// Registers one active read at `ts` in its engine's registry until dropped.
+///
+/// The checkpoint's patch fold needs the oldest timestamp any reader of the
+/// same engine may still use: a `read_ts` below a committed patch's `ts` must
+/// keep seeing the block's old cell, so that patch may not be folded into the
+/// block file yet. The registry lives on [`EngineInner::active_reads`].
+pub(crate) struct ActiveReadGuard {
+    reads: Arc<Mutex<std::collections::BTreeMap<u64, usize>>>,
+    ts: u64,
+}
+
+impl ActiveReadGuard {
+    pub(crate) fn enter(
+        reads: Arc<Mutex<std::collections::BTreeMap<u64, usize>>>,
+        ts: u64,
+    ) -> Self {
+        if ts != u64::MAX {
+            if let Ok(mut map) = reads.lock() {
+                *map.entry(ts).or_insert(0) += 1;
+            }
+        }
+        Self { reads, ts }
+    }
+}
+
+impl Drop for ActiveReadGuard {
+    fn drop(&mut self) {
+        if self.ts == u64::MAX {
+            return;
+        }
+        if let Ok(mut map) = self.reads.lock() {
+            if let Some(count) = map.get_mut(&self.ts) {
+                *count -= 1;
+                if *count == 0 {
+                    map.remove(&self.ts);
+                }
+            }
+        }
+    }
+}
+
 /// The timestamp the current statement reads at (`u64::MAX` outside one).
 pub(crate) fn read_ts() -> u64 {
     // A span that has to see rows its own statement just wrote (the import's
@@ -7525,6 +7588,11 @@ pub struct EngineInner {
     /// are only replayed into the buffer at open, and stay there until the next
     /// mirror writes them (`TxnManager::drop_sealed_wal_up_to`).
     pub(crate) mirrored_ts: std::sync::atomic::AtomicU64,
+    /// The `read_ts` every live statement of this engine is reading at, one
+    /// reference count per timestamp. The checkpoint's patch fold caps at the
+    /// oldest one: a reader below a committed patch's `ts` must still see the
+    /// block's old cell, so that patch may not be folded into the file yet.
+    pub(crate) active_reads: Arc<Mutex<std::collections::BTreeMap<u64, usize>>>,
     /// Engine-wide runtime state (the reference's `InfinityContext`).
     pub(crate) context: Context,
     /// cached `SELECT` results keyed by the statement text. A `std::sync::Mutex`

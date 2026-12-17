@@ -882,6 +882,7 @@ impl Engine {
                 persistence,
                 index_epoch: std::sync::atomic::AtomicU64::new(0),
                 mirrored_ts: std::sync::atomic::AtomicU64::new(0),
+                active_reads: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
                 result_cache: Mutex::new(HashMap::new()),
                 plan_cache: Arc::new(planner::result_cache::SharedCache::new()),
                 current_db: Mutex::new("default_db".to_string()),
@@ -992,6 +993,7 @@ impl Engine {
         if wal_enabled {
             let mut replayed_appends = Vec::new();
             let mut replayed_deletes = Vec::new();
+            let mut replayed_patches = Vec::new();
             engine
                 .txn
                 .recover_into_floors(
@@ -999,11 +1001,12 @@ impl Engine {
                     &floors,
                     &mut replayed_appends,
                     &mut replayed_deletes,
+                    &mut replayed_patches,
                 )
                 .await?;
             restored_rows = replayed_appends.iter().map(|a| a.rows.len()).sum();
             restored_deletes = replayed_deletes.iter().map(|d| d.row_ids.len()).sum();
-            engine.apply_replayed_rows(replayed_appends, replayed_deletes)?;
+            engine.apply_replayed_rows(replayed_appends, replayed_deletes, replayed_patches)?;
         }
         mark("recover_into");
         // The floor map carries one entry per table plus the `""` global, which

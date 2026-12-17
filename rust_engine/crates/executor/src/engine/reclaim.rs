@@ -799,7 +799,19 @@ impl Engine {
                 .and_then(|e| e.append_ts.as_ref().and_then(|ts| ts.last().copied()))
                 .unwrap_or(0)
         };
-        self.checkpoint_ts().max(newest)
+        let newest_patch = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(key)
+                .map(|e| {
+                    e.patches
+                        .read()
+                        .map(|journal| journal.max_ts())
+                        .unwrap_or(0)
+                })
+                .unwrap_or(0)
+        };
+        self.checkpoint_ts().max(newest).max(newest_patch)
     }
 
     /// `unsealed_bytes() + memindex_bytes_of(key)`, both read now.

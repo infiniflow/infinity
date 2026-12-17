@@ -2080,6 +2080,54 @@ pub fn explain_logical_agg(
     Some(lines)
 }
 
+/// The logical-plan `UPDATE` text (`EXPLAIN UPDATE …`), including the columns
+/// the update can apply in place (`Patched Columns: a, b`; `(none)` falls back
+/// to delete + append).
+pub fn explain_update(
+    table: &str,
+    assignments: &[(String, ExprAst)],
+    where_pred: Option<&Predicate>,
+    patched_columns: &[String],
+) -> Vec<String> {
+    let qualified = if table.contains('.') {
+        table.to_string()
+    } else {
+        explain_format!("default_db.{table}")
+    };
+    let assigned: Vec<String> = assignments.iter().map(|(c, _)| c.clone()).collect();
+    let mut lines = vec![explain_format!("UPDATE {qualified}")];
+    lines.push(attr(
+        0,
+        &explain_format!("columns: [{}]", assigned.join_plan_parts(", ")),
+    ));
+    lines.push(attr(
+        0,
+        &explain_format!(
+            "Patched Columns: {}",
+            if patched_columns.is_empty() {
+                "(none)".to_string()
+            } else {
+                patched_columns.join_plan_parts(", ")
+            }
+        ),
+    ));
+    if let Some(w) = where_pred {
+        let mut ids: HashMap<String, usize> = HashMap::new();
+        let mut cols: Vec<String> = Vec::new();
+        pred_cols(w, &mut cols);
+        for c in &cols {
+            if !ids.contains_key(c) {
+                ids.insert(c.clone(), ids.len());
+            }
+        }
+        lines.push(attr(
+            0,
+            &explain_format!("filter: {}", render_pred_m(w, &ids, true)),
+        ));
+    }
+    lines
+}
+
 /// The logical-plan `DELETE` text (`EXPLAIN LOGICAL DELETE …`).
 pub fn explain_logical_delete(table: &str, where_pred: Option<&Predicate>) -> Vec<String> {
     let qualified = if table.contains('.') {

@@ -424,6 +424,7 @@ impl Engine {
         extra: &'a [(usize, Vec<Value>)],
         extra_ordered: bool,
         typed: &'a std::collections::HashMap<usize, Vec<(usize, Vec<f32>)>>,
+        fold_ts: u64,
     ) -> Result<Vec<(usize, RowCells<'a>)>> {
         let first = ((segment_id as usize) << 32) | start as usize;
         let last = ((segment_id as usize) << 32) | end as usize;
@@ -466,22 +467,33 @@ impl Engine {
             ))
             .join(storage::definition::format::VERSION_FILE);
         let held = match self.block_map(table, &root, id) {
-            Ok(block) => Self::decode_rows_of_values(
-                &meta.ids,
-                &meta.types,
-                types,
-                id,
-                block.version(),
-                block.as_ref(),
-                None,
-                None,
-                None,
-            )
-            .ok_or_else(|| {
-                Error::Invalid(format!(
-                    "table '{table}': block {segment_id}.{block_index} could not be decoded"
-                ))
-            })?,
+            Ok(block) => {
+                // Rewriting a block materialises the in-place updates it holds
+                // up to `fold_ts`: the cell is written into the file so the
+                // journal entry can be dropped. Cells newer than the watermark
+                // stay in the journal and are overlaid by readers.
+                let patch_handle = self.patch_handle(table);
+                let patch_guard = patch_handle.read().unwrap();
+                let fold_patch =
+                    (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, fold_ts));
+                let decoded = Self::decode_rows_of_values(
+                    &meta.ids,
+                    &meta.types,
+                    types,
+                    id,
+                    block.version(),
+                    block.as_ref(),
+                    None,
+                    None,
+                    None,
+                    fold_patch,
+                );
+                decoded.ok_or_else(|| {
+                    Error::Invalid(format!(
+                        "table '{table}': block {segment_id}.{block_index} could not be decoded"
+                    ))
+                })?
+            }
             Err(error) if version_file.exists() => {
                 return Err(Error::Storage(format!(
                     "table '{table}': block {segment_id}.{block_index} exists but cannot be opened: {error}"
@@ -881,6 +893,10 @@ impl Engine {
     ) -> Option<crate::fast_rough_filter::Filters> {
         let root = self.blocks_root();
         let block = self.block_map(table, &root, id).ok()?;
+        let read_ts = crate::read_ts();
+        let patch_handle = self.patch_handle(table);
+        let patch_guard = patch_handle.read().unwrap();
+        let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
         let rows = Self::decode_rows_of_values(
             &meta.ids,
             &meta.types,
@@ -891,6 +907,7 @@ impl Engine {
             None,
             None,
             None,
+            patch,
         )?;
         let mut filters = crate::fast_rough_filter::Filters::new(&meta.types);
         for (_, cells) in &rows {
@@ -1035,6 +1052,22 @@ impl Engine {
         let db_id = self.database_id_of(&table);
         let root = self.blocks_root();
         let tkey = self.table_key(&table);
+        // In-place update cells may be folded into the files this write
+        // rewrites, but only up to the oldest timestamp any live reader may
+        // still use (`patch_fold_ts`): a reader whose `read_ts` is below a
+        // cell's commit ts must keep seeing the block's pre-update cell.
+        let patch_handle = self.patch_handle(&table);
+        let fold_ts = self.patch_fold_ts(bound_ts);
+        let fold_candidates: std::collections::HashSet<u64> = {
+            let journal = patch_handle.read().unwrap();
+            let mut rows = std::collections::HashSet::new();
+            if !journal.is_empty() {
+                journal.for_each_folded(fold_ts, |row, _| {
+                    rows.insert(row);
+                });
+            }
+            rows
+        };
         // Everything the commits since the last checkpoint appended is in the
         // table's append buffer; this write is the checkpoint, so it takes them
         // all. `caller_rows` carries the rows of a rewrite (a column change,
@@ -1192,6 +1225,16 @@ impl Engine {
             for id in deleted_at.keys() {
                 let key = block_of(*id);
                 let ts = deleted_at[id];
+                let slot = newest.entry(key).or_insert(ts);
+                *slot = (*slot).max(ts);
+            }
+            // A block holding an in-place update at or below the fold
+            // watermark is rewritten like a deleted block: the rewrite folds
+            // the cell into the file, so the rewrite itself is the event the
+            // block's recorded timestamp has to reflect.
+            for row in &fold_candidates {
+                let key = block_of(*row as usize);
+                let ts = fold_ts;
                 let slot = newest.entry(key).or_insert(ts);
                 *slot = (*slot).max(ts);
             }
@@ -1442,6 +1485,7 @@ impl Engine {
                     extra,
                     extra_ordered,
                     &typed_by_row,
+                    fold_ts,
                 )?;
                 // A block is addressed by slot: row *n* of block *b* is id
                 // `segment << 32 | b * capacity + n`. The window is the
@@ -1598,6 +1642,19 @@ impl Engine {
                 // serving that mixture of two writes until the process
                 // restarted. The generation bump makes that insert re-open.
                 self.block_written(id);
+                // The cells this block rewrite materialised are now in the
+                // file: drop them from the journal. Only rows of the chunk
+                // (which is exactly what was encoded) are folded.
+                if !fold_candidates.is_empty() {
+                    let folded: Vec<u64> = chunk
+                        .iter()
+                        .map(|(seq, _)| *seq as u64)
+                        .filter(|seq| fold_candidates.contains(seq))
+                        .collect();
+                    if !folded.is_empty() {
+                        self.fold_patches(&table, &folded, fold_ts);
+                    }
+                }
                 // The reference opens an outline file for every variable-length
                 // column (`ColumnMeta::FilePaths` lists `col_{id}_out` for a
                 // kVarBuffer type) and aborts the whole read when it is missing,
@@ -1789,7 +1846,11 @@ impl Engine {
         // The mark retires only when nothing is left to write and no commit
         // landed while this one ran.
         let covered = entry.mirror_epoch == epoch && entry.pending_rows.is_empty();
-        entry.mirror_dirty = !covered;
+        // A cell still in the journal was not foldable yet (a reader with an
+        // older `read_ts` is live): keep the table dirty so a later checkpoint
+        // retries once that reader is gone.
+        let patches_left = !patch_handle.read().unwrap().is_empty();
+        entry.mirror_dirty = !covered || patches_left;
         drop(tables);
         Ok(written)
     }
@@ -3799,8 +3860,9 @@ impl Engine {
         &self,
         appends: Vec<txn::ReplayedAppend>,
         deletes: Vec<txn::ReplayedDelete>,
+        patches: Vec<txn::ReplayedPatch>,
     ) -> Result<()> {
-        if appends.is_empty() && deletes.is_empty() {
+        if appends.is_empty() && deletes.is_empty() && patches.is_empty() {
             return Ok(());
         }
         let mut order: Vec<String> = Vec::new();
@@ -4044,6 +4106,59 @@ impl Engine {
         for table in order {
             let extra = rows.remove(&table).unwrap_or_default();
             self.refresh_block_mirror_extra(&table, &extra)?;
+        }
+        for patch in &patches {
+            // An in-place update cell: the frame carries the rewritten row's
+            // typed block and the column ids to take from it. The row is not
+            // appended or deleted; the cell goes to the patch journal at the
+            // frame's commit ts, exactly like the live bottom half does.
+            let table = self.qualified_table(&patch.table);
+            let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
+                continue;
+            };
+            if patch.table_id != u64::MAX && patch.table_id != meta.id {
+                continue;
+            }
+            let Some(block) = storage::wal::block::to_data_block(&patch.block) else {
+                continue;
+            };
+            let declared: Vec<String> = patch
+                .columns
+                .iter()
+                .map(|column_id| {
+                    meta.ids
+                        .iter()
+                        .position(|id| id == column_id)
+                        .and_then(|at| meta.types.get(at).cloned())
+                        .unwrap_or_default()
+                })
+                .collect();
+            let mut cells: Vec<(u64, u64, Value)> = Vec::new();
+            for (row_index, row) in patch.row_ids.iter().enumerate() {
+                if row_index >= block.row_count() {
+                    break;
+                }
+                for (col_index, &column_id) in patch.columns.iter().enumerate() {
+                    if col_index >= block.column_count() {
+                        continue;
+                    }
+                    let cell = block.get_value(col_index, row_index);
+                    let keeps = crate::blocks::keeps_cell_text(
+                        declared.get(col_index).map(String::as_str).unwrap_or(""),
+                    );
+                    cells.push((*row, column_id, Self::replay_cell_value(cell, keeps)));
+                }
+            }
+            self.note_patched_cells(&table, &cells, patch.commit_ts);
+            let mut changed_names: Vec<String> = Vec::new();
+            for &column_id in &patch.columns {
+                if let Some(at) = meta.ids.iter().position(|id| *id == column_id) {
+                    if let Some(name) = meta.columns.get(at) {
+                        changed_names.push(name.clone());
+                    }
+                }
+            }
+            self.mark_secondary_indexes_stale_for_columns(&table, &changed_names)?;
         }
         Ok(())
     }
@@ -5421,15 +5536,18 @@ impl Engine {
         wanted: Option<&[usize]>,
     ) -> Option<Vec<(usize, Vec<String>)>> {
         let block = self.block_map(table, root, id).ok()?;
-        Self::decode_rows_of(
-            &meta.ids,
-            &meta.types,
-            types,
-            id,
-            block.version(),
-            block.as_ref(),
-            wanted,
-        )
+        self.with_patch_view(table, crate::read_ts(), |patch| {
+            Self::decode_rows_of(
+                &meta.ids,
+                &meta.types,
+                types,
+                id,
+                block.version(),
+                block.as_ref(),
+                wanted,
+                patch,
+            )
+        })
     }
 
     /// One block's visible rows, as a scan step: map it, decode it, then drop
@@ -5455,16 +5573,19 @@ impl Engine {
         let Ok(block) = self.block_map(table, root, id) else {
             return BlockDecode::OpenFailed;
         };
-        Self::decode_block_visible_mapped(
-            meta,
-            types,
-            id,
-            &block,
-            wanted,
-            keep,
-            rows_wanted,
-            read_ts,
-        )
+        self.with_patch_view(table, read_ts, |patch| {
+            Self::decode_block_visible_mapped(
+                meta,
+                types,
+                id,
+                &block,
+                wanted,
+                keep,
+                rows_wanted,
+                read_ts,
+                patch,
+            )
+        })
     }
 
     /// [`Self::decode_block_visible`] over a block that is **already mapped**.
@@ -5485,6 +5606,7 @@ impl Engine {
         keep: RowFilter<'_>,
         rows_wanted: Option<&std::collections::HashSet<usize>>,
         read_ts: u64,
+        patch: Option<PatchRead<'_>>,
     ) -> BlockDecode {
         let version = block.version();
         let Some(cells) = Self::decode_rows_of_values(
@@ -5497,6 +5619,7 @@ impl Engine {
             wanted,
             keep,
             rows_wanted,
+            patch,
         ) else {
             return BlockDecode::DecodeFailed;
         };
@@ -5528,6 +5651,7 @@ impl Engine {
     /// The cells of one block, given its files - the decoder both the engine's
     /// cached reader and the block-backed row source use, so a scan reads
     /// exactly what a rewrite writes.
+    #[allow(clippy::too_many_arguments)] // one argument per piece of the block it reads
     pub(crate) fn decode_rows_of(
         ids: &[u64],
         type_text: &[String],
@@ -5536,9 +5660,10 @@ impl Engine {
         version: &storage::definition::format::BlockVersionFile,
         columns: &dyn BlockColumns,
         wanted: Option<&[usize]>,
+        patch: Option<PatchRead<'_>>,
     ) -> Option<Vec<(usize, Vec<String>)>> {
         let rows = Self::decode_rows_of_values(
-            ids, type_text, types, id, version, columns, wanted, None, None,
+            ids, type_text, types, id, version, columns, wanted, None, None, patch,
         )?;
         Some(
             rows.into_iter()
@@ -5566,8 +5691,20 @@ impl Engine {
         wanted: Option<&[usize]>,
         keep: RowFilter<'_>,
         rows_wanted: Option<&std::collections::HashSet<usize>>,
+        patch: Option<PatchRead<'_>>,
     ) -> Option<DecodedRows> {
         let bounded = materialization::active();
+        // The columns this table has an in-place patch for: computed once per
+        // block so a table without patches pays one hash lookup per column and
+        // never one per cell.
+        let patched_cols: Option<Vec<bool>> = patch.map(|p| {
+            (0..types.len())
+                .map(|col| {
+                    let column_id = ids.get(col).copied().unwrap_or(col as u64);
+                    p.has_column(column_id)
+                })
+                .collect()
+        });
         let row_count: usize = version
             .created
             .last()
@@ -5788,6 +5925,17 @@ impl Engine {
                         };
                         text.map(parse_owned_value).unwrap_or(Value::Null)
                     };
+                // A committed in-place update replaces the cell on read. The
+                // check is per column (a column the table never patched skips
+                // the row lookup entirely) and per slot (only a patched row has
+                // cells to consult).
+                let value = match &patch {
+                    Some(p) if patched_cols.as_ref().is_some_and(|cols| cols[col]) => {
+                        let column_id = ids.get(col).copied().unwrap_or(col as u64);
+                        p.get(seq as u64, column_id).cloned().unwrap_or(value)
+                    }
+                    _ => value,
+                };
                 cells.push(value);
             }
             match keep {
@@ -6338,6 +6486,15 @@ impl Engine {
             .collect::<Option<Vec<_>>>()?;
         let root = self.blocks_root();
         let read_ts = crate::read_ts();
+        // The bounds scan reads the raw fixed-width bytes: when the column has
+        // in-place updates, those bytes are the pre-update cells. Returning
+        // `None` sends the caller to the decoded rows (with the patch overlay).
+        if let Some(column_id) = meta.ids.get(bounds.pos).copied() {
+            let patch_handle = self.patch_handle(&table);
+            if patch_handle.read().unwrap().has_column(column_id) {
+                return None;
+            }
+        }
         let mut out: Vec<usize> = Vec::new();
         for id in self.visible_block_ids(&table) {
             let Ok(block) = self.block_map(&table, &root, id) else {
@@ -6481,6 +6638,7 @@ impl Engine {
         let read_ts = crate::read_ts();
         let blocks = self.visible_block_ids(&table);
         let dead = self.tombstone_set_at(&table, read_ts).unwrap_or_default();
+        let patch_handle = self.patch_handle(&table);
         let page_full = |rows| page.is_some_and(|page| rows >= page.end);
         let predicate = page.and_then(|page| {
             page.predicate
@@ -6515,11 +6673,24 @@ impl Engine {
                 .map(|c| c.cumulative_row_count as usize)
                 .unwrap_or(0);
             let created_at = Self::created_at(version, read_ts);
+            let patch_guard = patch_handle.read().unwrap();
+            let read_patch =
+                (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
+            let seq_base = ((id.segment_id as u64) << 32)
+                | (u64::from(id.block_id) * DEFAULT_BLOCK_CAPACITY as u64);
             // A predicate on a fixed-width column is applied here, on the
             // mapped bytes: decoding every row into `Value`s and comparing
             // afterwards is what made a filtered scan cost more than an
-            // unfiltered one.
-            let scan = bounds.and_then(|bounds| Self::column_scan(&block, &meta, &types, bounds));
+            // unfiltered one. A column with committed in-place updates cannot
+            // use the raw bytes (they still hold the pre-update cells): the
+            // filter falls back to the decoded values.
+            let scan = bounds.and_then(|bounds| {
+                let column_id = meta.ids.get(bounds.pos).copied()?;
+                if read_patch.is_some_and(|p| p.has_column(column_id)) {
+                    return None;
+                }
+                Self::column_scan(&block, &meta, &types, bounds)
+            });
             // The slots this block shows, ascending: one pass over the
             // version decides them and every column decodes just those.
             shown_slots.clear();
@@ -6552,6 +6723,8 @@ impl Engine {
                                 &mut column,
                                 limit.as_deref_mut(),
                                 !filter_outlines_charged,
+                                seq_base,
+                                read_patch,
                             )?;
                             filter_row[pos] = column.value_at(0);
                         }
@@ -6583,6 +6756,8 @@ impl Engine {
                     limit.as_deref_mut(),
                     !filter_outlines_charged
                         || predicate.is_none_or(|(_, columns)| !columns.contains(pos)),
+                    seq_base,
+                    read_patch,
                 )?;
             }
         }
@@ -6760,6 +6935,7 @@ impl Engine {
             }
         };
         let blocks = self.visible_block_ids(&table);
+        let patch_handle = self.patch_handle(&table);
 
         let mut order: Vec<usize> = (0..rows.len()).collect();
         order.sort_by_key(|i| rows[*i]);
@@ -6817,6 +6993,11 @@ impl Engine {
                         .iter()
                         .map(|pos| column_buffer(&meta.types[*pos]))
                         .collect();
+                    let patch_guard = patch_handle.read().unwrap();
+                    let read_patch =
+                        (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
+                    let seq_base = ((segment_id as u64) << 32)
+                        | (u64::from(block_index) * DEFAULT_BLOCK_CAPACITY as u64);
                     for (o, pos) in wanted.iter().enumerate() {
                         Self::decode_block_column(
                             &meta.ids,
@@ -6826,6 +7007,8 @@ impl Engine {
                             *pos,
                             &shown,
                             &mut cols[o],
+                            seq_base,
+                            read_patch,
                         )?;
                     }
                     Some((cols, shown))
@@ -6909,9 +7092,11 @@ impl Engine {
         // rows, not the block's whole window.
         slots: &[usize],
         out: &mut ColumnData,
+        seq_base: u64,
+        patch: Option<PatchRead<'_>>,
     ) -> Option<()> {
         Self::decode_block_column_limited(
-            ids, type_text, types, columns, pos, slots, out, None, true,
+            ids, type_text, types, columns, pos, slots, out, None, true, seq_base, patch,
         )
     }
 
@@ -6926,9 +7111,12 @@ impl Engine {
         out: &mut ColumnData,
         mut limit: Option<&mut Materialization>,
         charge_outline: bool,
+        seq_base: u64,
+        patch: Option<PatchRead<'_>>,
     ) -> Option<()> {
         let column_type = types.get(pos)?;
         let column_id = ids.get(pos).copied().unwrap_or(pos as u64);
+        let patch = patch.filter(|p| p.has_column(column_id));
         let (raw_body, raw_outline) = columns.column(column_id)?;
         let layout = layout_of(&type_text[pos], *column_type)?;
         let (data, null_bitmap) =
@@ -6943,6 +7131,14 @@ impl Engine {
         for row in slots.iter().copied() {
             if let Some(limit) = limit.as_deref_mut() {
                 limit.charge(32)?;
+            }
+            // A committed in-place update replaces the decoded cell (including
+            // turning a stored value into SQL NULL and back).
+            if let Some(p) = patch {
+                if let Some(value) = p.get(seq_base + row as u64, column_id) {
+                    out.push_value(value);
+                    continue;
+                }
             }
             let null = null_bitmap.len() > row / 8 && null_bitmap[row / 8] & (1 << (row % 8)) == 0;
             if null {
@@ -7163,6 +7359,16 @@ impl Engine {
         // Resolve the conditions once against the schema; a column the record
         // does not cover (vector/sparse/tensor/bool) keeps its condition and
         // `may_contain` answers `true` for it.
+        // A block's prefilter bounds are recomputed only when the block is
+        // rewritten; a column with an in-place update (still overlaid from the
+        // journal) has stale bounds here. Drop its conditions from the prune
+        // set - the remaining columns' bounds are still valid, and the
+        // predicate re-checks every row of a kept block.
+        let patched_columns: Vec<bool> = {
+            let patch_handle = self.patch_handle(&table);
+            let journal = patch_handle.read().unwrap();
+            meta.ids.iter().map(|id| journal.has_column(*id)).collect()
+        };
         let resolved: Vec<(usize, crate::fast_rough_filter::PruneOp, expression::Value)> = prune
             .iter()
             .filter_map(|cond| {
@@ -7171,6 +7377,7 @@ impl Engine {
                     .position(|c| c.eq_ignore_ascii_case(&cond.column))
                     .map(|i| (i, cond.op, cond.value.clone()))
             })
+            .filter(|(i, _, _)| !patched_columns.get(*i).copied().unwrap_or(false))
             .collect();
         // The blocks that survive pruning and the index's row filter, in scan
         // order. Selecting them is serial (each test is a catalog read), the
@@ -7271,20 +7478,27 @@ impl Engine {
                 let types_owned = types.clone();
                 let wanted_owned = wanted.map(|w| w.to_vec());
                 let rows_owned = rows_wanted.cloned();
+                let patch_handle = self.patch_handle(&table);
                 let decoded =
                     crate::fanout::map_cpu_bound(mapped, workers, move |(at, id, block)| {
                         let value = match &block {
                             None => BlockDecode::OpenFailed,
-                            Some(block) => Self::decode_block_visible_mapped(
-                                &meta_owned,
-                                &types_owned,
-                                id,
-                                block,
-                                wanted_owned.as_deref(),
-                                None,
-                                rows_owned.as_ref(),
-                                read_ts,
-                            ),
+                            Some(block) => {
+                                let patch_guard = patch_handle.read().unwrap();
+                                let patch = (!patch_guard.is_empty())
+                                    .then(|| PatchRead::new(&patch_guard, read_ts));
+                                Self::decode_block_visible_mapped(
+                                    &meta_owned,
+                                    &types_owned,
+                                    id,
+                                    block,
+                                    wanted_owned.as_deref(),
+                                    None,
+                                    rows_owned.as_ref(),
+                                    read_ts,
+                                    patch,
+                                )
+                            }
                         };
                         Ok((at, value))
                     })
@@ -11757,6 +11971,29 @@ pub(crate) fn coercion_of(ty: &str) -> Coercion {
     }
 }
 
+pub(crate) fn coerce_cell(mut v: Value, coercion: Coercion) -> Value {
+    match coercion {
+        Coercion::None => {}
+        Coercion::RoundHalf { bf16 } => {
+            if let Value::Str(text) = &v {
+                v = Value::Str(round_half_elements(text, bf16));
+            }
+        }
+        Coercion::Narrow(narrow) => {
+            let widened = match &v {
+                Value::Int(n) => Some(*n),
+                Value::Float(f) => Some(*f as i64),
+                Value::Str(s) => s.trim().parse::<f64>().ok().map(|f| f as i64),
+                _ => None,
+            };
+            if let Some(n) = widened {
+                v = Value::Int(narrow(n));
+            }
+        }
+    }
+    v
+}
+
 pub(crate) fn coerce_row(row: &[Value], coercions: &[Coercion]) -> Vec<Value> {
     // A row whose columns all pass through is handed over as it is: this runs
     // for every row of every `COPY`, and the clone is the only cost.
@@ -11768,25 +12005,7 @@ pub(crate) fn coerce_row(row: &[Value], coercions: &[Coercion]) -> Vec<Value> {
         let Some(coercion) = coercions.get(i) else {
             continue;
         };
-        match coercion {
-            Coercion::None => {}
-            Coercion::RoundHalf { bf16 } => {
-                if let Value::Str(text) = v {
-                    *v = Value::Str(round_half_elements(text, *bf16));
-                }
-            }
-            Coercion::Narrow(narrow) => {
-                let widened = match v {
-                    Value::Int(n) => Some(*n),
-                    Value::Float(f) => Some(*f as i64),
-                    Value::Str(s) => s.trim().parse::<f64>().ok().map(|f| f as i64),
-                    _ => None,
-                };
-                if let Some(n) = widened {
-                    *v = Value::Int(narrow(n));
-                }
-            }
-        }
+        *v = coerce_cell(std::mem::replace(v, Value::Null), *coercion);
     }
     out
 }

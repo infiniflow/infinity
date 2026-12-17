@@ -1603,6 +1603,270 @@ impl Engine {
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
+    /// Whether in-place `UPDATE` of columns no index reads is enabled
+    /// (`SET CONFIG patch_update on`). Off by default: the existing delete +
+    /// append semantics (the rewritten row moves to the segment tail under a
+    /// fresh row id) stay the default until the patch path is validated.
+    pub(crate) fn patch_update_enabled(&self) -> bool {
+        self.context
+            .config
+            .lock()
+            .unwrap()
+            .get("patch_update")
+            .is_some_and(|value| {
+                value.eq_ignore_ascii_case("on")
+                    || value.eq_ignore_ascii_case("true")
+                    || value == "1"
+            })
+    }
+
+    /// Per-table patch-journal memory budget in bytes (`SET CONFIG
+    /// patch_memory_budget <bytes>`). Crossing it asks the memory governor to
+    /// run a reclaim pass, whose block dump folds the journal's foldable cells.
+    /// Defaults to 64 MiB; a malformed value keeps the default.
+    pub(crate) fn patch_memory_budget(&self) -> usize {
+        const DEFAULT: usize = 64 * 1024 * 1024;
+        self.context
+            .config
+            .lock()
+            .unwrap()
+            .get("patch_memory_budget")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .unwrap_or(DEFAULT)
+    }
+
+    /// The changed columns an `UPDATE` may apply in place, as
+    /// `(schema position, column id)`, or `None` to take the delete + append
+    /// path.
+    ///
+    /// Every changed column must be a column-level patchable type (a fixed
+    /// scalar, varchar, json; not an embedding/tensor/sparse/array/multivector
+    /// cell that lives in the outline) and:
+    ///
+    /// * read by no index -> patchable; or
+    /// * read only by low-cardinality secondary indexes -> patchable; those
+    ///   indexes are marked stale (durably, per index) before the commit, so
+    ///   every lookup on that column skips its chunks/tail and decodes the
+    ///   row instead. A full rebuild (compaction, CREATE INDEX) clears the
+    ///   mark once its postings are exact again.
+    ///
+    /// Every other index kind (fulltext, HNSW, IVF, BMP/sparse, multi-vector)
+    /// and any functional / name-only index opts the whole table out, and every
+    /// target row must already be mirrored in a block (a row in the append
+    /// buffer is read from the buffer, which the patch overlay never touches).
+    pub(crate) fn patch_update_columns(
+        &self,
+        table: &str,
+        schema: &[String],
+        types: &[String],
+        changed: &[usize],
+        rows: &[usize],
+    ) -> Option<Vec<(usize, u64)>> {
+        if !self.patch_update_enabled() || rows.is_empty() {
+            return None;
+        }
+        // A row still in the append buffer is read from the buffer, which the
+        // patch overlay never touches: it must take the delete+append path.
+        {
+            let tkey = self.table_key(table);
+            let tables = self.tables.lock().unwrap();
+            let entry = tables.get(&tkey)?;
+            if !entry.pending_rows.is_empty() {
+                let pending: std::collections::HashSet<usize> = (0..entry.pending_rows.len())
+                    .map(|k| entry.pending_rows.row_id(k))
+                    .collect();
+                if rows.iter().any(|seq| pending.contains(seq)) {
+                    return None;
+                }
+            }
+        }
+        self.patchable_columns_static(table, schema, types, changed)
+    }
+
+    /// The static part of the patch decision (no target-row check): every
+    /// changed column's type is patchable and every index on it is a
+    /// low-cardinality secondary index, and the table has no functional /
+    /// name-only index. Shared by the UPDATE path and `EXPLAIN UPDATE`.
+    pub(crate) fn patchable_columns_static(
+        &self,
+        table: &str,
+        schema: &[String],
+        types: &[String],
+        changed: &[usize],
+    ) -> Option<Vec<(usize, u64)>> {
+        if changed.is_empty() {
+            return None;
+        }
+        let meta = self.storage.catalog.get_table_by_name(table).ok()??;
+        // A functional / expression index names no real column and can read
+        // any column, so the table opts out.
+        let indexes = self.storage.catalog.indexes_of_table(table).ok()?;
+        let column_names: std::collections::HashSet<&str> =
+            schema.iter().map(String::as_str).collect();
+        if indexes
+            .iter()
+            .any(|im| !column_names.contains(im.column.as_str()))
+        {
+            return None;
+        }
+        let mut plan = Vec::with_capacity(changed.len());
+        for &pos in changed {
+            let column = schema.get(pos)?;
+            let declared = types.get(pos)?;
+            let column_type = crate::blocks::column_type_of(declared)?;
+            crate::blocks::layout_of(declared, column_type)?;
+            if crate::blocks::embedding_shape(declared).is_some()
+                || crate::blocks::outline_kind(declared) != crate::blocks::OutlineKind::None
+            {
+                return None;
+            }
+            let up = declared.trim().to_ascii_uppercase();
+            let base_low = up.starts_with("BOOL") || up.starts_with("JSON");
+            for im in indexes.iter().filter(|im| im.column == *column) {
+                if !is_secondary_kind(&im.index_type) {
+                    return None;
+                }
+                let low = base_low
+                    || im.options.iter().any(|(k, v)| {
+                        k.eq_ignore_ascii_case("cardinality") && v.eq_ignore_ascii_case("low")
+                    });
+                if !low {
+                    return None;
+                }
+            }
+            let column_id = meta.ids.get(pos).copied().unwrap_or(pos as u64);
+            plan.push((pos, column_id));
+        }
+        Some(plan)
+    }
+
+    /// The Rust-extension `WalCmdPatchV2` for an in-place update: the rewritten
+    /// rows' ids, the changed column ids (in `block`'s column order) and the
+    /// typed block of only those changed columns.
+    pub(crate) fn patch_command(
+        &self,
+        table: &str,
+        table_id: &str,
+        rows: &[usize],
+        columns: &[u64],
+        block: Vec<storage::wal::block::BlockColumn>,
+    ) -> storage::WalCmd {
+        let (db_name, table_name) = split_table_name(table);
+        storage::WalCmd::Patch {
+            db_id: self.database_id(&db_name).to_string(),
+            db_name,
+            table_name,
+            table_id: table_id.to_string(),
+            row_ids: rows
+                .iter()
+                .map(|seq| storage::wal_entry::WalRowId::from_u64(*seq as u64))
+                .collect(),
+            columns: columns.to_vec(),
+            block,
+        }
+    }
+
+    /// Commits an in-place update: `cells` (row id, column id, new value;
+    /// changed columns only) go into the patch journal and the block carries
+    /// only those changed columns. `changed_names` marks any secondary index
+    /// reading them stale. No row is appended or deleted and no row id
+    /// changes.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn commit_patched_rows(
+        &self,
+        table: &str,
+        rows: &[usize],
+        cells: Vec<(u64, u64, Value)>,
+        column_ids: &[u64],
+        changed_names: &[String],
+        block: Vec<storage::wal::block::BlockColumn>,
+        txn: Txn,
+    ) -> Result<TxnTimeStamp> {
+        let table = table.to_string();
+        let rows = rows.to_vec();
+        let column_ids = column_ids.to_vec();
+        let changed_names = changed_names.to_vec();
+        self.run_admitted(move |engine| {
+            Box::pin(engine.commit_patched_rows_owned(
+                table,
+                rows,
+                cells,
+                column_ids,
+                changed_names,
+                block,
+                txn,
+            ))
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn commit_patched_rows_owned(
+        &self,
+        table: String,
+        rows: Vec<usize>,
+        cells: Vec<(u64, u64, Value)>,
+        column_ids: Vec<u64>,
+        changed_names: Vec<String>,
+        block: Vec<storage::wal::block::BlockColumn>,
+        mut txn: Txn,
+    ) -> Result<TxnTimeStamp> {
+        self.result_cache.lock().unwrap().clear();
+        self.plan_cache.clear();
+        // `NewTxn::Update`: table level against another update, row level
+        // against a delete, segment level against a memory-index dump.
+        let mut segments: Vec<u32> = rows.iter().map(|seq| (*seq >> 32) as u32).collect();
+        segments.sort_unstable();
+        segments.dedup();
+        txn.set_op(TxnOp::Update {
+            table: table.clone(),
+            rows: rows.iter().map(|seq| *seq as u64).collect(),
+            segments,
+        });
+        let meta = self
+            .storage
+            .catalog
+            .get_table_by_name(&table)?
+            .ok_or_else(|| Error::NotFound(format!("table '{table}'")))?;
+        let table_id = meta.id.to_string();
+        // A secondary index on a changed column cannot see a key removal in
+        // place: keep its published postings out of lookups until a full
+        // rebuild replaces it, both now and across a restart (the mark is
+        // written next to the index's chunks before the WAL frame).
+        self.mark_secondary_indexes_stale_for_columns(&table, &changed_names)?;
+        let import = self.import_gate(&table);
+        let _append = import.read().await;
+        let turn = self.txn.begin_write();
+        let commit_ts = turn.ts();
+        let wal_table = table.clone();
+        let wal_rows = rows.clone();
+        let wal_block = block;
+        let (ts, durability) = self
+            .txn
+            .commit_at_deferred_with(txn, commit_ts, async |txn| {
+                let cmd =
+                    self.patch_command(&wal_table, &table_id, &wal_rows, &column_ids, wal_block);
+                txn.set_typed_commands(vec![cmd]);
+                Ok(())
+            })
+            .await?;
+        let visible = BottomGuard::new(&self.txn, ts);
+        let bottom_table = table.clone();
+        self.run_commit_bottom(&table, move |engine| {
+            let bottom_table = bottom_table.clone();
+            let cells = cells.clone();
+            Box::pin(async move {
+                engine.note_patched_cells(&bottom_table, &cells, ts);
+                Ok(())
+            })
+        })
+        .await?;
+        drop(visible);
+        self.txn.wait_visible(ts).await;
+        durability?;
+        Ok(ts)
+    }
+
     /// Feeds a whole batch of rows into every secondary index of `table`.
     ///
     /// The per-row form resolved the table key (a formatted, lowercased

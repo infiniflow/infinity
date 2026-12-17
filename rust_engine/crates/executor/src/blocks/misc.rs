@@ -329,17 +329,23 @@ impl<'a> BlockCursor<'a> {
             if wanted.is_empty() {
                 continue;
             }
-            let Some(rows) = Engine::decode_rows_of_values(
-                &self.meta.ids,
-                &self.meta.types,
-                &self.types,
-                id,
-                version,
-                block.as_ref(),
-                wanted_cols,
-                None,
-                Some(&wanted),
-            ) else {
+            let Some(rows) = self
+                .engine
+                .with_patch_view(&self.table, crate::read_ts(), |patch| {
+                    Engine::decode_rows_of_values(
+                        &self.meta.ids,
+                        &self.meta.types,
+                        &self.types,
+                        id,
+                        version,
+                        block.as_ref(),
+                        wanted_cols,
+                        None,
+                        Some(&wanted),
+                        patch,
+                    )
+                })
+            else {
                 crate::engine::pg_compat::materialization::check_active()?;
                 *complete = false;
                 continue;
@@ -955,17 +961,23 @@ impl<'a> BlockCursor<'a> {
         // used to do materialised 8192 rows (text column included) to return a
         // handful of search hits, which was the query path's largest cost.
         let wanted: std::collections::HashSet<usize> = [seq].into_iter().collect();
-        let Some(rows) = Engine::decode_rows_of_values(
-            &self.meta.ids,
-            &self.meta.types,
-            &self.types,
-            id,
-            version,
-            block.as_ref(),
-            None,
-            None,
-            Some(&wanted),
-        ) else {
+        let Some(rows) = self
+            .engine
+            .with_patch_view(&self.table, crate::read_ts(), |patch| {
+                Engine::decode_rows_of_values(
+                    &self.meta.ids,
+                    &self.meta.types,
+                    &self.types,
+                    id,
+                    version,
+                    block.as_ref(),
+                    None,
+                    None,
+                    Some(&wanted),
+                    patch,
+                )
+            })
+        else {
             return Ok(None);
         };
         let Some((_, cell_values)) = rows.first() else {

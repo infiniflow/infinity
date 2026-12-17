@@ -2082,11 +2082,13 @@ impl TxnManager {
         // One floor for every table: the shape a caller with no per-table
         // information has (a test). An engine reopen uses
         // [`Self::recover_into_floors`], which knows each table's own floor.
+        let mut patches = Vec::new();
         self.recover_into_floors(
             checkpoint_ts,
             &[(String::new(), block_floor)].into_iter().collect(),
             appends,
             deletes,
+            &mut patches,
         )
         .await
     }
@@ -2108,6 +2110,7 @@ impl TxnManager {
         block_floors: &std::collections::HashMap<String, TxnTimeStamp>,
         appends: &mut Vec<ReplayedAppend>,
         deletes: &mut Vec<ReplayedDelete>,
+        patches: &mut Vec<ReplayedPatch>,
     ) -> Result<usize> {
         let table_floor = |table: &str| -> TxnTimeStamp {
             block_floors
@@ -2201,6 +2204,30 @@ impl TxnManager {
                                     table_id: table_id.parse().unwrap_or(u64::MAX),
                                     commit_ts: entry.commit_ts,
                                     row_ids: row_ids.iter().map(|id| id.to_u64()).collect(),
+                                });
+                            }
+                        }
+                        WalCmd::Patch {
+                            db_name,
+                            table_name,
+                            table_id,
+                            row_ids,
+                            columns,
+                            block,
+                            ..
+                        } => {
+                            // In-place update cells live in the patch journal
+                            // (never in a block file until a checkpoint folds
+                            // them), so the table's block floor cannot cover
+                            // them: replay iff the frame is above it.
+                            if entry.commit_ts > table_floor(&join_table(&db_name, &table_name)) {
+                                patches.push(ReplayedPatch {
+                                    table: join_table(&db_name, &table_name),
+                                    table_id: table_id.parse().unwrap_or(u64::MAX),
+                                    commit_ts: entry.commit_ts,
+                                    row_ids: row_ids.iter().map(|id| id.to_u64()).collect(),
+                                    columns,
+                                    block,
                                 });
                             }
                         }
@@ -3102,6 +3129,22 @@ pub struct ReplayedDelete {
     pub table_id: u64,
     pub commit_ts: TxnTimeStamp,
     pub row_ids: Vec<u64>,
+}
+
+/// An in-place `UPDATE` frame the WAL recorded: the changed cells of
+/// `row_ids`, in the typed block. Replay puts them in the table's patch
+/// journal at `commit_ts` (a checkpoint fold into the block files drops them
+/// from the journal, and the same value re-adds harmlessly).
+#[derive(Debug, Clone)]
+pub struct ReplayedPatch {
+    pub table: String,
+    /// See [`ReplayedAppend::table_id`].
+    pub table_id: u64,
+    pub commit_ts: TxnTimeStamp,
+    pub row_ids: Vec<u64>,
+    /// The changed columns' ids, in `block`'s column order.
+    pub columns: Vec<u64>,
+    pub block: Vec<storage::wal::block::BlockColumn>,
 }
 
 /// Replay of [`WalCmd::Append`]: the frame's rows in the form the apply step

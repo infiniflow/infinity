@@ -326,6 +326,7 @@ impl Engine {
                 entry.secondary.chunk_meta.remove(id);
                 entry.secondary.disk_backed.remove(id);
                 entry.secondary.declared_types.remove(id);
+                entry.secondary.stale.remove(id);
             }
             let sparse_ids = pick(&sparse, entry.sparse.keys().copied().collect());
             for id in &sparse_ids {
