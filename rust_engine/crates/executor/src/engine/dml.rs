@@ -878,6 +878,22 @@ impl Engine {
                 }
             }
         }
+        // Canonicalize rows once for the declaration-covered column set, before
+        // the commit: the typed WAL and the append buffer must see the same
+        // values (including VARCHAR 'null' vs SQL NULL). Other schemas keep the
+        // legacy literal path unchanged.
+        let canonical_values: Option<Arc<Vec<Vec<Value>>>> =
+            if crate::engine::state::typed_wal_canonical_types(&types) {
+                Some(Arc::new(crate::engine::state::literal_rows_to_values(
+                    &rows,
+                    &cells,
+                    &types,
+                    &meta.defaults,
+                )))
+            } else {
+                None
+            };
+        let row_count = rows.len();
         // A commit changes visible rows, so cached `SELECT` results and
         // timestamp-keyed `plan_cache` entries must not accumulate stale rows.
         self.result_cache.lock().unwrap().clear();
@@ -890,8 +906,12 @@ impl Engine {
         // `COPY` keeps the bounded shape (it tokenises a chunk at a time inside
         // the gate).
         let cells = Arc::new(cells);
-        let rows = Arc::new(rows);
-        let mut prepared_text = if rows.len() <= Self::TEXT_BATCH_ROWS {
+        let legacy_rows: Option<Arc<Vec<Vec<Literal>>>> = if canonical_values.is_none() {
+            Some(Arc::new(rows))
+        } else {
+            None
+        };
+        let mut prepared_text = if row_count <= Self::TEXT_BATCH_ROWS {
             self.prepare_text_terms(table, &cells).await
         } else {
             None
@@ -919,23 +939,66 @@ impl Engine {
         // A block that does not carry one row per row range makes an `Append`
         // command replay cannot decode (`append_rows` needs row *n*); fall back
         // to the text record in that case rather than write such a frame.
-        let typed = if rows.len() >= 16 {
-            let rows_bg = Arc::clone(&rows);
-            let types_bg = types.clone();
-            // `typed_append_block` is a pure-CPU leaf: it reads only the rows
-            // and the declared types, so it needs neither the session nor
-            // `read_ts` that `scheduler().spawn_blocking` would carry over.
-            #[expect(
-                clippy::disallowed_methods,
-                reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
-            )]
-            let handle =
-                tokio::task::spawn_blocking(move || typed_append_block(&rows_bg, &types_bg));
-            handle
-                .await
-                .unwrap_or_else(|_| typed_append_block(&rows, &types))
+        let typed = if let Some(values) = canonical_values.as_ref() {
+            let literals: Vec<Vec<Literal>> = values
+                .iter()
+                .map(|row| {
+                    row.iter()
+                        .map(|v| crate::engine::state::value_to_literal(v.clone()))
+                        .collect()
+                })
+                .collect();
+            let block = if literals.len() >= 16 {
+                let literals_bg = Arc::new(literals);
+                let literals_b = Arc::clone(&literals_bg);
+                let types_bg = types.clone();
+                // `typed_append_block` is a pure-CPU leaf: it reads only the rows
+                // and the declared types, so it needs neither the session nor
+                // `read_ts` that `scheduler().spawn_blocking` would carry over.
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
+                )]
+                let handle =
+                    tokio::task::spawn_blocking(move || typed_append_block(&literals_b, &types_bg));
+                handle
+                    .await
+                    .unwrap_or_else(|_| typed_append_block(&literals_bg, &types))
+            } else {
+                typed_append_block(&literals, &types)
+            };
+            #[cfg(test)]
+            let block = if self
+                .force_typed_wal_failure
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                None
+            } else {
+                block
+            };
+            if block.is_none() {
+                return Err(Error::Invalid(format!(
+                    "typed WAL encoder cannot encode row(s) for table '{table}'"
+                )));
+            }
+            block
         } else {
-            typed_append_block(&rows, &types)
+            let rows = legacy_rows.as_ref().expect("legacy rows");
+            if row_count >= 16 {
+                let rows_bg = Arc::clone(rows);
+                let types_bg = types.clone();
+                #[expect(
+                    clippy::disallowed_methods,
+                    reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
+                )]
+                let handle =
+                    tokio::task::spawn_blocking(move || typed_append_block(&rows_bg, &types_bg));
+                handle
+                    .await
+                    .unwrap_or_else(|_| typed_append_block(rows, &types))
+            } else {
+                typed_append_block(rows, &types)
+            }
         };
         // `GetWriteCommitTS` -> `SubmitForAllocation`: the range is allocated
         // inside the commit, after the conflict check, so the ids follow
@@ -951,7 +1014,7 @@ impl Engine {
         let allocated = std::sync::Mutex::new(RowRange::single(0));
         let alloc_table = table.to_string();
         let alloc_table_id = meta.id.to_string();
-        let alloc_rows = rows.len();
+        let alloc_rows = row_count;
         // Even an exhausted cooperative budget must let the first poll reach
         // the mutex. This future only acquires one lock.
         let mut batch_turn = std::pin::pin!(tokio::task::unconstrained(gate.lock()));
@@ -985,7 +1048,7 @@ impl Engine {
                 Ok(())
             })
             .await?;
-        self.note_index_insert(table, rows.len());
+        self.note_index_insert(table, row_count);
         let committed = phase.elapsed();
         let bottom_started = std::time::Instant::now();
         let range = *allocated.lock().unwrap();
@@ -1011,15 +1074,23 @@ impl Engine {
         // jump at the seam. Everything below states a row by its position in
         // this batch, so this is the one place the seam is handled.
         let range_seq = move |k: usize| range.seq_at(k);
-        let row_count = rows.len();
-        let bottom_row_count = rows.len();
+        let bottom_row_count = row_count;
         // The index pass runs **after** the bottom half, with no gate held, so
-        // it needs its own copy of what the hooks read: the raw rows (secondary,
-        // multi-vector, sparse, vector) and the rendered cells (full text).
-        // Cloned once here rather than re-read from the mirror afterwards: the
-        // cells are already rendered, and a block read would decode them again.
+        // it needs its own copy of what the hooks read: canonical values for
+        // the secondary/vector hooks (or legacy Value::from_literal rows for
+        // schemas outside the canonical set) and the rendered cells (full text).
         let index_cells = cells.clone();
-        let index_rows = rows.clone();
+        let index_values: Arc<Vec<Vec<Value>>> = match canonical_values.as_ref() {
+            Some(values) => Arc::clone(values),
+            None => Arc::new(
+                legacy_rows
+                    .as_ref()
+                    .expect("legacy rows")
+                    .iter()
+                    .map(|row| row.iter().map(Value::from_literal).collect())
+                    .collect(),
+            ),
+        };
         // The row ids as the index hooks number them; `range` itself moves into
         // the closure below, so the mapping is copied out first.
         let allocated_seq = {
@@ -1029,8 +1100,9 @@ impl Engine {
         // `prepared` belongs to the index pass now (it is only read there), so
         // the closure no longer captures it.
         let mut index_prepared = prepared_text.take();
-        let bottom_rows = rows;
+        let bottom_rows = legacy_rows;
         let bottom_cells = cells;
+        let bottom_values = canonical_values;
         let gate_wait = std::time::Instant::now();
         let batch = match acquired {
             Some(guard) => guard,
@@ -1067,15 +1139,26 @@ impl Engine {
                 // them back from.
                 // The decoded-row cache rides on this publish: convert directly
                 // from `Literal` + rendered cells without encoding/re-parsing.
-                engine.publish_literal_rows_with(
-                    &bottom_table,
-                    &bottom_rows,
-                    &bottom_cells,
-                    range_seq,
-                    // Nothing to keep in step: rows are read back from the
-                    // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
-                    |_, _| Ok(()),
-                )?;
+                if let Some(values) = bottom_values {
+                    engine.publish_values_with(
+                        &bottom_table,
+                        &values,
+                        range_seq,
+                        // Nothing to keep in step: rows are read back from the
+                        // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
+                        |_, _| Ok(()),
+                    )?;
+                } else {
+                    engine.publish_literal_rows_with(
+                        &bottom_table,
+                        bottom_rows.as_ref().expect("legacy rows"),
+                        &bottom_cells,
+                        range_seq,
+                        // Nothing to keep in step: rows are read back from the
+                        // block mirror (`docs/MAP_MANAGER_PLAN.md` §13).
+                        |_, _| Ok(()),
+                    )?;
+                }
                 // The rows are readable now (`AppendInBlock`), so the record may
                 // carry this transaction's ts (`BlockVersion::Append(commit_ts, …)`).
                 engine.settle_append_at(&bottom_table, append_record, ts);
@@ -1096,7 +1179,7 @@ impl Engine {
             let _turn = gate.lock().await;
             self.apply_index_batch(
                 table,
-                &index_rows,
+                &index_values,
                 &index_cells,
                 row_count,
                 &|k: usize| allocated_seq(k),
@@ -1551,7 +1634,7 @@ impl Engine {
     pub(crate) fn update_secondary_indexes_batch_rows(
         &self,
         table: &str,
-        rows: &[Vec<Literal>],
+        rows: &[Vec<Value>],
         schema: &[String],
         seq_of: impl Fn(usize) -> usize,
     ) {
@@ -1567,21 +1650,20 @@ impl Engine {
             // one contiguous range (a segment boundary splits it).
             let seq = seq_of(k) as u64;
             for target in &targets {
-                let Some(literal) = row.get(target.pos) else {
+                let Some(value) = row.get(target.pos) else {
                     continue;
                 };
                 // `NULL` stays `Value::Null` (`value_to_tail_keys` skips it)
-                // and a float keeps its exact digits - both of which a text
-                // round-trip would change.
-                let value = Value::from_literal(literal);
+                // and a float keeps its exact digits; the row already carries
+                // the declaration-converted value shared with the block/WAL.
                 let keys = match &target.func {
-                    None => value_to_tail_keys(&target.declared, &value),
+                    None => value_to_tail_keys(&target.declared, value),
                     Some(func) => {
                         // A functional index reads one column
                         // (`functional_parts` rejects anything else), so only
                         // that position needs a value.
                         let mut row = vec![Value::Null; target.pos + 1];
-                        row[target.pos] = value;
+                        row[target.pos] = value.clone();
                         match functional_value(func, target.pos, &row) {
                             Some(value) => value_to_key(&target.declared, &value),
                             None => Vec::new(),
@@ -2447,7 +2529,7 @@ impl Engine {
     async fn apply_index_batch(
         &self,
         table: &str,
-        rows: &[Vec<Literal>],
+        rows: &[Vec<Value>],
         cells: &[Vec<String>],
         batch_len: usize,
         range_seq: &impl Fn(usize) -> usize,

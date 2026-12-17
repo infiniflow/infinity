@@ -3078,6 +3078,7 @@ impl Engine {
         };
         let schema = self.table_schema(table)?;
         let types = self.column_types(table)?;
+        let canonical_wal = crate::engine::state::typed_wal_canonical_types(&types);
         validate_update_layout(&schema, &types)?;
         let not_nulls = self
             .storage
@@ -3159,12 +3160,17 @@ impl Engine {
                 let mut nr = row.clone();
                 for (position, (idx, expr)) in asg.iter().enumerate() {
                     if *idx < nr.len() {
-                        nr[*idx] =
+                        let raw =
                             match crate::engine::pg_compat::update_assignment_value(position, &row)
                             {
                                 Some(value) => value?,
                                 None => expr.eval(&row),
                             };
+                        nr[*idx] = if canonical_wal {
+                            crate::engine::state::normalize_value_for_column(&raw, types.get(*idx))
+                        } else {
+                            raw
+                        };
                     }
                 }
                 to_del.push(seq);
@@ -3198,6 +3204,20 @@ impl Engine {
             let delete_ids = to_del.clone();
             let types = types.clone();
             let block = typed_append_block(&literals, &types);
+            #[cfg(test)]
+            let block = if self
+                .force_typed_wal_failure
+                .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                None
+            } else {
+                block
+            };
+            if canonical_wal && block.is_none() {
+                return Err(Error::Invalid(format!(
+                    "typed WAL encoder cannot encode rewritten row(s) for table '{table}'"
+                )));
+            }
             let table_name = table.to_string();
             let table_ident = self.table_ident(table)?;
             let allocation = self
