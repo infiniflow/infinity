@@ -680,6 +680,11 @@ impl Engine {
         // Compaction rewrites segments, so both the manual and the periodic
         // task require `kWritable` (`compaction_process_impl.cpp:270-295`).
         self.ensure_writable()?;
+        // INSERT and UPDATE reserve row IDs before joining the batch gate.
+        // Exclude those reservations while choosing and publishing the merged
+        // segment, in the same lock order as COPY (import, batch, bottom).
+        let allocation = self.import_gate(table);
+        let _exclusive = allocation.write().await;
         // One write batch at a time per table: a compaction moves every row it
         // merges and drops the buffer entries of the segments it consumed, so
         // it must not interleave with an import's commit or with its block
