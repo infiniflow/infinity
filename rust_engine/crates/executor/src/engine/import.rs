@@ -60,6 +60,7 @@ impl Engine {
         if staging.is_empty() {
             return Ok(());
         }
+        let mut deferred: HashMap<(u64, u64), Vec<u32>> = HashMap::new();
         for meta in self.storage.catalog.list_tables()? {
             let db = self.database_id_of(&meta.name);
             let table = format!("db_{db}/tbl_{}", meta.id);
@@ -69,44 +70,62 @@ impl Engine {
                     let Ok(id) = u32::try_from(segment) else {
                         continue;
                     };
-                    // Adoption renames blk_* into data, leaving the empty staging
-                    // segment behind. Unrelated files may come from a restore.
                     let marker = dir.join(format!("seg_{id}/rollback"));
-                    if !tokio::fs::try_exists(&marker)
+                    let version = self
+                        .blocks_root()
+                        .join(storage::format::block_dir(db, meta.id, id, 0))
+                        .join(storage::format::VERSION_FILE);
+                    if let Err(err) = self
+                        .recover_import_segment(&meta.name, id, marker, &version, &committed)
                         .await
-                        .map_err(|e| Error::io(&marker, e))?
                     {
-                        let version = self
-                            .blocks_root()
-                            .join(storage::format::block_dir(db, meta.id, id, 0))
-                            .join(storage::format::VERSION_FILE);
-                        let bytes = match tokio::fs::read(&version).await {
-                            Ok(bytes) => bytes,
-                            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                            Err(err) => return Err(Error::io(&version, err)),
-                        };
-                        let block =
-                            storage::format::BlockVersionFile::decode(&bytes).map_err(|err| {
-                                Error::Storage(format!("{}: {err}", version.display()))
-                            })?;
-                        if block.created.get(0).is_none_or(|c| committed(c.create_ts)) {
-                            continue;
-                        }
+                        // An unreadable version is not permission to delete. A
+                        // failed rollback must also keep its files and segment ID
+                        // isolated until a subsequent open retries the marker.
+                        common::log_warn!("deferring COPY recovery for {table}/seg_{id}: {err}");
+                        deferred.entry((db, meta.id)).or_default().push(id);
+                        self.txn.observe_staging_txn(*txn_id)?;
                     }
-                    self.rollback_adopted_segment(&meta.name, id, marker)
-                        .await?;
                 }
             }
         }
+        self.deferred_imports
+            .set(deferred)
+            .expect("one staging scan per open");
         Ok(())
     }
 
-    async fn rollback_adopted_segment(
+    pub(crate) fn deferred_import_segments(&self, db: u64, table: u64) -> &[u32] {
+        self.deferred_imports
+            .get()
+            .and_then(|map| map.get(&(db, table)))
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+    }
+
+    async fn recover_import_segment(
         &self,
         table: &str,
         id: u32,
         marker: std::path::PathBuf,
+        version: &std::path::Path,
+        committed: &impl Fn(u64) -> bool,
     ) -> Result<()> {
+        if !tokio::fs::try_exists(&marker)
+            .await
+            .map_err(|e| Error::io(&marker, e))?
+        {
+            let bytes = match tokio::fs::read(version).await {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(err) => return Err(Error::io(version, err)),
+            };
+            let block = storage::format::BlockVersionFile::decode(&bytes)
+                .map_err(|err| Error::Storage(format!("{}: {err}", version.display())))?;
+            if block.created.get(0).is_none_or(|c| committed(c.create_ts)) {
+                return Ok(());
+            }
+        }
         // Persist intent before any block is removed. On restart the first
         // block's version may already be gone. Directory sync has no async API.
         let scheduler = crate::scheduler::scheduler();

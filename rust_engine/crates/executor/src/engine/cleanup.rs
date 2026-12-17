@@ -200,6 +200,11 @@ impl Engine {
             let Ok(segment) = segment.parse::<u32>() else {
                 continue;
             };
+            if let (Ok(db), Ok(table)) = (db.parse(), table.parse()) {
+                if self.deferred_import_segments(db, table).contains(&segment) {
+                    continue;
+                }
+            }
             self.reclaim_segment(db, table, segment).await?;
         }
         // Include markers whose name record has already disappeared.

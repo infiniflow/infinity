@@ -188,6 +188,73 @@ async fn replay_populate_index() {
 }
 
 #[tokio::test]
+async fn interrupted_copy_isolated_when_its_version_or_cleanup_fails() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    create_table(&e).await;
+    h::ok(&e, "CREATE INDEX idx ON tb1(col1) USING SECONDARY;").await;
+    h::ok(&e, "CREATE TABLE healthy (n INT);").await;
+    h::ok(&e, "INSERT INTO healthy VALUES (1);").await;
+    e.flush().await.unwrap();
+    let table = "default_db.tb1";
+    let db = e.database_id_of(table);
+    let id = e
+        .storage
+        .catalog
+        .get_table_by_name(table)
+        .unwrap()
+        .unwrap()
+        .id;
+    let index = e.storage.catalog.indexes_of_table(table).unwrap()[0].id;
+    let rel = format!("db_{db}/tbl_{id}");
+    let data = e.blocks_root().join(&rel);
+    let staging = e.import_staging_root(99).join(&rel);
+    drop(e);
+
+    // An unknown outcome needs its bytes preserved. Segment 1 already has a
+    // rollback decision, but a file in place of its index directory blocks it.
+    let corrupt = data.join("seg_0/blk_0/version");
+    let marker = staging.join("seg_1/rollback");
+    let obstruction = data.join(format!("idx_{index}/seg_1"));
+    for path in [
+        staging.join("seg_0"),
+        staging.join("seg_1"),
+        data.join("seg_0/blk_0"),
+        data.join(format!("idx_{index}")),
+    ] {
+        tokio::fs::create_dir_all(path).await.unwrap();
+    }
+    tokio::fs::write(&corrupt, b"bad").await.unwrap();
+    tokio::fs::write(&marker, b"rollback").await.unwrap();
+    tokio::fs::write(&obstruction, b"busy").await.unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert!(e.txn.next_txn_id() > 99);
+    h::ok(&e, "INSERT INTO healthy VALUES (2);").await;
+    assert_eq!(h::count(&e, "healthy").await, 2);
+    assert_eq!(h::count(&e, table).await, 0);
+    h::ok(&e, "INSERT INTO tb1 VALUES (3, 'new');").await;
+    e.flush().await.unwrap();
+    e.cleanup().await.unwrap();
+    assert_eq!(e.segment_ids(table).await, vec![2]);
+    assert!(tokio::fs::try_exists(&marker).await.unwrap());
+    assert_eq!(tokio::fs::read(&corrupt).await.unwrap(), b"bad");
+    drop(e);
+
+    tokio::fs::remove_file(obstruction).await.unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert!(!tokio::fs::try_exists(marker).await.unwrap());
+    assert_eq!(tokio::fs::read(corrupt).await.unwrap(), b"bad");
+    assert_eq!(h::count(&e, table).await, 1);
+    assert_eq!(h::count(&e, "healthy").await, 2);
+}
+
+#[tokio::test]
 async fn a_prepared_import_needs_a_wal_record_to_become_visible() {
     let dir = tempdir().unwrap();
     let csv = dir.path().join("rows.csv");

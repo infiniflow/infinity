@@ -50,7 +50,11 @@ split rows/catalog batches, corruption handling, cleanup pruning and the
   a missing WAL frame, interrupted rollback after removing the first block,
   and a surviving frame with residual staging directories. The model treats
   rollback as one step. Rust persists the rollback marker before deleting any
-  blocks and clears it after cleanup so a second restart can resume the work.
+  blocks. Both data and index deletion retries sync the existing parent before
+  the marker is cleared. If the version is unreadable or cleanup fails, the
+  engine keeps the segment out of reads and allocation and retries on reopen.
+  The Rust regression `interrupted_copy_isolated_when_its_version_or_cleanup_fails`
+  covers these filesystem faults outside the model's readable-block assumption.
 - The other configurations use three fixed transactions. Tx1 appends table 1, tx2 appends table 2, tx3
   deletes in table 1 (so delete stamps can exceed an append-only floor).
 - Two tables; at most two crash/reopen cycles; `Mode` is 0=`OnlyWrite`,

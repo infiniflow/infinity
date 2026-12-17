@@ -1243,7 +1243,8 @@ impl Engine {
         // not produce - otherwise a checkpoint that started before an import
         // committed deleted the block the import had just written, and the
         // segment was left with rows and no file.
-        let known_segments: Vec<u32> = counts.iter().map(|(segment, _)| *segment).collect();
+        let mut known_segments: Vec<u32> = counts.iter().map(|(segment, _)| *segment).collect();
+        known_segments.extend_from_slice(self.deferred_import_segments(db_id, meta.id));
         // `NewTxn::Checkpoint` writes the rows of the transactions that had
         // finished by `bound_ts`: a block holds the rows whose append was
         // stamped at or before it (`GetRowCnt1` -> `GetRowCount(begin_ts)`).
@@ -4590,7 +4591,7 @@ impl Engine {
         // that could not be fetched (`0` rows on a table full of matches).
         // `u64::MAX` (a checkpoint, an index rebuild, `Cleanup`) applies them all.
         let read_ts = crate::read_ts();
-        let dropped: std::collections::HashSet<u32> = self
+        let mut dropped: std::collections::HashSet<u32> = self
             .storage
             .catalog
             .dropped_segments_with_ts(&db_id.to_string(), &meta.id.to_string())
@@ -4599,6 +4600,7 @@ impl Engine {
             .filter(|(_, ts)| *ts <= read_ts)
             .map(|(segment, _)| segment)
             .collect();
+        dropped.extend(self.deferred_import_segments(db_id, meta.id));
         let Some(index) = self.block_index_for(&table) else {
             return Vec::new();
         };
@@ -8141,6 +8143,7 @@ impl Engine {
             if live_segments.is_empty() {
                 live_segments = self.segment_ids(&meta.name).await;
             }
+            live_segments.extend_from_slice(self.deferred_import_segments(db_id, meta.id));
             live_segments.sort_unstable();
             live_segments.dedup();
             let live: Vec<String> = live_segments

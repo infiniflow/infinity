@@ -815,6 +815,7 @@ impl Engine {
             .with_catalog_store(catalog.store().clone());
         let engine = Engine {
             inner: Arc::new(EngineInner {
+                deferred_imports: Default::default(),
                 storage: Storage {
                     catalog,
                     flush_lock: Default::default(),
@@ -8217,13 +8218,16 @@ impl Engine {
         // renumbered into the merged segment, so counting its chunks made the
         // merged segment's rows look sealed and the rebuild left the tail empty
         // - the merged segment then got no chunk at all.
-        let dropped: std::collections::HashSet<u32> = self
+        let mut dropped: std::collections::HashSet<u32> = self
             .storage
             .catalog
             .dropped_segments(&db_id, &table_id)
             .unwrap_or_default()
             .into_iter()
             .collect();
+        if let (Ok(db), Ok(id)) = (db_id.parse(), table_id.parse()) {
+            dropped.extend(self.deferred_import_segments(db, id));
+        }
         if let Ok(layers) = catalog::layout::read_index_chunks(
             self.storage.catalog.store().as_ref(),
             &db_id,
@@ -8746,14 +8750,15 @@ impl Engine {
             .get_table_by_name(&qualified)
             .ok()
             .flatten()
-            .and_then(|meta| {
-                self.storage
+            .map(|meta| {
+                let db = self.database_id_of(&qualified);
+                let mut unavailable = self
+                    .storage
                     .catalog
-                    .dropped_segments(
-                        &self.database_id_of(&qualified).to_string(),
-                        &meta.id.to_string(),
-                    )
-                    .ok()
+                    .dropped_segments(&db.to_string(), &meta.id.to_string())
+                    .unwrap_or_default();
+                unavailable.extend_from_slice(self.deferred_import_segments(db, meta.id));
+                unavailable
             })
             .unwrap_or_default()
             .into_iter()

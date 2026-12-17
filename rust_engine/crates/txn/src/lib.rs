@@ -961,6 +961,16 @@ impl TxnManager {
         self.next_txn_id.load(Ordering::Relaxed)
     }
 
+    /// A COPY interrupted before WAL append can still own a staging directory.
+    /// Keep new transactions from reusing it while recovery is deferred.
+    pub fn observe_staging_txn(&self, id: u64) -> Result<()> {
+        let next = id
+            .checked_add(1)
+            .ok_or_else(|| Error::Invalid("invalid staging transaction ID".into()))?;
+        self.next_txn_id.fetch_max(next, Ordering::Relaxed);
+        Ok(())
+    }
+
     /// C++: `NewTxnManager::BeginTxnShared` — registers the transaction in
     /// `txn_map_` so `SHOW TRANSACTIONS` and `active_txn_count` see it.
     pub fn begin_with_text(&self, txn_text: impl Into<String>) -> Txn {
