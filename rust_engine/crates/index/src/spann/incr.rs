@@ -19,8 +19,8 @@
 //! vector in memory at once and produces a tree that never changes afterwards.
 //! Here the shape is the opposite — rows arrive one at a time, each one is
 //! routed to a leaf, and a leaf only splits when it overflows. The two share
-//! the quantizer, the scoring and the descent rules, so their answers are
-//! comparable; they differ in *when* centroids are decided.
+//! the quantizer and scoring. The incremental L2 search uses subtree bounds
+//! to reach nearby leaves even when an old routing centroid is far away.
 //!
 //! ## Why this satisfies the three constraints
 //!
@@ -1006,12 +1006,8 @@ impl IncIndex {
             ids.iter().copied().zip(slacks.iter().copied()).collect();
 
         let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
-        // A leaf that just crossed `max` (the common case: 129 rows) is cut in
-        // two balanced halves, exactly like Cockroach's bisection; a leaf with
-        // many times `max` in it (a bulk import streaming into one partition, or
-        // the root after bootstrap) is cut into as many groups as the target
-        // fill implies. The two-way case must be balanced, which is why it does
-        // not go through the generic k-way path.
+        // Bisect an ordinary overflow. After a bulk import, use enough groups
+        // to bring the children back toward the target fill in one pass.
         let target = self.opts.max_partition_size;
         let groups_wanted = if vectors.len() <= 2 * target {
             2
@@ -1019,45 +1015,23 @@ impl IncIndex {
             vectors.len().div_ceil((target / 2).max(1)).clamp(2, FANOUT)
         };
         let seed = self.opts.seed ^ key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        // The node keeps its centroid (I1), so the group nearest to it is the
-        // region the node already owns: pin one centre there (Cockroach's
-        // `pinLeftCentroid`) and let the rest of the cut be estimated against it.
-        let pin = self.parts[idx].centroid.clone();
-        let groups: Vec<Vec<(u64, &[f32])>> = if groups_wanted == 2 {
-            // Two-way cuts are the common case (a leaf crosses `max` by a row or
-            // two) and have to be *balanced*: Cockroach bisects with
-            // `BalancedKMeans` for exactly this reason. An unbalanced 2-way cut
-            // hands one child fewer rows than `min_partition_size`, the merge
-            // pass folds it straight back into its sibling, and the leaf refills
-            // and splits again - measured at 1344 merges per 200k pure inserts,
-            // one per two splits. A balanced cut makes that zero.
-            let split = super::kmeans::balanced_kmeans_2_pinned(
-                &refs,
-                self.dim,
-                self.opts.kmeans_iterations,
-                seed,
-                Some(&pin),
-            );
-            let mut groups: Vec<Vec<(u64, &[f32])>> = vec![Vec::new(), Vec::new()];
-            for (i, &second) in split.second.iter().enumerate() {
-                groups[usize::from(second)].push((ids[i], refs[i]));
-            }
-            groups
+        let mut groups = vec![Vec::new(); groups_wanted];
+        let assignment = if groups_wanted == 2 {
+            self.bisect(&refs, seed)
         } else {
-            let (centroids, assign) = kmeans_k(
+            kmeans_k(
                 &refs,
                 self.dim,
                 groups_wanted,
                 self.opts.kmeans_iterations,
                 seed,
-                Some(&pin),
-            );
-            let mut groups: Vec<Vec<(u64, &[f32])>> = vec![Vec::new(); centroids.len()];
-            for (i, slot) in assign.iter().enumerate() {
-                groups[*slot as usize].push((ids[i], refs[i]));
-            }
-            groups
+                Some(&part.centroid),
+            )
+            .1
         };
+        for (i, slot) in assignment.into_iter().enumerate() {
+            groups[slot as usize].push((ids[i], refs[i]));
+        }
         // A degenerate cut (everything on one side) is refused: splitting would
         // produce empty leaves and the next insert would split again forever.
         let non_empty = groups.iter().filter(|g| !g.is_empty()).count();
@@ -1192,6 +1166,27 @@ impl IncIndex {
         (vectors, ids, slacks)
     }
 
+    /// The parent retains its routing centroid. Fit both child centers to the
+    /// current rows so a stale parent center cannot bias the cut.
+    /// Keep natural cluster boundaries when both children fit the size limits.
+    /// At the depth cap this also prevents a sideways split from repeatedly
+    /// peeling off a single row and then merging it back.
+    fn bisect(&self, rows: &[&[f32]], seed: u64) -> Vec<u32> {
+        let (_, assignment) = kmeans_k(rows, self.dim, 2, self.opts.kmeans_iterations, seed, None);
+        let left = assignment.iter().filter(|&&slot| slot == 0).count();
+        let right = rows.len() - left;
+        if left.min(right) >= self.opts.min_partition_size
+            && left.max(right) <= self.opts.max_partition_size
+        {
+            return assignment;
+        }
+        super::kmeans::balanced_kmeans_2(rows, self.dim, self.opts.kmeans_iterations, seed)
+            .second
+            .into_iter()
+            .map(u32::from)
+            .collect()
+    }
+
     /// Splits a leaf that has run out of depth **sideways**: the two halves
     /// become children of the leaf's parent, at the overflowing leaf's own depth,
     /// so no level gets deeper.
@@ -1238,18 +1233,8 @@ impl IncIndex {
         let slack_of: std::collections::HashMap<u64, f32> =
             ids.iter().copied().zip(slacks.iter().copied()).collect();
         let refs: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
-        // The overflowing leaf keeps its key and moves to one half, so that half
-        // has to stay in its region: pin the leaf's own centroid and only find
-        // the sibling's (`pinLeftCentroid`).
-        let pin = self.parts[idx].centroid.clone();
-        let (_, assign) = kmeans_k(
-            &refs,
-            self.dim,
-            2,
-            self.opts.kmeans_iterations,
-            self.opts.seed ^ key.wrapping_mul(0x9E37_79B9_7F4A_7C15),
-            Some(&pin),
-        );
+        let seed = self.opts.seed ^ key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        let assign = self.bisect(&refs, seed);
         let mut halves: [Vec<(u64, &[f32])>; 2] = [Vec::new(), Vec::new()];
         for (i, slot) in assign.iter().enumerate() {
             halves[*slot as usize].push((ids[i], vectors[i].as_slice()));
@@ -1272,17 +1257,6 @@ impl IncIndex {
             &halves[1],
             slack(&halves[1]),
         );
-        let sibling_centroid = sibling.centroid.clone();
-        let sibling_radius = sibling.radius;
-        // The parent gains a child, so its pruning bound has to reach the
-        // sibling's sphere (`widen_upwards`): a sibling at the far end of the
-        // region is exactly the case that grows it, and the rows it holds are
-        // pruned out of every query while the bound stops short of them.
-        let reach =
-            l2_sq(&self.parts[parent_pos].centroid, &sibling_centroid).sqrt() + sibling_radius;
-        if reach > self.parts[parent_pos].radius {
-            self.parts[parent_pos].radius = reach;
-        }
         self.parts[parent_pos].children.push(sibling_key);
         // `kept` goes in before the push so the index stays valid, and the
         // sibling is appended: its key is the largest in the tree.
@@ -1292,7 +1266,9 @@ impl IncIndex {
         self.dirty.insert(sibling_key);
         self.dirty.insert(parent_key);
         self.splits += 1;
-        self.widen_upwards(parent_key);
+        // Both halves have new centers, including the one that kept its key.
+        self.widen_upwards(key);
+        self.widen_upwards(sibling_key);
         Ok(())
     }
 
@@ -1384,8 +1360,7 @@ impl IncIndex {
         if self.parts.is_empty() || query.len() != self.dim {
             return Vec::new();
         }
-        // Same walk as the published tree (`SpannIndex::search_masked`): best
-        // first, ranked by centroid distance, `beam` = number of leaves scanned.
+        // Best-first walk with a single budget for the number of leaves scanned.
         // A per-level width loses to the tree's depth - `IncIndex` grows by
         // 2-way splits, so at 100k x 1536d it is 9 levels and the width reaches
         // the leaves with `beam / 2^height` of the space.
@@ -1422,9 +1397,14 @@ impl IncIndex {
                 if let Some(child_idx) = self.find(*child) {
                     let part = &self.parts[child_idx];
                     let distance = l2_sq(query, &part.centroid).max(0.0).sqrt();
+                    // A parent centroid can be far from its nearest child. Expand
+                    // promising subtrees by their lower bound, but spend the leaf
+                    // budget in centroid order even when many radii overlap.
+                    let lower =
+                        super::search::radius_lower(distance, part.radius, self.opts.metric);
                     queue.push(super::search::Candidate {
-                        bound: distance,
-                        lower: super::search::radius_lower(distance, part.radius, self.opts.metric),
+                        bound: if part.is_leaf() { distance } else { lower },
+                        lower,
                         key: *child,
                     });
                 }
@@ -2397,6 +2377,9 @@ mod tests {
             let at = idx.find(*child).expect("child is in the table");
             assert_eq!(idx.parts[at].depth, MAX_DEPTH - 1);
             assert!(idx.parts[at].is_leaf());
+            let reach = l2_sq(&idx.parts[parent].centroid, &idx.parts[at].centroid).sqrt()
+                + idx.parts[at].radius;
+            assert!(idx.parts[parent].radius >= reach);
             assert!(
                 idx.parts[at].len() <= opts.max_partition_size,
                 "leaf {} rows over the limit",

@@ -78,16 +78,11 @@ impl Ord for Entry {
 /// per-level width.
 #[derive(Clone, Copy, Debug)]
 pub struct Candidate {
-    /// Distance from the query to this partition's **centroid**: the ordering
-    /// key. Every partition holds exactly the rows of its own Voronoi cell, so
-    /// this is the tight, meaningful rank.
+    /// Queue priority. Leaves use centroid distance so overlapping radii do
+    /// not collapse the beam to a tie. The incremental L2 walk expands
+    /// interior nodes by their subtree lower bound.
     pub bound: f32,
-    /// `max(0, bound - radius)`: a true lower bound on any row in the subtree,
-    /// used only to *skip* a subtree, never to order or to stop the walk. With
-    /// `bound - radius` as the heap key the rank collapses: a merged or sparse
-    /// partition has a radius larger than its distance, every such node ties at
-    /// 0, and the beam walks them in key order (measured: 0.85 recall at 200k x
-    /// 1536d versus 1.0 once the rank is the centroid distance).
+    /// L2 pruning bound, `max(0, centroid_distance - radius)`.
     pub lower: f32,
     /// Widened to `u64`: the incremental tree keys partitions by their DFS path,
     /// the published tree by a `u32` DFS ordinal.
