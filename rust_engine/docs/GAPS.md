@@ -180,25 +180,23 @@ IMPORT 的块与 `create` 边界只在提交之后落（失败不留幽灵行）
 稀疏检索选项、快照，都按参考落地，逐条记录在 [`CLASS_MAP.md`](CLASS_MAP.md)（类/方法级）
 与 [`FORMAT_EQUIVALENCE_TESTS.md`](FORMAT_EQUIVALENCE_TESTS.md) §6（门禁级）。
 
-### 2.9 `CREATE INDEX` 的 HNSW / 全文不在建索引事务里封存
+### 2.9 `CREATE INDEX` 后 HNSW 仍保留完整内存尾段
 
 参考的 `PrepareCommitCreateIndex` 对每段调 `PopulateIndex`，其中 HNSW（`PopulateHnswIndexInner:1827`）与
 全文（`PopulateIndex:1168` → `DumpSegmentMemIndex`）都会在**建索引事务内部**取一个 chunk id、
 写 `AddNewChunkIndex1` 记录并 `Dump` 出一块（`buffer_obj->Save()`），所以 DDL 一提交磁盘上就有 chunk。
 
-端口只对 secondary / BMP / IVF / 多值这样做：`query.rs` 的 `CreateIndex` 分支建完索引后调
-`publish_index_chunks`，而 HNSW 的图与全文的倒排段只留在内存索引里，要等第一次 `DumpIndex`
-（显式 dump 或配额触发的 dump）才落 chunk。checkpoint 本身从不封存索引（§1.1），所以它不会
-补上这一块：一个只做 checkpoint 的表，这两种索引在建索引后到第一次 dump 之前没有 chunk。实测（`new_catalog_index_internal_ut::populate_index`，
-两段各 8192 行 + 建索引 + 后插一块 8192 行）：
+Rust 的 `text_index_build` 在扫描结束时封存最后一批文档。`new_catalog_index_internal_ut::populate_index`
+先写入两块各 8192 行的数据，建索引后再追加一块 8192 行的数据，分别检查已封存的文档数和内存尾段。
 
 | kind | 参考 `check_index` | 端口 |
 |---|---|---|
 | secondary / IVF / BMP / EMVB | tail `(16384, 8192)`，chunk 0 覆盖前两块 | 一致 |
-| HNSW / FULLTEXT | tail `(16384, 8192)`，chunk 0 覆盖前两块 | tail `(0, 24576)`，chunk 0 尚未出现 |
+| FULLTEXT | tail `(16384, 8192)`，chunk 0 覆盖前两块 | tail `(16384, 8192)`，已封存 16384 个文档 |
+| HNSW | tail `(16384, 8192)`，chunk 0 覆盖前两块 | tail `(0, 24576)`，chunk 0 尚未出现 |
 
-**影响**：查询答案一致（内存索引覆盖全部行）；差异是「建完索引立刻 kill 进程」时，重启后这两类索引的
-前两块要靠 `recover_mem_index` 从块里重建，而不是直接 map chunk——重启多一次重建，结果不变。
+HNSW 的图要等第一次 `DumpIndex` 才落盘。建完索引立刻终止进程时，重启后
+`recover_mem_index` 需要从块里重建前两块的图。
 门禁口径：`test_cross_engine_bytes_30_segments` 的 `_wait_for_segment_chunks` 会等 chunk 出现，
 所以列级比对不受影响；`populate_index` 用例按现状断言，并在注释里指向本节。
 
