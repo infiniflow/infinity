@@ -27,6 +27,17 @@ async fn manager(dir: &std::path::Path) -> TxnManager {
     TxnManager::open(dir.join("wal.log"), store).await.unwrap()
 }
 
+/// Per-test directory under the repository's `.scratch/txn` (AGENTS.md §4:
+/// test data never goes to `/tmp`).
+fn scratch_dir(prefix: &str) -> tempfile::TempDir {
+    let output = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/txn");
+    std::fs::create_dir_all(&output).unwrap();
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(output)
+        .unwrap()
+}
+
 fn row(table: &str, seq: u64) -> Vec<u8> {
     row_key(table, seq)
 }
@@ -196,7 +207,9 @@ async fn cancellation_stops_at_commit_admission() {
             Some(cancel.clone()),
         )
         .await;
-        manager.finish_bottom(result.unwrap());
+        let (ts, durability) = result.unwrap();
+        durability.unwrap();
+        manager.finish_bottom(ts);
         assert_eq!(progress, WalProgress::Appended);
         assert_eq!(store.get(b"cancelled").unwrap(), None);
         assert_eq!(store.get(b"committed").unwrap(), Some(b"visible".to_vec()));
@@ -636,7 +649,8 @@ async fn a_commit_whose_bottom_half_still_runs_does_not_conflict_with_later_work
     a.put(row("default_db.other", 1), b"a".to_vec());
     let turn = m.reserve_commit_ts();
     let a_ts = turn.ts();
-    m.commit_at_deferred(a, a_ts).await.unwrap();
+    let (_, durability) = m.commit_at_deferred(a, a_ts).await.unwrap();
+    durability.unwrap();
     assert!(m.current_ts() < a_ts, "the clock waits for A's bottom half");
 
     // B drops the table and finishes its own bottom half - the clock still
@@ -931,12 +945,384 @@ async fn a_checkpoint_does_not_publish_an_in_flight_commit() {
     t.put(row("default_db.t", 0), b"v".to_vec());
     // The KV half is in the store; the bottom (the block and index writes) is
     // still open, as it is for every append until `BottomGuard` drops.
-    let pending = (m.commit_deferred(t)).await.unwrap();
+    let (pending, durability) = (m.commit_deferred(t)).await.unwrap();
+    durability.unwrap();
     assert!(m.current_ts() < pending);
     (m.append_checkpoint_flushed()).await.unwrap();
     assert!(
         m.current_ts() < pending,
         "the checkpoint published ts {pending} before its bottom ran"
+    );
+}
+
+/// A standalone checkpoint/cleanup takes a commit ts through the same
+/// reservation as a writer, so its bottom entry is in `bottom_txns` before it
+/// finishes. It cannot advance `current_ts` past a smaller reserved turn:
+/// otherwise a reader that begins after the checkpoint would have a
+/// `begin_ts` above that smaller commit, and the late commit would appear in
+/// the fixed snapshot after it had already been read.
+#[tokio::test]
+async fn a_standalone_checkpoint_cannot_publish_past_a_reserved_turn() {
+    let dir = scratch_dir("standalone-checkpoint-");
+    let m = manager(dir.path()).await;
+    let held = m.reserve_commit_ts();
+    let held_ts = held.ts();
+    let before = m.current_ts();
+
+    m.flush().await.unwrap();
+    (m.append_checkpoint_flushed()).await.unwrap();
+
+    assert_eq!(
+        m.current_ts(),
+        before,
+        "the standalone checkpoint advanced the clock past reserved ts {held_ts}"
+    );
+    let reader_begin = m.begin().begin_ts;
+    assert!(
+        reader_begin <= held_ts,
+        "snapshot begin_ts {reader_begin} would include the late commit {held_ts}"
+    );
+
+    let mut t = m.begin();
+    t.put(row("default_db.t", 0), b"v".to_vec());
+    m.commit_at(t, held_ts).await.unwrap();
+    assert!(m.current_ts() >= held_ts);
+    drop(held);
+}
+
+/// A commit at a reserved smaller ts that was appended after a standalone
+/// larger ts synced the WAL must not be acknowledged off `wal_synced >= ts`:
+/// the durability frontier is the physical append sequence, not commit ts.
+#[tokio::test]
+async fn a_later_reserved_append_is_fsynced_after_a_larger_standalone_sync() {
+    let dir = scratch_dir("later-reserved-");
+    let m = manager(dir.path()).await;
+    m.set_wal_flush(WalFlush::FlushAtOnce);
+    let held = m.reserve_commit_ts();
+    let held_ts = held.ts();
+
+    m.flush().await.unwrap();
+    m.append_checkpoint_flushed().await.unwrap();
+    m.sync_wal().await.unwrap();
+    let synced_seq_before = m.wal_synced_seq.load(Ordering::SeqCst);
+
+    let mut t = m.begin();
+    t.put(row("default_db.t", 0), b"v".to_vec());
+    m.commit_at(t, held_ts).await.unwrap();
+
+    assert!(
+        m.wal_synced_seq.load(Ordering::SeqCst) > synced_seq_before,
+        "the reserved smaller commit must fsync its own append after the standalone sync"
+    );
+    drop(held);
+}
+
+/// A cleanup with a larger commit ts appends and raises `last_appended`;
+/// a transaction beginning between that append and a smaller reserved commit
+/// must still see the smaller commit as a conflict candidate once it appends.
+#[tokio::test]
+async fn cleanup_append_does_not_hide_a_later_concurrent_candidate() {
+    let dir = scratch_dir("cleanup-candidate-");
+    let m = manager(dir.path()).await;
+    let held = m.reserve_commit_ts();
+    let held_ts = held.ts();
+
+    m.append_cleanup().await.unwrap();
+
+    let mut ddl = m.begin();
+    ddl.set_op(TxnOp::DropColumn {
+        table: "default_db.t".into(),
+        columns: vec!["c2".into()],
+    });
+    ddl.put(
+        b"catalog|tbl|default_db.t|column|c2".to_vec(),
+        b"drop".to_vec(),
+    );
+
+    let mut append = m.begin();
+    append.set_op(TxnOp::Append {
+        table: "default_db.t".into(),
+    });
+    append.put(row("default_db.t", 0), b"v".to_vec());
+    m.commit_at(append, held_ts).await.unwrap();
+
+    assert!(
+        matches!(m.commit(ddl).await, Err(Error::TxnConflict(_))),
+        "the smaller reserved append must not be skipped by last_appended"
+    );
+    drop(held);
+}
+
+/// Cancelling a non-deferred commit after it was applied but while the
+/// post-append sync is pending finishes its bottom entry: `commit_at` has no
+/// separate row/DDL bottom work that could be published prematurely.
+#[tokio::test]
+async fn cancelling_a_non_deferred_commit_during_post_append_sync_finishes_bottom() {
+    let dir = scratch_dir("cancel-sync-");
+    let m = std::sync::Arc::new(manager(dir.path()).await);
+    m.set_wal_flush(WalFlush::FlushAtOnce);
+    let reached = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 0), b"v".to_vec());
+    let m_task = std::sync::Arc::clone(&m);
+    let reached_task = std::sync::Arc::clone(&reached);
+    let release_task = std::sync::Arc::clone(&release);
+    let task = tokio::spawn(async move {
+        COMMIT_SYNC_PAUSE
+            .scope((reached_task, release_task), m_task.commit_at(t, ts))
+            .await
+    });
+
+    reached.acquire().await.unwrap().forget();
+    let seq = m.last_appended_seq.load(Ordering::SeqCst);
+    assert!(seq > m.wal_synced_seq.load(Ordering::SeqCst));
+    task.abort();
+    let _ = task.await;
+    // The commit is owned: cancelling its caller does not abandon the paused
+    // post-append sync or publish the bottom before it completes.
+    assert!(
+        m.current_ts() < ts,
+        "the bottom must not publish while the post-append sync is still paused"
+    );
+    release.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while m.current_ts() < ts {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the owned commit must finish its sync and publish the bottom after cancellation");
+    assert!(m.wal_synced_seq.load(Ordering::SeqCst) >= seq);
+    assert_eq!(
+        m.current_ts(),
+        ts,
+        "the cancellation guard must finish the applied commit's bottom"
+    );
+    drop(turn);
+}
+
+/// A direct `commit` caller cancelled while its post-append sync is paused
+/// must not publish the bottom early or abandon the durability step: the
+/// owned commit task finishes the sync and then publishes.
+#[tokio::test]
+async fn cancelling_a_direct_commit_keeps_it_owned_through_sync() {
+    let dir = scratch_dir("cancel-direct-commit-");
+    let m = std::sync::Arc::new(manager(dir.path()).await);
+    m.set_wal_flush(WalFlush::FlushAtOnce);
+    let reached = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let before = m.prepare_commit_ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 0), b"owned".to_vec());
+    let m_task = std::sync::Arc::clone(&m);
+    let reached_task = std::sync::Arc::clone(&reached);
+    let release_task = std::sync::Arc::clone(&release);
+    let task = tokio::spawn(async move {
+        COMMIT_SYNC_PAUSE
+            .scope((reached_task, release_task), m_task.commit(t))
+            .await
+    });
+
+    reached.acquire().await.unwrap().forget();
+    let ts = before + 2;
+    let seq = m.last_appended_seq.load(Ordering::SeqCst);
+    assert!(seq > m.wal_synced_seq.load(Ordering::SeqCst));
+    task.abort();
+    let _ = task.await;
+    assert!(
+        m.current_ts() < ts,
+        "a cancelled direct commit must stay unpublished while its sync is paused"
+    );
+    release.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while m.current_ts() < ts {
+            tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("the owned direct commit must finish its sync and publish the bottom");
+    assert!(m.wal_synced_seq.load(Ordering::SeqCst) >= seq);
+    assert_eq!(
+        m.store.get(&row("default_db.t", 0)).unwrap(),
+        Some(b"owned".to_vec())
+    );
+}
+
+#[tokio::test]
+async fn cancelling_a_queued_deferred_append_still_applies_the_batch() {
+    let dir = scratch_dir("cancel-queued-");
+    let m = manager(dir.path()).await;
+    m.set_wal_flush(WalFlush::FlushAtOnce);
+    let mut txn = m.begin();
+    let key = row("default_db.t", 0);
+    txn.put(key.clone(), b"queued".to_vec());
+    let writer = m.wal.wal.lock().await;
+    let progress = Arc::new(AtomicU64::new(0));
+    let context = WalObservationContext {
+        progress: progress.clone(),
+        cancellation: None,
+    };
+    let worker = m.clone();
+    let task = tokio::spawn(async move {
+        with_wal_observation(Some(context), worker.commit_deferred(txn)).await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while progress.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let ts = m.prepare_commit_ts();
+    task.abort();
+    let _ = task.await;
+    drop(writer);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while m.wal_synced_seq.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(m.store.get(&key).unwrap(), Some(b"queued".to_vec()));
+    assert!(m.current_ts() < ts);
+    m.finish_bottom(ts);
+}
+
+/// A deferred commit's bottom belongs to the caller's row/DDL effects. Dropping
+/// the future while its post-append sync is pending must not finish (publish)
+/// the bottom entry before those effects ran.
+#[tokio::test]
+async fn cancelling_a_deferred_commit_does_not_publish_before_effects() {
+    let dir = scratch_dir("cancel-deferred-");
+    let m = std::sync::Arc::new(manager(dir.path()).await);
+    m.set_wal_flush(WalFlush::FlushAtOnce);
+    let before = m.current_ts();
+    let reached = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let release = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 0), b"v".to_vec());
+    let m_task = std::sync::Arc::clone(&m);
+    let reached_task = std::sync::Arc::clone(&reached);
+    let release_task = std::sync::Arc::clone(&release);
+    let task = tokio::spawn(async move {
+        COMMIT_SYNC_PAUSE
+            .scope(
+                (reached_task, release_task),
+                m_task.commit_at_deferred(t, ts),
+            )
+            .await
+    });
+
+    reached.acquire().await.unwrap().forget();
+    let seq = m.last_appended_seq.load(Ordering::SeqCst);
+    assert!(seq > m.wal_synced_seq.load(Ordering::SeqCst));
+    task.abort();
+    let _ = task.await;
+    assert_eq!(
+        m.current_ts(),
+        before,
+        "a cancelled deferred commit must stay unpublished until its bottom work finishes"
+    );
+    release.add_permits(1);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while m.wal_synced_seq.load(Ordering::SeqCst) < seq {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(m.current_ts(), before);
+    m.finish_bottom(ts);
+    assert!(m.current_ts() >= ts);
+    drop(turn);
+}
+
+/// With no live `Txn` handles, an unpublished candidate's KV commit is still
+/// at/above `current_ts + 1`; a standalone cleanup must keep it for a future
+/// visible snapshot instead of pruning it against the idle sentinel.
+#[tokio::test]
+async fn idle_cleanup_keeps_candidates_a_visible_snapshot_can_conflict_with() {
+    let dir = scratch_dir("idle-cleanup-prune-");
+    let m = manager(dir.path()).await;
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 0), b"v".to_vec());
+    let (committed_ts, durability) = m
+        .commit_prepared(t, ts, async |_| Ok(()), async || Ok(()))
+        .await
+        .unwrap();
+    durability.unwrap();
+    assert_eq!(committed_ts, ts);
+    // The bottom stays Pending, so the candidate's KV commit is unpublished
+    // and the active map is empty after the Txn was consumed.
+    assert_eq!(m.active_txn_count(), 0);
+    assert_eq!(m.current_ts(), 0);
+    m.append_cleanup().await.unwrap();
+    assert!(
+        m.candidates.lock().unwrap().contains_key(&ts),
+        "cleanup pruned an unpublished candidate that a visible snapshot can still conflict with"
+    );
+    m.finish_bottom(ts);
+    drop(turn);
+}
+
+/// A snapshot reserves ts 4 and began at 1; cleanup overtakes it with ts 6 but
+/// really began at 1, so the matrix must see Snapshot vs Cleanup and return a
+/// retry instead of skipping the candidate through a fabricated begin ts.
+#[tokio::test]
+async fn snapshot_reserved_before_cleanup_sees_cleanup_conflict() {
+    let dir = scratch_dir("snapshot-cleanup-");
+    let m = manager(dir.path()).await;
+    let mut snapshot = m.begin();
+    snapshot.set_op(TxnOp::Snapshot {
+        name: "snap".into(),
+        table: Some("default_db.t".into()),
+    });
+    let turn = m.reserve_commit_ts();
+    let snapshot_ts = turn.ts();
+    m.append_cleanup().await.unwrap();
+    assert!(
+        m.prepare_commit_ts() > snapshot_ts,
+        "cleanup must overtake the reserved snapshot timestamp"
+    );
+    let result = m.commit_at_deferred(snapshot, snapshot_ts).await;
+    assert!(
+        matches!(result, Err(Error::TxnConflict(_))),
+        "snapshot must conflict with the overtaking cleanup, got {result:?}"
+    );
+    drop(turn);
+}
+
+/// Dropping a `WriteTurn` cancels its `Reserved` bottom entry and then drains
+/// the contiguous `Done` prefix behind it: a standalone cleanup that finished
+/// while the turn was held becomes visible only when the reservation goes.
+#[tokio::test]
+async fn dropping_a_reserved_turn_drains_done_standalone_bottom() {
+    let dir = scratch_dir("drain-done-");
+    let m = manager(dir.path()).await;
+    let held = m.reserve_commit_ts();
+    let held_ts = held.ts();
+
+    m.append_cleanup().await.unwrap();
+    let cleanup_ts = m.prepare_commit_ts();
+    assert!(cleanup_ts > held_ts);
+    assert!(
+        m.current_ts() < cleanup_ts,
+        "cleanup ts {cleanup_ts} advanced past the still-reserved turn {held_ts}"
+    );
+
+    drop(held);
+    assert_eq!(
+        m.current_ts(),
+        cleanup_ts,
+        "dropping the reserved turn must drain the Done cleanup bottom entry"
     );
 }
 
@@ -1051,19 +1437,22 @@ async fn a_checkpoint_swaps_and_frames_in_one_step() {
 /// caller instead of being swallowed by the writer thread.
 #[tokio::test]
 async fn a_writer_job_error_reaches_the_caller() {
-    let dir = tempdir().unwrap();
+    let dir = scratch_dir("writer-error-");
     let m = manager(dir.path()).await;
     let error = m
         .wal
-        .run(async |_| -> Result<()> { Err(Error::Wal("rotate failed".into())) })
+        .run_owned(|_| Box::pin(async { Err::<(), Error>(Error::Wal("rotate failed".into())) }))
         .await
         .unwrap_err();
     assert!(
         error.to_string().contains("rotate failed"),
         "unexpected error: {error}"
     );
-    // And the writer is still usable afterwards.
-    m.flush().await.unwrap();
+    // Cleanup submits another job through the same WAL writer.
+    tokio::time::timeout(std::time::Duration::from_secs(5), m.append_cleanup())
+        .await
+        .expect("the failed job retained the WAL writer lock")
+        .unwrap();
 }
 
 /// The replay hands the commands out in commit order, counts them, and
@@ -1263,4 +1652,210 @@ async fn the_statement_id_rides_on_the_task() {
         m.ensure_statement_id() > again,
         "a new statement must take a fresh id, not reuse the finished one"
     );
+}
+
+/// A spawned child task shares the observed WAL progress/cancellation context
+/// with the statement future that spawned it.
+#[tokio::test]
+async fn spawned_admitted_work_shares_wal_observation() {
+    let (_, progress) = observe_wal_with_cancellation(
+        async {
+            let context = capture_wal_observation();
+            tokio::spawn(async move {
+                with_wal_observation(context, async {
+                    note_wal_progress(WalProgress::Appended);
+                })
+                .await;
+            })
+            .await
+            .unwrap();
+        },
+        Some(CommitCancellation::default()),
+    )
+    .await;
+    assert_eq!(progress, WalProgress::Appended);
+}
+
+/// A deferred commit whose post-append sync fails returns the durability
+/// outcome separately and leaves the bottom `Pending`: the caller still owns
+/// its row/index/DDL effects and must run them before publishing.
+#[tokio::test]
+async fn deferred_sync_failure_returns_durability_without_publishing() {
+    let dir = scratch_dir("deferred-sync-fail-");
+    let m = manager(dir.path()).await;
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    let mut t = m.begin();
+    t.put(row("default_db.t", 0), b"v".to_vec());
+    let (committed_ts, durability) = FAIL_AFTER_WAL_SYNC
+        .scope((), m.commit_at_deferred(t, ts))
+        .await
+        .unwrap();
+    assert_eq!(committed_ts, ts);
+    assert!(
+        durability.is_err(),
+        "the injected sync failure must surface"
+    );
+    assert!(
+        m.current_ts() < ts,
+        "a deferred commit with failed durability must stay unpublished until its caller finishes the bottom"
+    );
+    m.finish_bottom(ts);
+    assert!(m.current_ts() >= ts);
+    drop(turn);
+}
+
+/// A live snapshot's candidate must survive a cleanup that prunes against the
+/// oldest active `begin_ts`; the conflict with the published writer is then
+/// still observed when the snapshot commits.
+#[tokio::test]
+async fn a_live_snapshot_keeps_its_conflict_candidate_across_cleanup() {
+    let dir = scratch_dir("live-snapshot-prune-");
+    let m = manager(dir.path()).await;
+    let mut live = m.begin();
+    live.set_op(TxnOp::Update {
+        table: "default_db.t".into(),
+        rows: vec![1],
+        segments: vec![0],
+    });
+    let mut writer = m.begin();
+    writer.set_op(TxnOp::Update {
+        table: "default_db.t".into(),
+        rows: vec![2],
+        segments: vec![0],
+    });
+    writer.put(row("default_db.t", 2), b"w".to_vec());
+    let writer_ts = m.commit(writer).await.unwrap();
+    m.append_cleanup().await.unwrap();
+    assert!(
+        m.candidates.lock().unwrap().contains_key(&writer_ts),
+        "cleanup pruned a candidate still needed by a live snapshot"
+    );
+    live.put(row("default_db.t", 1), b"l".to_vec());
+    assert!(
+        matches!(m.commit(live).await, Err(Error::TxnConflict(_))),
+        "the live snapshot must still conflict with the published writer"
+    );
+}
+
+/// A checkpoint seal must advance past the previous sealed name even when a
+/// delayed lower commit grows the active log to the size threshold. Otherwise
+/// the size rotation reuses the older file name and overwrites it.
+#[tokio::test]
+async fn wal_rotation_after_a_checkpoint_seal_does_not_overwrite_the_old_segment() {
+    use storage::wal::block::{BlockColumn, ColumnValues};
+    use storage::wal::ddl_def::{DataType, LogicalType};
+    const SEGMENT_BYTES: usize = 64 * 1024 * 1024;
+    let dir = scratch_dir("seal-clobber-");
+    let m = manager(dir.path()).await;
+    let held = m.reserve_commit_ts();
+    let held_ts = held.ts();
+    m.append_cleanup().await.unwrap();
+    m.flush().await.unwrap();
+    m.append_checkpoint_flushed().await.unwrap();
+    let sealed_before: Vec<_> = sealed_segments(&dir.path().join("wal.log")).unwrap();
+    assert!(
+        !sealed_before.is_empty(),
+        "the checkpoint must have sealed the cleanup segment"
+    );
+    let old_path = sealed_before.last().unwrap().0.clone();
+    let old_bytes = std::fs::read(&old_path).unwrap();
+
+    // A delayed smaller commit carrying the bulk of the active log. Its
+    // commit ts is below the checkpoint's, so the rotation seal must use the
+    // writer's monotonic maximum instead of reusing the older sealed name.
+    let mut big = m.begin();
+    big.set_op(TxnOp::Append {
+        table: "default_db.t".into(),
+    });
+    big.set_typed_commands(vec![WalCmd::Append {
+        db_name: "default_db".to_string(),
+        db_id: "1".to_string(),
+        table_name: "t".to_string(),
+        table_id: "1".to_string(),
+        row_ranges: vec![(WalRowId::new(0, 0), 1)],
+        block: vec![BlockColumn::new(
+            DataType::new(LogicalType::Varchar),
+            ColumnValues::varchars(&[Some(&"x".repeat(SEGMENT_BYTES))]),
+        )],
+    }]);
+    m.commit_at(big, held_ts).await.unwrap();
+    m.rotate_wal_if_large().await.unwrap();
+    assert_eq!(
+        std::fs::read(&old_path).unwrap(),
+        old_bytes,
+        "size rotation overwrote the previously sealed WAL segment"
+    );
+    let sealed_after: Vec<_> = sealed_segments(&dir.path().join("wal.log")).unwrap();
+    assert!(
+        sealed_after.iter().any(|(p, _)| *p != old_path),
+        "the size rotation must seal under a strictly newer name"
+    );
+    drop(held);
+}
+
+/// A recovered non-empty log leaves the writer's high-water marks at zero
+/// (like the reference), so the first checkpoint appends its frame to the
+/// recovered active log without sealing it; the frame itself then raises the
+/// high-water mark for later rotations.
+#[tokio::test]
+async fn first_checkpoint_after_reopen_does_not_seal_the_recovered_active_log() {
+    let dir = scratch_dir("reopen-seal-");
+    {
+        let m = manager(dir.path()).await;
+        let mut t = m.begin();
+        t.put(row("default_db.t", 0), b"v".to_vec());
+        m.commit(t).await.unwrap();
+    }
+    let m = manager(dir.path()).await;
+    m.flush().await.unwrap();
+    m.append_checkpoint_flushed().await.unwrap();
+    let active = WalManager::read_all(dir.path().join("wal.log"))
+        .await
+        .unwrap();
+    assert!(
+        active.iter().any(|e| e
+            .cmds
+            .iter()
+            .any(|c| matches!(c, WalCmd::Checkpoint { .. }))),
+        "the first checkpoint frame must land in the recovered active log"
+    );
+    assert!(
+        sealed_segments(&dir.path().join("wal.log"))
+            .unwrap()
+            .is_empty(),
+        "the recovered log must not be sealed before a new append raises the writer high-water mark"
+    );
+}
+
+/// `begin_with_text` samples `current_ts` under the `active` lock it also uses
+/// to register itself. Holding that lock while advancing `current_ts` proves a
+/// concurrently beginning transaction takes the newer timestamp instead of a
+/// stale one sampled before it could enter `active`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn begin_samples_current_ts_after_acquiring_the_active_lock() {
+    let dir = scratch_dir("begin-active-lock-");
+    let m = Arc::new(manager(dir.path()).await);
+    let turn = m.reserve_commit_ts();
+    let ts = turn.ts();
+    // Advance the visible clock exactly at the sample boundary. An earlier
+    // sample would see the old clock, and an unlocked sample fails try_lock.
+    let worker = Arc::clone(&m);
+    let hook = Box::new(move || {
+        assert!(matches!(
+            worker.active.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        ));
+        worker.register_bottom(ts);
+        worker.finish_bottom(ts);
+    });
+    let begin_ts = BEFORE_BEGIN_SAMPLE.sync_scope(hook, || m.begin().begin_ts);
+    let advanced = m.current_ts();
+    assert!(advanced >= ts);
+    assert_eq!(
+        begin_ts,
+        advanced + 1,
+        "begin must sample current_ts after acquiring active, not before"
+    );
+    drop(turn);
 }

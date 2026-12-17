@@ -84,6 +84,21 @@ pub trait MetaStore: Send + Sync {
     }
     /// All `(key, value)` pairs whose key starts with `prefix`, in key order.
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>>;
+    /// Up to `limit` ordered records from the inclusive cursor. Backends with
+    /// a seekable iterator can stop without materializing the full prefix.
+    fn scan_prefix_page(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        Ok(self
+            .scan_prefix(prefix)?
+            .into_iter()
+            .skip_while(|(key, _)| key.as_slice() < start)
+            .take(limit)
+            .collect())
+    }
     /// All `(key, value)` pairs with `start <= key < end`, in key order.
     ///
     /// The block mirror reads one block's rows at a time instead of loading a

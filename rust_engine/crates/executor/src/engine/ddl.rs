@@ -62,25 +62,9 @@ impl Engine {
         Ok(meta)
     }
 
-    /// Drops a table and purges its stored rows, tombstones, secondary-index
-    /// entries and index declarations, so a later CREATE TABLE with the same
-    /// name starts empty.
-    ///
-    /// In the C++ key space the catalog write is only the `drop|tbl|…` marker;
-    /// the records and files stay until `Cleanup` reclaims them
-    /// ([`Self::reclaim_dropped_entities`]). What is unconditional is the
-    /// engine's own state: the row keys are the port's, and the in-memory
-    /// registry must forget a dropped table at once.
-    pub(crate) fn drop_table_all(&self, name: &str) -> Result<bool> {
-        // One lookup for the whole drop: the id and the column list both come
-        // from it, and inside a capture every `get_table_by_name` re-resolves
-        // the name against the store (the cache is bypassed there, because the
-        // statement's own uncommitted DDL has to be visible). The reference's
-        // `DropTable` resolves once (`DBMeta::GetTableMeta`) and uses that.
-        let meta = self.storage.catalog.get_table_by_name(name)?;
-        let table_id = meta.as_ref().map(|m| m.id);
+    /// Called under the table DDL lock after the catalog drop has applied.
+    pub(crate) fn forget_dropped_table(&self, name: &str, table_id: u64) {
         let key = self.table_key(name);
-        let meta_ref = meta;
         // Take this table's charge out of the engine-wide total instead of
         // walking every table: a run of `DROP TABLE`s is otherwise quadratic.
         let released = self
@@ -92,34 +76,7 @@ impl Engine {
             .unwrap_or(0);
         crate::blocks::misc::forget_mirror_write_lock(&key);
         self.release_memindex_bytes(released);
-        // A dropped table's blocks are gone: so are the mappings of them.
-        if let Some(id) = table_id {
-            self.drop_block_maps(id);
-        }
-        let existed = self
-            .storage
-            .catalog
-            .drop_table_meta(name, meta_ref.as_ref())?;
-        // Rows are the port's own key space (`row:`/`del:`), not the
-        // reference's, so nothing else would ever remove them.
-        self.clear_orphan_rows(name)?;
-        // **No file removal here in `catalog_only` mode.**
-        //
-        // `drop_table_meta` writes a `drop|tbl|…` marker there, and `Cleanup`
-        // is what removes the records and every directory they name - the
-        // blocks, each index's chunks and their publish markers - once nothing
-        // can still be reading them. That is the reference's shape:
-        // `NewTxn::DropTable` touches no file at all, and `CleanupInner` does
-        // the deletion under `visible_ts = min(oldest_txn_begin_ts,
-        // last_checkpoint_ts)`.
-        //
-        // Removing the directories inline was wrong twice over: it made a
-        // `DROP TABLE` block on the filesystem, and it deleted under a reader
-        // that was still inside the table. It also had to know every layout
-        // (the `<db>.<table>.<column>` full-text name, the `db_N/tbl_N` block
-        // tree, the `fulltext/manifests` tree keyed by id), and a drop that
-        // missed one leaked it: the M scenario's teardown left 28857 markers.
-        Ok(existed)
+        self.drop_block_maps(table_id);
     }
 
     /// Runs a DDL as one write transaction, the way the reference does.
@@ -361,6 +318,7 @@ impl Engine {
                 entry.secondary.indexes.keys().copied().collect(),
             );
             for id in &secondary_ids {
+                entry.secondary.incomplete.remove(id);
                 entry.secondary.indexes.remove(id);
                 entry.secondary.disk.remove(id);
                 entry.secondary.low.remove(id);

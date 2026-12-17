@@ -51,7 +51,11 @@ impl Engine {
     async fn stage_import(&self, table: &str, txn_id: u64) -> ImportStaging<'_> {
         let key = self.table_key(table);
         let row_counter = {
-            let _serial = self.storage.flush_lock.read().await;
+            // Exclusive: a dump holds the read side of `flush_lock` across its
+            // decisive marker check, seal and publish, so only a writer-side
+            // acquisition excludes it. A shared read here let the marker be
+            // raised after the dump's check while its read guard was held.
+            let _serial = self.storage.flush_lock.write().await;
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(key.clone()).or_default();
             entry.staging_imports += 1;
@@ -123,26 +127,17 @@ impl Engine {
         path: &str,
         opts: &[(String, String)],
     ) -> Result<QueryResult> {
-        let Some(engine) = self.engine_handle() else {
-            return Box::pin(self.run_copy_from(table, path, opts)).await;
-        };
         let table = self.qualified_table(table);
         let path = path.to_owned();
         let opts = opts.to_vec();
-        let session = super::statements::active_session();
-        let read_ts = super::state::read_ts();
-        let (result, finished) = tokio::sync::oneshot::channel();
-        // Dropping the request only drops its receiver. The task retains the
-        // table gates and either commits or cleans up the staged import.
-        crate::scheduler::scheduler().spawn_task(async move {
-            let copy = Box::pin(engine.run_copy_from(&table, &path, &opts));
-            let copy = super::state::with_pool_read_ts_async(read_ts, copy);
-            let outcome = super::statements::with_pool_session_async(session, copy).await;
-            let _ = result.send(outcome);
-        });
-        finished
-            .await
-            .map_err(|e| Error::Storage(format!("COPY task: {e}")))?
+        // The whole COPY (staging, commit, index population and rollback on
+        // error) is one owned task: dropping the request must not drop
+        // `ImportStaging` and undo its postings/row counter while the commit
+        // it started is still running.
+        self.run_admitted(move |engine| {
+            Box::pin(async move { engine.run_copy_from(&table, &path, &opts).await })
+        })
+        .await
     }
 
     async fn run_copy_from(
@@ -164,6 +159,20 @@ impl Engine {
             self.note_table_access(table);
         }
         result
+    }
+
+    // Only race source reads with shutdown. Once staging starts, a cancelled
+    // read returns through finish_copy_staging so the normal rollback runs.
+    async fn read_import_source<T>(
+        &self,
+        read: impl std::future::Future<Output = Result<T>>,
+    ) -> Result<T> {
+        let mut shutdown = self.shutdown_requested.subscribe();
+        tokio::select! {
+            biased;
+            _ = shutdown.wait_for(|stop| *stop) => Err(Error::Cancelled),
+            result = read => result,
+        }
     }
 
     async fn copy_from_inner(
@@ -188,8 +197,13 @@ impl Engine {
         // piece (the JSON forms). CSV streams, and so does every binary vector
         // format: a 3.8 GB fvecs read with `std::fs::read` held the bytes, the
         // text rows, the published values and the append buffer at once.
-        let whole_file = |path: &std::path::Path| -> Result<Vec<u8>> {
-            std::fs::read(path).map_err(|e| Error::io(path, e))
+        let whole_file = async || {
+            self.read_import_source(async {
+                tokio::fs::read(&resolved)
+                    .await
+                    .map_err(|e| Error::io(&resolved, e))
+            })
+            .await
         };
         // The binary formats parse into the same literal rows the CSV path
         // builds, then commit them the same way. A file that cannot be opened
@@ -206,8 +220,8 @@ impl Engine {
                 .await;
         }
         let rows = match format.as_deref() {
-            Some("CSR") => Some(self.csr_sparse_rows(table, &whole_file(&resolved)?)?),
-            Some("PARQUET") => Some(self.parquet_rows(table, &resolved)?),
+            Some("CSR") => Some(self.csr_sparse_rows(table, &whole_file().await?)?),
+            Some("PARQUET") => return self.copy_from_parquet(table, &resolved).await,
             _ => None,
         };
         if let Some(rows) = rows {
@@ -230,7 +244,7 @@ impl Engine {
             // Same rule as CSV: an unreadable file is an error, not an empty
             // import (the reference fails the statement). The `Error::io` keeps
             // the original cause - a permission error is not a missing file.
-            let bytes_in = whole_file(&resolved)?;
+            let bytes_in = whole_file().await?;
             let text = String::from_utf8_lossy(&bytes_in).into_owned();
             if format_of("JSONL") {
                 return self
@@ -255,9 +269,16 @@ impl Engine {
         // empty table, which is indistinguishable from "the file had no rows":
         // three `.slt` files reported a *query mismatch* when the only problem
         // was that their 20k-row CSV had not been generated.
-        let file = tokio::fs::File::open(&resolved)
-            .await
-            .map_err(|e| Error::io(&resolved, e))?;
+        let file = self
+            .read_import_source(async {
+                tokio::fs::File::open(&resolved)
+                    .await
+                    .map_err(|e| Error::io(&resolved, e))
+            })
+            .await?;
+        let mut shutdown = self.shutdown_requested.subscribe();
+        let stopping = shutdown.wait_for(|stop| *stop);
+        tokio::pin!(stopping);
         let mut reader = tokio::io::BufReader::new(file);
         let txn = self.txn.begin();
         // `HEADER true` makes the first line a header: the reference validates
@@ -279,7 +300,12 @@ impl Engine {
                 while batch.len() < Self::COPY_BATCH_ROWS {
                     let mut line = String::new();
                     use tokio::io::AsyncBufReadExt;
-                    match reader.read_line(&mut line).await {
+                    let read = tokio::select! {
+                        biased;
+                        _ = &mut stopping => return Err(Error::Cancelled),
+                        read = reader.read_line(&mut line) => read,
+                    };
+                    match read {
                         Ok(0) => {
                             eof = true;
                             break;
@@ -713,21 +739,27 @@ impl Engine {
         elem_width: usize,
     ) -> Result<QueryResult> {
         let types_for_scan = self.column_types(table)?;
-        let mut reader = self.open_binary_vector_reader(table, path, elem_width)?;
+        let mut reader = self
+            .read_import_source(self.open_binary_vector_reader(table, path, elem_width))
+            .await?;
         let txn = self.txn.begin();
         let mut staging = self.stage_import(table, txn.id).await;
         let staged = async {
             loop {
                 // The records as their block-file bytes. A complete block is
                 // written from these and never becomes text at all.
-                let mut slots: Vec<Option<Vec<Option<Vec<u8>>>>> =
-                    Vec::with_capacity(Self::COPY_BATCH_ROWS);
-                while slots.len() < Self::COPY_BATCH_ROWS {
-                    match reader.next_slot()? {
-                        Some(slot) => slots.push(Some(slot)),
-                        None => break,
-                    }
-                }
+                let slots = self
+                    .read_import_source(async {
+                        let mut slots = Vec::with_capacity(Self::COPY_BATCH_ROWS);
+                        while slots.len() < Self::COPY_BATCH_ROWS {
+                            match reader.next_slot().await? {
+                                Some(slot) => slots.push(Some(slot)),
+                                None => break,
+                            }
+                        }
+                        Ok(slots)
+                    })
+                    .await?;
                 if slots.is_empty() {
                     break;
                 }
@@ -755,7 +787,7 @@ impl Engine {
     /// The reader is pull-based rather than callback-based so the caller can
     /// `.await` between batches: a 3.8 GB GIST import must stage 8192 rows,
     /// commit their block and drop them, not hold the file's text.
-    fn open_binary_vector_reader(
+    async fn open_binary_vector_reader(
         &self,
         table: &str,
         path: &std::path::Path,
@@ -772,9 +804,11 @@ impl Engine {
         // The reference fails the statement when the file cannot be opened
         // (`PhysicalImport::NewImportFVECS`: `fopen` NULL -> error). An empty
         // import here made a missing fixture look like an empty file.
-        let file = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
+        let file = tokio::fs::File::open(path)
+            .await
+            .map_err(|e| Error::io(path, e))?;
         Ok(BinaryVectorReader {
-            inner: std::io::BufReader::with_capacity(1 << 20, file),
+            inner: tokio::io::BufReader::with_capacity(1 << 20, file),
             declared,
             elem_width,
             path: path.to_path_buf(),
@@ -857,18 +891,21 @@ impl Engine {
         Ok(rows)
     }
 
-    /// One literal row per row of a Parquet file (`FORMAT PARQUET`).
-    ///
-    /// The reference reads it with Arrow and appends each cell to its column
-    /// (`ParquetValueHandler`); here every cell is rendered to the same text
-    /// form the CSV path produces, so the type handling is shared (an
-    /// embedding arrives as `[1,2,3]`, a sparse as `[i:v,...]`).
-    fn parquet_rows(&self, table: &str, path: &std::path::Path) -> Result<Vec<Vec<Literal>>> {
-        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
-        let types = self.column_types(table)?;
-        let file = std::fs::File::open(path).map_err(|e| Error::io(path, e))?;
-        let builder = ParquetRecordBatchReaderBuilder::try_new(file)
-            .map_err(|e| Error::Invalid(format!("import: {e}")))?;
+    /// Fetch one row group asynchronously, then decode one Arrow batch per
+    /// blocking job. All groups share one staging guard and one WAL commit.
+    async fn copy_from_parquet(&self, table: &str, path: &std::path::Path) -> Result<QueryResult> {
+        use parquet::arrow::async_reader::ParquetRecordBatchStreamBuilder;
+        let types = Arc::new(self.column_types(table)?);
+        let builder = self
+            .read_import_source(async {
+                let file = tokio::fs::File::open(path)
+                    .await
+                    .map_err(|e| Error::io(path, e))?;
+                ParquetRecordBatchStreamBuilder::new(file)
+                    .await
+                    .map_err(|e| Error::Invalid(format!("import: {e}")))
+            })
+            .await?;
         // `CheckParquetColumns`: the file has one column per table column and
         // each one has the Arrow type the column declares.
         let file_schema = builder.schema().clone();
@@ -888,35 +925,90 @@ impl Engine {
                 )));
             }
         }
-        let reader = builder
+        let mut stream = builder
+            .with_batch_size(Self::COPY_BATCH_ROWS)
             .build()
             .map_err(|e| Error::Invalid(format!("import: {e}")))?;
-        let mut rows = Vec::new();
-        for batch in reader {
-            let batch = batch.map_err(|e| Error::Invalid(format!("import: {e}")))?;
-            if batch.num_columns() != types.len() {
-                return Err(Error::Invalid(format!(
-                    "import: the file has {} columns but the table has {}",
-                    batch.num_columns(),
-                    types.len()
-                )));
-            }
-            for row in 0..batch.num_rows() {
-                let mut cells = Vec::with_capacity(types.len());
-                for (col, ty) in types.iter().enumerate() {
-                    let array = batch.column(col);
-                    let text = if is_sparse_type(ty) {
-                        parquet_sparse_text(array.as_ref(), row)
-                    } else {
-                        parquet_cell_text(array.as_ref(), row)
-                    };
-                    cells.push(match text {
-                        Some(text) => Literal::Str(text),
-                        None => Literal::Null,
-                    });
+        let txn = self.txn.begin();
+        let mut staging = self.stage_import(table, txn.id).await;
+        let staged = async {
+            // Row groups can end in the middle of a storage block. Carry
+            // that suffix into the next group and stage only one final tail.
+            let mut pending = Vec::with_capacity(Self::COPY_BATCH_ROWS);
+            while let Some(mut group) = self
+                .read_import_source(async {
+                    stream
+                        .next_row_group()
+                        .await
+                        .map_err(|e| Error::Invalid(format!("import: {e}")))
+                })
+                .await?
+            {
+                loop {
+                    let schema = Arc::clone(&types);
+                    let (reader, decoded) = crate::scheduler::scheduler()
+                        .spawn_blocking(move || {
+                            let batch = group
+                                .next()
+                                .map(|batch| {
+                                    let batch = batch
+                                        .map_err(|e| Error::Invalid(format!("import: {e}")))?;
+                                    Self::decode_parquet_batch(&schema, &batch)
+                                })
+                                .transpose();
+                            (group, batch)
+                        })
+                        .await;
+                    group = reader;
+                    let Some(mut rows) = decoded? else { break };
+                    let room = Self::COPY_BATCH_ROWS - pending.len();
+                    if rows.len() < room {
+                        pending.append(&mut rows);
+                        continue;
+                    }
+                    pending.extend(rows.drain(..room));
+                    self.stage_import_batch(table, &pending, &[], &types, &mut staging)
+                        .await?;
+                    pending = rows;
                 }
-                rows.push(cells);
             }
+            if !pending.is_empty() {
+                self.stage_import_batch(table, &pending, &[], &types, &mut staging)
+                    .await?;
+            }
+            Ok(())
+        }
+        .await;
+        self.finish_copy_staging(txn, staged, staging).await
+    }
+
+    fn decode_parquet_batch(
+        types: &[String],
+        batch: &arrow_array::RecordBatch,
+    ) -> Result<Vec<Vec<Literal>>> {
+        let mut rows = Vec::with_capacity(batch.num_rows());
+        if batch.num_columns() != types.len() {
+            return Err(Error::Invalid(format!(
+                "import: the file has {} columns but the table has {}",
+                batch.num_columns(),
+                types.len()
+            )));
+        }
+        for row in 0..batch.num_rows() {
+            let mut cells = Vec::with_capacity(types.len());
+            for (col, ty) in types.iter().enumerate() {
+                let array = batch.column(col);
+                let text = if is_sparse_type(ty) {
+                    parquet_sparse_text(array.as_ref(), row)
+                } else {
+                    parquet_cell_text(array.as_ref(), row)
+                };
+                cells.push(match text {
+                    Some(text) => Literal::Str(text),
+                    None => Literal::Null,
+                });
+            }
+            rows.push(cells);
         }
         Ok(rows)
     }
@@ -1236,7 +1328,7 @@ fn slot_to_cell_text(types: &[String], slots: &[Option<Vec<u8>>]) -> String {
 /// The caller stages a batch, commits its block and asks for the next one, so
 /// the whole file is never resident.
 pub(crate) struct BinaryVectorReader {
-    inner: std::io::BufReader<std::fs::File>,
+    inner: tokio::io::BufReader<tokio::fs::File>,
     declared: usize,
     elem_width: usize,
     path: std::path::PathBuf,
@@ -1249,8 +1341,8 @@ impl BinaryVectorReader {
     /// append buffer and every reader use; the slot is what the block file
     /// stores, and a complete block is written from it without ever going
     /// through `Value` or `encode_value_with_shape`.
-    fn next_slot(&mut self) -> Result<Option<Vec<Option<Vec<u8>>>>> {
-        use std::io::Read;
+    async fn next_slot(&mut self) -> Result<Option<Vec<Option<Vec<u8>>>>> {
+        use tokio::io::AsyncReadExt;
         let BinaryVectorReader {
             inner,
             declared,
@@ -1259,8 +1351,8 @@ impl BinaryVectorReader {
         } = self;
         let reader = inner;
         let mut header = [0u8; 4];
-        match reader.read_exact(&mut header) {
-            Ok(()) => {}
+        match reader.read_exact(&mut header).await {
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
             Err(e) => return Err(Error::io(path.as_path(), e)),
         }
@@ -1284,6 +1376,7 @@ impl BinaryVectorReader {
         let mut record = vec![0u8; dim * *elem_width];
         reader
             .read_exact(&mut record)
+            .await
             .map_err(|_| Error::Invalid("import: the vector file is truncated".into()))?;
         let element_type = if *elem_width == 4 { 6 } else { 1 };
         let mut slot = Vec::with_capacity(storage::definition::format::embedding_size(

@@ -70,6 +70,9 @@ tokio::task_local! {
     /// take the table's gate a second time - the self-lock
     /// `docs/THREADS_TO_TOKIO.md` §5.8 records.
     static BOTTOM_HELD: std::cell::RefCell<std::collections::HashSet<String>>;
+    /// Set inside an owned admitted task; a nested `run_admitted` runs inline
+    /// because the outer owned task already carries the admission guarantees.
+    static ADMITTED_TASK: ();
 }
 
 fn index_text_build_row(
@@ -484,6 +487,24 @@ impl HeldBottom {
         held.insert(table.to_string());
         BOTTOM_HELD.scope(std::cell::RefCell::new(held), body).await
     }
+
+    /// Snapshot the table marks a child task must inherit. An owned task
+    /// spawned from inside a bottom half runs the same logical bottom.
+    pub(crate) fn capture() -> Vec<String> {
+        BOTTOM_HELD
+            .try_with(|held| held.borrow().iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    /// Runs `body` with an inherited set of bottom marks.
+    pub(crate) async fn scope_all<F, T>(tables: Vec<String>, body: F) -> T
+    where
+        F: std::future::Future<Output = T>,
+    {
+        BOTTOM_HELD
+            .scope(std::cell::RefCell::new(tables.into_iter().collect()), body)
+            .await
+    }
 }
 
 tokio::task_local! {
@@ -631,6 +652,12 @@ struct TextQueryArgs<'a> {
     naive_scan: bool,
 }
 
+/// Turns a captured catalog batch into the typed WAL command of a DDL.
+type DdlTypedBuilder =
+    Box<dyn FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd> + Send>;
+/// Post-commit DDL work that must finish before the DDL lock is released.
+type DdlAfterCommit<T> = Box<dyn FnOnce(&Engine, &T) + Send>;
+
 impl Engine {
     /// Opens without a WAL: catalog writes are buffered behind an undo journal
     /// and survive a reopen only if a checkpoint ran after they committed.
@@ -692,7 +719,11 @@ impl Engine {
         let dir: PathBuf = dir.as_ref().to_path_buf();
         // `Config::SnapshotDir()`: snapshots live next to the data root unless
         // the caller names a directory (the CLI always does).
-        let dir_for = dir.clone();
+        let snapshot_dir = options
+            .snapshot_dir
+            .clone()
+            .unwrap_or_else(|| dir.join("snapshot"));
+        let snapshot_root = crate::snapshot::resolve_snapshot_root(&snapshot_dir).await?;
         // The catalog lives at `<dir>/catalog` by default: the path and the
         // substrate the C++ engine uses for its catalog RocksDB, so a C++ engine
         // can open the directory the port wrote. `[storage] catalog_dir` may
@@ -782,97 +813,102 @@ impl Engine {
         let txn = TxnManager::open(wal_dir.join("wal.log"), catalog.store().clone())
             .await?
             .with_catalog_store(catalog.store().clone());
-        let engine = Self {
-            storage: Storage {
-                catalog,
-                flush_lock: Default::default(),
-                checkpoint_lock: tokio::sync::Mutex::new(()),
-                derived_dump_locks: Default::default(),
-                dumps_in_flight: Default::default(),
-                // The subsystems are built above, so the storage is writable
-                // the moment it exists: the reference's standalone/leader
-                // startup path reaches `kWritable` in `AdminToWriter` before
-                // it serves a request, and every caller of `open` expects to
-                // write. `set_storage_mode` moves it elsewhere.
-                mode: Mutex::new(StorageMode::Writable),
-            },
-            txn,
-            context: Context {
-                block_maps: Mutex::new(BlockMapCache::new()),
-                buffer_budget: std::sync::atomic::AtomicUsize::new(8 * 1024 * 1024 * 1024),
-                block_map_hits: std::sync::atomic::AtomicU64::new(0),
-                block_map_misses: std::sync::atomic::AtomicU64::new(0),
-                config: Mutex::new(HashMap::new()),
-                unsealed_reclaim_lock: tokio::sync::Mutex::new(()),
+        let engine = Engine {
+            inner: Arc::new(EngineInner {
+                storage: Storage {
+                    catalog,
+                    flush_lock: Default::default(),
+                    checkpoint_lock: tokio::sync::Mutex::new(()),
+                    derived_dump_locks: Default::default(),
+                    dumps_in_flight: Default::default(),
+                    // The subsystems are built above, so the storage is writable
+                    // the moment it exists: the reference's standalone/leader
+                    // startup path reaches `kWritable` in `AdminToWriter` before
+                    // it serves a request, and every caller of `open` expects to
+                    // write. `set_storage_mode` moves it elsewhere.
+                    mode: Mutex::new(StorageMode::Writable),
+                },
+                txn,
+                context: Context {
+                    block_maps: Mutex::new(BlockMapCache::new()),
+                    buffer_budget: std::sync::atomic::AtomicUsize::new(8 * 1024 * 1024 * 1024),
+                    block_map_hits: std::sync::atomic::AtomicU64::new(0),
+                    block_map_misses: std::sync::atomic::AtomicU64::new(0),
+                    config: Mutex::new(HashMap::new()),
+                    unsealed_reclaim_lock: tokio::sync::Mutex::new(()),
+                    #[cfg(test)]
+                    dump_probe: Mutex::new(None),
+                    memindex_total: std::sync::atomic::AtomicUsize::new(0),
+                    memindex_capacity: std::sync::atomic::AtomicUsize::new(64 * 1024),
+                    flush_dumps_mem_index: std::sync::atomic::AtomicBool::new(false),
+                    unsealed_backoff_until: std::sync::atomic::AtomicU64::new(0),
+                    unsealed_reclaim_requested: std::sync::atomic::AtomicBool::new(false),
+                    checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
+                    recall: std::sync::Mutex::new(std::collections::HashMap::new()),
+                    object_store: Mutex::new(None),
+                    hnsw_budget: std::sync::atomic::AtomicUsize::new(8 * 1024 * 1024 * 1024),
+                    spann_stats: Mutex::new(std::collections::HashMap::new()),
+                    // 8, not the reference's 6: this is the **same** number the
+                    // checkpoint uses as a segment's layer cap, so the value
+                    // `SHOW INDEX` prints is the one that decides a rebuild.
+                    max_open_chunks_per_index: std::sync::atomic::AtomicUsize::new(8),
+                    plaid_chunk_target_rows: std::sync::atomic::AtomicUsize::new(
+                        crate::blocks::index_chunk::PLAID_CHUNK_TARGET_ROWS,
+                    ),
+                    memory_limit: std::sync::atomic::AtomicU64::new(0),
+                    memory_checked_at: std::sync::atomic::AtomicU64::new(0),
+                    memory_pressure_level: std::sync::atomic::AtomicU8::new(0),
+                    memory_ceiling_generation: std::sync::atomic::AtomicU64::new(0),
+                    memory_reclaim_passes: std::sync::atomic::AtomicU64::new(0),
+                    memory_reclaimed_bytes: std::sync::atomic::AtomicU64::new(0),
+                    spann_async_build: std::sync::atomic::AtomicBool::new(false),
+                    spann_page_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_PAGE_BUDGET),
+                    spann_dirty_budget: std::sync::atomic::AtomicUsize::new(
+                        Self::SPANN_DIRTY_BUDGET,
+                    ),
+                    pending_budget: std::sync::atomic::AtomicUsize::new(512 * 1024 * 1024),
+                    index_builder_gates: Mutex::new(Default::default()),
+                    query_count: std::sync::atomic::AtomicU64::new(0),
+                    connected_at: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs().to_string())
+                        .unwrap_or_default(),
+                    last_cleanup_ts: std::sync::atomic::AtomicU64::new(0),
+                },
+                dir,
+                snapshot_dir,
+                snapshot_root,
+                persistence,
+                index_epoch: std::sync::atomic::AtomicU64::new(0),
+                mirrored_ts: std::sync::atomic::AtomicU64::new(0),
+                result_cache: Mutex::new(HashMap::new()),
+                plan_cache: Arc::new(planner::result_cache::SharedCache::new()),
+                current_db: Mutex::new("default_db".to_string()),
+                sessions: Mutex::new(HashMap::new()),
+                tables: Arc::new(Mutex::new(HashMap::new())),
+                ddl_lock: Arc::new(tokio::sync::Mutex::new(())),
+                table_ddl_locks: Mutex::new(HashMap::new()),
+                bg_processor: Mutex::new(None),
+                write_admission: Arc::new(tokio::sync::RwLock::new(())),
+                shutdown_requested: tokio::sync::watch::Sender::new(false),
+                trigger_tasks: std::sync::Mutex::new(Vec::new()),
+                spann_builds_inflight: Mutex::new(std::collections::HashSet::new()),
+                batch_locks: Mutex::new(HashMap::new()),
+                import_gates: Mutex::new(HashMap::new()),
+                bottom_gates: Mutex::new(HashMap::new()),
+                bottom_queues: Mutex::new(BottomQueues::default()),
+                allocator: Mutex::new(None),
+                allocator_jobs: std::sync::atomic::AtomicUsize::new(0),
+                batches_since_trim: std::sync::atomic::AtomicUsize::new(0),
+                cpu_sample: Mutex::new(None),
+                queries: Mutex::new(diagnostics::QueryRegistry::default()),
+                profile_enabled: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(feature = "testing")]
+                armed_panic: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(test)]
-                dump_probe: Mutex::new(None),
-                memindex_total: std::sync::atomic::AtomicUsize::new(0),
-                memindex_capacity: std::sync::atomic::AtomicUsize::new(64 * 1024),
-                flush_dumps_mem_index: std::sync::atomic::AtomicBool::new(false),
-                unsealed_backoff_until: std::sync::atomic::AtomicU64::new(0),
-                unsealed_reclaim_requested: std::sync::atomic::AtomicBool::new(false),
-                checkpoints_completed: std::sync::atomic::AtomicU64::new(0),
-                recall: std::sync::Mutex::new(std::collections::HashMap::new()),
-                object_store: Mutex::new(None),
-                hnsw_budget: std::sync::atomic::AtomicUsize::new(8 * 1024 * 1024 * 1024),
-                spann_stats: Mutex::new(std::collections::HashMap::new()),
-                // 8, not the reference's 6: this is the **same** number the
-                // checkpoint uses as a segment's layer cap, so the value
-                // `SHOW INDEX` prints is the one that decides a rebuild.
-                max_open_chunks_per_index: std::sync::atomic::AtomicUsize::new(8),
-                plaid_chunk_target_rows: std::sync::atomic::AtomicUsize::new(
-                    crate::blocks::index_chunk::PLAID_CHUNK_TARGET_ROWS,
-                ),
-                memory_limit: std::sync::atomic::AtomicU64::new(0),
-                memory_checked_at: std::sync::atomic::AtomicU64::new(0),
-                memory_pressure_level: std::sync::atomic::AtomicU8::new(0),
-                memory_ceiling_generation: std::sync::atomic::AtomicU64::new(0),
-                memory_reclaim_passes: std::sync::atomic::AtomicU64::new(0),
-                memory_reclaimed_bytes: std::sync::atomic::AtomicU64::new(0),
-                spann_async_build: std::sync::atomic::AtomicBool::new(false),
-                spann_page_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_PAGE_BUDGET),
-                spann_dirty_budget: std::sync::atomic::AtomicUsize::new(Self::SPANN_DIRTY_BUDGET),
-                pending_budget: std::sync::atomic::AtomicUsize::new(512 * 1024 * 1024),
-                index_builder_gates: Mutex::new(Default::default()),
-                query_count: std::sync::atomic::AtomicU64::new(0),
-                connected_at: std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map(|d| d.as_secs().to_string())
-                    .unwrap_or_default(),
-                last_cleanup_ts: std::sync::atomic::AtomicU64::new(0),
-            },
-            dir,
-            snapshot_dir: options
-                .snapshot_dir
-                .clone()
-                .unwrap_or_else(|| dir_for.clone().join("snapshot")),
-            persistence,
-            index_epoch: std::sync::atomic::AtomicU64::new(0),
-            mirrored_ts: std::sync::atomic::AtomicU64::new(0),
-            result_cache: Mutex::new(HashMap::new()),
-            plan_cache: Arc::new(planner::result_cache::SharedCache::new()),
-            current_db: Mutex::new("default_db".to_string()),
-            sessions: Mutex::new(HashMap::new()),
-            tables: Arc::new(Mutex::new(HashMap::new())),
-            ddl_lock: tokio::sync::Mutex::new(()),
-            table_ddl_locks: Mutex::new(HashMap::new()),
-            bg_processor: Mutex::new(None),
-            self_weak: Mutex::new(std::sync::Weak::new()),
-            spann_builds_inflight: Mutex::new(std::collections::HashSet::new()),
-            batch_locks: Mutex::new(HashMap::new()),
-            import_gates: Mutex::new(HashMap::new()),
-            bottom_gates: Mutex::new(HashMap::new()),
-            bottom_queues: Mutex::new(BottomQueues::default()),
-            allocator: Mutex::new(None),
-            allocator_jobs: std::sync::atomic::AtomicUsize::new(0),
-            batches_since_trim: std::sync::atomic::AtomicUsize::new(0),
-            cpu_sample: Mutex::new(None),
-            queries: Mutex::new(diagnostics::QueryRegistry::default()),
-            profile_enabled: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(feature = "testing")]
-            armed_panic: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
-            force_typed_wal_failure: std::sync::atomic::AtomicBool::new(false),
+                force_typed_wal_failure: std::sync::atomic::AtomicBool::new(false),
+            }),
+            self_weak: Arc::new(Mutex::new(std::sync::Weak::new())),
         };
         // The catalog records first: the reference keeps its catalog store
         // log-less and recovers every committed DDL and every segment/chunk
@@ -1041,15 +1077,25 @@ impl Engine {
         // and the frame would hide the WAL entries that recreate them.
         // Through the transaction manager, not the store alone: the flush also
         // records how far the SST goes (`synced`), which is what a WAL-only
-        // checkpoint frame is allowed to claim.
-        engine.txn.flush().await?;
-        engine.txn.append_checkpoint_flushed().await?;
-        // The frame is appended unsynced (the commit path syncs in batches, as
-        // NewFlush does); the startup checkpoint is its own batch, so sync it
-        // here. Without this a directory whose only frame is this one would
-        // reopen at an older position - or not at all once that segment is
-        // pruned - after a power loss.
-        engine.txn.sync_wal().await?;
+        // checkpoint frame is allowed to claim. The whole startup checkpoint
+        // runs in one owned task so cancelling the open future cannot drop the
+        // standalone frame's finalization while its detached WAL append runs.
+        engine
+            .run_admitted(|engine| {
+                Box::pin(async move {
+                    engine.txn.flush().await?;
+                    engine.txn.append_checkpoint_flushed().await?;
+                    // The frame is appended unsynced (the commit path syncs in
+                    // batches, as NewFlush does); the startup checkpoint is its
+                    // own batch, so sync it here. Without this a directory whose
+                    // only frame is this one would reopen at an older position -
+                    // or not at all once that segment is pruned - after a power
+                    // loss.
+                    engine.txn.sync_wal().await?;
+                    Ok(())
+                })
+            })
+            .await?;
         mark("startup_checkpoint");
         if !engine.storage.catalog.has_database_record("default_db")? {
             engine
@@ -1616,13 +1662,17 @@ impl Engine {
     /// `Weak::upgrade` fails for an engine created without an `Arc`; callers
     /// then fall back to running the work on their own thread.
     pub fn engine_handle(&self) -> Option<Arc<Engine>> {
-        self.self_weak.lock().unwrap().upgrade()
+        let inner = self.self_weak.lock().unwrap().upgrade()?;
+        Some(Arc::new(Engine {
+            inner,
+            self_weak: Arc::clone(&self.self_weak),
+        }))
     }
 
     /// Records the engine's own handle so it can be handed to worker threads
     /// (`BottomExecutor`, `MemIndexAppender`, `TxnAllocator`).
     pub fn install_engine_handle(self: &Arc<Self>) {
-        *self.self_weak.lock().unwrap() = Arc::downgrade(self);
+        *self.self_weak.lock().unwrap() = Arc::downgrade(&self.inner);
     }
 
     /// Runs bottom halves on the shared blocking pool (`Engine::submit_bottom`).
@@ -1693,6 +1743,110 @@ impl Engine {
         true
     }
 
+    /// Runs `work` as an owned task so that dropping the caller's future
+    /// cannot abandon an admitted commit partway through its bottom work.
+    ///
+    /// Once a write passes the conflict check its timestamp, WAL entry and
+    /// catalog/row batch are committed; its row, index and DDL-file effects
+    /// must all finish before the bottom entry is published. Moving the whole
+    /// admitted sequence (commit + effects + `BottomGuard`) into this task
+    /// keeps the caller's cancellation limited to dropping the result channel.
+    /// The task holds admission even if its caller drops the receiver.
+    pub(crate) async fn run_admitted<T, F>(&self, work: F) -> Result<T>
+    where
+        T: Send + 'static,
+        F: for<'x> FnOnce(
+                &'x Engine,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<T>> + Send + 'x>,
+            > + Send
+            + 'static,
+    {
+        // Already inside an owned admitted task: that task already has the
+        // admission guarantees, so nesting runs inline and keeps the statement,
+        // session, observation and bottom marks intact.
+        if ADMITTED_TASK.try_with(|_| ()).is_ok() {
+            return work(self).await;
+        }
+        // A queued shutdown writer excludes new readers. Never wait behind it:
+        // a bottom task may itself be part of the work shutdown is draining.
+        let admission = Arc::clone(&self.write_admission)
+            .try_read_owned()
+            .map_err(|_| Error::Cancelled)?;
+        if *self.shutdown_requested.borrow() {
+            return Err(Error::Cancelled);
+        }
+        let engine = self.clone_owned();
+        let session = active_session();
+        let read_ts = crate::engine::state::read_ts();
+        // Move the statement id out of the caller exactly once: batching
+        // loops that call back into this hook must not hand the same id to
+        // two spawned batches.
+        let pending = txn::take_current_pending_txn();
+        let wal_observation = txn::capture_wal_observation();
+        let held_bottom = HeldBottom::capture();
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        crate::scheduler::scheduler().spawn_task(async move {
+            let result = ADMITTED_TASK
+                .scope(
+                    (),
+                    with_pool_session_async(session, async move {
+                        crate::engine::state::with_pool_read_ts_async(read_ts, async move {
+                            txn::with_wal_observation(wal_observation, async move {
+                                HeldBottom::scope_all(
+                                    held_bottom,
+                                    txn::with_pending_txn_value(pending, work(&engine)),
+                                )
+                                .await
+                            })
+                            .await
+                        })
+                        .await
+                    }),
+                )
+                .await;
+            // The work future has dropped its engine handle. Release admission
+            // before replying so the caller can shut down or reopen immediately.
+            drop(admission);
+            let _ = sender.send(result);
+        });
+        receiver
+            .await
+            .unwrap_or_else(|_| Err(Error::Txn("admitted statement task dropped".into())))
+    }
+
+    /// Stops all front ends from admitting writes, waits for owned effects,
+    /// then performs the server and embedded host's final maintenance.
+    pub async fn shutdown(&self) {
+        // Wake pre-commit source reads first, then drain writes that already
+        // crossed admission. A reader checks the signal under its shared guard.
+        self.shutdown_requested.send_replace(true);
+        drop(self.write_admission.write().await);
+        let tasks = std::mem::take(&mut *self.trigger_tasks.lock().unwrap());
+        for task in tasks {
+            let _ = task.await;
+        }
+        self.stop_background_tasks().await;
+        // The host awaits this entire sequence before tearing down its runtime.
+        // Only this task can enter the write paths after admission closes.
+        ADMITTED_TASK
+            .scope((), async {
+                if self.has_work_since_checkpoint().await {
+                    self.set_flush_dumps_mem_index(true);
+                    if let Err(e) = self.flush().await {
+                        common::log_error!("shutdown: final checkpoint failed: {e}");
+                    }
+                }
+                // Seal secondary tails even on a read-only session so the next
+                // open can skip a table scan. Cleanup prunes sealed WAL segments.
+                self.dump_secondary_indexes().await;
+                if let Err(e) = self.cleanup().await {
+                    common::log_error!("shutdown: final cleanup failed: {e}");
+                }
+            })
+            .await;
+    }
+
     /// Runs one statement's post-commit work the way `NewTxnManager::
     /// CommitBottom` does: on the `BottomExecutor` worker that owns `table`,
     /// the caller waiting for it, or inline when no pool is attached.
@@ -1756,7 +1910,6 @@ impl Engine {
         });
         let (done, finished) = tokio::sync::oneshot::channel();
         let task = Arc::new(BottomWork {
-            engine,
             table_id: key.clone(),
             gates: vec![self.bottom_gate(table)],
             work: std::sync::Mutex::new(Some(job)),
@@ -1779,7 +1932,7 @@ impl Engine {
         if let Some(allocator) = self.allocator.lock().unwrap().clone() {
             return Some(allocator);
         }
-        let engine = self.engine_handle()?;
+        self.engine_handle()?;
         // Bounded, like the reference's blocking queue: every append blocks on
         // its answer anyway, so a producer that outran the allocator would pile
         // jobs up with no upper limit. The cap is generous enough that the
@@ -1788,7 +1941,11 @@ impl Engine {
         // step 2), so the send can become `.await` when the statement path is
         // async; today both ends are blocking threads.
         let (jobs, mut queue) = tokio::sync::mpsc::channel::<AllocJob>(ALLOC_QUEUE_CAPACITY);
-        let weak = Arc::downgrade(&engine);
+        // Keep a weak reference to the shared `EngineInner`, not to the
+        // short-lived temporary `Arc<Engine>` returned by `engine_handle`:
+        // downgrading that local handle died as soon as this function returned
+        // and broke the allocator before its first job.
+        let weak = self.weak_ref();
         // The consumer is a **task**, not a blocking thread. Both ends of the
         // queue are async now (`send().await` here and in the committers, the
         // reply is a `oneshot`), and a job body only touches the in-memory row
@@ -3050,7 +3207,7 @@ impl Engine {
     /// `WalCmdCreateIndexV2`, …). The catalog writes are still applied to the
     /// store by `commit_at`; replay deliberately skips typed DDL (the catalog
     /// is durable at commit), so this only changes the WAL's bytes.
-    async fn table_ddl_lock(&self, table: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub(crate) async fn table_ddl_lock(&self, table: &str) -> tokio::sync::OwnedMutexGuard<()> {
         let key = self.table_key(table);
         let lock = {
             let mut locks = self.table_ddl_locks.lock().unwrap();
@@ -3066,8 +3223,13 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
-    ) -> Result<T> {
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
+            + Send
+            + 'static,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+    {
         self.ddl_commit_typed_opts(op, f, typed_builder, true).await
     }
 
@@ -3082,9 +3244,14 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
-        after_commit: impl FnOnce(&T),
-    ) -> Result<T> {
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
+            + Send
+            + 'static,
+        after_commit: impl FnOnce(&Engine, &T) + Send + 'static,
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+    {
         self.ddl_commit_typed_full(op, f, typed_builder, true, Some(after_commit))
             .await
     }
@@ -3093,10 +3260,15 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
+            + Send
+            + 'static,
         check_noop: bool,
-    ) -> Result<T> {
-        self.ddl_commit_typed_full(op, f, typed_builder, check_noop, None::<fn(&T)>)
+    ) -> Result<T>
+    where
+        T: Send + 'static,
+    {
+        self.ddl_commit_typed_full(op, f, typed_builder, check_noop, None::<fn(&Engine, &T)>)
             .await
     }
 
@@ -3104,21 +3276,24 @@ impl Engine {
         &self,
         op: TxnOp,
         f: impl FnOnce() -> Result<T>,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
+        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
+            + Send
+            + 'static,
         check_noop: bool,
         after_commit: Option<A>,
     ) -> Result<T>
     where
-        A: FnOnce(&T),
+        T: Send + 'static,
+        A: FnOnce(&Engine, &T) + Send + 'static,
     {
         // Lock order: per-table `table_ddl_lock` (if any) -> global `ddl_lock`.
-        // Same-table DDL holds `table_ddl_lock` across `commit_at`
-        // so same-table index mutations cannot conflict on `CheckConflictTxnStore`.
-        // The global `ddl_lock` is held until the commit turn is reserved, then
-        // released before `commit_at`: table-id allocations and commit turns
-        // share one order, while unrelated tables can still coalesce in
-        // `sync_wal_grouped`.
-        let _table_guard = match &op {
+        // Same-table DDL holds `table_ddl_lock` across the commit so same-table
+        // index mutations cannot conflict on `CheckConflictTxnStore`. The global
+        // `ddl_lock` is held until the commit turn is reserved (or through the
+        // commit for `DropDatabase`), then released before the commit for the
+        // per-table DDLs: table-id allocations and commit turns share one order,
+        // while unrelated tables can still coalesce in `sync_wal_to_seq`.
+        let table_guard = match &op {
             TxnOp::CreateTable { table, .. }
             | TxnOp::DropTable { table, .. }
             | TxnOp::CreateIndex { table, .. }
@@ -3132,7 +3307,7 @@ impl Engine {
                 | TxnOp::CreateIndex { .. }
                 | TxnOp::DropIndex { .. }
         );
-        let mut ddl_guard = Some(self.ddl_lock.lock().await);
+        let ddl_guard = Some(self.ddl_lock.clone().lock_owned().await);
         let (out, mut batch) = self.storage.catalog.capture(f)?;
         // A statement that changes nothing must not spend a timestamp. The
         // reference commits such a transaction through `GetReadCommitTS` — an
@@ -3145,17 +3320,6 @@ impl Engine {
         if batch.is_empty() || (check_noop && self.batch_is_noop(&batch)?) {
             return Ok(out);
         }
-        let turn = self.txn.reserve_commit_ts();
-        let commit_ts = turn.ts();
-        if release_before_commit {
-            ddl_guard.take();
-        }
-        Catalog::restamp(&mut batch, commit_ts);
-        let typed = typed_builder(&batch);
-        let mut txn = self.txn.begin();
-        // The reference's store type: the conflict matrix reads it, so a DDL
-        // meets the appends/updates/compactions that overlap with it
-        // (`NewTxn::CheckConflictTxnStore`).
         let (invalidate_table_name, index_only) = match &op {
             TxnOp::CreateTable { table, .. } | TxnOp::DropTable { table, .. } => {
                 (Some(table.clone()), false)
@@ -3165,42 +3329,72 @@ impl Engine {
             }
             _ => (None, false),
         };
-        txn.set_op(op);
-        for (key, value) in batch {
-            match value {
-                Some(value) => txn.put(key, value),
-                None => txn.delete(key),
-            }
-        }
-        if let Some(cmd) = typed {
-            txn.set_typed_commands(vec![cmd]);
-        }
-        // A DDL's catalog method returns before its transaction commits (it
-        // hands the batch back for the WAL and the commit), so the cache has to
-        // be dropped again here: a reader between the two would otherwise
-        // repopulate it with the pre-commit schema.
-        let committed = self.txn.commit_at(txn, commit_ts).await;
-        if let Some(tbl) = invalidate_table_name.as_deref() {
-            if index_only {
-                self.storage.catalog.invalidate_table_indexes(tbl);
-            } else {
-                self.storage.catalog.invalidate_table(tbl);
-            }
-        } else {
-            self.storage.catalog.invalidate_tables();
-        }
-        committed?;
-        // Still under `ddl_guard` (a `DropDatabase` never releases it early):
-        // the post-commit work runs while no other DDL can interleave.
-        if let Some(after) = after_commit {
-            after(&out);
-        }
-        // The catalog records this DDL wrote are made durable by the commit
-        // (`apply_split` flushes the store the moment it takes a batch without
-        // RocksDB's log). A directory with `checkpoint_interval = "0s"` keeps
-        // its schema across a `kill -9` for that reason, as the reference's
-        // does by replaying the typed DDL command.
-        Ok(out)
+        let typed_builder: DdlTypedBuilder = Box::new(typed_builder);
+        let after_commit: Option<DdlAfterCommit<T>> =
+            after_commit.map(|after| Box::new(after) as DdlAfterCommit<T>);
+        // The whole commit (turn reservation, WAL append, apply, sync and
+        // cache invalidation) runs in an owned task: cancelling the statement
+        // future must not drop `CommitRelease` while a detached WAL append is
+        // still persisting a replayable frame.
+        self.run_admitted(move |engine| {
+            Box::pin(async move {
+                let _table_guard = table_guard;
+                let mut ddl_guard = ddl_guard;
+                let turn = engine.txn.reserve_commit_ts();
+                let commit_ts = turn.ts();
+                if release_before_commit {
+                    ddl_guard.take();
+                }
+                Catalog::restamp(&mut batch, commit_ts);
+                let typed = typed_builder(&batch);
+                let mut txn = engine.txn.begin();
+                // The reference's store type: the conflict matrix reads it, so a DDL
+                // meets the appends/updates/compactions that overlap with it
+                // (`NewTxn::CheckConflictTxnStore`).
+                txn.set_op(op);
+                for (key, value) in batch {
+                    match value {
+                        Some(value) => txn.put(key, value),
+                        None => txn.delete(key),
+                    }
+                }
+                if let Some(cmd) = typed {
+                    txn.set_typed_commands(vec![cmd]);
+                }
+                // A DDL's catalog method returns before its transaction commits (it
+                // hands the batch back for the WAL and the commit), so the cache has to
+                // be dropped again here: a reader between the two would otherwise
+                // repopulate it with the pre-commit schema.
+                let committed = engine.txn.commit_at_deferred(txn, commit_ts).await;
+                if let Some(tbl) = invalidate_table_name.as_deref() {
+                    if index_only {
+                        engine.storage.catalog.invalidate_table_indexes(tbl);
+                    } else {
+                        engine.storage.catalog.invalidate_table(tbl);
+                    }
+                } else {
+                    engine.storage.catalog.invalidate_tables();
+                }
+                let (ts, durability) = committed?;
+                // The post-commit registry work must run even when the
+                // post-append sync failed: the catalog change is already
+                // applied, so skipping callbacks would leave a stale registry
+                // for a DROP that recovered frames still mean to apply.
+                let _visible = crate::engine::state::BottomGuard::new(&engine.txn, ts);
+                if let Some(after) = after_commit {
+                    after(engine, &out);
+                }
+                drop(_visible);
+                durability?;
+                // The catalog records this DDL wrote are made durable by the commit
+                // (`apply_split` flushes the store the moment it takes a batch without
+                // RocksDB's log). A directory with `checkpoint_interval = "0s"` keeps
+                // its schema across a `kill -9` for that reason, as the reference's
+                // does by replaying the typed DDL command.
+                Ok(out)
+            })
+        })
+        .await
     }
 
     /// [`Self::ddl_commit_typed`] for a statement whose data side effects must
@@ -3212,53 +3406,86 @@ impl Engine {
     /// before `finish_bottom` makes the commit visible: a statement that loses
     /// a conflict leaves no buffer cell and no `{id}.col` behind, which is what
     /// lets two DDLs commit without serialising their whole commit phase.
-    pub(crate) async fn ddl_commit_with_effects<T, E, Fut>(
+    pub(crate) async fn ddl_commit_with_effects<T, E, F, G>(
         &self,
+        table_lock: Option<&str>,
         op: TxnOp,
         stage: impl FnOnce() -> Result<(T, E)>,
-        effects: impl FnOnce(E, u64) -> Fut,
-        typed_builder: impl FnOnce(&[(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>,
+        effects: F,
+        typed_builder: G,
     ) -> Result<T>
     where
-        Fut: std::future::Future<Output = Result<()>>,
+        T: Send + 'static,
+        E: Send + 'static,
+        F: for<'x> FnOnce(
+                &'x Engine,
+                E,
+                u64,
+            ) -> std::pin::Pin<
+                Box<dyn std::future::Future<Output = Result<()>> + Send + 'x>,
+            > + Send
+            + 'static,
+        G: for<'x> FnOnce(&'x Engine, &'x [(Vec<u8>, Option<Vec<u8>>)]) -> Option<storage::WalCmd>
+            + Send
+            + 'static,
     {
-        // Only the capture is serialised (`catalog.capture` has one overlay and
-        // one slot); the commit phase is ordered by the transaction manager.
-        let ((out, plan), mut batch) = {
-            let _ddl = self.ddl_lock.lock().await;
-            self.storage.catalog.capture(stage)?
+        // Same-table DDLs (`CREATE TABLE`/`DROP TABLE`/`CREATE INDEX`/`DROP
+        // INDEX`) hold the per-table lock across the commit and its effects;
+        // the lock order stays per-table -> global `ddl_lock`.
+        let table_guard = match table_lock {
+            Some(table) => Some(self.table_ddl_lock(table).await),
+            None => None,
         };
+        // A database drop uses the global lock. Keep it through begin and turn
+        // reservation so no drop can commit between capture and this DDL.
+        let ddl = self.ddl_lock.clone().lock_owned().await;
+        let ((out, plan), mut batch) = self.storage.catalog.capture(stage)?;
         if batch.is_empty() || self.batch_is_noop(&batch)? {
             return Ok(out);
         }
-        let turn = self.txn.reserve_commit_ts();
-        let commit_ts = turn.ts();
-        Catalog::restamp(&mut batch, commit_ts);
-        let typed = typed_builder(&batch);
-        let mut txn = self.txn.begin();
-        txn.set_op(op);
-        for (key, value) in batch {
-            match value {
-                Some(value) => txn.put(key, value),
-                None => txn.delete(key),
-            }
-        }
-        if let Some(cmd) = typed {
-            txn.set_typed_commands(vec![cmd]);
-        }
-        let committed = self.txn.commit_at_deferred(txn, commit_ts).await;
-        self.storage.catalog.invalidate_tables();
-        let ts = committed?;
-        // The commit stays invisible until its data is in place; the publish
-        // runs even when the effects fail, or the commit barrier would wait for
-        // a transaction that already owns a timestamp.
-        // The effects see the commit ts: an effect that has to say "this is
-        // safe to drop once a checkpoint has passed me" needs a finite value,
-        // and `u64::MAX` is one no checkpoint ever reaches.
-        let effect_result = effects(plan, commit_ts).await;
-        self.txn.finish_bottom(ts);
-        effect_result?;
-        Ok(out)
+        // The commit, its durability wait and the data-file effects are one
+        // owned task: cancelling the statement future must not publish a
+        // timestamp whose ADD COLUMN files never reached the blocks.
+        self.run_admitted(move |engine| {
+            Box::pin(async move {
+                let _table_guard = table_guard;
+                let publish_before_build = matches!(op, TxnOp::CreateIndex { .. });
+                let mut txn = engine.txn.begin();
+                let turn = engine.txn.reserve_commit_ts();
+                drop(ddl);
+                let commit_ts = turn.ts();
+                Catalog::restamp(&mut batch, commit_ts);
+                let typed = typed_builder(engine, &batch);
+                txn.set_op(op);
+                for (key, value) in batch {
+                    match value {
+                        Some(value) => txn.put(key, value),
+                        None => txn.delete(key),
+                    }
+                }
+                if let Some(cmd) = typed {
+                    txn.set_typed_commands(vec![cmd]);
+                }
+                let committed = engine.txn.commit_at_deferred(txn, commit_ts).await;
+                engine.storage.catalog.invalidate_tables();
+                let (ts, durability) = committed?;
+                // ADD/DROP COLUMN must publish after their file effects. A new
+                // index can serve a scan during construction, so publish its
+                // catalog entry before the build to unblock unrelated writers.
+                // Both paths keep the table guard and task through the effects.
+                let visible = crate::engine::state::BottomGuard::new(&engine.txn, ts);
+                let _until_effects = if publish_before_build {
+                    drop(visible);
+                    None
+                } else {
+                    Some(visible)
+                };
+                effects(engine, plan, commit_ts).await?;
+                durability?;
+                Ok(out)
+            })
+        })
+        .await
     }
 
     /// Registers a statement with the query registry and returns the guard that
@@ -8698,11 +8925,13 @@ impl Engine {
         scope: RestoreScope,
         name: &str,
     ) -> Result<PendingRestore<'_>> {
+        let pin = self.pin_snapshot(name)?;
         if !self.snapshot_names()?.iter().any(|n| n == name) {
             return Err(Error::NotFound(format!("Snapshot: {name} not found")));
         }
         Ok(PendingRestore {
             engine: self,
+            _pin: pin,
             scope,
             name: name.to_string(),
         })
@@ -8841,483 +9070,6 @@ impl Engine {
             row_capacity: Self::SEGMENT_ROW_CAPACITY as u64,
             block_infos,
         }
-    }
-
-    /// `Cleanup` reclaims the segments a compaction deprecated.
-    ///
-    /// `NewTxn::Compact` only marks them (`drop|seg|…`); `NewCatalog::
-    /// CleanSegment` is what removes the segment's blocks, its index chunks and
-    /// the mark itself. The port therefore keeps the source directories while
-    /// the table is merely compacted (`write_blocks`) and drops them here.
-    pub(crate) fn reclaim_deprecated_segments(&self, checkpoint: TxnTimeStamp) -> Result<()> {
-        self.reclaim_dropped_entities(checkpoint)?;
-        for meta in self.storage.catalog.list_tables()? {
-            let db_id = self.database_id_of(&meta.name);
-            let dropped = self
-                .storage
-                .catalog
-                .dropped_segments(&db_id.to_string(), &meta.id.to_string())?;
-            if dropped.is_empty() {
-                continue;
-            }
-            let index_ids: Vec<u64> = self
-                .storage
-                .catalog
-                .indexes_of_table(&meta.name)?
-                .iter()
-                .map(|im| im.id)
-                .collect();
-            // The records being reclaimed live in the C++ key space, i.e. the
-            // catalog store, not in the row store.
-            let store = self.storage.catalog.store().clone();
-            let root = self.blocks_root();
-            for segment in &dropped {
-                for prefix in [
-                    format!("catalog|blk|{db_id}|{}|{segment}|", meta.id),
-                    format!("seg|{db_id}|{}|{segment}|", meta.id),
-                    format!("blk|{db_id}|{}|{segment}|", meta.id),
-                ] {
-                    for (k, _) in store.scan_prefix(prefix.as_bytes())? {
-                        store.delete(&k)?;
-                    }
-                }
-                store.delete(
-                    storage::catalog_format::catalog_segment_key(
-                        &db_id.to_string(),
-                        &meta.id.to_string(),
-                        *segment,
-                    )
-                    .as_bytes(),
-                )?;
-                for index_id in &index_ids {
-                    let prefix = format!("idx_chunk|{db_id}|{}|{index_id}|{segment}|", meta.id);
-                    for (k, _) in store.scan_prefix(prefix.as_bytes())? {
-                        store.delete(&k)?;
-                    }
-                    store.delete(
-                        catalog::layout::dropped_index_segment_key(
-                            &db_id.to_string(),
-                            &meta.id.to_string(),
-                            *index_id,
-                            *segment,
-                        )
-                        .as_bytes(),
-                    )?;
-                    storage::chunk_store::remove_tree(root.join(format!(
-                        "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
-                        meta.id
-                    )));
-                }
-                store.delete(
-                    catalog::layout::dropped_segment_key(
-                        &db_id.to_string(),
-                        &meta.id.to_string(),
-                        *segment,
-                    )
-                    .as_bytes(),
-                )?;
-                storage::chunk_store::remove_tree(
-                    root.join(format!("db_{db_id}/tbl_{}/seg_{segment}", meta.id)),
-                );
-            }
-        }
-        // Directories of tables that no longer exist at all: `DROP TABLE` /
-        // `DROP DATABASE` removes the catalog records, so the loop above never
-        // hears about their segments and the files would stay behind for ever.
-        // Walking the block root is what makes cleanup complete, the way the
-        // reference's cleanup removes whatever the catalog does not reference.
-        //
-        // **Only what the checkpoint covers may go.** `list_tables()` excludes
-        // a dropped table at once - it consults the `drop|tbl|…` marker, not the
-        // WAL - so this sweep used to delete a table's directory the moment the
-        // drop committed, even when the drop was newer than the last checkpoint
-        // (a no-WAL reopen then restores the table and finds its rows gone).
-        // The markers in `reclaim_dropped_entities` apply the horizon; this
-        // sweep has to honour the same one, so a `tbl_N` is only unreferenced
-        // **and** eligible, not merely unreferenced. A table dropped before the
-        // checkpoint is removed by its marker there, so nothing leaks.
-        let (oldest, checkpoint_bound) = (self.txn.oldest_alive_ts(), checkpoint);
-        let reclaimable_ts = |ts: u64| -> bool {
-            let horizon = match (oldest, checkpoint_bound) {
-                (0, 0) => u64::MAX,
-                (0, c) => c,
-                (o, 0) => o,
-                (o, c) => o.min(c),
-            };
-            ts != 0 && ts <= horizon
-        };
-        let live: std::collections::HashSet<(String, String)> = self
-            .storage
-            .catalog
-            .list_tables()?
-            .iter()
-            .map(|m| (self.database_id_of(&m.name).to_string(), m.id.to_string()))
-            .collect();
-        // The dropped tables whose drop is **not** past the horizon: their
-        // directories must survive for the reopen that may undo the drop.
-        let mut pending: std::collections::HashSet<(String, String)> =
-            std::collections::HashSet::new();
-        // `drop|tbl|{db_id}/{name}/{create_ts}/{table_id}` - the value is the
-        // drop's commit ts (`Catalog::restamp`), which is what the horizon
-        // compares against.
-        for (key, value) in self.storage.catalog.store().scan_prefix(b"drop|tbl|")? {
-            let ts = String::from_utf8_lossy(&value).parse::<u64>().unwrap_or(0);
-            if reclaimable_ts(ts) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&key).to_string();
-            let Some(rest) = text.strip_prefix("drop|tbl|") else {
-                continue;
-            };
-            let parts: Vec<&str> = rest.split('/').collect();
-            if parts.len() == 4 {
-                pending.insert((parts[0].to_string(), parts[3].to_string()));
-            }
-        }
-        let root = self.blocks_root();
-        if let Ok(dbs) = std::fs::read_dir(&root) {
-            for db in dbs.flatten() {
-                let db_name = db.file_name().to_string_lossy().to_string();
-                let Some(db_id) = db_name.strip_prefix("db_") else {
-                    continue;
-                };
-                let Ok(tables) = std::fs::read_dir(db.path()) else {
-                    continue;
-                };
-                for tbl in tables.flatten() {
-                    let tbl_name = tbl.file_name().to_string_lossy().to_string();
-                    let Some(table_id) = tbl_name.strip_prefix("tbl_") else {
-                        continue;
-                    };
-                    let id = (db_id.to_string(), table_id.to_string());
-                    if live.contains(&id) || pending.contains(&id) {
-                        continue;
-                    }
-                    storage::chunk_store::remove_tree(tbl.path());
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// `Cleanup` reclaims what a `DROP` deprecated.
-    ///
-    /// `DROP DATABASE`, `DROP TABLE` and `DROP INDEX` are **markers** in the
-    /// reference: `NewTxn::PrepareCommitDropDB` writes `drop|db|…`,
-    /// `PrepareCommitDropTable` writes `drop|tbl|…` and `DropIndexByName` writes
-    /// `drop|idx|…`, each holding the transaction's commit ts, and that is the
-    /// whole statement - the catalog records, the segment layer and the files
-    /// all stay. `NewTxn::Cleanup` is what reads every marker whose ts is at or
-    /// below the visibility horizon (`NewCatalog::GetCleanedMeta`) and then
-    /// removes the entity it deprecated (`CleanDB` / `CleanTable` /
-    /// `CleanTableIndex`, `new_txn_impl.cpp:5172`).
-    ///
-    /// The port therefore keeps the directories while the entity is merely
-    /// dropped and removes them here, and only here.
-    pub(crate) fn reclaim_dropped_entities(&self, checkpoint: TxnTimeStamp) -> Result<()> {
-        let store = self.storage.catalog.store().clone();
-        let root = self.blocks_root();
-        let prefix_keys = |prefix: &str| -> Result<Vec<Vec<u8>>> {
-            Ok(store
-                .scan_prefix(prefix.as_bytes())?
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect())
-        };
-        let delete_all = |keys: Vec<Vec<u8>>| -> Result<()> {
-            if keys.is_empty() {
-                return Ok(());
-            }
-            let batch: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-                keys.into_iter().map(|k| (k, None)).collect();
-            store.atomic_batch(&batch)
-        };
-        // Remove a dropped entity's data directory **and its publish markers**.
-        //
-        // The markers live in a sibling `fulltext/manifests/` tree keyed by the
-        // same `db_N/tbl_N/idx_N/seg_N` path, so sweeping only `data/` leaves
-        // one `.ok` per sealed chunk behind for ever. Removing both here - the
-        // single place a drop's files are reclaimed - is what makes the two
-        // trees impossible to disagree: the M scenario's teardown used to leave
-        // 28857 of them, 90 MB, after dropping all 600 tables.
-        let remove_entity = |rel: String| {
-            storage::chunk_store::remove_tree(root.join(&rel));
-            let manifests = self.dir.join("fulltext").join("manifests").join(&rel);
-            if manifests.is_dir() {
-                storage::chunk_store::remove_tree(&manifests);
-            }
-        };
-        // A full-text index **built while its table had no catalog record**
-        // falls back to the name-based directory `fulltext/<key>`, where `key`
-        // is `mem_index_key(table, index_id)` = `<table>#<index_id>`
-        // (`fulltext_index_root_of` answers `None` once the record is gone).
-        // `<table>` is whatever spelling the caller passed - bare for a query,
-        // database-qualified for the write paths that call `qualified_table`
-        // first - so both `<db>.<table>#` and `<table>#` name this table's
-        // directories. Those files belong to the dropped table and nothing else
-        // removes them.
-        //
-        // Both prefixes are anchored at the start of the name, so `t#1` and
-        // `db2.t#1` are not taken by `db.t`'s sweep, and a table merely dropped
-        // inside its own reclamation horizon keeps its files.
-        let remove_named_fulltext = |db_name: &str, table: &str| {
-            let fulltext = self.dir.join("fulltext");
-            let Ok(entries) = std::fs::read_dir(&fulltext) else {
-                return;
-            };
-            let qualified = format!("{db_name}.{table}#");
-            let bare = format!("{table}#");
-            for entry in entries.flatten() {
-                let name = entry.file_name();
-                let Some(name) = name.to_str() else {
-                    continue;
-                };
-                if !name.starts_with(&qualified) && !name.starts_with(&bare) {
-                    continue;
-                }
-                storage::chunk_store::remove_tree(entry.path().to_string_lossy().as_ref());
-            }
-        };
-
-        // **Only what nothing can still be reading.**
-        //
-        // The reference's `NewTxn::Cleanup` computes
-        // `visible_ts = min(oldest_txn_begin_ts, last_checkpoint_ts)` and hands
-        // it to `NewCatalog::GetCleanedMeta`, so an entity dropped while an
-        // older transaction is still walking it stays on disk until that
-        // transaction ends. The port used to delete it inline from the DDL,
-        // which made `DROP TABLE` remove a directory a concurrent reader might
-        // be inside.
-        //
-        // A `drop|…` marker's **value** is the commit ts of the statement that
-        // wrote it (`Catalog::restamp` replaces the `DDL_TS_SENTINEL` in it), so
-        // the filter needs nothing the marker does not already carry.
-        //
-        // The two terms mean different things and only one of them may be
-        // dropped:
-        //
-        // * `oldest_alive_ts` is **0 when no transaction is open** - "nothing can
-        //   be reading", so it imposes no constraint. Taking `min(0, x)` would
-        //   give 0 and `ts <= 0` never holds, so 0 has to be read as "no
-        //   horizon", not as a very small timestamp.
-        // * `applied_ts` is the newest `Checkpoint { max_commit_ts }` in the
-        //   WAL - how far a reopen can trust the store. It is **not** droppable:
-        //   a drop committed after the last checkpoint is undone by replay in
-        //   no-WAL mode, and `Cleanup` would already have deleted the files the
-        //   restored table needs. Using `current_ts()` here was wrong for the
-        //   same reason - it names the newest commit, not the newest checkpoint.
-        let oldest = self.txn.oldest_alive_ts();
-        // No checkpoint yet (`0`): nothing can be undone, so the checkpoint term
-        // imposes no constraint. `oldest == 0` likewise means no transaction is
-        // open. Both zero means "reclaim everything the markers name".
-        let visible_ts = match (oldest, checkpoint) {
-            (0, 0) => u64::MAX,
-            (0, c) => c,
-            (o, 0) => o,
-            (o, c) => o.min(c),
-        };
-        let reclaimable = |value: &[u8]| -> bool {
-            let ts = String::from_utf8_lossy(value).parse::<u64>().unwrap_or(0);
-            // A marker whose value is not a timestamp (`0` from the parse
-            // failure) is left alone: guessing would reclaim something a reader
-            // might still hold.
-            ts != 0 && ts <= visible_ts
-        };
-
-        // `drop|db|{name}/{create_ts}/{db_id}`
-        for (key, value) in store.scan_prefix(b"drop|db|")? {
-            if !reclaimable(&value) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&key).to_string();
-            let Some(rest) = text.strip_prefix("drop|db|") else {
-                continue;
-            };
-            let parts: Vec<&str> = rest.split('/').collect();
-            if parts.len() != 3 {
-                continue;
-            }
-            let (name, create_ts, db_id) = (parts[0], parts[1], parts[2]);
-            // `NewCatalog::CleanDB` walks the database's tables and cleans each
-            // one, then takes the database's own record and tag away.
-            for (tk, tv) in store.scan_prefix(format!("catalog|tbl|{db_id}|").as_bytes())? {
-                let table_id = String::from_utf8_lossy(&tv).to_string();
-                // The table's name-based full-text directories are named from
-                // `<db>.<table>#<index_id>`, and this loop is their only chance:
-                // it deletes the `catalog|tbl|` records the per-table sweep
-                // below would need to resolve the name. The database name is in
-                // the marker itself, so nothing has to be looked up.
-                if let Some(table_name) = String::from_utf8_lossy(&tk).split('|').nth(3) {
-                    remove_named_fulltext(name, table_name);
-                }
-                self.purge_table_records(&store, db_id, &table_id)?;
-                store.delete(&tk)?;
-            }
-            let mut keys = prefix_keys(&format!("drop|tbl|{db_id}/"))?;
-            keys.extend(prefix_keys(&format!("drop|idx|{db_id}/"))?);
-            keys.extend(prefix_keys(&format!("db|{db_id}|"))?);
-            keys.push(key);
-            keys.push(
-                storage::catalog_format::catalog_db_key(name, create_ts.parse().unwrap_or(0))
-                    .into_bytes(),
-            );
-            delete_all(keys)?;
-            remove_entity(format!("db_{db_id}"));
-        }
-
-        // `drop|tbl|{db_id}/{name}/{create_ts}/{table_id}`
-        for (key, value) in store.scan_prefix(b"drop|tbl|")? {
-            if !reclaimable(&value) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&key).to_string();
-            let Some(rest) = text.strip_prefix("drop|tbl|") else {
-                continue;
-            };
-            let parts: Vec<&str> = rest.split('/').collect();
-            if parts.len() != 4 {
-                continue;
-            }
-            let (db_id, name, create_ts, table_id) = (parts[0], parts[1], parts[2], parts[3]);
-            // The marker carries `db_id`; the directory's name uses the
-            // database's **name**, so resolve it back first. `list_databases()`
-            // hides a database a `drop|db|` marker deprecated, and this sweep
-            // runs precisely then - `database_name_of_id` reads the record
-            // itself. It also runs **before** anything is deleted: a failed
-            // lookup surfaces as `?` and leaves the marker, so the next
-            // `Cleanup` retries instead of leaving the directory for ever.
-            let db_name = self
-                .storage
-                .catalog
-                .database_name_of_id(db_id.parse().unwrap_or(0))?
-                .unwrap_or_else(|| "default_db".to_string());
-            self.purge_table_records(&store, db_id, table_id)?;
-            let mut keys = prefix_keys(&format!("drop|idx|{db_id}/{table_id}/"))?;
-            keys.push(key);
-            keys.push(
-                storage::catalog_format::catalog_table_key(
-                    db_id,
-                    name,
-                    create_ts.parse().unwrap_or(0),
-                )
-                .into_bytes(),
-            );
-            delete_all(keys)?;
-            remove_entity(format!("db_{db_id}/tbl_{table_id}"));
-            remove_named_fulltext(&db_name, name);
-        }
-
-        // `drop|idx|{db_id}/{table_id}/{name}/{create_ts}/{index_id}`
-        for (key, value) in store.scan_prefix(b"drop|idx|")? {
-            if !reclaimable(&value) {
-                continue;
-            }
-            let text = String::from_utf8_lossy(&key).to_string();
-            let Some(rest) = text.strip_prefix("drop|idx|") else {
-                continue;
-            };
-            let parts: Vec<&str> = rest.split('/').collect();
-            if parts.len() != 5 {
-                continue;
-            }
-            let (db_id, table_id, name, create_ts, index_id) =
-                (parts[0], parts[1], parts[2], parts[3], parts[4]);
-            self.purge_index_records(&store, db_id, table_id, name, create_ts, index_id)?;
-            delete_all(vec![key])?;
-            remove_entity(format!("db_{db_id}/tbl_{table_id}/idx_{index_id}"));
-        }
-        Ok(())
-    }
-
-    /// Every record below `db_id`.`table_id`: the column definitions, the
-    /// table's tags, the segment and block layer, and the indexes' records.
-    ///
-    /// This is what `TableMeta::UninitSet` + `NewCatalog::CleanTable` remove
-    /// (`table_meta_impl.cpp:339`, `new_catalog_static_impl.cpp:578`). The
-    /// table's own `catalog|tbl|…` record is the caller's - it is keyed by the
-    /// table's *name*, not its id.
-    pub(crate) fn purge_table_records(
-        &self,
-        store: &Arc<dyn storage::MetaStore>,
-        db_id: &str,
-        table_id: &str,
-    ) -> Result<()> {
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        for prefix in [
-            format!("tbl|col|{db_id}|{table_id}|"),
-            format!("col|{db_id}|{table_id}|"),
-            format!("tbl|{db_id}|{table_id}|"),
-            format!("catalog|seg|{db_id}|{table_id}|"),
-            format!("seg|{db_id}|{table_id}|"),
-            format!("catalog|blk|{db_id}|{table_id}|"),
-            format!("blk|{db_id}|{table_id}|"),
-            format!("blk_col|{db_id}|{table_id}|"),
-            format!("catalog|idx|{db_id}|{table_id}|"),
-            format!("idx|{db_id}|{table_id}|"),
-            format!("idx_seg|{db_id}|{table_id}|"),
-            format!("idx_chunk|{db_id}|{table_id}|"),
-            format!("drop|seg|{db_id}/{table_id}/"),
-            format!("drop|idx_seg|{db_id}/{table_id}/"),
-            format!("drop|blk_col|{db_id}/{table_id}/"),
-            format!("drop|tbl_col|{db_id}/{table_id}/"),
-        ] {
-            keys.extend(
-                store
-                    .scan_prefix(prefix.as_bytes())?
-                    .into_iter()
-                    .map(|(k, _)| k),
-            );
-        }
-        if keys.is_empty() {
-            return Ok(());
-        }
-        let batch: Vec<(Vec<u8>, Option<Vec<u8>>)> = keys.into_iter().map(|k| (k, None)).collect();
-        store.atomic_batch(&batch)
-    }
-
-    /// Every record of one index: its `catalog|idx|…` declaration (all
-    /// versions), its `idx|…` tags, its `idx_seg|`/`idx_chunk|` layer and the
-    /// `drop|idx_seg|` markers a compaction left.
-    pub(crate) fn purge_index_records(
-        &self,
-        store: &Arc<dyn storage::MetaStore>,
-        db_id: &str,
-        table_id: &str,
-        name: &str,
-        create_ts: &str,
-        index_id: &str,
-    ) -> Result<()> {
-        let mut keys: Vec<Vec<u8>> = Vec::new();
-        keys.extend(
-            store
-                .scan_prefix(format!("catalog|idx|{db_id}|{table_id}|{name}|").as_bytes())?
-                .into_iter()
-                .map(|(k, _)| k),
-        );
-        keys.push(
-            storage::catalog_format::catalog_index_key(
-                db_id,
-                table_id,
-                name,
-                create_ts.parse().unwrap_or(0),
-            )
-            .into_bytes(),
-        );
-        for prefix in [
-            format!("idx|{db_id}|{table_id}|{index_id}|"),
-            format!("idx_seg|{db_id}|{table_id}|{index_id}|"),
-            format!("idx_chunk|{db_id}|{table_id}|{index_id}|"),
-            format!("drop|idx_seg|{db_id}/{table_id}/{index_id}/"),
-        ] {
-            keys.extend(
-                store
-                    .scan_prefix(prefix.as_bytes())?
-                    .into_iter()
-                    .map(|(k, _)| k),
-            );
-        }
-        let batch: Vec<(Vec<u8>, Option<Vec<u8>>)> = keys.into_iter().map(|k| (k, None)).collect();
-        store.atomic_batch(&batch)
     }
 
     /// Rows held by `segment` of `table` (used by `ShowBlocks`).
@@ -13840,7 +13592,7 @@ impl Engine {
     /// attached, exceeding the memindex quota queues a real
     /// [`DumpMemIndexTask`] instead of dumping synchronously.
     pub fn attach_bg_task_processor(self: &Arc<Self>, processor: Arc<BGTaskProcessor>) {
-        *self.self_weak.lock().unwrap() = Arc::downgrade(self);
+        *self.self_weak.lock().unwrap() = Arc::downgrade(&self.inner);
         *self.bg_processor.lock().unwrap() = Some(processor);
     }
 
@@ -13855,8 +13607,9 @@ impl Engine {
     /// Shuts the engine down: stops the background processor after the tasks it
     /// already queued have run, then checkpoints.
     ///
-    /// This is the **explicit** shutdown, and the only place that waits for
-    /// background work to finish. `Drop` cannot do it - it cannot await, and a
+    /// Hosts use [`Self::shutdown`] to permanently close write admission.
+    /// This method waits for admitted work and allows subsequent checkpoints.
+    /// `Drop` cannot wait for background work to finish. A
     /// destructor that parks a runtime worker to wait is exactly what §7.2
     /// forbids - so dropping an `Engine` closes the processor's queue without
     /// waiting for the tasks already running (see `BGTaskProcessor::drop`).
@@ -13866,11 +13619,16 @@ impl Engine {
     /// Idempotent: a second call finds the processor already stopped and only
     /// re-runs the checkpoint.
     pub async fn close(&self) -> Result<()> {
+        drop(self.write_admission.write().await);
+        self.stop_background_tasks().await;
+        self.flush_storage().await
+    }
+
+    async fn stop_background_tasks(&self) {
         let processor = self.bg_processor.lock().unwrap().clone();
         if let Some(processor) = processor {
             processor.stop().await;
         }
-        self.flush_storage().await
     }
 
     /// Queues a [`CleanupTask`]. Returns `false` when no processor is attached
@@ -13968,15 +13726,11 @@ impl Engine {
         queued
     }
 
-    pub(crate) fn submit_task(
-        &self,
-        make: impl FnOnce(std::sync::Weak<Engine>) -> Box<dyn BgTask>,
-    ) -> bool {
+    pub(crate) fn submit_task(&self, make: impl FnOnce(EngineRef) -> Box<dyn BgTask>) -> bool {
         let Some(processor) = self.bg_processor.lock().unwrap().clone() else {
             return false;
         };
-        let engine = self.self_weak.lock().unwrap().clone();
-        processor.submit(make(engine))
+        processor.submit(make(self.weak_ref()))
     }
 
     /// Whether a transaction committed since the last cleanup.
@@ -14044,17 +13798,16 @@ impl Engine {
         // `.await` or a pure enqueue, so between ticks it costs a future
         // instead of a parked OS thread. It runs on the engine's own runtime,
         // which is the same one the statements and the fan-outs use.
-        let engine = Arc::downgrade(self);
-        crate::scheduler::scheduler().spawn_task(async move {
-            trigger_loop(
-                engine,
+        let mut tasks = self.trigger_tasks.lock().unwrap();
+        if !*self.shutdown_requested.borrow() {
+            tasks.extend(trigger_loop(
+                self.weak_ref(),
                 checkpoint_interval,
                 cleanup_interval,
                 compact_interval,
                 optimize_interval,
-            )
-            .await
-        });
+            ));
+        }
     }
 
     /// `ChunkIndexMetaInfo` of the sealed secondary chunks: `(base row id,
@@ -14549,6 +14302,11 @@ impl Engine {
     /// Flushing here made it two (a checkpoint frame plus the cleanup entry),
     /// which shifted every later statement's ts by one checkpoint.
     pub async fn cleanup(&self) -> Result<()> {
+        self.run_admitted(|engine| Box::pin(engine.cleanup_owned()))
+            .await
+    }
+
+    async fn cleanup_owned(&self) -> Result<()> {
         // The cleanup task runs in `kWritable` and `kReadable`
         // (`background_process_impl.cpp:109`); only `kAdmin` is rejected.
         self.ensure_cleanup_allowed()?;
@@ -14587,18 +14345,14 @@ impl Engine {
             );
             return self.finish_cleanup().await;
         };
-        self.reclaim_deprecated_segments(checkpoint)?;
-        // The column files an `ALTER TABLE … DROP COLUMN` left behind: the
-        // drop writes a marker per block and `Cleanup` removes the file, the
-        // way the reference does (its marker stays).
+        self.reclaim_deprecated_segments(checkpoint).await?;
         self.finish_cleanup().await
     }
 
     /// The half of [`Self::cleanup`] that does not depend on the checkpoint
-    /// bound: column drop files, index chunks, the trigger's timestamp and the
+    /// bound: index chunks, the trigger's timestamp and the
     /// `CLEANUP` frame.
     async fn finish_cleanup(&self) -> Result<()> {
-        let _ = self.reclaim_dropped_block_columns();
         let cleaned = self.cleanup_index_chunks().await;
         // `BGTaskProcessor` records the cleanup timestamp so the trigger can
         // skip ticks with nothing new to reclaim

@@ -126,6 +126,12 @@ pub trait ChunkStore: Send + Sync + std::fmt::Debug {
     /// them.
     fn remove_tree(&self, dir: &Path) -> std::io::Result<()>;
 
+    /// Delete at most one page of persisted keys after local tree removal.
+    /// Return true if another page may remain. Local-only stores are done.
+    fn remove_persisted_page(&self, _dir: &Path, _limit: usize) -> std::io::Result<bool> {
+        Ok(false)
+    }
+
     /// The number of bytes at `path`, if it exists.
     fn length(&self, path: &Path) -> Option<u64>;
 
@@ -433,19 +439,26 @@ impl ChunkStore for PersistentChunkStore {
 
     fn remove_tree(&self, dir: &Path) -> std::io::Result<()> {
         remove_local_tree(dir)?;
-        if let Some(prefix) = self.key(dir) {
-            let prefix = format!("{prefix}/");
-            for key in self.manager.keys_under(&prefix) {
-                let result = self
-                    .manager
-                    .cleanup_key(&key)
-                    .map_err(std::io::Error::other)?;
-                self.manager
-                    .apply_write_result(&result)
-                    .map_err(std::io::Error::other)?;
-            }
-        }
+        while self.remove_persisted_page(dir, 256)? {}
         Ok(())
+    }
+
+    fn remove_persisted_page(&self, dir: &Path, limit: usize) -> std::io::Result<bool> {
+        let Some(prefix) = self.key(dir) else {
+            return Ok(false);
+        };
+        let keys = self.manager.keys_under_limit(&format!("{prefix}/"), limit);
+        let more = !keys.is_empty() && keys.len() == limit;
+        for key in keys {
+            let result = self
+                .manager
+                .cleanup_key(&key)
+                .map_err(std::io::Error::other)?;
+            self.manager
+                .apply_write_result(&result)
+                .map_err(std::io::Error::other)?;
+        }
+        Ok(more)
     }
 
     fn length(&self, path: &Path) -> Option<u64> {
@@ -559,6 +572,10 @@ impl ChunkStore for RoutingStore {
 
     fn remove_tree(&self, dir: &Path) -> std::io::Result<()> {
         self.pick(dir).remove_tree(dir)
+    }
+
+    fn remove_persisted_page(&self, dir: &Path, limit: usize) -> std::io::Result<bool> {
+        self.pick(dir).remove_persisted_page(dir, limit)
     }
 
     fn length(&self, path: &Path) -> Option<u64> {
@@ -908,6 +925,8 @@ mod tests {
             store.write(&dir.join(name), b"x").unwrap();
         }
         assert_eq!(store.manager.keys_under("fulltext/db_tbl_idx/").len(), 3);
+        assert!(store.remove_persisted_page(&dir, 2).unwrap());
+        assert_eq!(store.manager.keys_under("fulltext/db_tbl_idx/").len(), 1);
         store.remove_tree(&dir).unwrap();
         assert!(store.manager.keys_under("fulltext/db_tbl_idx/").is_empty());
         assert!(!dir.exists());

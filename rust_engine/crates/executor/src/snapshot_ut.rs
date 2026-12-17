@@ -17,10 +17,19 @@
 //! directory and `DROP SNAPSHOT` staging through `deleted_<name>`.
 
 use crate::Engine;
-use tempfile::tempdir;
+
+fn scratch_tempdir(prefix: &str) -> tempfile::TempDir {
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.scratch/snapshot-ut");
+    std::fs::create_dir_all(&root).unwrap();
+    tempfile::Builder::new()
+        .prefix(prefix)
+        .tempdir_in(root)
+        .unwrap()
+}
 
 async fn engine() -> (tempfile::TempDir, Engine) {
-    let dir = tempdir().unwrap();
+    let dir = scratch_tempdir("snapshot-");
     let e = Engine::open_async(dir.path(), Default::default())
         .await
         .unwrap();
@@ -334,6 +343,9 @@ async fn drop_snapshot_removes_the_directory() {
     let path = e.snapshot_dir().join("s1");
     assert!(path.exists());
 
+    let pending = e.begin_restore_table_snapshot("s1").unwrap();
+    assert!(e.drop_snapshot("s1").is_err());
+    pending.rollback();
     e.execute("DROP SNAPSHOT s1;").await.unwrap();
     assert!(!path.exists());
     assert!(e.snapshot_names().unwrap().is_empty());
@@ -398,6 +410,30 @@ async fn a_restored_table_keeps_its_rows() {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn a_restore_pin_protects_a_shared_snapshot_through_a_symlink() {
+    let (_dir, owner) = engine().await;
+    owner
+        .execute("CREATE TABLE t (id INT); CREATE SNAPSHOT pinned ON TABLE t;")
+        .await
+        .unwrap();
+    let other = scratch_tempdir("snapshot-alias-");
+    let alias = other.path().join("alias");
+    tokio::fs::symlink(owner.snapshot_dir(), &alias)
+        .await
+        .unwrap();
+    let options = crate::engine::EngineOptions {
+        snapshot_dir: Some(alias),
+        ..Default::default()
+    };
+    let peer = Engine::open_async(other.path(), options).await.unwrap();
+    let pending = owner.begin_restore_table_snapshot("pinned").unwrap();
+    assert!(peer.drop_snapshot("pinned").is_err());
+    pending.rollback();
+    peer.drop_snapshot("pinned").unwrap();
+}
+
+#[tokio::test]
 async fn restore_waits_for_a_checkpoint_before_publishing_its_table() {
     let (_dir, e) = engine().await;
     e.execute("CREATE TABLE restore_gate (id INT);")
@@ -420,6 +456,7 @@ async fn restore_waits_for_a_checkpoint_before_publishing_its_table() {
             .is_err()
     );
     assert!(!e.table_exists("restore_gate"));
+    assert!(e.drop_snapshot("gated").is_err());
     drop(checkpoint);
 
     restore.await.unwrap();
@@ -560,7 +597,8 @@ async fn acknowledged_writes_are_visible_on_the_restored_table() {
     ] {
         // The writer can stamp its journal, but readers still see the snapshot
         // before it until an earlier commit finishes its bottom half.
-        let earlier = e.txn.commit_deferred(e.txn.begin()).await.unwrap();
+        let (earlier, durability) = e.txn.commit_deferred(e.txn.begin()).await.unwrap();
+        durability.unwrap();
         let mut write = std::pin::pin!(e.execute(statement));
         tokio::select! {
             biased;
@@ -590,8 +628,8 @@ async fn acknowledged_writes_are_visible_on_the_restored_table() {
 /// post-snapshot rows come back.
 #[tokio::test]
 async fn a_restore_does_not_bring_back_rows_written_after_the_snapshot() {
-    let dir = tempdir().unwrap();
-    let snaps = tempdir().unwrap();
+    let dir = scratch_tempdir("snapshot-restore-");
+    let snaps = scratch_tempdir("snapshot-restore-snaps-");
     let opts = || crate::engine::EngineOptions {
         snapshot_dir: Some(snaps.path().to_path_buf()),
         ..Default::default()
@@ -659,7 +697,7 @@ async fn a_failed_create_does_not_reserve_the_name() {
         let staged = e.prepare_snapshot_dir("snap_failed").await.unwrap();
         assert!(staged.exists(), "the reservation is the directory");
         assert!(staged
-            .finish(Err(common::Error::Storage("copy failed".into())))
+            .finish(Err(common::Error::Storage("copy failed".into())), false,)
             .await
             .is_err());
     }
@@ -688,15 +726,88 @@ async fn a_cancelled_snapshot_keeps_its_name_until_cleanup_finishes() {
     let writer = std::sync::Arc::clone(&staged);
     drop(staged);
     assert!(e.prepare_snapshot_dir("cancelled").await.is_err());
-    let path = e.snapshot_dir().join("cancelled");
     drop(writer);
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        while path.exists() {
+    let retried = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match e.prepare_snapshot_dir("cancelled").await {
+                Ok(dir) => break dir,
+                Err(common::Error::SnapshotAlreadyExists(_)) => {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+                Err(error) => panic!("snapshot reservation failed: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("cleanup did not release the snapshot name");
+    retried.finish(Ok(()), false).await.unwrap();
+}
+
+#[tokio::test]
+async fn applied_but_uncertain_snapshot_commit_keeps_its_directory() {
+    let (_dir, e) = engine().await;
+    let staged = e.prepare_snapshot_dir("uncertain").await.unwrap();
+    assert!(staged
+        .finish(
+            Err(common::Error::Storage("post-append sync failed".into())),
+            true,
+        )
+        .await
+        .is_err());
+    assert!(
+        e.snapshot_dir().join("uncertain").exists(),
+        "an applied commit with uncertain durability must keep the snapshot files"
+    );
+}
+
+#[allow(clippy::disallowed_methods)] // the test aborts the caller task to cancel the statement
+#[tokio::test]
+async fn cancelling_a_snapshot_create_after_admission_still_finishes_its_directory() {
+    let dir = scratch_tempdir("snapshot-cancel-");
+    let e = std::sync::Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.install_engine_handle();
+    e.execute("CREATE TABLE snap_cancel (a INT);")
+        .await
+        .unwrap();
+    // Keep the smallest turn held so the snapshot reserves its timestamp and
+    // blocks before committing; aborting the caller there must not drop the
+    // directory guard while the owned create continues.
+    let held = e.txn.reserve_commit_ts();
+    let before = e.txn.prepare_commit_ts();
+    let worker = std::sync::Arc::clone(&e);
+    let task = tokio::spawn(async move {
+        worker
+            .execute("CREATE SNAPSHOT owned_snap ON TABLE snap_cancel;")
+            .await
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while e.txn.prepare_commit_ts() == before {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
     })
     .await
-    .unwrap();
-    let retried = e.prepare_snapshot_dir("cancelled").await.unwrap();
-    retried.finish(Ok(())).await.unwrap();
+    .expect("snapshot create must reserve a commit timestamp");
+    task.abort();
+    let _ = task.await;
+    tokio::select! {
+        biased;
+        _ = e.table_ddl_lock("default_db.snap_cancel") => panic!("cancel released the source table"),
+        _ = std::future::ready(()) => {}
+    }
+    drop(held);
+    tokio::time::timeout(std::time::Duration::from_secs(10), e.close())
+        .await
+        .expect("close must drain the owned snapshot create")
+        .unwrap();
+    assert!(
+        e.snapshot_dir()
+            .join("owned_snap")
+            .join("owned_snap.json")
+            .exists(),
+        "the cancelled snapshot create must finish and keep its directory"
+    );
 }

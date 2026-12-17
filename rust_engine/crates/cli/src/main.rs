@@ -331,38 +331,17 @@ async fn serve_from_config(path: Option<&str>, maintenance: bool) -> common::Res
     let serving_addr = server.local_addr()?;
     println!("serving on {serving_addr}");
     common::log_info!("serving on {serving_addr}");
-    // The Thrift front end is awaited **in place**: this future is the main
-    // task, so its accept loop and the other two front ends share the workers
-    // without a second entry into the runtime. `select!` rather than a bare
-    // `.await`: SIGTERM's default disposition kills the process before anything
-    // after the await could run, so the signal has to stop the accept loop for
-    // the shutdown below to be reachable at all.
+    serve_until_shutdown(server, engine).await;
+    Ok(())
+}
+
+async fn serve_until_shutdown(server: server::Server, engine: Arc<Engine>) {
     tokio::select! {
         _ = server.serve() => {}
         _ = shutdown_signal() => {}
     }
-    // The embedded host's shutdown, which a server did not have
-    // (`docs/checkpoint.md` §5 item 6). Without it a stopped server's last
-    // writes stay in memory: the next open replays them from the WAL and
-    // rebuilds them into every index, and a table the periodic checkpoint never
-    // happened to seal carries the whole session's gap.
-    if engine.has_work_since_checkpoint().await {
-        engine.set_flush_dumps_mem_index(true);
-        if let Err(e) = engine.flush().await {
-            common::log_error!("shutdown: final checkpoint failed: {e}");
-        }
-    }
-    // The secondary tails, always: writing one reads no row, and sealing it is
-    // what lets the next open skip a scan of the whole table.
-    engine.dump_secondary_indexes().await;
-    // `WalManager::Cleanup` is the only path that removes a sealed segment, and
-    // normally the background trigger runs it. Stopping is the other moment it
-    // matters: without it the log keeps every segment it ever wrote.
-    if let Err(e) = engine.cleanup().await {
-        common::log_error!("shutdown: final cleanup failed: {e}");
-    }
+    engine.shutdown().await;
     common::log::flush();
-    Ok(())
 }
 
 /// Resolves on SIGINT or SIGTERM, whichever arrives first.
@@ -917,10 +896,10 @@ async fn run(args: &[String]) -> common::Result<()> {
                 Err(e) => println!("pg disabled, cannot bind {pg_addr}: {e:?}"),
             }
 
-            let server = server::Server::bind_with_engine(&addr, engine)?;
+            let server = server::Server::bind_with_engine(&addr, engine.clone())?;
             println!("serving on {}", server.local_addr()?);
-            server.serve().await;
-            std::process::exit(0);
+            serve_until_shutdown(server, engine).await;
+            Ok(())
         }
         "bench" => {
             let n: usize = args.get(2).and_then(|s| s.parse().ok()).unwrap_or(2000);

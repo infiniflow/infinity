@@ -146,13 +146,22 @@ impl MetaStore for RocksMetaStore {
     }
 
     fn scan_prefix(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.scan_prefix_page(prefix, prefix, usize::MAX)
+    }
+
+    fn scan_prefix_page(
+        &self,
+        prefix: &[u8],
+        start: &[u8],
+        limit: usize,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
         // RocksDB iterates in key order, which is the order the trait promises.
         let mut out = Vec::new();
         let iter = self.db.iterator(rocksdb::IteratorMode::From(
-            prefix,
+            start.max(prefix),
             rocksdb::Direction::Forward,
         ));
-        for item in iter {
+        for item in iter.take(limit) {
             let (k, v) = item.map_err(re)?;
             if !k.starts_with(prefix) {
                 break;
