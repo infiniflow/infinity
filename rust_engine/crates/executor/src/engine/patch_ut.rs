@@ -813,7 +813,7 @@ async fn a_low_cardinality_index_patch_is_skipped_until_rebuilt() {
         Expr::Cmp(
             Box::new(Expr::Column(1)),
             parser::CmpOp::Eq,
-            Box::new(Expr::Literal(Value::Str("false".into()))),
+            Box::new(Expr::Literal(Value::Bool(false))),
         )
     };
     assert!(e.indexed_filter_rows("t", &[&flag_false()]).is_none());
@@ -1465,7 +1465,7 @@ async fn a_clean_index_is_not_disabled_by_a_stale_low_cardinality_sibling() {
         Expr::Cmp(
             Box::new(Expr::Column(1)),
             parser::CmpOp::Eq,
-            Box::new(Expr::Literal(Value::Str("false".into()))),
+            Box::new(Expr::Literal(Value::Bool(false))),
         )
     };
     let k_10 = || {
@@ -1827,6 +1827,9 @@ async fn json_scalar_patch_replays_as_json_text() {
         Value::Str("123".into())
     );
     e.flush().await.unwrap();
-    // Folding into the block follows the engine's stored-block decode.
-    assert_eq!(row_value(e.fetch_rows("t").await.unwrap()), Value::Int(123));
+    // Both the journal and the folded block keep JSON compact document text.
+    assert_eq!(
+        row_value(e.fetch_rows("t").await.unwrap()),
+        Value::Str("123".into())
+    );
 }

@@ -114,10 +114,13 @@ PatchJournal {
 
 - `WalCmd::Patch { db_name, db_id, table_name, table_id, row_ids, columns, block }`。
 - `PatchV2 = 116` 是 Rust 引擎扩展帧；只编码变化列与变化行。
-- `replay_cell_value` 对 `VARCHAR` 与 `JSON` 列都保持 cell 的存储文本形态
-  （`keeps || is_json`），避免 JSON 标量文本（如 `123`、`true`）在 WAL replay
-  时被 `parse_owned_value` 提前改型；折叠进 block 后再按 block 列类型解码，
-  与 append/delete 路径一致。
+- 赋值归一化与 append 路径一致：批量更新在写 journal/WAL 前通过
+  `normalize_value_for_column` 把单元格转换成列声明的规范值（`BOOL` 文本转
+  `Bool`、整数窄化、`VARCHAR`/`JSON` 保留文本），再叠加 patch 专属的
+  `FLOAT` binary32 舍入；`replay_cell_value` 对 `JSON` 列额外保持 compact
+  文本形态，避免 JSON 标量文本（如 `123`、`true`、`null`）在 WAL replay 时
+  被 `parse_owned_value` 改型。折叠进 block 后同样保持 JSON 文本，与
+  append/delete 路径一致。
 - WAL 是提交点：先有 durable Patch frame，再发布可见性；bottom 只把 cell 放入
   journal 和更新内存 revision，不做重写。
 - Replay 按 `(db_id, table_id)` 稳定身份定位表，按 `{db_id}:{table_id}` 的 block

@@ -3387,7 +3387,15 @@ impl Engine {
                         let (pos, column_id) = plan[pi];
                         let value =
                             value.unwrap_or_else(|| row.get(pos).cloned().unwrap_or(Value::Null));
-                        let coerced = crate::blocks::engine::coerce_cell(value, coercions[pi]);
+                        // Apply the same declaration conversion the append
+                        // path uses for rewritten rows (bool text -> Bool,
+                        // JSON stays text, integer widths narrow), then the
+                        // patch-only binary32 FLOAT rounding.
+                        let normalized = crate::engine::state::normalize_value_for_column(
+                            &value,
+                            types.get(pos),
+                        );
+                        let coerced = crate::blocks::engine::coerce_cell(normalized, coercions[pi]);
                         cells.push((*seq as u64, column_id, coerced.clone()));
                         row_literals.push(value_to_literal(coerced));
                     }
