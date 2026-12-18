@@ -7391,6 +7391,18 @@ impl Engine {
         if let Some(rows) = self.indexed_filter_rows(table, filters) {
             return Ok(Some(common::RowMask::from_rows(rows.into_iter().collect())));
         }
+        let residual_mask = |admitted: &std::collections::HashSet<u64>,
+                             filters: &[&Expr]|
+         -> Result<common::RowMask> {
+            materialization::reserve_elements::<u64>(admitted.len())?;
+            let ids: Vec<u64> = admitted.iter().copied().collect();
+            let mut matched = self.fetch_some_rows_with_ids(table, &ids)?;
+            matched.retain(|(_, row)| filters.iter().all(|filter| filter.eval_predicate(row)));
+            materialization::reserve_elements::<u64>(matched.len())?;
+            Ok(common::RowMask::from_rows(
+                matched.into_iter().map(|(seq, _)| seq as u64).collect(),
+            ))
+        };
         // A `filter_fulltext` conjunct is answered by the column's inverted
         // index, never by decoding the text column and matching terms per row.
         // Left to the columnar mask, its `Expr::FullText` shape returned `None`
@@ -7481,17 +7493,26 @@ impl Engine {
         let types = self.column_types(table).unwrap_or_default();
         for pos in &wanted {
             let Some(decl) = types.get(*pos) else {
-                return Ok(None);
+                return match admitted {
+                    Some(admitted) => residual_mask(&admitted, &other_filters).map(Some),
+                    None => Ok(None),
+                };
             };
             if is_embedding_type(decl) || is_tensor_type(decl) || is_sparse_type(decl) {
-                return Ok(None);
+                return match admitted {
+                    Some(admitted) => residual_mask(&admitted, &other_filters).map(Some),
+                    None => Ok(None),
+                };
             }
         }
         let Ok(rows) = self
             .fetch_rows_with_ids_projected_some(table, &wanted)
             .await
         else {
-            return Ok(None);
+            return match admitted {
+                Some(admitted) => residual_mask(&admitted, &other_filters).map(Some),
+                None => Ok(None),
+            };
         };
         let seqs: Vec<usize> = rows.iter().map(|(seq, _)| *seq).collect();
         let batch =
@@ -7501,7 +7522,17 @@ impl Engine {
         let mut keep: Option<Vec<bool>> = None;
         for filter in &other_filters {
             let Some(mask) = crate::columnar_filter::predicate_mask(filter, &batch, &column) else {
-                return Ok(None);
+                // A residual outside the columnar evaluator (`IN`, `LIKE`, a
+                // scalar function, ...) must not discard the exact full-text
+                // set we already have: fall back to row evaluation for that
+                // residual, restricted to the full-text admitted rows.
+                let Some(admitted) = &admitted else {
+                    return Ok(None);
+                };
+                if admitted.is_empty() {
+                    return Ok(Some(common::RowMask::from_rows(Default::default())));
+                }
+                return residual_mask(admitted, &other_filters).map(Some);
             };
             let kept = crate::columnar_filter::matches(&mask);
             keep = Some(match keep {
@@ -9938,6 +9969,30 @@ impl Engine {
         // before parsing, which turned the very common trailing English word
         // "and"/"or" into an error - 35 of 1000 enwiki queries - where the
         // reference returned rows.
+        let in_filter = match m.filter.as_ref() {
+            Some(p) => Some(planner::predicate_expr(p, &schema)?),
+            None => None,
+        };
+        // `filter=…` in the MATCH TEXT options narrows the candidates.
+        let opt_filter = match params
+            .split(';')
+            .filter_map(|p| p.split_once('='))
+            .find(|(k, _)| k.trim().eq_ignore_ascii_case("filter"))
+            .map(|(_, v)| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        {
+            Some(f) => Some(planner::predicate_expr(
+                &parse_filter_predicate(&f)?,
+                &schema,
+            )?),
+            None => None,
+        };
+        for filter in [pred, in_filter.as_ref(), opt_filter.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            self.validate_fulltext_filter_indexes(table, filter)?;
+        }
         let cols: Vec<usize> = match_columns(&m.column)
             .iter()
             .filter_map(|c| schema.iter().position(|s| s == c))
@@ -9946,7 +10001,17 @@ impl Engine {
             // A column-less clause may still name fields inside the query.
             if let Some(groups) = parse_field_query(&query) {
                 return self
-                    .search_field_query(table, &groups, &query, pred, &params, hidden, columns)
+                    .search_field_query(
+                        table,
+                        &groups,
+                        &query,
+                        pred,
+                        in_filter.as_ref(),
+                        opt_filter.as_ref(),
+                        &params,
+                        hidden,
+                        columns,
+                    )
                     .await;
             }
             // ...and otherwise falls back to `default_field=<col>`, which is
@@ -9993,30 +10058,6 @@ impl Engine {
                 )))
             }
         };
-        let in_filter = match m.filter.as_ref() {
-            Some(p) => Some(planner::predicate_expr(p, &schema)?),
-            None => None,
-        };
-        // `filter=…` in the MATCH TEXT options narrows the candidates.
-        let opt_filter = match params
-            .split(';')
-            .filter_map(|p| p.split_once('='))
-            .find(|(k, _)| k.trim().eq_ignore_ascii_case("filter"))
-            .map(|(_, v)| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
-            Some(f) => Some(planner::predicate_expr(
-                &parse_filter_predicate(&f)?,
-                &schema,
-            )?),
-            None => None,
-        };
-        for filter in [pred, in_filter.as_ref(), opt_filter.as_ref()]
-            .into_iter()
-            .flatten()
-        {
-            self.validate_fulltext_filter_indexes(table, filter)?;
-        }
         let boolean = params.split(';').any(|p| {
             p.split_once('=')
                 .map(|(k, v)| {
@@ -11002,6 +11043,8 @@ impl Engine {
         groups: &[(f64, Vec<(String, String)>)],
         query: &str,
         pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        opt_filter: Option<&Expr>,
         params: &str,
         hidden: &[String],
         columns: &[String],
@@ -11016,7 +11059,9 @@ impl Engine {
         });
         if !boolean {
             return self
-                .search_field_query_bm25(table, query, pred, params, hidden, columns)
+                .search_field_query_bm25(
+                    table, query, pred, in_filter, opt_filter, params, hidden, columns,
+                )
                 .await;
         }
         let schema = self.table_schema(table)?;
@@ -11043,6 +11088,10 @@ impl Engine {
             .map(|(_, v)| minimum_should_match(v.trim(), units_total))
             .unwrap_or(1);
         let topn = parse_topn_param(params).unwrap_or(10);
+        let dead = self.tombstone_set(table)?;
+        let allowed = self
+            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
+            .await?;
         // The index decides which documents can hold one of the group's terms;
         // only those rows are read and tokenised. This syntax has no negation
         // (`parse_field_query` keeps a `-term` as a literal term), so the union
@@ -11072,10 +11121,11 @@ impl Engine {
         // One cursor over the blocks: a candidate the index still lists but the
         // table no longer shows (a tombstoned row) simply has no text.
         for (seq, row) in self.fetch_some_rows_with_ids(table, &candidate_ids)? {
-            if let Some(p) = pred {
-                if !p.eval_predicate(&row) {
-                    continue;
-                }
+            if allowed
+                .as_ref()
+                .is_some_and(|filter| !filter.contains(seq as u64))
+            {
+                continue;
             }
             #[cfg(test)]
             MATCH_ROWS_TOKENIZED.with(|n| n.set(n.get() + 1));
@@ -11186,6 +11236,8 @@ impl Engine {
         table: &str,
         query: &str,
         pred: Option<&Expr>,
+        in_filter: Option<&Expr>,
+        opt_filter: Option<&Expr>,
         params: &str,
         hidden: &[String],
         columns: &[String],
@@ -11310,6 +11362,10 @@ impl Engine {
             .map(|(_, v)| minimum_should_match(v.trim(), total_terms))
             .unwrap_or(0);
         let topn = parse_topn_param(params).unwrap_or(10);
+        let dead = self.tombstone_set(table)?;
+        let allowed = self
+            .allowed_rows(table, pred, in_filter, opt_filter, &dead)
+            .await?;
         // Corpus statistics above still include tombstoned postings. Only
         // live rows need decoding and scoring. Keep one row's token positions
         // at a time, including when negation requires an unrestricted scan.
@@ -11323,7 +11379,10 @@ impl Engine {
         };
         let mut scored: Vec<(usize, f64)> = Vec::new();
         for (seq, row) in scan {
-            if pred.is_some_and(|p| !p.eval_predicate(&row)) {
+            if allowed
+                .as_ref()
+                .is_some_and(|filter| !filter.contains(seq as u64))
+            {
                 continue;
             }
             #[cfg(test)]
@@ -13106,7 +13165,11 @@ impl Engine {
                             crate::blocks::embedding_shape(&column_decl).expect("guard checked it");
                         materialization::reserve_elements::<u64>(cands.len())?;
                         materialization::reserve_elements::<(usize, f64, f64)>(cands.len())?;
-                        let mut ids: Vec<u64> = cands.iter().map(|seq| *seq as u64).collect();
+                        let mut ids: Vec<u64> = cands
+                            .iter()
+                            .map(|seq| *seq as u64)
+                            .filter(|seq| allowed.as_ref().is_none_or(|mask| mask.contains(*seq)))
+                            .collect();
                         ids.sort_unstable();
                         let mut merged: Vec<(usize, f64, f64)> = Vec::with_capacity(ids.len());
                         let mut cursor = self.block_cursor(table)?;
