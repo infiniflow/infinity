@@ -25,11 +25,35 @@
 //! committed at `ts` is visible at `read_ts` when `ts <= read_ts`.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use expression::Value;
 
+use ::common::{Error, Result};
+
 use super::Engine;
+
+/// RAII token for an in-flight patch's stale mark (see
+/// `Engine::begin_pending_stale_mark`).
+pub(crate) struct PendingStaleMark<'a> {
+    engine: &'a Engine,
+    key: String,
+}
+
+impl Drop for PendingStaleMark<'_> {
+    fn drop(&mut self) {
+        let mut tables = self.engine.tables.lock().unwrap();
+        if let Some(entry) = tables.get_mut(&self.key) {
+            entry.secondary.pending_patch_marks =
+                entry.secondary.pending_patch_marks.saturating_sub(1);
+            // Also advance the epoch when the in-flight mark settles: a build
+            // that started while it was pending may have read a pre-visibility
+            // snapshot and must not clear the stale mark afterwards.
+            entry.secondary.patch_mark_epoch = entry.secondary.patch_mark_epoch.wrapping_add(1);
+        }
+    }
+}
 
 /// One patched cell: a column of one row carrying the value committed at `ts`.
 #[derive(Debug, Clone)]
@@ -141,6 +165,16 @@ impl PatchJournal {
             .map(|c| c.ts)
             .max()
             .unwrap_or(0)
+    }
+
+    /// The oldest timestamp among cells committed at or before `bound`, if any.
+    pub(crate) fn min_ts_at_or_below(&self, bound: u64) -> Option<u64> {
+        self.rows
+            .values()
+            .flatten()
+            .filter(|c| c.ts <= bound)
+            .map(|c| c.ts)
+            .min()
     }
 
     /// Calls `f(row, ts)` for every row that holds a cell at or below `bound`,
@@ -270,6 +304,143 @@ impl Engine {
             .unwrap_or_default()
     }
 
+    /// Where `table`'s persisted patch replay floor lives (next to its blocks).
+    fn patch_floor_path(&self, table: &str) -> Result<Option<PathBuf>> {
+        let qualified = self.qualified_table(table);
+        let Some(meta) = self.storage.catalog.get_table_by_name(&qualified)? else {
+            return Ok(None);
+        };
+        let db_id = self.database_id_of(&qualified);
+        Ok(Some(
+            self.blocks_root()
+                .join(format!("db_{db_id}/tbl_{}", meta.id))
+                .join("patch_floor"),
+        ))
+    }
+
+    /// Loads the persisted replay-floor cap for one table (recovery) and
+    /// refreshes the in-memory cap map used by WAL pruning.
+    pub(crate) fn load_table_patch_floor(&self, table: &str) -> Result<Option<u64>> {
+        let key = self.table_key(table);
+        let Some(path) = self.patch_floor_path(table)? else {
+            self.inner.patch_replay_floors.lock().unwrap().remove(&key);
+            return Ok(None);
+        };
+        match storage::chunk_store::chunk_store().read(&path) {
+            Ok(bytes) => {
+                let text = String::from_utf8(bytes)
+                    .map_err(|e| Error::Storage(format!("patch floor {}: {e}", path.display())))?;
+                let floor = text
+                    .trim()
+                    .parse::<u64>()
+                    .map_err(|e| Error::Storage(format!("patch floor {}: {e}", path.display())))?;
+                self.inner
+                    .patch_replay_floors
+                    .lock()
+                    .unwrap()
+                    .insert(key, floor);
+                Ok(Some(floor))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.inner.patch_replay_floors.lock().unwrap().remove(&key);
+                Ok(None)
+            }
+            Err(e) => Err(Error::Storage(format!(
+                "patch floor {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Writes (or removes) `table`'s persisted patch replay-floor cap. The
+    /// marker is non-empty when present so a persistence-backed store keeps
+    /// its object across a cold-cache restore.
+    pub(crate) fn write_table_patch_floor(&self, table: &str, floor: Option<u64>) -> Result<()> {
+        let key = self.table_key(table);
+        let path = self.patch_floor_path(table)?;
+        match floor {
+            Some(floor) => {
+                if let Some(path) = &path {
+                    if let Some(parent) = path.parent() {
+                        storage::format::create_dir_all_synced(parent)
+                            .map_err(|e| Error::Storage(format!("patch floor dir: {e}")))?;
+                    }
+                    storage::definition::format::write_synced(
+                        path,
+                        floor.to_string().as_bytes(),
+                    )
+                    .map_err(|e| Error::Storage(format!("patch floor {}: {e}", path.display())))?;
+                }
+                self.inner
+                    .patch_replay_floors
+                    .lock()
+                    .unwrap()
+                    .insert(key, floor);
+                Ok(())
+            }
+            None => {
+                if let Some(path) = path {
+                    match storage::chunk_store::chunk_store().remove(&path) {
+                        Ok(()) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(Error::Storage(format!(
+                                "patch floor {}: {e}",
+                                path.display()
+                            )))
+                        }
+                    }
+                }
+                self.inner.patch_replay_floors.lock().unwrap().remove(&key);
+                Ok(())
+            }
+        }
+    }
+
+    /// Forgets a dropped table's replay-floor cap.
+    pub(crate) fn forget_table_patch_floor(&self, table: &str) {
+        let key = self.table_key(table);
+        self.inner.patch_replay_floors.lock().unwrap().remove(&key);
+    }
+
+    pub(crate) fn has_table_patch_floor(&self, table: &str) -> bool {
+        let key = self.table_key(table);
+        self.inner
+            .patch_replay_floors
+            .lock()
+            .unwrap()
+            .contains_key(&key)
+    }
+
+    /// The lowest persisted/in-memory patch replay-floor cap across all live
+    /// tables, which bounds how far WAL cleanup may prune.
+    pub(crate) fn min_table_patch_floor(&self) -> Option<u64> {
+        self.inner
+            .patch_replay_floors
+            .lock()
+            .unwrap()
+            .values()
+            .copied()
+            .min()
+    }
+
+    /// Registers an in-flight patch update that is about to mark this table's
+    /// indexes stale; dropping the guard clears the in-flight count after the
+    /// commit (or failure) finishes. A rebuild's stale-clear checks this count
+    /// so it cannot clear a mark that an uncommitted transaction wrote.
+    pub(crate) fn begin_pending_stale_mark<'a>(&'a self, table: &str) -> PendingStaleMark<'a> {
+        let key = self.table_key(table);
+        {
+            let mut tables = self.tables.lock().unwrap();
+            tables
+                .entry(key.clone())
+                .or_default()
+                .secondary
+                .pending_patch_marks += 1;
+        }
+        PendingStaleMark { engine: self, key }
+    }
+
     /// The timestamp up to which a block rewrite may fold patches into the
     /// file: no reader with an older `read_ts` may still exist, or it would
     /// start seeing the folded value.
@@ -284,14 +455,38 @@ impl Engine {
         if alive > 0 {
             fold = fold.min(alive);
         }
-        if let Some(oldest) = self.oldest_active_read_ts() {
+        // Hold the registry lock from the snapshot sample in `begin_read_snapshot`
+        // through the reader's registration, so a reader cannot sample an old
+        // clock and register after this cutoff has already passed it.
+        let reads = self.inner.active_reads.lock().unwrap();
+        if let Some(oldest) = reads.keys().next().copied() {
             fold = fold.min(oldest);
         }
+        drop(reads);
         fold
+    }
+
+    /// Samples the statement read timestamp and registers it in the active
+    /// read set under one lock, matching [`Self::patch_fold_ts`]'s critical
+    /// section: a checkpoint choosing its fold cutoff either sees this reader
+    /// (and waits for it) or runs at a commit timestamp the reader can see.
+    pub(crate) fn begin_read_snapshot(&self) -> (u64, crate::engine::state::ActiveReadGuard) {
+        let reads = Arc::clone(&self.inner.active_reads);
+        let mut map = reads.lock().unwrap();
+        let ts = self.txn.current_ts().saturating_add(1);
+        if ts != u64::MAX {
+            *map.entry(ts).or_insert(0) += 1;
+        }
+        drop(map);
+        (
+            ts,
+            crate::engine::state::ActiveReadGuard::from_registered(reads, ts),
+        )
     }
 
     /// Registers one active statement read at `ts`; the guard unregisters on
     /// drop. `u64::MAX` (no read scope) is not recorded.
+    #[allow(dead_code)]
     pub(crate) fn begin_read(&self, ts: u64) -> crate::engine::state::ActiveReadGuard {
         crate::engine::state::ActiveReadGuard::enter(Arc::clone(&self.inner.active_reads), ts)
     }
@@ -329,6 +524,10 @@ impl Engine {
         let mut tables = self.tables.lock().unwrap();
         if let Some(entry) = tables.get_mut(&tkey) {
             entry.note_write();
+            // Also advance the stale-mark epoch on commit: a rebuild that
+            // began before the mark was written/committed may have read a
+            // snapshot without this cell and must not clear its stale mark.
+            entry.secondary.patch_mark_epoch = entry.secondary.patch_mark_epoch.wrapping_add(1);
         }
         drop(tables);
         // Over the configured journal budget, ask the memory governor for a
@@ -340,31 +539,6 @@ impl Engine {
                 .unsealed_reclaim_requested
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
-    }
-
-    /// Removes the cells with `ts <= bound` from `rows`, after their block was
-    /// rewritten with the patched values.
-    pub(crate) fn fold_patches(&self, table: &str, rows: &[u64], bound: u64) -> usize {
-        if rows.is_empty() {
-            return 0;
-        }
-        let handle = self.patch_handle(table);
-        let folded = handle.write().unwrap().fold_rows(rows, bound);
-        folded
-    }
-
-    /// Runs `f` with the table's patch overlay at `read_ts`, or `None` when the
-    /// journal is empty (a table without patches pays no per-cell lookup).
-    pub(crate) fn with_patch_view<R>(
-        &self,
-        table: &str,
-        read_ts: u64,
-        f: impl FnOnce(Option<PatchRead<'_>>) -> R,
-    ) -> R {
-        let handle = self.patch_handle(table);
-        let guard = handle.read().unwrap();
-        let view = (!guard.is_empty()).then(|| PatchRead::new(&guard, read_ts));
-        f(view)
     }
 
     /// Number of recorded patch cells of `table` (tests and diagnostics).
@@ -390,17 +564,26 @@ impl Engine {
         if self.oldest_active_read_ts().is_some() || self.txn.oldest_alive_ts() != 0 {
             return;
         }
-        let tables = self.tables.lock().unwrap();
-        for entry in tables.values() {
-            if entry.segments.is_empty() {
-                continue;
+        let mut emptied = Vec::new();
+        {
+            let tables = self.tables.lock().unwrap();
+            for (key, entry) in tables.iter() {
+                if entry.segments.is_empty() {
+                    continue;
+                }
+                let live: std::collections::HashSet<u32> = entry.segments.keys().copied().collect();
+                let mut journal = entry.patches.write().unwrap();
+                if journal.is_empty() {
+                    continue;
+                }
+                let removed = journal.prune_rows(|row| live.contains(&((row >> 32) as u32)));
+                if removed > 0 && journal.is_empty() {
+                    emptied.push(key.clone());
+                }
             }
-            let live: std::collections::HashSet<u32> = entry.segments.keys().copied().collect();
-            let mut journal = entry.patches.write().unwrap();
-            if journal.is_empty() {
-                continue;
-            }
-            journal.prune_rows(|row| live.contains(&((row >> 32) as u32)));
+        }
+        for key in emptied {
+            let _ = self.write_table_patch_floor(&key, None);
         }
     }
 }

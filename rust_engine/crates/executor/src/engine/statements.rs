@@ -883,6 +883,7 @@ impl Engine {
                 index_epoch: std::sync::atomic::AtomicU64::new(0),
                 mirrored_ts: std::sync::atomic::AtomicU64::new(0),
                 active_reads: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+                patch_replay_floors: Mutex::new(HashMap::new()),
                 result_cache: Mutex::new(HashMap::new()),
                 plan_cache: Arc::new(planner::result_cache::SharedCache::new()),
                 current_db: Mutex::new("default_db".to_string()),
@@ -14344,7 +14345,14 @@ impl Engine {
         // had already answered from (`Engine::mirrored_ts`).
         if let Ok(applied) = self.txn.applied_ts().await {
             let mirrored = self.mirrored_ts.load(std::sync::atomic::Ordering::Relaxed);
-            let _ = self.txn.drop_sealed_wal_up_to(applied.min(mirrored)).await;
+            // A persisted/in-memory patch replay floor also caps the prune:
+            // sealed segments may hold a Patch frame not yet folded into the
+            // block files, and deleting it would lose the update on restart.
+            let patch_floor = self.min_table_patch_floor().unwrap_or(u64::MAX);
+            let _ = self
+                .txn
+                .drop_sealed_wal_up_to(applied.min(mirrored).min(patch_floor))
+                .await;
         }
         // The newest `Checkpoint { max_commit_ts }` in the WAL: how far a reopen
         // can trust the store, and therefore the only bound under which a

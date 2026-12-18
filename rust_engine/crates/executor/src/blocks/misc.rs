@@ -120,9 +120,11 @@ pub(crate) struct BlockCursor<'a> {
     /// block the snapshot is missing.
     pub(crate) index: Option<Arc<std::sync::Mutex<storage::block_index::BlockIndex>>>,
     pub(crate) root: PathBuf,
-    /// The block last decoded, with the `version` that says which of its slots
-    /// are live.
-    pub(crate) block: Option<(BlockId, Arc<MappedBlock>)>,
+    /// The block last decoded, with the rewrite generation and the `version`
+    /// that says which of its slots are live. A later generation means the
+    /// files were rewritten (for example by a checkpoint folding patches), so
+    /// the cached mapping must be resolved again.
+    pub(crate) block: Option<(BlockId, u64, Arc<MappedBlock>)>,
     /// Rows deleted since the last checkpoint, shared with the engine's
     /// journal bitmap rather than copied: `row` asks once per row, and the
     /// per-cursor copy of a `HashSet` was `O(deleted rows)` on every query.
@@ -227,6 +229,22 @@ impl<'a> BlockCursor<'a> {
     /// [`Self::refresh_visible`]): a writer that mirrored the rows between this
     /// cursor's snapshot and this call leaves them in a block the snapshot does
     /// not name, and the buffered copy is already retired.
+    /// Returns the cached block for `id`, re-resolving it when the block's
+    /// rewrite generation moved (a patch fold or any other rewrite replaced
+    /// the files under the cached mapping).
+    fn ensure_block(&mut self, id: BlockId) -> Option<Arc<MappedBlock>> {
+        let generation = self.engine.block_generation(id);
+        if let Some((cached, seen, block)) = &self.block {
+            if *cached == id && *seen == generation {
+                return Some(Arc::clone(block));
+            }
+        }
+        let block = self.engine.block_map(&self.table, &self.root, id).ok()?;
+        let generation = self.engine.block_generation(id);
+        self.block = Some((id, generation, Arc::clone(&block)));
+        Some(block)
+    }
+
     pub(crate) fn rows(&mut self, ids: &[u64]) -> Result<Vec<(usize, Vec<Value>)>> {
         self.rows_wanted_cols(ids, None)
     }
@@ -307,19 +325,16 @@ impl<'a> BlockCursor<'a> {
                 segment_id: segment,
                 block_id: block_no,
             };
-            if self
-                .block
-                .as_ref()
-                .map(|(cached, _)| *cached != id)
-                .unwrap_or(true)
-            {
-                let Ok(block) = self.engine.block_map(&self.table, &self.root, id) else {
-                    *complete = false;
-                    continue;
-                };
-                self.block = Some((id, block));
-            }
-            let (_, block) = self.block.as_ref().unwrap();
+            // Match the checkpoint's fold lock order: take the patch read
+            // guard before resolving the block mapping, so a fold cannot
+            // replace the mapping and remove the overlaid cells between them.
+            let read_ts = crate::read_ts();
+            let patch_handle = self.engine.patch_handle(&self.table);
+            let patch_guard = patch_handle.read().unwrap();
+            let Some(block) = self.ensure_block(id) else {
+                *complete = false;
+                continue;
+            };
             let version = block.version();
             // A slot the version marks deleted has no row to return.
             wanted.retain(|seq| {
@@ -329,23 +344,19 @@ impl<'a> BlockCursor<'a> {
             if wanted.is_empty() {
                 continue;
             }
-            let Some(rows) = self
-                .engine
-                .with_patch_view(&self.table, crate::read_ts(), |patch| {
-                    Engine::decode_rows_of_values(
-                        &self.meta.ids,
-                        &self.meta.types,
-                        &self.types,
-                        id,
-                        version,
-                        block.as_ref(),
-                        wanted_cols,
-                        None,
-                        Some(&wanted),
-                        patch,
-                    )
-                })
-            else {
+            let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
+            let Some(rows) = Engine::decode_rows_of_values(
+                &self.meta.ids,
+                &self.meta.types,
+                &self.types,
+                id,
+                version,
+                block.as_ref(),
+                wanted_cols,
+                None,
+                Some(&wanted),
+                patch,
+            ) else {
                 crate::engine::pg_compat::materialization::check_active()?;
                 *complete = false;
                 continue;
@@ -422,23 +433,21 @@ impl<'a> BlockCursor<'a> {
             }
             None => Vec::new(),
         };
-        let column = crate::blocks::engine::EmbeddingColumn {
-            declared: &self.meta.types,
-            storage: &self.types,
-            col,
-            dim,
-            element_type,
-        };
         let has_dead = !self.dead.is_empty();
         for id in blocks {
             if !self.visible.contains(&(id.segment_id, id.block_id)) {
                 continue;
             }
-            let Ok(block) = self.engine.block_map(&self.table, &self.root, id) else {
+            let Some(block) = self.ensure_block(id) else {
                 break;
             };
-            self.block = Some((id, block));
-            let (_, block) = self.block.as_ref().unwrap();
+            let column = crate::blocks::engine::EmbeddingColumn {
+                declared: &self.meta.types,
+                storage: &self.types,
+                col,
+                dim,
+                element_type,
+            };
             let version = block.version();
             let base =
                 ((id.segment_id as usize) << 32) | (id.block_id as usize * DEFAULT_BLOCK_CAPACITY);
@@ -851,19 +860,10 @@ impl<'a> BlockCursor<'a> {
                 segment_id: segment,
                 block_id: block_no,
             };
-            if self
-                .block
-                .as_ref()
-                .map(|(cached, _)| *cached != id)
-                .unwrap_or(true)
-            {
-                let Ok(block) = self.engine.block_map(&self.table, &self.root, id) else {
-                    *complete = false;
-                    continue;
-                };
-                self.block = Some((id, block));
-            }
-            let (_, block) = self.block.as_ref().unwrap();
+            let Some(block) = self.ensure_block(id) else {
+                *complete = false;
+                continue;
+            };
             let version = block.version();
             wanted.retain(|seq| {
                 let slot = (*seq & 0xffff_ffff) % DEFAULT_BLOCK_CAPACITY;
@@ -941,18 +941,12 @@ impl<'a> BlockCursor<'a> {
             segment_id: segment,
             block_id: block,
         };
-        if self
-            .block
-            .as_ref()
-            .map(|(cached, _)| *cached != id)
-            .unwrap_or(true)
-        {
-            let Ok(block) = self.engine.block_map(&self.table, &self.root, id) else {
-                return Ok(None);
-            };
-            self.block = Some((id, block));
-        }
-        let (_, block) = self.block.as_ref().unwrap();
+        let read_ts = crate::read_ts();
+        let patch_handle = self.engine.patch_handle(&self.table);
+        let patch_guard = patch_handle.read().unwrap();
+        let Some(block) = self.ensure_block(id) else {
+            return Ok(None);
+        };
         let version = block.version();
         if version.deleted.stamp(slot) != 0 {
             return Ok(None);
@@ -961,23 +955,19 @@ impl<'a> BlockCursor<'a> {
         // used to do materialised 8192 rows (text column included) to return a
         // handful of search hits, which was the query path's largest cost.
         let wanted: std::collections::HashSet<usize> = [seq].into_iter().collect();
-        let Some(rows) = self
-            .engine
-            .with_patch_view(&self.table, crate::read_ts(), |patch| {
-                Engine::decode_rows_of_values(
-                    &self.meta.ids,
-                    &self.meta.types,
-                    &self.types,
-                    id,
-                    version,
-                    block.as_ref(),
-                    None,
-                    None,
-                    Some(&wanted),
-                    patch,
-                )
-            })
-        else {
+        let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
+        let Some(rows) = Engine::decode_rows_of_values(
+            &self.meta.ids,
+            &self.meta.types,
+            &self.types,
+            id,
+            version,
+            block.as_ref(),
+            None,
+            None,
+            Some(&wanted),
+            patch,
+        ) else {
             return Ok(None);
         };
         let Some((_, cell_values)) = rows.first() else {

@@ -1832,7 +1832,10 @@ impl Engine {
         // A secondary index on a changed column cannot see a key removal in
         // place: keep its published postings out of lookups until a full
         // rebuild replaces it, both now and across a restart (the mark is
-        // written next to the index's chunks before the WAL frame).
+        // written next to the index's chunks before the WAL frame). Hold the
+        // pending token until the commit publishes, so a rebuild racing this
+        // update cannot clear the mark before our rows are visible.
+        let _pending_stale = self.begin_pending_stale_mark(&table);
         self.mark_secondary_indexes_stale_for_columns(&table, &changed_names)?;
         let import = self.import_gate(&table);
         let _append = import.read().await;

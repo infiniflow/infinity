@@ -900,6 +900,73 @@ async fn concurrent_patched_increments_do_not_lose_updates() {
 }
 
 #[tokio::test]
+async fn a_rebuild_cannot_clear_a_mark_from_an_uncommitted_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, flag BOOL);")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX tf ON t (flag);").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,true),(2,false);")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    let index_id = e.storage.catalog.indexes_of_table("t").unwrap()[0].id;
+    // Mark stale (as a pending UPDATE does before its WAL frame) while the
+    // update is still uncommitted.
+    let pending = e.begin_pending_stale_mark("t");
+    e.mark_secondary_indexes_stale_for_columns("t", &["flag".to_string()])
+        .unwrap();
+    let epoch = e.patch_mark_epoch("t");
+    // A rebuild that sampled this epoch still must not clear the mark while
+    // the patch is in flight.
+    e.clear_secondary_index_stale_if_epoch("t", index_id, epoch);
+    assert!(e
+        .index_lookup("t", "flag", &Literal::Str("false".into()))
+        .is_none());
+    // If the transaction aborts, the pending token settling advances the
+    // epoch; a rebuild starting afterwards (with the new epoch) can clear it.
+    drop(pending);
+    let epoch_after = e.patch_mark_epoch("t");
+    assert_ne!(epoch, epoch_after);
+    e.clear_secondary_index_stale_if_epoch("t", index_id, epoch_after);
+    assert!(e
+        .index_lookup("t", "flag", &Literal::Str("false".into()))
+        .is_some());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_concurrent_patched_increments_apply_both() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    e.install_engine_handle();
+    e.execute("CREATE TABLE t (id INT, x INT);").await.unwrap();
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,0);").await.unwrap();
+    e.flush().await.unwrap();
+    let (_, before) = row_ids_by_id(&e, "t").await;
+
+    let a = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move { e.execute("UPDATE t SET x = x + 1 WHERE id = 1;").await })
+    };
+    let b = {
+        let e = Arc::clone(&e);
+        tokio::spawn(async move { e.execute("UPDATE t SET x = x + 1 WHERE id = 1;").await })
+    };
+    a.await.unwrap().unwrap();
+    b.await.unwrap().unwrap();
+    assert_eq!(flat(rows(&e, "SELECT id, x FROM t;").await), vec!["1|2"]);
+    assert_eq!(row_ids_by_id(&e, "t").await.1, before);
+}
+
+#[tokio::test]
 async fn a_patch_journal_over_budget_is_folded_by_a_reclaim_pass() {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::open_async(dir.path(), Default::default())
@@ -1200,8 +1267,13 @@ async fn a_low_cardinality_patch_rewrites_a_missing_durable_marker() {
         .await
         .unwrap();
     let index_id = e.storage.catalog.indexes_of_table("t").unwrap()[0].id;
-    let marker = e.stale_marker_path("t", index_id).unwrap();
+    let marker = e.stale_marker_path("t", index_id).unwrap().unwrap();
     assert!(marker.is_file());
+    assert_eq!(
+        std::fs::read(&marker).unwrap(),
+        b"1",
+        "marker content must be non-empty so a persistence-backed store retains it"
+    );
     assert!(e
         .index_lookup("t", "flag", &Literal::Str("false".into()))
         .is_none());
@@ -1299,4 +1371,202 @@ async fn a_clean_index_is_not_disabled_by_a_stale_low_cardinality_sibling() {
         ),
         vec!["1", "3"]
     );
+}
+
+#[tokio::test]
+async fn a_float_patch_keeps_binary32_value_through_journal_and_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, f FLOAT);")
+        .await
+        .unwrap();
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,0),(2,0);")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+
+    e.execute("UPDATE t SET f = 0.1 WHERE id = 1;")
+        .await
+        .unwrap();
+    e.execute("UPDATE t SET f = 1.5 WHERE id = 2;")
+        .await
+        .unwrap();
+    assert_eq!(e.patch_cell_count("t"), 2);
+    let rounded = (0.1_f64 as f32) as f64;
+    assert_ne!(rounded, 0.1_f64);
+    let check = |values: Vec<Vec<Value>>| {
+        for row in values {
+            let id = match row[0] {
+                Value::Int(i) => i,
+                ref other => panic!("id {other:?}"),
+            };
+            let expected = if id == 1 { rounded } else { 1.5 };
+            assert_eq!(row[1], Value::Float(expected), "id {id}");
+        }
+    };
+    check(e.fetch_rows("t").await.unwrap());
+
+    // WAL replay restores the journal cell with the same binary32 value.
+    drop(e);
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    check(e.fetch_rows("t").await.unwrap());
+    e.flush().await.unwrap();
+    check(e.fetch_rows("t").await.unwrap());
+}
+
+#[tokio::test]
+async fn bounded_varchar_decode_applies_patch_and_null_overlay() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, s VARCHAR);")
+        .await
+        .unwrap();
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,'old'),(2,'keep');")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+
+    e.execute("UPDATE t SET s = NULL WHERE id = 1;")
+        .await
+        .unwrap();
+    e.execute("UPDATE t SET s = 'new' WHERE id = 2;")
+        .await
+        .unwrap();
+    let batch = e
+        .select_columns("SELECT id, s FROM t ORDER BY id;")
+        .unwrap()
+        .expect("bounded columnar select");
+    assert_eq!(batch.row_count, 2);
+    assert!(matches!(batch.data[1].value_at(0), Value::Null));
+    assert_eq!(batch.data[1].value_at(1).to_slt_string(), "new");
+}
+
+#[tokio::test]
+async fn a_pinned_reader_checkpoint_keeps_the_patch_floor_until_recovery() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, a INT);").await.unwrap();
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,10),(2,20);")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    let pin = e.current_ts();
+    let active = e.begin_read(pin);
+    let _pinned = ReadTsGuard::enter(pin);
+    e.execute("UPDATE t SET a = 99 WHERE id = 1;")
+        .await
+        .unwrap();
+    assert_eq!(e.patch_cell_count("t"), 1);
+    // A later append pushes the block file's create floor above the patch ts;
+    // the checkpoint below cannot fold the patch because `pin` is older.
+    e.execute("INSERT INTO t VALUES (3,30);").await.unwrap();
+    e.flush().await.unwrap();
+    assert_eq!(e.patch_cell_count("t"), 1);
+    let floor = e
+        .min_table_patch_floor()
+        .expect("the unfolded patch records a replay floor");
+    assert!(e.mirrored_ts.load(std::sync::atomic::Ordering::Relaxed) <= floor);
+    drop(_pinned);
+    drop(active);
+
+    // WAL cleanup must not drop the patch frame while the floor protects it.
+    e.cleanup().await.unwrap();
+    drop(e);
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        flat(rows(&e, "SELECT id, a FROM t ORDER BY id;").await),
+        vec!["1|99", "2|20", "3|30"]
+    );
+    assert_eq!(e.patch_cell_count("t"), 1);
+    // With the pinned reader gone the next checkpoint folds and clears the
+    // replay floor.
+    e.flush().await.unwrap();
+    assert_eq!(e.patch_cell_count("t"), 0);
+    assert!(e.min_table_patch_floor().is_none());
+    drop(e);
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        flat(rows(&e, "SELECT id, a FROM t ORDER BY id;").await),
+        vec!["1|99", "2|20", "3|30"]
+    );
+    assert_eq!(e.patch_cell_count("t"), 0);
+}
+
+#[tokio::test]
+async fn a_replayed_patch_finds_its_renamed_table_and_not_a_reused_name() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE t (id INT, a INT);").await.unwrap();
+        e.execute("SET CONFIG patch_update on").await.unwrap();
+        e.execute("INSERT INTO t VALUES (1,10),(2,20);")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        e.execute("UPDATE t SET a = 77 WHERE id = 1;")
+            .await
+            .unwrap();
+        assert_eq!(e.patch_cell_count("t"), 1);
+        e.execute("ALTER TABLE t RENAME TO t2;").await.unwrap();
+        // Reuse the old name for a different table id.
+        e.execute("CREATE TABLE t (id INT, a INT);").await.unwrap();
+        e.execute("INSERT INTO t VALUES (1,5);").await.unwrap();
+    }
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        flat(rows(&e, "SELECT id, a FROM t2 ORDER BY id;").await),
+        vec!["1|77", "2|20"]
+    );
+    assert_eq!(
+        flat(rows(&e, "SELECT id, a FROM t ORDER BY id;").await),
+        vec!["1|5"]
+    );
+}
+
+#[tokio::test]
+async fn a_rebuild_cannot_clear_a_mark_from_an_older_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, flag BOOL);")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX tf ON t (flag);").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,true),(2,false);")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    let index_id = e.storage.catalog.indexes_of_table("t").unwrap()[0].id;
+    let epoch_before = e.patch_mark_epoch("t");
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("UPDATE t SET flag = false WHERE id = 1;")
+        .await
+        .unwrap();
+    let epoch_after = e.patch_mark_epoch("t");
+    assert_ne!(epoch_before, epoch_after);
+    // A rebuild that sampled the old epoch must leave the stale mark alone.
+    e.clear_secondary_index_stale_if_epoch("t", index_id, epoch_before);
+    assert!(e
+        .index_lookup("t", "flag", &Literal::Str("false".into()))
+        .is_none());
 }

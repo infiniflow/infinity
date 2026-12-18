@@ -87,7 +87,7 @@ Latest local complete-enumeration results (all on TLC
 Every config finished with `0 states left on queue`.
 
 `ColumnPatch.cfg` (S7) finished locally with `0 states left on queue`
-(242 distinct states, depth 13) and is also run by the CI `tla` job.
+(8818 distinct states, depth 19) and is also run by the CI `tla` job.
 
 ## Witness and regression configs
 

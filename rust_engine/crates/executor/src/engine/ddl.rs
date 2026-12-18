@@ -64,6 +64,7 @@ impl Engine {
 
     /// Called under the table DDL lock after the catalog drop has applied.
     pub(crate) fn forget_dropped_table(&self, name: &str, table_id: u64) {
+        self.forget_table_patch_floor(name);
         let key = self.table_key(name);
         // Take this table's charge out of the engine-wide total instead of
         // walking every table: a run of `DROP TABLE`s is otherwise quadratic.

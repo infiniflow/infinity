@@ -5757,6 +5757,14 @@ pub(crate) struct SecondaryIndexes {
     /// full rebuild clears the mark. Persisted next to the index's chunks
     /// (`idx_{id}/stale_postings`) so a restart does not trust the old chunks.
     pub(crate) stale: std::collections::HashSet<u64>,
+    /// Bumped whenever a stale mark is written or a patch commit lands. A
+    /// rebuild that started at an older epoch must not clear a mark that a
+    /// concurrent (or still-uncommitted) patch added after its read began.
+    pub(crate) patch_mark_epoch: u64,
+    /// In-flight patch updates that have marked this table's indexes stale but
+    /// have not finished publishing their commit yet. A rebuild must not clear
+    /// the mark while any of them is still in flight.
+    pub(crate) pending_patch_marks: usize,
     /// Functional indexes of this table, keyed by the expression the catalog
     /// stores as the index's column (`lower(name)`).
     pub(crate) functional: HashMap<String, FunctionalIndex>,
@@ -7058,6 +7066,15 @@ impl ActiveReadGuard {
         }
         Self { reads, ts }
     }
+
+    /// Wraps a read timestamp whose entry was already inserted while the
+    /// caller held the registry lock (see `Engine::begin_read_snapshot`).
+    pub(crate) fn from_registered(
+        reads: Arc<Mutex<std::collections::BTreeMap<u64, usize>>>,
+        ts: u64,
+    ) -> Self {
+        Self { reads, ts }
+    }
 }
 
 impl Drop for ActiveReadGuard {
@@ -7593,6 +7610,9 @@ pub struct EngineInner {
     /// oldest one: a reader below a committed patch's `ts` must still see the
     /// block's old cell, so that patch may not be folded into the file yet.
     pub(crate) active_reads: Arc<Mutex<std::collections::BTreeMap<u64, usize>>>,
+    /// Per-table replay-floor cap persisted when a checkpoint left patch
+    /// cells unfolded: WAL patch frames above this floor must stay replayable.
+    pub(crate) patch_replay_floors: Mutex<HashMap<String, u64>>,
     /// Engine-wide runtime state (the reference's `InfinityContext`).
     pub(crate) context: Context,
     /// cached `SELECT` results keyed by the statement text. A `std::sync::Mutex`

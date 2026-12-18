@@ -890,8 +890,8 @@ impl Engine {
             .query_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _query = self.begin_query(statement, text);
-        let _read = ReadTsGuard::enter(self.txn.current_ts() + 1);
-        let _active_read = self.begin_read(self.txn.current_ts() + 1);
+        let (read_ts, _active_read) = self.begin_read_snapshot();
+        let _read = ReadTsGuard::enter(read_ts);
         // A predicate the secondary index can answer already names its rows:
         // decoding the whole table first made every indexed lookup cost the
         // same as a full scan. An equality probes the key, a conjunction of
@@ -1341,11 +1341,10 @@ impl Engine {
         // A task-local scope, not a guard: the statement is resumed on whichever
         // runtime worker is free, so a thread-local set here would not be the
         // value the rest of the statement reads.
-        let read_ts = self.txn.current_ts() + 1;
-        // Publish this statement's read timestamp for the checkpoint's patch
-        // fold: a patch committed after it must stay an overlay until the
-        // statement is done.
-        let _active_read = self.begin_read(read_ts);
+        // Sample and publish this statement's read timestamp atomically with
+        // the checkpoint's fold cutoff selection: a patch committed after it
+        // must stay an overlay until the statement is done.
+        let (read_ts, _active_read) = self.begin_read_snapshot();
         // Boxed: `execute_stmt_inner` is the huge match, and inlining it here
         // leaves its whole state machine in the frame of every caller up the
         // chain - `execute` already boxes the two choke points above, and a
@@ -3208,10 +3207,19 @@ impl Engine {
         // pre-update row (lost update).
         let (locator, t) = match located {
             Some((locator, txn)) => (Some(locator), txn),
-            None => (None, pg_reader.unwrap_or_else(|| self.txn.begin())),
+            None => (
+                None,
+                pg_reader.unwrap_or_else(|| self.txn.begin_visible_snapshot()),
+            ),
         };
         let where_pred = match where_pred {
-            Some(p) => Some(self.resolve_subquery_pred(p, &HashMap::new(), &[]).await?),
+            Some(p) => Some(
+                crate::engine::state::with_read_ts(
+                    t.begin_ts,
+                    self.resolve_subquery_pred(p, &HashMap::new(), &[]),
+                )
+                .await?,
+            ),
             None => None,
         };
         let schema = self.table_schema(table)?;
@@ -3277,13 +3285,13 @@ impl Engine {
             None => None,
         };
         let mut to_del = Vec::new();
-        let rows = match &locator {
-            Some(locator) => {
-                self.rows_for_pg_locator(table, *locator, t.begin_ts)
-                    .await?
+        let rows = crate::engine::state::with_read_ts(t.begin_ts, async {
+            match &locator {
+                Some(locator) => self.rows_for_pg_locator(table, *locator, t.begin_ts).await,
+                None => self.rows_for_predicate(table, where_pred.as_ref()).await,
             }
-            None => self.rows_for_predicate(table, where_pred.as_ref()).await?,
-        };
+        })
+        .await?;
         if has_update_binding() {
             validate_update_layout(&self.table_schema(table)?, &self.column_types(table)?)?;
         }

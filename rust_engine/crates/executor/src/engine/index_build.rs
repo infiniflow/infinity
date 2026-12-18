@@ -454,7 +454,8 @@ impl Engine {
             // A patch committed earlier changed a column this index reads and
             // may have left its chunks/tail inexact: keep skipping the index
             // until a full rebuild clears the mark.
-            if dir.join("stale_postings").is_file() {
+            let marker = dir.join("stale_postings");
+            if marker.is_file() || storage::chunk_store::chunk_store().read(&marker).is_ok() {
                 entry.secondary.stale.insert(im.id);
             }
         }
@@ -1370,6 +1371,7 @@ impl Engine {
         index_id: u64,
         only_segment: Option<u32>,
     ) -> Result<()> {
+        let build_epoch = self.patch_mark_epoch(table);
         let (mut build, spans) = self.start_secondary_build(table, column, index_id)?;
         for (segment, slots) in spans {
             if only_segment.is_none_or(|id| id == segment) {
@@ -1386,9 +1388,10 @@ impl Engine {
             self.install_secondary_build(build);
         }
         // A build over every segment replaces the index from the rows (which
-        // already carry the patched values), so its postings are exact again.
+        // already carry the patched values), so its postings are exact again
+        // unless a patch marked/committed while this build was reading.
         if only_segment.is_none() {
-            self.clear_secondary_index_stale(table, index_id);
+            self.clear_secondary_index_stale_if_epoch(table, index_id, build_epoch);
         }
         Ok(())
     }
@@ -1404,6 +1407,7 @@ impl Engine {
         let scheduler = crate::scheduler::scheduler();
         let engine = self.clone_owned();
         let clear_table = table.clone();
+        let build_epoch = self.patch_mark_epoch(&table);
         let (mut build, spans) = scheduler
             .spawn_blocking(move || engine.start_secondary_build(&table, &column, index_id))
             .await?;
@@ -1417,7 +1421,7 @@ impl Engine {
                 .await?;
         }
         self.install_secondary_build(build);
-        self.clear_secondary_index_stale(&clear_table, index_id);
+        self.clear_secondary_index_stale_if_epoch(&clear_table, index_id, build_epoch);
         Ok(())
     }
 
@@ -4827,14 +4831,16 @@ impl Engine {
         &self,
         table: &str,
         index_id: u64,
-    ) -> Option<std::path::PathBuf> {
+    ) -> Result<Option<std::path::PathBuf>> {
         let qualified = self.qualified_table(table);
-        let meta = self.storage.catalog.get_table_by_name(&qualified).ok()??;
+        let Some(meta) = self.storage.catalog.get_table_by_name(&qualified)? else {
+            return Ok(None);
+        };
         let db_id = self.database_id_of(&qualified);
-        Some(self.blocks_root().join(format!(
+        Ok(Some(self.blocks_root().join(format!(
             "db_{db_id}/tbl_{}/idx_{index_id}/stale_postings",
             meta.id
-        )))
+        ))))
     }
 
     /// Marks every secondary index reading one of `columns` stale, durably:
@@ -4850,11 +4856,7 @@ impl Engine {
             return Ok(());
         }
         let qualified = self.qualified_table(table);
-        let indexes = self
-            .storage
-            .catalog
-            .indexes_of_table(&qualified)
-            .unwrap_or_default();
+        let indexes = self.storage.catalog.indexes_of_table(&qualified)?;
         if indexes.is_empty() {
             return Ok(());
         }
@@ -4870,45 +4872,70 @@ impl Engine {
         if targets.is_empty() {
             return Ok(());
         }
-        // Write every missing marker before touching the in-memory flag. A
-        // previous attempt can have set the flag and failed before its file
-        // write; a retry must write the file again rather than skipping an
-        // already-marked index (otherwise a crash after the retry's commit
-        // would reopen without the stale mark).
-        for &id in &targets {
-            let Some(path) = self.stale_marker_path(&qualified, id) else {
-                continue;
-            };
-            if path.is_file() {
-                continue;
-            }
-            if let Some(parent) = path.parent() {
-                storage::format::create_dir_all_synced(parent)
-                    .map_err(|e| Error::Storage(format!("stale marker dir: {e}")))?;
-            }
-            storage::definition::format::write_synced(&path, b"")
-                .map_err(|e| Error::Storage(format!("stale marker {}: {e}", path.display())))?;
-        }
+        let marker_paths: Vec<(u64, Option<std::path::PathBuf>)> = targets
+            .iter()
+            .map(|id| Ok((*id, self.stale_marker_path(&qualified, *id)?)))
+            .collect::<Result<Vec<_>>>()?;
+        // Hold the table registry lock across the marker publication and the
+        // in-memory flag so a concurrent rebuild's epoch check/clear cannot
+        // interleave with the marker file write or remove.
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
-        for id in targets {
+        for (id, path) in marker_paths {
+            let Some(path) = path else {
+                continue;
+            };
+            // Non-empty content: a persistence-backed store drops empty files
+            // (KeyEmpty), so an empty marker would vanish on a cold-cache
+            // restore. The loader only tests existence; any bytes work.
+            if !path.is_file() {
+                if let Some(parent) = path.parent() {
+                    storage::format::create_dir_all_synced(parent)
+                        .map_err(|e| Error::Storage(format!("stale marker dir: {e}")))?;
+                }
+                storage::definition::format::write_synced(&path, b"1")
+                    .map_err(|e| Error::Storage(format!("stale marker {}: {e}", path.display())))?;
+            }
             entry.secondary.stale.insert(id);
         }
+        entry.secondary.patch_mark_epoch = entry.secondary.patch_mark_epoch.wrapping_add(1);
         Ok(())
     }
 
+    /// The table's stale-mark/commit epoch, captured by a rebuild before it
+    /// starts reading rows.
+    pub(crate) fn patch_mark_epoch(&self, table: &str) -> u64 {
+        let tkey = self.table_key(table);
+        let tables = self.tables.lock().unwrap();
+        tables
+            .get(&tkey)
+            .map(|entry| entry.secondary.patch_mark_epoch)
+            .unwrap_or(0)
+    }
+
     /// Drops `index_id`'s stale mark after a full rebuild from the rows (and
-    /// removes its persisted marker).
-    pub(crate) fn clear_secondary_index_stale(&self, table: &str, index_id: u64) {
+    /// removes its persisted marker), only if no stale mark or patch commit
+    /// changed the table's epoch since `expected_epoch` was sampled.
+    pub(crate) fn clear_secondary_index_stale_if_epoch(
+        &self,
+        table: &str,
+        index_id: u64,
+        expected_epoch: u64,
+    ) {
         let qualified = self.qualified_table(table);
         let tkey = self.table_key(&qualified);
+        let path = self.stale_marker_path(&qualified, index_id).ok().flatten();
+        let mut tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get_mut(&tkey) else {
+            return;
+        };
+        if entry.secondary.pending_patch_marks != 0
+            || entry.secondary.patch_mark_epoch != expected_epoch
         {
-            let mut tables = self.tables.lock().unwrap();
-            if let Some(entry) = tables.get_mut(&tkey) {
-                entry.secondary.stale.remove(&index_id);
-            }
+            return;
         }
-        if let Some(path) = self.stale_marker_path(&qualified, index_id) {
+        entry.secondary.stale.remove(&index_id);
+        if let Some(path) = path {
             let _ = storage::chunk_store::chunk_store().remove(&path);
         }
     }

@@ -466,40 +466,46 @@ impl Engine {
                 id.block_id,
             ))
             .join(storage::definition::format::VERSION_FILE);
-        let held = match self.block_map(table, &root, id) {
-            Ok(block) => {
-                // Rewriting a block materialises the in-place updates it holds
-                // up to `fold_ts`: the cell is written into the file so the
-                // journal entry can be dropped. Cells newer than the watermark
-                // stay in the journal and are overlaid by readers.
-                let patch_handle = self.patch_handle(table);
-                let patch_guard = patch_handle.read().unwrap();
-                let fold_patch =
-                    (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, fold_ts));
-                let decoded = Self::decode_rows_of_values(
-                    &meta.ids,
-                    &meta.types,
-                    types,
-                    id,
-                    block.version(),
-                    block.as_ref(),
-                    None,
-                    None,
-                    None,
-                    fold_patch,
-                );
-                decoded.ok_or_else(|| {
-                    Error::Invalid(format!(
-                        "table '{table}': block {segment_id}.{block_index} could not be decoded"
-                    ))
-                })?
+        let held = {
+            // Take the patch read lock before opening the block: folding takes
+            // the write lock around both the mapping invalidation and removing
+            // the folded cells, so this ordering gives the decode a coherent
+            // (block mapping, overlay) pair.
+            let patch_handle = self.patch_handle(table);
+            let patch_guard = patch_handle.read().unwrap();
+            let fold_patch =
+                (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, fold_ts));
+            match self.block_map(table, &root, id) {
+                Ok(block) => {
+                    // Rewriting a block materialises the in-place updates it
+                    // holds up to `fold_ts`: the cell is written into the file
+                    // so the journal entry can be dropped. Cells newer than the
+                    // watermark stay in the journal and are overlaid by readers.
+                    let decoded = Self::decode_rows_of_values(
+                        &meta.ids,
+                        &meta.types,
+                        types,
+                        id,
+                        block.version(),
+                        block.as_ref(),
+                        None,
+                        None,
+                        None,
+                        fold_patch,
+                    );
+                    decoded.ok_or_else(|| {
+                        Error::Invalid(format!(
+                            "table '{table}': block {segment_id}.{block_index} could not be decoded"
+                        ))
+                    })?
+                }
+                Err(error) if version_file.exists() => {
+                    return Err(Error::Storage(format!(
+                        "table '{table}': block {segment_id}.{block_index} exists but cannot be opened: {error}"
+                    )));
+                }
+                Err(_) => Vec::new(),
             }
-            Err(error) if version_file.exists() => {
-                return Err(Error::Storage(format!(
-                    "table '{table}': block {segment_id}.{block_index} exists but cannot be opened: {error}"
-                )));
-            }
-            Err(_) => Vec::new(),
         };
         let mut out: Vec<(usize, RowCells<'a>)> = Vec::with_capacity(held.len().max(journal.len()));
         // The block wins for the ids it already holds (a re-mirror must not copy
@@ -892,11 +898,11 @@ impl Engine {
         id: BlockId,
     ) -> Option<crate::fast_rough_filter::Filters> {
         let root = self.blocks_root();
-        let block = self.block_map(table, &root, id).ok()?;
         let read_ts = crate::read_ts();
         let patch_handle = self.patch_handle(table);
         let patch_guard = patch_handle.read().unwrap();
         let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
+        let block = self.block_map(table, &root, id).ok()?;
         let rows = Self::decode_rows_of_values(
             &meta.ids,
             &meta.types,
@@ -1068,6 +1074,20 @@ impl Engine {
             }
             rows
         };
+        // Until this rewrite lands, every journal cell at or below the bound
+        // may still be represented only in the WAL. Persist that replay floor
+        // before touching block files so a crash mid-rewrite re-applies those
+        // patch frames; the final marker below narrows it to the cells that
+        // actually stayed unfolded (and removes it when none did).
+        let pre_patch_floor = {
+            let journal = patch_handle.read().unwrap();
+            journal
+                .min_ts_at_or_below(bound_ts)
+                .map(|ts| ts.saturating_sub(1))
+        };
+        if pre_patch_floor.is_some() {
+            self.write_table_patch_floor(&table, pre_patch_floor)?;
+        }
         // Everything the commits since the last checkpoint appended is in the
         // table's append buffer; this write is the checkpoint, so it takes them
         // all. `caller_rows` carries the rows of a rewrite (a column change,
@@ -1635,26 +1655,6 @@ impl Engine {
                 if repair_live_columns {
                     self.fill_missing_columns(&table, &meta, id, chunk.len())?;
                 }
-                // The files are the newest copy now: publish that to the mapping
-                // cache. Dropping the mapping is not enough - a reader that
-                // opened the directory while this write was in flight would
-                // insert the block it saw, and every later read would keep
-                // serving that mixture of two writes until the process
-                // restarted. The generation bump makes that insert re-open.
-                self.block_written(id);
-                // The cells this block rewrite materialised are now in the
-                // file: drop them from the journal. Only rows of the chunk
-                // (which is exactly what was encoded) are folded.
-                if !fold_candidates.is_empty() {
-                    let folded: Vec<u64> = chunk
-                        .iter()
-                        .map(|(seq, _)| *seq as u64)
-                        .filter(|seq| fold_candidates.contains(seq))
-                        .collect();
-                    if !folded.is_empty() {
-                        self.fold_patches(&table, &folded, fold_ts);
-                    }
-                }
                 // The reference opens an outline file for every variable-length
                 // column (`ColumnMeta::FilePaths` lists `col_{id}_out` for a
                 // kVarBuffer type) and aborts the whole read when it is missing,
@@ -1674,6 +1674,12 @@ impl Engine {
                         }
                     }
                 }
+                // Publish the replacement prefilter before removing the folded
+                // patch cells: until that record is in place a scan on a
+                // patched column still sees the journal and disables pruning.
+                // If the put fails, keep the patches in the journal so the old
+                // record remains protected; the next checkpoint retries both.
+                let mut filter_published = true;
                 if sealed {
                     let mut block_filters =
                         crate::fast_rough_filter::Filters::new(&encode_meta.types);
@@ -1706,8 +1712,38 @@ impl Engine {
                         &block_filters.encode(build_time),
                     ) {
                         common::log_error!("[FRF] put failed: {e}");
+                        filter_published = false;
                     }
                     seg_filters.merge(&block_filters);
+                }
+                // The files are the newest copy now: publish that to the mapping
+                // cache. Dropping the mapping is not enough - a reader that
+                // opened the directory while this write was in flight would
+                // insert the block it saw, and every later read would keep
+                // serving that mixture of two writes until the process
+                // restarted. The generation bump makes that insert re-open.
+                //
+                // When this rewrite actually folds cells, hold the patch write
+                // lock across the invalidation and journal removal: readers
+                // hold the read lock across their mapping + decode, so they
+                // observe either the old mapping with the overlay or the new
+                // mapping without it, never an old mapping with the cells gone.
+                let folded: Vec<u64> = if fold_candidates.is_empty() {
+                    Vec::new()
+                } else {
+                    chunk
+                        .iter()
+                        .map(|(seq, _)| *seq as u64)
+                        .filter(|seq| fold_candidates.contains(seq))
+                        .collect()
+                };
+                if folded.is_empty() || !filter_published {
+                    self.block_written(id);
+                } else {
+                    let patch_handle = self.patch_handle(&table);
+                    let mut journal = patch_handle.write().unwrap();
+                    self.block_written(id);
+                    journal.fold_rows(&folded, fold_ts);
                 }
                 blocks.push(BlockRecord {
                     block_id: block_index as u16,
@@ -1799,6 +1835,17 @@ impl Engine {
         // on disk, and taking `tables` under `MIRROR_WRITE_LOCK` is what
         // inverts against the checkpoint's `tables` → mirror order.
         drop(_serialised);
+        let final_patch_floor = {
+            let journal = patch_handle.read().unwrap();
+            journal
+                .min_ts_at_or_below(bound_ts)
+                .map(|ts| ts.saturating_sub(1))
+        };
+        if final_patch_floor != pre_patch_floor
+            || (final_patch_floor.is_none() && self.has_table_patch_floor(&table))
+        {
+            self.write_table_patch_floor(&table, final_patch_floor)?;
+        }
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey.clone()).or_default();
         entry.block_index = None;
@@ -3846,6 +3893,13 @@ impl Engine {
         // files on demand (`Engine::ensure_journals`), which is why the port
         // needs no second KV. `segment_rows`/`segment_first_ts` only feed that
         // derivation now.
+        //
+        // A patch checkpoint whose fold was capped by a live reader leaves its
+        // cells only in the WAL; the persisted floor caps this table's replay
+        // floor so those Patch frames are not skipped as "already in blocks".
+        if let Some(cap) = self.load_table_patch_floor(&table)? {
+            newest = newest.min(cap);
+        }
         Ok(newest)
     }
 
@@ -4112,13 +4166,36 @@ impl Engine {
             // typed block and the column ids to take from it. The row is not
             // appended or deleted; the cell goes to the patch journal at the
             // frame's commit ts, exactly like the live bottom half does.
-            let table = self.qualified_table(&patch.table);
-            let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table) else {
-                continue;
-            };
-            if patch.table_id != u64::MAX && patch.table_id != meta.id {
+            //
+            // Resolve by stable table identity when the frame carries one: a
+            // table renamed after this frame was written no longer answers to
+            // `patch.table`, and a different table may now own that old name.
+            // Never let the old name redirect the patch to that other table.
+            if patch.table_id == u64::MAX {
                 continue;
             }
+            let old_name = self.qualified_table(&patch.table);
+            let db = old_name
+                .split_once('.')
+                .map(|(db, _)| db.to_string())
+                .unwrap_or_else(|| self.current_db.lock().unwrap().clone());
+            let Some(meta) = self
+                .storage
+                .catalog
+                .tables_of_database(&db)
+                .ok()
+                .and_then(|tables| tables.into_iter().find(|t| t.id == patch.table_id))
+            else {
+                continue;
+            };
+            if meta.id != patch.table_id {
+                continue;
+            }
+            let table = if meta.name.contains('.') {
+                meta.name.clone()
+            } else {
+                format!("{db}.{}", meta.name)
+            };
             let Some(block) = storage::wal::block::to_data_block(&patch.block) else {
                 continue;
             };
@@ -4183,6 +4260,11 @@ impl Engine {
             BlockValue::SmallInt(v) => Value::Int(v as i64),
             BlockValue::Int32(v) => Value::Int(v as i64),
             BlockValue::Int(v) => Value::Int(v),
+            // Keep the binary32 value widened to `f64` instead of rendering it
+            // to text (which would parse "0.1" back as the f64 nearest 0.1,
+            // not the f32 value the block stores).
+            BlockValue::Float(v) => Value::Float(v as f64),
+            BlockValue::Double(v) => Value::Float(v),
             other => {
                 let text = txn::cell_text(&other);
                 if keeps {
@@ -5148,6 +5230,12 @@ impl Engine {
         MappedBlock::open(root, id).map(Arc::new)
     }
 
+    /// The current rewrite generation of `id`. A cached mapping is only valid
+    /// while this matches the generation recorded when it was opened.
+    pub(crate) fn block_generation(&self, id: BlockId) -> u64 {
+        self.context.block_maps.lock().unwrap().generation(&id)
+    }
+
     /// Marks a block as rewritten: its files have just been replaced, so the
     /// mappings describing the old ones must not be served again.
     ///
@@ -5535,19 +5623,21 @@ impl Engine {
         id: BlockId,
         wanted: Option<&[usize]>,
     ) -> Option<Vec<(usize, Vec<String>)>> {
+        let patch_handle = self.patch_handle(table);
+        let patch_guard = patch_handle.read().unwrap();
+        let patch =
+            (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, crate::read_ts()));
         let block = self.block_map(table, root, id).ok()?;
-        self.with_patch_view(table, crate::read_ts(), |patch| {
-            Self::decode_rows_of(
-                &meta.ids,
-                &meta.types,
-                types,
-                id,
-                block.version(),
-                block.as_ref(),
-                wanted,
-                patch,
-            )
-        })
+        Self::decode_rows_of(
+            &meta.ids,
+            &meta.types,
+            types,
+            id,
+            block.version(),
+            block.as_ref(),
+            wanted,
+            patch,
+        )
     }
 
     /// One block's visible rows, as a scan step: map it, decode it, then drop
@@ -5570,22 +5660,23 @@ impl Engine {
         rows_wanted: Option<&std::collections::HashSet<usize>>,
         read_ts: u64,
     ) -> BlockDecode {
+        let patch_handle = self.patch_handle(table);
+        let patch_guard = patch_handle.read().unwrap();
+        let patch = (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
         let Ok(block) = self.block_map(table, root, id) else {
             return BlockDecode::OpenFailed;
         };
-        self.with_patch_view(table, read_ts, |patch| {
-            Self::decode_block_visible_mapped(
-                meta,
-                types,
-                id,
-                &block,
-                wanted,
-                keep,
-                rows_wanted,
-                read_ts,
-                patch,
-            )
-        })
+        Self::decode_block_visible_mapped(
+            meta,
+            types,
+            id,
+            &block,
+            wanted,
+            keep,
+            rows_wanted,
+            read_ts,
+            patch,
+        )
     }
 
     /// [`Self::decode_block_visible`] over a block that is **already mapped**.
@@ -5823,6 +5914,23 @@ impl Engine {
                     cells.push(Value::Null);
                     continue;
                 };
+                let column_id = ids.get(col).copied().unwrap_or(col as u64);
+                // Apply a visible in-place update before the stored-cell
+                // decode, including the bounded VARCHAR fast path below: that
+                // path returns early and would otherwise show the old text (or
+                // miss a patch that replaces non-null text with NULL).
+                if patched_cols.as_ref().is_some_and(|cols| cols[col]) {
+                    if let Some(value) = patch.and_then(|p| p.get(seq as u64, column_id)) {
+                        if bounded {
+                            if let Value::Str(text) = value {
+                                let factor = if *column_type == 22 { 64 } else { 2 };
+                                materialization::reserve(text.len().saturating_mul(factor)).ok()?;
+                            }
+                        }
+                        cells.push(value.clone());
+                        continue;
+                    }
+                }
                 let body_data = column.body_data;
                 let body_null = column.body_null;
                 let outline = column.outline;
@@ -5925,17 +6033,6 @@ impl Engine {
                         };
                         text.map(parse_owned_value).unwrap_or(Value::Null)
                     };
-                // A committed in-place update replaces the cell on read. The
-                // check is per column (a column the table never patched skips
-                // the row lookup entirely) and per slot (only a patched row has
-                // cells to consult).
-                let value = match &patch {
-                    Some(p) if patched_cols.as_ref().is_some_and(|cols| cols[col]) => {
-                        let column_id = ids.get(col).copied().unwrap_or(col as u64);
-                        p.get(seq as u64, column_id).cloned().unwrap_or(value)
-                    }
-                    _ => value,
-                };
                 cells.push(value);
             }
             match keep {
@@ -6660,6 +6757,9 @@ impl Engine {
             if let Some(limit) = limit.as_deref_mut() {
                 limit.charge(0)?;
             }
+            let patch_guard = patch_handle.read().unwrap();
+            let read_patch =
+                (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
             let Ok(block) = self.block_map(&table, &root, *id) else {
                 if limit.is_some() {
                     return None;
@@ -6673,9 +6773,6 @@ impl Engine {
                 .map(|c| c.cumulative_row_count as usize)
                 .unwrap_or(0);
             let created_at = Self::created_at(version, read_ts);
-            let patch_guard = patch_handle.read().unwrap();
-            let read_patch =
-                (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
             let seq_base = ((id.segment_id as u64) << 32)
                 | (u64::from(id.block_id) * DEFAULT_BLOCK_CAPACITY as u64);
             // A predicate on a fixed-width column is applied here, on the
@@ -6970,6 +7067,9 @@ impl Engine {
                 .iter()
                 .find(|b| b.segment_id == segment_id && b.block_id == block_index)
                 .and_then(|id| {
+                    let patch_guard = patch_handle.read().unwrap();
+                    let read_patch =
+                        (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
                     let block = self.block_map(&table, &root, *id).ok()?;
                     let version = block.version();
                     let row_count: usize = version
@@ -6993,9 +7093,6 @@ impl Engine {
                         .iter()
                         .map(|pos| column_buffer(&meta.types[*pos]))
                         .collect();
-                    let patch_guard = patch_handle.read().unwrap();
-                    let read_patch =
-                        (!patch_guard.is_empty()).then(|| PatchRead::new(&patch_guard, read_ts));
                     let seq_base = ((segment_id as u64) << 32)
                         | (u64::from(block_index) * DEFAULT_BLOCK_CAPACITY as u64);
                     for (o, pos) in wanted.iter().enumerate() {
@@ -7133,9 +7230,17 @@ impl Engine {
                 limit.charge(32)?;
             }
             // A committed in-place update replaces the decoded cell (including
-            // turning a stored value into SQL NULL and back).
+            // turning a stored value into SQL NULL and back). The loop's
+            // fixed 32-byte charge stays; a variable-length replacement also
+            // charges its payload exactly as a stored VARCHAR/JSON cell does.
             if let Some(p) = patch {
                 if let Some(value) = p.get(seq_base + row as u64, column_id) {
+                    if let Some(limit) = limit.as_deref_mut() {
+                        if let Value::Str(text) = value {
+                            let factor = if *column_type == 22 { 64 } else { 2 };
+                            limit.charge(text.len().saturating_mul(factor))?;
+                        }
+                    }
                     out.push_value(value);
                     continue;
                 }
@@ -7445,8 +7550,16 @@ impl Engine {
         // A predicate is `&dyn Fn`, which is not `Sync`, so the parallel path
         // only exists when there is none. It is also the common case: a scan
         // without a pushed-down equality decodes plain (plan 6.13.2).
+        //
+        // A table with in-place patches takes the sequential path: its decode
+        // must hold the patch read lock across the block mapping and decode to
+        // stay coherent with a checkpoint folding the journal, and a read guard
+        // cannot be shared across the CPU fan-out workers.
+        let has_patches = !self.patch_handle(&table).read().unwrap().is_empty();
         let decoded: Vec<BlockDecode> = match keep {
-            None if candidates.len() > 1
+            None if !has_patches
+                && !self.patch_update_enabled()
+                && candidates.len() > 1
                 && self.engine_handle().is_some()
                 && !materialization::active()
                 && !crate::fanout::on_a_runtime_worker() =>
@@ -11941,7 +12054,13 @@ fn f16_bits_to_f32(bits: u16) -> f32 {
 pub(crate) enum Coercion {
     None,
     Narrow(fn(i64) -> i64),
-    RoundHalf { bf16: bool },
+    /// A `FLOAT` column stores an IEEE-754 binary32; round through `f32` so
+    /// the append buffer, the patch journal and WAL replay all carry the exact
+    /// value the block file will hold.
+    Float32,
+    RoundHalf {
+        bf16: bool,
+    },
 }
 
 pub(crate) fn coercion_of(ty: &str) -> Coercion {
@@ -11967,6 +12086,7 @@ pub(crate) fn coercion_of(ty: &str) -> Coercion {
         "TINYINT" | "INT8" => Coercion::Narrow(|n| (n as i8) as i64),
         "SMALLINT" | "INT16" => Coercion::Narrow(|n| (n as i16) as i64),
         "INT" | "INTEGER" | "INT32" => Coercion::Narrow(|n| (n as i32) as i64),
+        "FLOAT" | "REAL" | "FLOAT32" => Coercion::Float32,
         _ => Coercion::None,
     }
 }
@@ -11974,6 +12094,16 @@ pub(crate) fn coercion_of(ty: &str) -> Coercion {
 pub(crate) fn coerce_cell(mut v: Value, coercion: Coercion) -> Value {
     match coercion {
         Coercion::None => {}
+        Coercion::Float32 => {
+            let rounded = match &v {
+                Value::Float(f) => Some((*f as f32) as f64),
+                Value::Int(i) => Some((*i as f32) as f64),
+                _ => None,
+            };
+            if let Some(f) = rounded {
+                v = Value::Float(f);
+            }
+        }
         Coercion::RoundHalf { bf16 } => {
             if let Value::Str(text) = &v {
                 v = Value::Str(round_half_elements(text, bf16));
