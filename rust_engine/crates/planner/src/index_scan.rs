@@ -2007,10 +2007,10 @@ pub fn index_filter_evaluator_build_from_and(
 }
 
 fn add_fulltext_group_fields(
-    groups: &mut BTreeMap<u64, (f32, Vec<Box<IndexFilterEvaluatorFulltext>>)>,
+    groups: &mut BTreeMap<u64, (f32, Vec<IndexFilterEvaluatorFulltext>)>,
     id: u64,
     score_threshold: f32,
-    fields: impl IntoIterator<Item = Box<IndexFilterEvaluatorFulltext>>,
+    fields: impl IntoIterator<Item = IndexFilterEvaluatorFulltext>,
 ) {
     let (threshold, grouped_fields) = groups
         .entry(id)
@@ -2027,7 +2027,7 @@ pub fn index_filter_evaluator_build_from_or(
     let mut secondary = Vec::new();
     let mut fulltext = None;
     let mut other = Vec::new();
-    let mut groups: BTreeMap<u64, (f32, Vec<Box<IndexFilterEvaluatorFulltext>>)> = BTreeMap::new();
+    let mut groups: BTreeMap<u64, (f32, Vec<IndexFilterEvaluatorFulltext>)> = BTreeMap::new();
     let mut candidates = candidates;
     if candidates
         .iter()
@@ -2042,7 +2042,7 @@ pub fn index_filter_evaluator_build_from_or(
             IndexFilterEvaluator::Fulltext(f) if f.threshold_group.is_some() => {
                 let id = f.threshold_group.unwrap();
                 let score_threshold = f.score_threshold;
-                add_fulltext_group_fields(&mut groups, id, score_threshold, std::iter::once(f));
+                add_fulltext_group_fields(&mut groups, id, score_threshold, std::iter::once(*f));
             }
             IndexFilterEvaluator::Fulltext(f) => {
                 merge_fulltext(&mut fulltext, &mut other, f, combine)
@@ -2050,12 +2050,7 @@ pub fn index_filter_evaluator_build_from_or(
             IndexFilterEvaluator::FulltextGroup(g) => {
                 if let Some(id) = g.threshold_group {
                     let score_threshold = g.score_threshold;
-                    add_fulltext_group_fields(
-                        &mut groups,
-                        id,
-                        score_threshold,
-                        g.fields.into_iter().map(Box::new),
-                    );
+                    add_fulltext_group_fields(&mut groups, id, score_threshold, g.fields);
                 } else {
                     other.push(IndexFilterEvaluator::FulltextGroup(g));
                 }
@@ -2069,7 +2064,7 @@ pub fn index_filter_evaluator_build_from_or(
                             &mut groups,
                             id,
                             score_threshold,
-                            std::iter::once(f),
+                            std::iter::once(*f),
                         );
                     } else {
                         merge_fulltext(&mut fulltext, &mut other, f, combine);
@@ -2079,12 +2074,7 @@ pub fn index_filter_evaluator_build_from_or(
                     if let IndexFilterEvaluator::FulltextGroup(g) = nested {
                         if let Some(id) = g.threshold_group {
                             let score_threshold = g.score_threshold;
-                            add_fulltext_group_fields(
-                                &mut groups,
-                                id,
-                                score_threshold,
-                                g.fields.into_iter().map(Box::new),
-                            );
+                            add_fulltext_group_fields(&mut groups, id, score_threshold, g.fields);
                             continue;
                         }
                         other.push(IndexFilterEvaluator::FulltextGroup(g));
@@ -2096,10 +2086,9 @@ pub fn index_filter_evaluator_build_from_or(
             other_child => other.push(other_child),
         }
     }
-    for (id, (score_threshold, mut fields)) in groups {
+    for (id, (score_threshold, fields)) in groups {
         let mut normalized = Vec::with_capacity(fields.len());
-        for field in fields.drain(..) {
-            let mut field = *field;
+        for mut field in fields {
             field.score_threshold = 0.0;
             field.threshold_group = None;
             normalized.push(field);
