@@ -1394,6 +1394,7 @@ impl Engine {
                     let key = self.table_key(table);
                     if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
                         entry.secondary.coverage_incomplete.insert(index_id);
+                        entry.secondary.incomplete.insert(index_id);
                     }
                     return Err(error);
                 }
@@ -1428,21 +1429,18 @@ impl Engine {
             self.remove_secondary_tail_prefix(table, index_id, segment, covered_slots);
         }
         if only_segment.is_none() {
-            let key = self.table_key(table);
-            if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
-                entry.secondary.coverage_incomplete.remove(&index_id);
-            }
-        }
-        if !build.low_card {
+            // Like the async full-build path, install the complete readers we
+            // just built. A DDL rename's new name is still staged here, so an
+            // authoritative catalog reload cannot resolve that name yet.
+            self.install_secondary_build(build);
+        } else if !build.low_card {
             self.install_secondary_pgm_readers(
                 table,
                 index_id,
                 secondary_key_kind(&build.declared),
             );
-        } else if only_segment.is_some() {
-            self.reload_secondary_low_chunks(table, index_id, secondary_key_kind(&build.declared));
         } else {
-            self.install_secondary_build(build);
+            self.reload_secondary_low_chunks(table, index_id, secondary_key_kind(&build.declared));
         }
         Ok(())
     }
@@ -4542,6 +4540,13 @@ impl Engine {
             if !is_secondary_kind(&im.index_type) {
                 continue;
             }
+            // COPY owns this gate through chunk publication and reader install.
+            // Do not replace its reader list with an older catalog snapshot or
+            // certify it while its restricted build is unfinished. Never wait
+            // under flush_lock: a busy table is retried by the next optimize.
+            let Ok(bottom) = self.bottom_gate(&im.table).try_lock_owned() else {
+                continue;
+            };
             let column = im.column.clone();
             let merging = Arc::clone(&serial);
             let result = self
@@ -4549,6 +4554,8 @@ impl Engine {
                     // The blocking merge and reader reload survive a cancelled
                     // caller, so they own a share of the write exclusion.
                     let _merging = merging;
+                    // Keep COPY exclusion even if the awaiting task is cancelled.
+                    let _bottom = bottom;
                     engine.merge_secondary_chunks_of(&im.table, &im.column, im.id)
                 })
                 .await;
@@ -7674,5 +7681,121 @@ mod secondary_review_tests {
                 .len(),
             2
         );
+    }
+
+    #[tokio::test]
+    async fn optimize_cannot_replace_readers_or_certify_while_copy_owns_bottom() {
+        for low in [false, true] {
+            let (_dir, engine, id) = engine(low).await;
+            engine.seal_secondary_indexes_of("t", id);
+            engine.execute("INSERT INTO t VALUES (3);").await.unwrap();
+            engine.seal_secondary_indexes_of("t", id);
+            let before = engine.catalog_index_files("t", id);
+            assert_eq!(before.len(), 2, "there must be a real merge opportunity");
+            let key = engine.table_key("t");
+            let bottom = engine.bottom_gate("t").lock_owned().await;
+            engine
+                .tables
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .unwrap()
+                .secondary
+                .incomplete
+                .insert(id);
+            // Represents COPY's unfinished publication: optimize must neither
+            // merge/reload old readers nor clear the temporary fallback.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                engine.optimize_all_secondary_indexes(),
+            )
+            .await
+            .expect("optimize must skip, not wait under flush_lock")
+            .unwrap();
+            assert_eq!(engine.catalog_index_files("t", id), before);
+            assert!(engine.tables.lock().unwrap()[&key]
+                .secondary
+                .incomplete
+                .contains(&id));
+            engine
+                .tables
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .unwrap()
+                .secondary
+                .incomplete
+                .remove(&id);
+            drop(bottom);
+            engine.optimize_all_secondary_indexes().await.unwrap();
+            assert_eq!(
+                engine.catalog_index_files("t", id).len(),
+                1,
+                "idle tables must still merge"
+            );
+            assert_eq!(
+                engine
+                    .index_lookup("t", "id", &Literal::Int(1))
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_and_optimize_keep_all_secondary_rows() {
+        for low in [false, true] {
+            let (dir, engine, id) = engine(low).await;
+            let engine = Arc::new(engine);
+            engine.seal_secondary_indexes_of("t", id);
+            engine.execute("INSERT INTO t VALUES (3);").await.unwrap();
+            engine.seal_secondary_indexes_of("t", id);
+            let mut files = Vec::new();
+            for batch in 0..3 {
+                let path = dir.path().join(format!("batch{batch}.csv"));
+                let data: String = (4 + batch * 100..104 + batch * 100)
+                    .map(|value| format!("{value}\n"))
+                    .collect();
+                std::fs::write(&path, data).unwrap();
+                files.push(path);
+            }
+            let copy_engine = Arc::clone(&engine);
+            let copy = async move {
+                for path in files {
+                    copy_engine
+                        .execute(&format!(
+                            "COPY t FROM '{}' WITH (FORMAT CSV);",
+                            path.display()
+                        ))
+                        .await
+                        .unwrap();
+                }
+            };
+            let optimize = async {
+                for _ in 0..10 {
+                    engine.optimize_all_secondary_indexes().await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::join!(copy, optimize);
+            let candidates = engine
+                .index_range_lookup_one("t", "id", &[(Value::Int(1), Value::Int(303))])
+                .expect("successful COPY and optimize must leave the index usable");
+            assert_eq!(candidates.len(), 303);
+            for value in [1, 3, 4, 103, 104, 203, 204, 303] {
+                assert_eq!(
+                    engine
+                        .index_lookup("t", "id", &Literal::Int(value))
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+            assert!(!engine.tables.lock().unwrap()[&engine.table_key("t")]
+                .secondary
+                .incomplete
+                .contains(&id));
+        }
     }
 }
