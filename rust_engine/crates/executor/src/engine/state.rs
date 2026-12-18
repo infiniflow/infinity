@@ -7610,6 +7610,10 @@ pub struct EngineInner {
     /// Per-table replay-floor cap persisted when a checkpoint left patch
     /// cells unfolded: WAL patch frames above this floor must stay replayable.
     pub(crate) patch_replay_floors: Mutex<HashMap<String, u64>>,
+    /// Per-table newest patch revision per row id, persisted beside the table
+    /// blocks so PostgreSQL `xmin` keeps distinguishing a pre-patch locator
+    /// after the journal cell has been folded into the block file.
+    pub(crate) patch_row_revisions: Mutex<HashMap<String, HashMap<u64, u64>>>,
     /// Engine-wide runtime state (the reference's `InfinityContext`).
     pub(crate) context: Context,
     /// cached `SELECT` results keyed by the statement text. A `std::sync::Mutex`

@@ -14,7 +14,7 @@ use storage::format::{BlockId, BlockVersionFile, DEFAULT_BLOCK_CAPACITY};
 use super::materialization::{self, Materialization, EXECUTION_BYTES};
 use super::{lower::lower_predicate, scalar::Scalars};
 use super::{ColumnOrigin, QueryError, ResultColumn, TupleId, Type};
-use crate::blocks::{append_ts_of, AppendView};
+use crate::blocks::{append_ts_of, AppendView, PatchHandle};
 use crate::Engine;
 
 #[derive(Clone, Copy)]
@@ -123,6 +123,7 @@ struct RowVersions<'a> {
     read_ts: u64,
     block: Option<(BlockId, Option<BlockVersionFile>)>,
     append: Option<AppendView>,
+    patch: Option<PatchHandle>,
 }
 
 impl<'a> RowVersions<'a> {
@@ -135,6 +136,7 @@ impl<'a> RowVersions<'a> {
             database_id: engine.database_id_of(table),
             block: None,
             append: None,
+            patch: None,
         }
     }
 
@@ -165,13 +167,32 @@ impl<'a> RowVersions<'a> {
             append_ts_of(sequence as u64, &view.bases, &view.totals, &view.stamps)
         })?;
         // An in-place patch leaves the block's creation stamp unchanged; fold
-        // its newest visible journal ts into xmin so a PostgreSQL locator
-        // issued before that patch no longer matches the row.
-        let timestamp = created.max(
-            self.engine
-                .newest_patch_ts_for_row(self.table, sequence as u64, self.read_ts)
-                .unwrap_or(0),
-        );
+        // its newest visible journal ts and the persisted per-row revision
+        // into xmin so a PostgreSQL locator issued before that patch no longer
+        // matches the row even after the journal cell is folded away.
+        if self.patch.is_none() {
+            self.patch = Some(self.engine.patch_handle(self.table));
+        }
+        let read_ts = self.read_ts;
+        let patch_ts = self
+            .patch
+            .as_ref()
+            .and_then(|handle| {
+                let journal = handle.read().ok()?;
+                journal
+                    .row_cells(sequence as u64)?
+                    .iter()
+                    .filter(|cell| cell.ts <= read_ts)
+                    .map(|cell| cell.ts)
+                    .max()
+            })
+            .unwrap_or(0);
+        let revision = self
+            .engine
+            .patch_row_revision(self.table, sequence as u64)
+            .filter(|ts| *ts <= self.read_ts)
+            .unwrap_or(0);
+        let timestamp = created.max(patch_ts).max(revision);
         // Old layouts can lack a creation stamp. Refuse to fabricate one or
         // wrap the full commit timestamp onto an earlier PostgreSQL xid.
         (timestamp != 0 && timestamp <= self.read_ts)
@@ -475,7 +496,14 @@ mod tests {
         // The located UPDATE used delete+append; flush so its new row is a
         // patchable block row before issuing a fresh locator.
         e.flush().await.unwrap();
-        let seq = 1usize;
+        let seq = e
+            .fetch_rows_with_ids("t")
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|(_, row)| row[0] == Value::Int(1))
+            .map(|(seq, _)| seq)
+            .unwrap();
         let tid = tuple_id(seq).unwrap();
         let fresh_ts = e.current_ts() + 1;
         let pre_patch_xmin = RowVersions::new(&e, "t", meta.id, fresh_ts)
@@ -497,5 +525,57 @@ mod tests {
         })
         .await;
         assert_eq!(values().await, vec!["1|100", "2|20"]);
+
+        // A locator issued after the patch is valid while its row id and
+        // revision stay put, but a pre-patch locator must remain stale after
+        // the journal cell is folded into the block file and the engine is
+        // reopened (the revision is persisted with the table).
+        let post_patch_locator = RowLocator {
+            table_oid,
+            tid,
+            xmin: RowVersions::new(&e, "t", meta.id, e.current_ts() + 1)
+                .xmin(seq)
+                .unwrap(),
+        };
+        assert_ne!(post_patch_locator.xmin, pre_patch_locator.xmin);
+        e.flush().await.unwrap();
+        assert_eq!(e.patch_cell_count("t"), 0);
+        drop(e);
+
+        let e = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.install_engine_handle();
+        let values = || async {
+            let mut out: Vec<String> = e
+                .fetch_rows("t")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| format!("{}|{}", row[0].to_slt_string(), row[1].to_slt_string()))
+                .collect();
+            out.sort();
+            out
+        };
+        scope(pre_patch_locator, async {
+            e.execute("UPDATE t SET a = 222 WHERE id = 1;")
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(
+            values().await,
+            vec!["1|100", "2|20"],
+            "a pre-patch locator must stay stale after folding and reopen"
+        );
+        scope(post_patch_locator, async {
+            e.execute("UPDATE t SET a = 105 WHERE id = 1;")
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(values().await, vec!["1|105", "2|20"]);
     }
 }

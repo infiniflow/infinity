@@ -1907,6 +1907,7 @@ impl Engine {
         if let Some(entry) = migrated {
             self.tables.lock().unwrap().insert(new_tkey.clone(), entry);
         }
+        self.rename_table_row_revisions(table, new_name);
         // move the secondary-index declarations; the old table entry
         // (whose registries refer to the old row ids) is dropped and
         // rebuilt from the renamed rows below.

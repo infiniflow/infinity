@@ -1391,7 +1391,22 @@ impl Engine {
         index_id: u64,
         only_segment: Option<u32>,
     ) -> Result<()> {
-        let (build_epoch, build_read_ts, pending_at_build) = self.patch_build_snapshot(table);
+        self.build_index_of_segment_at(table, column, index_id, only_segment, None)
+    }
+
+    /// [`Self::build_index_of_segment`] with an explicit snapshot timestamp:
+    /// an import's populate step reads rows stamped with its commit ts while
+    /// `current_ts` has not moved yet, so it passes that ts here.
+    pub(crate) fn build_index_of_segment_at(
+        &self,
+        table: &str,
+        column: &str,
+        index_id: u64,
+        only_segment: Option<u32>,
+        read_ts_override: Option<u64>,
+    ) -> Result<()> {
+        let (build_epoch, build_read_ts, pending_at_build) =
+            self.patch_build_snapshot_with_read_ts(table, read_ts_override);
         let (mut build, spans) =
             self.start_secondary_build(table, column, index_id, build_read_ts)?;
         for (segment, slots) in spans {
@@ -2896,7 +2911,13 @@ impl Engine {
                 let table = table.to_owned();
                 let column = im.column.clone();
                 self.flush_leaf(move |engine| {
-                    engine.build_index_of_segment(&table, &column, index_id, Some(segment))
+                    engine.build_index_of_segment_at(
+                        &table,
+                        &column,
+                        index_id,
+                        Some(segment),
+                        Some(ts),
+                    )
                 })
                 .await?;
             }

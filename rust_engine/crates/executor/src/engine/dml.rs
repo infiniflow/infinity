@@ -1859,7 +1859,7 @@ impl Engine {
             let bottom_table = bottom_table.clone();
             let cells = cells.clone();
             Box::pin(async move {
-                engine.note_patched_cells(&bottom_table, &cells, ts);
+                engine.note_patched_cells(&bottom_table, &cells, ts)?;
                 Ok(())
             })
         })

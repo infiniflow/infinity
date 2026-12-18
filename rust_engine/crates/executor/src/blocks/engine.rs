@@ -3809,6 +3809,7 @@ impl Engine {
             // The replay names a table the way the WAL does (`default_db.t`), so
             // the key has to be that form even when the catalog lists a bare one.
             let qualified = self.qualified_table(&meta.name);
+            self.load_table_row_revisions(&qualified)?;
             floors.insert(qualified.clone(), floor);
             let (db_name, _) = crate::engine::state::split_table_name(&qualified);
             let db_id = self.database_id(&db_name).to_string();
@@ -4250,7 +4251,7 @@ impl Engine {
                     cells.push((*row, column_id, Self::replay_cell_value(cell, keeps)));
                 }
             }
-            self.note_patched_cells(&table, &cells, patch.commit_ts);
+            self.note_patched_cells(&table, &cells, patch.commit_ts)?;
             let mut changed_names: Vec<String> = Vec::new();
             for &column_id in &patch.columns {
                 if let Some(at) = meta.ids.iter().position(|id| *id == column_id) {

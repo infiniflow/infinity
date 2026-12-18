@@ -403,6 +403,155 @@ impl Engine {
         self.inner.patch_replay_floors.lock().unwrap().remove(&key);
     }
 
+    fn row_revisions_path(&self, table: &str) -> Result<Option<PathBuf>> {
+        let qualified = self.qualified_table(table);
+        let Some(meta) = self.storage.catalog.get_table_by_name(&qualified)? else {
+            return Ok(None);
+        };
+        let db_id = self.database_id_of(&qualified);
+        Ok(Some(
+            self.blocks_root()
+                .join(format!("db_{db_id}/tbl_{}", meta.id))
+                .join("row_revisions"),
+        ))
+    }
+
+    /// Loads the per-row patch revisions persisted for `table` at open. A
+    /// missing object means no row of the table was ever patched; read/parse
+    /// failures are errors rather than silently losing locator validity.
+    pub(crate) fn load_table_row_revisions(&self, table: &str) -> Result<()> {
+        let key = self.table_key(table);
+        let Some(path) = self.row_revisions_path(table)? else {
+            self.inner.patch_row_revisions.lock().unwrap().remove(&key);
+            return Ok(());
+        };
+        match storage::chunk_store::chunk_store().read(&path) {
+            Ok(bytes) => {
+                if bytes.len() % 16 != 0 {
+                    return Err(Error::Storage(format!(
+                        "row revisions {}: invalid length {}",
+                        path.display(),
+                        bytes.len()
+                    )));
+                }
+                let mut map: HashMap<u64, u64> = HashMap::new();
+                let (pairs, _) = bytes.as_chunks::<16>();
+                for pair in pairs {
+                    let row = u64::from_le_bytes(pair[..8].try_into().unwrap());
+                    let ts = u64::from_le_bytes(pair[8..].try_into().unwrap());
+                    let slot = map.entry(row).or_insert(0);
+                    if ts > *slot {
+                        *slot = ts;
+                    }
+                }
+                self.inner
+                    .patch_row_revisions
+                    .lock()
+                    .unwrap()
+                    .insert(key, map);
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                self.inner.patch_row_revisions.lock().unwrap().remove(&key);
+                Ok(())
+            }
+            Err(e) => Err(Error::Storage(format!(
+                "row revisions {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    /// Merges `folded` revisions into `table`'s in-memory map and persists the
+    /// table's complete revision map beside its blocks.
+    pub(crate) fn record_row_revisions(
+        &self,
+        table: &str,
+        folded: &HashMap<u64, u64>,
+    ) -> Result<()> {
+        let key = self.table_key(table);
+        let snapshot = {
+            let mut all = self.inner.patch_row_revisions.lock().unwrap();
+            let map = all.entry(key).or_default();
+            for (&row, &ts) in folded {
+                let slot = map.entry(row).or_insert(0);
+                if ts > *slot {
+                    *slot = ts;
+                }
+            }
+            map.clone()
+        };
+        self.write_table_row_revisions(table, &snapshot)
+    }
+
+    /// Persists the complete per-row revision map of `table` to its sidecar
+    /// file (non-empty binary records so a persistence-backed store retains
+    /// it after a cold-cache restore).
+    pub(crate) fn write_table_row_revisions(
+        &self,
+        table: &str,
+        revisions: &HashMap<u64, u64>,
+    ) -> Result<()> {
+        let Some(path) = self.row_revisions_path(table)? else {
+            return Ok(());
+        };
+        if revisions.is_empty() {
+            match storage::chunk_store::chunk_store().remove(&path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(Error::Storage(format!(
+                        "row revisions {}: {e}",
+                        path.display()
+                    )))
+                }
+            }
+            return Ok(());
+        }
+        if let Some(parent) = path.parent() {
+            storage::format::create_dir_all_synced(parent)
+                .map_err(|e| Error::Storage(format!("row revisions dir: {e}")))?;
+        }
+        let mut rows: Vec<(u64, u64)> = revisions.iter().map(|(&r, &t)| (r, t)).collect();
+        rows.sort_unstable_by_key(|(row, _)| *row);
+        let mut bytes = Vec::with_capacity(rows.len() * 16);
+        for (row, ts) in rows {
+            bytes.extend_from_slice(&row.to_le_bytes());
+            bytes.extend_from_slice(&ts.to_le_bytes());
+        }
+        storage::definition::format::write_synced(&path, &bytes)
+            .map_err(|e| Error::Storage(format!("row revisions {}: {e}", path.display())))?;
+        Ok(())
+    }
+
+    /// The persisted/in-memory newest patch revision for one row.
+    pub(crate) fn patch_row_revision(&self, table: &str, row: u64) -> Option<u64> {
+        let key = self.table_key(table);
+        self.inner
+            .patch_row_revisions
+            .lock()
+            .unwrap()
+            .get(&key)
+            .and_then(|map| map.get(&row).copied())
+            .filter(|ts| *ts != 0)
+    }
+
+    /// Moves the revision map to the table's new registry key after a rename.
+    pub(crate) fn rename_table_row_revisions(&self, old: &str, new: &str) {
+        let old_key = self.table_key(old);
+        let new_key = self.table_key(new);
+        let mut all = self.inner.patch_row_revisions.lock().unwrap();
+        if let Some(map) = all.remove(&old_key) {
+            all.insert(new_key, map);
+        }
+    }
+
+    /// Forgets a dropped table's in-memory row revisions.
+    pub(crate) fn forget_table_row_revisions(&self, table: &str) {
+        let key = self.table_key(table);
+        self.inner.patch_row_revisions.lock().unwrap().remove(&key);
+    }
+
     pub(crate) fn has_table_patch_floor(&self, table: &str) -> bool {
         let key = self.table_key(table);
         self.inner
@@ -429,6 +578,17 @@ impl Engine {
     /// reads its cells and may clear stale); an in-flight patch either bumps
     /// the epoch when it settles or its pending count blocks the clear.
     pub(crate) fn patch_build_snapshot(&self, table: &str) -> (u64, u64, usize) {
+        self.patch_build_snapshot_with_read_ts(table, None)
+    }
+
+    /// [`Self::patch_build_snapshot`] for a build that must see rows committed
+    /// inside an import's transaction (`ts` is the import's commit timestamp,
+    /// above the still-unpublished `current_ts`).
+    pub(crate) fn patch_build_snapshot_with_read_ts(
+        &self,
+        table: &str,
+        read_ts_override: Option<u64>,
+    ) -> (u64, u64, usize) {
         let key = self.table_key(table);
         let tables = self.tables.lock().unwrap();
         let (epoch, pending) = tables
@@ -440,25 +600,8 @@ impl Engine {
                 )
             })
             .unwrap_or((0, 0));
-        let read_ts = self.txn.current_ts().saturating_add(1);
+        let read_ts = read_ts_override.unwrap_or_else(|| self.txn.current_ts().saturating_add(1));
         (epoch, read_ts, pending)
-    }
-
-    /// Newest patch-journal timestamp for `row` visible at `read_ts`.
-    pub(crate) fn newest_patch_ts_for_row(
-        &self,
-        table: &str,
-        row: u64,
-        read_ts: u64,
-    ) -> Option<u64> {
-        let handle = self.patch_handle(table);
-        let journal = handle.read().ok()?;
-        journal
-            .row_cells(row)?
-            .iter()
-            .filter(|cell| cell.ts <= read_ts)
-            .map(|cell| cell.ts)
-            .max()
     }
 
     /// Registers an in-flight patch update that is about to mark this table's
@@ -543,9 +686,14 @@ impl Engine {
     ///
     /// Runs in the commit's bottom half (under the table's bottom gate), so the
     /// block writer never folds a cell that is not yet visible.
-    pub(crate) fn note_patched_cells(&self, table: &str, cells: &[(u64, u64, Value)], ts: u64) {
+    pub(crate) fn note_patched_cells(
+        &self,
+        table: &str,
+        cells: &[(u64, u64, Value)],
+        ts: u64,
+    ) -> Result<()> {
         if cells.is_empty() {
-            return;
+            return Ok(());
         }
         let tkey = self.table_key(table);
         let handle = {
@@ -569,6 +717,10 @@ impl Engine {
             entry.secondary.patch_mark_epoch = entry.secondary.patch_mark_epoch.wrapping_add(1);
         }
         drop(tables);
+        // Record the row revision durably as soon as the patch commits/replays
+        // so locator validity survives a later checkpoint fold and recovery.
+        let revisions: HashMap<u64, u64> = cells.iter().map(|(row, _, _)| (*row, ts)).collect();
+        self.record_row_revisions(table, &revisions)?;
         // Over the configured journal budget, ask the memory governor for a
         // reclaim pass: its unsealed dump rewrites the affected blocks (folding
         // the cells that the safe watermark allows) instead of waiting for the
@@ -578,6 +730,7 @@ impl Engine {
                 .unsealed_reclaim_requested
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
+        Ok(())
     }
 
     /// Number of recorded patch cells of `table` (tests and diagnostics).

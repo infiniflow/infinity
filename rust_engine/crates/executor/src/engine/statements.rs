@@ -884,6 +884,7 @@ impl Engine {
                 mirrored_ts: std::sync::atomic::AtomicU64::new(0),
                 active_reads: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
                 patch_replay_floors: Mutex::new(HashMap::new()),
+                patch_row_revisions: Mutex::new(HashMap::new()),
                 result_cache: Mutex::new(HashMap::new()),
                 plan_cache: Arc::new(planner::result_cache::SharedCache::new()),
                 current_db: Mutex::new("default_db".to_string()),
