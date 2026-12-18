@@ -20083,6 +20083,84 @@ mod tests {
         );
     }
 
+    /// Empty scalar/full-text filters must return no rows without scanning the
+    /// table, and the index probe must return an answered empty result, not `None`.
+    #[tokio::test]
+    async fn empty_filter_short_circuits_vector_search() {
+        let n = 64usize;
+        let vector = |i: usize| -> String { format!("[{i}.0,{}.0,{}.0,0.0]", i + 1, i + 2) };
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ev (id INT, tag INT, body VARCHAR, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut sql = String::from("INSERT INTO ev VALUES ");
+        for i in 0..n {
+            sql.push_str(&format!(
+                "({i}, {}, 'alpha document {i}', {})",
+                i % 8,
+                vector(i)
+            ));
+            if i + 1 < n {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute("CREATE INDEX ev_ft ON ev (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX ev_i ON ev (v) USING HNSW WITH (metric='l2');")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let q = format!(
+            "SELECT id FROM ev SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 3) WHERE tag = 999;",
+            vector(10)
+        );
+        assert!(rows(&e, &q).await.is_empty());
+        let q = format!(
+            "SELECT id FROM ev SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 3) \
+             WHERE filter_fulltext('body','zzzzzz');",
+            vector(10)
+        );
+        assert!(rows(&e, &q).await.is_empty());
+        let q = format!(
+            "SELECT id FROM ev SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 3) \
+             WHERE filter_fulltext('body','alpha');",
+            vector(10)
+        );
+        assert_eq!(rows(&e, &q).await.len(), 3);
+
+        let index_id = e.test_index_id("default_db.ev", "v", "HNSW");
+        assert_ne!(index_id, 0, "the HNSW index is registered");
+        let qv: Vec<f32> = vec![10.0, 11.0, 12.0, 0.0];
+        let empty = common::RowMask::none();
+        let probe = e
+            .knn_candidates(&crate::knn_scan::KnnCandidateScan {
+                table: "ev",
+                index_id: Some(index_id),
+                query: &qv,
+                rows: &[],
+                live_rows: None,
+                live_count: Some(n),
+                topn: 3,
+                metric: "l2",
+                options: &Default::default(),
+                allowed: Some(&empty),
+                beam: None,
+                elem_is_f32: true,
+            })
+            .await
+            .expect("an empty allowed mask is a complete answer");
+        assert!(probe.candidates.is_empty());
+        assert!(probe.uncovered.is_empty());
+        assert!(probe.scored.as_ref().is_none_or(Vec::is_empty));
+    }
+
     /// A row the index does not hold is scored exactly while the rest of the
     /// table keeps answering from the graph. Before §9.7 any mismatch between
     /// the labels and the live rows reverted to a full table scan - and a delete
