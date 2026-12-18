@@ -5982,6 +5982,45 @@ mod tests {
         .is_empty());
     }
 
+    /// Regrouping an existing threshold group under an outer OR must preserve
+    /// the group's threshold instead of rebuilding it with threshold zero.
+    #[tokio::test]
+    async fn fulltext_threshold_survives_regrouping_under_or() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE freg (id INT, a VARCHAR, b VARCHAR, c VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO freg VALUES (1,'x','q','none'), (2,'q','q','z');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX freg_id ON freg (id);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX freg_a ON freg (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX freg_b ON freg (b) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX freg_c ON freg (c) USING FULLTEXT;")
+            .await
+            .unwrap();
+        // Row 1 scores below 2 on a+b and must stay excluded even though the
+        // inner AND drops the always-true cast comparison before regrouping.
+        assert_eq!(
+            ids_of(
+                &e,
+                "freg",
+                "(filter_fulltext('a,b','x','threshold=2') AND CAST(id AS BIGINT) > -2147483649) OR filter_fulltext('c','z')"
+            )
+            .await,
+            vec![2]
+        );
+    }
+
     /// An explicitly named index keeps empty analysis bound to that index
     /// instead of falling back to the column's default index.
     #[tokio::test]
