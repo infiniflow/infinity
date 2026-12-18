@@ -20360,6 +20360,70 @@ mod tests {
         }
     }
 
+    /// Quoted integer literals on TINYINT/SMALLINT columns must probe the
+    /// narrow integer key kind, not fall through to a hashed text key.
+    #[tokio::test]
+    async fn quoted_integer_equality_keeps_sealed_narrow_integer_rows() {
+        for with_ann in [false, true] {
+            let dir = tempdir().unwrap();
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE nn (id INT, tag TINYINT, small SMALLINT, v EMBEDDING(FLOAT,4));",
+            )
+            .await
+            .unwrap();
+            e.execute(
+                "INSERT INTO nn VALUES \
+                 (1, 1, 1, [0.0,1.0,2.0,3.0]), \
+                 (2, -1, -1, [1.0,2.0,3.0,4.0]), \
+                 (3, 2, 2, [2.0,3.0,4.0,5.0]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX nn_tag ON nn (tag);").await.unwrap();
+            e.execute("CREATE INDEX nn_small ON nn (small);")
+                .await
+                .unwrap();
+            if with_ann {
+                e.execute("CREATE INDEX nn_v ON nn (v) USING HNSW WITH (metric='l2');")
+                    .await
+                    .unwrap();
+            }
+            e.flush().await.unwrap();
+
+            for (q, want) in [
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = '1';",
+                    "1",
+                ),
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = '-1';",
+                    "2",
+                ),
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE small = '1';",
+                    "1",
+                ),
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE small = '-1';",
+                    "2",
+                ),
+            ] {
+                assert_eq!(
+                    rows(&e, q).await,
+                    vec![vec![want.to_string()]],
+                    "the quoted integer filter must keep the sealed row (ann={with_ann}): {q}"
+                );
+            }
+        }
+    }
+
     /// A row the index does not hold is scored exactly while the rest of the
     /// table keeps answering from the graph. Before §9.7 any mismatch between
     /// the labels and the live rows reverted to a full table scan - and a delete

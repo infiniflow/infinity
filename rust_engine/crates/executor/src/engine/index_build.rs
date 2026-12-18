@@ -5063,6 +5063,12 @@ impl Engine {
                                     Err(_) => continue,
                                 }
                             }
+                            (KeyKind::I8 | KeyKind::I16, KeyDomain::Integer) => {
+                                match want.trim().parse::<i64>() {
+                                    Ok(v) => integer_secondary_key(&column_type, v),
+                                    Err(_) => continue,
+                                }
+                            }
                             (KeyKind::I64, KeyDomain::Integer) => {
                                 match want.trim().parse::<i64>() {
                                     Ok(v) => Key::I64(v),
