@@ -906,6 +906,10 @@ impl Engine {
                 profile_enabled: std::sync::atomic::AtomicBool::new(false),
                 #[cfg(feature = "testing")]
                 armed_panic: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                force_typed_wal_failure: std::sync::atomic::AtomicBool::new(false),
+                #[cfg(test)]
+                fail_insert_after_publish: std::sync::atomic::AtomicUsize::new(0),
             }),
             self_weak: Arc::new(Mutex::new(std::sync::Weak::new())),
         };
@@ -3124,43 +3128,7 @@ impl Engine {
             for (i, lit) in row.iter().enumerate() {
                 let ty = types.get(i);
                 let ren_str = ren.get(i).map(|s| s.as_str()).unwrap_or("");
-                let keeps_text = ty.is_some_and(|t| crate::blocks::keeps_cell_text(t));
-                let val = match lit {
-                    Literal::Null => Value::Null,
-                    Literal::Int(v) => {
-                        if keeps_text {
-                            Value::Str(ren_str.to_string())
-                        } else if ty.is_some_and(|t| is_float_type(t)) {
-                            Value::Float(*v as f64)
-                        } else {
-                            Value::Int(*v)
-                        }
-                    }
-                    Literal::Float(v) => {
-                        if keeps_text {
-                            Value::Str(ren_str.to_string())
-                        } else {
-                            Value::Float(*v)
-                        }
-                    }
-                    Literal::Str(s) => {
-                        if keeps_text {
-                            Value::Str(s.clone())
-                        } else if ty.is_some_and(|t| !stored_text_is_display(t)) {
-                            parse_value(&encode_cell_stored(lit, ty))
-                        } else {
-                            parse_value(s)
-                        }
-                    }
-                    Literal::Array(_) | Literal::Vector(_) => {
-                        if ty.is_some_and(|t| !stored_text_is_display(t)) {
-                            Value::Str(encode_cell_stored(lit, ty))
-                        } else {
-                            Value::Str(ren_str.to_string())
-                        }
-                    }
-                };
-                values.push(val);
+                values.push(crate::engine::state::literal_cell_value(lit, ren_str, ty));
             }
             while values.len() < defaults.len() {
                 let i = values.len();
@@ -3170,6 +3138,41 @@ impl Engine {
                 });
             }
             published.push((seq_at(k), values));
+            if published.len() >= CHUNK {
+                also(table, &published)?;
+                self.refresh_block_mirror_extra(table, &published)?;
+                published.clear();
+            }
+        }
+        if !published.is_empty() {
+            also(table, &published)?;
+            self.refresh_block_mirror_extra(table, &published)?;
+        }
+        Ok(())
+    }
+
+    /// Publishes already-converted canonical row values into the append buffer.
+    ///
+    /// The INSERT path converts each row once before the commit so the typed WAL
+    /// and the block mirror see the same values; this only chunks and forwards
+    /// them, matching `publish_literal_rows_with`'s chunked publish.
+    pub(crate) fn publish_values_with<F>(
+        &self,
+        table: &str,
+        rows: &[Vec<Value>],
+        seq_at: impl Fn(usize) -> usize,
+        mut also: F,
+    ) -> Result<()>
+    where
+        F: FnMut(&str, &[(usize, Vec<Value>)]) -> Result<()>,
+    {
+        if rows.is_empty() {
+            return Ok(());
+        }
+        const CHUNK: usize = 8192;
+        let mut published: Vec<(usize, Vec<Value>)> = Vec::with_capacity(CHUNK.min(rows.len()));
+        for (k, row) in rows.iter().enumerate() {
+            published.push((seq_at(k), row.clone()));
             if published.len() >= CHUNK {
                 also(table, &published)?;
                 self.refresh_block_mirror_extra(table, &published)?;
@@ -8382,7 +8385,6 @@ impl Engine {
         if idxs.is_empty() {
             return Ok(Vec::new());
         }
-        let types = self.column_types(table).unwrap_or_default();
         let width = idxs.iter().copied().max().map(|i| i + 1).unwrap_or(0);
         let project = |cells: &[Value]| -> Vec<Value> {
             let mut out = vec![Value::Null; width];
@@ -8394,18 +8396,14 @@ impl Engine {
             out
         };
         if !self.mirror_dirty(table) {
-            if let Ok((_, rows)) = self.read_blocks_pruned(table, idxs, &[]).await {
-                let mut out = Vec::with_capacity(rows.len());
-                for (seq, cells) in rows {
-                    let mut row = vec![Value::Null; width];
-                    for &i in idxs {
-                        if let Some(cell) = cells.get(i) {
-                            row[i] = self.decode_cell(table, &types, i, cell)?;
-                        }
-                    }
-                    out.push((seq, row));
-                }
-                return Ok(out);
+            // Read values, not text: the block's null bitmap is what separates
+            // SQL NULL from a stored text "null" (a JSON null scalar or a
+            // VARCHAR value); decoding the rendered text collapses both.
+            if let Ok((_, rows)) = self.read_blocks_pruned_values(table, idxs, &[]).await {
+                return Ok(rows
+                    .into_iter()
+                    .map(|(seq, cells)| (seq, project(&cells)))
+                    .collect());
             }
         }
         Ok(self

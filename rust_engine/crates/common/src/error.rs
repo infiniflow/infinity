@@ -20,6 +20,15 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    /// Earlier batches succeeded, but the failed operation may have applied
+    /// additional rows. Preserve its wire status and avoid a resume offset.
+    #[error("{source}; {completed} of {total} request rows completed successfully before this operation; the failed operation may also have applied rows; reconcile the request before retrying")]
+    WriteProgress {
+        completed: usize,
+        total: usize,
+        #[source]
+        source: Box<Error>,
+    },
     #[error("storage error: {0}")]
     Storage(String),
 
@@ -134,6 +143,17 @@ pub enum Error {
 }
 
 impl Error {
+    pub fn with_write_progress(self, completed: usize, total: usize) -> Self {
+        if completed == 0 {
+            return self;
+        }
+        Self::WriteProgress {
+            completed,
+            total,
+            source: Box::new(self),
+        }
+    }
+
     pub fn io(path: impl Into<PathBuf>, source: std::io::Error) -> Self {
         Error::Io {
             path: path.into(),
@@ -146,6 +166,7 @@ impl Error {
     /// `InfinityException(code, msg)`, so the numbers must match the reference.
     pub fn status_code(&self) -> i64 {
         match self {
+            Error::WriteProgress { source, .. } => source.status_code(),
             // 7012 PARSER_ERROR: data that does not parse for the column type.
             Error::Invalid(m) if m.starts_with("parser:") => 7012,
             // 3048 NO_COLUMN_DEFINED.
@@ -344,5 +365,27 @@ mod tests {
             "Cannot build secondary index on data type: SPARSE(FLOAT,1000)".to_string(),
         );
         assert_eq!(error.status_code(), 3009);
+    }
+}
+
+#[cfg(test)]
+mod write_progress_tests {
+    use super::*;
+
+    #[test]
+    fn write_progress_preserves_status_without_claiming_a_resume_position() {
+        for error in [
+            Error::TxnConflict("conflict".into()),
+            Error::Invalid("parser: bad value".into()),
+            Error::Wal("sync failed".into()),
+        ] {
+            let code = error.status_code();
+            let wrapped = error.with_write_progress(10, 30);
+            assert_eq!(wrapped.status_code(), code);
+            let message = wrapped.to_string();
+            assert!(message.contains("10 of 30 request rows completed successfully"));
+            assert!(message.contains("may also have applied rows"));
+            assert!(!message.contains("resubmit from row"));
+        }
     }
 }

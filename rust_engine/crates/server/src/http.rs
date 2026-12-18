@@ -2849,7 +2849,11 @@ async fn route_docs(
                     {
                         Ok(QueryResult::Inserted { count }) => n += count as i64,
                         Ok(_) => {}
-                        Err(e) => failed = Some(engine_err(&e)),
+                        Err(e) => {
+                            failed = Some(engine_err(
+                                &e.with_write_progress(n as usize, prepared.len()),
+                            ));
+                        }
                     }
                 }
                 engine_ref.end_statement();
@@ -5047,6 +5051,39 @@ mod tests {
     /// checks the SQL lexer used to apply: column names are case-insensitive,
     /// a u64 above `i64::MAX` is not silently wrapped to `-1`, and a malformed
     /// column type is rejected instead of reaching a `parts[1]` index.
+    #[tokio::test]
+    async fn docs_group_failure_reports_request_progress_without_resume_offset() {
+        let scratch = std::path::Path::new(".scratch/http-write-progress");
+        std::fs::create_dir_all(scratch).unwrap();
+        let dir = tempfile::tempdir_in(scratch).unwrap();
+        let engine = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        engine.execute("CREATE TABLE t (id INT);").await.unwrap();
+        let peer = leader();
+        let (_, body) = route(
+            &engine,
+            &peer,
+            "POST",
+            "/databases/default_db/tables/t/docs",
+            r#"[{"id":1},{"id":2,"missing":3}]"#,
+        )
+        .await;
+        assert!(
+            body.contains("1 of 2 request rows completed successfully"),
+            "{body}"
+        );
+        assert!(
+            body.contains("reconcile the request before retrying"),
+            "{body}"
+        );
+        assert!(!body.contains("resubmit from row"), "{body}");
+        assert_eq!(engine.row_count("t").unwrap(), 1);
+        assert!(body.contains("\"error_code\":3013"), "{body}");
+    }
+
     #[tokio::test]
     async fn rest_insert_and_ddl_keep_the_parser_checks() {
         let dir = tempdir().unwrap();

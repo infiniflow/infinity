@@ -1957,6 +1957,14 @@ impl Engine {
                         continue;
                     }
                 }
+                if *column_type == 22 {
+                    if let Some(value) = rows.varchar(row, col) {
+                        // JSON has the same ambiguity: the JSON scalar `null`
+                        // is a value, only a missing cell is SQL NULL.
+                        slots.push(crate::blocks::encode_json_cell(value)?);
+                        continue;
+                    }
+                }
                 // An embedding the append buffer kept typed: written from the
                 // `f32`s, so the checkpoint pays neither the render nor the
                 // parse the text route would.
@@ -3923,12 +3931,13 @@ impl Engine {
                         // store). A `f32` narrowed by the decoder must not be
                         // re-widened into `EMBEDDING(DOUBLE, …)` or a
                         // `FLOAT16`/`BFLOAT16` variant.
-                        let columns: Vec<(u64, bool, bool)> = frame_ids
+                        let columns: Vec<(u64, bool, bool, bool)> = frame_ids
                             .iter()
                             .enumerate()
                             .take(block.column_count())
                             .map(|(at_wal, id)| {
                                 let declared = declared_of(id);
+                                let is_json = crate::engine::types::is_json_type(declared.trim());
                                 let wal_float32 = matches!(
                                     wal_columns[at_wal].data_type.type_info,
                                     storage::wal::ddl_def::TypeInfo::Embedding {
@@ -3944,6 +3953,7 @@ impl Engine {
                                         .map(|(_, code)| code == 6)
                                         .unwrap_or(false)
                                         && wal_float32,
+                                    is_json,
                                 )
                             })
                             .collect();
@@ -3961,7 +3971,9 @@ impl Engine {
                                 }
                                 let mut placed: std::collections::BTreeMap<u64, Value> =
                                     Default::default();
-                                for (at, (id, keeps, float32)) in columns.iter().enumerate() {
+                                for (at, (id, keeps, float32, is_json)) in
+                                    columns.iter().enumerate()
+                                {
                                     let cell = block.get_value(at, at_row);
                                     let embedding_fast = *float32
                                         && matches!(
@@ -3977,7 +3989,10 @@ impl Engine {
                                         }
                                         continue;
                                     }
-                                    placed.insert(*id, Self::replay_cell_value(cell, *keeps));
+                                    placed.insert(
+                                        *id,
+                                        Self::replay_cell_value(cell, *keeps, *is_json),
+                                    );
                                 }
                                 attributed.push((seq as usize, placed));
                             }
@@ -4053,11 +4068,22 @@ impl Engine {
     /// Every arm has to be **exactly** what the old render-to-text-and-split
     /// round trip produced: the buffer is what a query sees before the next
     /// checkpoint, and what the checkpoint encodes back into the block.
-    fn replay_cell_value(value: Option<storage::data_block::BlockValue>, keeps: bool) -> Value {
+    fn replay_cell_value(
+        value: Option<storage::data_block::BlockValue>,
+        keeps: bool,
+        is_json: bool,
+    ) -> Value {
         use storage::data_block::BlockValue;
         let Some(value) = value else {
             return Value::Null;
         };
+        if is_json {
+            return match value {
+                BlockValue::Null => Value::Null,
+                BlockValue::Str(text) => Value::Str(text),
+                other => Value::Str(txn::cell_text(&other)),
+            };
+        }
         match value {
             BlockValue::Null => Value::Null,
             // The typed frame distinguishes SQL NULL from a stored VARCHAR.
