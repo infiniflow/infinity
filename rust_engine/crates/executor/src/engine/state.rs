@@ -1083,13 +1083,19 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
                 _ => Value::Str(encode_cell_stored(lit, Some(t))),
             };
         }
-        // Narrow integer columns use the append buffer's conversion: float to
-        // i64 first, then narrow (wrap) to the column width. The typed WAL
-        // casts floats directly to the narrow type and saturates, so
-        // canonicalizing here keeps memory, Block and WAL identical.
-        if let crate::blocks::engine::Coercion::Narrow(narrow) =
-            crate::blocks::engine::coercion_of(t)
-        {
+        // Integer columns truncate to i64 first; narrow columns then wrap
+        // to their declared width. BIGINT keeps the i64 unchanged. Normalize
+        // before both storage and WAL so neither retains a fractional value.
+        let integer_cast: Option<fn(i64) -> i64> = match crate::blocks::engine::coercion_of(t) {
+            crate::blocks::engine::Coercion::Narrow(narrow) => Some(narrow),
+            _ if t.trim().eq_ignore_ascii_case("BIGINT")
+                || t.trim().eq_ignore_ascii_case("INT64") =>
+            {
+                Some(|v| v)
+            }
+            _ => None,
+        };
+        if let Some(integer_cast) = integer_cast {
             let parsed = match lit {
                 Literal::Null => return Value::Null,
                 Literal::Int(v) => Some(*v),
@@ -1103,7 +1109,7 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
                 Literal::Array(_) | Literal::Vector(_) => None,
             };
             if let Some(v) = parsed {
-                return Value::Int(narrow(v));
+                return Value::Int(integer_cast(v));
             }
         }
     }

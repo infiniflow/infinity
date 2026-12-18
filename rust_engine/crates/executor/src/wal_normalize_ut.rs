@@ -737,3 +737,46 @@ async fn later_batch_post_commit_error_does_not_advise_duplicate_resubmission() 
     assert!(message.contains("may also have applied rows"), "{message}");
     assert!(!message.contains("resubmit from row"), "{message}");
 }
+
+#[tokio::test]
+async fn bigint_insert_float_and_numeric_text_agree_across_memory_block_and_wal() {
+    check_memory_block_wal(
+        &["CREATE TABLE t (id INT, b BIGINT);"],
+        "INSERT INTO t VALUES (1,7.5), (2,'7.5'), (3,-7.5), (4,' -7.5 '),          (5,'9007199254740993'), (6,'9223372036854775807'),          (7,'-9223372036854775808'), (8,NULL);",
+        &[
+            vec![Value::Int(1), Value::Int(7)],
+            vec![Value::Int(2), Value::Int(7)],
+            vec![Value::Int(3), Value::Int(-7)],
+            vec![Value::Int(4), Value::Int(-7)],
+            vec![Value::Int(5), Value::Int(9_007_199_254_740_993)],
+            vec![Value::Int(6), Value::Int(i64::MAX)],
+            vec![Value::Int(7), Value::Int(i64::MIN)],
+            vec![Value::Int(8), Value::Null],
+        ],
+    ).await;
+}
+
+#[tokio::test]
+async fn bigint_update_float_and_numeric_text_agree_across_memory_block_and_wal() {
+    for (expression, value) in [
+        ("7.0", Value::Int(7)),
+        ("7.5", Value::Int(7)),
+        ("'7.5'", Value::Int(7)),
+        ("-7.5", Value::Int(-7)),
+        ("' -7.5 '", Value::Int(-7)),
+        ("'9007199254740993'", Value::Int(9_007_199_254_740_993)),
+        ("'9223372036854775807'", Value::Int(i64::MAX)),
+        ("'-9223372036854775808'", Value::Int(i64::MIN)),
+        ("NULL", Value::Null),
+    ] {
+        check_memory_block_wal(
+            &[
+                "CREATE TABLE t (id INT, b BIGINT);",
+                "INSERT INTO t VALUES (1,0);",
+            ],
+            &format!("UPDATE t SET b={expression} WHERE id=1;"),
+            &[vec![Value::Int(1), value]],
+        )
+        .await;
+    }
+}
