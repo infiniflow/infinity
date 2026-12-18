@@ -900,6 +900,88 @@ async fn concurrent_patched_increments_do_not_lose_updates() {
 }
 
 #[tokio::test]
+async fn float_column_trunc_matches_reference_before_and_after_patch() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, c3 FLOAT);")
+        .await
+        .unwrap();
+    e.execute("INSERT INTO t VALUES (1, 2.1),(2, 2.123);")
+        .await
+        .unwrap();
+    assert_eq!(
+        flat(rows(&e, "SELECT trunc(c3, 2) FROM t ORDER BY id;").await),
+        vec!["2.10", "2.12"],
+        "unflushed INSERT must not change the Rust engine's trunc behavior"
+    );
+    e.flush().await.unwrap();
+    assert_eq!(
+        flat(rows(&e, "SELECT trunc(c3, 2) FROM t ORDER BY id;").await),
+        vec!["2.10", "2.12"]
+    );
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("UPDATE t SET c3 = 2.1 WHERE id = 1;")
+        .await
+        .unwrap();
+    assert_eq!(e.patch_cell_count("t"), 1);
+    assert_eq!(
+        flat(rows(&e, "SELECT trunc(c3, 2) FROM t ORDER BY id;").await),
+        vec!["2.10", "2.12"]
+    );
+    e.flush().await.unwrap();
+    assert_eq!(e.patch_cell_count("t"), 0);
+    assert_eq!(
+        flat(rows(&e, "SELECT trunc(c3, 2) FROM t ORDER BY id;").await),
+        vec!["2.10", "2.12"]
+    );
+}
+
+#[tokio::test]
+async fn full_index_build_uses_a_fresh_snapshot_for_patched_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, flag BOOL);")
+        .await
+        .unwrap();
+    e.execute("CREATE INDEX tf ON t (flag);").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,true),(2,false);")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    let index_id = e.storage.catalog.indexes_of_table("t").unwrap()[0].id;
+    let old_read_ts = e.current_ts();
+    let _old_snapshot = ReadTsGuard::enter(old_read_ts);
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("UPDATE t SET flag = false WHERE id = 1;")
+        .await
+        .unwrap();
+    assert!(e
+        .index_lookup("t", "flag", &Literal::Str("false".into()))
+        .is_none());
+
+    // Rebuild while the caller still has a pre-patch read_ts: the full build
+    // must sample its own fresh snapshot together with the epoch, so its
+    // postings include the settled patch and it may clear stale.
+    e.build_secondary_index("t".into(), "flag".into(), index_id)
+        .await
+        .unwrap();
+    assert_eq!(
+        e.index_lookup("t", "flag", &Literal::Str("false".into()))
+            .expect("fresh build postings")
+            .len(),
+        2
+    );
+    assert_eq!(
+        flat(rows(&e, "SELECT id FROM t WHERE flag = false ORDER BY id;").await),
+        vec!["1", "2"]
+    );
+}
+
+#[tokio::test]
 async fn a_rebuild_cannot_clear_a_mark_from_an_uncommitted_patch() {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::open_async(dir.path(), Default::default())

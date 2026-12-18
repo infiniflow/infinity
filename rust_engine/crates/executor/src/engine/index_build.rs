@@ -80,6 +80,8 @@ struct SecondaryBuild {
     disk: SecondaryDiskChunks,
     low: SecondaryLowChunks,
     meta: Vec<(u64, usize)>,
+    /// Fresh read snapshot sampled together with the stale-mark epoch.
+    read_ts: u64,
 }
 
 /// One secondary index column's readers, snapshotted under the table lock so
@@ -455,7 +457,25 @@ impl Engine {
             // may have left its chunks/tail inexact: keep skipping the index
             // until a full rebuild clears the mark.
             let marker = dir.join("stale_postings");
-            if marker.is_file() || storage::chunk_store::chunk_store().read(&marker).is_ok() {
+            let marker_present = if marker.is_file() {
+                true
+            } else {
+                match storage::chunk_store::chunk_store().read(&marker) {
+                    Ok(_) => true,
+                    // Only a genuinely absent marker means the index is fresh;
+                    // an I/O or decode error must leave it stale (skipped) so
+                    // stale postings can never be trusted.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        common::log_warn!(
+                            "stale marker check failed for {table}.{}: {e}; treating as stale",
+                            im.column
+                        );
+                        true
+                    }
+                }
+            };
+            if marker_present {
                 entry.secondary.stale.insert(im.id);
             }
         }
@@ -1371,8 +1391,9 @@ impl Engine {
         index_id: u64,
         only_segment: Option<u32>,
     ) -> Result<()> {
-        let build_epoch = self.patch_mark_epoch(table);
-        let (mut build, spans) = self.start_secondary_build(table, column, index_id)?;
+        let (build_epoch, build_read_ts) = self.patch_build_snapshot(table);
+        let (mut build, spans) =
+            self.start_secondary_build(table, column, index_id, build_read_ts)?;
         for (segment, slots) in spans {
             if only_segment.is_none_or(|id| id == segment) {
                 self.build_secondary_segment(&mut build, segment, slots)?;
@@ -1407,9 +1428,11 @@ impl Engine {
         let scheduler = crate::scheduler::scheduler();
         let engine = self.clone_owned();
         let clear_table = table.clone();
-        let build_epoch = self.patch_mark_epoch(&table);
+        let (build_epoch, build_read_ts) = self.patch_build_snapshot(&table);
         let (mut build, spans) = scheduler
-            .spawn_blocking(move || engine.start_secondary_build(&table, &column, index_id))
+            .spawn_blocking(move || {
+                engine.start_secondary_build(&table, &column, index_id, build_read_ts)
+            })
             .await?;
         for (segment, slots) in spans {
             let engine = self.clone_owned();
@@ -1443,6 +1466,7 @@ impl Engine {
         table: &str,
         column: &str,
         index_id: u64,
+        read_ts: u64,
     ) -> Result<(SecondaryBuild, std::collections::BTreeMap<u32, u64>)> {
         // Every secondary column has a chunk form, so the build only reads the
         // indexed column (not the wide vectors in the same row): `index_lookup`
@@ -1527,6 +1551,7 @@ impl Engine {
             disk: Vec::new(),
             low: Vec::new(),
             meta: Vec::new(),
+            read_ts,
         };
         Ok((build, spans))
     }
@@ -1570,8 +1595,10 @@ impl Engine {
             std::collections::BTreeMap::from([(u64::from(segment), (0, (slots - 1) as u32))]);
         let keyed: std::collections::HashSet<u64>;
         let start = (segment as usize) << 32;
-        let rows =
-            self.fetch_rows_with_ids_projected_in(table, col_idx, start..start + slots as usize)?;
+        let read_ts = build.read_ts;
+        let rows = crate::engine::state::with_pool_read_ts(read_ts, || {
+            self.fetch_rows_with_ids_projected_in(table, col_idx, start..start + slots as usize)
+        })?;
         if low_card {
             // `SecondaryIndexDataLowCardinalityT`: unique keys, each with one
             // bitmap of segment offsets (`secondary_index_data_impl.cpp:284`).
@@ -4101,10 +4128,24 @@ impl Engine {
     /// looking at: a dump moves both, but only the buffers hold decoded
     /// `Value`s, which is the expensive shape.
     pub(crate) fn row_buffer_bytes(&self) -> u64 {
-        let tables = self.tables.lock().unwrap();
-        tables
-            .values()
-            .map(|entry| entry.unsealed_bytes() as u64)
+        let entries: Vec<(usize, crate::blocks::PatchHandle)> = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .values()
+                .map(|entry| {
+                    (
+                        entry.pending_unsealed_bytes(),
+                        std::sync::Arc::clone(&entry.patches),
+                    )
+                })
+                .collect()
+        };
+        entries
+            .into_iter()
+            .map(|(pending, patches)| {
+                let patch_bytes = patches.read().map(|journal| journal.bytes()).unwrap_or(0);
+                pending.saturating_add(patch_bytes) as u64
+            })
             .sum()
     }
 
@@ -4904,6 +4945,7 @@ impl Engine {
 
     /// The table's stale-mark/commit epoch, captured by a rebuild before it
     /// starts reading rows.
+    #[allow(dead_code)]
     pub(crate) fn patch_mark_epoch(&self, table: &str) -> u64 {
         let tkey = self.table_key(table);
         let tables = self.tables.lock().unwrap();

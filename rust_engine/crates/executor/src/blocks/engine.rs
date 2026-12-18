@@ -1846,6 +1846,12 @@ impl Engine {
         {
             self.write_table_patch_floor(&table, final_patch_floor)?;
         }
+        // A cell still in the journal was not foldable yet (a reader with an
+        // older `read_ts` is live): keep the table dirty so a later checkpoint
+        // retries once that reader is gone. Read it before taking `tables`:
+        // readers hold the journal guard while `note_table_access` takes
+        // `tables`, so nesting `tables` -> journal would invert the lock order.
+        let patches_left = !patch_handle.read().unwrap().is_empty();
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey.clone()).or_default();
         entry.block_index = None;
@@ -1893,10 +1899,6 @@ impl Engine {
         // The mark retires only when nothing is left to write and no commit
         // landed while this one ran.
         let covered = entry.mirror_epoch == epoch && entry.pending_rows.is_empty();
-        // A cell still in the journal was not foldable yet (a reader with an
-        // older `read_ts` is live): keep the table dirty so a later checkpoint
-        // retries once that reader is gone.
-        let patches_left = !patch_handle.read().unwrap().is_empty();
         entry.mirror_dirty = !covered || patches_left;
         drop(tables);
         Ok(written)
@@ -3786,14 +3788,30 @@ impl Engine {
         &self,
         mirrored: impl Fn(BlockId, u64) -> bool,
     ) -> Result<std::collections::HashMap<String, u64>> {
+        Ok(self.replay_block_floors_with_ids(mirrored)?.0)
+    }
+
+    /// The same floors keyed both by the WAL's qualified table name (for
+    /// append/delete replay) and by the stable catalog table id (so a patch
+    /// frame still finds its table after a rename and never inherits a new
+    /// table's floor via a reused name).
+    pub(crate) fn replay_block_floors_with_ids(
+        &self,
+        mirrored: impl Fn(BlockId, u64) -> bool,
+    ) -> Result<(
+        std::collections::HashMap<String, u64>,
+        std::collections::HashMap<u64, u64>,
+    )> {
         let mut floors = std::collections::HashMap::new();
+        let mut by_id = std::collections::HashMap::new();
         for meta in self.storage.catalog.list_tables()? {
             let floor = self.block_replay_floor(&meta.name, &mirrored)?;
             // The replay names a table the way the WAL does (`default_db.t`), so
             // the key has to be that form even when the catalog lists a bare one.
             floors.insert(self.qualified_table(&meta.name), floor);
+            by_id.insert(meta.id, floor);
         }
-        Ok(floors)
+        Ok((floors, by_id))
     }
 
     /// Rebuilds a table's rows **and the append/delete journals** from its block
@@ -12086,8 +12104,28 @@ pub(crate) fn coercion_of(ty: &str) -> Coercion {
         "TINYINT" | "INT8" => Coercion::Narrow(|n| (n as i8) as i64),
         "SMALLINT" | "INT16" => Coercion::Narrow(|n| (n as i16) as i64),
         "INT" | "INTEGER" | "INT32" => Coercion::Narrow(|n| (n as i32) as i64),
-        "FLOAT" | "REAL" | "FLOAT32" => Coercion::Float32,
         _ => Coercion::None,
+    }
+}
+
+/// Column coercion for an in-place patch assignment. A `FLOAT` assignment is
+/// rounded to binary32 before it enters the journal and WAL literal, matching
+/// the value the block file stores; ordinary inserts keep the engine's
+/// established append-buffer representation (only the patch path needs this).
+pub(crate) fn patch_coercion_of(ty: &str) -> Coercion {
+    let upper = ty.trim().to_ascii_uppercase();
+    let head = upper
+        .split('(')
+        .next()
+        .unwrap_or("")
+        .split(',')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if matches!(head, "FLOAT" | "REAL" | "FLOAT32") {
+        Coercion::Float32
+    } else {
+        coercion_of(ty)
     }
 }
 

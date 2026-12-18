@@ -548,26 +548,51 @@ impl Engine {
         // figure that is only ever reported.
         let mapped_resident = storage::mapped::mapped_resident_by_table();
         let mapped_extent = storage::mapped::mapped_extent_by_table();
-        let tables = self.tables.lock().unwrap();
-        tables
-            .iter()
-            .filter_map(|(key, entry)| {
-                let unsealed = entry.unsealed_bytes() + entry.memindex_bytes;
-                let marks: usize = entry
-                    .unsealed_marks
-                    .values()
-                    .map(|mark| mark.load(Ordering::Relaxed) as usize)
-                    .sum();
-                if unsealed == 0 && marks == 0 {
+        struct Snapshot {
+            key: String,
+            pending: usize,
+            patches: crate::blocks::PatchHandle,
+            memindex_bytes: usize,
+            marks: usize,
+            last_attempt_ts: u64,
+            dump_failures: u32,
+        }
+        // Snapshot everything that lives under `tables` and release it before
+        // touching journal locks, catalog lookups or mapping tables.
+        let snapshots: Vec<Snapshot> = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .iter()
+                .map(|(key, entry)| Snapshot {
+                    key: key.clone(),
+                    pending: entry.pending_unsealed_bytes(),
+                    patches: std::sync::Arc::clone(&entry.patches),
+                    memindex_bytes: entry.memindex_bytes,
+                    marks: entry
+                        .unsealed_marks
+                        .values()
+                        .map(|mark| mark.load(Ordering::Relaxed) as usize)
+                        .sum(),
+                    last_attempt_ts: entry.last_attempt_ts,
+                    dump_failures: entry.dump_failures,
+                })
+                .collect()
+        };
+        snapshots
+            .into_iter()
+            .filter_map(|s| {
+                let patch_bytes = s.patches.read().map(|journal| journal.bytes()).unwrap_or(0);
+                let base = s.pending.saturating_add(patch_bytes);
+                if base.saturating_add(s.memindex_bytes) == 0 && s.marks == 0 {
                     return None;
                 }
-                let memindex = if marks > 0 {
+                let memindex = if s.marks > 0 {
                     // The cached figure is what ordering uses; fall back to the
                     // mark count when the cache has not caught up (a
                     // `CREATE INDEX` never refreshes it).
-                    entry.memindex_bytes.max(marks)
+                    s.memindex_bytes.max(s.marks)
                 } else {
-                    entry.memindex_bytes
+                    s.memindex_bytes
                 };
                 // The mapping registry keys by catalog table id (`tbl_<id>` in the
                 // data path), and the catalog answers from its in-memory table
@@ -575,7 +600,7 @@ impl Engine {
                 let table_id = self
                     .storage
                     .catalog
-                    .get_table_by_name(key)
+                    .get_table_by_name(&s.key)
                     .ok()
                     .flatten()
                     .map(|meta| meta.id);
@@ -586,12 +611,12 @@ impl Engine {
                     .and_then(|id| mapped_extent.get(&id).copied())
                     .unwrap_or(0);
                 Some(TableStat {
-                    key: key.clone(),
-                    unsealed_bytes: (entry.unsealed_bytes() + memindex) as u64,
+                    key: s.key,
+                    unsealed_bytes: base.saturating_add(memindex) as u64,
                     mapped_resident: resident,
                     mapped_extent: extent,
-                    last_attempt_ts: entry.last_attempt_ts,
-                    dump_failures: entry.dump_failures,
+                    last_attempt_ts: s.last_attempt_ts,
+                    dump_failures: s.dump_failures,
                 })
             })
             .collect()
@@ -600,11 +625,19 @@ impl Engine {
     /// Whether one table has anything the loop could release: buffered rows or a
     /// non-zero index mark.
     pub(crate) fn table_has_unsealed(&self, key: &str) -> bool {
-        let tables = self.tables.lock().unwrap();
-        let Some(entry) = tables.get(key) else {
-            return false;
+        let (pending, patches, marks_nonempty) = {
+            let tables = self.tables.lock().unwrap();
+            let Some(entry) = tables.get(key) else {
+                return false;
+            };
+            (
+                entry.pending_unsealed_bytes(),
+                std::sync::Arc::clone(&entry.patches),
+                !entry.unsealed_marks_are_empty(),
+            )
         };
-        entry.unsealed_bytes() > 0 || !entry.unsealed_marks_are_empty()
+        let patch_bytes = patches.read().map(|journal| journal.bytes()).unwrap_or(0);
+        pending.saturating_add(patch_bytes) > 0 || marks_nonempty
     }
 
     /// Dumps one table's unsealed data. Returns whether it released anything.
@@ -799,18 +832,13 @@ impl Engine {
                 .and_then(|e| e.append_ts.as_ref().and_then(|ts| ts.last().copied()))
                 .unwrap_or(0)
         };
-        let newest_patch = {
+        let patches = {
             let tables = self.tables.lock().unwrap();
-            tables
-                .get(key)
-                .map(|e| {
-                    e.patches
-                        .read()
-                        .map(|journal| journal.max_ts())
-                        .unwrap_or(0)
-                })
-                .unwrap_or(0)
+            tables.get(key).map(|e| std::sync::Arc::clone(&e.patches))
         };
+        let newest_patch = patches
+            .map(|handle| handle.read().map(|journal| journal.max_ts()).unwrap_or(0))
+            .unwrap_or(0);
         self.checkpoint_ts().max(newest).max(newest_patch)
     }
 
@@ -819,11 +847,22 @@ impl Engine {
     /// The plan calls this `unsealed_live`; the suffix is only there to keep it
     /// distinct from the `TableEntry` accessors it composes.
     fn unsealed_live_of(&self, key: &str) -> usize {
-        let buffered = {
+        let (pending, patches) = {
             let tables = self.tables.lock().unwrap();
-            tables.get(key).map(|e| e.unsealed_bytes()).unwrap_or(0)
+            tables
+                .get(key)
+                .map(|e| {
+                    (
+                        e.pending_unsealed_bytes(),
+                        std::sync::Arc::clone(&e.patches),
+                    )
+                })
+                .unwrap_or((0, Default::default()))
         };
-        buffered + self.memindex_bytes_of(key)
+        let patch_bytes = patches.read().map(|journal| journal.bytes()).unwrap_or(0);
+        pending
+            .saturating_add(patch_bytes)
+            .saturating_add(self.memindex_bytes_of(key))
     }
 
     /// [`Self::unsealed_live_of`] for a test that asserts the byte figure did

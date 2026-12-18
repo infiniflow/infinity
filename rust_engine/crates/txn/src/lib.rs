@@ -2112,6 +2112,29 @@ impl TxnManager {
         deletes: &mut Vec<ReplayedDelete>,
         patches: &mut Vec<ReplayedPatch>,
     ) -> Result<usize> {
+        self.recover_into_floors_with_ids(
+            checkpoint_ts,
+            block_floors,
+            &std::collections::HashMap::new(),
+            appends,
+            deletes,
+            patches,
+        )
+        .await
+    }
+
+    /// [`Self::recover_into_floors`] plus per-table floors keyed by the stable
+    /// catalog table id, used to gate `WalCmd::Patch` frames (whose table may
+    /// have been renamed after the frame was written).
+    pub async fn recover_into_floors_with_ids(
+        &self,
+        checkpoint_ts: TxnTimeStamp,
+        block_floors: &std::collections::HashMap<String, TxnTimeStamp>,
+        block_id_floors: &std::collections::HashMap<u64, TxnTimeStamp>,
+        appends: &mut Vec<ReplayedAppend>,
+        deletes: &mut Vec<ReplayedDelete>,
+        patches: &mut Vec<ReplayedPatch>,
+    ) -> Result<usize> {
         let table_floor = |table: &str| -> TxnTimeStamp {
             block_floors
                 .get(table)
@@ -2219,8 +2242,14 @@ impl TxnManager {
                             // In-place update cells live in the patch journal
                             // (never in a block file until a checkpoint folds
                             // them), so the table's block floor cannot cover
-                            // them: replay iff the frame is above it.
-                            if entry.commit_ts > table_floor(&join_table(&db_name, &table_name)) {
+                            // them: replay iff the frame is above it. Gate by
+                            // stable table id, not the possibly reused name.
+                            let patch_floor = table_id
+                                .parse::<u64>()
+                                .ok()
+                                .and_then(|id| block_id_floors.get(&id).copied())
+                                .unwrap_or(0);
+                            if entry.commit_ts > patch_floor {
                                 patches.push(ReplayedPatch {
                                     table: join_table(&db_name, &table_name),
                                     table_id: table_id.parse().unwrap_or(u64::MAX),

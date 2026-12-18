@@ -403,3 +403,63 @@ fn split_locator(
 fn unsupported_locator(details: &str) -> QueryError {
     QueryError::new("0A000", format!("unsupported PostgreSQL {details}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_located_update_bypasses_in_place_patch_and_stales_the_locator() {
+        let dir = tempfile::tempdir().unwrap();
+        let e = Arc::new(
+            Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap(),
+        );
+        e.install_engine_handle();
+        e.execute("CREATE TABLE t (id INT, a INT);").await.unwrap();
+        e.execute("SET CONFIG patch_update on").await.unwrap();
+        e.execute("INSERT INTO t VALUES (1,10),(2,20);")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+        let meta = e.table_meta("t").unwrap();
+        let table_oid = relation_oid(&e, "t", &meta).unwrap();
+        let read_ts = e.current_ts() + 1;
+        let locator = RowLocator {
+            table_oid,
+            tid: tuple_id(0).unwrap(),
+            xmin: RowVersions::new(&e, "t", meta.id, read_ts).xmin(0).unwrap(),
+        };
+        let values = || async {
+            let mut out: Vec<String> = e
+                .fetch_rows("t")
+                .await
+                .unwrap()
+                .into_iter()
+                .map(|row| format!("{}|{}", row[0].to_slt_string(), row[1].to_slt_string()))
+                .collect();
+            out.sort();
+            out
+        };
+
+        scope(locator, async {
+            e.execute("UPDATE t SET a = 99 WHERE id = 1;")
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(e.patch_cell_count("t"), 0, "located UPDATE must not patch");
+        assert_eq!(values().await, vec!["1|99", "2|20"]);
+
+        // The old locator pointed at the old sequence; delete+append changed
+        // it, so repeating the write with the stale locator matches no rows.
+        scope(locator, async {
+            e.execute("UPDATE t SET a = 111 WHERE id = 1;")
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(values().await, vec!["1|99", "2|20"]);
+    }
+}

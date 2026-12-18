@@ -5987,26 +5987,23 @@ impl TableEntry {
     /// the write path, where walking a million rows would cost more than the
     /// memory it reports. Approximate by design - it is a quota input, not a
     /// byte-exact report.
+    #[allow(dead_code)]
     pub(crate) fn unsealed_bytes(&self) -> usize {
-        // The buffer is columnar, so the structure's own overhead is a small
-        // fixed amount per column - and **nothing** when no row is buffered:
-        // an empty table must report zero, or every quota check counts the
-        // columns of every table it has ever seen. In-place update cells are
-        // unsealed memory too: their journal bytes join the ledger so the
-        // memory governor dumps (and folds) a table whose only resident write
-        // is a patch journal.
-        let pending = if self.pending_rows.is_empty() {
+        // Kept for the quota tests; the production ledger callers combine
+        // `pending_unsealed_bytes()` with the journal bytes outside `tables`
+        // so no patch lock is ever taken while `tables` is held.
+        self.pending_unsealed_bytes()
+    }
+
+    /// The append-buffer part of the unsealed ledger, readable while the table
+    /// registry lock is held without taking the journal lock.
+    pub(crate) fn pending_unsealed_bytes(&self) -> usize {
+        if self.pending_rows.is_empty() {
             0
         } else {
             self.pending_bytes
                 + self.pending_rows.column_count() * std::mem::size_of::<Vec<Value>>()
-        };
-        let patches = self
-            .patches
-            .read()
-            .map(|journal| journal.bytes())
-            .unwrap_or(0);
-        pending.saturating_add(patches)
+        }
     }
 
     /// Records that this table's rows changed.

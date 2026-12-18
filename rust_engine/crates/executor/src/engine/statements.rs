@@ -981,7 +981,8 @@ impl Engine {
         // checkpoint raised it above another table's rows that were still only
         // in the append buffer, and the replay then skipped their tail
         // (`ix_08: 238 rows after restart, expected 325`).
-        let floors = engine.replay_block_floors(|id, ts| stamps.mirrored(id, ts))?;
+        let (floors, floor_ids) =
+            engine.replay_block_floors_with_ids(|id, ts| stamps.mirrored(id, ts))?;
         drop(stamps);
         mark("recover_blocks");
         // Two floors, because the two halves of a commit reach the disk in
@@ -997,9 +998,10 @@ impl Engine {
             let mut replayed_patches = Vec::new();
             engine
                 .txn
-                .recover_into_floors(
+                .recover_into_floors_with_ids(
                     applied,
                     &floors,
+                    &floor_ids,
                     &mut replayed_appends,
                     &mut replayed_deletes,
                     &mut replayed_patches,

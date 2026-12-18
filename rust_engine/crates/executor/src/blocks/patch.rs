@@ -424,6 +424,21 @@ impl Engine {
             .min()
     }
 
+    /// Samples a full-index build's epoch and its fresh read snapshot in one
+    /// critical section. A settled patch is reflected in both (so the build
+    /// reads its cells and may clear stale); an in-flight patch either bumps
+    /// the epoch when it settles or its pending count blocks the clear.
+    pub(crate) fn patch_build_snapshot(&self, table: &str) -> (u64, u64) {
+        let key = self.table_key(table);
+        let tables = self.tables.lock().unwrap();
+        let epoch = tables
+            .get(&key)
+            .map(|entry| entry.secondary.patch_mark_epoch)
+            .unwrap_or(0);
+        let read_ts = self.txn.current_ts().saturating_add(1);
+        (epoch, read_ts)
+    }
+
     /// Registers an in-flight patch update that is about to mark this table's
     /// indexes stale; dropping the guard clears the in-flight count after the
     /// commit (or failure) finishes. A rebuild's stale-clear checks this count
@@ -564,22 +579,31 @@ impl Engine {
         if self.oldest_active_read_ts().is_some() || self.txn.oldest_alive_ts() != 0 {
             return;
         }
-        let mut emptied = Vec::new();
-        {
+        // Snapshot handles and live segment sets under `tables`, then release
+        // it before taking journal write locks: readers hold a journal read
+        // guard across block access, which takes `tables` (`note_table_access`),
+        // so `tables` -> journal must never be nested.
+        let snapshot: Vec<(String, PatchHandle, std::collections::HashSet<u32>)> = {
             let tables = self.tables.lock().unwrap();
-            for (key, entry) in tables.iter() {
-                if entry.segments.is_empty() {
-                    continue;
-                }
-                let live: std::collections::HashSet<u32> = entry.segments.keys().copied().collect();
-                let mut journal = entry.patches.write().unwrap();
-                if journal.is_empty() {
-                    continue;
-                }
-                let removed = journal.prune_rows(|row| live.contains(&((row >> 32) as u32)));
-                if removed > 0 && journal.is_empty() {
-                    emptied.push(key.clone());
-                }
+            tables
+                .iter()
+                .filter(|(_, entry)| !entry.segments.is_empty())
+                .map(|(key, entry)| {
+                    let live: std::collections::HashSet<u32> =
+                        entry.segments.keys().copied().collect();
+                    (key.clone(), std::sync::Arc::clone(&entry.patches), live)
+                })
+                .collect()
+        };
+        let mut emptied = Vec::new();
+        for (key, handle, live) in snapshot {
+            let mut journal = handle.write().unwrap();
+            if journal.is_empty() {
+                continue;
+            }
+            let removed = journal.prune_rows(|row| live.contains(&((row >> 32) as u32)));
+            if removed > 0 && journal.is_empty() {
+                emptied.push(key);
             }
         }
         for key in emptied {

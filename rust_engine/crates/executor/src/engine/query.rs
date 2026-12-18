@@ -3323,9 +3323,16 @@ impl Engine {
             // appended or deleted and the other indexes are not touched. The
             // WAL block and typed encode also carry only the changed columns,
             // so the cost does not grow with the table's width.
-            if let Some(plan) =
+            // A located UPDATE must keep delete+append semantics: the new
+            // sequence/xmin is what makes an old PostgreSQL locator stale
+            // (match zero rows). In-place patching preserves the sequence and
+            // the block's xmin, so bypass it for located writes.
+            let patch_plan = if locator.is_none() {
                 self.patch_update_columns(table, &schema, &types, &changed_columns, &to_del)
-            {
+            } else {
+                None
+            };
+            if let Some(plan) = patch_plan {
                 // The append buffer coerces each cell to its column type
                 // when a row enters it (`refresh_block_mirror_rows`); the
                 // in-place path skips that buffer, so it coerces here.
@@ -3336,7 +3343,7 @@ impl Engine {
                 let coercions: Vec<crate::blocks::engine::Coercion> = plan
                     .iter()
                     .map(|(pos, _)| {
-                        crate::blocks::engine::coercion_of(
+                        crate::blocks::engine::patch_coercion_of(
                             types.get(*pos).map(String::as_str).unwrap_or(""),
                         )
                     })
