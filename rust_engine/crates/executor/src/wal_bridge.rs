@@ -157,6 +157,15 @@ pub fn data_type_from_json(doc: Option<&Json>) -> DataType {
             precision: info("precision").unwrap_or(0),
             scale: info("scale").unwrap_or(0),
         },
+        // An ARRAY's catalog `type_info` is the element's whole DataType
+        // object (`catalog::value_format::array_type_info`), so the element
+        // has to be converted recursively to keep nested arrays and any
+        // element type parameters. A missing or unknown element type stays
+        // `Invalid` through the same discriminant fallback as every other
+        // type instead of being defaulted to a concrete type.
+        LogicalType::Array => {
+            TypeInfo::Array(Box::new(data_type_from_json(extract(&doc, ".type_info"))))
+        }
         _ => TypeInfo::None,
     };
     DataType {
@@ -1459,6 +1468,104 @@ mod tests {
                 store_type: SparseStoreType::Sort
             }
         );
+    }
+
+    #[test]
+    fn array_type_conversion_preserves_nested_and_parameterized_elements() {
+        let cases = [
+            (
+                "ARRAY(INT)",
+                DataType {
+                    logical_type: LogicalType::Array,
+                    type_info: TypeInfo::Array(Box::new(DataType::new(LogicalType::Integer))),
+                },
+            ),
+            (
+                "ARRAY(ARRAY(INT))",
+                DataType {
+                    logical_type: LogicalType::Array,
+                    type_info: TypeInfo::Array(Box::new(DataType {
+                        logical_type: LogicalType::Array,
+                        type_info: TypeInfo::Array(Box::new(DataType::new(LogicalType::Integer))),
+                    })),
+                },
+            ),
+            (
+                "ARRAY(DECIMAL(10,2))",
+                DataType {
+                    logical_type: LogicalType::Array,
+                    type_info: TypeInfo::Array(Box::new(DataType {
+                        logical_type: LogicalType::Decimal,
+                        type_info: TypeInfo::Decimal {
+                            precision: 10,
+                            scale: 2,
+                        },
+                    })),
+                },
+            ),
+            (
+                "ARRAY(EMBEDDING(FLOAT,4))",
+                DataType {
+                    logical_type: LogicalType::Array,
+                    type_info: TypeInfo::Array(Box::new(DataType {
+                        logical_type: LogicalType::Embedding,
+                        type_info: TypeInfo::Embedding {
+                            element_type: EmbeddingDataType::Float,
+                            dimension: 4,
+                        },
+                    })),
+                },
+            ),
+        ];
+        for (text, expected) in cases {
+            let dt = data_type_of_text(text).unwrap_or_else(|| panic!("catalog type for {text}"));
+            assert_eq!(dt, expected, "catalog -> WAL type for {text}");
+        }
+    }
+
+    #[test]
+    fn array_create_table_wal_roundtrips_element_types() {
+        let records = [
+            r#"{"column_id":0,"column_name":"a0","column_type":{"data_type":15,"type_info":{"data_type":3}},"default":{"type":4}}"#,
+            r#"{"column_id":1,"column_name":"a1","column_type":{"data_type":15,"type_info":{"data_type":15,"type_info":{"data_type":3}}},"default":{"type":4}}"#,
+            r#"{"column_id":2,"column_name":"a2","column_type":{"data_type":15,"type_info":{"data_type":6,"type_info":{"precision":10,"scale":2}}},"default":{"type":4}}"#,
+            r#"{"column_id":3,"column_name":"a3","column_type":{"data_type":15,"type_info":{"data_type":23,"type_info":{"dimension":4,"embedding_type":5}}},"default":{"type":4}}"#,
+        ];
+        let cols: Vec<ColumnRecord> = records
+            .iter()
+            .map(|s| ColumnRecord::from_json(s).unwrap())
+            .collect();
+        let td = table_def_from_columns("default_db", "arr", &cols);
+        let cmd = WalCmd::CreateTable {
+            db_name: "default_db".into(),
+            db_id: "1".into(),
+            table_id: "0".into(),
+            table_def: td,
+        };
+        let entry = storage::WalEntry::new(1, 8, vec![cmd]);
+        let mut bytes = Vec::new();
+        entry.write_adv(&mut bytes);
+        let (decoded, used) =
+            storage::WalEntry::read_adv(&bytes).expect("ARRAY CreateTable WAL decodes");
+        assert_eq!(used, bytes.len());
+        assert_eq!(decoded, entry);
+    }
+
+    #[test]
+    fn array_type_with_missing_or_invalid_element_is_not_defaulted() {
+        for text in [
+            r#"{"data_type":15}"#,
+            r#"{"data_type":15,"type_info":{"data_type":999}}"#,
+        ] {
+            let doc = parse(text).unwrap();
+            let dt = data_type_from_json(Some(&doc));
+            assert_eq!(dt.logical_type, LogicalType::Array);
+            assert_eq!(
+                dt.type_info,
+                TypeInfo::Array(Box::new(DataType::new(LogicalType::Invalid))),
+                "missing/invalid element type must stay Invalid: {text}"
+            );
+        }
     }
 
     #[test]
