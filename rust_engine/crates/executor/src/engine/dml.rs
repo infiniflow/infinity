@@ -266,7 +266,9 @@ impl Engine {
         let mut complete = true;
         let mut readers: Vec<(u64, Arc<storage::secondary_segment::SecondarySegmentReader>)> =
             Vec::new();
-        for (segment, _, path) in self.catalog_index_files(table, index_id) {
+        let files = self.try_catalog_index_files(table, index_id);
+        complete &= files.is_ok();
+        for (segment, _, path) in files.unwrap_or_default() {
             match storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind) {
                 Ok(reader) => readers.push(((segment as u64) << 32, Arc::new(reader))),
                 Err(_) => complete = false,
@@ -280,6 +282,8 @@ impl Engine {
         let entry = tables.entry(tkey).or_default();
         if complete {
             entry.secondary.incomplete.remove(&index_id);
+        } else {
+            entry.secondary.incomplete.insert(index_id);
         }
         entry.secondary.disk.insert(index_id, readers);
         entry.secondary.chunk_meta.insert(index_id, meta);

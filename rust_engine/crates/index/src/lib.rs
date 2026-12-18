@@ -295,7 +295,12 @@ impl SecondaryIndex {
         let mut merged = (*self.snapshot()).clone();
         for (key, ids) in pending.iter() {
             match merged.get_mut(key) {
-                Some(existing) => existing.extend_from_slice(ids),
+                Some(existing) => {
+                    existing.extend_from_slice(ids);
+                    // Both maps charged a key header; the merged map owns one.
+                    self.bytes
+                        .fetch_sub(key.len() + 16 + 24, AtomicOrdering::Relaxed);
+                }
                 None => {
                     merged.insert(key.clone(), ids.clone());
                 }
@@ -963,6 +968,7 @@ mod tests {
         // A row appended to the same segment after the built prefix, plus one
         // from another segment, must both survive the prefix removal.
         idx.insert(b"k", base | 10);
+        idx.fold();
         idx.insert(b"k", 2u64 << 32);
         let before = idx.approx_bytes();
         idx.remove_segment_prefix(segment, 10);
