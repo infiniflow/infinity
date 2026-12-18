@@ -20161,6 +20161,60 @@ mod tests {
         assert!(probe.scored.as_ref().is_none_or(Vec::is_empty));
     }
 
+    /// An indexed INT column must not turn a numeric-string literal the
+    /// predicate matches into an empty, complete index answer. Both the exact
+    /// scan (no ANN index) and the filtered HNSW probe must keep the row
+    /// instead of short-circuiting on the false empty mask.
+    #[tokio::test]
+    async fn numeric_string_filter_keeps_matching_row_with_and_without_ann_index() {
+        for with_ann in [false, true] {
+            let dir = tempdir().unwrap();
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE ns (id INT, tag INT, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            e.execute(
+                "INSERT INTO ns VALUES \
+                 (1, 1, [0.0,1.0,2.0,3.0]), (2, 2, [1.0,2.0,3.0,4.0]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX ns_tag ON ns (tag);").await.unwrap();
+            if with_ann {
+                e.execute("CREATE INDEX ns_v ON ns (v) USING HNSW WITH (metric='l2');")
+                    .await
+                    .unwrap();
+            }
+            e.flush().await.unwrap();
+
+            let q = "SELECT id FROM ns SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = '1.0';";
+            assert_eq!(
+                rows(&e, q).await,
+                vec![vec!["1".to_string()]],
+                "the numeric string filter must keep the matching row (ann={with_ann})"
+            );
+
+            // The same predicate against the memory tail after the dump.
+            e.execute("INSERT INTO ns VALUES (3, 1, [0.0,1.0,2.0,3.0]);")
+                .await
+                .unwrap();
+            let mut got: Vec<String> = rows(&e, q)
+                .await
+                .into_iter()
+                .map(|r| r[0].clone())
+                .collect();
+            got.sort();
+            assert_eq!(
+                got,
+                vec!["1".to_string(), "3".to_string()],
+                "the numeric string filter must keep the matching tail row (ann={with_ann})"
+            );
+        }
+    }
+
     /// A row the index does not hold is scored exactly while the rest of the
     /// table keeps answering from the graph. Before §9.7 any mismatch between
     /// the labels and the live rows reverted to a full table scan - and a delete

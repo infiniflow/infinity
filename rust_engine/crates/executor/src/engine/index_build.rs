@@ -4894,6 +4894,23 @@ impl Engine {
             declared,
             sealing,
         } = self.secondary_snapshot(table, &tkey, column)?;
+        let schema = self.table_schema(table).unwrap_or_default();
+        let col = schema.iter().position(|c| c == column);
+        let column_type = declared.clone().unwrap_or_else(|| {
+            col.and_then(|ci| {
+                self.column_types(table)
+                    .ok()
+                    .and_then(|t| t.get(ci).cloned())
+            })
+            .unwrap_or_default()
+        });
+        // A lookup whose literal cannot be represented in the column's ordered
+        // key domain must fall back to predicate evaluation instead of
+        // reporting an empty, complete result: the predicate may still coerce
+        // the literal (e.g. an INT column against '1.0').
+        if key_domain(&column_type) == KeyDomain::Integer && want.trim().parse::<i64>().is_err() {
+            return None;
+        }
         // The tail holds the column's ordered key encoding, so the probe is the
         // same `text_to_key` the writer used, not the literal's text. A tail a
         // dump has just frozen is still authoritative for the rows its chunk
@@ -4913,8 +4930,6 @@ impl Engine {
             }
             out
         };
-        let schema = self.table_schema(table).unwrap_or_default();
-        let col = schema.iter().position(|c| c == column);
         // Candidate ids from the sealed chunks and the memory tail. The
         // liveness/`want` re-check runs afterwards, over one pass of row
         // texts: asking for a row inside these loops built a block cursor and
