@@ -465,7 +465,9 @@ impl Engine {
     /// snapshot timestamp), and every active read scope in this process caps it
     /// as a statement started before a commit must not see that commit.
     pub(crate) fn patch_fold_ts(&self, bound_ts: u64) -> u64 {
-        let mut fold = bound_ts;
+        // Only fold versions whose commit is already published; `bound_ts`
+        // may be ahead of the transaction clock (reclaim/full-rewrite bounds).
+        let mut fold = bound_ts.min(self.txn.current_ts());
         let alive = self.txn.oldest_alive_ts();
         if alive > 0 {
             fold = fold.min(alive);
@@ -579,25 +581,29 @@ impl Engine {
         if self.oldest_active_read_ts().is_some() || self.txn.oldest_alive_ts() != 0 {
             return;
         }
-        // Snapshot handles and live segment sets under `tables`, then release
-        // it before taking journal write locks: readers hold a journal read
-        // guard across block access, which takes `tables` (`note_table_access`),
-        // so `tables` -> journal must never be nested.
-        let snapshot: Vec<(String, PatchHandle, std::collections::HashSet<u32>)> = {
+        // Snapshot handles without reading segment membership under a nested
+        // lock, then hold each journal write lock before reading that table's
+        // current segments: journal -> tables is the same order readers use.
+        let snapshot: Vec<(String, PatchHandle)> = {
             let tables = self.tables.lock().unwrap();
             tables
                 .iter()
-                .filter(|(_, entry)| !entry.segments.is_empty())
-                .map(|(key, entry)| {
-                    let live: std::collections::HashSet<u32> =
-                        entry.segments.keys().copied().collect();
-                    (key.clone(), std::sync::Arc::clone(&entry.patches), live)
-                })
+                .map(|(key, entry)| (key.clone(), std::sync::Arc::clone(&entry.patches)))
                 .collect()
         };
         let mut emptied = Vec::new();
-        for (key, handle, live) in snapshot {
+        for (key, handle) in snapshot {
             let mut journal = handle.write().unwrap();
+            let live: std::collections::HashSet<u32> = {
+                let tables = self.tables.lock().unwrap();
+                let Some(entry) = tables.get(&key) else {
+                    continue;
+                };
+                if entry.segments.is_empty() || !std::sync::Arc::ptr_eq(&entry.patches, &handle) {
+                    continue;
+                }
+                entry.segments.keys().copied().collect()
+            };
             if journal.is_empty() {
                 continue;
             }

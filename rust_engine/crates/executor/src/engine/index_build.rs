@@ -4998,7 +4998,11 @@ impl Engine {
                 return false;
             }
         }
-        let ids = self.secondary_index_ids_on_column(table, column);
+        let ids = match self.secondary_index_ids_on_column_checked(table, column) {
+            Ok(ids) => ids,
+            // Metadata resolution failed: do not treat the index as fresh.
+            Err(_) => return true,
+        };
         if ids.is_empty() {
             return false;
         }
@@ -5021,6 +5025,20 @@ impl Engine {
         self.index_lookup_one(table, column, value)
     }
 
+    /// Secondary index ids on `column`, preserving catalog resolution errors so
+    /// a query falls back to scanning instead of treating the index as fresh.
+    fn secondary_index_ids_on_column_checked(&self, table: &str, column: &str) -> Result<Vec<u64>> {
+        Ok(self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))?
+            .into_iter()
+            .filter(|im| is_secondary_kind(&im.index_type) && im.column == column)
+            .map(|im| im.id)
+            .filter(|id| *id > 0)
+            .collect())
+    }
+
     /// One secondary index column's readers, or `None` when the column carries
     /// no secondary index at all.
     fn secondary_snapshot(
@@ -5034,12 +5052,13 @@ impl Engine {
         // `TableIndexMeta::GetIndexBase` hands a plain predicate. `None` when
         // the column carries no secondary index at all.
         let index_id = self
-            .secondary_index_ids_on_column(table, column)
+            .secondary_index_ids_on_column_checked(table, column)
+            .ok()?
             .into_iter()
             .next()?;
         let tables = self.tables.lock().unwrap();
         let reg = tables.get(tkey).map(|e| &e.secondary)?;
-        if reg.incomplete.contains(&index_id) {
+        if reg.incomplete.contains(&index_id) || reg.stale.contains(&index_id) {
             return None;
         }
         let known = reg.indexes.contains_key(&index_id)
@@ -5548,12 +5567,13 @@ impl Engine {
             // The registries are keyed by index id: a column resolves to its
             // first secondary record (what a plain `json_*` predicate uses).
             let index_id = self
-                .secondary_index_ids_on_column(table, column)
+                .secondary_index_ids_on_column_checked(table, column)
+                .ok()?
                 .into_iter()
                 .next()?;
             let tables = self.tables.lock().unwrap();
             let reg = tables.get(tkey).map(|e| &e.secondary)?;
-            if reg.incomplete.contains(&index_id) {
+            if reg.incomplete.contains(&index_id) || reg.stale.contains(&index_id) {
                 return None;
             }
             (

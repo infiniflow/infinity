@@ -2123,14 +2123,14 @@ impl TxnManager {
         .await
     }
 
-    /// [`Self::recover_into_floors`] plus per-table floors keyed by the stable
-    /// catalog table id, used to gate `WalCmd::Patch` frames (whose table may
-    /// have been renamed after the frame was written).
+    /// [`Self::recover_into_floors`] plus per-table floors keyed by the
+    /// qualified `"{db_id}:{table_id}"` identity, used to gate `WalCmd::Patch`
+    /// frames (whose table may have been renamed after the frame was written).
     pub async fn recover_into_floors_with_ids(
         &self,
         checkpoint_ts: TxnTimeStamp,
         block_floors: &std::collections::HashMap<String, TxnTimeStamp>,
-        block_id_floors: &std::collections::HashMap<u64, TxnTimeStamp>,
+        block_id_floors: &std::collections::HashMap<String, TxnTimeStamp>,
         appends: &mut Vec<ReplayedAppend>,
         deletes: &mut Vec<ReplayedDelete>,
         patches: &mut Vec<ReplayedPatch>,
@@ -2232,6 +2232,7 @@ impl TxnManager {
                         }
                         WalCmd::Patch {
                             db_name,
+                            db_id,
                             table_name,
                             table_id,
                             row_ids,
@@ -2243,11 +2244,11 @@ impl TxnManager {
                             // (never in a block file until a checkpoint folds
                             // them), so the table's block floor cannot cover
                             // them: replay iff the frame is above it. Gate by
-                            // stable table id, not the possibly reused name.
-                            let patch_floor = table_id
-                                .parse::<u64>()
-                                .ok()
-                                .and_then(|id| block_id_floors.get(&id).copied())
+                            // the stable `(db_id, table_id)` identity, not the
+                            // possibly reused table name.
+                            let patch_floor = block_id_floors
+                                .get(&format!("{db_id}:{table_id}"))
+                                .copied()
                                 .unwrap_or(0);
                             if entry.commit_ts > patch_floor {
                                 patches.push(ReplayedPatch {

@@ -3792,15 +3792,15 @@ impl Engine {
     }
 
     /// The same floors keyed both by the WAL's qualified table name (for
-    /// append/delete replay) and by the stable catalog table id (so a patch
-    /// frame still finds its table after a rename and never inherits a new
-    /// table's floor via a reused name).
+    /// append/delete replay) and by the stable `(db_id, table_id)` identity
+    /// (so a patch frame still finds its table after a rename and never
+    /// inherits another database's or a recreated table's floor).
     pub(crate) fn replay_block_floors_with_ids(
         &self,
         mirrored: impl Fn(BlockId, u64) -> bool,
     ) -> Result<(
         std::collections::HashMap<String, u64>,
-        std::collections::HashMap<u64, u64>,
+        std::collections::HashMap<String, u64>,
     )> {
         let mut floors = std::collections::HashMap::new();
         let mut by_id = std::collections::HashMap::new();
@@ -3808,8 +3808,11 @@ impl Engine {
             let floor = self.block_replay_floor(&meta.name, &mirrored)?;
             // The replay names a table the way the WAL does (`default_db.t`), so
             // the key has to be that form even when the catalog lists a bare one.
-            floors.insert(self.qualified_table(&meta.name), floor);
-            by_id.insert(meta.id, floor);
+            let qualified = self.qualified_table(&meta.name);
+            floors.insert(qualified.clone(), floor);
+            let (db_name, _) = crate::engine::state::split_table_name(&qualified);
+            let db_id = self.database_id(&db_name).to_string();
+            by_id.insert(format!("{db_id}:{}", meta.id), floor);
         }
         Ok((floors, by_id))
     }
