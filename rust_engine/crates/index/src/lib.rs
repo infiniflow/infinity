@@ -590,6 +590,49 @@ impl SecondaryIndex {
             let _ = bytes;
         }
     }
+
+    /// Drops every row id of `segment` from both maps, leaving the other
+    /// segments' entries untouched.
+    ///
+    /// Used after a restricted build writes one segment's sealed chunk: those
+    /// rows must not stay in the memory tail as duplicate candidates.
+    pub fn remove_segment(&self, segment: u32) {
+        fn prune(map: &Map, segment: u32) -> (Map, usize) {
+            let mut out = Map::new();
+            let mut removed = 0usize;
+            for (key, ids) in map {
+                let before = ids.len();
+                let kept: Vec<RowID> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| (*id >> 32) != u64::from(segment))
+                    .collect();
+                removed += before - kept.len();
+                if kept.is_empty() {
+                    continue;
+                }
+                out.insert(key.clone(), kept);
+            }
+            (out, removed)
+        }
+        self.unindexed.lock().unwrap().remove(&u64::from(segment));
+        {
+            let mut pending = self.pending.lock().unwrap();
+            let (next, removed) = prune(&pending, segment);
+            *pending = next;
+            if removed > 0 {
+                self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
+            }
+        }
+        let mut published = self.published.write().unwrap();
+        let (next, removed) = prune(&published, segment);
+        if removed > 0 {
+            let keys = next.len();
+            *published = Arc::new(next);
+            self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
+            self.published_keys.store(keys, AtomicOrdering::Relaxed);
+        }
+    }
 }
 
 impl Index for SecondaryIndex {

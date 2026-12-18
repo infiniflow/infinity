@@ -86,6 +86,16 @@ async fn copy(e: &Engine, table: &str, path: &str) {
     .await;
 }
 
+/// The physical plan text for `sql`, one line per row.
+async fn plan_text(e: &Engine, sql: &str) -> String {
+    h::rows(e, &format!("EXPLAIN PHYSICAL {sql}"))
+        .await
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 /// C++ `src/unit_test/storage/new_catalog/update_ut.cpp:470`
 /// (`TestTxnUpdate.test_update_multiple_blocks`): updating every other row
 /// keeps 2*8192 rows visible, with half carrying the updated values.
@@ -982,4 +992,385 @@ async fn a_varchar_with_a_tab_keeps_its_columns() {
     assert_eq!(got[0][0], code);
     assert_eq!(got[0][1], tricky);
     assert_eq!(got[0][2], "7");
+}
+
+/// A successful COPY must not drop the secondary entries of rows an earlier
+/// INSERT left in a different segment's memory tail. The regression query is
+/// checked through the physical plan so a full scan cannot hide the miss.
+#[tokio::test]
+async fn copy_keeps_secondary_entries_from_earlier_insert_rows() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    create_table(&e).await;
+    h::ok(
+        &e,
+        "CREATE INDEX idx_col1 ON db1.tb1 (col1) USING SECONDARY;",
+    )
+    .await;
+
+    let inserted: Vec<String> = (1..=5).map(|i| format!("({i},'insert-{i}')")).collect();
+    h::ok(
+        &e,
+        &format!("INSERT INTO db1.tb1 VALUES {};", inserted.join(", ")),
+    )
+    .await;
+    let before = "SELECT col1, col2 FROM db1.tb1 WHERE col1 = 2;";
+    assert_eq!(
+        h::rows(&e, before).await,
+        vec![vec!["2".to_string(), "insert-2".to_string()]]
+    );
+    let plan = plan_text(&e, before).await;
+    assert!(plan.contains("INDEX SCAN"), "{before} plan:\n{plan}");
+
+    let copied: Vec<Vec<Literal>> = (6..=10)
+        .map(|i| vec![Literal::Int(i), Literal::Str(format!("copy-{i}"))])
+        .collect();
+    let path = csv(dir.path(), "copy.csv", &copied);
+    copy(&e, "db1.tb1", &path).await;
+
+    for (id, content) in [(2, "insert-2"), (7, "copy-7")] {
+        let sql = format!("SELECT col1, col2 FROM db1.tb1 WHERE col1 = {id};");
+        assert_eq!(
+            h::rows(&e, &sql).await,
+            vec![vec![id.to_string(), content.to_string()]],
+            "{sql}"
+        );
+        let plan = plan_text(&e, &sql).await;
+        assert!(plan.contains("INDEX SCAN"), "{sql} plan:\n{plan}");
+    }
+    let all = h::rows(&e, "SELECT col1, col2 FROM db1.tb1 ORDER BY col1;").await;
+    assert_eq!(all.len(), 10);
+    assert_eq!(all[1], vec!["2".to_string(), "insert-2".to_string()]);
+    assert_eq!(all[6], vec!["7".to_string(), "copy-7".to_string()]);
+
+    e.flush().await.unwrap();
+    assert_eq!(
+        h::rows(&e, "SELECT col1, col2 FROM db1.tb1 WHERE col1 = 2;").await,
+        vec![vec!["2".to_string(), "insert-2".to_string()]]
+    );
+    assert_eq!(
+        h::rows(&e, "SELECT col1, col2 FROM db1.tb1 WHERE col1 = 7;").await,
+        vec![vec!["7".to_string(), "copy-7".to_string()]]
+    );
+    let e = h::reopen(e, dir.path()).await;
+    assert_eq!(
+        h::rows(&e, "SELECT col1, col2 FROM db1.tb1 WHERE col1 = 2;").await,
+        vec![vec!["2".to_string(), "insert-2".to_string()]]
+    );
+    assert_eq!(
+        h::rows(&e, "SELECT col1, col2 FROM db1.tb1 WHERE col1 = 7;").await,
+        vec![vec!["7".to_string(), "copy-7".to_string()]]
+    );
+}
+
+/// Repeated COPYs, a later INSERT and duplicate key values all remain
+/// reachable through both secondary indexes, with each row returned once.
+#[tokio::test]
+async fn copy_secondary_tail_handles_repeated_copies_inserts_and_duplicates() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    create_table(&e).await;
+    h::ok(
+        &e,
+        "CREATE INDEX idx_col1 ON db1.tb1 (col1) USING SECONDARY;",
+    )
+    .await;
+    h::ok(
+        &e,
+        "CREATE INDEX idx_col2 ON db1.tb1 (col2) USING SECONDARY;",
+    )
+    .await;
+
+    h::ok(
+        &e,
+        "INSERT INTO db1.tb1 VALUES (7,'insert-dup-a'), (7,'insert-dup-b'), (1,'insert-one');",
+    )
+    .await;
+    let copy1 = csv(
+        dir.path(),
+        "copy1.csv",
+        &[
+            vec![Literal::Int(7), Literal::Str("copy1-dup-a".into())],
+            vec![Literal::Int(2), Literal::Str("copy1-two".into())],
+        ],
+    );
+    copy(&e, "db1.tb1", &copy1).await;
+    let copy2 = csv(
+        dir.path(),
+        "copy2.csv",
+        &[
+            vec![Literal::Int(7), Literal::Str("copy2-dup-b".into())],
+            vec![Literal::Int(3), Literal::Str("copy2-three".into())],
+        ],
+    );
+    copy(&e, "db1.tb1", &copy2).await;
+    h::ok(
+        &e,
+        "INSERT INTO db1.tb1 VALUES (7,'later-dup-c'), (4,'later-four');",
+    )
+    .await;
+
+    assert_eq!(
+        h::rows(&e, "SELECT col2 FROM db1.tb1 WHERE col1 = 7 ORDER BY col2;").await,
+        vec![
+            vec!["copy1-dup-a".to_string()],
+            vec!["copy2-dup-b".to_string()],
+            vec!["insert-dup-a".to_string()],
+            vec!["insert-dup-b".to_string()],
+            vec!["later-dup-c".to_string()],
+        ]
+    );
+    for (key, content) in [
+        (1, "insert-one"),
+        (2, "copy1-two"),
+        (3, "copy2-three"),
+        (4, "later-four"),
+    ] {
+        assert_eq!(
+            h::rows(&e, &format!("SELECT col2 FROM db1.tb1 WHERE col1 = {key};")).await,
+            vec![vec![content.to_string()]]
+        );
+    }
+    let sql = "SELECT col1 FROM db1.tb1 WHERE col2 = 'copy1-two';";
+    assert_eq!(h::rows(&e, sql).await, vec![vec!["2".to_string()]]);
+    let plan = plan_text(&e, sql).await;
+    assert!(plan.contains("INDEX SCAN"), "{sql} plan:\n{plan}");
+}
+
+/// An UPDATE and a DELETE on a row that predates the COPY must maintain the
+/// secondary index for both the old and the new key.
+#[tokio::test]
+async fn copy_then_update_and_delete_reaches_inserted_rows_through_secondary() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    create_table(&e).await;
+    h::ok(
+        &e,
+        "CREATE INDEX idx_col1 ON db1.tb1 (col1) USING SECONDARY;",
+    )
+    .await;
+    h::ok(
+        &e,
+        "INSERT INTO db1.tb1 VALUES (1,'insert-1'), (2,'insert-2'), (3,'insert-3'), (4,'insert-4'), (5,'insert-5');",
+    )
+    .await;
+    let copied: Vec<Vec<Literal>> = (6..=10)
+        .map(|i| vec![Literal::Int(i), Literal::Str(format!("copy-{i}"))])
+        .collect();
+    let path = csv(dir.path(), "copy.csv", &copied);
+    copy(&e, "db1.tb1", &path).await;
+
+    h::ok(&e, "UPDATE db1.tb1 SET col1 = 99 WHERE col1 = 2;").await;
+    assert!(h::rows(&e, "SELECT col2 FROM db1.tb1 WHERE col1 = 2;")
+        .await
+        .is_empty());
+    assert_eq!(
+        h::rows(&e, "SELECT col2 FROM db1.tb1 WHERE col1 = 99;").await,
+        vec![vec!["insert-2".to_string()]]
+    );
+
+    h::ok(&e, "DELETE FROM db1.tb1 WHERE col1 = 3;").await;
+    assert!(h::rows(&e, "SELECT col2 FROM db1.tb1 WHERE col1 = 3;")
+        .await
+        .is_empty());
+    assert_eq!(
+        h::rows(&e, "SELECT col2 FROM db1.tb1 WHERE col1 = 4;").await,
+        vec![vec!["insert-4".to_string()]]
+    );
+    assert_eq!(
+        h::rows(&e, "SELECT col2 FROM db1.tb1 WHERE col1 = 7;").await,
+        vec![vec!["copy-7".to_string()]]
+    );
+    assert_eq!(
+        h::rows(&e, "SELECT count(*) FROM db1.tb1;").await,
+        vec![vec!["9".to_string()]]
+    );
+}
+
+/// A rejected COPY must leave the already-built secondary entries queryable.
+#[tokio::test]
+async fn failed_copy_keeps_secondary_index_usable() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    create_table(&e).await;
+    h::ok(
+        &e,
+        "CREATE INDEX idx_col1 ON db1.tb1 (col1) USING SECONDARY;",
+    )
+    .await;
+    h::ok(
+        &e,
+        "INSERT INTO db1.tb1 VALUES (1,'insert-1'), (2,'insert-2'), (3,'insert-3');",
+    )
+    .await;
+    let good = csv(
+        dir.path(),
+        "good.csv",
+        &[vec![Literal::Int(4), Literal::Str("copy-4".into())]],
+    );
+    copy(&e, "db1.tb1", &good).await;
+    let bad = dir.path().join("bad.csv");
+    std::fs::write(&bad, "5,bad-row\nnot_an_int,bad-fail\n").unwrap();
+    assert!(e
+        .execute(&format!(
+            "COPY db1.tb1 FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            bad.display()
+        ))
+        .await
+        .is_err());
+    assert_eq!(
+        h::rows(&e, "SELECT col2 FROM db1.tb1 WHERE col1 = 2;").await,
+        vec![vec!["insert-2".to_string()]]
+    );
+    assert_eq!(
+        h::rows(&e, "SELECT col2 FROM db1.tb1 WHERE col1 = 4;").await,
+        vec![vec!["copy-4".to_string()]]
+    );
+    assert_eq!(
+        h::rows(&e, "SELECT count(*) FROM db1.tb1;").await,
+        vec![vec!["4".to_string()]]
+    );
+}
+
+/// The same restricted-build preservation for a low-cardinality secondary
+/// index, which uses the low-card reader list instead of the PGM readers.
+#[tokio::test]
+async fn copy_keeps_low_card_secondary_entries_from_earlier_insert_rows() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    create_table(&e).await;
+    h::ok(
+        &e,
+        "CREATE INDEX idx_low ON db1.tb1 (col2) USING SECONDARY WITH (cardinality = 'low');",
+    )
+    .await;
+    h::ok(
+        &e,
+        "INSERT INTO db1.tb1 VALUES (1,'alpha'), (2,'beta'), (3,'gamma');",
+    )
+    .await;
+    assert_eq!(
+        h::rows(
+            &e,
+            "SELECT col1 FROM db1.tb1 WHERE col2 = 'beta' ORDER BY col1;"
+        )
+        .await,
+        vec![vec!["2".to_string()]]
+    );
+    let copied: Vec<Vec<Literal>> = vec![
+        vec![Literal::Int(4), Literal::Str("delta".into())],
+        vec![Literal::Int(5), Literal::Str("beta".into())],
+    ];
+    let path = csv(dir.path(), "copy.csv", &copied);
+    copy(&e, "db1.tb1", &path).await;
+    let sql = "SELECT col1 FROM db1.tb1 WHERE col2 = 'beta' ORDER BY col1;";
+    assert_eq!(
+        h::rows(&e, sql).await,
+        vec![vec!["2".to_string()], vec!["5".to_string()]]
+    );
+    let plan = plan_text(&e, sql).await;
+    assert!(plan.contains("INDEX SCAN"), "{sql} plan:\n{plan}");
+    assert_eq!(
+        h::rows(&e, "SELECT col1 FROM db1.tb1 WHERE col2 = 'alpha';").await,
+        vec![vec!["1".to_string()]]
+    );
+    assert_eq!(
+        h::rows(&e, "SELECT col1 FROM db1.tb1 WHERE col2 = 'delta';").await,
+        vec![vec!["4".to_string()]]
+    );
+}
+
+/// Creating the index after the data exists still serves rows from both an
+/// earlier INSERT and a COPY through the full-build path.
+#[tokio::test]
+async fn create_secondary_index_after_copy_serves_all_rows() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    create_table(&e).await;
+    h::ok(
+        &e,
+        "INSERT INTO db1.tb1 VALUES (1,'insert-1'), (2,'insert-2'), (3,'insert-3');",
+    )
+    .await;
+    let copied: Vec<Vec<Literal>> = (4..=6)
+        .map(|i| vec![Literal::Int(i), Literal::Str(format!("copy-{i}"))])
+        .collect();
+    let path = csv(dir.path(), "copy.csv", &copied);
+    copy(&e, "db1.tb1", &path).await;
+    h::ok(
+        &e,
+        "CREATE INDEX idx_col1 ON db1.tb1 (col1) USING SECONDARY;",
+    )
+    .await;
+    for (id, content) in [(2, "insert-2"), (5, "copy-5")] {
+        let sql = format!("SELECT col2 FROM db1.tb1 WHERE col1 = {id};");
+        assert_eq!(
+            h::rows(&e, &sql).await,
+            vec![vec![content.to_string()]],
+            "{sql}"
+        );
+        let plan = plan_text(&e, &sql).await;
+        assert!(plan.contains("INDEX SCAN"), "{sql} plan:\n{plan}");
+    }
+}
+
+/// COPY's commit-time index build and a concurrent INSERT both commit; every
+/// row from each writer is visible through the secondary index afterwards.
+#[tokio::test(flavor = "multi_thread")]
+async fn copy_build_and_concurrent_insert_keep_secondary_rows() {
+    let dir = tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    create_table(&e).await;
+    h::ok(
+        &e,
+        "CREATE INDEX idx_col1 ON db1.tb1 (col1) USING SECONDARY;",
+    )
+    .await;
+    let initial: Vec<String> = (1..=20).map(|i| format!("({i},'insert-{i}')")).collect();
+    h::ok(
+        &e,
+        &format!("INSERT INTO db1.tb1 VALUES {};", initial.join(", ")),
+    )
+    .await;
+
+    let copied: Vec<Vec<Literal>> = (1000..=2000)
+        .map(|i| vec![Literal::Int(i), Literal::Str(format!("copy-{i}"))])
+        .collect();
+    let path = csv(dir.path(), "copy.csv", &copied);
+    let copy_sql = format!("COPY db1.tb1 FROM '{path}' WITH (DELIMITER ',', FORMAT CSV);");
+    let copy_fut = e.execute(&copy_sql);
+    let insert_fut = async {
+        for i in 3000..3100 {
+            e.execute(&format!("INSERT INTO db1.tb1 VALUES ({i},'later-{i}');"))
+                .await
+                .unwrap();
+        }
+    };
+    let (copy_res, ()) = tokio::join!(copy_fut, insert_fut);
+    copy_res.unwrap();
+
+    let scanned = h::rows(&e, "SELECT col1, col2 FROM db1.tb1 ORDER BY col1;").await;
+    assert_eq!(scanned.len(), 20 + 1001 + 100);
+    let indexed = h::rows(
+        &e,
+        "SELECT col1, col2 FROM db1.tb1 WHERE col1 >= 0 ORDER BY col1;",
+    )
+    .await;
+    assert_eq!(indexed, scanned);
+    let plan = plan_text(&e, "SELECT col1, col2 FROM db1.tb1 WHERE col1 >= 0;").await;
+    assert!(plan.contains("INDEX SCAN"), "plan:\n{plan}");
 }

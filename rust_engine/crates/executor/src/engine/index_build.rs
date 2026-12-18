@@ -1364,10 +1364,34 @@ impl Engine {
         index_id: u64,
         only_segment: Option<u32>,
     ) -> Result<()> {
-        let (mut build, spans) = self.start_secondary_build(table, column, index_id)?;
+        let (mut build, spans) =
+            self.start_secondary_build(table, column, index_id, only_segment)?;
+        let mut built_target_chunk = false;
         for (segment, slots) in spans {
             if only_segment.is_none_or(|id| id == segment) {
                 self.build_secondary_segment(&mut build, segment, slots)?;
+                if only_segment == Some(segment) {
+                    built_target_chunk = if build.low_card {
+                        build
+                            .meta
+                            .iter()
+                            .any(|(base, _)| (*base >> 32) == u64::from(segment))
+                    } else {
+                        build
+                            .disk
+                            .iter()
+                            .any(|(base, _)| (*base >> 32) == u64::from(segment))
+                    };
+                }
+            }
+        }
+        // A restricted build replaces only its target segment's chunk. Rows of
+        // other segments stay in the memory tail, while the target segment's
+        // entries leave the tail now that its chunk is sealed (otherwise the
+        // same row ids would be returned from both the tail and the chunk).
+        if let Some(segment) = only_segment {
+            if built_target_chunk {
+                self.remove_secondary_tail_segment(table, index_id, segment);
             }
         }
         if !build.low_card {
@@ -1376,10 +1400,36 @@ impl Engine {
                 index_id,
                 secondary_key_kind(&build.declared),
             );
+        } else if only_segment.is_some() {
+            let complete = self.reload_secondary_low_chunks(
+                table,
+                index_id,
+                secondary_key_kind(&build.declared),
+            );
+            if complete {
+                let key = self.table_key(table);
+                if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
+                    entry.secondary.incomplete.remove(&index_id);
+                }
+            }
         } else {
             self.install_secondary_build(build);
         }
         Ok(())
+    }
+
+    fn remove_secondary_tail_segment(&self, table: &str, index_id: u64, segment: u32) {
+        let key = self.table_key(table);
+        let index = self
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .and_then(|entry| entry.secondary.indexes.get(&index_id))
+            .cloned();
+        if let Some(index) = index {
+            index.remove_segment(segment);
+        }
     }
 
     /// The DDL task retains the table guard while each job writes at most one
@@ -1393,7 +1443,7 @@ impl Engine {
         let scheduler = crate::scheduler::scheduler();
         let engine = self.clone_owned();
         let (mut build, spans) = scheduler
-            .spawn_blocking(move || engine.start_secondary_build(&table, &column, index_id))
+            .spawn_blocking(move || engine.start_secondary_build(&table, &column, index_id, None))
             .await?;
         for (segment, slots) in spans {
             let engine = self.clone_owned();
@@ -1426,6 +1476,7 @@ impl Engine {
         table: &str,
         column: &str,
         index_id: u64,
+        only_segment: Option<u32>,
     ) -> Result<(SecondaryBuild, std::collections::BTreeMap<u32, u64>)> {
         // Every secondary column has a chunk form, so the build only reads the
         // indexed column (not the wide vectors in the same row): `index_lookup`
@@ -1489,15 +1540,25 @@ impl Engine {
                 .secondary
                 .declared_types
                 .insert(index_id, type_upper.clone());
-            // The tail starts empty: a build re-reads every row the chunks are
-            // about to cover, so keeping what was there would double those
-            // entries. A row committed *while* the build runs lands in the new
-            // tail through the write hook (it is registered before the scan for
-            // exactly that reason).
-            entry
-                .secondary
-                .indexes
-                .insert(index_id, Arc::new(SecondaryIndex::new()));
+            // A full build re-reads every row the chunks are about to cover,
+            // so it starts from an empty tail; keeping what was there would
+            // double those entries. A restricted build only replaces its target
+            // segment's chunk, so the other segments' memory entries must stay.
+            // A row committed *while* the build runs lands in the tail through
+            // the write hook (it is registered before the scan for exactly that
+            // reason).
+            if only_segment.is_none() {
+                entry
+                    .secondary
+                    .indexes
+                    .insert(index_id, Arc::new(SecondaryIndex::new()));
+            } else {
+                entry
+                    .secondary
+                    .indexes
+                    .entry(index_id)
+                    .or_insert_with(|| Arc::new(SecondaryIndex::new()));
+            }
         }
         let low_card = self.secondary_low_cardinality(table, column, &type_upper);
         let build = SecondaryBuild {
@@ -4779,21 +4840,25 @@ impl Engine {
             merged = true;
         }
         if merged {
-            self.reload_secondary_low_chunks(table, index_id, kind);
+            let _ = self.reload_secondary_low_chunks(table, index_id, kind);
         }
         Ok(merged)
     }
 
     /// Re-reads a low-cardinality column's chunks into the registry, from the
     /// catalog's chunk list (`GetChunkIDs1`).
-    fn reload_secondary_low_chunks(&self, table: &str, index_id: u64, kind: KeyKind) {
+    fn reload_secondary_low_chunks(&self, table: &str, index_id: u64, kind: KeyKind) -> bool {
         use storage::secondary_lowcard::LowCardReader;
         let mut readers: SecondaryLowChunks = Vec::new();
         let mut meta: std::collections::BTreeMap<u64, usize> = Default::default();
+        let mut complete = true;
         for (segment, _, path) in self.catalog_index_files(table, index_id) {
-            if let Ok(reader) = LowCardReader::open_with_kind(&path, kind) {
-                *meta.entry(u64::from(segment)).or_default() += reader.len();
-                readers.push((u64::from(segment) << 32, Arc::new(reader)));
+            match LowCardReader::open_with_kind(&path, kind) {
+                Ok(reader) => {
+                    *meta.entry(u64::from(segment)).or_default() += reader.len();
+                    readers.push((u64::from(segment) << 32, Arc::new(reader)));
+                }
+                Err(_) => complete = false,
             }
         }
         let tkey = self.table_key(table);
@@ -4806,6 +4871,7 @@ impl Engine {
                 .map(|(segment, rows)| (segment << 32, rows))
                 .collect(),
         );
+        complete
     }
 
     pub(crate) fn index_lookup(
