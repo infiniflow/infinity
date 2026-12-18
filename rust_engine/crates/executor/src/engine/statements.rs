@@ -7396,6 +7396,7 @@ impl Engine {
         // a shape the mask does not cover.
         let mut fulltext_filters: Vec<&Expr> = Vec::new();
         let mut other_filters: Vec<&Expr> = Vec::new();
+        let mut admitted: Option<std::collections::HashSet<u64>> = None;
         let mut conjuncts: Vec<&Expr> = Vec::new();
         for filter in filters {
             flatten_and(filter, &mut conjuncts);
@@ -7413,12 +7414,21 @@ impl Engine {
             if pure_fulltext(conjunct) {
                 fulltext_filters.push(conjunct);
             } else if crate::engine::state::fulltext_column(conjunct).is_some() {
-                return Ok(None);
+                if matches!(conjunct, Expr::Or(..)) {
+                    let Some(set) = self.disjunct_rows(table, conjunct).await? else {
+                        return Ok(None);
+                    };
+                    admitted = Some(match admitted {
+                        None => set,
+                        Some(prev) => prev.intersection(&set).copied().collect(),
+                    });
+                } else {
+                    return Ok(None);
+                }
             } else {
                 other_filters.push(conjunct);
             }
         }
-        let mut admitted: Option<std::collections::HashSet<u64>> = None;
         for filter in &fulltext_filters {
             let set = self.fulltext_filter_rows(table, filter).await?;
             admitted = Some(match admitted {
@@ -7629,6 +7639,139 @@ impl Engine {
         Some(ids)
     }
 
+    /// Exact row-set answer for fulltext shapes the postings-only mask cannot
+    /// answer: multi-field/disjunctive predicates, positive thresholds, and
+    /// sparse-gram literals shorter than a gram. It evaluates the same push-down
+    /// the indexed scan uses against the real rows through
+    /// [`crate::engine::state::RowFulltextProvider`], so named indexes,
+    /// analyzers, BM25 scores and literal-run checks keep their scan semantics.
+    async fn fulltext_filter_rows_exact(
+        &self,
+        table: &str,
+        filter: &Expr,
+    ) -> Result<std::collections::HashSet<u64>> {
+        use planner::index_scan::{FilterExpressionPushDown, IndexFilterEvaluator};
+
+        let columns = self.table_schema(table)?;
+        let mut catalog = self.index_catalog(table, &columns);
+        catalog.fulltext_terms = self.fulltext_query_terms(table, &columns, filter)?;
+        let pushed = FilterExpressionPushDown::push_down_to_index_scan(filter, &catalog)?;
+        if pushed
+            .leftover_filter
+            .as_ref()
+            .is_some_and(|leftover| crate::engine::state::fulltext_column(leftover).is_some())
+        {
+            return Err(Error::Invalid(
+                "fulltext filter could not be pushed down to an index".into(),
+            ));
+        }
+
+        let mut fulltext_indexes = std::collections::BTreeMap::new();
+        for (column_id, index_name) in crate::engine::state::fulltext_columns_with_index(filter) {
+            let Some(column) = columns.get(column_id).cloned() else {
+                return Err(Error::Invalid(
+                    "fulltext filter names no column of the table".into(),
+                ));
+            };
+            let (index, tokenizer) = match index_name.as_deref() {
+                Some(name) => {
+                    let options = format!("index={name}");
+                    let Some((id, tokenizer)) =
+                        self.fulltext_filter_record(table, &column, &options)?
+                    else {
+                        return Err(Error::Invalid(format!(
+                            "fulltext index '{name}' on '{table}.{column}' does not exist"
+                        )));
+                    };
+                    self.text_index_with_tokenizer_of_id(table, id, &column, tokenizer)
+                        .await?
+                }
+                None => {
+                    let tokenizer = self.index_tokenizer(table, &column);
+                    self.text_index_with_tokenizer(table, &column, tokenizer)
+                        .await?
+                }
+            };
+            fulltext_indexes.insert((column_id, index_name), (index, tokenizer));
+        }
+
+        let fetched = self.fetch_rows_with_ids(table).await?;
+        if fetched.is_empty() {
+            return Ok(Default::default());
+        }
+        let mut rows: Vec<Vec<Value>> = Vec::with_capacity(fetched.len());
+        let mut row_ids: Vec<usize> = Vec::with_capacity(fetched.len());
+        for (row_id, row) in fetched {
+            row_ids.push(row_id);
+            rows.push(row);
+        }
+        let row_count = u32::try_from(row_ids.len())
+            .map_err(|_| Error::ResourceLimit("full-text filter has too many rows".into()))?;
+        let positions: Vec<usize> = (0..columns.len()).collect();
+        let row_positions: std::collections::HashMap<usize, u32> = row_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| (*id, i as u32))
+            .collect();
+        let locked = if pushed.index_filter_evaluator.fulltext_needs_score()
+            && !fulltext_indexes.is_empty()
+        {
+            Some(
+                crate::engine::text_query::LockedTextIndexes::read(
+                    fulltext_indexes.values().map(|(index, _)| index),
+                )
+                .await,
+            )
+        } else {
+            None
+        };
+        let locked_views: Option<
+            std::collections::BTreeMap<(usize, Option<String>), &crate::TextIndex>,
+        > = locked.as_ref().map(|locked| {
+            fulltext_indexes
+                .iter()
+                .map(|(key, (index, _))| (key.clone(), locked.get(index)))
+                .collect()
+        });
+        let functional = match &pushed.index_filter_evaluator {
+            IndexFilterEvaluator::Secondary(secondary) => {
+                self.functional_expression_for(table, &secondary.src_expr, &columns)
+            }
+            _ => None,
+        };
+        let secondary = crate::engine::state::RowSecondaryProvider {
+            rows: &rows,
+            positions: &positions,
+            columns: Some(&columns),
+            functional,
+            engine: Some(self),
+            table,
+            row_positions: Some(&row_positions),
+        };
+        let fulltext = crate::engine::state::RowFulltextProvider {
+            rows: &rows,
+            positions: &positions,
+            row_ids: Some(&row_ids),
+            indexes: &fulltext_indexes,
+            substring: false,
+            locked: locked_views.as_ref(),
+        };
+        let ctx = planner::index_scan::IndexEvalContext::new(row_count)
+            .with_secondary(&secondary)
+            .with_fulltext(&fulltext);
+        let mask = pushed.index_filter_evaluator.evaluate(&ctx)?;
+        if mask.count_true() == 0 {
+            return Ok(Default::default());
+        }
+        materialization::reserve_elements::<u64>(mask.count_true() as usize)?;
+        let leftover = pushed.leftover_filter.as_ref();
+        Ok((0..row_count)
+            .filter(|i| mask.is_true(*i))
+            .filter(|i| leftover.is_none_or(|expr| expr.eval_predicate(&rows[*i as usize])))
+            .map(|i| row_ids[i as usize] as u64)
+            .collect())
+    }
+
     /// The rows a `filter_fulltext` predicate admits, from the column's
     /// inverted index.
     ///
@@ -7677,20 +7820,15 @@ impl Engine {
             filter, &catalog,
         )?;
         let IndexFilterEvaluator::Fulltext(evaluator) = pushed.index_filter_evaluator else {
-            return Err(Error::Invalid(
-                "fulltext filter could not be pushed down to an index".into(),
-            ));
+            return self.fulltext_filter_rows_exact(table, filter).await;
         };
         // A positive `threshold=` needs a BM25 score, and `LockedFulltext`
         // supplies none (`FulltextIndex::score` defaults to 0.0), so every
         // candidate would fail `score < threshold` and the mask would answer
-        // "nothing" with confidence. This one **is** left to the exact scan:
-        // answering it from the index would be wrong, and the rows are the only
-        // place the score exists.
+        // "nothing" with confidence. Use the exact row provider, which computes
+        // the real score for the same evaluator.
         if evaluator.score_threshold > 0.0 {
-            return Err(Error::Invalid(
-                "a thresholded fulltext filter needs the exact scan".into(),
-            ));
+            return self.fulltext_filter_rows_exact(table, filter).await;
         }
         // The column's index and the tokenizer its postings were written with:
         // a column carrying two `FULLTEXT` records tokenizes each one its own
@@ -7735,9 +7873,7 @@ impl Engine {
                 .iter()
                 .any(|term| crate::engine::state::tokenize_text(term, &tokenizer).is_empty())
         {
-            return Err(Error::Invalid(
-                "a sparse-gram fulltext filter shorter than its grams needs the exact scan".into(),
-            ));
+            return self.fulltext_filter_rows_exact(table, filter).await;
         }
         // A writer holding the column invalidates this whole answer, and the
         // `FulltextIndex` trait cannot report it: `postings` returns positions
@@ -12513,7 +12649,7 @@ impl Engine {
         // The predicates a scored row must pass. Defined here rather than next
         // to the scan because the streamed rerank below scores one batch at a
         // time, before that scan exists.
-        let keep = |row: &[Value]| {
+        let raw_keep = |row: &[Value]| {
             pred.is_none_or(|p| p.eval_predicate(row))
                 && in_filter.as_ref().is_none_or(|p| p.eval_predicate(row))
                 && search_filter.as_ref().is_none_or(|p| p.eval_predicate(row))
@@ -12584,6 +12720,23 @@ impl Engine {
         if allowed.as_ref().is_some_and(|mask| mask.is_empty()) {
             return Ok((Vec::new(), hidden));
         }
+        // When `allowed` exists, every row path below prefilters its rows by
+        // the mask, which already carries the index-aware full-text semantics
+        // (thresholds, named analyzers, literal runs). Keep then must not
+        // re-evaluate `filter_fulltext` through the raw tokenizer fallback.
+        let keep = |row: &[Value]| {
+            if has_filter && allowed.is_some() {
+                return true;
+            }
+            raw_keep(row)
+        };
+        let filter_allowed_rows = |rows: &mut Vec<(usize, Vec<Value>)>| {
+            if has_filter {
+                if let Some(mask) = &allowed {
+                    rows.retain(|(seq, _)| mask.contains(*seq as u64));
+                }
+            }
+        };
         // Sparse: answer from the write-time BMP index when there is no
         // filter or `allowed` covers every predicate (C++ `BMPAlgBase::SearchKnn`
         // with `BitmaskFilter`).
@@ -12960,6 +13113,7 @@ impl Engine {
                         let mut merged: Vec<(usize, f64, f64)> = Vec::new();
                         for chunk in ids.chunks(RERANK_BATCH) {
                             let mut got = self.fetch_some_rows_with_ids(table, chunk)?;
+                            filter_allowed_rows(&mut got);
                             if !has_filter {
                                 for (_, row) in got.iter_mut() {
                                     let value = row.get(col_idx).cloned().unwrap_or(Value::Null);
@@ -13002,6 +13156,7 @@ impl Engine {
                         materialization::reserve_elements::<u64>(cands.len())?;
                         let ids: Vec<u64> = cands.iter().map(|seq| *seq as u64).collect();
                         let mut got = self.fetch_some_rows_with_ids(table, &ids)?;
+                        filter_allowed_rows(&mut got);
                         if !has_filter {
                             for (_, row) in got.iter_mut() {
                                 let value = row.get(col_idx).cloned().unwrap_or(Value::Null);
@@ -13110,6 +13265,7 @@ impl Engine {
                             // too.
                             for chunk in ids.chunks(RERANK_BATCH) {
                                 let mut got = self.fetch_some_rows_with_ids(table, chunk)?;
+                                filter_allowed_rows(&mut got);
                                 if !has_filter {
                                     for (_, row) in got.iter_mut() {
                                         let value =
@@ -13150,7 +13306,11 @@ impl Engine {
                         streamed = Some(merged);
                         Vec::new()
                     }
-                    None => self.fetch_rows_with_ids(table).await?,
+                    None => {
+                        let mut fetched = self.fetch_rows_with_ids(table).await?;
+                        filter_allowed_rows(&mut fetched);
+                        fetched
+                    }
                 }
             };
         }
@@ -14606,7 +14766,7 @@ type DisjunctFuture<'a> = std::pin::Pin<
 fn pure_fulltext(expr: &Expr) -> bool {
     match expr {
         Expr::FullText(..) => true,
-        Expr::And(a, b) => pure_fulltext(a) && pure_fulltext(b),
+        Expr::And(a, b) | Expr::Or(a, b) => pure_fulltext(a) && pure_fulltext(b),
         _ => false,
     }
 }

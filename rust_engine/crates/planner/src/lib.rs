@@ -350,6 +350,21 @@ fn fulltext_has_positive_threshold(options: &str) -> bool {
     })
 }
 
+/// Removes the planner-internal threshold-group marker from user-supplied
+/// options. Only the expansion below may attach this marker; otherwise a
+/// user could merge independently-thresholded fulltext predicates and alter
+/// the query's semantics.
+fn strip_fulltext_threshold_group_option(options: &str) -> String {
+    options
+        .split(';')
+        .filter(|part| {
+            part.split_once('=')
+                .is_none_or(|(key, _)| !key.trim().eq_ignore_ascii_case("__threshold_group"))
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
 /// Marks leaves produced by one multi-field `filter_fulltext` expansion so
 /// thresholding happens once over the summed field scores.
 fn with_fulltext_threshold_group_option(options: &str, group: u64) -> String {
@@ -481,7 +496,9 @@ fn compile_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
                     (args.first(), args.get(1))
                 {
                     let opts = match args.get(2) {
-                        Some(ExprAst::Literal(Literal::Str(o))) => o.clone(),
+                        Some(ExprAst::Literal(Literal::Str(o))) => {
+                            strip_fulltext_threshold_group_option(o)
+                        }
                         _ => String::new(),
                     };
                     if let ExprAst::Literal(Literal::Str(query)) = q {
