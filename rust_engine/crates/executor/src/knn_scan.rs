@@ -346,6 +346,33 @@ impl Engine {
             if index.dim() != q.query.len() {
                 return None;
             }
+            // A very selective predicate is cheaper scored on its admitted rows
+            // than walked through the tree: the tree tests the mask per slot
+            // after reading the leaf page, so a mask admitting a few rows out of
+            // a large table would visit every leaf to find them. When the mask
+            // names an explicit admitted set (a columnar predicate, not a
+            // tombstone-only mask) and that set is small relative to the table,
+            // hand the admitted rows to the exact scan directly - the same exact
+            // rescoring, bounded by the admitted count rather than the table.
+            if let Some(allowed) = q.allowed {
+                if let Some(admitted) = allowed.len() {
+                    let live_count = q.live_count.or_else(|| q.live_rows.map(<[usize]>::len));
+                    // ~3% selectivity or lower, and at most 4096 rows to score
+                    // exactly: the exact path touches only those rows' vectors.
+                    let needs_exact = admitted > 0
+                        && admitted <= 4096
+                        && live_count.is_some_and(|total| {
+                            (admitted as usize).saturating_mul(32) <= total.max(1)
+                        })
+                        && allowed.rows().is_some();
+                    if needs_exact {
+                        materialization::reserve_elements::<usize>(admitted as usize).ok()?;
+                        let admitted_rows: Vec<usize> =
+                            allowed.iter().map(|id| id as usize).collect();
+                        return answered(HashSet::new(), admitted_rows);
+                    }
+                }
+            }
             // §8.6: a 1-bit code orders distances to ~1%, so the index hands
             // over a rerank pool sized by the reference's formula (the beam and
             // the multiplier both widen it) and the exact rescoring picks the
@@ -443,43 +470,68 @@ impl Engine {
                     candidates.insert(id as usize);
                 }
             }
-            // The counts agree, so every member is a live row and the tree
-            // covers the table. The shortcut is worth keeping: asking which rows
-            // the tree holds means `row_ids()`, which walks every reachable
-            // leaf's slot page - tens of milliseconds at 200k rows and ~1 s at
-            // 2M - and this is the state of a table nobody deletes from.
-            //
-            // The tail's rows are the exception. Its descent is bounded by the
-            // same `budget` and beam as the tree's, so it can skip a pending row
-            // that is a slot of the tail and nothing of the tree - and calling
-            // that row covered is how it disappeared: measured as `SPANN
-            // self-query 4874 answered [14, 2810, …]`, twice, with 4874 in the
-            // tail's `row_ids` while the chunk held only the 4509 rows before
-            // it. So the rows the tail did **not** answer are handed to the
-            // exact scan: a scan of the pending rows (`max_partition_size × 64`
-            // at most), never of the table.
-            if all_covered(q, members) {
-                materialization::reserve_elements::<usize>(mem_len.saturating_mul(2)).ok()?;
-                let pending: Vec<usize> = match &tail {
-                    Some(tail) => tail
-                        .row_ids()
-                        .into_iter()
-                        .map(|id| id as usize)
-                        .filter(|id| !tail_answered.contains(id))
-                        .collect(),
-                    None => Vec::new(),
-                };
-                return answered(candidates, pending);
+            // Uncovered rows: live rows the published tree does not cover.
+            // For a file-backed handle the coverage comes from the catalog's
+            // chunk records as a segment-local prefix (`SpannHandle::uncovered_ranges`),
+            // not by reading every leaf's id column: deletes leave the prefix
+            // intact and only reduce the live set, so a mostly-deleted sealed
+            // index no longer walks the whole tree's row ids on every query.
+            // The rows in the leftover ranges (a gap written before a
+            // checkpoint, a segment with no chunk) are enumerated from the
+            // blocks that intersect them alone.
+            let mut uncovered: Vec<usize> = Vec::new();
+            let mut uncovered_seen: HashSet<usize> = HashSet::new();
+            if let Some(tail) = &tail {
+                for id in tail.row_ids() {
+                    let id = id as usize;
+                    if !tail_answered.contains(&id)
+                        && !candidates.contains(&id)
+                        && uncovered_seen.insert(id)
+                    {
+                        materialization::reserve_elements::<usize>(1).ok()?;
+                        uncovered.push(id);
+                    }
+                }
             }
-            // The counts disagree: the tree's own row list says exactly which
-            // rows it holds, and the rest are scored by the exact scan. The tail
-            // is covered only for the rows its descent answered; the rest fall
-            // into `uncovered` on their own.
-            materialization::reserve_elements::<usize>(members.saturating_mul(2)).ok()?;
-            let mut covered: HashSet<usize> =
-                index.row_ids().into_iter().map(|id| id as usize).collect();
-            covered.extend(tail_answered);
-            let uncovered = self.uncovered_rows(q, &covered)?;
+            let segments = match index.as_ref() {
+                crate::spann_mem::SpannHandle::File(_) => self.segment_row_counts(q.table),
+                crate::spann_mem::SpannHandle::Memory(_) => Vec::new(),
+            };
+            let ranges = match index.uncovered_ranges(&segments) {
+                Some(ranges) if !segments.is_empty() => Some(ranges),
+                _ => None,
+            };
+            match ranges {
+                Some(ranges) => {
+                    if !ranges.is_empty() {
+                        materialization::reserve_elements::<usize>(ranges.len().saturating_mul(64))
+                            .ok()?;
+                        for id in self.live_row_ids_in_ranges(q.table, &ranges) {
+                            if !candidates.contains(&id) && uncovered_seen.insert(id) {
+                                materialization::reserve_elements::<usize>(1).ok()?;
+                                uncovered.push(id);
+                            }
+                        }
+                    }
+                }
+                // A heap tree was built over every live row at build time: the
+                // only rows it cannot answer are the tail's (already added
+                // above). A file handle that has no segment extents to subtract
+                // from cannot compute ranges, so it falls back to the tree's own
+                // row list below.
+                None if matches!(index.as_ref(), crate::spann_mem::SpannHandle::Memory(_)) => {}
+                None => {
+                    materialization::reserve_elements::<usize>(members.saturating_mul(2)).ok()?;
+                    let mut covered: HashSet<usize> =
+                        index.row_ids().into_iter().map(|id| id as usize).collect();
+                    covered.extend(tail_answered.iter().copied());
+                    for id in self.uncovered_rows(q, &covered)? {
+                        if uncovered_seen.insert(id) {
+                            uncovered.push(id);
+                        }
+                    }
+                }
+            }
             return answered(candidates, uncovered);
         }
         let snapshot_ivf = || {

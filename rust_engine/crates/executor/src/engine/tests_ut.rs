@@ -26458,4 +26458,280 @@ mod tests {
             "cancelled CREATE DATABASE was not committed: {got:?}"
         );
     }
+
+    /// A checkpoint after new inserts appends a **delta layer** to the
+    /// segment's chain instead of rebuilding its tree, and the chain restores
+    /// with the combined coverage after a restart.
+    #[tokio::test]
+    async fn spann_delta_checkpoint_appends_a_layer_and_survives_restart() {
+        let vector = |i: usize| -> String {
+            format!("[{}.0,{}.0,{}.0,1.0]", i % 37, (i * 3) % 41, (i * 7) % 43)
+        };
+        let query = format!(
+            "SELECT id FROM sd SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 5);",
+            vector(93)
+        );
+        let dir = tempdir().unwrap();
+        let expected = {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE sd (id INT, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            let mut sql = String::from("INSERT INTO sd VALUES ");
+            for i in 0..80 {
+                sql.push_str(&format!("({i}, {})", vector(i)));
+                if i + 1 < 80 {
+                    sql.push(',');
+                }
+            }
+            sql.push(';');
+            e.execute(&sql).await.unwrap();
+            e.execute(
+                "CREATE INDEX sd_i ON sd (v) USING SPANN WITH \
+                 (min_rows = 1, metric = 'l2', max_partition_size = 16, num_centroids = 8);",
+            )
+            .await
+            .unwrap();
+            e.flush().await.unwrap();
+            // Rows after the base chunk land in the tail; the next checkpoint
+            // publishes them as a delta over the base tree.
+            let mut more = String::from("INSERT INTO sd VALUES ");
+            for i in 80..100 {
+                more.push_str(&format!("({i}, {})", vector(i)));
+                if i + 1 < 100 {
+                    more.push(',');
+                }
+            }
+            more.push(';');
+            e.execute(&more).await.unwrap();
+            e.flush().await.unwrap();
+
+            let key = e.table_key("default_db.sd");
+            let handle = {
+                let tables = e.tables.lock().unwrap();
+                let entry = tables.get(&key).unwrap();
+                entry.spann.values().next().unwrap().clone()
+            };
+            match handle.as_ref() {
+                crate::spann_mem::SpannHandle::File(chains) => {
+                    assert_eq!(chains.len(), 1, "one chain for the one segment");
+                    assert_eq!(
+                        chains[0].chain.layers(),
+                        2,
+                        "base chunk plus the delta layer"
+                    );
+                    assert_eq!(chains[0].covered, 100, "coverage spans all rows");
+                }
+                other => panic!("a checkpoint must install the file handle: {}", other.dim()),
+            }
+            let got = rows(&e, &query).await;
+            assert_eq!(got.len(), 5);
+            assert_eq!(
+                got.first().map(|r| r[0].as_str()),
+                Some("93"),
+                "the delta row must win its self-query: {got:?}"
+            );
+            got
+        };
+
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let got = rows(&reopened, &query).await;
+        assert_eq!(got, expected, "the two-layer chain must reload intact");
+        let key = reopened.table_key("default_db.sd");
+        let loaded = {
+            let tables = reopened.tables.lock().unwrap();
+            tables
+                .get(&key)
+                .and_then(|entry| entry.spann.values().next())
+                .cloned()
+        };
+        match loaded.as_deref() {
+            Some(crate::spann_mem::SpannHandle::File(chains)) => {
+                assert_eq!(chains.len(), 1);
+                assert_eq!(chains[0].chain.layers(), 2);
+                assert_eq!(chains[0].covered, 100);
+            }
+            _ => panic!("the first query after restart must load the chain"),
+        }
+    }
+
+    /// An incomplete chunk chain is refused as a whole: deleting the base layer
+    /// under a delta must not leave a tree whose pages silently lost their
+    /// ancestors. The rows fall back to the exact scan and are still answered.
+    #[tokio::test]
+    async fn a_missing_spann_chain_layer_falls_back_to_the_exact_scan() {
+        let vector = |i: usize| -> String {
+            format!("[{}.0,{}.0,{}.0,1.0]", i % 29, (i * 5) % 31, (i * 11) % 37)
+        };
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE sc (id INT, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            let mut sql = String::from("INSERT INTO sc VALUES ");
+            for i in 0..60 {
+                sql.push_str(&format!("({i}, {})", vector(i)));
+                if i + 1 < 60 {
+                    sql.push(',');
+                }
+            }
+            sql.push(';');
+            e.execute(&sql).await.unwrap();
+            e.execute(
+                "CREATE INDEX sc_i ON sc (v) USING SPANN WITH \
+                 (min_rows = 1, metric = 'l2', max_partition_size = 16, num_centroids = 8);",
+            )
+            .await
+            .unwrap();
+            e.flush().await.unwrap();
+            let mut more = String::from("INSERT INTO sc VALUES ");
+            for i in 60..80 {
+                more.push_str(&format!("({i}, {})", vector(i)));
+                if i + 1 < 80 {
+                    more.push(',');
+                }
+            }
+            more.push(';');
+            e.execute(&more).await.unwrap();
+            e.flush().await.unwrap();
+
+            let key = e.table_key("default_db.sc");
+            let index_id = {
+                let tables = e.tables.lock().unwrap();
+                *tables.get(&key).unwrap().spann.keys().next().unwrap()
+            };
+            let files = e.catalog_index_files("sc", index_id);
+            assert_eq!(files.len(), 2, "base and delta chunks are recorded");
+            let (_, base_id, base_path) = files
+                .iter()
+                .min_by_key(|(_, id, _)| *id)
+                .expect("a base chunk")
+                .clone();
+            assert!(base_path.is_file(), "base chunk {base_id} exists");
+            std::fs::remove_file(&base_path).unwrap();
+        }
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for row in [7usize, 70] {
+            let q = format!(
+                "SELECT id FROM sc SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 1);",
+                vector(row)
+            );
+            let got = rows(&reopened, &q).await;
+            assert_eq!(
+                got.first().map(|r| r[0].as_str()),
+                Some(row.to_string().as_str()),
+                "a missing base layer must fall back to scoring row {row} exactly: {got:?}"
+            );
+        }
+    }
+
+    /// A delete in a published SPANN chunk does not make the query walk the
+    /// tree's row ids: coverage comes from the catalog prefix, so the deleted
+    /// row is dropped by the mask while the remaining rows and the tail are
+    /// answered from the index and match the exact scan.
+    #[tokio::test]
+    async fn a_delete_in_a_sealed_spann_chunk_leaves_the_rest_searchable() {
+        let vector = |i: usize| -> String {
+            format!("[{}.0,{}.0,{}.0,1.0]", i % 41, (i * 3) % 43, (i * 5) % 47)
+        };
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE dd (id INT, tag INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut sql = String::from("INSERT INTO dd VALUES ");
+        for i in 0..120 {
+            sql.push_str(&format!("({i}, {}, {})", i % 5, vector(i)));
+            if i + 1 < 120 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute(
+            "CREATE INDEX dd_i ON dd (v) USING SPANN WITH \
+             (min_rows = 1, metric = 'l2', max_partition_size = 16, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        e.execute("DELETE FROM dd WHERE id < 30;").await.unwrap();
+        // A row after the delete lands in the tail and is the nearest to its
+        // own query: both the sealed remainder and the tail must answer.
+        let needle = "[100000,100001,100002,1.0]";
+        e.execute(&format!("INSERT INTO dd VALUES (500, 3, {needle});"))
+            .await
+            .unwrap();
+
+        let q1 = format!(
+            "SELECT id FROM dd SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 5);",
+            vector(95)
+        );
+        let q2 = format!("SELECT id FROM dd SEARCH MATCH VECTOR (v, {needle}, 'float', 'l2', 3);");
+        let got1 = rows(&e, &q1).await;
+        let got2 = rows(&e, &q2).await;
+        assert_eq!(got2.first().map(|r| r[0].as_str()), Some("500"));
+        assert_eq!(got1.len(), 5, "deleted rows must not crowd out live rows");
+        assert!(
+            got1.iter()
+                .all(|r| r[0].parse::<i64>().unwrap() >= 30 || r[0] == "500"),
+            "a deleted row was answered: {got1:?}"
+        );
+        e.execute("DROP INDEX dd_i;").await.unwrap();
+        assert_eq!(rows(&e, &q1).await, got1);
+        assert_eq!(rows(&e, &q2).await, got2);
+    }
+
+    /// A filter that admits a tiny fraction of the table is answered by exact
+    /// scoring of its admitted rows rather than by walking every leaf of the
+    /// tree.
+    #[tokio::test]
+    async fn a_very_selective_spann_filter_scores_its_admitted_rows_exactly() {
+        let vector = |i: usize| -> String {
+            format!("[{}.0,{}.0,{}.0,1.0]", i % 53, (i * 3) % 59, (i * 5) % 61)
+        };
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE vf (id INT, tag INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut sql = String::from("INSERT INTO vf VALUES ");
+        for i in 0..3000 {
+            sql.push_str(&format!("({i}, {}, {})", i % 100, vector(i)));
+            if i + 1 < 3000 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute(
+            "CREATE INDEX vf_i ON vf (v) USING SPANN WITH \
+             (min_rows = 1, metric = 'l2', max_partition_size = 32, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let query = format!(
+            "SELECT id FROM vf SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 5) WHERE tag = 7;",
+            vector(1907)
+        );
+        let got = rows(&e, &query).await;
+        assert_eq!(got.len(), 5, "the filter admits 30 rows");
+        assert!(got.iter().all(|r| r[0].parse::<i64>().unwrap() % 100 == 7));
+        e.execute("DROP INDEX vf_i;").await.unwrap();
+        assert_eq!(rows(&e, &query).await, got);
+    }
 }

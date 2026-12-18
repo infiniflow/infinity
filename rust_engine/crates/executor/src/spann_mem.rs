@@ -399,6 +399,22 @@ fn spann_err(e: index::spann::SpannError) -> Error {
     Error::Invalid(format!("spann: {e}"))
 }
 
+/// One segment's published tree: the newest-wins chunk chain plus the
+/// segment-local **covered prefix** that the catalog's chunk records claim.
+///
+/// The prefix is not the number of tree members: a deleted row is still a
+/// member of its leaf, and a NULL-vector slot is not a member at all, while
+/// both still occupy an offset inside the prefix. Coverage therefore comes from
+/// the chunk records' contiguous `[base_row_id, base_row_id + row_count)` spans
+/// (`chunk_prefix`), which is a property of what the writer copied from the
+/// column, not of what a particular query can read.
+#[derive(Debug)]
+pub(crate) struct FileChain {
+    pub chain: Arc<storage::knn_index::spann::ChunkChain>,
+    /// Segment-local row offsets `[0, covered)` this tree covers.
+    pub covered: u64,
+}
+
 /// A queryable spann index: the tree a `CREATE INDEX` built, or the chunk a
 /// later checkpoint published (§6.4).
 ///
@@ -413,7 +429,7 @@ pub(crate) enum SpannHandle {
     /// slot bytes are page cache, which is what makes 50M rows fit in 8 GB
     /// (§19.3), and a segment's chunks are a chain whose newest layer wins per
     /// key (§5.4) - a checkpoint appends the pages it rewrote.
-    File(Vec<Arc<storage::knn_index::spann::ChunkChain>>),
+    File(Vec<Arc<FileChain>>),
 }
 
 /// Orders a union of per-chunk answers the way the metric ranks, so truncating
@@ -429,14 +445,14 @@ impl SpannHandle {
     pub(crate) fn len(&self) -> usize {
         match self {
             SpannHandle::Memory(index) => index.len(),
-            SpannHandle::File(chains) => chains.iter().map(|c| c.len()).sum(),
+            SpannHandle::File(chains) => chains.iter().map(|c| c.chain.len()).sum(),
         }
     }
 
     pub(crate) fn dim(&self) -> usize {
         match self {
             SpannHandle::Memory(index) => index.dim(),
-            SpannHandle::File(chains) => chains.first().map(|c| c.dims()).unwrap_or(0),
+            SpannHandle::File(chains) => chains.first().map(|c| c.chain.dims()).unwrap_or(0),
         }
     }
 
@@ -459,7 +475,7 @@ impl SpannHandle {
         // `MAX_RERANK_CANDIDATES`), which can exceed the tree's row count, and
         // comparing to it would never retry a tree that answered 19 of its own
         // 600 rows.
-        let held = self.row_ids().len();
+        let held = self.len();
         if hits.len() >= k || beam.is_none() || hits.len() >= held {
             return hits;
         }
@@ -482,7 +498,10 @@ impl SpannHandle {
                 // reason; the callers that used to drive it synchronously now
                 // await it.
                 let per_chunk: Vec<Vec<(u64, f32)>> = if chains.len() > 1 {
-                    let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains.to_vec();
+                    let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains
+                        .iter()
+                        .map(|entry| Arc::clone(&entry.chain))
+                        .collect();
                     let shared_query: Arc<[f32]> = Arc::from(q);
                     let workers = chains.len();
                     match index::parallel::map_cpu_bound(items, workers, move |chain| {
@@ -494,10 +513,16 @@ impl SpannHandle {
                         // A fan-out that cannot spawn falls back to this
                         // thread: a missing segment is a wrong answer, not a
                         // slow one.
-                        Err(_) => chains.iter().map(|c| c.search(q, k, beam)).collect(),
+                        Err(_) => chains
+                            .iter()
+                            .map(|entry| entry.chain.search(q, k, beam))
+                            .collect(),
                     }
                 } else {
-                    chains.iter().map(|c| c.search(q, k, beam)).collect()
+                    chains
+                        .iter()
+                        .map(|entry| entry.chain.search(q, k, beam))
+                        .collect()
                 };
                 // Every segment answers with its own `k`, and the union is what
                 // the caller's exact rescoring sees: truncating per segment
@@ -512,15 +537,64 @@ impl SpannHandle {
 
     /// The row ids the tree holds, ascending - the coverage check's input
     /// (`docs/SPANN_DESIGN.md` §9.7).
+    ///
+    /// Diagnostic: it reads every reachable leaf's id column (O(rows) page
+    /// touches), which is why the query path no longer calls it on a delete -
+    /// coverage comes from [`Self::uncovered_ranges`] instead.
     pub(crate) fn row_ids(&self) -> Vec<u64> {
         match self {
             SpannHandle::Memory(index) => index.row_ids(),
             SpannHandle::File(chains) => {
-                let mut ids: Vec<u64> = chains.iter().flat_map(|c| c.row_ids()).collect();
+                let mut ids: Vec<u64> = chains
+                    .iter()
+                    .flat_map(|entry| entry.chain.row_ids())
+                    .collect();
                 ids.sort_unstable();
                 ids
             }
         }
+    }
+
+    /// The live-row ranges **not** covered by this handle, from the catalog's
+    /// covered prefixes.
+    ///
+    /// `segments` is the table's current `(segment, extent)` high water marks.
+    /// A `File` handle answers `Some(ranges)`: every segment's
+    /// `[extent - covered, extent)` tail (the whole segment when no chain
+    /// covers it). A `Memory` handle has no range model (`None`): its tree was
+    /// built from every live row at build time, so the only rows it can miss
+    /// are the tail's (`SpannTail`), which the query path handles separately.
+    pub(crate) fn uncovered_ranges(&self, segments: &[(u32, u64)]) -> Option<Vec<(u64, u64)>> {
+        let SpannHandle::File(chains) = self else {
+            return None;
+        };
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (segment, extent) in segments {
+            if *extent == 0 {
+                continue;
+            }
+            let base = u64::from(*segment) << 32;
+            let covered = chains
+                .iter()
+                .find(|entry| entry.chain.segment() == *segment)
+                .map(|entry| entry.covered.min(*extent))
+                .unwrap_or(0);
+            if covered < *extent {
+                out.push((base | covered, base | *extent));
+            }
+        }
+        out.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(out.len());
+        for (lo, hi) in out {
+            if let Some(last) = merged.last_mut() {
+                if lo <= last.1 {
+                    last.1 = last.1.max(hi);
+                    continue;
+                }
+            }
+            merged.push((lo, hi));
+        }
+        Some(merged)
     }
 
     /// [`Self::search`] restricted to the rows a statement admits.
@@ -559,8 +633,10 @@ impl SpannHandle {
                 SpannHandle::Memory(index) => index.search_filtered(q, k, Some(width), &ids),
                 SpannHandle::File(chains) => {
                     let per_chunk: Vec<Vec<(u64, f32)>> = if chains.len() > 1 {
-                        let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> =
-                            chains.to_vec();
+                        let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains
+                            .iter()
+                            .map(|entry| Arc::clone(&entry.chain))
+                            .collect();
                         let shared_query: Arc<[f32]> = Arc::from(q);
                         let shared_ids = Arc::clone(&ids);
                         let workers = chains.len();
@@ -577,13 +653,13 @@ impl SpannHandle {
                             Ok(answers) => answers,
                             Err(_) => chains
                                 .iter()
-                                .map(|c| c.search_filtered(q, k, Some(width), &ids))
+                                .map(|entry| entry.chain.search_filtered(q, k, Some(width), &ids))
                                 .collect(),
                         }
                     } else {
                         chains
                             .iter()
-                            .map(|c| c.search_filtered(q, k, Some(width), &ids))
+                            .map(|entry| entry.chain.search_filtered(q, k, Some(width), &ids))
                             .collect()
                     };
                     let mut merged: Vec<(u64, f32)> = per_chunk.into_iter().flatten().collect();
@@ -610,7 +686,7 @@ impl SpannHandle {
             SpannHandle::File(chains) => {
                 let mut merged: Vec<(u64, f32)> = chains
                     .iter()
-                    .flat_map(|c| c.search_admitted_exact(q, k, &ids))
+                    .flat_map(|entry| entry.chain.search_admitted_exact(q, k, &ids))
                     .collect();
                 merge_chunks(&mut merged);
                 merged.truncate(k);
@@ -626,8 +702,8 @@ impl SpannHandle {
         match self {
             SpannHandle::Memory(index) => (index.partitions().len(), index.height()),
             SpannHandle::File(chains) => (
-                chains.iter().map(|c| c.partitions()).sum(),
-                chains.iter().map(|c| c.height()).max().unwrap_or(0),
+                chains.iter().map(|c| c.chain.partitions()).sum(),
+                chains.iter().map(|c| c.chain.height()).max().unwrap_or(0),
             ),
         }
     }
@@ -656,7 +732,7 @@ impl SpannHandle {
     pub(crate) fn directory_bytes(&self) -> usize {
         match self {
             SpannHandle::Memory(index) => index.mem_usage(),
-            SpannHandle::File(chains) => chains.iter().map(|c| c.heap_bytes()).sum(),
+            SpannHandle::File(chains) => chains.iter().map(|c| c.chain.heap_bytes()).sum(),
         }
     }
 
@@ -664,7 +740,7 @@ impl SpannHandle {
     pub(crate) fn layers(&self) -> usize {
         match self {
             SpannHandle::Memory(_) => 1,
-            SpannHandle::File(chains) => chains.iter().map(|c| c.layers()).sum(),
+            SpannHandle::File(chains) => chains.iter().map(|c| c.chain.layers()).sum(),
         }
     }
 
@@ -677,7 +753,7 @@ impl SpannHandle {
     pub(crate) fn release_pages(&self) -> usize {
         match self {
             SpannHandle::Memory(_) => 0,
-            SpannHandle::File(chains) => chains.iter().map(|c| c.release_pages()).sum(),
+            SpannHandle::File(chains) => chains.iter().map(|c| c.chain.release_pages()).sum(),
         }
     }
 }
@@ -1303,13 +1379,31 @@ mod tests {
             let path = dir.join(name);
             storage::knn_index::spann::write_to(&index, &path, segment).unwrap();
             let opened = storage::knn_index::spann::FileIndex::open(&path, &options).unwrap();
-            Arc::new(storage::knn_index::spann::ChunkChain::from_layers(
-                vec![Arc::new(opened)],
-                &options,
-            ))
+            Arc::new(FileChain {
+                chain: Arc::new(storage::knn_index::spann::ChunkChain::from_layers(
+                    vec![Arc::new(opened)],
+                    &options,
+                )),
+                covered: 40,
+            })
         };
         let handle = SpannHandle::File(vec![chunk("seg0.idx", 0, 1.0), chunk("seg1.idx", 1, -1.0)]);
         assert_eq!(handle.len(), 80, "coverage is the sum of the chains");
+        // Coverage is the catalog prefix per segment: a larger extent leaves
+        // only the rows beyond it uncovered, and an absent segment is uncovered
+        // in full.
+        assert_eq!(
+            handle.uncovered_ranges(&[(0, 40), (1, 40)]),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            handle.uncovered_ranges(&[(0, 42), (1, 40)]),
+            Some(vec![(40, 42)])
+        );
+        assert_eq!(
+            handle.uncovered_ranges(&[(0, 40), (2, 5)]),
+            Some(vec![(2u64 << 32, (2u64 << 32) | 5)])
+        );
 
         // The origin is between the two clusters, so the six nearest rows are
         // three from each side: a merge that stopped at one chunk would answer

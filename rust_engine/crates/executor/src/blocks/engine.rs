@@ -2712,11 +2712,8 @@ impl Engine {
         // `(index id, segment, the chain that now answers for it)`: a delta
         // installs the chain it built, so neither the next query nor the next
         // checkpoint has to open the layers again.
-        let mut spann_install: Vec<(
-            u64,
-            u32,
-            std::sync::Arc<storage::knn_index::spann::ChunkChain>,
-        )> = Vec::new();
+        let mut spann_install: Vec<(u64, u32, std::sync::Arc<crate::spann_mem::FileChain>)> =
+            Vec::new();
         // `(index name, segment, chunks it replaces, chunk ts)` - deprecated once the
         // replacement has a record, so `cleanup_index_chunks` can reclaim the bytes of
         // the superseded snapshot without a reader ever losing the one it has open.
@@ -3079,8 +3076,8 @@ impl Engine {
                             .and_then(|handle| match handle.as_ref() {
                                 crate::spann_mem::SpannHandle::File(chains) => chains
                                     .iter()
-                                    .find(|chain| chain.segment() == *segment)
-                                    .cloned(),
+                                    .find(|entry| entry.chain.segment() == *segment)
+                                    .map(|entry| std::sync::Arc::clone(&entry.chain)),
                                 crate::spann_mem::SpannHandle::Memory(_) => None,
                             })
                             .filter(|chain| chain.layers() == live_chunks.len())
@@ -3192,9 +3189,7 @@ impl Engine {
                         continue;
                     }
                     let rebuild = force_rebuild || chain.is_none() || pending_rows == 0 || over_cap;
-                    let mut installed: Option<
-                        std::sync::Arc<storage::knn_index::spann::ChunkChain>,
-                    > = None;
+                    let mut installed: Option<std::sync::Arc<crate::spann_mem::FileChain>> = None;
                     // An asynchronous build hands the rebuild to the background
                     // task and returns: the segment stays uncovered, the exact
                     // scan answers it, and the chain appears when the task
@@ -3453,7 +3448,10 @@ impl Engine {
                             self.spann_stats(index_id as u64).record_refused();
                             continue;
                         }
-                        installed = Some(chain_after);
+                        installed = Some(std::sync::Arc::new(crate::spann_mem::FileChain {
+                            chain: chain_after,
+                            covered: end_offset,
+                        }));
                         (prefix, end_offset - prefix, size)
                     };
                     // The writer invariant "no row in two leaves" costs one slot
@@ -3633,7 +3631,10 @@ impl Engine {
                         continue;
                     };
                     let mut chains = chains.clone();
-                    match chains.iter().position(|chain| chain.segment() == segment) {
+                    match chains
+                        .iter()
+                        .position(|entry| entry.chain.segment() == segment)
+                    {
                         Some(at) => chains[at] = chain,
                         None => chains.push(chain),
                     }
@@ -5080,15 +5081,54 @@ impl Engine {
         scanned.map_or_else(|_| Default::default(), |()| out)
     }
 
+    /// The live row ids inside the half-open `ranges` (sorted, non-overlapping):
+    /// what a SPANN uncovered-range probe scores exactly.
+    ///
+    /// Unlike [`Self::live_row_ids`] this skips every block that does not
+    /// intersect a range, so a gap of a thousand rows behind a sealed segment
+    /// costs the blocks that hold those rows rather than the table.
+    pub(crate) fn live_row_ids_in_ranges(&self, table: &str, ranges: &[(u64, u64)]) -> Vec<usize> {
+        let mut out = Vec::new();
+        if ranges.is_empty() {
+            return out;
+        }
+        let scanned = self.walk_visible_rows_in(table, Some(ranges), |seq| {
+            materialization::reserve_elements::<usize>(1)?;
+            out.push(seq);
+            Ok(())
+        });
+        scanned.map_or_else(|_| Default::default(), |()| out)
+    }
+
     /// Hands every live row id of `table` to `sink`, in block then buffer order.
     ///
     /// The count answers the same question the scan does, so it is taken at the
     /// same timestamp - including which deletes have happened.
-    fn walk_visible_rows(
+    fn walk_visible_rows(&self, table: &str, sink: impl FnMut(usize) -> Result<()>) -> Result<()> {
+        self.walk_visible_rows_in(table, None, sink)
+    }
+
+    fn walk_visible_rows_in(
         &self,
         table: &str,
+        ranges: Option<&[(u64, u64)]>,
         mut sink: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
+        let in_ranges = |seq: u64| -> bool {
+            match ranges {
+                None => true,
+                Some(ranges) => {
+                    let at = ranges.partition_point(|(start, _)| *start <= seq);
+                    at > 0 && seq < ranges[at - 1].1
+                }
+            }
+        };
+        let touches = |lo: u64, hi: u64| -> bool {
+            match ranges {
+                None => true,
+                Some(ranges) => ranges.iter().any(|(start, end)| *start < hi && *end > lo),
+            }
+        };
         let read_ts = crate::read_ts();
         let deleted = self.tombstone_set_at(table, read_ts).unwrap_or_default();
         let key = self.table_key(table);
@@ -5112,6 +5152,9 @@ impl Engine {
             let created = Self::created_at(&version, read_ts);
             let base = (id.segment_id as u64) << 32
                 | (u64::from(id.block_id) * DEFAULT_BLOCK_CAPACITY as u64);
+            if !touches(base, base + created as u64) {
+                continue;
+            }
             for slot in 0..created {
                 if !Self::slot_visible(&version, slot, created, read_ts) {
                     continue;
@@ -5120,7 +5163,7 @@ impl Engine {
                 // delete log and not in the block's `version`; a delete it has
                 // written is in both, and counting it twice would under-report.
                 let seq = base | slot as u64;
-                if !deleted.contains(seq) {
+                if in_ranges(seq) && !deleted.contains(seq) {
                     sink(seq as usize)?;
                 }
             }
@@ -5135,6 +5178,7 @@ impl Engine {
         let view = self.append_view(table, read_ts);
         for (seq, is_mirrored) in pending.into_iter().zip(mirrored) {
             if is_mirrored
+                || !in_ranges(seq as u64)
                 || deleted.contains(seq as u64)
                 || view.as_ref().is_some_and(|view| !view.covers(seq, read_ts))
             {
