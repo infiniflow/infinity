@@ -2254,6 +2254,7 @@ impl TxnManager {
                                 patches.push(ReplayedPatch {
                                     table: join_table(&db_name, &table_name),
                                     table_id: table_id.parse().unwrap_or(u64::MAX),
+                                    db_id,
                                     commit_ts: entry.commit_ts,
                                     row_ids: row_ids.iter().map(|id| id.to_u64()).collect(),
                                     columns,
@@ -3170,6 +3171,9 @@ pub struct ReplayedPatch {
     pub table: String,
     /// See [`ReplayedAppend::table_id`].
     pub table_id: u64,
+    /// Database id carried by the frame; a same-named database recreated after
+    /// a drop has a different id and must not receive the old patch.
+    pub db_id: String,
     pub commit_ts: TxnTimeStamp,
     pub row_ids: Vec<u64>,
     /// The changed columns' ids, in `block`'s column order.

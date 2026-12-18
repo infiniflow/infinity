@@ -4200,6 +4200,9 @@ impl Engine {
                 .split_once('.')
                 .map(|(db, _)| db.to_string())
                 .unwrap_or_else(|| self.current_db.lock().unwrap().clone());
+            if self.database_id(&db).to_string() != patch.db_id {
+                continue;
+            }
             let Some(meta) = self
                 .storage
                 .catalog

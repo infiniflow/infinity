@@ -428,15 +428,37 @@ impl Engine {
     /// critical section. A settled patch is reflected in both (so the build
     /// reads its cells and may clear stale); an in-flight patch either bumps
     /// the epoch when it settles or its pending count blocks the clear.
-    pub(crate) fn patch_build_snapshot(&self, table: &str) -> (u64, u64) {
+    pub(crate) fn patch_build_snapshot(&self, table: &str) -> (u64, u64, usize) {
         let key = self.table_key(table);
         let tables = self.tables.lock().unwrap();
-        let epoch = tables
+        let (epoch, pending) = tables
             .get(&key)
-            .map(|entry| entry.secondary.patch_mark_epoch)
-            .unwrap_or(0);
+            .map(|entry| {
+                (
+                    entry.secondary.patch_mark_epoch,
+                    entry.secondary.pending_patch_marks,
+                )
+            })
+            .unwrap_or((0, 0));
         let read_ts = self.txn.current_ts().saturating_add(1);
-        (epoch, read_ts)
+        (epoch, read_ts, pending)
+    }
+
+    /// Newest patch-journal timestamp for `row` visible at `read_ts`.
+    pub(crate) fn newest_patch_ts_for_row(
+        &self,
+        table: &str,
+        row: u64,
+        read_ts: u64,
+    ) -> Option<u64> {
+        let handle = self.patch_handle(table);
+        let journal = handle.read().ok()?;
+        journal
+            .row_cells(row)?
+            .iter()
+            .filter(|cell| cell.ts <= read_ts)
+            .map(|cell| cell.ts)
+            .max()
     }
 
     /// Registers an in-flight patch update that is about to mark this table's

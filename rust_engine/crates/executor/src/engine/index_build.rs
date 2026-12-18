@@ -1391,7 +1391,7 @@ impl Engine {
         index_id: u64,
         only_segment: Option<u32>,
     ) -> Result<()> {
-        let (build_epoch, build_read_ts) = self.patch_build_snapshot(table);
+        let (build_epoch, build_read_ts, pending_at_build) = self.patch_build_snapshot(table);
         let (mut build, spans) =
             self.start_secondary_build(table, column, index_id, build_read_ts)?;
         for (segment, slots) in spans {
@@ -1412,7 +1412,13 @@ impl Engine {
         // already carry the patched values), so its postings are exact again
         // unless a patch marked/committed while this build was reading.
         if only_segment.is_none() {
-            self.clear_secondary_index_stale_if_epoch(table, index_id, build_epoch);
+            self.clear_secondary_index_stale_if_snapshot(
+                table,
+                index_id,
+                build_epoch,
+                build_read_ts,
+                pending_at_build,
+            );
         }
         Ok(())
     }
@@ -1428,7 +1434,7 @@ impl Engine {
         let scheduler = crate::scheduler::scheduler();
         let engine = self.clone_owned();
         let clear_table = table.clone();
-        let (build_epoch, build_read_ts) = self.patch_build_snapshot(&table);
+        let (build_epoch, build_read_ts, pending_at_build) = self.patch_build_snapshot(&table);
         let (mut build, spans) = scheduler
             .spawn_blocking(move || {
                 engine.start_secondary_build(&table, &column, index_id, build_read_ts)
@@ -1444,7 +1450,13 @@ impl Engine {
                 .await?;
         }
         self.install_secondary_build(build);
-        self.clear_secondary_index_stale_if_epoch(&clear_table, index_id, build_epoch);
+        self.clear_secondary_index_stale_if_snapshot(
+            &clear_table,
+            index_id,
+            build_epoch,
+            build_read_ts,
+            pending_at_build,
+        );
         Ok(())
     }
 
@@ -4958,12 +4970,48 @@ impl Engine {
     /// Drops `index_id`'s stale mark after a full rebuild from the rows (and
     /// removes its persisted marker), only if no stale mark or patch commit
     /// changed the table's epoch since `expected_epoch` was sampled.
+    #[allow(dead_code)]
     pub(crate) fn clear_secondary_index_stale_if_epoch(
         &self,
         table: &str,
         index_id: u64,
         expected_epoch: u64,
     ) {
+        let build_read_ts = self.txn.current_ts().saturating_add(1);
+        self.clear_secondary_index_stale_if_snapshot(
+            table,
+            index_id,
+            expected_epoch,
+            build_read_ts,
+            0,
+        );
+    }
+
+    /// Drops the stale mark after a full build only when the build started
+    /// with no in-flight patch mark and no reader/transaction older than the
+    /// build's snapshot is still live: otherwise that snapshot could keep
+    /// reading rows the rebuilt postings no longer contain.
+    fn clear_secondary_index_stale_if_snapshot(
+        &self,
+        table: &str,
+        index_id: u64,
+        expected_epoch: u64,
+        build_read_ts: u64,
+        pending_at_build: usize,
+    ) {
+        if pending_at_build != 0 {
+            return;
+        }
+        if self
+            .oldest_active_read_ts()
+            .is_some_and(|ts| ts < build_read_ts)
+        {
+            return;
+        }
+        let alive = self.txn.oldest_alive_ts();
+        if alive != 0 && alive < build_read_ts {
+            return;
+        }
         let qualified = self.qualified_table(table);
         let tkey = self.table_key(&qualified);
         let path = self.stale_marker_path(&qualified, index_id).ok().flatten();
@@ -5655,7 +5703,9 @@ impl Engine {
                     .into_iter()
                     .next()
                     .is_some_and(|id| {
-                        if entry.secondary.incomplete.contains(&id) {
+                        if entry.secondary.incomplete.contains(&id)
+                            || entry.secondary.stale.contains(&id)
+                        {
                             return false;
                         }
                         entry.secondary.indexes.contains_key(&id)

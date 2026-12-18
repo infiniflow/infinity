@@ -605,6 +605,47 @@ async fn a_json_column_patches_in_place() {
 }
 
 #[tokio::test]
+async fn a_stale_json_index_patch_falls_back_to_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, j JSON);").await.unwrap();
+    e.execute("CREATE INDEX idx_j ON t (j) USING SECONDARY;")
+        .await
+        .unwrap();
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,'{\"a\":1}'),(2,'{\"a\":2}');")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    e.execute("UPDATE t SET j = '{\"a\":3}' WHERE id = 1;")
+        .await
+        .unwrap();
+    assert_eq!(e.patch_cell_count("t"), 1);
+    assert_eq!(
+        flat(
+            rows(
+                &e,
+                "SELECT id FROM t WHERE json_extract_int(j, '$.a') = 3 ORDER BY id;"
+            )
+            .await
+        ),
+        vec!["1"]
+    );
+    assert_eq!(
+        flat(
+            rows(
+                &e,
+                "SELECT id FROM t WHERE json_extract_int(j, '$.a') = 1 ORDER BY id;"
+            )
+            .await
+        ),
+        Vec::<&str>::new()
+    );
+}
+
+#[tokio::test]
 async fn a_where_on_a_patched_column_updates_and_deletes_the_right_rows() {
     let dir = tempfile::tempdir().unwrap();
     let e = Engine::open_async(dir.path(), Default::default())

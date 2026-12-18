@@ -155,7 +155,7 @@ impl<'a> RowVersions<'a> {
             .as_ref()
             .and_then(|(_, version)| version.as_ref())
             .and_then(|version| create_ts(version, slot));
-        let timestamp = persisted.or_else(|| {
+        let created = persisted.or_else(|| {
             let view = match self.append.as_ref() {
                 Some(view) => view,
                 None => self
@@ -164,6 +164,14 @@ impl<'a> RowVersions<'a> {
             };
             append_ts_of(sequence as u64, &view.bases, &view.totals, &view.stamps)
         })?;
+        // An in-place patch leaves the block's creation stamp unchanged; fold
+        // its newest visible journal ts into xmin so a PostgreSQL locator
+        // issued before that patch no longer matches the row.
+        let timestamp = created.max(
+            self.engine
+                .newest_patch_ts_for_row(self.table, sequence as u64, self.read_ts)
+                .unwrap_or(0),
+        );
         // Old layouts can lack a creation stamp. Refuse to fabricate one or
         // wrap the full commit timestamp onto an earlier PostgreSQL xid.
         (timestamp != 0 && timestamp <= self.read_ts)
@@ -461,5 +469,33 @@ mod tests {
         })
         .await;
         assert_eq!(values().await, vec!["1|99", "2|20"]);
+
+        // An ordinary sparse UPDATE must also stale a locator issued before
+        // its patch, even though the row id and block version stay put.
+        // The located UPDATE used delete+append; flush so its new row is a
+        // patchable block row before issuing a fresh locator.
+        e.flush().await.unwrap();
+        let seq = 1usize;
+        let tid = tuple_id(seq).unwrap();
+        let fresh_ts = e.current_ts() + 1;
+        let pre_patch_xmin = RowVersions::new(&e, "t", meta.id, fresh_ts)
+            .xmin(seq)
+            .unwrap();
+        let pre_patch_locator = RowLocator {
+            table_oid,
+            tid,
+            xmin: pre_patch_xmin,
+        };
+        e.execute("UPDATE t SET a = 100 WHERE id = 1;")
+            .await
+            .unwrap();
+        assert_eq!(e.patch_cell_count("t"), 1);
+        scope(pre_patch_locator, async {
+            e.execute("UPDATE t SET a = 111 WHERE id = 1;")
+                .await
+                .unwrap();
+        })
+        .await;
+        assert_eq!(values().await, vec!["1|100", "2|20"]);
     }
 }
