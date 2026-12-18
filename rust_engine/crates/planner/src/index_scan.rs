@@ -129,6 +129,8 @@ pub struct FulltextTerms {
     pub text: String,
     /// The analyzer's terms, in order.
     pub terms: Vec<String>,
+    /// `FULLTEXT` index these terms were analyzed with (`None` = default).
+    pub index: Option<String>,
 }
 
 /// A functional index: the base column it reads, and the kind of value it
@@ -1224,9 +1226,9 @@ pub trait SecondaryIndexProvider {
 
 /// A full-text index queried by term in `column`'s inverted index.
 pub trait FulltextIndex {
-    fn postings(&self, column: usize, term: &str) -> Vec<u32>;
+    fn postings(&self, column: usize, index: Option<&str>, term: &str) -> Vec<u32>;
     /// BM25 score for `doc` over the query's terms in `column`.
-    fn score(&self, _column: usize, _doc: u32, _terms: &[String]) -> f32 {
+    fn score(&self, _column: usize, _index: Option<&str>, _doc: u32, _terms: &[String]) -> f32 {
         0.0
     }
 }
@@ -1332,6 +1334,8 @@ pub struct IndexFilterEvaluatorFulltext {
     pub src_expr: Expr,
     /// Column whose inverted index answers this evaluator.
     pub column: usize,
+    /// Named `FULLTEXT` index on `column`; `None` is the column's default.
+    pub index: Option<String>,
     pub query_tree: FulltextQuery,
     pub minimum_should_match: usize,
     pub score_threshold: f32,
@@ -1345,6 +1349,7 @@ impl IndexFilterEvaluatorFulltext {
         Self {
             src_expr,
             column,
+            index: None,
             query_tree,
             minimum_should_match: 0,
             score_threshold: 0.0,
@@ -1394,7 +1399,7 @@ impl IndexFilterEvaluatorFulltext {
     ) -> Result<Bitmask> {
         let set_for = |child: &FulltextQuery| -> Result<BTreeSet<u32>> {
             if let FulltextQuery::Term(term) = child {
-                let rows = index.postings(self.column, term);
+                let rows = index.postings(self.column, self.index.as_deref(), term);
                 reserve_fulltext_rows(reserve, rows.len())?;
                 Ok(rows.into_iter().collect())
             } else {
@@ -1404,7 +1409,7 @@ impl IndexFilterEvaluatorFulltext {
             }
         };
         let docs = match query {
-            FulltextQuery::Term(t) => index.postings(self.column, t),
+            FulltextQuery::Term(t) => index.postings(self.column, self.index.as_deref(), t),
             FulltextQuery::And(children) => {
                 let mut acc: Option<BTreeSet<u32>> = None;
                 for child in children {
@@ -1451,10 +1456,9 @@ impl IndexFilterEvaluatorFulltext {
             if doc >= row_count {
                 continue;
             }
-            if terms
-                .as_ref()
-                .is_some_and(|terms| index.score(self.column, doc, terms) < self.score_threshold)
-            {
+            if terms.as_ref().is_some_and(|terms| {
+                index.score(self.column, self.index.as_deref(), doc, terms) < self.score_threshold
+            }) {
                 continue;
             }
             mask.set_true(doc);
@@ -1689,6 +1693,24 @@ impl IndexFilterEvaluator {
         }
     }
 
+    /// Whether this filter needs BM25 scores (`threshold= > 0`) from a full-text index.
+    pub fn fulltext_needs_score(&self) -> bool {
+        match self {
+            IndexFilterEvaluator::Fulltext(f) => f.score_threshold > 0.0,
+            IndexFilterEvaluator::And(children) | IndexFilterEvaluator::Or(children) => {
+                children
+                    .fulltext
+                    .as_ref()
+                    .is_some_and(|f| f.score_threshold > 0.0)
+                    || children
+                        .other
+                        .iter()
+                        .any(IndexFilterEvaluator::fulltext_needs_score)
+            }
+            _ => false,
+        }
+    }
+
     /// C++ `Evaluate`.
     pub fn evaluate(&self, ctx: &IndexEvalContext<'_>) -> Result<Bitmask> {
         match self {
@@ -1778,6 +1800,7 @@ fn merge_fulltext(
         return;
     };
     let mergeable = current.column == input.column
+        && current.index == input.index
         && !current.have_minimum_should_match_option()
         && !input.have_minimum_should_match_option()
         && current.score_threshold <= 0.0
@@ -2071,7 +2094,7 @@ fn parse_fulltext_query(
     text: &str,
     options: &str,
     catalog: &IndexCatalog,
-) -> FulltextQuery {
+) -> (FulltextQuery, Option<String>) {
     // C++ `SearchDriver::ParseSingleWithFields` builds a boolean expression
     // when the text has the query syntax (`a AND b`, `a OR b`), and an
     // `OrQueryNode` over the analyzed terms otherwise; only `operator=and`
@@ -2080,12 +2103,22 @@ fn parse_fulltext_query(
     let and = options
         .split(';')
         .any(|p| p.trim().eq_ignore_ascii_case("operator=and"));
+    let wanted_index = crate::fulltext_index_option(options);
     let analyzed = catalog
         .fulltext_terms
         .iter()
-        .find(|ft| Some(ft.column.as_str()) == column && ft.text == text)
-        .map(|ft| ft.terms.as_slice());
-    let terms: Vec<String> = match analyzed {
+        .find(|ft| {
+            Some(ft.column.as_str()) == column
+                && ft.text == text
+                && ft.index.as_deref() == wanted_index
+        })
+        .or_else(|| {
+            catalog.fulltext_terms.iter().find(|ft| {
+                Some(ft.column.as_str()) == column && ft.text == text && ft.index.is_none()
+            })
+        });
+    let effective_index = analyzed.and_then(|ft| ft.index.clone());
+    let terms: Vec<String> = match analyzed.map(|ft| ft.terms.as_slice()) {
         Some(terms) => terms.to_vec(),
         None => text
             .split_whitespace()
@@ -2097,13 +2130,14 @@ fn parse_fulltext_query(
             .collect(),
     };
     let queries: Vec<FulltextQuery> = terms.into_iter().map(FulltextQuery::Term).collect();
-    if queries.is_empty() {
+    let query = if queries.is_empty() {
         FulltextQuery::Term(String::new())
     } else if and {
         FulltextQuery::And(queries)
     } else {
         FulltextQuery::Or(queries)
-    }
+    };
+    (query, effective_index)
 }
 
 fn fulltext_evaluator(expr: &Expr, catalog: &IndexCatalog) -> Option<IndexFilterEvaluatorFulltext> {
@@ -2114,10 +2148,9 @@ fn fulltext_evaluator(expr: &Expr, catalog: &IndexCatalog) -> Option<IndexFilter
     // does (`SearchDriver` + `column2analyzer`): a plain tokenizer here would
     // disagree with the index's byte table and `/` unite rules.
     let name = catalog.column_names.get(*column).map(String::as_str);
-    let mut evaluator = IndexFilterEvaluatorFulltext::new(
-        expr.clone(),
-        parse_fulltext_query(name, text, options, catalog),
-    );
+    let (query_tree, index) = parse_fulltext_query(name, text, options, catalog);
+    let mut evaluator = IndexFilterEvaluatorFulltext::new(expr.clone(), query_tree);
+    evaluator.index = index;
     // The clause count `minimum_should_match` is a share of: the children of the
     // boolean node the query built (C++ `GetMinimumShouldMatchParameter(option,
     // leaf_count)`, `index_filter_evaluators_impl.cpp:571`).
@@ -3525,7 +3558,7 @@ mod tests {
     }
 
     impl FulltextIndex for TestFulltext {
-        fn postings(&self, _column: usize, term: &str) -> Vec<u32> {
+        fn postings(&self, _column: usize, _index: Option<&str>, term: &str) -> Vec<u32> {
             self.docs
                 .iter()
                 .find(|(t, _)| *t == term)

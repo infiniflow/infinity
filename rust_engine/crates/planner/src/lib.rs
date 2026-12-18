@@ -283,6 +283,89 @@ impl<'a> ColumnScope<'a> {
     }
 }
 
+/// Value of `index=<name>` in a `filter_fulltext` option string, if non-empty.
+pub fn fulltext_index_option(options: &str) -> Option<&str> {
+    options.split(';').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("index") {
+            return None;
+        }
+        let value = value.trim();
+        (!value.is_empty()).then_some(value)
+    })
+}
+
+fn with_fulltext_index_option(options: &str, index: &str) -> String {
+    let kept: Vec<&str> = options
+        .split(';')
+        .filter(|part| !part.trim().is_empty())
+        .filter(|part| {
+            !part
+                .split_once('=')
+                .map(|(key, _)| key.trim().eq_ignore_ascii_case("index"))
+                .unwrap_or(false)
+        })
+        .collect();
+    let mut out = kept.join(";");
+    if !out.is_empty() {
+        out.push(';');
+    }
+    out.push_str("index=");
+    out.push_str(index);
+    out
+}
+
+fn fulltext_default_field(options: &str) -> Option<String> {
+    options.split(';').find_map(|part| {
+        let (key, value) = part.split_once('=')?;
+        if !key.trim().eq_ignore_ascii_case("default_field") {
+            return None;
+        }
+        let value = value.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// Splits a `filter_fulltext` field list (`a, b@index^2`) into `(column, index)`
+/// entries; boosts only affect scoring and are dropped.
+fn fulltext_field_specs(fields: &str, options: &str) -> Vec<(String, Option<String>)> {
+    let mut specs = Vec::new();
+    for raw in fields.split(',') {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let name = raw
+            .split_once('^')
+            .map(|(name, _)| name)
+            .unwrap_or(raw)
+            .trim();
+        let (column, index) = match name.split_once('@') {
+            Some((column, index)) => {
+                let index = index.trim();
+                (
+                    column.trim(),
+                    (!index.is_empty()).then(|| index.to_string()),
+                )
+            }
+            None => (name, None),
+        };
+        if column.is_empty() {
+            continue;
+        }
+        let spec = (column.to_string(), index);
+        if !specs.contains(&spec) {
+            specs.push(spec);
+        }
+    }
+    if specs.is_empty() {
+        if let Some(column) = fulltext_default_field(options) {
+            specs.push((column, None));
+        }
+    }
+    specs
+}
+
 /// Compiles a parsed scalar expression against a table schema.
 pub fn compile_expr(e: &ExprAst, schema: &[String]) -> Result<Expr> {
     compile_expr_in(e, &ColumnScope::plain(schema))
@@ -348,30 +431,33 @@ fn compile_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
                 }
             }
             if up == "FILTER_TEXT" || up == "FILTER_FULLTEXT" {
-                if let (Some(ExprAst::Literal(Literal::Str(col))), Some(q)) =
+                if let (Some(ExprAst::Literal(Literal::Str(fields))), Some(q)) =
                     (args.first(), args.get(1))
                 {
                     let opts = match args.get(2) {
                         Some(ExprAst::Literal(Literal::Str(o))) => o.clone(),
                         _ => String::new(),
                     };
-                    // `col@index` names the column plus an optional index hint.
-                    let mut col_name = col.split('@').next().unwrap_or(col).to_string();
-                    // An empty field falls back to `default_field=<col>`.
-                    if col_name.is_empty() {
-                        if let Some(f) = opts.split(';').find_map(|p| {
-                            let (k, v) = p.split_once('=')?;
-                            k.trim()
-                                .eq_ignore_ascii_case("default_field")
-                                .then(|| v.trim().to_string())
-                        }) {
-                            col_name = f;
+                    if let ExprAst::Literal(Literal::Str(query)) = q {
+                        let specs = fulltext_field_specs(fields, &opts);
+                        let mut leaves = Vec::new();
+                        for (name, index) in specs {
+                            let Some(i) = scope.position(&name) else {
+                                return Err(Error::Invalid(format!("{name} doesn't exist.")));
+                            };
+                            let leaf_opts = match index {
+                                Some(index) => with_fulltext_index_option(&opts, &index),
+                                None => opts.clone(),
+                            };
+                            leaves.push(Expr::FullText(i, query.clone(), leaf_opts));
                         }
-                    }
-                    if let (Some(i), ExprAst::Literal(Literal::Str(query))) =
-                        (scope.position(&col_name), q)
-                    {
-                        return Ok(Expr::FullText(i, query.clone(), opts));
+                        if let Some(first) = leaves.first().cloned() {
+                            let mut expr = first;
+                            for leaf in leaves.into_iter().skip(1) {
+                                expr = Expr::Or(Box::new(expr), Box::new(leaf));
+                            }
+                            return Ok(expr);
+                        }
                     }
                 }
             }
