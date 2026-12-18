@@ -5836,6 +5836,268 @@ mod tests {
         assert!(none.is_empty());
     }
 
+    /// `threshold=` filters by index score and still applies the residual predicate.
+    #[tokio::test]
+    async fn fulltext_threshold_filter_with_residual_predicate() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ftr (id INT, doc VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ftr VALUES (1,'alpha'), (2,'alpha beta'), (3,'gamma');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX ftr_idx ON ftr (doc) USING FULLTEXT;")
+            .await
+            .unwrap();
+        assert_eq!(
+            ids_of(
+                &e,
+                "ftr",
+                "id > 0 AND filter_fulltext('doc','alpha','threshold=0.0001')"
+            )
+            .await,
+            vec![1, 2]
+        );
+        assert_eq!(
+            ids_of(
+                &e,
+                "ftr",
+                "id > 1 AND filter_fulltext('doc','alpha','threshold=0.0001')"
+            )
+            .await,
+            vec![2]
+        );
+        assert!(ids_of(
+            &e,
+            "ftr",
+            "id > 0 AND filter_fulltext('doc','alpha','threshold=999')"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// A `filter_fulltext` naming an unknown column is a planning error.
+    #[tokio::test]
+    async fn filter_fulltext_unknown_field_is_an_error() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fu (id INT, doc VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fu VALUES (1,'alpha');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fu_idx ON fu (doc) USING FULLTEXT;")
+            .await
+            .unwrap();
+        let err = e
+            .execute("SELECT id FROM fu WHERE filter_fulltext('doc,missing','alpha');")
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("missing doesn't exist"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// Mixed sparse-gram/standard fields keep per-field semantics regardless of order.
+    #[tokio::test]
+    async fn filter_fulltext_mixed_analyzers_are_per_field_and_order_independent() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mx (id INT, a VARCHAR, b VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO mx VALUES \
+             (1,'harmful chemical reaction','none'), \
+             (2,'other','chemical processes are harmful'), \
+             (3,'other','harmful chemical reaction');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX mx_sg ON mx (a) USING FULLTEXT WITH (analyzer='sparsegram-3-12');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX mx_std ON mx (b) USING FULLTEXT WITH (analyzer='standard');")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        // `a` is sparse-gram; `b` is standard.
+        assert_eq!(
+            ids_of(
+                &e,
+                "mx",
+                "filter_fulltext('a@mx_sg','harmful chemical','operator=and')"
+            )
+            .await,
+            vec![1]
+        );
+        assert_eq!(
+            ids_of(
+                &e,
+                "mx",
+                "filter_fulltext('b@mx_std','harmful chemical','operator=and')"
+            )
+            .await,
+            vec![2, 3]
+        );
+        for fields in ["a@mx_sg,b@mx_std", "b@mx_std,a@mx_sg"] {
+            assert_eq!(
+                ids_of(
+                    &e,
+                    "mx",
+                    &format!("filter_fulltext('{fields}','harmful chemical','operator=and')")
+                )
+                .await,
+                vec![1, 2, 3],
+                "field list {fields}"
+            );
+        }
+    }
+
+    /// `col@index` must name a `FULLTEXT` index on that column.
+    #[tokio::test]
+    async fn filter_fulltext_unknown_named_index_is_an_error() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fi (id INT, a VARCHAR, b VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fi VALUES (1,'alpha','alpha');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fi_a ON fi (a) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fi_b ON fi (b) USING FULLTEXT;")
+            .await
+            .unwrap();
+
+        let missing = e
+            .execute("SELECT id FROM fi WHERE filter_fulltext('a@nope','alpha');")
+            .await
+            .unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("FULLTEXT index 'nope' doesn't exist on column 'a'"),
+            "unexpected error: {missing}"
+        );
+        let wrong_column = e
+            .execute("SELECT id FROM fi WHERE filter_fulltext('a@fi_b','alpha');")
+            .await
+            .unwrap_err();
+        assert!(
+            wrong_column
+                .to_string()
+                .contains("FULLTEXT index 'fi_b' doesn't exist on column 'a'"),
+            "unexpected error: {wrong_column}"
+        );
+        for sql in [
+            "SELECT id FROM fi WHERE filter_fulltext('a@nope','alpha') OR id = 99;",
+            "SELECT id FROM fi WHERE NOT filter_fulltext('a@nope','alpha');",
+            "SELECT id FROM fi WHERE filter_fulltext('a','alpha','index=nope');",
+            "SELECT id FROM fi WHERE filter_fulltext('a','alpha','index = nope');",
+        ] {
+            assert!(e.execute(sql).await.is_err(), "{sql} should error");
+        }
+        assert_eq!(
+            ids_of(&e, "fi", "filter_fulltext('a','alpha','index=fi_a')").await,
+            vec![1]
+        );
+        assert_eq!(
+            ids_of(&e, "fi", "filter_fulltext('a','alpha','index = fi_a')").await,
+            vec![1]
+        );
+    }
+
+    #[tokio::test]
+    async fn vector_search_filter_fulltext_unknown_named_index_is_an_error() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fv (id INT, doc VARCHAR, v EMBEDDING(FLOAT, 2));",
+            "INSERT INTO fv VALUES (1, 'Running Families', [1.0, 0.0]), (2, 'run away', [0.0, 1.0]);",
+            "CREATE INDEX fv_kw ON fv (doc) USING FULLTEXT WITH (analyzer='keyword');",
+            "CREATE INDEX fv_v ON fv (v) USING HNSW WITH (metric = l2);",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        let missing = e
+            .execute(
+                "SELECT id FROM fv SEARCH MATCH VECTOR (v, [0.0, 1.0], 'float', 'l2', 5, \
+                 'filter=filter_fulltext(''doc@nope'', ''run'')');",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("FULLTEXT index 'nope' doesn't exist on column 'doc'"),
+            "unexpected error: {missing}"
+        );
+        let good = e
+            .execute(
+                "SELECT id FROM fv SEARCH MATCH VECTOR (v, [0.0, 1.0], 'float', 'l2', 5, \
+                 'filter=filter_fulltext(''doc@fv_kw'', ''run'')');",
+            )
+            .await
+            .unwrap();
+        let _ = good;
+    }
+
+    /// Invalid named index hints must also fail in `MATCH TEXT` filters.
+    #[tokio::test]
+    async fn text_search_filter_fulltext_unknown_named_index_is_an_error() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE ftx (id INT, doc VARCHAR);",
+            "INSERT INTO ftx VALUES (1, 'alpha beta'), (2, 'gamma');",
+            "CREATE INDEX ftx_idx ON ftx (doc) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        for sql in [
+            "SELECT id FROM ftx SEARCH MATCH TEXT (doc, 'alpha', 'topn=10', \
+             WHERE filter_fulltext('doc@nope','alpha'));",
+            "SELECT id FROM ftx SEARCH MATCH TEXT (doc, 'alpha', 'topn=10', \
+             WHERE filter_fulltext('doc@nope','alpha') OR id = 99);",
+            "SELECT id FROM ftx WHERE filter_fulltext('doc@nope','alpha') OR id = 99;",
+            "SELECT id FROM ftx SEARCH MATCH TEXT (doc, 'alpha', 'topn=10') \
+             WHERE filter_fulltext('doc@nope','alpha') OR id = 99;",
+        ] {
+            let err = e.execute(sql).await.unwrap_err();
+            assert!(
+                err.to_string()
+                    .contains("FULLTEXT index 'nope' doesn't exist on column 'doc'"),
+                "{sql}: unexpected error: {err}"
+            );
+        }
+        let good = rows(
+            &e,
+            "SELECT id FROM ftx SEARCH MATCH TEXT (doc, 'alpha', 'topn=10', \
+             WHERE filter_fulltext('doc@ftx_idx','alpha'));",
+        )
+        .await;
+        assert_eq!(good, vec![vec!["1".to_string()]]);
+    }
+
     #[tokio::test]
     async fn a_gram_index_filter_requires_the_query_contiguously() {
         let dir = tempdir().unwrap();
@@ -5998,6 +6260,60 @@ mod tests {
             )
             .await,
             vec![3]
+        );
+    }
+
+    /// A `filter_fulltext` field list (`col@index^weight`, comma separated) must
+    /// query every listed field.
+    #[tokio::test]
+    async fn filter_fulltext_multi_field_syntax_queries_every_field() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mf (id INT, docnm VARCHAR, content VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO mf VALUES \
+             (1, 'alpha doc', 'noise'), \
+             (2, 'other', 'alpha body'), \
+             (3, 'none', 'other');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX mf_doc ON mf (docnm) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX mf_content ON mf (content) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        // Union of both fields.
+        assert_eq!(
+            ids_of(
+                &e,
+                "mf",
+                "filter_fulltext('docnm@mf_doc^2,content@mf_content','alpha')"
+            )
+            .await,
+            vec![1, 2]
+        );
+        // Only the later field matches.
+        assert_eq!(
+            ids_of(
+                &e,
+                "mf",
+                "filter_fulltext('docnm@mf_doc^2,content@mf_content','body')"
+            )
+            .await,
+            vec![2]
+        );
+        // A single named field still uses that field's index.
+        assert_eq!(
+            ids_of(&e, "mf", "filter_fulltext('docnm@mf_doc^2','alpha')").await,
+            vec![1]
         );
     }
 
@@ -6228,30 +6544,32 @@ mod tests {
         let index = (index, tokenizer.clone());
         let positions = [0usize];
         let mut indexes = std::collections::BTreeMap::new();
-        indexes.insert(0usize, index.clone());
+        indexes.insert((0usize, None), index.clone());
         let provider = RowFulltextProvider {
             rows: &rows,
             positions: &positions,
             row_ids: Some(&ids),
             indexes: &indexes,
             substring: false,
+            locked: None,
         };
-        assert_eq!(provider.postings(0, "alpha"), vec![0]);
-        assert_eq!(provider.postings(0, "gamma"), vec![1]);
-        assert!(provider.postings(0, "absent").is_empty());
+        assert_eq!(provider.postings(0, None, "alpha"), vec![0]);
+        assert_eq!(provider.postings(0, None, "gamma"), vec![1]);
+        assert!(provider.postings(0, None, "absent").is_empty());
         // An index built with another analyzer cannot answer this filter, so the
         // rows stay and the residual predicate decides.
         let other = TextTokenizer::new(Some(Vec::new()), None);
         let mut mismatched = std::collections::BTreeMap::new();
-        mismatched.insert(0usize, (index.0.clone(), other));
+        mismatched.insert((0usize, None), (index.0.clone(), other));
         let provider = RowFulltextProvider {
             rows: &rows,
             positions: &positions,
             row_ids: Some(&ids),
             indexes: &mismatched,
             substring: false,
+            locked: None,
         };
-        assert_eq!(provider.postings(0, "alpha"), vec![0, 1]);
+        assert_eq!(provider.postings(0, None, "alpha"), vec![0, 1]);
         // Without an index (or ids) the term cannot be resolved either.
         let indexes = std::collections::BTreeMap::new();
         let blind = RowFulltextProvider {
@@ -6260,8 +6578,9 @@ mod tests {
             row_ids: None,
             indexes: &indexes,
             substring: false,
+            locked: None,
         };
-        assert_eq!(blind.postings(0, "alpha"), vec![0, 1]);
+        assert_eq!(blind.postings(0, None, "alpha"), vec![0, 1]);
     }
 
     #[test]

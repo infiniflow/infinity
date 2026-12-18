@@ -54,9 +54,8 @@ pub struct TableScan {
     /// The candidate's columns, in the evaluator's own order: the secondary
     /// filter asks the engine for `index_columns[column_id]`.
     pub index_columns: Option<Vec<String>>,
-    /// Every full-text column the candidate's index filter reads, as
-    /// `(expression column id, column name)`.
-    pub fulltext_index_columns: Vec<(usize, String)>,
+    /// Full-text `(column id, column name, named index)` pairs read by the filter.
+    pub fulltext_index_columns: Vec<(usize, String, Option<String>)>,
     pub fulltext_substring: bool,
     /// The predicate's comparisons, for the block prefilter: a block whose
     /// `blk|…|fast_rough_filter` record refutes one of them is not read.
@@ -98,7 +97,7 @@ impl TableScan {
                 let schema_idx = schema.iter().position(|s| s == col_name)?;
                 wanted.push(schema_idx);
             }
-            for (_, ft_col) in &self.fulltext_index_columns {
+            for (_, ft_col, _) in &self.fulltext_index_columns {
                 let schema_idx = schema.iter().position(|s| s == ft_col)?;
                 wanted.push(schema_idx);
             }
@@ -185,19 +184,68 @@ impl TableScan {
             // back onto the unpruned row before the rows compact.
             if let (Some(candidate), Some(positions)) = (&self.candidate, &self.index_positions) {
                 let mut fulltext_indexes = std::collections::BTreeMap::new();
-                if row_ids.is_some() && !self.fulltext_substring {
-                    for (column_id, column) in &self.fulltext_index_columns {
-                        let tokenizer = engine.index_tokenizer(&self.table, column);
-                        let index = engine
-                            .text_index_for(&self.table, column, tokenizer.clone())
-                            .await?;
-                        fulltext_indexes.insert(*column_id, (index, tokenizer));
+                if row_ids.is_some() {
+                    for (column_id, column, index_name) in &self.fulltext_index_columns {
+                        let (index, tokenizer) = match index_name {
+                            Some(index_name) => {
+                                let options = format!("index={index_name}");
+                                match engine.fulltext_filter_record(
+                                    &self.table,
+                                    column,
+                                    &options,
+                                )? {
+                                    Some((record_id, tokenizer)) => {
+                                        engine
+                                            .text_index_with_tokenizer_of_id(
+                                                &self.table,
+                                                record_id,
+                                                column,
+                                                tokenizer,
+                                            )
+                                            .await?
+                                    }
+                                    None => {
+                                        let tokenizer = engine.index_tokenizer(&self.table, column);
+                                        let index = engine
+                                            .text_index_for(&self.table, column, tokenizer.clone())
+                                            .await?;
+                                        (index, tokenizer)
+                                    }
+                                }
+                            }
+                            None => {
+                                let tokenizer = engine.index_tokenizer(&self.table, column);
+                                let index = engine
+                                    .text_index_for(&self.table, column, tokenizer.clone())
+                                    .await?;
+                                (index, tokenizer)
+                            }
+                        };
+                        fulltext_indexes
+                            .insert((*column_id, index_name.clone()), (index, tokenizer));
                     }
                 }
+                // Only threshold scoring needs a pre-held guard: `score` is
+                // synchronous, while other filters keep their `try_read` path.
+                let mut fulltext_guards = std::collections::BTreeMap::new();
+                if candidate.evaluator.fulltext_needs_score() {
+                    for (key, (shared, _)) in &fulltext_indexes {
+                        fulltext_guards.insert(key.clone(), shared.read().await);
+                    }
+                }
+                let fulltext_views: Option<
+                    std::collections::BTreeMap<(usize, Option<String>), &crate::engine::TextIndex>,
+                > = (!fulltext_guards.is_empty()).then(|| {
+                    fulltext_guards
+                        .iter()
+                        .map(|(key, guard)| (key.clone(), &**guard))
+                        .collect()
+                });
                 rows = crate::apply_index_filter(
                     rows,
                     row_ids.as_deref(),
                     &fulltext_indexes,
+                    fulltext_views.as_ref(),
                     candidate,
                     positions,
                     self.fulltext_substring,

@@ -4278,12 +4278,14 @@ impl Engine {
                         plan = index_optimizer.optimize(plan)?;
                         rough_filter_done = true;
                         if let Some(pushed) = plan_index_candidate(&plan) {
-                            // A sparse-gram index answers a literal run by
-                            // substring; a term index answers by token.
-                            fulltext_substring = fulltext_options(&pushed.index_filter)
-                                .is_some_and(|opts| opts.to_ascii_lowercase().contains("index="))
-                                && fulltext_column(&pushed.index_filter)
-                                    .is_some_and(|i| regex.columns.contains_key(&i));
+                            // A sparse-gram leaf needs the whole-scan cache bypass;
+                            // per-leaf matching still follows each index's tokenizer.
+                            fulltext_substring = fulltext_has_sparsegram(
+                                self,
+                                t,
+                                scan_columns,
+                                &pushed.index_filter,
+                            );
                             candidate = Some((*pushed).clone());
                         }
                     }
@@ -7664,23 +7666,13 @@ impl Engine {
                 "fulltext filter names no column of the table".into(),
             ));
         };
-        // The analyzer is what the index stores, so the query tree has to hold
-        // its analyzed terms: a standard analyzer stores the stem `famili` for
-        // `families`, and a lookup for the raw `family` finds neither. The
-        // indexed-scan path does this at its own push-down; skipping it here
-        // made the mask answer fewer rows than the scan and the row evaluator.
-        // The analyzed form of the query, as the indexed scan builds it: the
-        // evaluator's query tree must hold the terms the index itself stores,
-        // not the words as written.
-        //
-        // An `index=<name>` option names the record to read, and its terms are
-        // that record's: `fulltext_query_terms` analyzes with the column's
-        // tokenizer, which the scan pairs with the column's index.
-        // A text the named record makes no term of, such as one shorter than
-        // a sparse-gram index's grams, is answered from the column's index, as
-        // before; the `regex()` rewrite never sends one.
+        // Query terms must be analyzed with the index tokenizer. `named` keeps
+        // a named index's record so the mask reads the same index as the scan;
+        // text analyzed to no terms falls back to the column's index.
         let named = crate::engine::state::fulltext_options(filter)
-            .and_then(|options| self.fulltext_filter_record(table, &column, options))
+            .map(|options| self.fulltext_filter_record(table, &column, options))
+            .transpose()?
+            .flatten()
             .filter(|(_, tokenizer)| match filter {
                 Expr::FullText(_, text, _) => {
                     !crate::engine::state::tokenize_text(text, tokenizer).is_empty()
@@ -9874,6 +9866,12 @@ impl Engine {
             )?),
             None => None,
         };
+        for filter in [pred, in_filter.as_ref(), opt_filter.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            self.validate_fulltext_filter_indexes(table, filter)?;
+        }
         let boolean = params.split(';').any(|p| {
             p.split_once('=')
                 .map(|(k, v)| {
@@ -12341,6 +12339,12 @@ impl Engine {
                 "cannot have both a filter option and a where clause".into(),
             ));
         }
+        for filter in [pred, in_filter.as_ref(), search_filter.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            self.validate_fulltext_filter_indexes(table, filter)?;
+        }
         // Multi-vector: answer from the write-time index (sealed chunks + the
         // memory tail) when no predicate needs the other columns. The index
         // covers every live row, so this path does not scan the table.
@@ -14563,7 +14567,7 @@ struct LockedFulltext<'a> {
 }
 
 impl planner::index_scan::FulltextIndex for LockedFulltext<'_> {
-    fn postings(&self, _column: usize, term: &str) -> Vec<u32> {
+    fn postings(&self, _column: usize, _index: Option<&str>, term: &str) -> Vec<u32> {
         let mut cursor = self.guard.term_cursor(term);
         let mut positions = Vec::new();
         while let Some(doc) = cursor.doc() {
@@ -14621,6 +14625,40 @@ fn pure_fulltext(expr: &Expr) -> bool {
     match expr {
         Expr::FullText(..) => true,
         Expr::And(a, b) => pure_fulltext(a) && pure_fulltext(b),
+        _ => false,
+    }
+}
+
+fn tokenizer_is_sparsegram(tokenizer: &TextTokenizer) -> bool {
+    tokenizer
+        .analyzer
+        .as_deref()
+        .is_some_and(|analyzer| analyzer.to_ascii_lowercase().starts_with("sparsegram"))
+}
+
+/// Whether any `Expr::FullText` leaf in `expr` resolves to a sparse-gram index.
+/// Only decides the whole-scan cache bypass; per-leaf matching uses its tokenizer.
+fn fulltext_has_sparsegram(engine: &Engine, table: &str, columns: &[String], expr: &Expr) -> bool {
+    match expr {
+        Expr::FullText(column, _, options) => {
+            let Some(name) = columns.get(*column) else {
+                return false;
+            };
+            if let Some(index_name) = planner::fulltext_index_option(options) {
+                let options = format!("index={index_name}");
+                match engine.fulltext_filter_record(table, name, &options) {
+                    Ok(Some((_, tokenizer))) => tokenizer_is_sparsegram(&tokenizer),
+                    _ => false,
+                }
+            } else {
+                tokenizer_is_sparsegram(&engine.index_tokenizer(table, name))
+            }
+        }
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            fulltext_has_sparsegram(engine, table, columns, a)
+                || fulltext_has_sparsegram(engine, table, columns, b)
+        }
+        Expr::Not(a) => fulltext_has_sparsegram(engine, table, columns, a),
         _ => false,
     }
 }

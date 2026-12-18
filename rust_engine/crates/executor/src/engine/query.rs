@@ -3620,16 +3620,18 @@ impl Engine {
                     }),
                     None => None,
                 });
-        // Every full-text column the index filter reads.
-        let fulltext_index_columns: Vec<(usize, String)> = candidate
+        // Every full-text column and named index the index filter reads.
+        let fulltext_index_columns: Vec<(usize, String, Option<String>)> = candidate
             .as_ref()
             .map(|candidate| {
                 let scan_columns = plan_scan_of(&plan)
                     .map(|(_, columns)| columns)
                     .unwrap_or_default();
-                crate::engine::state::fulltext_columns(&candidate.index_filter)
+                crate::engine::state::fulltext_columns_with_index(&candidate.index_filter)
                     .into_iter()
-                    .filter_map(|i| scan_columns.get(i).cloned().map(|name| (i, name)))
+                    .filter_map(|(i, index)| {
+                        scan_columns.get(i).cloned().map(|name| (i, name, index))
+                    })
                     .collect()
             })
             .unwrap_or_default();
