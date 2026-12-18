@@ -1326,6 +1326,80 @@ async fn create_secondary_index_after_copy_serves_all_rows() {
     }
 }
 
+/// A restricted build freezes its target segment's row range before writing
+/// the chunk. A row appended to that same segment after the boundary must stay
+/// in the memory tail when the covered prefix is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[allow(clippy::disallowed_methods)] // the helper task runs on the test runtime
+async fn restricted_secondary_build_keeps_rows_appended_past_its_boundary() {
+    use std::sync::mpsc;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let dir = tempdir().unwrap();
+    let e = Arc::new(
+        Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap(),
+    );
+    create_table(&e).await;
+    h::ok(
+        &e,
+        "CREATE INDEX idx_col1 ON db1.tb1 (col1) USING SECONDARY;",
+    )
+    .await;
+    let initial: Vec<String> = (1..=100).map(|i| format!("({i},'insert-{i}')")).collect();
+    h::ok(
+        &e,
+        &format!("INSERT INTO db1.tb1 VALUES {};", initial.join(", ")),
+    )
+    .await;
+    let index_id = e.secondary_index_ids_on_column("db1.tb1", "col1")[0];
+
+    let (trigger_tx, trigger_rx) = tokio::sync::oneshot::channel::<()>();
+    let (done_tx, done_rx) = mpsc::channel::<()>();
+    let insert_engine = Arc::clone(&e);
+    let insert_task = tokio::spawn(async move {
+        trigger_rx.await.unwrap();
+        insert_engine
+            .execute("INSERT INTO db1.tb1 VALUES (101,'insert-101');")
+            .await
+            .unwrap();
+        done_tx.send(()).unwrap();
+    });
+    tokio::task::yield_now().await;
+
+    crate::engine::index_build::set_secondary_build_boundary_hook(Box::new(
+        move |_engine, _table, _index_id, segment, covered_slots| {
+            assert_eq!(segment, 0);
+            assert_eq!(covered_slots, 100, "the build froze 100 rows");
+            trigger_tx.send(()).unwrap();
+            done_rx
+                .recv_timeout(Duration::from_secs(10))
+                .expect("the concurrent INSERT did not finish while the build was paused");
+        },
+    ));
+    e.build_index_of_segment("db1.tb1", "col1", index_id, Some(0))
+        .unwrap();
+    insert_task.await.unwrap();
+
+    let sql = "SELECT col2 FROM db1.tb1 WHERE col1 = 101;";
+    assert_eq!(
+        h::rows(&e, sql).await,
+        vec![vec!["insert-101".to_string()]],
+        "a row appended past the frozen build range must remain in the tail"
+    );
+    let plan = plan_text(&e, sql).await;
+    assert!(plan.contains("INDEX SCAN"), "{sql} plan:\n{plan}");
+    assert_eq!(
+        h::rows(&e, "SELECT col2 FROM db1.tb1 WHERE col1 = 50;").await,
+        vec![vec!["insert-50".to_string()]]
+    );
+    let all = h::rows(&e, "SELECT col1 FROM db1.tb1 ORDER BY col1;").await;
+    assert_eq!(all.len(), 101);
+    assert_eq!(all[100], vec!["101".to_string()]);
+}
+
 /// COPY's commit-time index build and a concurrent INSERT both commit; every
 /// row from each writer is visible through the secondary index afterwards.
 #[tokio::test(flavor = "multi_thread")]

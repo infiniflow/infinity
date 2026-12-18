@@ -137,6 +137,23 @@ pub(crate) fn set_analyzer_fill_hook(hook: AnalyzerFillHook) {
 }
 
 #[cfg(test)]
+type SecondaryBuildBoundaryHook = Box<dyn FnOnce(&Engine, &str, u64, u32, u64)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs after a restricted secondary build sealed its target segment's
+    /// chunk and before the covered tail prefix is removed. The tests use it
+    /// to append a row to that same segment past the frozen build range.
+    static SECONDARY_BUILD_BOUNDARY_HOOK: std::cell::RefCell<Option<SecondaryBuildBoundaryHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_secondary_build_boundary_hook(hook: SecondaryBuildBoundaryHook) {
+    SECONDARY_BUILD_BOUNDARY_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+}
+
+#[cfg(test)]
 thread_local! {
     /// How many of the next catalog reads of [`Engine::try_hydrate_analyzers`]
     /// on this thread fail, as a storage error would.
@@ -1366,12 +1383,12 @@ impl Engine {
     ) -> Result<()> {
         let (mut build, spans) =
             self.start_secondary_build(table, column, index_id, only_segment)?;
-        let mut built_target_chunk = false;
+        let mut built_target_range: Option<(u32, u64)> = None;
         for (segment, slots) in spans {
             if only_segment.is_none_or(|id| id == segment) {
                 self.build_secondary_segment(&mut build, segment, slots)?;
                 if only_segment == Some(segment) {
-                    built_target_chunk = if build.low_card {
+                    let built_chunk = if build.low_card {
                         build
                             .meta
                             .iter()
@@ -1382,17 +1399,23 @@ impl Engine {
                             .iter()
                             .any(|(base, _)| (*base >> 32) == u64::from(segment))
                     };
+                    if built_chunk {
+                        built_target_range = Some((segment, slots));
+                    }
                 }
             }
         }
-        // A restricted build replaces only its target segment's chunk. Rows of
-        // other segments stay in the memory tail, while the target segment's
-        // entries leave the tail now that its chunk is sealed (otherwise the
-        // same row ids would be returned from both the tail and the chunk).
-        if let Some(segment) = only_segment {
-            if built_target_chunk {
-                self.remove_secondary_tail_segment(table, index_id, segment);
+        // A restricted build replaces only its target segment's frozen row
+        // range `0..slots`. Rows of other segments and rows appended to the
+        // same segment past that range stay in the memory tail; only the
+        // covered prefix leaves the tail now that its chunk is sealed.
+        if let Some((segment, covered_slots)) = built_target_range {
+            #[cfg(test)]
+            if let Some(hook) = SECONDARY_BUILD_BOUNDARY_HOOK.with(|slot| slot.borrow_mut().take())
+            {
+                hook(self, table, index_id, segment, covered_slots);
             }
+            self.remove_secondary_tail_prefix(table, index_id, segment, covered_slots);
         }
         if !build.low_card {
             self.install_secondary_pgm_readers(
@@ -1418,7 +1441,13 @@ impl Engine {
         Ok(())
     }
 
-    fn remove_secondary_tail_segment(&self, table: &str, index_id: u64, segment: u32) {
+    fn remove_secondary_tail_prefix(
+        &self,
+        table: &str,
+        index_id: u64,
+        segment: u32,
+        end_offset: u64,
+    ) {
         let key = self.table_key(table);
         let index = self
             .tables
@@ -1428,7 +1457,7 @@ impl Engine {
             .and_then(|entry| entry.secondary.indexes.get(&index_id))
             .cloned();
         if let Some(index) = index {
-            index.remove_segment(segment);
+            index.remove_segment_prefix(segment, end_offset);
         }
     }
 
