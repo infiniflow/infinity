@@ -6087,6 +6087,185 @@ mod tests {
         );
     }
 
+    /// SEARCH must answer a multi-field `filter_fulltext` with the same
+    /// thresholded score semantics as a table scan.
+    #[tokio::test]
+    async fn search_multi_field_fulltext_filter_honors_threshold() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE rvs (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO rvs VALUES (1,'rare alpha','rare beta'), (2,'gamma delta','epsilon zeta'), (3,'eta theta','iota kappa'), (4,'lambda mu','nu xi');",
+            "CREATE INDEX rvs_title ON rvs (title) USING FULLTEXT;",
+            "CREATE INDEX rvs_body ON rvs (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            ids_of(
+                &e,
+                "rvs",
+                "filter_fulltext('title,body','rare','threshold=2')"
+            )
+            .await,
+            vec![1]
+        );
+        let mut search_ids = int_ids(
+            &e,
+            "SELECT id FROM rvs SEARCH MATCH TEXT('title','rare','topn=10') \
+             WHERE filter_fulltext('title,body','rare','threshold=2');",
+        )
+        .await;
+        search_ids.sort_unstable();
+        assert_eq!(search_ids, vec![1]);
+        assert!(int_ids(
+            &e,
+            "SELECT id FROM rvs SEARCH MATCH TEXT('title','rare','topn=10') \
+             WHERE filter_fulltext('title,body','rare','threshold=999');"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// SEARCH must apply a named analyzer to its full-text filter instead of
+    /// falling back to raw whitespace/punctuation tokens.
+    #[tokio::test]
+    async fn search_named_fulltext_filter_honors_analyzer() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE rvn (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO rvn VALUES (1,'rare,alpha','rare beta'), (2,'rare gamma','rare delta'), (3,'ordinary','ordinary');",
+            "CREATE INDEX rvn_title_kw ON rvn (title) USING FULLTEXT WITH (analyzer='keyword');",
+            "CREATE INDEX rvn_body ON rvn (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            ids_of(&e, "rvn", "filter_fulltext('title@rvn_title_kw','rare')").await,
+            vec![2]
+        );
+        let mut search_ids = int_ids(
+            &e,
+            "SELECT id FROM rvn SEARCH MATCH TEXT('title','rare','topn=10') \
+             WHERE filter_fulltext('title@rvn_title_kw','rare');",
+        )
+        .await;
+        search_ids.sort_unstable();
+        assert_eq!(search_ids, vec![2]);
+    }
+
+    /// A literal shorter than a sparse-gram's grams must be checked against
+    /// row text in SEARCH, not reported as an error by the mask builder.
+    #[tokio::test]
+    async fn search_short_sparsegram_literal_uses_exact_literal_run() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE rv2 (id INT, body VARCHAR);",
+            "INSERT INTO rv2 VALUES (1,'ab'), (2,'ab cd'), (3,'cd');",
+            "CREATE INDEX rv2_std ON rv2 (body) USING FULLTEXT;",
+            "CREATE INDEX rv2_grams ON rv2 (body) USING FULLTEXT WITH (analyzer='sparsegram-3-3');",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            ids_of(&e, "rv2", "filter_fulltext('body@rv2_grams','ab')").await,
+            vec![1, 2]
+        );
+        let mut search_ids = int_ids(
+            &e,
+            "SELECT id FROM rv2 SEARCH MATCH TEXT('body','ab','topn=10') \
+             WHERE filter_fulltext('body@rv2_grams','ab');",
+        )
+        .await;
+        search_ids.sort_unstable();
+        assert_eq!(search_ids, vec![1, 2]);
+    }
+
+    /// A user-supplied internal threshold-group marker must be ignored rather
+    /// than letting two independent thresholded predicates merge scores.
+    #[tokio::test]
+    async fn user_threshold_group_option_does_not_merge_predicates() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE rvg (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO rvg VALUES (1,'rare alpha','rare beta'), (2,'gamma delta','epsilon zeta'), (3,'eta theta','iota kappa'), (4,'lambda mu','nu xi');",
+            "CREATE INDEX rvg_title ON rvg (title) USING FULLTEXT;",
+            "CREATE INDEX rvg_body ON rvg (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            ids_of(
+                &e,
+                "rvg",
+                "filter_fulltext('title,body','rare','threshold=2')"
+            )
+            .await,
+            vec![1]
+        );
+        assert!(ids_of(
+            &e,
+            "rvg",
+            "filter_fulltext('title','rare','threshold=2;__threshold_group=7') \
+             OR filter_fulltext('body','rare','threshold=2;__threshold_group=7')"
+        )
+        .await
+        .is_empty());
+        assert!(int_ids(
+            &e,
+            "SELECT id FROM rvg SEARCH MATCH TEXT('title','rare','topn=10') \
+             WHERE filter_fulltext('title','rare','threshold=2;__threshold_group=7') \
+             OR filter_fulltext('body','rare','threshold=2;__threshold_group=7');"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// Vector SEARCH also has to apply threshold and named-analyzer semantics
+    /// to full-text filters instead of evaluating a raw tokenizer fallback.
+    #[tokio::test]
+    async fn vector_search_fulltext_filter_honors_threshold_and_named_analyzer() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE rvv (id INT, doc VARCHAR, v EMBEDDING(FLOAT, 2));",
+            "INSERT INTO rvv VALUES (1,'rare,alpha',[1.0,0.0]), (2,'rare gamma',[0.0,1.0]), (3,'other',[0.5,0.5]);",
+            "CREATE INDEX rvv_kw ON rvv (doc) USING FULLTEXT WITH (analyzer='keyword');",
+            "CREATE INDEX rvv_std ON rvv (doc) USING FULLTEXT;",
+            "CREATE INDEX rvv_v ON rvv (v) USING HNSW WITH (metric = l2);",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert!(int_ids(
+            &e,
+            "SELECT id FROM rvv SEARCH MATCH VECTOR (v, [1.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@rvv_std'', ''rare'', ''threshold=999'')');"
+        )
+        .await
+        .is_empty());
+        let mut search_ids = int_ids(
+            &e,
+            "SELECT id FROM rvv SEARCH MATCH VECTOR (v, [1.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@rvv_kw'', ''rare'')');",
+        )
+        .await;
+        search_ids.sort_unstable();
+        assert_eq!(search_ids, vec![2]);
+    }
+
     /// A `filter_fulltext` naming an unknown column is a planning error.
     #[tokio::test]
     async fn filter_fulltext_unknown_field_is_an_error() {
@@ -6692,11 +6871,11 @@ mod tests {
         }
     }
 
-    /// A `filter_fulltext` with a positive `threshold` must not take the mask
-    /// path: it needs a BM25 score, and the mask's provider supplies none, so
-    /// every candidate would be rejected and the filter would answer nothing.
+    /// A `filter_fulltext` with a positive `threshold` needs a BM25 score; the
+    /// mask evaluator falls back to the exact row provider, whose score agrees
+    /// with the indexed scan instead of rejecting every candidate.
     #[tokio::test]
-    async fn threshold_fulltext_filter_declines_the_mask() {
+    async fn threshold_fulltext_filter_uses_exact_scores() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())
             .await
@@ -6715,10 +6894,11 @@ mod tests {
         let schema = e.table_schema("th").unwrap();
         let pos = |name: &str| schema.iter().position(|c| c == name).unwrap();
         let scored = Expr::FullText(pos("body"), "alpha".into(), "threshold=0.5".into());
-        assert!(
-            e.fulltext_filter_rows("th", &scored).await.is_err(),
-            "a threshold filter has no index answer and must say so"
-        );
+        let rows = e
+            .fulltext_filter_rows("th", &scored)
+            .await
+            .expect("threshold filter evaluates against row scores");
+        assert_eq!(rows.len(), 1, "only the row containing 'alpha' passes");
 
         // The query still answers the matching row.
         let got = ids_of(&e, "th", "filter_fulltext('body','alpha','threshold=0.5')").await;
