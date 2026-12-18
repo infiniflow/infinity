@@ -6266,6 +6266,168 @@ mod tests {
         assert_eq!(search_ids, vec![2]);
     }
 
+    /// Field-group syntax (`MATCH TEXT('', 'field:term', ...)`) must validate
+    /// and apply the same exact full-text filter semantics in both its BM25
+    /// and boolean evaluators.
+    #[tokio::test]
+    async fn search_field_group_fulltext_filter_honors_threshold() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fgt (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO fgt VALUES (1,'rare alpha','rare beta'), (2,'gamma delta','epsilon zeta'), (3,'eta theta','iota kappa'), (4,'lambda mu','nu xi');",
+            "CREATE INDEX fgt_title ON fgt (title) USING FULLTEXT;",
+            "CREATE INDEX fgt_body ON fgt (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        for params in ["topn=10", "topn=10;similarity=boolean"] {
+            let mut search_ids = int_ids(
+                &e,
+                &format!(
+                    "SELECT id FROM fgt SEARCH MATCH TEXT('', 'title:rare', '{params}') \
+                     WHERE filter_fulltext('title,body','rare','threshold=2');"
+                ),
+            )
+            .await;
+            search_ids.sort_unstable();
+            assert_eq!(search_ids, vec![1], "params={params}");
+            assert!(
+                int_ids(
+                    &e,
+                    &format!(
+                        "SELECT id FROM fgt SEARCH MATCH TEXT('', 'title:rare', '{params}') \
+                     WHERE filter_fulltext('title,body','rare','threshold=999');"
+                    ),
+                )
+                .await
+                .is_empty(),
+                "params={params}"
+            );
+        }
+    }
+
+    /// Field-group syntax must route a named-index full-text filter through
+    /// the index's analyzer and reject an unknown named index.
+    #[tokio::test]
+    async fn search_field_group_fulltext_filter_honors_named_analyzer() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fga (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO fga VALUES (1,'rare,alpha','rare beta'), (2,'rare gamma','rare delta'), (3,'ordinary','ordinary');",
+            "CREATE INDEX fga_title_kw ON fga (title) USING FULLTEXT WITH (analyzer='keyword');",
+            "CREATE INDEX fga_body ON fga (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        for params in ["topn=10", "topn=10;similarity=boolean"] {
+            let mut search_ids = int_ids(
+                &e,
+                &format!(
+                    "SELECT id FROM fga SEARCH MATCH TEXT('', 'body:rare', '{params}') \
+                     WHERE filter_fulltext('title@fga_title_kw','rare');"
+                ),
+            )
+            .await;
+            search_ids.sort_unstable();
+            assert_eq!(search_ids, vec![2], "params={params}");
+        }
+        let err = e
+            .execute(
+                "SELECT id FROM fga SEARCH MATCH TEXT('', 'body:rare', 'topn=10') \
+                 WHERE filter_fulltext('body@missing','rare');",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("FULLTEXT index 'missing' doesn't exist"),
+            "unexpected error: {err}"
+        );
+    }
+
+    /// A residual predicate outside the columnar evaluator must not discard
+    /// the exact full-text mask and fall back to raw `eval_predicate`.
+    #[tokio::test]
+    async fn search_fulltext_filter_keeps_exact_mask_with_residual_predicates() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fqr (id INT, title VARCHAR, body VARCHAR);",
+            "INSERT INTO fqr VALUES (1,'rare alpha','rare beta'), (2,'gamma delta','epsilon zeta'), (3,'eta theta','iota kappa'), (4,'lambda mu','nu xi');",
+            "CREATE INDEX fqr_title ON fqr (title) USING FULLTEXT;",
+            "CREATE INDEX fqr_body ON fqr (body) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        for residual in ["id IN (1,2)", "title LIKE 'rare%'"] {
+            assert!(
+                int_ids(
+                    &e,
+                    &format!(
+                        "SELECT id FROM fqr SEARCH MATCH TEXT('title','rare','topn=10') \
+                         WHERE filter_fulltext('title,body','rare','threshold=999') AND {residual};"
+                    ),
+                )
+                .await
+                .is_empty(),
+                "residual={residual}"
+            );
+            let mut search_ids = int_ids(
+                &e,
+                &format!(
+                    "SELECT id FROM fqr SEARCH MATCH TEXT('title','rare','topn=10') \
+                     WHERE filter_fulltext('title,body','rare','threshold=2') AND {residual};"
+                ),
+            )
+            .await;
+            search_ids.sort_unstable();
+            assert_eq!(search_ids, vec![1], "residual={residual}");
+        }
+    }
+
+    /// IVF rows inserted after index creation live in the memory tail; that
+    /// candidate path must honor the allowed mask from a full-text filter.
+    #[tokio::test]
+    async fn vector_search_ivf_memory_tail_honors_fulltext_filter() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE ivi (id INT, doc VARCHAR, v EMBEDDING(FLOAT, 2));",
+            "INSERT INTO ivi VALUES (1,'rare,alpha',[1.0,0.0]);",
+            "CREATE INDEX ivi_kw ON ivi (doc) USING FULLTEXT WITH (analyzer='keyword');",
+            "CREATE INDEX ivi_std ON ivi (doc) USING FULLTEXT;",
+            "CREATE INDEX ivi_v ON ivi (v) USING IVF WITH (metric = l2);",
+            "INSERT INTO ivi VALUES (2,'rare,beta',[0.0,0.0]), (3,'rare gamma',[0.0,0.0]);",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert!(int_ids(
+            &e,
+            "SELECT id FROM ivi SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@ivi_std'', ''rare'', ''threshold=999'')');",
+        )
+        .await
+        .is_empty());
+        let mut search_ids = int_ids(
+            &e,
+            "SELECT id FROM ivi SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@ivi_kw'', ''rare'')');",
+        )
+        .await;
+        search_ids.sort_unstable();
+        assert_eq!(search_ids, vec![3]);
+    }
+
     /// A `filter_fulltext` naming an unknown column is a planning error.
     #[tokio::test]
     async fn filter_fulltext_unknown_field_is_an_error() {

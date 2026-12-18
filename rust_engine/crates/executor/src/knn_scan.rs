@@ -549,9 +549,12 @@ impl Engine {
             let mut covered: std::collections::HashSet<usize> = Default::default();
             let mut candidates: std::collections::HashSet<usize> = Default::default();
             // The memory segment: q.rows written since the last mirror dump.
+            let allowed = |seq: u64| q.allowed.is_none_or(|mask| mask.contains(seq));
             for seq in mem {
                 covered.insert(seq as usize);
-                candidates.insert(seq as usize);
+                if allowed(seq) {
+                    candidates.insert(seq as usize);
+                }
             }
             for seg in &segments {
                 let rows = seg.row_count();
