@@ -1750,10 +1750,7 @@ impl IndexFilterEvaluator {
     /// analyzer produces no term for the query text, planning falls back to the
     /// column's default index and records `None`.
     pub fn fulltext_selections(&self) -> Vec<(usize, Option<String>)> {
-        fn collect(
-            evaluator: &IndexFilterEvaluator,
-            out: &mut BTreeSet<(usize, Option<String>)>,
-        ) {
+        fn collect(evaluator: &IndexFilterEvaluator, out: &mut BTreeSet<(usize, Option<String>)>) {
             match evaluator {
                 IndexFilterEvaluator::Fulltext(fulltext) => {
                     out.insert((fulltext.column, fulltext.index.clone()));
@@ -2337,9 +2334,7 @@ fn fulltext_evaluator(expr: &Expr, catalog: &IndexCatalog) -> Option<IndexFilter
             }
             "threshold" => evaluator.score_threshold = value.trim().parse::<f32>().unwrap_or(0.0),
             "boost" => evaluator.boost = value.trim().parse::<f32>().unwrap_or(1.0),
-            "__threshold_group" => {
-                evaluator.threshold_group = value.trim().parse::<u64>().ok()
-            }
+            "__threshold_group" => evaluator.threshold_group = value.trim().parse::<u64>().ok(),
             "similarity" if value.trim().eq_ignore_ascii_case("boolean") => {
                 evaluator.similarity = FulltextSimilarity::Boolean
             }

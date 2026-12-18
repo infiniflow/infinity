@@ -486,12 +486,13 @@ fn compile_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
                     };
                     if let ExprAst::Literal(Literal::Str(query)) = q {
                         let specs = fulltext_field_specs(fields, &opts);
-                        let threshold_group =
-                            (specs.len() > 1 && fulltext_has_positive_threshold(&opts)).then(|| {
-                                static NEXT_GROUP: std::sync::atomic::AtomicU64 =
-                                    std::sync::atomic::AtomicU64::new(1);
-                                NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-                            });
+                        let threshold_group = (specs.len() > 1
+                            && fulltext_has_positive_threshold(&opts))
+                        .then(|| {
+                            static NEXT_GROUP: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(1);
+                            NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        });
                         let mut leaves = Vec::new();
                         for (name, index, boost) in specs {
                             let Some(i) = scope.position(&name) else {
