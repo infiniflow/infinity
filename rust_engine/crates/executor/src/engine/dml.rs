@@ -251,32 +251,43 @@ impl Engine {
         readers
     }
 
-    pub(crate) fn install_secondary_pgm_readers(&self, table: &str, index_id: u64, kind: KeyKind) {
+    pub(crate) fn install_secondary_pgm_readers(
+        &self,
+        table: &str,
+        index_id: u64,
+        kind: KeyKind,
+    ) -> bool {
         let tkey = self.table_key(table);
         // The readers are the **catalog's** chunk list, not this call's: a
         // build restricted to one segment (`build_index_of_segment`, which is
         // what an import does) writes one record, and replacing the list with
         // just that one dropped every other segment's chunk from the in-memory
         // reader set - a query then answered for the imported rows only.
-        let readers: Vec<(u64, Arc<storage::secondary_segment::SecondarySegmentReader>)> = self
-            .catalog_index_files(table, index_id)
-            .into_iter()
-            .filter_map(|(segment, _, path)| {
-                let reader =
-                    storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
-                        .ok()?;
-                Some(((segment as u64) << 32, Arc::new(reader)))
-            })
-            .collect();
+        let mut complete = true;
+        let mut readers: Vec<(u64, Arc<storage::secondary_segment::SecondarySegmentReader>)> =
+            Vec::new();
+        let files = self.try_catalog_index_files(table, index_id);
+        complete &= files.is_ok();
+        for (segment, _, path) in files.unwrap_or_default() {
+            match storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind) {
+                Ok(reader) => readers.push(((segment as u64) << 32, Arc::new(reader))),
+                Err(_) => complete = false,
+            }
+        }
         let meta: Vec<(u64, usize)> = readers
             .iter()
             .map(|(base, reader)| (*base, reader.row_count()))
             .collect();
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
-        entry.secondary.incomplete.remove(&index_id);
+        if complete && !entry.secondary.coverage_incomplete.contains(&index_id) {
+            entry.secondary.incomplete.remove(&index_id);
+        } else {
+            entry.secondary.incomplete.insert(index_id);
+        }
         entry.secondary.disk.insert(index_id, readers);
         entry.secondary.chunk_meta.insert(index_id, meta);
+        complete
     }
 
     /// Applies `delta` to the cached live-row count of `table`.

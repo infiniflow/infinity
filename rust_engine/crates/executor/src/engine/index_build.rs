@@ -88,6 +88,8 @@ struct SecondaryBuild {
 /// last dump, the tails a dump has frozen but not yet registered, and the
 /// column's declared type - the one the writer encoded the tail's keys with.
 struct SecondarySnapshot {
+    index_id: u64,
+    generation: u64,
     disk: Option<SecondaryDiskChunks>,
     low: Option<SecondaryLowChunks>,
     tail: Option<Arc<SecondaryIndex>>,
@@ -134,6 +136,23 @@ thread_local! {
 #[cfg(test)]
 pub(crate) fn set_analyzer_fill_hook(hook: AnalyzerFillHook) {
     ANALYZER_FILL_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
+}
+
+#[cfg(test)]
+type SecondaryBuildBoundaryHook = Box<dyn FnOnce(&Engine, &str, u64, u32, u64)>;
+
+#[cfg(test)]
+thread_local! {
+    /// Runs after a restricted secondary build sealed its target segment's
+    /// chunk and before the covered tail prefix is removed. The tests use it
+    /// to append a row to that same segment past the frozen build range.
+    static SECONDARY_BUILD_BOUNDARY_HOOK: std::cell::RefCell<Option<SecondaryBuildBoundaryHook>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_secondary_build_boundary_hook(hook: SecondaryBuildBoundaryHook) {
+    SECONDARY_BUILD_BOUNDARY_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
 }
 
 #[cfg(test)]
@@ -1364,22 +1383,86 @@ impl Engine {
         index_id: u64,
         only_segment: Option<u32>,
     ) -> Result<()> {
-        let (mut build, spans) = self.start_secondary_build(table, column, index_id)?;
+        let (mut build, spans) =
+            self.start_secondary_build(table, column, index_id, only_segment)?;
+        let mut built_target_range: Option<(u32, u64)> = None;
         for (segment, slots) in spans {
             if only_segment.is_none_or(|id| id == segment) {
-                self.build_secondary_segment(&mut build, segment, slots)?;
+                if let Err(error) = self.build_secondary_segment(&mut build, segment, slots) {
+                    // COPY rows can carry stored defaults absent from the staged
+                    // literals, so a preserved tail is not proof of coverage.
+                    let key = self.table_key(table);
+                    if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
+                        entry.secondary.coverage_incomplete.insert(index_id);
+                        entry.secondary.incomplete.insert(index_id);
+                    }
+                    return Err(error);
+                }
+                if only_segment == Some(segment) {
+                    let built_chunk = if build.low_card {
+                        build
+                            .meta
+                            .iter()
+                            .any(|(base, _)| (*base >> 32) == u64::from(segment))
+                    } else {
+                        build
+                            .disk
+                            .iter()
+                            .any(|(base, _)| (*base >> 32) == u64::from(segment))
+                    };
+                    if built_chunk {
+                        built_target_range = Some((segment, slots));
+                    }
+                }
             }
         }
-        if !build.low_card {
+        // A restricted build replaces only its target segment's frozen row
+        // range `0..slots`. Rows of other segments and rows appended to the
+        // same segment past that range stay in the memory tail; only the
+        // covered prefix leaves the tail now that its chunk is sealed.
+        if let Some((segment, covered_slots)) = built_target_range {
+            #[cfg(test)]
+            if let Some(hook) = SECONDARY_BUILD_BOUNDARY_HOOK.with(|slot| slot.borrow_mut().take())
+            {
+                hook(self, table, index_id, segment, covered_slots);
+            }
+            self.remove_secondary_tail_prefix(table, index_id, segment, covered_slots);
+        }
+        if only_segment.is_none() {
+            // Like the async full-build path, install the complete readers we
+            // just built. A DDL rename's new name is still staged here, so an
+            // authoritative catalog reload cannot resolve that name yet.
+            self.install_secondary_build(build);
+        } else if !build.low_card {
             self.install_secondary_pgm_readers(
                 table,
                 index_id,
                 secondary_key_kind(&build.declared),
             );
         } else {
-            self.install_secondary_build(build);
+            self.reload_secondary_low_chunks(table, index_id, secondary_key_kind(&build.declared));
         }
         Ok(())
+    }
+
+    fn remove_secondary_tail_prefix(
+        &self,
+        table: &str,
+        index_id: u64,
+        segment: u32,
+        end_offset: u64,
+    ) {
+        let key = self.table_key(table);
+        let index = self
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .and_then(|entry| entry.secondary.indexes.get(&index_id))
+            .cloned();
+        if let Some(index) = index {
+            index.remove_segment_prefix(segment, end_offset);
+        }
     }
 
     /// The DDL task retains the table guard while each job writes at most one
@@ -1393,7 +1476,7 @@ impl Engine {
         let scheduler = crate::scheduler::scheduler();
         let engine = self.clone_owned();
         let (mut build, spans) = scheduler
-            .spawn_blocking(move || engine.start_secondary_build(&table, &column, index_id))
+            .spawn_blocking(move || engine.start_secondary_build(&table, &column, index_id, None))
             .await?;
         for (segment, slots) in spans {
             let engine = self.clone_owned();
@@ -1412,6 +1495,7 @@ impl Engine {
         let key = self.table_key(&build.table);
         let mut tables = self.tables.lock().unwrap();
         let secondary = &mut tables.entry(key).or_default().secondary;
+        secondary.coverage_incomplete.remove(&build.index_id);
         secondary.incomplete.remove(&build.index_id);
         if build.low_card {
             secondary.low.insert(build.index_id, build.low);
@@ -1426,6 +1510,7 @@ impl Engine {
         table: &str,
         column: &str,
         index_id: u64,
+        only_segment: Option<u32>,
     ) -> Result<(SecondaryBuild, std::collections::BTreeMap<u32, u64>)> {
         // Every secondary column has a chunk form, so the build only reads the
         // indexed column (not the wide vectors in the same row): `index_lookup`
@@ -1483,21 +1568,33 @@ impl Engine {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey).or_default();
             entry.secondary.disk_backed.insert(index_id);
+            entry.secondary.build_generation = entry.secondary.build_generation.wrapping_add(1);
             entry.secondary.incomplete.insert(index_id);
             entry.secondary.disk.remove(&index_id);
             entry
                 .secondary
                 .declared_types
                 .insert(index_id, type_upper.clone());
-            // The tail starts empty: a build re-reads every row the chunks are
-            // about to cover, so keeping what was there would double those
-            // entries. A row committed *while* the build runs lands in the new
-            // tail through the write hook (it is registered before the scan for
-            // exactly that reason).
-            entry
-                .secondary
-                .indexes
-                .insert(index_id, Arc::new(SecondaryIndex::new()));
+            // A full build re-reads every row the chunks are about to cover,
+            // so it starts from an empty tail; keeping what was there would
+            // double those entries. A restricted build only replaces its target
+            // segment's chunk, so the other segments' memory entries must stay.
+            // A row committed *while* the build runs lands in the tail through
+            // the write hook (it is registered before the scan for exactly that
+            // reason).
+            if only_segment.is_none() {
+                entry.secondary.coverage_incomplete.insert(index_id);
+                entry
+                    .secondary
+                    .indexes
+                    .insert(index_id, Arc::new(SecondaryIndex::new()));
+            } else {
+                entry
+                    .secondary
+                    .indexes
+                    .entry(index_id)
+                    .or_insert_with(|| Arc::new(SecondaryIndex::new()));
+            }
         }
         let low_card = self.secondary_low_cardinality(table, column, &type_upper);
         let build = SecondaryBuild {
@@ -1520,6 +1617,12 @@ impl Engine {
         segment: u32,
         slots: u64,
     ) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_SECONDARY_BUILD_SEGMENT.with(|flag| flag.replace(false)) {
+            return Err(Error::Storage(
+                "injected secondary segment build failure".into(),
+            ));
+        }
         if slots == 0 {
             return Ok(());
         }
@@ -3396,18 +3499,53 @@ impl Engine {
         let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
             return Vec::new();
         };
-        let db_id = self.database_id_of(&qualified);
-        let Ok(layers) = catalog::layout::read_index_chunks(
+        self.catalog_index_files_at(self.database_id_of(&qualified), meta.id, index_id)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn try_catalog_index_files(
+        &self,
+        table: &str,
+        index_id: u64,
+    ) -> Result<Vec<(u32, u64, std::path::PathBuf)>> {
+        #[cfg(test)]
+        if FAIL_SECONDARY_ENUMERATION.with(|flag| flag.replace(false)) {
+            return Err(Error::Storage(
+                "injected secondary catalog enumeration failure".into(),
+            ));
+        }
+        let qualified = self.qualified_table(table);
+        #[cfg(test)]
+        if FAIL_SECONDARY_IDENTITY.with(|flag| flag.replace(false)) {
+            return Err(Error::Storage(
+                "injected secondary identity resolution failure".into(),
+            ));
+        }
+        // Certification must use the catalog's authoritative namespace, never
+        // the best-effort list-position/default-id fallback used elsewhere.
+        let (db_id, table_id, _) = self
+            .storage
+            .catalog
+            .table_record_cached(&qualified)?
+            .ok_or_else(|| Error::NotFound(format!("table identity {qualified}")))?;
+        self.catalog_index_files_at(db_id, table_id, index_id)
+    }
+
+    fn catalog_index_files_at(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        index_id: u64,
+    ) -> Result<Vec<(u32, u64, std::path::PathBuf)>> {
+        let layers = catalog::layout::read_index_chunks(
             self.storage.catalog.store().as_ref(),
             &db_id.to_string(),
-            &meta.id.to_string(),
+            &table_id.to_string(),
             &index_id.to_string(),
-        ) else {
-            return Vec::new();
-        };
+        )?;
         let root = self
             .blocks_root()
-            .join(format!("db_{db_id}/tbl_{}/idx_{index_id}", meta.id));
+            .join(format!("db_{db_id}/tbl_{table_id}/idx_{index_id}"));
         let mut out = Vec::new();
         for (segment, chunks) in layers {
             for (chunk_id, info) in chunks {
@@ -3423,7 +3561,7 @@ impl Engine {
                 out.push((segment, chunk_id, path));
             }
         }
-        out
+        Ok(out)
     }
 
     /// `idx_{index_id}/seg_{segment}` under the table's data root.
@@ -3610,8 +3748,15 @@ impl Engine {
                 let Some(index) = entry.secondary.indexes.get(&index_id) else {
                     continue;
                 };
+                let frozen = index.seal().into_segments();
+                if !frozen.is_empty() {
+                    // A pre-seal probe owns old readers/sealing but shares this
+                    // now-empty tail. Invalidate it under the snapshot lock.
+                    entry.secondary.build_generation =
+                        entry.secondary.build_generation.wrapping_add(1);
+                }
                 let pending = entry.secondary.sealing.entry(index_id).or_default();
-                pending.extend(index.seal().into_segments().into_iter().map(Arc::new));
+                pending.extend(frozen.into_iter().map(Arc::new));
                 pending.clone()
             };
             let mut failed_segments = std::collections::HashSet::new();
@@ -4395,6 +4540,13 @@ impl Engine {
             if !is_secondary_kind(&im.index_type) {
                 continue;
             }
+            // COPY owns this gate through chunk publication and reader install.
+            // Do not replace its reader list with an older catalog snapshot or
+            // certify it while its restricted build is unfinished. Never wait
+            // under flush_lock: a busy table is retried by the next optimize.
+            let Ok(bottom) = self.bottom_gate(&im.table).try_lock_owned() else {
+                continue;
+            };
             let column = im.column.clone();
             let merging = Arc::clone(&serial);
             let result = self
@@ -4402,6 +4554,8 @@ impl Engine {
                     // The blocking merge and reader reload survive a cancelled
                     // caller, so they own a share of the write exclusion.
                     let _merging = merging;
+                    // Keep COPY exclusion even if the awaiting task is cancelled.
+                    let _bottom = bottom;
                     engine.merge_secondary_chunks_of(&im.table, &im.column, im.id)
                 })
                 .await;
@@ -4786,14 +4940,20 @@ impl Engine {
 
     /// Re-reads a low-cardinality column's chunks into the registry, from the
     /// catalog's chunk list (`GetChunkIDs1`).
-    fn reload_secondary_low_chunks(&self, table: &str, index_id: u64, kind: KeyKind) {
+    fn reload_secondary_low_chunks(&self, table: &str, index_id: u64, kind: KeyKind) -> bool {
         use storage::secondary_lowcard::LowCardReader;
         let mut readers: SecondaryLowChunks = Vec::new();
         let mut meta: std::collections::BTreeMap<u64, usize> = Default::default();
-        for (segment, _, path) in self.catalog_index_files(table, index_id) {
-            if let Ok(reader) = LowCardReader::open_with_kind(&path, kind) {
-                *meta.entry(u64::from(segment)).or_default() += reader.len();
-                readers.push((u64::from(segment) << 32, Arc::new(reader)));
+        let mut complete = true;
+        let files = self.try_catalog_index_files(table, index_id);
+        complete &= files.is_ok();
+        for (segment, _, path) in files.unwrap_or_default() {
+            match LowCardReader::open_with_kind(&path, kind) {
+                Ok(reader) => {
+                    *meta.entry(u64::from(segment)).or_default() += reader.len();
+                    readers.push((u64::from(segment) << 32, Arc::new(reader)));
+                }
+                Err(_) => complete = false,
             }
         }
         let tkey = self.table_key(table);
@@ -4806,6 +4966,12 @@ impl Engine {
                 .map(|(segment, rows)| (segment << 32, rows))
                 .collect(),
         );
+        if complete && !entry.secondary.coverage_incomplete.contains(&index_id) {
+            entry.secondary.incomplete.remove(&index_id);
+        } else {
+            entry.secondary.incomplete.insert(index_id);
+        }
+        complete
     }
 
     pub(crate) fn index_lookup(
@@ -4850,6 +5016,8 @@ impl Engine {
             return None;
         }
         Some(SecondarySnapshot {
+            index_id,
+            generation: reg.build_generation,
             disk: reg.disk.get(&index_id).cloned(),
             low: reg.low.get(&index_id).cloned(),
             tail: reg.indexes.get(&index_id).cloned(),
@@ -4859,6 +5027,16 @@ impl Engine {
                 .get(&index_id)
                 .map(|tails| tails.iter().map(Arc::clone).collect())
                 .unwrap_or_default(),
+        })
+    }
+
+    // Checking only `incomplete` misses a build that both started and finished
+    // while the probe retained old readers and a shared, mutable tail.
+    fn secondary_probe_is_current(&self, tkey: &str, index_id: u64, generation: u64) -> bool {
+        let tables = self.tables.lock().unwrap();
+        tables.get(tkey).is_some_and(|entry| {
+            entry.secondary.build_generation == generation
+                && !entry.secondary.incomplete.contains(&index_id)
         })
     }
 
@@ -4888,12 +5066,20 @@ impl Engine {
         // type comes from the registry rather than the catalog: it is the one
         // the writer encoded the keys with.
         let SecondarySnapshot {
+            index_id,
+            generation,
             disk,
             low,
             tail: tail_index,
             declared,
             sealing,
         } = self.secondary_snapshot(table, &tkey, column)?;
+        #[cfg(test)]
+        SECONDARY_PROBE_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook(self);
+            }
+        });
         // The tail holds the column's ordered key encoding, so the probe is the
         // same `text_to_key` the writer used, not the literal's text. A tail a
         // dump has just frozen is still authoritative for the rows its chunk
@@ -5044,7 +5230,8 @@ impl Engine {
         // it here decoded one row per candidate only to throw it away, which
         // made an indexed lookup cost the same as scanning the rows it named.
         candidates.sort_unstable();
-        Some(candidates)
+        self.secondary_probe_is_current(&tkey, index_id, generation)
+            .then_some(candidates)
     }
 
     /// The row ids of a range predicate the planner already pushed down: the
@@ -5232,12 +5419,20 @@ impl Engine {
         // Snapshot the sealed readers and the memory tail (cheap `Arc` clones),
         // so the key lookups run without the table lock.
         let SecondarySnapshot {
+            index_id,
+            generation,
             disk,
             low,
             tail,
             sealing,
             ..
         } = self.secondary_snapshot(table, &tkey, column)?;
+        #[cfg(test)]
+        SECONDARY_PROBE_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook(self);
+            }
+        });
         let mut candidates: Vec<u64> = Vec::new();
         if let Some(segments) = &disk {
             for (base, reader) in segments {
@@ -5288,7 +5483,8 @@ impl Engine {
         // SipHash.
         candidates.sort_unstable();
         candidates.dedup();
-        Some(candidates)
+        self.secondary_probe_is_current(&tkey, index_id, generation)
+            .then_some(candidates)
     }
 
     /// Term ranges over a JSON column's low-cardinality chunks.
@@ -5331,31 +5527,20 @@ impl Engine {
         // with no side table to recover.
         let overflow = storage::json_index::OVERFLOW_TERM.as_bytes().to_vec();
         terms.push((overflow.clone(), overflow));
-        let (low, tail, sealing): (
-            Option<SecondaryLowChunks>,
-            Option<Arc<SecondaryIndex>>,
-            Vec<Arc<index::SealedTail>>,
-        ) = {
-            // The registries are keyed by index id: a column resolves to its
-            // first secondary record (what a plain `json_*` predicate uses).
-            let index_id = self
-                .secondary_index_ids_on_column(table, column)
-                .into_iter()
-                .next()?;
-            let tables = self.tables.lock().unwrap();
-            let reg = tables.get(tkey).map(|e| &e.secondary)?;
-            if reg.incomplete.contains(&index_id) {
-                return None;
+        let SecondarySnapshot {
+            index_id,
+            generation,
+            low,
+            tail,
+            sealing,
+            ..
+        } = self.secondary_snapshot(table, tkey, column)?;
+        #[cfg(test)]
+        SECONDARY_PROBE_HOOK.with(|slot| {
+            if let Some(hook) = slot.borrow_mut().take() {
+                hook(self);
             }
-            (
-                reg.low.get(&index_id).cloned(),
-                reg.indexes.get(&index_id).cloned(),
-                reg.sealing
-                    .get(&index_id)
-                    .map(|tails| tails.iter().map(Arc::clone).collect())
-                    .unwrap_or_default(),
-            )
-        };
+        });
         let mut candidates: Vec<u64> = Vec::new();
         if let Some(segments) = &low {
             for (base, reader) in segments {
@@ -5382,7 +5567,8 @@ impl Engine {
         }
         candidates.sort_unstable();
         candidates.dedup();
-        Some(candidates)
+        self.secondary_probe_is_current(tkey, index_id, generation)
+            .then_some(candidates)
     }
 
     /// The index catalog of one scan: the columns the pruned plan reads, their
@@ -7144,5 +7330,472 @@ impl Drop for DumpSlotGuard<'_> {
             .lock()
             .unwrap()
             .remove(&self.key);
+    }
+}
+
+#[cfg(test)]
+type SecondaryProbeHook = Box<dyn FnOnce(&Engine)>;
+
+#[cfg(test)]
+thread_local! {
+    static FAIL_SECONDARY_BUILD_SEGMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_SECONDARY_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_SECONDARY_ENUMERATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static SECONDARY_PROBE_HOOK: std::cell::RefCell<Option<SecondaryProbeHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+mod secondary_review_tests {
+    use super::*;
+
+    async fn engine(low: bool) -> (tempfile::TempDir, Engine, u64) {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../.scratch/secondary-review");
+        std::fs::create_dir_all(&root).unwrap();
+        let dir = tempfile::tempdir_in(root).unwrap();
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        engine.execute("CREATE TABLE t (id INT);").await.unwrap();
+        let options = if low { " WITH (cardinality='low')" } else { "" };
+        engine
+            .execute(&format!(
+                "CREATE INDEX ix ON t (id) USING SECONDARY{options};"
+            ))
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO t VALUES (1), (2);")
+            .await
+            .unwrap();
+        let id = engine.secondary_index_ids_on_column("t", "id")[0];
+        (dir, engine, id)
+    }
+
+    #[tokio::test]
+    async fn catalog_enumeration_failure_keeps_secondary_incomplete() {
+        for low in [false, true] {
+            let (_dir, engine, id) = engine(low).await;
+            engine
+                .build_index_of_segment("t", "id", id, Some(0))
+                .unwrap();
+            let key = engine.table_key("t");
+            FAIL_SECONDARY_IDENTITY.with(|flag| flag.set(true));
+            let identity_complete = if low {
+                engine.reload_secondary_low_chunks("t", id, secondary_key_kind("INT"))
+            } else {
+                engine.install_secondary_pgm_readers("t", id, secondary_key_kind("INT"))
+            };
+            assert!(!identity_complete);
+            assert!(engine.index_lookup("t", "id", &Literal::Int(1)).is_none());
+            FAIL_SECONDARY_ENUMERATION.with(|flag| flag.set(true));
+            let complete = if low {
+                engine.reload_secondary_low_chunks("t", id, secondary_key_kind("INT"))
+            } else {
+                engine.install_secondary_pgm_readers("t", id, secondary_key_kind("INT"))
+            };
+            assert!(!complete);
+            assert!(engine.tables.lock().unwrap()[&key]
+                .secondary
+                .incomplete
+                .contains(&id));
+            assert!(engine.index_lookup("t", "id", &Literal::Int(1)).is_none());
+            // The next successful reload restores index use, including the
+            // low-cardinality reload shared with the optimize merge path.
+            let complete = if low {
+                engine.reload_secondary_low_chunks("t", id, secondary_key_kind("INT"))
+            } else {
+                engine.install_secondary_pgm_readers("t", id, secondary_key_kind("INT"))
+            };
+            assert!(complete);
+            assert!(!engine.tables.lock().unwrap()[&key]
+                .secondary
+                .incomplete
+                .contains(&id));
+            assert_eq!(
+                engine
+                    .index_lookup("t", "id", &Literal::Int(1))
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn secondary_probe_rejects_a_completed_overlapping_build() {
+        overlapping_probe(false).await;
+    }
+
+    #[tokio::test]
+    async fn secondary_probe_rejects_an_overlapping_ordinary_seal() {
+        overlapping_probe(true).await;
+    }
+
+    async fn overlapping_probe(seal: bool) {
+        for probe in 0..3 {
+            let (_dir, engine, mut id) = engine(probe == 2).await;
+            if probe == 2 {
+                engine.execute("CREATE TABLE j (id JSON);").await.unwrap();
+                engine
+                    .execute("CREATE INDEX jx ON j (id) USING SECONDARY;")
+                    .await
+                    .unwrap();
+                engine
+                    .execute(r#"INSERT INTO j VALUES ('{"x":1}');"#)
+                    .await
+                    .unwrap();
+                id = engine.secondary_index_ids_on_column("j", "id")[0];
+            }
+            let table = if probe == 2 { "j" } else { "t" };
+            SECONDARY_PROBE_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |engine| {
+                    if seal {
+                        engine.seal_secondary_indexes_of(table, id);
+                        assert_eq!(
+                            engine.tables.lock().unwrap()[&engine.table_key(table)]
+                                .secondary
+                                .indexes[&id]
+                                .row_count(),
+                            0
+                        );
+                    } else {
+                        engine
+                            .build_index_of_segment(table, "id", id, Some(0))
+                            .unwrap();
+                    }
+                    let key = engine.table_key(table);
+                    assert!(!engine.tables.lock().unwrap()[&key]
+                        .secondary
+                        .incomplete
+                        .contains(&id));
+                }));
+            });
+            let result = match probe {
+                0 => engine.index_lookup_one("t", "id", &Literal::Int(1)),
+                1 => engine.index_range_lookup_one("t", "id", &[(Value::Int(1), Value::Int(2))]),
+                _ => engine.low_card_term_range(
+                    table,
+                    &engine.table_key(table),
+                    "id",
+                    &[(Value::Str("a".into()), Value::Str("z".into()))],
+                ),
+            };
+            assert!(
+                result.is_none(),
+                "an old reader snapshot must fall back even after incomplete was cleared"
+            );
+            assert_eq!(
+                engine
+                    .index_lookup("t", "id", &Literal::Int(1))
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reader_reload_cannot_certify_a_failed_full_secondary_build() {
+        for low in [false, true] {
+            let (_dir, engine, id) = engine(low).await;
+            // Two readable chunks exist, but a newer row lives only in the tail.
+            engine.seal_secondary_indexes_of("t", id);
+            engine.execute("INSERT INTO t VALUES (3);").await.unwrap();
+            engine.seal_secondary_indexes_of("t", id);
+            engine.execute("INSERT INTO t VALUES (4);").await.unwrap();
+            assert_eq!(
+                engine
+                    .index_lookup("t", "id", &Literal::Int(4))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            FAIL_SECONDARY_BUILD_SEGMENT.with(|flag| flag.set(true));
+            assert!(engine.build_index_of_segment("t", "id", id, None).is_err());
+            let key = engine.table_key("t");
+            assert!(engine.tables.lock().unwrap()[&key]
+                .secondary
+                .coverage_incomplete
+                .contains(&id));
+            assert_eq!(
+                engine.tables.lock().unwrap()[&key].secondary.indexes[&id].row_count(),
+                0
+            );
+
+            if low {
+                // Exercise the real merge -> reader reload call chain.
+                let files_before = engine.catalog_index_files("t", id);
+                assert_eq!(files_before.len(), 2);
+                assert!(engine.merge_secondary_chunks_of("t", "id", id).unwrap());
+            } else {
+                assert!(engine.install_secondary_pgm_readers("t", id, secondary_key_kind("INT")));
+            }
+            assert!(engine.tables.lock().unwrap()[&key]
+                .secondary
+                .incomplete
+                .contains(&id));
+            assert!(engine.index_lookup("t", "id", &Literal::Int(4)).is_none());
+            let rows = engine
+                .execute("SELECT id FROM t WHERE id=4;")
+                .await
+                .unwrap();
+            let [QueryResult::Rows { rows, .. }] = rows.as_slice() else {
+                panic!("expected query rows");
+            };
+            assert_eq!(rows.len(), 1, "fallback must still find the uncovered row");
+
+            // Rebuilding a subset cannot restore lost coverage of the whole index.
+            engine
+                .build_index_of_segment("t", "id", id, Some(0))
+                .unwrap();
+            assert!(engine.index_lookup("t", "id", &Literal::Int(4)).is_none());
+            // Only a completed full build can certify the index again.
+            engine.build_index_of_segment("t", "id", id, None).unwrap();
+            assert!(!engine.tables.lock().unwrap()[&key]
+                .secondary
+                .coverage_incomplete
+                .contains(&id));
+            assert_eq!(
+                engine
+                    .index_lookup("t", "id", &Literal::Int(4))
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn secondary_reload_uses_authoritative_nondefault_namespace() {
+        let (_dir, engine, _) = engine(false).await;
+        engine.execute("CREATE DATABASE discarded;").await.unwrap();
+        engine.execute("DROP DATABASE discarded;").await.unwrap();
+        engine.execute("CREATE DATABASE actual;").await.unwrap();
+        engine
+            .execute("CREATE TABLE actual.t (id INT);")
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX ix ON actual.t (id) USING SECONDARY;")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO actual.t VALUES (7);")
+            .await
+            .unwrap();
+        let id = engine.secondary_index_ids_on_column("actual.t", "id")[0];
+        engine
+            .build_index_of_segment("actual.t", "id", id, Some(0))
+            .unwrap();
+        let (db, _, _) = engine
+            .storage
+            .catalog
+            .table_record_cached("actual.t")
+            .unwrap()
+            .unwrap();
+        assert!(db > 2);
+        let files = engine.try_catalog_index_files("actual.t", id).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].2.to_string_lossy().contains(&format!("/db_{db}/")));
+        assert_eq!(
+            engine
+                .index_lookup("actual.t", "id", &Literal::Int(7))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(engine.try_catalog_index_files("absent.t", id).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_copy_with_short_default_row_stays_incomplete_after_merge() {
+        let (dir, engine, _) = engine(false).await;
+        engine
+            .execute("CREATE TABLE c (id INT, k BOOLEAN DEFAULT true);")
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX ck ON c (k) USING SECONDARY;")
+            .await
+            .unwrap();
+        let id = engine.secondary_index_ids_on_column("c", "k")[0];
+        engine
+            .execute("INSERT INTO c VALUES (1,true), (2,false);")
+            .await
+            .unwrap();
+        engine.seal_secondary_indexes_of("c", id);
+        engine
+            .execute("INSERT INTO c VALUES (3,false);")
+            .await
+            .unwrap();
+        engine.seal_secondary_indexes_of("c", id);
+        assert_eq!(engine.catalog_index_files("c", id).len(), 2);
+
+        // A directory at the final filename deterministically rejects chunk
+        // publication without changing the import's raw Block persistence.
+        let blocked = engine.index_segment_dir("c", id, 1).join("chunk_0.idx");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let csv = dir.path().join("short.csv");
+        std::fs::write(&csv, "4\n").unwrap();
+        engine
+            .execute(&format!(
+                "COPY c FROM '{}' WITH (FORMAT CSV, DELIMITER ',');",
+                csv.display()
+            ))
+            .await
+            .unwrap();
+        let key = engine.table_key("c");
+        assert!(engine.tables.lock().unwrap()[&key]
+            .secondary
+            .coverage_incomplete
+            .contains(&id));
+        assert!(engine
+            .index_lookup("c", "k", &Literal::Str("true".into()))
+            .is_none());
+        assert!(
+            engine.tables.lock().unwrap()[&key].secondary.indexes[&id]
+                .segment_begin_and_count(1)
+                .is_none(),
+            "the omitted default column was not staged in the tail"
+        );
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(engine.merge_secondary_chunks_of("c", "k", id).unwrap());
+        assert!(engine
+            .index_lookup("c", "k", &Literal::Str("true".into()))
+            .is_none());
+        let results = engine
+            .execute("SELECT id FROM c WHERE k=true ORDER BY id;")
+            .await
+            .unwrap();
+        let [QueryResult::Rows { rows, .. }] = results.as_slice() else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.data[0].value_at(1), Value::Int(4));
+        engine.build_index_of_segment("c", "k", id, None).unwrap();
+        assert_eq!(
+            engine
+                .index_lookup("c", "k", &Literal::Str("true".into()))
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
+    async fn optimize_cannot_replace_readers_or_certify_while_copy_owns_bottom() {
+        for low in [false, true] {
+            let (_dir, engine, id) = engine(low).await;
+            engine.seal_secondary_indexes_of("t", id);
+            engine.execute("INSERT INTO t VALUES (3);").await.unwrap();
+            engine.seal_secondary_indexes_of("t", id);
+            let before = engine.catalog_index_files("t", id);
+            assert_eq!(before.len(), 2, "there must be a real merge opportunity");
+            let key = engine.table_key("t");
+            let bottom = engine.bottom_gate("t").lock_owned().await;
+            engine
+                .tables
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .unwrap()
+                .secondary
+                .incomplete
+                .insert(id);
+            // Represents COPY's unfinished publication: optimize must neither
+            // merge/reload old readers nor clear the temporary fallback.
+            tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                engine.optimize_all_secondary_indexes(),
+            )
+            .await
+            .expect("optimize must skip, not wait under flush_lock")
+            .unwrap();
+            assert_eq!(engine.catalog_index_files("t", id), before);
+            assert!(engine.tables.lock().unwrap()[&key]
+                .secondary
+                .incomplete
+                .contains(&id));
+            engine
+                .tables
+                .lock()
+                .unwrap()
+                .get_mut(&key)
+                .unwrap()
+                .secondary
+                .incomplete
+                .remove(&id);
+            drop(bottom);
+            engine.optimize_all_secondary_indexes().await.unwrap();
+            assert_eq!(
+                engine.catalog_index_files("t", id).len(),
+                1,
+                "idle tables must still merge"
+            );
+            assert_eq!(
+                engine
+                    .index_lookup("t", "id", &Literal::Int(1))
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn copy_and_optimize_keep_all_secondary_rows() {
+        for low in [false, true] {
+            let (dir, engine, id) = engine(low).await;
+            let engine = Arc::new(engine);
+            engine.seal_secondary_indexes_of("t", id);
+            engine.execute("INSERT INTO t VALUES (3);").await.unwrap();
+            engine.seal_secondary_indexes_of("t", id);
+            let mut files = Vec::new();
+            for batch in 0..3 {
+                let path = dir.path().join(format!("batch{batch}.csv"));
+                let data: String = (4 + batch * 100..104 + batch * 100)
+                    .map(|value| format!("{value}\n"))
+                    .collect();
+                std::fs::write(&path, data).unwrap();
+                files.push(path);
+            }
+            let copy_engine = Arc::clone(&engine);
+            let copy = async move {
+                for path in files {
+                    copy_engine
+                        .execute(&format!(
+                            "COPY t FROM '{}' WITH (FORMAT CSV);",
+                            path.display()
+                        ))
+                        .await
+                        .unwrap();
+                }
+            };
+            let optimize = async {
+                for _ in 0..10 {
+                    engine.optimize_all_secondary_indexes().await.unwrap();
+                    tokio::task::yield_now().await;
+                }
+            };
+            tokio::join!(copy, optimize);
+            let candidates = engine
+                .index_range_lookup_one("t", "id", &[(Value::Int(1), Value::Int(303))])
+                .expect("successful COPY and optimize must leave the index usable");
+            assert_eq!(candidates.len(), 303);
+            for value in [1, 3, 4, 103, 104, 203, 204, 303] {
+                assert_eq!(
+                    engine
+                        .index_lookup("t", "id", &Literal::Int(value))
+                        .unwrap()
+                        .len(),
+                    1
+                );
+            }
+            assert!(!engine.tables.lock().unwrap()[&engine.table_key("t")]
+                .secondary
+                .incomplete
+                .contains(&id));
+        }
     }
 }
