@@ -319,6 +319,7 @@ impl Engine {
             );
             for id in &secondary_ids {
                 entry.secondary.incomplete.remove(id);
+                entry.secondary.coverage_incomplete.remove(id);
                 entry.secondary.indexes.remove(id);
                 entry.secondary.disk.remove(id);
                 entry.secondary.low.remove(id);

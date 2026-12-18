@@ -1419,6 +1419,12 @@ impl Engine {
             }
             self.remove_secondary_tail_prefix(table, index_id, segment, covered_slots);
         }
+        if only_segment.is_none() {
+            let key = self.table_key(table);
+            if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
+                entry.secondary.coverage_incomplete.remove(&index_id);
+            }
+        }
         if !build.low_card {
             self.install_secondary_pgm_readers(
                 table,
@@ -1483,6 +1489,7 @@ impl Engine {
         let key = self.table_key(&build.table);
         let mut tables = self.tables.lock().unwrap();
         let secondary = &mut tables.entry(key).or_default().secondary;
+        secondary.coverage_incomplete.remove(&build.index_id);
         secondary.incomplete.remove(&build.index_id);
         if build.low_card {
             secondary.low.insert(build.index_id, build.low);
@@ -1570,6 +1577,7 @@ impl Engine {
             // the write hook (it is registered before the scan for exactly that
             // reason).
             if only_segment.is_none() {
+                entry.secondary.coverage_incomplete.insert(index_id);
                 entry
                     .secondary
                     .indexes
@@ -1603,6 +1611,12 @@ impl Engine {
         segment: u32,
         slots: u64,
     ) -> Result<()> {
+        #[cfg(test)]
+        if FAIL_SECONDARY_BUILD_SEGMENT.with(|flag| flag.replace(false)) {
+            return Err(Error::Storage(
+                "injected secondary segment build failure".into(),
+            ));
+        }
         if slots == 0 {
             return Ok(());
         }
@@ -3708,8 +3722,15 @@ impl Engine {
                 let Some(index) = entry.secondary.indexes.get(&index_id) else {
                     continue;
                 };
+                let frozen = index.seal().into_segments();
+                if !frozen.is_empty() {
+                    // A pre-seal probe owns old readers/sealing but shares this
+                    // now-empty tail. Invalidate it under the snapshot lock.
+                    entry.secondary.build_generation =
+                        entry.secondary.build_generation.wrapping_add(1);
+                }
                 let pending = entry.secondary.sealing.entry(index_id).or_default();
-                pending.extend(index.seal().into_segments().into_iter().map(Arc::new));
+                pending.extend(frozen.into_iter().map(Arc::new));
                 pending.clone()
             };
             let mut failed_segments = std::collections::HashSet::new();
@@ -4910,7 +4931,7 @@ impl Engine {
                 .map(|(segment, rows)| (segment << 32, rows))
                 .collect(),
         );
-        if complete {
+        if complete && !entry.secondary.coverage_incomplete.contains(&index_id) {
             entry.secondary.incomplete.remove(&index_id);
         } else {
             entry.secondary.incomplete.insert(index_id);
@@ -7282,6 +7303,7 @@ type SecondaryProbeHook = Box<dyn FnOnce(&Engine)>;
 
 #[cfg(test)]
 thread_local! {
+    static FAIL_SECONDARY_BUILD_SEGMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_SECONDARY_ENUMERATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SECONDARY_PROBE_HOOK: std::cell::RefCell<Option<SecondaryProbeHook>> = const { std::cell::RefCell::new(None) };
 }
@@ -7358,6 +7380,15 @@ mod secondary_review_tests {
 
     #[tokio::test]
     async fn secondary_probe_rejects_a_completed_overlapping_build() {
+        overlapping_probe(false).await;
+    }
+
+    #[tokio::test]
+    async fn secondary_probe_rejects_an_overlapping_ordinary_seal() {
+        overlapping_probe(true).await;
+    }
+
+    async fn overlapping_probe(seal: bool) {
         for probe in 0..3 {
             let (_dir, engine, mut id) = engine(probe == 2).await;
             if probe == 2 {
@@ -7375,9 +7406,20 @@ mod secondary_review_tests {
             let table = if probe == 2 { "j" } else { "t" };
             SECONDARY_PROBE_HOOK.with(|slot| {
                 *slot.borrow_mut() = Some(Box::new(move |engine| {
-                    engine
-                        .build_index_of_segment(table, "id", id, Some(0))
-                        .unwrap();
+                    if seal {
+                        engine.seal_secondary_indexes_of(table, id);
+                        assert_eq!(
+                            engine.tables.lock().unwrap()[&engine.table_key(table)]
+                                .secondary
+                                .indexes[&id]
+                                .row_count(),
+                            0
+                        );
+                    } else {
+                        engine
+                            .build_index_of_segment(table, "id", id, Some(0))
+                            .unwrap();
+                    }
                     let key = engine.table_key(table);
                     assert!(!engine.tables.lock().unwrap()[&key]
                         .secondary
@@ -7402,6 +7444,77 @@ mod secondary_review_tests {
             assert_eq!(
                 engine
                     .index_lookup("t", "id", &Literal::Int(1))
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reader_reload_cannot_certify_a_failed_full_secondary_build() {
+        for low in [false, true] {
+            let (_dir, engine, id) = engine(low).await;
+            // Two readable chunks exist, but a newer row lives only in the tail.
+            engine.seal_secondary_indexes_of("t", id);
+            engine.execute("INSERT INTO t VALUES (3);").await.unwrap();
+            engine.seal_secondary_indexes_of("t", id);
+            engine.execute("INSERT INTO t VALUES (4);").await.unwrap();
+            assert_eq!(
+                engine
+                    .index_lookup("t", "id", &Literal::Int(4))
+                    .unwrap()
+                    .len(),
+                1
+            );
+            FAIL_SECONDARY_BUILD_SEGMENT.with(|flag| flag.set(true));
+            assert!(engine.build_index_of_segment("t", "id", id, None).is_err());
+            let key = engine.table_key("t");
+            assert!(engine.tables.lock().unwrap()[&key]
+                .secondary
+                .coverage_incomplete
+                .contains(&id));
+            assert_eq!(
+                engine.tables.lock().unwrap()[&key].secondary.indexes[&id].row_count(),
+                0
+            );
+
+            if low {
+                // Exercise the real merge -> reader reload call chain.
+                let files_before = engine.catalog_index_files("t", id);
+                assert_eq!(files_before.len(), 2);
+                assert!(engine.merge_secondary_chunks_of("t", "id", id).unwrap());
+            } else {
+                assert!(engine.install_secondary_pgm_readers("t", id, secondary_key_kind("INT")));
+            }
+            assert!(engine.tables.lock().unwrap()[&key]
+                .secondary
+                .incomplete
+                .contains(&id));
+            assert!(engine.index_lookup("t", "id", &Literal::Int(4)).is_none());
+            let rows = engine
+                .execute("SELECT id FROM t WHERE id=4;")
+                .await
+                .unwrap();
+            let [QueryResult::Rows { rows, .. }] = rows.as_slice() else {
+                panic!("expected query rows");
+            };
+            assert_eq!(rows.len(), 1, "fallback must still find the uncovered row");
+
+            // Rebuilding a subset cannot restore lost coverage of the whole index.
+            engine
+                .build_index_of_segment("t", "id", id, Some(0))
+                .unwrap();
+            assert!(engine.index_lookup("t", "id", &Literal::Int(4)).is_none());
+            // Only a completed full build can certify the index again.
+            engine.build_index_of_segment("t", "id", id, None).unwrap();
+            assert!(!engine.tables.lock().unwrap()[&key]
+                .secondary
+                .coverage_incomplete
+                .contains(&id));
+            assert_eq!(
+                engine
+                    .index_lookup("t", "id", &Literal::Int(4))
                     .unwrap()
                     .len(),
                 1

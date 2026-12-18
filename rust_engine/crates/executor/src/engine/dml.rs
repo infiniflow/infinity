@@ -280,7 +280,7 @@ impl Engine {
             .collect();
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
-        if complete {
+        if complete && !entry.secondary.coverage_incomplete.contains(&index_id) {
             entry.secondary.incomplete.remove(&index_id);
         } else {
             entry.secondary.incomplete.insert(index_id);
