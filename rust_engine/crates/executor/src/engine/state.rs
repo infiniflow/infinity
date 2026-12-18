@@ -5733,7 +5733,7 @@ pub(crate) struct SecondaryIndexes {
     pub(crate) build_generation: u64,
     /// Readers must scan while the initial build is incomplete or failed.
     pub(crate) incomplete: std::collections::HashSet<u64>,
-    /// A full build discarded the tail; reader reload alone cannot restore coverage.
+    /// A build left coverage unproven; reader reload alone cannot restore it.
     /// Cleared only after a successful full build installs its replacement.
     pub(crate) coverage_incomplete: std::collections::HashSet<u64>,
     /// Memory tails: rows written since the last chunk dump, one per index.

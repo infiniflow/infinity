@@ -1388,7 +1388,15 @@ impl Engine {
         let mut built_target_range: Option<(u32, u64)> = None;
         for (segment, slots) in spans {
             if only_segment.is_none_or(|id| id == segment) {
-                self.build_secondary_segment(&mut build, segment, slots)?;
+                if let Err(error) = self.build_secondary_segment(&mut build, segment, slots) {
+                    // COPY rows can carry stored defaults absent from the staged
+                    // literals, so a preserved tail is not proof of coverage.
+                    let key = self.table_key(table);
+                    if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
+                        entry.secondary.coverage_incomplete.insert(index_id);
+                    }
+                    return Err(error);
+                }
                 if only_segment == Some(segment) {
                     let built_chunk = if build.low_card {
                         build
@@ -3489,7 +3497,11 @@ impl Engine {
         table: &str,
         index_id: u64,
     ) -> Vec<(u32, u64, std::path::PathBuf)> {
-        self.try_catalog_index_files(table, index_id)
+        let qualified = self.qualified_table(table);
+        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&qualified) else {
+            return Vec::new();
+        };
+        self.catalog_index_files_at(self.database_id_of(&qualified), meta.id, index_id)
             .unwrap_or_default()
     }
 
@@ -3505,21 +3517,37 @@ impl Engine {
             ));
         }
         let qualified = self.qualified_table(table);
-        let meta = self
+        #[cfg(test)]
+        if FAIL_SECONDARY_IDENTITY.with(|flag| flag.replace(false)) {
+            return Err(Error::Storage(
+                "injected secondary identity resolution failure".into(),
+            ));
+        }
+        // Certification must use the catalog's authoritative namespace, never
+        // the best-effort list-position/default-id fallback used elsewhere.
+        let (db_id, table_id, _) = self
             .storage
             .catalog
-            .get_table_by_name(&qualified)?
-            .ok_or_else(|| Error::NotFound(format!("table {qualified}")))?;
-        let db_id = self.database_id_of(&qualified);
+            .table_record_cached(&qualified)?
+            .ok_or_else(|| Error::NotFound(format!("table identity {qualified}")))?;
+        self.catalog_index_files_at(db_id, table_id, index_id)
+    }
+
+    fn catalog_index_files_at(
+        &self,
+        db_id: u64,
+        table_id: u64,
+        index_id: u64,
+    ) -> Result<Vec<(u32, u64, std::path::PathBuf)>> {
         let layers = catalog::layout::read_index_chunks(
             self.storage.catalog.store().as_ref(),
             &db_id.to_string(),
-            &meta.id.to_string(),
+            &table_id.to_string(),
             &index_id.to_string(),
         )?;
         let root = self
             .blocks_root()
-            .join(format!("db_{db_id}/tbl_{}/idx_{index_id}", meta.id));
+            .join(format!("db_{db_id}/tbl_{table_id}/idx_{index_id}"));
         let mut out = Vec::new();
         for (segment, chunks) in layers {
             for (chunk_id, info) in chunks {
@@ -7304,6 +7332,7 @@ type SecondaryProbeHook = Box<dyn FnOnce(&Engine)>;
 #[cfg(test)]
 thread_local! {
     static FAIL_SECONDARY_BUILD_SEGMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FAIL_SECONDARY_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_SECONDARY_ENUMERATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SECONDARY_PROBE_HOOK: std::cell::RefCell<Option<SecondaryProbeHook>> = const { std::cell::RefCell::new(None) };
 }
@@ -7344,6 +7373,14 @@ mod secondary_review_tests {
                 .build_index_of_segment("t", "id", id, Some(0))
                 .unwrap();
             let key = engine.table_key("t");
+            FAIL_SECONDARY_IDENTITY.with(|flag| flag.set(true));
+            let identity_complete = if low {
+                engine.reload_secondary_low_chunks("t", id, secondary_key_kind("INT"))
+            } else {
+                engine.install_secondary_pgm_readers("t", id, secondary_key_kind("INT"))
+            };
+            assert!(!identity_complete);
+            assert!(engine.index_lookup("t", "id", &Literal::Int(1)).is_none());
             FAIL_SECONDARY_ENUMERATION.with(|flag| flag.set(true));
             let complete = if low {
                 engine.reload_secondary_low_chunks("t", id, secondary_key_kind("INT"))
@@ -7520,5 +7557,122 @@ mod secondary_review_tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn secondary_reload_uses_authoritative_nondefault_namespace() {
+        let (_dir, engine, _) = engine(false).await;
+        engine.execute("CREATE DATABASE discarded;").await.unwrap();
+        engine.execute("DROP DATABASE discarded;").await.unwrap();
+        engine.execute("CREATE DATABASE actual;").await.unwrap();
+        engine
+            .execute("CREATE TABLE actual.t (id INT);")
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX ix ON actual.t (id) USING SECONDARY;")
+            .await
+            .unwrap();
+        engine
+            .execute("INSERT INTO actual.t VALUES (7);")
+            .await
+            .unwrap();
+        let id = engine.secondary_index_ids_on_column("actual.t", "id")[0];
+        engine
+            .build_index_of_segment("actual.t", "id", id, Some(0))
+            .unwrap();
+        let (db, _, _) = engine
+            .storage
+            .catalog
+            .table_record_cached("actual.t")
+            .unwrap()
+            .unwrap();
+        assert!(db > 2);
+        let files = engine.try_catalog_index_files("actual.t", id).unwrap();
+        assert_eq!(files.len(), 1);
+        assert!(files[0].2.to_string_lossy().contains(&format!("/db_{db}/")));
+        assert_eq!(
+            engine
+                .index_lookup("actual.t", "id", &Literal::Int(7))
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(engine.try_catalog_index_files("absent.t", id).is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_copy_with_short_default_row_stays_incomplete_after_merge() {
+        let (dir, engine, _) = engine(false).await;
+        engine
+            .execute("CREATE TABLE c (id INT, k BOOLEAN DEFAULT true);")
+            .await
+            .unwrap();
+        engine
+            .execute("CREATE INDEX ck ON c (k) USING SECONDARY;")
+            .await
+            .unwrap();
+        let id = engine.secondary_index_ids_on_column("c", "k")[0];
+        engine
+            .execute("INSERT INTO c VALUES (1,true), (2,false);")
+            .await
+            .unwrap();
+        engine.seal_secondary_indexes_of("c", id);
+        engine
+            .execute("INSERT INTO c VALUES (3,false);")
+            .await
+            .unwrap();
+        engine.seal_secondary_indexes_of("c", id);
+        assert_eq!(engine.catalog_index_files("c", id).len(), 2);
+
+        // A directory at the final filename deterministically rejects chunk
+        // publication without changing the import's raw Block persistence.
+        let blocked = engine.index_segment_dir("c", id, 1).join("chunk_0.idx");
+        std::fs::create_dir_all(&blocked).unwrap();
+        let csv = dir.path().join("short.csv");
+        std::fs::write(&csv, "4\n").unwrap();
+        engine
+            .execute(&format!(
+                "COPY c FROM '{}' WITH (FORMAT CSV, DELIMITER ',');",
+                csv.display()
+            ))
+            .await
+            .unwrap();
+        let key = engine.table_key("c");
+        assert!(engine.tables.lock().unwrap()[&key]
+            .secondary
+            .coverage_incomplete
+            .contains(&id));
+        assert!(engine
+            .index_lookup("c", "k", &Literal::Str("true".into()))
+            .is_none());
+        assert!(
+            engine.tables.lock().unwrap()[&key].secondary.indexes[&id]
+                .segment_begin_and_count(1)
+                .is_none(),
+            "the omitted default column was not staged in the tail"
+        );
+        std::fs::remove_dir(&blocked).unwrap();
+        assert!(engine.merge_secondary_chunks_of("c", "k", id).unwrap());
+        assert!(engine
+            .index_lookup("c", "k", &Literal::Str("true".into()))
+            .is_none());
+        let results = engine
+            .execute("SELECT id FROM c WHERE k=true ORDER BY id;")
+            .await
+            .unwrap();
+        let [QueryResult::Rows { rows, .. }] = results.as_slice() else {
+            panic!("expected rows");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows.data[0].value_at(1), Value::Int(4));
+        engine.build_index_of_segment("c", "k", id, None).unwrap();
+        assert_eq!(
+            engine
+                .index_lookup("c", "k", &Literal::Str("true".into()))
+                .unwrap()
+                .len(),
+            2
+        );
     }
 }
