@@ -882,6 +882,10 @@ impl Engine {
                 persistence,
                 index_epoch: std::sync::atomic::AtomicU64::new(0),
                 mirrored_ts: std::sync::atomic::AtomicU64::new(0),
+                active_reads: Arc::new(Mutex::new(std::collections::BTreeMap::new())),
+                patch_replay_floors: Mutex::new(HashMap::new()),
+                patch_row_revisions: Mutex::new(HashMap::new()),
+                patch_io_locks: Mutex::new(HashMap::new()),
                 result_cache: Mutex::new(HashMap::new()),
                 plan_cache: Arc::new(planner::result_cache::SharedCache::new()),
                 current_db: Mutex::new("default_db".to_string()),
@@ -983,7 +987,8 @@ impl Engine {
         // checkpoint raised it above another table's rows that were still only
         // in the append buffer, and the replay then skipped their tail
         // (`ix_08: 238 rows after restart, expected 325`).
-        let floors = engine.replay_block_floors(|id, ts| stamps.mirrored(id, ts))?;
+        let (floors, floor_ids) =
+            engine.replay_block_floors_with_ids(|id, ts| stamps.mirrored(id, ts))?;
         drop(stamps);
         mark("recover_blocks");
         // Two floors, because the two halves of a commit reach the disk in
@@ -996,18 +1001,21 @@ impl Engine {
         if wal_enabled {
             let mut replayed_appends = Vec::new();
             let mut replayed_deletes = Vec::new();
+            let mut replayed_patches = Vec::new();
             engine
                 .txn
-                .recover_into_floors(
+                .recover_into_floors_with_ids(
                     applied,
                     &floors,
+                    &floor_ids,
                     &mut replayed_appends,
                     &mut replayed_deletes,
+                    &mut replayed_patches,
                 )
                 .await?;
             restored_rows = replayed_appends.iter().map(|a| a.rows.len()).sum();
             restored_deletes = replayed_deletes.iter().map(|d| d.row_ids.len()).sum();
-            engine.apply_replayed_rows(replayed_appends, replayed_deletes)?;
+            engine.apply_replayed_rows(replayed_appends, replayed_deletes, replayed_patches)?;
         }
         mark("recover_into");
         // The floor map carries one entry per table plus the `""` global, which
@@ -14344,7 +14352,14 @@ impl Engine {
         // had already answered from (`Engine::mirrored_ts`).
         if let Ok(applied) = self.txn.applied_ts().await {
             let mirrored = self.mirrored_ts.load(std::sync::atomic::Ordering::Relaxed);
-            let _ = self.txn.drop_sealed_wal_up_to(applied.min(mirrored)).await;
+            // A persisted/in-memory patch replay floor also caps the prune:
+            // sealed segments may hold a Patch frame not yet folded into the
+            // block files, and deleting it would lose the update on restart.
+            let patch_floor = self.min_table_patch_floor().unwrap_or(u64::MAX);
+            let _ = self
+                .txn
+                .drop_sealed_wal_up_to(applied.min(mirrored).min(patch_floor))
+                .await;
         }
         // The newest `Checkpoint { max_commit_ts }` in the WAL: how far a reopen
         // can trust the store, and therefore the only bound under which a

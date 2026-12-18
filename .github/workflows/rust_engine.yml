@@ -279,7 +279,7 @@ jobs:
           mkdir -p .scratch/tlaplus .scratch/tla/tmp .scratch/tla/TxnCommit \
             .scratch/tla/CheckpointSchema .scratch/tla/WalRecovery \
             .scratch/tla/MvccConflict .scratch/tla/RowAllocator \
-            .scratch/tla/MemIndexLifecycle
+            .scratch/tla/MemIndexLifecycle .scratch/tla/ColumnPatch
       - name: Cache tla2tools.jar
         uses: actions/cache@v4
         with:
@@ -393,6 +393,17 @@ jobs:
             -config rust_engine/tla/RowAllocator/RowAllocatorCompact.cfg \
             -metadir .scratch/tla/RowAllocator/state-compact -workers 4 \
             rust_engine/tla/RowAllocator/RowAllocator.tla
+      - name: ColumnPatch
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          java -Djava.io.tmpdir="$PWD/.scratch/tla/tmp" -XX:+UseParallelGC -cp /opt/tlaplus/tla2tools.jar tlc2.TLC \
+            -cleanup -teSpecOutDir .scratch/tla/ColumnPatch \
+            -config rust_engine/tla/ColumnPatch/ColumnPatch.cfg \
+            -metadir .scratch/tla/ColumnPatch/state -workers 4 \
+            rust_engine/tla/ColumnPatch/ColumnPatch.tla 2>&1 | tee .scratch/tla/ColumnPatch/tlc.log
+          grep -q ", 0 states left on queue\." .scratch/tla/ColumnPatch/tlc.log
+          grep -q "The depth of the complete state graph search is" .scratch/tla/ColumnPatch/tlc.log
       - name: MemIndexLifecycle
         timeout-minutes: 8
         run: |

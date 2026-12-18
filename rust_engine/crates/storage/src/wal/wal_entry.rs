@@ -101,6 +101,10 @@ pub enum WalCommandType {
     RestoreTableSnapshot = 113,
     RestoreDatabaseSnapshot = 114,
     RestoreSystemSnapshot = 115,
+    /// **Rust-engine extension** (no C++ counterpart): the cells an in-place
+    /// `UPDATE` of non-indexed columns changed. Replay re-applies them to the
+    /// patch journal; 116 is beyond the reference enum's largest value.
+    PatchV2 = 116,
     /// **Rust-engine extension** (no C++ counterpart; 102 is unused by the
     /// reference enum). Carries the exact KV write batch of the commands the
     /// committing layer can identify but not encode in one of the typed
@@ -138,6 +142,7 @@ impl WalCommandType {
             113 => Self::RestoreTableSnapshot,
             114 => Self::RestoreDatabaseSnapshot,
             115 => Self::RestoreSystemSnapshot,
+            116 => Self::PatchV2,
             102 => Self::KvBatch,
             _ => return None,
         })
@@ -398,6 +403,19 @@ pub enum WalCmd {
         table_id: String,
         row_ids: Vec<WalRowId>,
     },
+    /// **Rust-engine extension**: an in-place `UPDATE` of columns no index
+    /// reads. `row_ids[k]` names the row whose cells are row `k` of `block`;
+    /// `columns` lists the changed columns' ids in the block's column order
+    /// (the block carries **only** those changed columns, one per row).
+    Patch {
+        db_name: String,
+        db_id: String,
+        table_name: String,
+        table_id: String,
+        row_ids: Vec<WalRowId>,
+        columns: Vec<u64>,
+        block: Vec<crate::wal::block::BlockColumn>,
+    },
     Checkpoint {
         max_commit_ts: TxnTimeStamp,
     },
@@ -547,6 +565,7 @@ impl WalCmd {
             WalCmd::Import { .. } => WalCommandType::ImportV2,
             WalCmd::Append { .. } => WalCommandType::AppendV2,
             WalCmd::Delete { .. } => WalCommandType::DeleteV2,
+            WalCmd::Patch { .. } => WalCommandType::PatchV2,
             WalCmd::Checkpoint { .. } => WalCommandType::CheckpointV2,
             WalCmd::Compact { .. } => WalCommandType::CompactV2,
             WalCmd::DumpIndex { .. } => WalCommandType::DumpIndexV2,
@@ -1505,6 +1524,30 @@ fn encode_cmd<S: Sink>(sink: &mut S, cmd: &WalCmd) {
                 put_u32(sink, row_id.segment_id);
             }
         }
+        WalCmd::Patch {
+            db_name,
+            db_id,
+            table_name,
+            table_id,
+            row_ids,
+            columns,
+            block,
+        } => {
+            put_str(sink, db_name);
+            put_str(sink, db_id);
+            put_str(sink, table_name);
+            put_str(sink, table_id);
+            put_len(sink, row_ids.len());
+            for row_id in row_ids {
+                put_u32(sink, row_id.segment_offset);
+                put_u32(sink, row_id.segment_id);
+            }
+            put_len(sink, columns.len());
+            for column in columns {
+                put_u64(sink, *column);
+            }
+            sink.put(&crate::wal::block::encode_block(block));
+        }
         WalCmd::Checkpoint { max_commit_ts } => put_u64(sink, *max_commit_ts),
         WalCmd::Compact {
             db_name,
@@ -1880,6 +1923,41 @@ fn decode_cmd(cursor: &mut Cursor<'_>, layout: DataBlockLayout) -> Option<WalCmd
                 table_name,
                 table_id,
                 row_ids,
+            }
+        }
+        WalCommandType::PatchV2 => {
+            let db_name = cursor.string()?;
+            let db_id = cursor.string()?;
+            let table_name = cursor.string()?;
+            let table_id = cursor.string()?;
+            let row_count = cursor.len()?;
+            let mut row_ids = Vec::with_capacity(row_count);
+            for _ in 0..row_count {
+                let segment_offset = cursor.u32()?;
+                let segment_id = cursor.u32()?;
+                row_ids.push(WalRowId::new(segment_id, segment_offset));
+            }
+            let column_count = cursor.len()?;
+            let mut columns = Vec::with_capacity(column_count);
+            for _ in 0..column_count {
+                columns.push(cursor.u64()?);
+            }
+            WalCmd::Patch {
+                db_name,
+                db_id,
+                table_name,
+                table_id,
+                row_ids,
+                columns,
+                block: match layout {
+                    DataBlockLayout::Port => port_block_columns(read_data_block(cursor)?)?,
+                    DataBlockLayout::Reference => {
+                        let (block_columns, used) =
+                            crate::wal::block::decode_block(cursor.remaining_slice())?;
+                        cursor.take(used)?;
+                        block_columns
+                    }
+                },
             }
         }
         WalCommandType::CheckpointV2 => WalCmd::Checkpoint {

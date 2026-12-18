@@ -890,7 +890,8 @@ impl Engine {
             .query_count
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _query = self.begin_query(statement, text);
-        let _read = ReadTsGuard::enter(self.txn.current_ts() + 1);
+        let (read_ts, _active_read) = self.begin_read_snapshot();
+        let _read = ReadTsGuard::enter(read_ts);
         // A predicate the secondary index can answer already names its rows:
         // decoding the whole table first made every indexed lookup cost the
         // same as a full scan. An equality probes the key, a conjunction of
@@ -1340,7 +1341,10 @@ impl Engine {
         // A task-local scope, not a guard: the statement is resumed on whichever
         // runtime worker is free, so a thread-local set here would not be the
         // value the rest of the statement reads.
-        let read_ts = self.txn.current_ts() + 1;
+        // Sample and publish this statement's read timestamp atomically with
+        // the checkpoint's fold cutoff selection: a patch committed after it
+        // must stay an overlay until the statement is done.
+        let (read_ts, _active_read) = self.begin_read_snapshot();
         // Boxed: `execute_stmt_inner` is the huge match, and inlining it here
         // leaves its whole state machine in the frame of every caller up the
         // chain - `execute` already boxes the two choke points above, and a
@@ -1903,6 +1907,7 @@ impl Engine {
         if let Some(entry) = migrated {
             self.tables.lock().unwrap().insert(new_tkey.clone(), entry);
         }
+        self.rename_table_row_revisions(table, new_name);
         // move the secondary-index declarations; the old table entry
         // (whose registries refer to the old row ids) is dropped and
         // rebuilt from the renamed rows below.
@@ -2567,6 +2572,64 @@ impl Engine {
                 Statement::Delete { table, where_pred } if logical => Some(
                     crate::explain::explain_logical_delete(table, where_pred.as_ref()),
                 ),
+                Statement::Update {
+                    table,
+                    assignments,
+                    where_pred,
+                } => {
+                    let meta = self.table_meta(table)?;
+                    let mut changed: Vec<usize> = assignments
+                        .iter()
+                        .filter_map(|(c, _)| meta.columns.iter().position(|col| col == c))
+                        .collect();
+                    changed.sort_unstable();
+                    changed.dedup();
+                    // The decision also depends on the target rows: a row still
+                    // in the append buffer cannot be patched. Evaluate the same
+                    // static gate first (so an ineligible UPDATE explains
+                    // without touching rows), then narrow to the rows this
+                    // statement would target.
+                    let patched = if !self.patch_update_enabled()
+                        || self
+                            .patchable_columns_static(table, &meta.columns, &meta.types, &changed)
+                            .is_none()
+                    {
+                        Vec::new()
+                    } else if let Some(raw_pred) = where_pred {
+                        let resolved = self
+                            .resolve_subquery_pred(raw_pred, &HashMap::new(), &[])
+                            .await?;
+                        let compiled = planner::predicate_expr(&resolved, &meta.columns)?;
+                        let matched: Vec<usize> = self
+                            .rows_for_predicate(table, Some(&resolved))
+                            .await?
+                            .into_iter()
+                            .filter(|(_, row)| compiled.eval_predicate(row))
+                            .map(|(seq, _)| seq)
+                            .collect();
+                        self.patch_update_columns(
+                            table,
+                            &meta.columns,
+                            &meta.types,
+                            &changed,
+                            &matched,
+                        )
+                        .map(|plan| {
+                            plan.into_iter()
+                                .filter_map(|(pos, _)| meta.columns.get(pos).cloned())
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                    } else {
+                        Vec::new()
+                    };
+                    Some(crate::explain::explain_update(
+                        table,
+                        assignments,
+                        where_pred.as_ref(),
+                        &patched,
+                    ))
+                }
                 Statement::CreateTable { name, columns, .. } => {
                     let (db, tbl) = match name.split_once('.') {
                         Some((d, t)) => (d.to_string(), t.to_string()),
@@ -3137,8 +3200,27 @@ impl Engine {
         if let Some(p) = where_pred.as_ref() {
             self.validate_where_predicate(table, p)?;
         }
+        // Open the transaction before resolving subqueries or reading the
+        // target rows: its `begin_ts` is what the commit's conflict matrix
+        // compares against every commit that lands while this statement runs.
+        // Opening it after the read missed a concurrent UPDATE/DELETE that
+        // committed in between and let both writers commit from the same
+        // pre-update row (lost update).
+        let (locator, t) = match located {
+            Some((locator, txn)) => (Some(locator), txn),
+            None => (
+                None,
+                pg_reader.unwrap_or_else(|| self.txn.begin_visible_snapshot()),
+            ),
+        };
         let where_pred = match where_pred {
-            Some(p) => Some(self.resolve_subquery_pred(p, &HashMap::new(), &[]).await?),
+            Some(p) => Some(
+                crate::engine::state::with_read_ts(
+                    t.begin_ts,
+                    self.resolve_subquery_pred(p, &HashMap::new(), &[]),
+                )
+                .await?,
+            ),
             None => None,
         };
         let schema = self.table_schema(table)?;
@@ -3205,23 +3287,138 @@ impl Engine {
             None => None,
         };
         let mut to_del = Vec::new();
-        let mut new_rows = Vec::new();
-        let rows = match &located {
-            Some((locator, txn)) => {
-                self.rows_for_pg_locator(table, *locator, txn.begin_ts)
-                    .await?
+        let rows = crate::engine::state::with_read_ts(t.begin_ts, async {
+            match &locator {
+                Some(locator) => self.rows_for_pg_locator(table, *locator, t.begin_ts).await,
+                None => self.rows_for_predicate(table, where_pred.as_ref()).await,
             }
-            None => self.rows_for_predicate(table, where_pred.as_ref()).await?,
-        };
+        })
+        .await?;
         if has_update_binding() {
             validate_update_layout(&self.table_schema(table)?, &self.column_types(table)?)?;
         }
+        let mut matched: Vec<(usize, Vec<Value>)> = Vec::new();
         for (seq, row) in rows {
             let matches = match &pred {
                 Some(e) => e.eval_predicate(&row),
                 None => true,
             };
             if matches {
+                to_del.push(seq);
+                matched.push((seq, row));
+            }
+        }
+        if !to_del.is_empty() {
+            // The reference deletes the old row and appends the
+            // rewritten one, so an updated row moves to the end and
+            // gets a fresh ROW_ID (`test_update` asserts that order).
+            // The id itself is allocated inside the commit
+            // (`SubmitForAllocation` runs between the conflict check and
+            // the WAL entry), so `base` only exists in `prepare`.
+            let mut changed_columns: Vec<usize> = asg.iter().map(|(idx, _)| *idx).collect();
+            changed_columns.sort_unstable();
+            changed_columns.dedup();
+            // In-place update: when every changed column is patchable (no
+            // index reads it, or only a low-cardinality secondary index does)
+            // and every row is already mirrored, rewrite only those cells in
+            // the patch journal. The row id does not change, no row is
+            // appended or deleted and the other indexes are not touched. The
+            // WAL block and typed encode also carry only the changed columns,
+            // so the cost does not grow with the table's width.
+            // A located UPDATE must keep delete+append semantics: the new
+            // sequence/xmin is what makes an old PostgreSQL locator stale
+            // (match zero rows). In-place patching preserves the sequence and
+            // the block's xmin, so bypass it for located writes.
+            let patch_plan = if locator.is_none() {
+                self.patch_update_columns(table, &schema, &types, &changed_columns, &to_del)
+            } else {
+                None
+            };
+            if let Some(plan) = patch_plan {
+                // The append buffer coerces each cell to its column type
+                // when a row enters it (`refresh_block_mirror_rows`); the
+                // in-place path skips that buffer, so it coerces here.
+                let plan_types: Vec<String> = plan
+                    .iter()
+                    .map(|(pos, _)| types.get(*pos).cloned().unwrap_or_default())
+                    .collect();
+                let coercions: Vec<crate::blocks::engine::Coercion> = plan
+                    .iter()
+                    .map(|(pos, _)| {
+                        crate::blocks::engine::patch_coercion_of(
+                            types.get(*pos).map(String::as_str).unwrap_or(""),
+                        )
+                    })
+                    .collect();
+                let column_ids: Vec<u64> = plan.iter().map(|(_, id)| *id).collect();
+                let changed_names: Vec<String> = plan
+                    .iter()
+                    .map(|(pos, _)| schema.get(*pos).cloned().unwrap_or_default())
+                    .collect();
+                let plan_index: std::collections::HashMap<usize, usize> = plan
+                    .iter()
+                    .enumerate()
+                    .map(|(pi, (pos, _))| (*pos, pi))
+                    .collect();
+                let mut literals: Vec<Vec<Literal>> = Vec::with_capacity(matched.len());
+                let mut cells: Vec<(u64, u64, Value)> =
+                    Vec::with_capacity(matched.len().saturating_mul(plan.len()));
+                for (seq, row) in &matched {
+                    let mut values: Vec<Option<Value>> = vec![None; plan.len()];
+                    for (position, (idx, expr)) in asg.iter().enumerate() {
+                        let Some(pi) = plan_index.get(idx) else {
+                            continue;
+                        };
+                        if *idx >= row.len() {
+                            continue;
+                        }
+                        values[*pi] = Some(
+                            match crate::engine::pg_compat::update_assignment_value(
+                                position,
+                                row.as_slice(),
+                            ) {
+                                Some(value) => value?,
+                                None => expr.eval(row.as_slice()),
+                            },
+                        );
+                    }
+                    let mut row_literals = Vec::with_capacity(plan.len());
+                    for (pi, value) in values.into_iter().enumerate() {
+                        let (pos, column_id) = plan[pi];
+                        let value =
+                            value.unwrap_or_else(|| row.get(pos).cloned().unwrap_or(Value::Null));
+                        // Apply the same declaration conversion the append
+                        // path uses for rewritten rows (bool text -> Bool,
+                        // JSON stays text, integer widths narrow), then the
+                        // patch-only binary32 FLOAT rounding.
+                        let normalized = crate::engine::state::normalize_value_for_column(
+                            &value,
+                            types.get(pos),
+                        );
+                        let coerced = crate::blocks::engine::coerce_cell(normalized, coercions[pi]);
+                        cells.push((*seq as u64, column_id, coerced.clone()));
+                        row_literals.push(value_to_literal(coerced));
+                    }
+                    literals.push(row_literals);
+                }
+                if let Some(patch_block) = typed_append_block(&literals, &plan_types) {
+                    self.commit_patched_rows(
+                        table,
+                        &to_del,
+                        cells,
+                        &column_ids,
+                        &changed_names,
+                        patch_block,
+                        t,
+                    )
+                    .await?;
+                    return Ok(QueryResult::Updated {
+                        count: to_del.len(),
+                    });
+                }
+            }
+            let mut new_rows = Vec::with_capacity(matched.len());
+            for (_, row) in matched {
                 let mut nr = row.clone();
                 for (position, (idx, expr)) in asg.iter().enumerate() {
                     if *idx < nr.len() {
@@ -3238,21 +3435,8 @@ impl Engine {
                         };
                     }
                 }
-                to_del.push(seq);
                 new_rows.push(nr);
             }
-        }
-        if !to_del.is_empty() {
-            // The reference deletes the old row and appends the
-            // rewritten one, so an updated row moves to the end and
-            // gets a fresh ROW_ID (`test_update` asserts that order).
-            // The id itself is allocated inside the commit
-            // (`SubmitForAllocation` runs between the conflict check and
-            // the WAL entry), so `base` only exists in `prepare`.
-            let t = located.map_or_else(
-                || pg_reader.unwrap_or_else(|| self.txn.begin()),
-                |(_, txn)| txn,
-            );
             // The rewritten rows are handed to the block writer
             // (`AppendInBlock`), not staged as `row:` keys: an UPDATE is
             // the reference's delete-plus-append, and the appended rows

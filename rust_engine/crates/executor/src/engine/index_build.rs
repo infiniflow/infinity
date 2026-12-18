@@ -80,6 +80,8 @@ struct SecondaryBuild {
     disk: SecondaryDiskChunks,
     low: SecondaryLowChunks,
     meta: Vec<(u64, usize)>,
+    /// Fresh read snapshot sampled together with the stale-mark epoch.
+    read_ts: u64,
 }
 
 /// One secondary index column's readers, snapshotted under the table lock so
@@ -476,6 +478,31 @@ impl Engine {
             // this map, so without it a reopened table never indexes the rows
             // written after the restart and their dump finds nothing to seal.
             entry.secondary.indexes.entry(im.id).or_default();
+            // A patch committed earlier changed a column this index reads and
+            // may have left its chunks/tail inexact: keep skipping the index
+            // until a full rebuild clears the mark.
+            let marker = dir.join("stale_postings");
+            let marker_present = if marker.is_file() {
+                true
+            } else {
+                match storage::chunk_store::chunk_store().read(&marker) {
+                    Ok(_) => true,
+                    // Only a genuinely absent marker means the index is fresh;
+                    // an I/O or decode error must leave it stale (skipped) so
+                    // stale postings can never be trusted.
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+                    Err(e) => {
+                        common::log_warn!(
+                            "stale marker check failed for {table}.{}: {e}; treating as stale",
+                            im.column
+                        );
+                        true
+                    }
+                }
+            };
+            if marker_present {
+                entry.secondary.stale.insert(im.id);
+            }
         }
         // The rows no chunk covers go into the memory tail; the normal
         // capacity/quota rules dump them later.
@@ -1389,7 +1416,24 @@ impl Engine {
         index_id: u64,
         only_segment: Option<u32>,
     ) -> Result<()> {
-        let (mut build, spans) = self.start_secondary_build(table, column, index_id)?;
+        self.build_index_of_segment_at(table, column, index_id, only_segment, None)
+    }
+
+    /// [`Self::build_index_of_segment`] with an explicit snapshot timestamp:
+    /// an import's populate step reads rows stamped with its commit ts while
+    /// `current_ts` has not moved yet, so it passes that ts here.
+    pub(crate) fn build_index_of_segment_at(
+        &self,
+        table: &str,
+        column: &str,
+        index_id: u64,
+        only_segment: Option<u32>,
+        read_ts_override: Option<u64>,
+    ) -> Result<()> {
+        let (build_epoch, build_read_ts, pending_at_build) =
+            self.patch_build_snapshot_with_read_ts(table, read_ts_override);
+        let (mut build, spans) =
+            self.start_secondary_build(table, column, index_id, build_read_ts)?;
         for (segment, slots) in spans {
             if only_segment.is_none_or(|id| id == segment) {
                 self.build_secondary_segment(&mut build, segment, slots)?;
@@ -1404,6 +1448,18 @@ impl Engine {
         } else {
             self.install_secondary_build(build);
         }
+        // A build over every segment replaces the index from the rows (which
+        // already carry the patched values), so its postings are exact again
+        // unless a patch marked/committed while this build was reading.
+        if only_segment.is_none() {
+            self.clear_secondary_index_stale_if_snapshot(
+                table,
+                index_id,
+                build_epoch,
+                build_read_ts,
+                pending_at_build,
+            );
+        }
         Ok(())
     }
 
@@ -1417,8 +1473,12 @@ impl Engine {
     ) -> Result<()> {
         let scheduler = crate::scheduler::scheduler();
         let engine = self.clone_owned();
+        let clear_table = table.clone();
+        let (build_epoch, build_read_ts, pending_at_build) = self.patch_build_snapshot(&table);
         let (mut build, spans) = scheduler
-            .spawn_blocking(move || engine.start_secondary_build(&table, &column, index_id))
+            .spawn_blocking(move || {
+                engine.start_secondary_build(&table, &column, index_id, build_read_ts)
+            })
             .await?;
         for (segment, slots) in spans {
             let engine = self.clone_owned();
@@ -1430,6 +1490,13 @@ impl Engine {
                 .await?;
         }
         self.install_secondary_build(build);
+        self.clear_secondary_index_stale_if_snapshot(
+            &clear_table,
+            index_id,
+            build_epoch,
+            build_read_ts,
+            pending_at_build,
+        );
         Ok(())
     }
 
@@ -1451,6 +1518,7 @@ impl Engine {
         table: &str,
         column: &str,
         index_id: u64,
+        read_ts: u64,
     ) -> Result<(SecondaryBuild, std::collections::BTreeMap<u32, u64>)> {
         // Every secondary column has a chunk form, so the build only reads the
         // indexed column (not the wide vectors in the same row): `index_lookup`
@@ -1535,6 +1603,7 @@ impl Engine {
             disk: Vec::new(),
             low: Vec::new(),
             meta: Vec::new(),
+            read_ts,
         };
         Ok((build, spans))
     }
@@ -1578,8 +1647,10 @@ impl Engine {
             std::collections::BTreeMap::from([(u64::from(segment), (0, (slots - 1) as u32))]);
         let keyed: std::collections::HashSet<u64>;
         let start = (segment as usize) << 32;
-        let rows =
-            self.fetch_rows_with_ids_projected_in(table, col_idx, start..start + slots as usize)?;
+        let read_ts = build.read_ts;
+        let rows = crate::engine::state::with_pool_read_ts(read_ts, || {
+            self.fetch_rows_with_ids_projected_in(table, col_idx, start..start + slots as usize)
+        })?;
         if low_card {
             // `SecondaryIndexDataLowCardinalityT`: unique keys, each with one
             // bitmap of segment offsets (`secondary_index_data_impl.cpp:284`).
@@ -2865,7 +2936,13 @@ impl Engine {
                 let table = table.to_owned();
                 let column = im.column.clone();
                 self.flush_leaf(move |engine| {
-                    engine.build_index_of_segment(&table, &column, index_id, Some(segment))
+                    engine.build_index_of_segment_at(
+                        &table,
+                        &column,
+                        index_id,
+                        Some(segment),
+                        Some(ts),
+                    )
                 })
                 .await?;
             }
@@ -4109,10 +4186,24 @@ impl Engine {
     /// looking at: a dump moves both, but only the buffers hold decoded
     /// `Value`s, which is the expensive shape.
     pub(crate) fn row_buffer_bytes(&self) -> u64 {
-        let tables = self.tables.lock().unwrap();
-        tables
-            .values()
-            .map(|entry| entry.unsealed_bytes() as u64)
+        let entries: Vec<(usize, crate::blocks::PatchHandle)> = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .values()
+                .map(|entry| {
+                    (
+                        entry.pending_unsealed_bytes(),
+                        std::sync::Arc::clone(&entry.patches),
+                    )
+                })
+                .collect()
+        };
+        entries
+            .into_iter()
+            .map(|(pending, patches)| {
+                let patch_bytes = patches.read().map(|journal| journal.bytes()).unwrap_or(0);
+                pending.saturating_add(patch_bytes) as u64
+            })
             .sum()
     }
 
@@ -4833,6 +4924,235 @@ impl Engine {
         );
     }
 
+    /// Where a secondary index records that its published postings are no
+    /// longer exact (an in-place update changed a low-cardinality column).
+    pub(crate) fn stale_marker_path(
+        &self,
+        table: &str,
+        index_id: u64,
+    ) -> Result<Option<std::path::PathBuf>> {
+        let qualified = self.qualified_table(table);
+        let Some(meta) = self.storage.catalog.get_table_by_name(&qualified)? else {
+            return Ok(None);
+        };
+        let db_id = self.database_id_of(&qualified);
+        Ok(Some(self.blocks_root().join(format!(
+            "db_{db_id}/tbl_{}/idx_{index_id}/stale_postings",
+            meta.id
+        ))))
+    }
+
+    /// Ensures one stale marker object exists. A marker is a tiny immutable
+    /// non-empty sidecar; existence is checked through the chunk store so an
+    /// object that is absent from a cold local cache is not rewritten.
+    fn ensure_stale_marker(&self, path: &std::path::Path) -> Result<()> {
+        if path.is_file() {
+            return Ok(());
+        }
+        match storage::chunk_store::chunk_store().read(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Error::Storage(format!(
+                    "stale marker {}: {e}",
+                    path.display()
+                )))
+            }
+        }
+        if let Some(parent) = path.parent() {
+            storage::format::create_dir_all_synced(parent)
+                .map_err(|e| Error::Storage(format!("stale marker dir: {e}")))?;
+        }
+        // Non-empty content: a persistence-backed store drops empty files
+        // (KeyEmpty), so an empty marker would vanish on a cold-cache restore.
+        storage::definition::format::write_synced(path, b"1")
+            .map_err(|e| Error::Storage(format!("stale marker {}: {e}", path.display())))?;
+        Ok(())
+    }
+
+    /// Marks every secondary index reading one of `columns` stale, durably:
+    /// a lookup on a marked index skips its chunks/tail and lets the caller
+    /// decode rows instead. Called before an in-place update commits and again
+    /// when its `WalCmd::Patch` frame is replayed.
+    ///
+    /// Marker I/O runs under the per-table patch I/O lock, outside the global
+    /// table registry mutex; the stale flag/epoch publish afterwards under
+    /// `tables` without nested I/O.
+    pub(crate) fn mark_secondary_indexes_stale_for_columns(
+        &self,
+        table: &str,
+        columns: &[String],
+    ) -> Result<()> {
+        if columns.is_empty() {
+            return Ok(());
+        }
+        let qualified = self.qualified_table(table);
+        let indexes = self.storage.catalog.indexes_of_table(&qualified)?;
+        if indexes.is_empty() {
+            return Ok(());
+        }
+        let tkey = self.table_key(&qualified);
+        let targets: Vec<u64> = indexes
+            .iter()
+            .filter(|im| {
+                is_secondary_kind(&im.index_type)
+                    && columns.iter().any(|column| column == &im.column)
+            })
+            .map(|im| im.id)
+            .collect();
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let marker_paths: Vec<(u64, Option<std::path::PathBuf>)> = targets
+            .iter()
+            .map(|id| Ok((*id, self.stale_marker_path(&qualified, *id)?)))
+            .collect::<Result<Vec<_>>>()?;
+        let io_lock = self.table_patch_io_lock(&qualified);
+        let _io = io_lock.lock().unwrap();
+        for (_, path) in &marker_paths {
+            if let Some(path) = path {
+                self.ensure_stale_marker(path)?;
+            }
+        }
+        let mut tables = self.tables.lock().unwrap();
+        let entry = tables.entry(tkey).or_default();
+        for (id, _) in marker_paths {
+            entry.secondary.stale.insert(id);
+        }
+        entry.secondary.patch_mark_epoch = entry.secondary.patch_mark_epoch.wrapping_add(1);
+        Ok(())
+    }
+
+    /// The table's stale-mark/commit epoch, captured by a rebuild before it
+    /// starts reading rows.
+    #[allow(dead_code)]
+    pub(crate) fn patch_mark_epoch(&self, table: &str) -> u64 {
+        let tkey = self.table_key(table);
+        let tables = self.tables.lock().unwrap();
+        tables
+            .get(&tkey)
+            .map(|entry| entry.secondary.patch_mark_epoch)
+            .unwrap_or(0)
+    }
+
+    /// Drops `index_id`'s stale mark after a full rebuild from the rows (and
+    /// removes its persisted marker), only if no stale mark or patch commit
+    /// changed the table's epoch since `expected_epoch` was sampled.
+    #[allow(dead_code)]
+    pub(crate) fn clear_secondary_index_stale_if_epoch(
+        &self,
+        table: &str,
+        index_id: u64,
+        expected_epoch: u64,
+    ) {
+        let build_read_ts = self.txn.current_ts().saturating_add(1);
+        self.clear_secondary_index_stale_if_snapshot(
+            table,
+            index_id,
+            expected_epoch,
+            build_read_ts,
+            0,
+        );
+    }
+
+    /// Drops the stale mark after a full build only when the build started
+    /// with no in-flight patch mark and no reader/transaction older than the
+    /// build's snapshot is still live: otherwise that snapshot could keep
+    /// reading rows the rebuilt postings no longer contain.
+    fn clear_secondary_index_stale_if_snapshot(
+        &self,
+        table: &str,
+        index_id: u64,
+        expected_epoch: u64,
+        build_read_ts: u64,
+        pending_at_build: usize,
+    ) {
+        if pending_at_build != 0 {
+            return;
+        }
+        if self
+            .oldest_active_read_ts()
+            .is_some_and(|ts| ts < build_read_ts)
+        {
+            return;
+        }
+        let alive = self.txn.oldest_alive_ts();
+        if alive != 0 && alive < build_read_ts {
+            return;
+        }
+        let qualified = self.qualified_table(table);
+        let tkey = self.table_key(&qualified);
+        let path = self.stale_marker_path(&qualified, index_id).ok().flatten();
+        // Serialise marker removal with mark/marker writers for this table,
+        // but perform the object-store delete outside the global tables lock.
+        let io_lock = self.table_patch_io_lock(&qualified);
+        let _io = io_lock.lock().unwrap();
+        {
+            let tables = self.tables.lock().unwrap();
+            let Some(entry) = tables.get(&tkey) else {
+                return;
+            };
+            if entry.secondary.pending_patch_marks != 0
+                || entry.secondary.patch_mark_epoch != expected_epoch
+            {
+                return;
+            }
+        }
+        if let Some(path) = &path {
+            match storage::chunk_store::chunk_store().remove(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    common::log_warn!(
+                        "stale marker {} could not be removed: {e}; keeping index stale",
+                        path.display()
+                    );
+                    return;
+                }
+            }
+        }
+        let mut tables = self.tables.lock().unwrap();
+        let Some(entry) = tables.get_mut(&tkey) else {
+            return;
+        };
+        if entry.secondary.pending_patch_marks != 0
+            || entry.secondary.patch_mark_epoch != expected_epoch
+        {
+            return;
+        }
+        entry.secondary.stale.remove(&index_id);
+    }
+
+    /// Whether `column`'s secondary index may hold a stale/missing posting; a
+    /// lookup on it returns `None` so the caller decodes rows with the patch
+    /// overlay instead.
+    pub(crate) fn secondary_column_stale(&self, table: &str, column: &str) -> bool {
+        let tkey = self.table_key(table);
+        // The hot path (a table that never patched an indexed column) answers
+        // from the in-memory registry without reading the catalog.
+        {
+            let tables = self.tables.lock().unwrap();
+            let Some(entry) = tables.get(&tkey) else {
+                return false;
+            };
+            if entry.secondary.stale.is_empty() {
+                return false;
+            }
+        }
+        let ids = match self.secondary_index_ids_on_column_checked(table, column) {
+            Ok(ids) => ids,
+            // Metadata resolution failed: do not treat the index as fresh.
+            Err(_) => return true,
+        };
+        if ids.is_empty() {
+            return false;
+        }
+        let tables = self.tables.lock().unwrap();
+        tables
+            .get(&tkey)
+            .is_some_and(|entry| ids.iter().any(|id| entry.secondary.stale.contains(id)))
+    }
+
     pub(crate) fn index_lookup(
         &self,
         table: &str,
@@ -4844,6 +5164,20 @@ impl Engine {
         // named by `column` may answer. A functional index is registered under
         // its expression, which is exactly the name its predicate arrives with.
         self.index_lookup_one(table, column, value)
+    }
+
+    /// Secondary index ids on `column`, preserving catalog resolution errors so
+    /// a query falls back to scanning instead of treating the index as fresh.
+    fn secondary_index_ids_on_column_checked(&self, table: &str, column: &str) -> Result<Vec<u64>> {
+        Ok(self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))?
+            .into_iter()
+            .filter(|im| is_secondary_kind(&im.index_type) && im.column == column)
+            .map(|im| im.id)
+            .filter(|id| *id > 0)
+            .collect())
     }
 
     /// One secondary index column's readers, or `None` when the column carries
@@ -4859,12 +5193,13 @@ impl Engine {
         // `TableIndexMeta::GetIndexBase` hands a plain predicate. `None` when
         // the column carries no secondary index at all.
         let index_id = self
-            .secondary_index_ids_on_column(table, column)
+            .secondary_index_ids_on_column_checked(table, column)
+            .ok()?
             .into_iter()
             .next()?;
         let tables = self.tables.lock().unwrap();
         let reg = tables.get(tkey).map(|e| &e.secondary)?;
-        if reg.incomplete.contains(&index_id) {
+        if reg.incomplete.contains(&index_id) || reg.stale.contains(&index_id) {
             return None;
         }
         let known = reg.indexes.contains_key(&index_id)
@@ -4900,6 +5235,9 @@ impl Engine {
 
     /// One column's (or one functional expression's) rows whose key is `value`.
     fn index_lookup_one(&self, table: &str, column: &str, value: &Literal) -> Option<Vec<u64>> {
+        if self.secondary_column_stale(table, column) {
+            return None;
+        }
         if self.float_secondary_index(table, column) {
             // A float equality is the interval `[v, v]`, which
             // `float_key_range` widens to the keys earlier builds rounded.
@@ -5206,6 +5544,9 @@ impl Engine {
         column: &str,
         ranges: &[(Value, Value)],
     ) -> Option<Vec<u64>> {
+        if self.secondary_column_stale(table, column) {
+            return None;
+        }
         let tkey = self.table_key(table);
         let schema = self.table_schema(table).unwrap_or_default();
         let col = schema.iter().position(|c| c == column);
@@ -5384,6 +5725,9 @@ impl Engine {
         ranges: &[(Value, Value)],
     ) -> Option<Vec<u64>> {
         use storage::secondary_lowcard::LowCardKey;
+        if self.secondary_column_stale(table, column) {
+            return None;
+        }
         let mut terms: Vec<(Vec<u8>, Vec<u8>)> = ranges
             .iter()
             .filter_map(|(lo, hi)| match (lo, hi) {
@@ -5419,12 +5763,13 @@ impl Engine {
             // The registries are keyed by index id: a column resolves to its
             // first secondary record (what a plain `json_*` predicate uses).
             let index_id = self
-                .secondary_index_ids_on_column(table, column)
+                .secondary_index_ids_on_column_checked(table, column)
+                .ok()?
                 .into_iter()
                 .next()?;
             let tables = self.tables.lock().unwrap();
             let reg = tables.get(tkey).map(|e| &e.secondary)?;
-            if reg.incomplete.contains(&index_id) {
+            if reg.incomplete.contains(&index_id) || reg.stale.contains(&index_id) {
                 return None;
             }
             (
@@ -5506,7 +5851,9 @@ impl Engine {
                     .into_iter()
                     .next()
                     .is_some_and(|id| {
-                        if entry.secondary.incomplete.contains(&id) {
+                        if entry.secondary.incomplete.contains(&id)
+                            || entry.secondary.stale.contains(&id)
+                        {
                             return false;
                         }
                         entry.secondary.indexes.contains_key(&id)

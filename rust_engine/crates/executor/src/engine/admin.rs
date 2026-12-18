@@ -1142,6 +1142,10 @@ impl Engine {
                 .await;
         }
         durability?;
+        // The merged segment now holds every moved row's patched values; cells
+        // keyed by the retired source row ids are no longer needed (unless an
+        // older reader still pins them, which the prune checks).
+        self.prune_retired_patch_cells();
         Ok(())
     }
 
@@ -1488,8 +1492,11 @@ impl Engine {
         // the mirror could not encode keeps its rows buffered, so a checkpoint
         // that skipped one does not move this floor.
         if mirror.as_ref().copied().unwrap_or(false) {
+            let mirrored = self
+                .min_table_patch_floor()
+                .map_or(bound_ts, |floor| bound_ts.min(floor));
             self.mirrored_ts
-                .store(bound_ts, std::sync::atomic::Ordering::Relaxed);
+                .store(mirrored, std::sync::atomic::Ordering::Relaxed);
         }
         // `EngineOptions::object_dir`: publish this checkpoint's data files as
         // the reference does (`pm|object|` + packed objects).

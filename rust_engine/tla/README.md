@@ -63,6 +63,7 @@ pass.
 | [`WalRecovery`](WalRecovery/README.md) | S3 | `storage/src/wal/*`, `txn/src/lib.rs`, `executor/src/engine/statements.rs` | `WalRecovery.cfg`, `WalRecoveryNonPackable.cfg`, `WalRecoveryMode0.cfg`, `WalRecoveryMode2.cfg`, `WalRecoveryImport.cfg`, `WalRecoveryAfterReopen.cfg` |
 | [`MvccConflict`](MvccConflict/README.md) | S4 | `txn/src/conflict.rs`, `txn/src/lib.rs`, `executor/src/engine/dml.rs` | `MvccConflict.cfg` |
 | [`RowAllocator`](RowAllocator/README.md) | S5 | `executor/src/engine/state.rs`, `statements.rs`, `admin.rs` | `RowAllocator.cfg`, `RowAllocatorCompact.cfg` |
+| [`ColumnPatch`](ColumnPatch/README.md) | S7 | `executor/src/blocks/patch.rs`, `blocks/engine.rs`, `engine/dml.rs`, `txn/src/lib.rs` | `ColumnPatch.cfg` |
 | [`MemIndexLifecycle`](MemIndexLifecycle/README.md) | S6 | `executor/src/engine/index_build.rs`, `reclaim.rs`, `bg_task.rs`, `import.rs` | `MemIndexLifecycle.cfg` |
 
 Latest local complete-enumeration results (all on TLC
@@ -84,6 +85,9 @@ Latest local complete-enumeration results (all on TLC
 | `MemIndexLifecycle.cfg` | 9,299,408 | exit 0, complete |
 
 Every config finished with `0 states left on queue`.
+
+`ColumnPatch.cfg` (S7) finished locally with `0 states left on queue`
+(8818 distinct states, depth 19) and is also run by the CI `tla` job.
 
 ## Witness and regression configs
 
