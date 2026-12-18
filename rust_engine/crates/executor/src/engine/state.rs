@@ -10180,31 +10180,35 @@ pub(crate) enum TermPostings {
 impl planner::index_scan::FulltextIndex for RowFulltextProvider<'_> {
     fn postings(&self, column: usize, index: Option<&str>, term: &str) -> Vec<u32> {
         let needle = term.to_lowercase();
-        // The term index answers from the postings; a sparse-gram index
-        // (seeded by `RegexIndexRewrite`, or named with `col@index`) is a
-        // literal-run test over the text.
+        // A sparse-gram index stores grams, not the literal run a regex
+        // rewrite asks for. Its dictionary lookup for that run is empty, so
+        // answer the literal-run test from the row text instead.
+        let substring = self.is_substring(column, index);
         let terms = self.query_terms(column, index, &needle);
-        let postings = self.analyzed_postings(column, index, &needle);
+        let postings = if substring {
+            None
+        } else {
+            Some(self.analyzed_postings(column, index, &needle))
+        };
         let mut out = Vec::new();
         for (i, row) in self.rows.iter().enumerate() {
-            let hit = match (&postings, self.row_ids) {
-                (TermPostings::Hits(postings), Some(ids)) => {
-                    ids.get(i).is_some_and(|id| postings.contains(id))
+            let hit = if let Some(postings) = postings.as_ref() {
+                match (postings, self.row_ids) {
+                    (TermPostings::Hits(postings), Some(ids)) => {
+                        ids.get(i).is_some_and(|id| postings.contains(id))
+                    }
+                    // The index is the right one but a writer holds it: the row's
+                    // own text decides. `true` here (the previous fallback) made the
+                    // filter admit any row it was handed, which is how
+                    // `filter_text` came to match a whole table while an `INSERT`
+                    // was running.
+                    (TermPostings::Busy, _) => self.local_hit(column, index, row, &terms, &needle),
+                    // No usable index for this filter: keep the row and let the
+                    // residual predicate decide rather than dropping it.
+                    _ => true,
                 }
-                // The index is the right one but a writer holds it: the row's
-                // own text decides. `true` here (the previous fallback) made the
-                // filter admit any row it was handed, which is how
-                // `filter_text` came to match a whole table while an `INSERT`
-                // was running.
-                (TermPostings::Busy, _) => self.local_hit(column, index, row, &terms, &needle),
-                // A sparse-gram index matches a literal run, which the text can
-                // be tested for directly.
-                (TermPostings::Unusable, _) if self.is_substring(column, index) => {
-                    self.local_hit(column, index, row, &terms, &needle)
-                }
-                // No usable index for this filter: keep the row and let the
-                // residual predicate decide rather than dropping it.
-                _ => true,
+            } else {
+                self.local_hit(column, index, row, &terms, &needle)
             };
             if hit {
                 out.push(i as u32);

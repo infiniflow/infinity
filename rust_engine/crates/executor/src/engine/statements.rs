@@ -7725,6 +7725,20 @@ impl Engine {
                     .await?
             }
         };
+        // A sparse-gram index stores grams, so a literal run shorter than its
+        // minimum has no postings to read. Leave that filter to the exact scan,
+        // where `RowFulltextProvider` tests the literal against the row.
+        if tokenizer_is_sparsegram(&tokenizer)
+            && evaluator
+                .query_tree
+                .terms()
+                .iter()
+                .any(|term| crate::engine::state::tokenize_text(term, &tokenizer).is_empty())
+        {
+            return Err(Error::Invalid(
+                "a sparse-gram fulltext filter shorter than its grams needs the exact scan".into(),
+            ));
+        }
         // A writer holding the column invalidates this whole answer, and the
         // `FulltextIndex` trait cannot report it: `postings` returns positions
         // only. `RowFulltextProvider` falls back to `local_hit` on a busy index,

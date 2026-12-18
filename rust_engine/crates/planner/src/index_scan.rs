@@ -2296,16 +2296,24 @@ fn parse_fulltext_query(
         Some(ft) => ft.index.clone(),
         None => wanted_index.map(str::to_owned),
     };
-    let terms: Vec<String> = match analyzed.map(|ft| ft.terms.as_slice()) {
-        Some(terms) => terms.to_vec(),
-        None => text
-            .split_whitespace()
+    let literal_terms = || -> Vec<String> {
+        text.split_whitespace()
             .map(|t| {
                 t.trim_matches(|c| c == '"' || c == '\'' || c == '(' || c == ')')
                     .to_ascii_lowercase()
             })
             .filter(|t| !t.is_empty() && t != "or" && t != "and" && t != "not")
-            .collect(),
+            .collect()
+    };
+    let terms: Vec<String> = match analyzed.map(|ft| ft.terms.as_slice()) {
+        Some(terms) if !terms.is_empty() => terms.to_vec(),
+        // A named sparse-gram index emits no gram for a run shorter than its
+        // minimum: keep that index, but let the provider test the literal run
+        // against the row instead of turning the empty analysis into a
+        // predicate that matches nothing.
+        Some(_) if effective_index.is_some() => literal_terms(),
+        Some(_) => Vec::new(),
+        None => literal_terms(),
     };
     let queries: Vec<FulltextQuery> = terms.into_iter().map(FulltextQuery::Term).collect();
     let query = if queries.is_empty() {
