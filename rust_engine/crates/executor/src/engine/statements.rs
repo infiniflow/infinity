@@ -7668,17 +7668,12 @@ impl Engine {
         };
         // Query terms must be analyzed with the index tokenizer. `named` keeps
         // a named index's record so the mask reads the same index as the scan;
-        // text analyzed to no terms falls back to the column's index.
+        // empty analysis stays bound to that index instead of falling back to
+        // the column's default index.
         let named = crate::engine::state::fulltext_options(filter)
             .map(|options| self.fulltext_filter_record(table, &column, options))
             .transpose()?
-            .flatten()
-            .filter(|(_, tokenizer)| match filter {
-                Expr::FullText(_, text, _) => {
-                    !crate::engine::state::tokenize_text(text, tokenizer).is_empty()
-                }
-                _ => false,
-            });
+            .flatten();
         let mut catalog = self.index_catalog(table, &columns);
         catalog.fulltext_terms = self.fulltext_query_terms(table, &columns, filter)?;
         if let (Some((_, tokenizer)), Expr::FullText(_, text, _)) = (&named, filter) {
