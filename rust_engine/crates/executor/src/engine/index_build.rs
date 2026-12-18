@@ -177,6 +177,31 @@ pub(crate) fn recovery_budget() -> Option<RecoveryBudget> {
     RECOVER_BUDGET.try_with(|budget| budget.clone()).ok()
 }
 
+/// Whether an integer bound can be answered by the ordered key exactly the way
+/// the row predicate compares it. The predicate converts both sides to `f64`,
+/// so integer keys at or above `2^53` can round onto the same `f64` as a
+/// neighbouring key and must be left to predicate evaluation; narrow integer
+/// columns also cannot hold values outside their own key width without
+/// wrapping the cast `integer_secondary_key` performs.
+fn integer_key_matches_predicate(declared: &str, value: i64) -> bool {
+    if value.unsigned_abs() >= (1u64 << 53) {
+        return false;
+    }
+    match secondary_key_kind(declared) {
+        KeyKind::I8 => i8::try_from(value).is_ok(),
+        KeyKind::I16 => i16::try_from(value).is_ok(),
+        KeyKind::I32 => i32::try_from(value).is_ok(),
+        _ => true,
+    }
+}
+
+/// A hashed text column stores the literal's own text as its key. Only text
+/// (and bool, which the predicate renders as text) bounds compare that way;
+/// numeric literals are coerced against the cell by the predicate.
+fn text_index_bound_matches_predicate(value: &Value) -> bool {
+    matches!(value, Value::Str(_) | Value::Bool(_))
+}
+
 impl Engine {
     /// Invalidates the vector caches before reading their mirrors again.
     pub(crate) fn invalidate_index_caches(&self, table: Option<&str>) {
@@ -4904,11 +4929,21 @@ impl Engine {
             })
             .unwrap_or_default()
         });
-        // A lookup whose literal cannot be represented in the column's ordered
-        // key domain must fall back to predicate evaluation instead of
-        // reporting an empty, complete result: the predicate may still coerce
-        // the literal (e.g. an INT column against '1.0').
-        if key_domain(&column_type) == KeyDomain::Integer && want.trim().parse::<i64>().is_err() {
+        // A lookup whose key comparison is not guaranteed to agree with the
+        // predicate must fall back to predicate evaluation instead of reporting
+        // a complete (often empty) index answer. The predicate compares numbers
+        // as `f64` (so integers at/above 2^53 can round together, and a numeric
+        // literal against a VARCHAR cell is parsed from text), while the index
+        // probes the exact ordered/hashed key.
+        let domain = key_domain(&column_type);
+        if domain == KeyDomain::Integer {
+            let Ok(integer) = want.trim().parse::<i64>() else {
+                return None;
+            };
+            if !integer_key_matches_predicate(&column_type, integer) {
+                return None;
+            }
+        } else if domain == KeyDomain::Hashed && !matches!(value, Literal::Str(_)) {
             return None;
         }
         // The tail holds the column's ordered key encoding, so the probe is the
@@ -5209,6 +5244,30 @@ impl Engine {
         // (`index_filter_evaluators_impl.cpp:770-772`), and a `<>` range is left
         // to the residual filter.
         let hashed = kind == KeyKind::U64 && key_domain(&column_type) == KeyDomain::Hashed;
+        if hashed
+            && ranges.iter().any(|(lo, hi)| {
+                !text_index_bound_matches_predicate(lo) || !text_index_bound_matches_predicate(hi)
+            })
+        {
+            return None;
+        }
+        if !hashed && key_domain(&column_type) == KeyDomain::Integer {
+            // `Value::Int(i64::MIN/MAX)` are the open ends of integer ranges;
+            // every other bound must be exactly comparable under the
+            // predicate's `f64` coercion (and fit the column's key width).
+            let lower_open = Value::Int(i64::MIN);
+            let upper_open = Value::Int(i64::MAX);
+            let exact_integer_bound = |bound: &Value, open: &Value| match bound {
+                _ if bound == open => true,
+                Value::Int(v) => integer_key_matches_predicate(&column_type, *v),
+                _ => false,
+            };
+            if ranges.iter().any(|(lo, hi)| {
+                !exact_integer_bound(lo, &lower_open) || !exact_integer_bound(hi, &upper_open)
+            }) {
+                return None;
+            }
+        }
         // Bounds: `Value::Int(i64::MIN/MAX)` for an open end of an integer
         // range and `Value::Float(±inf)` for a float one, `Value::Float` for a
         // float column and the literal's text for a date/time one. `bound_key` puts each in the chunk's own domain, and
