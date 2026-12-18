@@ -315,6 +315,53 @@ fn with_fulltext_index_option(options: &str, index: &str) -> String {
     out
 }
 
+fn with_fulltext_boost_option(options: &str, boost: f32) -> String {
+    let kept: Vec<&str> = options
+        .split(';')
+        .filter(|part| !part.trim().is_empty())
+        .filter(|part| {
+            !part
+                .split_once('=')
+                .map(|(key, _)| key.trim().eq_ignore_ascii_case("boost"))
+                .unwrap_or(false)
+        })
+        .collect();
+    let mut out = kept.join(";");
+    if boost != 1.0 {
+        if !out.is_empty() {
+            out.push(';');
+        }
+        out.push_str("boost=");
+        out.push_str(&boost.to_string());
+    }
+    out
+}
+
+fn fulltext_has_positive_threshold(options: &str) -> bool {
+    options.split(';').any(|part| {
+        let Some((key, value)) = part.split_once('=') else {
+            return false;
+        };
+        key.trim().eq_ignore_ascii_case("threshold")
+            && value
+                .trim()
+                .parse::<f32>()
+                .is_ok_and(|threshold| threshold > 0.0)
+    })
+}
+
+/// Marks leaves produced by one multi-field `filter_fulltext` expansion so
+/// thresholding happens once over the summed field scores.
+fn with_fulltext_threshold_group_option(options: &str, group: u64) -> String {
+    let mut out = options.trim().to_string();
+    if !out.is_empty() {
+        out.push(';');
+    }
+    out.push_str("__threshold_group=");
+    out.push_str(&group.to_string());
+    out
+}
+
 fn fulltext_default_field(options: &str) -> Option<String> {
     options.split(';').find_map(|part| {
         let (key, value) = part.split_once('=')?;
@@ -326,20 +373,19 @@ fn fulltext_default_field(options: &str) -> Option<String> {
     })
 }
 
-/// Splits a `filter_fulltext` field list (`a, b@index^2`) into `(column, index)`
-/// entries; boosts only affect scoring and are dropped.
-fn fulltext_field_specs(fields: &str, options: &str) -> Vec<(String, Option<String>)> {
+/// Splits a `filter_fulltext` field list (`a, b@index^2`) into
+/// `(column, index, boost)` entries.
+fn fulltext_field_specs(fields: &str, options: &str) -> Vec<(String, Option<String>, f32)> {
     let mut specs = Vec::new();
     for raw in fields.split(',') {
         let raw = raw.trim();
         if raw.is_empty() {
             continue;
         }
-        let name = raw
-            .split_once('^')
-            .map(|(name, _)| name)
-            .unwrap_or(raw)
-            .trim();
+        let (name, boost) = match raw.split_once('^') {
+            Some((name, boost)) => (name.trim(), boost.trim().parse::<f32>().unwrap_or(1.0)),
+            None => (raw, 1.0),
+        };
         let (column, index) = match name.split_once('@') {
             Some((column, index)) => {
                 let index = index.trim();
@@ -353,14 +399,14 @@ fn fulltext_field_specs(fields: &str, options: &str) -> Vec<(String, Option<Stri
         if column.is_empty() {
             continue;
         }
-        let spec = (column.to_string(), index);
+        let spec = (column.to_string(), index, boost);
         if !specs.contains(&spec) {
             specs.push(spec);
         }
     }
     if specs.is_empty() {
         if let Some(column) = fulltext_default_field(options) {
-            specs.push((column, None));
+            specs.push((column, None, 1.0));
         }
     }
     specs
@@ -440,14 +486,27 @@ fn compile_expr_in(e: &ExprAst, scope: &ColumnScope<'_>) -> Result<Expr> {
                     };
                     if let ExprAst::Literal(Literal::Str(query)) = q {
                         let specs = fulltext_field_specs(fields, &opts);
+                        let threshold_group =
+                            (specs.len() > 1 && fulltext_has_positive_threshold(&opts)).then(|| {
+                                static NEXT_GROUP: std::sync::atomic::AtomicU64 =
+                                    std::sync::atomic::AtomicU64::new(1);
+                                NEXT_GROUP.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                            });
                         let mut leaves = Vec::new();
-                        for (name, index) in specs {
+                        for (name, index, boost) in specs {
                             let Some(i) = scope.position(&name) else {
                                 return Err(Error::Invalid(format!("{name} doesn't exist.")));
                             };
                             let leaf_opts = match index {
                                 Some(index) => with_fulltext_index_option(&opts, &index),
                                 None => opts.clone(),
+                            };
+                            let leaf_opts = with_fulltext_boost_option(&leaf_opts, boost);
+                            let leaf_opts = match threshold_group {
+                                Some(group) => {
+                                    with_fulltext_threshold_group_option(&leaf_opts, group)
+                                }
+                                None => leaf_opts,
                             };
                             leaves.push(Expr::FullText(i, query.clone(), leaf_opts));
                         }

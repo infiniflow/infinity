@@ -5879,6 +5879,177 @@ mod tests {
         .is_empty());
     }
 
+    /// Field boosts in `filter_fulltext` multiply the index score before the
+    /// threshold is applied.
+    #[tokio::test]
+    async fn fulltext_threshold_applies_field_boost_before_score_filter() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fboost (id INT, title VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO fboost VALUES (1,'rare alpha'), (2,'beta gamma'), \
+             (3,'delta epsilon'), (4,'zeta eta');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX fboost_idx ON fboost (title) USING FULLTEXT;")
+            .await
+            .unwrap();
+        // Four equal-length documents with 'rare' in one: BM25 is ~1.204.
+        // With title^2 the weighted score is ~2.408, so thresholds between
+        // 1.204 and 2.408 must distinguish the boosted query from the plain one.
+        assert_eq!(
+            ids_of(
+                &e,
+                "fboost",
+                "filter_fulltext('title^2','rare','threshold=2')"
+            )
+            .await,
+            vec![1]
+        );
+        assert_eq!(
+            ids_of(
+                &e,
+                "fboost",
+                "filter_fulltext('title^2','rare','threshold=2.4')"
+            )
+            .await,
+            vec![1]
+        );
+        assert!(ids_of(
+            &e,
+            "fboost",
+            "filter_fulltext('title^2','rare','threshold=2.5')"
+        )
+        .await
+        .is_empty());
+        assert!(ids_of(
+            &e,
+            "fboost",
+            "filter_fulltext('title','rare','threshold=2')"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// A multi-field `filter_fulltext` applies `threshold=` once to the sum of
+    /// the field scores, not separately to each field.
+    #[tokio::test]
+    async fn fulltext_threshold_combines_field_scores_before_filtering() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fcomb (id INT, title VARCHAR, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO fcomb VALUES \
+             (1,'rare alpha','rare beta'), \
+             (2,'gamma delta','epsilon zeta'), \
+             (3,'eta theta','iota kappa'), \
+             (4,'lambda mu','nu xi');",
+        )
+        .await
+        .unwrap();
+        e.execute("CREATE INDEX fcomb_title ON fcomb (title) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fcomb_body ON fcomb (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        // Each field scores 'rare' at ~1.204; the combined score is ~2.408.
+        // Thresholding each field separately would reject both masks.
+        assert_eq!(
+            ids_of(
+                &e,
+                "fcomb",
+                "id > 0 AND filter_fulltext('title,body','rare','threshold=2')"
+            )
+            .await,
+            vec![1]
+        );
+        assert!(ids_of(
+            &e,
+            "fcomb",
+            "id > 0 AND filter_fulltext('title,body','rare','threshold=2.5')"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// An explicitly named index keeps empty analysis bound to that index
+    /// instead of falling back to the column's default index.
+    #[tokio::test]
+    async fn fulltext_named_empty_analysis_stays_on_named_index() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ffg (id INT, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ffg VALUES (1,'ab'), (2,'ab cd'), (3,'cd');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX ffg_std ON ffg (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE INDEX ffg_grams ON ffg (body) USING FULLTEXT WITH (analyzer='sparsegram-3-3');",
+        )
+        .await
+        .unwrap();
+        assert!(ids_of(
+            &e,
+            "ffg",
+            "filter_fulltext('body@ffg_grams','ab','threshold=0.0001') AND id > 0"
+        )
+        .await
+        .is_empty());
+    }
+
+    /// A named index whose analyzer emits no terms must not fall back to the
+    /// column's unnamed analysis: doing so can query the wrong index key and
+    /// admit unrelated rows.
+    #[tokio::test]
+    async fn filter_fulltext_named_empty_analysis_does_not_admit_unrelated_rows() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE fgz (id INT, title VARCHAR, body VARCHAR);")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO fgz VALUES (1,'xx','xx'), (2,'ab','ab');")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fgz_title ON fgz (title) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX fgz_body ON fgz (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE INDEX z_ng ON fgz (body) USING FULLTEXT WITH (analyzer='ngram-3');",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            ids_of(
+                &e,
+                "fgz",
+                "id > 0 AND filter_fulltext('title,body@z_ng','ab')"
+            )
+            .await,
+            vec![2]
+        );
+    }
+
     /// A `filter_fulltext` naming an unknown column is a planning error.
     #[tokio::test]
     async fn filter_fulltext_unknown_field_is_an_error() {

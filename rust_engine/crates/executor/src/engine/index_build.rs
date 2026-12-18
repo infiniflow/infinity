@@ -5596,11 +5596,12 @@ impl Engine {
                         // them unfilled, and the text was analyzed with the
                         // default analyzer.
                         self.try_hydrate_analyzers(table)?;
-                        let named = named_record
-                            .map(|(_, tokenizer)| tokenizer)
-                            .filter(|tokenizer| !tokenize_text(text, tokenizer).is_empty());
-                        let (tokenizer, index) = match named {
-                            Some(tokenizer) => (
+                        // An explicitly named index answers even when its
+                        // analyzer emits no terms: keep the request bound to
+                        // that index with an empty term list rather than
+                        // substituting unnamed (default) analysis.
+                        let (tokenizer, index) = match named_record {
+                            Some((_, tokenizer)) => (
                                 tokenizer,
                                 planner::fulltext_index_option(options).map(str::to_owned),
                             ),

@@ -227,18 +227,28 @@ impl TableScan {
                 }
                 // Only threshold scoring needs a pre-held guard: `score` is
                 // synchronous, while other filters keep their `try_read` path.
-                let mut fulltext_guards = std::collections::BTreeMap::new();
-                if candidate.evaluator.fulltext_needs_score() {
-                    for (key, (shared, _)) in &fulltext_indexes {
-                        fulltext_guards.insert(key.clone(), shared.read().await);
-                    }
-                }
+                // Logical keys can name the same cached index (the default
+                // selection and a named one), so lock each physical index once
+                // and in a fixed order; acquiring the same RwLock twice with a
+                // writer queued between the reads deadlocks.
+                let locked_fulltext = if candidate.evaluator.fulltext_needs_score()
+                    && !fulltext_indexes.is_empty()
+                {
+                    Some(
+                        crate::engine::text_query::LockedTextIndexes::read(
+                            fulltext_indexes.values().map(|(shared, _)| shared),
+                        )
+                        .await,
+                    )
+                } else {
+                    None
+                };
                 let fulltext_views: Option<
                     std::collections::BTreeMap<(usize, Option<String>), &crate::engine::TextIndex>,
-                > = (!fulltext_guards.is_empty()).then(|| {
-                    fulltext_guards
+                > = locked_fulltext.as_ref().map(|locked| {
+                    fulltext_indexes
                         .iter()
-                        .map(|(key, guard)| (key.clone(), &**guard))
+                        .map(|(key, (shared, _))| (key.clone(), locked.get(shared)))
                         .collect()
                 });
                 rows = crate::apply_index_filter(
