@@ -233,15 +233,27 @@ impl<'a> BlockCursor<'a> {
     /// rewrite generation moved (a patch fold or any other rewrite replaced
     /// the files under the cached mapping).
     fn ensure_block(&mut self, id: BlockId) -> Option<Arc<MappedBlock>> {
-        let generation = self.engine.block_generation(id);
-        if let Some((cached, seen, block)) = &self.block {
-            if *cached == id && *seen == generation {
-                return Some(Arc::clone(block));
+        for _ in 0..8 {
+            let generation = self.engine.block_generation(id);
+            if let Some((cached, seen, block)) = &self.block {
+                if *cached == id && *seen == generation {
+                    return Some(Arc::clone(block));
+                }
             }
+            let block = self.engine.block_map(&self.table, &self.root, id).ok()?;
+            let after = self.engine.block_generation(id);
+            if after != generation {
+                // A rewrite landed while mapping: do not cache an old mapping
+                // under the new generation; retry against the fresh generation.
+                continue;
+            }
+            self.block = Some((id, after, Arc::clone(&block)));
+            return Some(block);
         }
+        // Continuous rewrites: return an uncached mapping rather than risking
+        // a stale mapping cached under a generation it did not observe.
         let block = self.engine.block_map(&self.table, &self.root, id).ok()?;
-        let generation = self.engine.block_generation(id);
-        self.block = Some((id, generation, Arc::clone(&block)));
+        self.block = None;
         Some(block)
     }
 

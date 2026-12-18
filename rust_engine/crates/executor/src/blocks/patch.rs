@@ -34,6 +34,13 @@ use ::common::{Error, Result};
 
 use super::Engine;
 
+/// Per-block sidecar holding `(row_id, patch_revision)` records for rows
+/// whose patch cells were folded into this block. Kept beside the block files
+/// (and preserved across unrelated block rewrites) so PostgreSQL `xmin` stays
+/// valid after checkpoint folding and recovery without rewriting a whole-table
+/// sidecar on every patch commit.
+pub(crate) const ROW_REVISIONS_FILE: &str = "row_revisions";
+
 /// RAII token for an in-flight patch's stale mark (see
 /// `Engine::begin_pending_stale_mark`).
 pub(crate) struct PendingStaleMark<'a> {
@@ -403,7 +410,10 @@ impl Engine {
         self.inner.patch_replay_floors.lock().unwrap().remove(&key);
     }
 
-    fn row_revisions_path(&self, table: &str) -> Result<Option<PathBuf>> {
+    /// Legacy table-level `row_revisions` sidecar written by older builds. It
+    /// is read-only for upgrade compatibility; new checkpoints write only
+    /// per-block revision files beside the blocks they rewrite.
+    fn legacy_row_revisions_path(&self, table: &str) -> Result<Option<PathBuf>> {
         let qualified = self.qualified_table(table);
         let Some(meta) = self.storage.catalog.get_table_by_name(&qualified)? else {
             return Ok(None);
@@ -412,49 +422,46 @@ impl Engine {
         Ok(Some(
             self.blocks_root()
                 .join(format!("db_{db_id}/tbl_{}", meta.id))
-                .join("row_revisions"),
+                .join(ROW_REVISIONS_FILE),
         ))
     }
 
-    /// Loads the per-row patch revisions persisted for `table` at open. A
-    /// missing object means no row of the table was ever patched; read/parse
-    /// failures are errors rather than silently losing locator validity.
-    pub(crate) fn load_table_row_revisions(&self, table: &str) -> Result<()> {
-        let key = self.table_key(table);
-        let Some(path) = self.row_revisions_path(table)? else {
-            self.inner.patch_row_revisions.lock().unwrap().remove(&key);
-            return Ok(());
-        };
-        match storage::chunk_store::chunk_store().read(&path) {
+    /// Parse the 16-byte `(row_id, revision)` records from a revision sidecar.
+    fn parse_row_revisions(bytes: &[u8], path: &std::path::Path) -> Result<Vec<(u64, u64)>> {
+        if bytes.len() % 16 != 0 {
+            return Err(Error::Storage(format!(
+                "row revisions {}: invalid length {}",
+                path.display(),
+                bytes.len()
+            )));
+        }
+        let mut rows = Vec::with_capacity(bytes.len() / 16);
+        let (pairs, _) = bytes.as_chunks::<16>();
+        for pair in pairs {
+            let row = u64::from_le_bytes(pair[..8].try_into().unwrap());
+            let ts = u64::from_le_bytes(pair[8..].try_into().unwrap());
+            rows.push((row, ts));
+        }
+        Ok(rows)
+    }
+
+    /// Loads a block's revision file into `out`, taking the max per row.
+    pub(crate) fn load_block_row_revisions(
+        &self,
+        path: &std::path::Path,
+        out: &mut HashMap<u64, u64>,
+    ) -> Result<()> {
+        match storage::chunk_store::chunk_store().read(path) {
             Ok(bytes) => {
-                if bytes.len() % 16 != 0 {
-                    return Err(Error::Storage(format!(
-                        "row revisions {}: invalid length {}",
-                        path.display(),
-                        bytes.len()
-                    )));
-                }
-                let mut map: HashMap<u64, u64> = HashMap::new();
-                let (pairs, _) = bytes.as_chunks::<16>();
-                for pair in pairs {
-                    let row = u64::from_le_bytes(pair[..8].try_into().unwrap());
-                    let ts = u64::from_le_bytes(pair[8..].try_into().unwrap());
-                    let slot = map.entry(row).or_insert(0);
+                for (row, ts) in Self::parse_row_revisions(&bytes, path)? {
+                    let slot = out.entry(row).or_insert(0);
                     if ts > *slot {
                         *slot = ts;
                     }
                 }
-                self.inner
-                    .patch_row_revisions
-                    .lock()
-                    .unwrap()
-                    .insert(key, map);
                 Ok(())
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.inner.patch_row_revisions.lock().unwrap().remove(&key);
-                Ok(())
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(Error::Storage(format!(
                 "row revisions {}: {e}",
                 path.display()
@@ -462,66 +469,111 @@ impl Engine {
         }
     }
 
-    /// Merges `folded` revisions into `table`'s in-memory map and persists the
-    /// table's complete revision map beside its blocks.
-    pub(crate) fn record_row_revisions(
-        &self,
-        table: &str,
-        folded: &HashMap<u64, u64>,
-    ) -> Result<()> {
-        let key = self.table_key(table);
-        let snapshot = {
-            let mut all = self.inner.patch_row_revisions.lock().unwrap();
-            let map = all.entry(key).or_default();
-            for (&row, &ts) in folded {
-                let slot = map.entry(row).or_insert(0);
-                if ts > *slot {
-                    *slot = ts;
-                }
-            }
-            map.clone()
+    /// Merges a legacy table-level revision sidecar into the table's current
+    /// map without writing it back.
+    pub(crate) fn merge_legacy_table_row_revisions(&self, table: &str) -> Result<()> {
+        let Some(path) = self.legacy_row_revisions_path(table)? else {
+            return Ok(());
         };
-        self.write_table_row_revisions(table, &snapshot)
+        match storage::chunk_store::chunk_store().read(&path) {
+            Ok(bytes) => {
+                let rows = Self::parse_row_revisions(&bytes, &path)?;
+                let key = self.table_key(table);
+                let mut all = self.inner.patch_row_revisions.lock().unwrap();
+                let map = all.entry(key).or_default();
+                for (row, ts) in rows {
+                    let slot = map.entry(row).or_insert(0);
+                    if ts > *slot {
+                        *slot = ts;
+                    }
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(Error::Storage(format!(
+                "row revisions {}: {e}",
+                path.display()
+            ))),
+        }
     }
 
-    /// Persists the complete per-row revision map of `table` to its sidecar
-    /// file (non-empty binary records so a persistence-backed store retains
-    /// it after a cold-cache restore).
-    pub(crate) fn write_table_row_revisions(
-        &self,
-        table: &str,
-        revisions: &HashMap<u64, u64>,
-    ) -> Result<()> {
-        let Some(path) = self.row_revisions_path(table)? else {
-            return Ok(());
+    /// Replaces one table's in-memory revision map during startup loading.
+    pub(crate) fn set_table_row_revisions(&self, table: &str, revisions: HashMap<u64, u64>) {
+        let key = self.table_key(table);
+        self.inner
+            .patch_row_revisions
+            .lock()
+            .unwrap()
+            .insert(key, revisions);
+    }
+
+    fn block_row_revisions_path(&self, id: super::BlockId) -> PathBuf {
+        self.blocks_root()
+            .join(storage::definition::format::block_dir(
+                id.db_id,
+                id.table_id,
+                id.segment_id,
+                id.block_id,
+            ))
+            .join(ROW_REVISIONS_FILE)
+    }
+
+    /// Persists the revisions of every row in `id`'s block before the folded
+    /// journal cells disappear. Only this block's entries are written, so the
+    /// per-patch cost never scales with the whole table.
+    pub(crate) fn write_block_row_revisions(&self, table: &str, id: super::BlockId) -> Result<()> {
+        let key = self.table_key(table);
+        let entries: Vec<(u64, u64)> = {
+            let all = self.inner.patch_row_revisions.lock().unwrap();
+            let Some(map) = all.get(&key) else {
+                return Ok(());
+            };
+            let cap = storage::format::DEFAULT_BLOCK_CAPACITY as u64;
+            let segment = u64::from(id.segment_id);
+            let mut rows: Vec<(u64, u64)> = map
+                .iter()
+                .filter(|(&row, _)| {
+                    (row >> 32) == segment && (((row & 0xffff_ffff) / cap) as u16) == id.block_id
+                })
+                .map(|(&row, &ts)| (row, ts))
+                .collect();
+            rows.sort_unstable_by_key(|(row, _)| *row);
+            rows
         };
-        if revisions.is_empty() {
-            match storage::chunk_store::chunk_store().remove(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => {
-                    return Err(Error::Storage(format!(
-                        "row revisions {}: {e}",
-                        path.display()
-                    )))
-                }
-            }
+        if entries.is_empty() {
             return Ok(());
         }
+        let path = self.block_row_revisions_path(id);
         if let Some(parent) = path.parent() {
             storage::format::create_dir_all_synced(parent)
                 .map_err(|e| Error::Storage(format!("row revisions dir: {e}")))?;
         }
-        let mut rows: Vec<(u64, u64)> = revisions.iter().map(|(&r, &t)| (r, t)).collect();
-        rows.sort_unstable_by_key(|(row, _)| *row);
-        let mut bytes = Vec::with_capacity(rows.len() * 16);
-        for (row, ts) in rows {
+        let mut bytes = Vec::with_capacity(entries.len() * 16);
+        for (row, ts) in entries {
             bytes.extend_from_slice(&row.to_le_bytes());
             bytes.extend_from_slice(&ts.to_le_bytes());
         }
         storage::definition::format::write_synced(&path, &bytes)
             .map_err(|e| Error::Storage(format!("row revisions {}: {e}", path.display())))?;
         Ok(())
+    }
+
+    /// Updates `folded` revisions in `table`'s in-memory map. This never
+    /// performs storage I/O: checkpoint folding persists the touched blocks
+    /// beside their block files.
+    pub(crate) fn record_row_revisions_memory(&self, table: &str, folded: &HashMap<u64, u64>) {
+        if folded.is_empty() {
+            return;
+        }
+        let key = self.table_key(table);
+        let mut all = self.inner.patch_row_revisions.lock().unwrap();
+        let map = all.entry(key).or_default();
+        for (&row, &ts) in folded {
+            let slot = map.entry(row).or_insert(0);
+            if ts > *slot {
+                *slot = ts;
+            }
+        }
     }
 
     /// The persisted/in-memory newest patch revision for one row.
@@ -536,20 +588,34 @@ impl Engine {
             .filter(|ts| *ts != 0)
     }
 
+    /// The per-table lock serialising patch marker/revision I/O without holding
+    /// the global table registry lock.
+    pub(crate) fn table_patch_io_lock(&self, table: &str) -> Arc<std::sync::Mutex<()>> {
+        let key = self.table_key(table);
+        let mut locks = self.inner.patch_io_locks.lock().unwrap();
+        Arc::clone(locks.entry(key).or_default())
+    }
+
     /// Moves the revision map to the table's new registry key after a rename.
     pub(crate) fn rename_table_row_revisions(&self, old: &str, new: &str) {
         let old_key = self.table_key(old);
         let new_key = self.table_key(new);
         let mut all = self.inner.patch_row_revisions.lock().unwrap();
         if let Some(map) = all.remove(&old_key) {
-            all.insert(new_key, map);
+            all.insert(new_key.clone(), map);
+        }
+        drop(all);
+        let mut locks = self.inner.patch_io_locks.lock().unwrap();
+        if let Some(lock) = locks.remove(&old_key) {
+            locks.insert(new_key, lock);
         }
     }
 
-    /// Forgets a dropped table's in-memory row revisions.
+    /// Forgets a dropped table's in-memory row revisions and I/O lock.
     pub(crate) fn forget_table_row_revisions(&self, table: &str) {
         let key = self.table_key(table);
         self.inner.patch_row_revisions.lock().unwrap().remove(&key);
+        self.inner.patch_io_locks.lock().unwrap().remove(&key);
     }
 
     pub(crate) fn has_table_patch_floor(&self, table: &str) -> bool {
@@ -717,10 +783,11 @@ impl Engine {
             entry.secondary.patch_mark_epoch = entry.secondary.patch_mark_epoch.wrapping_add(1);
         }
         drop(tables);
-        // Record the row revision durably as soon as the patch commits/replays
-        // so locator validity survives a later checkpoint fold and recovery.
+        // Update locator revisions in memory only: checkpoint folding writes
+        // per-block revision files beside the blocks it materialises, avoiding
+        // a whole-table sidecar rewrite on every patch commit.
         let revisions: HashMap<u64, u64> = cells.iter().map(|(row, _, _)| (*row, ts)).collect();
-        self.record_row_revisions(table, &revisions)?;
+        self.record_row_revisions_memory(table, &revisions);
         // Over the configured journal budget, ask the memory governor for a
         // reclaim pass: its unsealed dump rewrites the affected blocks (folding
         // the cells that the safe watermark allows) instead of waiting for the
@@ -769,6 +836,12 @@ impl Engine {
         let mut emptied = Vec::new();
         for (key, handle) in snapshot {
             let mut journal = handle.write().unwrap();
+            // Re-check under the journal write lock: a reader/transaction that
+            // registered after the unlocked pre-check must not lose retired
+            // cells it may still overlay on an older segment.
+            if self.oldest_active_read_ts().is_some() || self.txn.oldest_alive_ts() != 0 {
+                continue;
+            }
             let live: std::collections::HashSet<u32> = {
                 let tables = self.tables.lock().unwrap();
                 let Some(entry) = tables.get(&key) else {
@@ -779,6 +852,15 @@ impl Engine {
                 }
                 entry.segments.keys().copied().collect()
             };
+            // Retired rows can no longer be addressed by a live locator;
+            // drop their revision entries too so the in-memory map does not
+            // grow across repeated compactions.
+            {
+                let mut revisions = self.inner.patch_row_revisions.lock().unwrap();
+                if let Some(map) = revisions.get_mut(&key) {
+                    map.retain(|row, _| live.contains(&((*row >> 32) as u32)));
+                }
+            }
             if journal.is_empty() {
                 continue;
             }

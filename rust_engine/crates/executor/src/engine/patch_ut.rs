@@ -1693,3 +1693,157 @@ async fn a_rebuild_cannot_clear_a_mark_from_an_older_epoch() {
         .index_lookup("t", "flag", &Literal::Str("false".into()))
         .is_none());
 }
+
+#[tokio::test]
+async fn folded_patch_persists_revision_beside_the_block_and_not_the_table() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, a INT);").await.unwrap();
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,10),(2,20);")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    e.execute("UPDATE t SET a = 99 WHERE id = 1;")
+        .await
+        .unwrap();
+    assert_eq!(e.patch_cell_count("t"), 1);
+    e.flush().await.unwrap();
+    assert_eq!(e.patch_cell_count("t"), 0);
+
+    let meta = e.table_meta("t").unwrap();
+    let db_id = e.database_id_of("t");
+    let table_dir = e.blocks_root().join(format!("db_{db_id}/tbl_{}", meta.id));
+    assert!(
+        !table_dir.join("row_revisions").exists(),
+        "new build must not rewrite a table-level revisions sidecar per patch"
+    );
+    let block_revisions = e
+        .blocks_root()
+        .join(storage::definition::format::block_dir(db_id, meta.id, 0, 0))
+        .join("row_revisions");
+    assert!(
+        block_revisions.is_file(),
+        "checkpoint fold must persist revisions beside the block"
+    );
+    let before = std::fs::read(&block_revisions).unwrap();
+    assert!(!before.is_empty());
+    assert_eq!(before.len() % 16, 0);
+
+    // An unrelated block rewrite (schema change) must preserve the block's
+    // existing revision sidecar so old locators stay stale.
+    e.execute("ALTER TABLE t ADD COLUMN (b INT DEFAULT 7);")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    assert_eq!(
+        std::fs::read(&block_revisions).unwrap(),
+        before,
+        "block rewrite must keep the per-block revision file"
+    );
+
+    drop(e);
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        flat(rows(&e, "SELECT id, a, b FROM t ORDER BY id;").await),
+        vec!["1|99|7", "2|20|7"]
+    );
+}
+
+#[tokio::test]
+async fn patch_memory_limit_falls_back_to_delete_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, a INT);").await.unwrap();
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,10),(2,20);")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    e.execute("UPDATE t SET a = 11 WHERE id = 1;")
+        .await
+        .unwrap();
+    assert_eq!(e.patch_cell_count("t"), 1);
+    // Force the hard cap below the existing journal: the next UPDATE must
+    // take delete+append rather than grow the journal without bound.
+    e.execute("SET CONFIG patch_memory_limit 1").await.unwrap();
+    e.execute("UPDATE t SET a = 22 WHERE id = 2;")
+        .await
+        .unwrap();
+    assert_eq!(e.patch_cell_count("t"), 1);
+    assert_eq!(
+        flat(rows(&e, "SELECT id, a FROM t ORDER BY id;").await),
+        vec!["1|11", "2|22"]
+    );
+    e.flush().await.unwrap();
+    assert_eq!(e.patch_cell_count("t"), 0);
+    e.execute("UPDATE t SET a = 33 WHERE id = 2;")
+        .await
+        .unwrap();
+    assert_eq!(e.patch_cell_count("t"), 1);
+}
+
+#[tokio::test]
+async fn json_scalar_patch_replays_as_json_text() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, j JSON);").await.unwrap();
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,'{\"a\":1}'),(2,'{\"a\":2}');")
+        .await
+        .unwrap();
+    e.flush().await.unwrap();
+    e.execute("UPDATE t SET j = '123' WHERE id = 1;")
+        .await
+        .unwrap();
+    assert_eq!(e.patch_cell_count("t"), 1);
+    let check = |rows: Vec<Vec<Value>>| {
+        let row = rows
+            .into_iter()
+            .find(|r| r[0] == Value::Int(1))
+            .expect("id=1 row");
+        assert_eq!(row[1], Value::Str("123".into()));
+    };
+    check(e.fetch_rows("t").await.unwrap());
+    drop(e);
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    check(e.fetch_rows("t").await.unwrap());
+    e.flush().await.unwrap();
+    check(e.fetch_rows("t").await.unwrap());
+}
+
+#[tokio::test]
+async fn debug_json_scalar_types() {
+    let dir = tempfile::tempdir().unwrap();
+    let e = Engine::open_async(dir.path(), Default::default())
+        .await
+        .unwrap();
+    e.execute("CREATE TABLE t (id INT, j JSON);").await.unwrap();
+    e.execute("SET CONFIG patch_update on").await.unwrap();
+    e.execute("INSERT INTO t VALUES (1,'{\"a\":1}'),(2,'123'),(3,'true'),(4,'\"hi\"'),(5,'null');")
+        .await
+        .unwrap();
+    eprintln!("UNFLUSHED {:?}", e.fetch_rows("t").await.unwrap());
+    e.flush().await.unwrap();
+    eprintln!("FLUSHED {:?}", e.fetch_rows("t").await.unwrap());
+    e.execute("UPDATE t SET j = '123' WHERE id = 1;")
+        .await
+        .unwrap();
+    eprintln!(
+        "PATCHED {:?} cells={}",
+        e.fetch_rows("t").await.unwrap(),
+        e.patch_cell_count("t")
+    );
+    e.flush().await.unwrap();
+    eprintln!("FOLDED {:?}", e.fetch_rows("t").await.unwrap());
+}

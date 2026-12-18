@@ -1616,8 +1616,10 @@ impl Engine {
                 // must survive; naming only the live columns would delete the
                 // file this write just produced, silently turning "write the
                 // pre-DROP schema" into "write nothing for that column".
-                let mut keep: Vec<String> =
-                    vec![storage::definition::format::VERSION_FILE.to_string()];
+                let mut keep: Vec<String> = vec![
+                    storage::definition::format::VERSION_FILE.to_string(),
+                    super::patch::ROW_REVISIONS_FILE.to_string(),
+                ];
                 for (i, id) in encode_meta.ids.iter().enumerate() {
                     keep.push(storage::definition::format::column_file(*id));
                     if encode_meta
@@ -1740,6 +1742,11 @@ impl Engine {
                 if folded.is_empty() || !filter_published {
                     self.block_written(id);
                 } else {
+                    // Persist this block's row revisions before dropping the
+                    // journal cells they replace, so a fold + reopen keeps a
+                    // pre-patch locator stale without rewriting a whole-table
+                    // revision sidecar on every commit.
+                    self.write_block_row_revisions(&table, id)?;
                     let patch_handle = self.patch_handle(&table);
                     let mut journal = patch_handle.write().unwrap();
                     self.block_written(id);
@@ -3809,7 +3816,7 @@ impl Engine {
             // The replay names a table the way the WAL does (`default_db.t`), so
             // the key has to be that form even when the catalog lists a bare one.
             let qualified = self.qualified_table(&meta.name);
-            self.load_table_row_revisions(&qualified)?;
+            self.merge_legacy_table_row_revisions(&qualified)?;
             floors.insert(qualified.clone(), floor);
             let (db_name, _) = crate::engine::state::split_table_name(&qualified);
             let db_id = self.database_id(&db_name).to_string();
@@ -3847,9 +3854,11 @@ impl Engine {
         // has nothing to restore. The types themselves are not needed: every
         // fact below comes from the blocks' `version` files.
         if meta.types.iter().any(|t| column_type_of(t).is_none()) {
+            self.set_table_row_revisions(&table, Default::default());
             return Ok(0);
         }
         let blocks: Vec<BlockId> = self.visible_block_ids(&table);
+        let mut revisions: std::collections::HashMap<u64, u64> = Default::default();
         let _writes: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
         let mut appends: Vec<u64> = Vec::new();
         let mut append_ts: Vec<u64> = Vec::new();
@@ -3861,6 +3870,15 @@ impl Engine {
         let mut total = 0u64;
         let mut newest = 0u64;
         for id in &blocks {
+            let rev_path = root
+                .join(storage::definition::format::block_dir(
+                    id.db_id,
+                    id.table_id,
+                    id.segment_id,
+                    id.block_id,
+                ))
+                .join(super::patch::ROW_REVISIONS_FILE);
+            self.load_block_row_revisions(&rev_path, &mut revisions)?;
             let Ok(block) = self.block_map(&table, &root, *id) else {
                 continue;
             };
@@ -3919,6 +3937,7 @@ impl Engine {
         // A patch checkpoint whose fold was capped by a live reader leaves its
         // cells only in the WAL; the persisted floor caps this table's replay
         // floor so those Patch frames are not skipped as "already in blocks".
+        self.set_table_row_revisions(&table, revisions);
         if let Some(cap) = self.load_table_patch_floor(&table)? {
             newest = newest.min(cap);
         }
@@ -4061,7 +4080,7 @@ impl Engine {
                         // store). A `f32` narrowed by the decoder must not be
                         // re-widened into `EMBEDDING(DOUBLE, …)` or a
                         // `FLOAT16`/`BFLOAT16` variant.
-                        let columns: Vec<(u64, bool, bool)> = frame_ids
+                        let columns: Vec<(u64, bool, bool, bool)> = frame_ids
                             .iter()
                             .enumerate()
                             .take(block.column_count())
@@ -4082,6 +4101,7 @@ impl Engine {
                                         .map(|(_, code)| code == 6)
                                         .unwrap_or(false)
                                         && wal_float32,
+                                    crate::engine::types::is_json_type(&declared),
                                 )
                             })
                             .collect();
@@ -4099,7 +4119,9 @@ impl Engine {
                                 }
                                 let mut placed: std::collections::BTreeMap<u64, Value> =
                                     Default::default();
-                                for (at, (id, keeps, float32)) in columns.iter().enumerate() {
+                                for (at, (id, keeps, float32, is_json)) in
+                                    columns.iter().enumerate()
+                                {
                                     let cell = block.get_value(at, at_row);
                                     let embedding_fast = *float32
                                         && matches!(
@@ -4115,7 +4137,10 @@ impl Engine {
                                         }
                                         continue;
                                     }
-                                    placed.insert(*id, Self::replay_cell_value(cell, *keeps));
+                                    placed.insert(
+                                        *id,
+                                        Self::replay_cell_value(cell, *keeps, *is_json),
+                                    );
                                 }
                                 attributed.push((seq as usize, placed));
                             }
@@ -4245,10 +4270,14 @@ impl Engine {
                         continue;
                     }
                     let cell = block.get_value(col_index, row_index);
-                    let keeps = crate::blocks::keeps_cell_text(
-                        declared.get(col_index).map(String::as_str).unwrap_or(""),
-                    );
-                    cells.push((*row, column_id, Self::replay_cell_value(cell, keeps)));
+                    let declared_type = declared.get(col_index).map(String::as_str).unwrap_or("");
+                    let keeps = crate::blocks::keeps_cell_text(declared_type);
+                    let is_json = crate::engine::types::is_json_type(declared_type);
+                    cells.push((
+                        *row,
+                        column_id,
+                        Self::replay_cell_value(cell, keeps, is_json),
+                    ));
                 }
             }
             self.note_patched_cells(&table, &cells, patch.commit_ts)?;
@@ -4270,15 +4299,21 @@ impl Engine {
     /// Every arm has to be **exactly** what the old render-to-text-and-split
     /// round trip produced: the buffer is what a query sees before the next
     /// checkpoint, and what the checkpoint encodes back into the block.
-    fn replay_cell_value(value: Option<storage::data_block::BlockValue>, keeps: bool) -> Value {
+    fn replay_cell_value(
+        value: Option<storage::data_block::BlockValue>,
+        keeps: bool,
+        is_json: bool,
+    ) -> Value {
         use storage::data_block::BlockValue;
         let Some(value) = value else {
             return Value::Null;
         };
         match value {
             BlockValue::Null => Value::Null,
-            // The typed frame distinguishes SQL NULL from a stored VARCHAR.
-            BlockValue::Str(text) if keeps => Value::Str(text),
+            // The typed frame distinguishes SQL NULL from stored text. JSON
+            // scalar text such as `123`, `true` or `null` must stay `Str`,
+            // not be re-typed by `parse_owned_value`.
+            BlockValue::Str(text) if keeps || is_json => Value::Str(text),
             BlockValue::Str(text) => parse_owned_value(text),
             BlockValue::Bool(v) => Value::Bool(v),
             BlockValue::TinyInt(v) => Value::Int(v as i64),
@@ -4292,7 +4327,9 @@ impl Engine {
             BlockValue::Double(v) => Value::Float(v),
             other => {
                 let text = txn::cell_text(&other);
-                if keeps {
+                if is_json {
+                    Value::Str(text)
+                } else if keeps {
                     if text.eq_ignore_ascii_case("null") {
                         Value::Null
                     } else {

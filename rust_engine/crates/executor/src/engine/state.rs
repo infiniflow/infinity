@@ -7614,6 +7614,10 @@ pub struct EngineInner {
     /// blocks so PostgreSQL `xmin` keeps distinguishing a pre-patch locator
     /// after the journal cell has been folded into the block file.
     pub(crate) patch_row_revisions: Mutex<HashMap<String, HashMap<u64, u64>>>,
+    /// Per-table lock serialising tiny patch sidecar/marker file operations
+    /// outside the global `tables` mutex (so object-store I/O never stalls
+    /// unrelated tables or query decoding).
+    pub(crate) patch_io_locks: Mutex<HashMap<String, Arc<std::sync::Mutex<()>>>>,
     /// Engine-wide runtime state (the reference's `InfinityContext`).
     pub(crate) context: Context,
     /// cached `SELECT` results keyed by the statement text. A `std::sync::Mutex`

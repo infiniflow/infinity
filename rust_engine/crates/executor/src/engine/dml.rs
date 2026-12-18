@@ -1635,6 +1635,23 @@ impl Engine {
             .unwrap_or(DEFAULT)
     }
 
+    /// Hard per-table journal cap (`SET CONFIG patch_memory_limit <bytes>`).
+    /// Unlike the soft budget, crossing this cap makes new UPDATEs fall back
+    /// to `delete + append` until checkpoints reclaim journal memory, so a
+    /// pinned reader can never grow the journal without bound. Defaults to
+    /// 256 MiB; a malformed/non-positive value keeps the default.
+    pub(crate) fn patch_memory_limit(&self) -> usize {
+        const DEFAULT: usize = 256 * 1024 * 1024;
+        self.context
+            .config
+            .lock()
+            .unwrap()
+            .get("patch_memory_limit")
+            .and_then(|value| value.trim().parse::<usize>().ok())
+            .filter(|value| *value > 0)
+            .unwrap_or(DEFAULT)
+    }
+
     /// The changed columns an `UPDATE` may apply in place, as
     /// `(schema position, column id)`, or `None` to take the delete + append
     /// path.
@@ -1667,7 +1684,7 @@ impl Engine {
         }
         // A row still in the append buffer is read from the buffer, which the
         // patch overlay never touches: it must take the delete+append path.
-        {
+        let patch_handle = {
             let tkey = self.table_key(table);
             let tables = self.tables.lock().unwrap();
             let entry = tables.get(&tkey)?;
@@ -1679,6 +1696,17 @@ impl Engine {
                     return None;
                 }
             }
+            std::sync::Arc::clone(&entry.patches)
+        };
+        // Hard memory backpressure: after the journal reaches its limit, new
+        // updates fall back to delete+append until a checkpoint folds cells.
+        // Read the journal bytes after releasing the table registry lock.
+        let journal_bytes = patch_handle
+            .read()
+            .map(|journal| journal.bytes())
+            .unwrap_or(0);
+        if journal_bytes >= self.patch_memory_limit() {
+            return None;
         }
         self.patchable_columns_static(table, schema, types, changed)
     }

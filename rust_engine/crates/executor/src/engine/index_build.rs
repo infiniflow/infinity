@@ -4917,10 +4917,42 @@ impl Engine {
         ))))
     }
 
+    /// Ensures one stale marker object exists. A marker is a tiny immutable
+    /// non-empty sidecar; existence is checked through the chunk store so an
+    /// object that is absent from a cold local cache is not rewritten.
+    fn ensure_stale_marker(&self, path: &std::path::Path) -> Result<()> {
+        if path.is_file() {
+            return Ok(());
+        }
+        match storage::chunk_store::chunk_store().read(path) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Error::Storage(format!(
+                    "stale marker {}: {e}",
+                    path.display()
+                )))
+            }
+        }
+        if let Some(parent) = path.parent() {
+            storage::format::create_dir_all_synced(parent)
+                .map_err(|e| Error::Storage(format!("stale marker dir: {e}")))?;
+        }
+        // Non-empty content: a persistence-backed store drops empty files
+        // (KeyEmpty), so an empty marker would vanish on a cold-cache restore.
+        storage::definition::format::write_synced(path, b"1")
+            .map_err(|e| Error::Storage(format!("stale marker {}: {e}", path.display())))?;
+        Ok(())
+    }
+
     /// Marks every secondary index reading one of `columns` stale, durably:
     /// a lookup on a marked index skips its chunks/tail and lets the caller
     /// decode rows instead. Called before an in-place update commits and again
     /// when its `WalCmd::Patch` frame is replayed.
+    ///
+    /// Marker I/O runs under the per-table patch I/O lock, outside the global
+    /// table registry mutex; the stale flag/epoch publish afterwards under
+    /// `tables` without nested I/O.
     pub(crate) fn mark_secondary_indexes_stale_for_columns(
         &self,
         table: &str,
@@ -4950,26 +4982,16 @@ impl Engine {
             .iter()
             .map(|id| Ok((*id, self.stale_marker_path(&qualified, *id)?)))
             .collect::<Result<Vec<_>>>()?;
-        // Hold the table registry lock across the marker publication and the
-        // in-memory flag so a concurrent rebuild's epoch check/clear cannot
-        // interleave with the marker file write or remove.
+        let io_lock = self.table_patch_io_lock(&qualified);
+        let _io = io_lock.lock().unwrap();
+        for (_, path) in &marker_paths {
+            if let Some(path) = path {
+                self.ensure_stale_marker(path)?;
+            }
+        }
         let mut tables = self.tables.lock().unwrap();
         let entry = tables.entry(tkey).or_default();
-        for (id, path) in marker_paths {
-            let Some(path) = path else {
-                continue;
-            };
-            // Non-empty content: a persistence-backed store drops empty files
-            // (KeyEmpty), so an empty marker would vanish on a cold-cache
-            // restore. The loader only tests existence; any bytes work.
-            if !path.is_file() {
-                if let Some(parent) = path.parent() {
-                    storage::format::create_dir_all_synced(parent)
-                        .map_err(|e| Error::Storage(format!("stale marker dir: {e}")))?;
-                }
-                storage::definition::format::write_synced(&path, b"1")
-                    .map_err(|e| Error::Storage(format!("stale marker {}: {e}", path.display())))?;
-            }
+        for (id, _) in marker_paths {
             entry.secondary.stale.insert(id);
         }
         entry.secondary.patch_mark_epoch = entry.secondary.patch_mark_epoch.wrapping_add(1);
@@ -5036,6 +5058,34 @@ impl Engine {
         let qualified = self.qualified_table(table);
         let tkey = self.table_key(&qualified);
         let path = self.stale_marker_path(&qualified, index_id).ok().flatten();
+        // Serialise marker removal with mark/marker writers for this table,
+        // but perform the object-store delete outside the global tables lock.
+        let io_lock = self.table_patch_io_lock(&qualified);
+        let _io = io_lock.lock().unwrap();
+        {
+            let tables = self.tables.lock().unwrap();
+            let Some(entry) = tables.get(&tkey) else {
+                return;
+            };
+            if entry.secondary.pending_patch_marks != 0
+                || entry.secondary.patch_mark_epoch != expected_epoch
+            {
+                return;
+            }
+        }
+        if let Some(path) = &path {
+            match storage::chunk_store::chunk_store().remove(path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    common::log_warn!(
+                        "stale marker {} could not be removed: {e}; keeping index stale",
+                        path.display()
+                    );
+                    return;
+                }
+            }
+        }
         let mut tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get_mut(&tkey) else {
             return;
@@ -5046,9 +5096,6 @@ impl Engine {
             return;
         }
         entry.secondary.stale.remove(&index_id);
-        if let Some(path) = path {
-            let _ = storage::chunk_store::chunk_store().remove(&path);
-        }
     }
 
     /// Whether `column`'s secondary index may hold a stale/missing posting; a
