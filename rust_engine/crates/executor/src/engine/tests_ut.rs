@@ -20083,6 +20083,347 @@ mod tests {
         );
     }
 
+    /// Empty scalar/full-text filters must return no rows without scanning the
+    /// table, and the index probe must return an answered empty result, not `None`.
+    #[tokio::test]
+    async fn empty_filter_short_circuits_vector_search() {
+        let n = 64usize;
+        let vector = |i: usize| -> String { format!("[{i}.0,{}.0,{}.0,0.0]", i + 1, i + 2) };
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ev (id INT, tag INT, body VARCHAR, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut sql = String::from("INSERT INTO ev VALUES ");
+        for i in 0..n {
+            sql.push_str(&format!(
+                "({i}, {}, 'alpha document {i}', {})",
+                i % 8,
+                vector(i)
+            ));
+            if i + 1 < n {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute("CREATE INDEX ev_ft ON ev (body) USING FULLTEXT;")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX ev_i ON ev (v) USING HNSW WITH (metric='l2');")
+            .await
+            .unwrap();
+        e.flush().await.unwrap();
+
+        let q = format!(
+            "SELECT id FROM ev SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 3) WHERE tag = 999;",
+            vector(10)
+        );
+        assert!(rows(&e, &q).await.is_empty());
+        let q = format!(
+            "SELECT id FROM ev SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 3) \
+             WHERE filter_fulltext('body','zzzzzz');",
+            vector(10)
+        );
+        assert!(rows(&e, &q).await.is_empty());
+        let q = format!(
+            "SELECT id FROM ev SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 3) \
+             WHERE filter_fulltext('body','alpha');",
+            vector(10)
+        );
+        assert_eq!(rows(&e, &q).await.len(), 3);
+
+        let index_id = e.test_index_id("default_db.ev", "v", "HNSW");
+        assert_ne!(index_id, 0, "the HNSW index is registered");
+        let qv: Vec<f32> = vec![10.0, 11.0, 12.0, 0.0];
+        let empty = common::RowMask::none();
+        let probe = e
+            .knn_candidates(&crate::knn_scan::KnnCandidateScan {
+                table: "ev",
+                index_id: Some(index_id),
+                query: &qv,
+                rows: &[],
+                live_rows: None,
+                live_count: Some(n),
+                topn: 3,
+                metric: "l2",
+                options: &Default::default(),
+                allowed: Some(&empty),
+                beam: None,
+                elem_is_f32: true,
+            })
+            .await
+            .expect("an empty allowed mask is a complete answer");
+        assert!(probe.candidates.is_empty());
+        assert!(probe.uncovered.is_empty());
+        assert!(probe.scored.as_ref().is_none_or(Vec::is_empty));
+    }
+
+    /// An indexed INT column must not turn a numeric-string literal the
+    /// predicate matches into an empty, complete index answer. Both the exact
+    /// scan (no ANN index) and the filtered HNSW probe must keep the row
+    /// instead of short-circuiting on the false empty mask.
+    #[tokio::test]
+    async fn numeric_string_filter_keeps_matching_row_with_and_without_ann_index() {
+        for with_ann in [false, true] {
+            let dir = tempdir().unwrap();
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE ns (id INT, tag INT, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            e.execute(
+                "INSERT INTO ns VALUES \
+                 (1, 1, [0.0,1.0,2.0,3.0]), (2, 2, [1.0,2.0,3.0,4.0]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX ns_tag ON ns (tag);").await.unwrap();
+            if with_ann {
+                e.execute("CREATE INDEX ns_v ON ns (v) USING HNSW WITH (metric='l2');")
+                    .await
+                    .unwrap();
+            }
+            e.flush().await.unwrap();
+
+            let q = "SELECT id FROM ns SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = '1.0';";
+            assert_eq!(
+                rows(&e, q).await,
+                vec![vec!["1".to_string()]],
+                "the numeric string filter must keep the matching row (ann={with_ann})"
+            );
+
+            // The same predicate against the memory tail after the dump.
+            e.execute("INSERT INTO ns VALUES (3, 1, [0.0,1.0,2.0,3.0]);")
+                .await
+                .unwrap();
+            let mut got: Vec<String> = rows(&e, q)
+                .await
+                .into_iter()
+                .map(|r| r[0].clone())
+                .collect();
+            got.sort();
+            assert_eq!(
+                got,
+                vec!["1".to_string(), "3".to_string()],
+                "the numeric string filter must keep the matching tail row (ann={with_ann})"
+            );
+        }
+    }
+
+    /// BIGINT equality/range lookups at or above 2^53 and hashed VARCHAR
+    /// lookups against numeric literals must fall back to predicate evaluation
+    /// instead of reporting a complete empty mask from the secondary index.
+    #[tokio::test]
+    async fn numeric_coercion_filter_keeps_matching_bigint_and_varchar_rows() {
+        for with_ann in [false, true] {
+            let dir = tempdir().unwrap();
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE nb (id INT, tag BIGINT, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            e.execute(
+                "INSERT INTO nb VALUES \
+                 (1, 9007199254740992, [0.0,1.0,2.0,3.0]), \
+                 (2, 1, [1.0,2.0,3.0,4.0]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX nb_tag ON nb (tag);").await.unwrap();
+            if with_ann {
+                e.execute("CREATE INDEX nb_v ON nb (v) USING HNSW WITH (metric='l2');")
+                    .await
+                    .unwrap();
+            }
+            e.flush().await.unwrap();
+
+            for q in [
+                "SELECT id FROM nb SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = 9007199254740993;",
+                "SELECT id FROM nb SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = '9007199254740993';",
+                "SELECT id FROM nb SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) \
+                 WHERE tag >= 9007199254740993 AND tag <= 9007199254740993;",
+                "SELECT id FROM nb SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) \
+                 WHERE tag >= 9007199254740993 AND tag <= 9007199254740994;",
+            ] {
+                assert_eq!(
+                    rows(&e, q).await,
+                    vec![vec!["1".to_string()]],
+                    "the BIGINT filter must keep the matching row (ann={with_ann}): {q}"
+                );
+            }
+            assert_eq!(
+                rows(&e, "SELECT id FROM nb WHERE tag = 9007199254740993;").await,
+                vec![vec!["1".to_string()]],
+                "the plain BIGINT equality must keep the matching row (ann={with_ann})"
+            );
+            assert_eq!(
+                rows(
+                    &e,
+                    "SELECT id FROM nb WHERE tag >= 9007199254740993 AND tag <= 9007199254740994;",
+                )
+                .await,
+                vec![vec!["1".to_string()]],
+                "the plain BIGINT range must keep the matching row (ann={with_ann})"
+            );
+
+            // The same predicate against the memory tail after the dump.
+            e.execute("INSERT INTO nb VALUES (3, 9007199254740992, [0.0,1.0,2.0,3.0]);")
+                .await
+                .unwrap();
+            let mut got: Vec<String> = rows(
+                &e,
+                "SELECT id FROM nb SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = 9007199254740993;",
+            )
+            .await
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect();
+            got.sort();
+            assert_eq!(
+                got,
+                vec!["1".to_string(), "3".to_string()],
+                "the BIGINT filter must keep the matching tail row (ann={with_ann})"
+            );
+
+            let dir = tempdir().unwrap();
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE nv (id INT, tag VARCHAR, v EMBEDDING(FLOAT,4));")
+                .await
+                .unwrap();
+            e.execute(
+                "INSERT INTO nv VALUES \
+                 (1, '1.0', [0.0,1.0,2.0,3.0]), \
+                 (2, '2.0', [1.0,2.0,3.0,4.0]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX nv_tag ON nv (tag);").await.unwrap();
+            if with_ann {
+                e.execute("CREATE INDEX nv_v ON nv (v) USING HNSW WITH (metric='l2');")
+                    .await
+                    .unwrap();
+            }
+            e.flush().await.unwrap();
+
+            for q in [
+                "SELECT id FROM nv SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = 1;",
+                "SELECT id FROM nv SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = 1.0;",
+                "SELECT id FROM nv SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) \
+                 WHERE tag >= 1 AND tag <= 1;",
+            ] {
+                assert_eq!(
+                    rows(&e, q).await,
+                    vec![vec!["1".to_string()]],
+                    "the VARCHAR filter must keep the matching row (ann={with_ann}): {q}"
+                );
+            }
+            assert_eq!(
+                rows(&e, "SELECT id FROM nv WHERE tag = 1;").await,
+                vec![vec!["1".to_string()]],
+                "the plain VARCHAR equality must keep the matching row (ann={with_ann})"
+            );
+
+            e.execute("INSERT INTO nv VALUES (3, '1.0', [0.0,1.0,2.0,3.0]);")
+                .await
+                .unwrap();
+            let mut got: Vec<String> = rows(
+                &e,
+                "SELECT id FROM nv SEARCH MATCH VECTOR \
+                 (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = 1;",
+            )
+            .await
+            .into_iter()
+            .map(|r| r[0].clone())
+            .collect();
+            got.sort();
+            assert_eq!(
+                got,
+                vec!["1".to_string(), "3".to_string()],
+                "the VARCHAR filter must keep the matching tail row (ann={with_ann})"
+            );
+        }
+    }
+
+    /// Quoted integer literals on TINYINT/SMALLINT columns must probe the
+    /// narrow integer key kind, not fall through to a hashed text key.
+    #[tokio::test]
+    async fn quoted_integer_equality_keeps_sealed_narrow_integer_rows() {
+        for with_ann in [false, true] {
+            let dir = tempdir().unwrap();
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE nn (id INT, tag TINYINT, small SMALLINT, v EMBEDDING(FLOAT,4));",
+            )
+            .await
+            .unwrap();
+            e.execute(
+                "INSERT INTO nn VALUES \
+                 (1, 1, 1, [0.0,1.0,2.0,3.0]), \
+                 (2, -1, -1, [1.0,2.0,3.0,4.0]), \
+                 (3, 2, 2, [2.0,3.0,4.0,5.0]);",
+            )
+            .await
+            .unwrap();
+            e.execute("CREATE INDEX nn_tag ON nn (tag);").await.unwrap();
+            e.execute("CREATE INDEX nn_small ON nn (small);")
+                .await
+                .unwrap();
+            if with_ann {
+                e.execute("CREATE INDEX nn_v ON nn (v) USING HNSW WITH (metric='l2');")
+                    .await
+                    .unwrap();
+            }
+            e.flush().await.unwrap();
+
+            for (q, want) in [
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = '1';",
+                    "1",
+                ),
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE tag = '-1';",
+                    "2",
+                ),
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE small = '1';",
+                    "1",
+                ),
+                (
+                    "SELECT id FROM nn SEARCH MATCH VECTOR \
+                     (v, [0.0,1.0,2.0,3.0], 'float', 'l2', 3) WHERE small = '-1';",
+                    "2",
+                ),
+            ] {
+                assert_eq!(
+                    rows(&e, q).await,
+                    vec![vec![want.to_string()]],
+                    "the quoted integer filter must keep the sealed row (ann={with_ann}): {q}"
+                );
+            }
+        }
+    }
+
     /// A row the index does not hold is scored exactly while the rest of the
     /// table keeps answering from the graph. Before §9.7 any mismatch between
     /// the labels and the live rows reverted to a full table scan - and a delete

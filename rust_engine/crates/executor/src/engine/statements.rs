@@ -12566,6 +12566,11 @@ impl Engine {
             }
             (false, _) => None,
         };
+        // An empty filter can match no row; return before index probing or the
+        // exact scan decodes every row only to reject it.
+        if allowed.as_ref().is_some_and(|mask| mask.is_empty()) {
+            return Ok((Vec::new(), hidden));
+        }
         // Sparse: answer from the write-time BMP index when there is no
         // filter or `allowed` covers every predicate (C++ `BMPAlgBase::SearchKnn`
         // with `BitmaskFilter`).
