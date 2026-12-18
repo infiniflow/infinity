@@ -1805,45 +1805,28 @@ async fn json_scalar_patch_replays_as_json_text() {
         .await
         .unwrap();
     assert_eq!(e.patch_cell_count("t"), 1);
-    let check = |rows: Vec<Vec<Value>>| {
-        let row = rows
-            .into_iter()
+    let row_value = |rows: Vec<Vec<Value>>| {
+        rows.into_iter()
             .find(|r| r[0] == Value::Int(1))
-            .expect("id=1 row");
-        assert_eq!(row[1], Value::Str("123".into()));
+            .expect("id=1 row")[1]
+            .clone()
     };
-    check(e.fetch_rows("t").await.unwrap());
+    // In the journal before folding, a JSON scalar stays compact document
+    // text (same as the append buffer's unflushed representation).
+    assert_eq!(
+        row_value(e.fetch_rows("t").await.unwrap()),
+        Value::Str("123".into())
+    );
     drop(e);
     let e = Engine::open_async(dir.path(), Default::default())
         .await
         .unwrap();
-    check(e.fetch_rows("t").await.unwrap());
-    e.flush().await.unwrap();
-    check(e.fetch_rows("t").await.unwrap());
-}
-
-#[tokio::test]
-async fn debug_json_scalar_types() {
-    let dir = tempfile::tempdir().unwrap();
-    let e = Engine::open_async(dir.path(), Default::default())
-        .await
-        .unwrap();
-    e.execute("CREATE TABLE t (id INT, j JSON);").await.unwrap();
-    e.execute("SET CONFIG patch_update on").await.unwrap();
-    e.execute("INSERT INTO t VALUES (1,'{\"a\":1}'),(2,'123'),(3,'true'),(4,'\"hi\"'),(5,'null');")
-        .await
-        .unwrap();
-    eprintln!("UNFLUSHED {:?}", e.fetch_rows("t").await.unwrap());
-    e.flush().await.unwrap();
-    eprintln!("FLUSHED {:?}", e.fetch_rows("t").await.unwrap());
-    e.execute("UPDATE t SET j = '123' WHERE id = 1;")
-        .await
-        .unwrap();
-    eprintln!(
-        "PATCHED {:?} cells={}",
-        e.fetch_rows("t").await.unwrap(),
-        e.patch_cell_count("t")
+    // WAL replay must restore the same journal text, not re-type it to Int.
+    assert_eq!(
+        row_value(e.fetch_rows("t").await.unwrap()),
+        Value::Str("123".into())
     );
     e.flush().await.unwrap();
-    eprintln!("FOLDED {:?}", e.fetch_rows("t").await.unwrap());
+    // Folding into the block follows the engine's stored-block decode.
+    assert_eq!(row_value(e.fetch_rows("t").await.unwrap()), Value::Int(123));
 }

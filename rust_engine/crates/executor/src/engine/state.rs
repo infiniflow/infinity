@@ -513,6 +513,7 @@ pub(crate) fn fulltext_index_call(p: &Predicate) -> Option<(String, String, Stri
 pub(crate) fn literal_to_block_value(
     lit: &Literal,
     lt: &::common::LogicalType,
+    declared: &storage::wal::ddl_def::DataType,
 ) -> Option<storage::data_block::BlockValue> {
     use ::common::LogicalType as LT;
     use storage::data_block::BlockValue;
@@ -553,6 +554,29 @@ pub(crate) fn literal_to_block_value(
                 .map(|x| x.trim().parse::<f32>().ok())
                 .collect::<Option<Vec<_>>>()?,
         ),
+        // An UPDATE rewrites a stored row: the stored text of an EMBEDDING
+        // cell comes back as `Value::Str` and therefore `Literal::Str`.
+        // Only EMBEDDING(FLOAT) is represented losslessly by
+        // `BlockValue::Embedding(Vec<f32>)`; other declared element types
+        // (DOUBLE, Float16, integers, …) return `None` rather than silently
+        // rounding to f32.
+        (LT::Embedding(_), Literal::Str(s)) => match declared.type_info {
+            storage::wal::ddl_def::TypeInfo::Embedding {
+                element_type: storage::wal::ddl_def::EmbeddingDataType::Float,
+                ..
+            } => {
+                let mut values = Vec::new();
+                for token in s.split(['[', ']', ',']) {
+                    let token = token.trim();
+                    if token.is_empty() {
+                        continue;
+                    }
+                    values.push(token.parse::<f32>().ok()?);
+                }
+                BlockValue::Embedding(values)
+            }
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -608,7 +632,10 @@ pub(crate) fn typed_append_block(
         for row in rows {
             for (slot, &i) in port_indexes.iter().enumerate() {
                 block
-                    .append_value(slot, literal_to_block_value(&row[i], &logical_types[slot])?)
+                    .append_value(
+                        slot,
+                        literal_to_block_value(&row[i], &logical_types[slot], &port_types[slot])?,
+                    )
                     .ok()?;
             }
         }
@@ -1038,6 +1065,171 @@ pub(crate) fn stored_text_is_display(ty: &str) -> bool {
         return !is_bit_type(ty) && !declared_elem_is_int(ty);
     }
     true
+}
+
+/// The stored value one INSERT cell becomes, applying the declaration's
+/// conversion exactly as the append path already does before it enters the
+/// Block buffer. Shared by the bottom-half publish and the typed-WAL input so
+/// both see the same canonical value (and the same VARCHAR NULL / 'null'
+/// distinction).
+pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&String>) -> Value {
+    if let Some(t) = ty {
+        // JSON cells are stored and rendered as compact JSON text. Running
+        // them through `parse_value` would turn `123` into an integer and
+        // `null` into SQL NULL; only a real NULL literal is SQL NULL.
+        if is_json_type(t) {
+            return match lit {
+                Literal::Null => Value::Null,
+                _ => Value::Str(encode_cell_stored(lit, Some(t))),
+            };
+        }
+        // Integer columns truncate to i64 first; narrow columns then wrap
+        // to their declared width. BIGINT keeps the i64 unchanged. Normalize
+        // before both storage and WAL so neither retains a fractional value.
+        let integer_cast: Option<fn(i64) -> i64> = match crate::blocks::engine::coercion_of(t) {
+            crate::blocks::engine::Coercion::Narrow(narrow) => Some(narrow),
+            _ if t.trim().eq_ignore_ascii_case("BIGINT")
+                || t.trim().eq_ignore_ascii_case("INT64") =>
+            {
+                Some(|v| v)
+            }
+            _ => None,
+        };
+        if let Some(integer_cast) = integer_cast {
+            let parsed = match lit {
+                Literal::Null => return Value::Null,
+                Literal::Int(v) => Some(*v),
+                Literal::Float(v) => Some(*v as i64),
+                Literal::Str(s) => {
+                    let s = s.trim();
+                    s.parse::<i64>()
+                        .ok()
+                        .or_else(|| s.parse::<f64>().ok().map(|f| f as i64))
+                }
+                Literal::Array(_) | Literal::Vector(_) => None,
+            };
+            if let Some(v) = parsed {
+                return Value::Int(integer_cast(v));
+            }
+        }
+    }
+    let keeps_text = ty.is_some_and(|t| crate::blocks::keeps_cell_text(t));
+    match lit {
+        Literal::Null => Value::Null,
+        Literal::Int(v) => {
+            if keeps_text {
+                Value::Str(ren_str.to_string())
+            } else if ty.is_some_and(|t| is_float_type(t)) {
+                Value::Float(*v as f64)
+            } else {
+                Value::Int(*v)
+            }
+        }
+        Literal::Float(v) => {
+            if keeps_text {
+                Value::Str(ren_str.to_string())
+            } else {
+                Value::Float(*v)
+            }
+        }
+        Literal::Str(s) => {
+            if keeps_text {
+                Value::Str(s.clone())
+            } else if ty.is_some_and(|t| !stored_text_is_display(t)) {
+                parse_value(&encode_cell_stored(lit, ty))
+            } else if ty
+                .is_some_and(|t| is_int_type_text(t) || is_float_type(t) || is_bool_type_text(t))
+            {
+                // Scalar validation trims numeric/boolean text; storage must
+                // trim it too or `' 7 '` stays a string the typed WAL rejects.
+                parse_value(s.trim())
+            } else {
+                parse_value(s)
+            }
+        }
+        Literal::Array(_) | Literal::Vector(_) => {
+            if ty.is_some_and(|t| !stored_text_is_display(t)) {
+                Value::Str(encode_cell_stored(lit, ty))
+            } else {
+                Value::Str(ren_str.to_string())
+            }
+        }
+    }
+}
+
+/// Converts aligned INSERT literals to the same canonical `Value` rows that
+/// `publish_literal_rows_with` places into the append buffer, including the
+/// trailing defaults.
+pub(crate) fn literal_rows_to_values(
+    rows: &[Vec<Literal>],
+    rendered: &[Vec<String>],
+    types: &[String],
+    defaults: &[Option<String>],
+) -> Vec<Vec<Value>> {
+    rows.iter()
+        .enumerate()
+        .map(|(k, row)| {
+            let ren = rendered.get(k).map(Vec::as_slice).unwrap_or(&[]);
+            let mut values: Vec<Value> = Vec::with_capacity(row.len().max(defaults.len()));
+            for (i, lit) in row.iter().enumerate() {
+                let ren_str = ren.get(i).map(String::as_str).unwrap_or("");
+                values.push(literal_cell_value(lit, ren_str, types.get(i)));
+            }
+            while values.len() < defaults.len() {
+                let i = values.len();
+                values.push(match defaults.get(i).and_then(|d| d.as_deref()) {
+                    Some(d) => Value::from_literal(&default_literal(d)),
+                    None => Value::Null,
+                });
+            }
+            values
+        })
+        .collect()
+}
+
+/// One UPDATE/INSERT value through the same declaration conversion: used for
+/// assigned UPDATE values (which arrive as runtime `Value`s) before the
+/// rewritten row is fed to the Block buffer, indexes and typed WAL.
+pub(crate) fn normalize_value_for_column(value: &Value, ty: Option<&String>) -> Value {
+    let lit = value_to_literal(value.clone());
+    let rendered = lit.to_slt_string();
+    literal_cell_value(&lit, &rendered, ty)
+}
+
+/// Whether every declared column is inside the scalar/JSON/EMBEDDING(FLOAT)
+/// set whose canonical value can always be represented by the typed WAL
+/// encoder. Other column sets keep their existing path untouched.
+pub(crate) fn typed_wal_canonical_types(types: &[String]) -> bool {
+    use storage::wal::ddl_def::{EmbeddingDataType, LogicalType as T, TypeInfo};
+    !types.is_empty()
+        && types.iter().all(|text| {
+            let Some(dt) = crate::wal_bridge::data_type_of_text(text) else {
+                return false;
+            };
+            match dt.logical_type {
+                T::Boolean
+                | T::TinyInt
+                | T::SmallInt
+                | T::Integer
+                | T::BigInt
+                | T::Float
+                | T::Double
+                | T::Varchar
+                | T::Date
+                | T::Time
+                | T::DateTime
+                | T::Timestamp
+                | T::Json => true,
+                T::Embedding => matches!(
+                    dt.type_info,
+                    TypeInfo::Embedding {
+                        element_type: EmbeddingDataType::Float,
+                        ..
+                    }
+                ),
+                _ => false,
+            }
+        })
 }
 
 /// The reference's CSV cell parser for integer columns:
@@ -7735,6 +7927,12 @@ pub struct EngineInner {
     /// whichever request ran first, which was usually another test's.
     #[cfg(feature = "testing")]
     pub(crate) armed_panic: std::sync::atomic::AtomicBool,
+    /// Test-only: force the next canonical typed-WAL encode to fail, to verify
+    /// pre-commit rejection leaves updated rows intact.
+    #[cfg(test)]
+    pub(crate) force_typed_wal_failure: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    pub(crate) fail_insert_after_publish: std::sync::atomic::AtomicUsize,
 }
 
 impl Drop for EngineInner {

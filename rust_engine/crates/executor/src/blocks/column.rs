@@ -369,6 +369,19 @@ pub(crate) fn encode_embedding_f32(dim: usize, elem: i32, vector: &[f32]) -> Vec
     bytes
 }
 
+/// Encodes a non-NULL JSON cell. Unlike scalar columns, the JSON text
+/// `null` is a JSON null value, not SQL NULL; the caller has already told
+/// them apart (SQL NULL has no cell text).
+pub(crate) fn encode_json_cell(value: &str) -> Result<Option<Vec<u8>>> {
+    let bad = || Error::Invalid(format!("value '{value}' is not valid JSON"));
+    Ok(Some(
+        ::common::json::parse(value)
+            .ok_or_else(bad)?
+            .to_bson()
+            .ok_or_else(bad)?,
+    ))
+}
+
 /// [`encode_value`] with the column's embedding shape already resolved.
 ///
 /// `embedding_shape` upper-cases the whole type string, so calling it per cell
@@ -812,15 +825,16 @@ pub(crate) fn parse_owned_value(cell: String) -> Value {
     }
 }
 
-/// Whether a column stores its value as text (`VARCHAR(255)`), so a stored cell
-/// has to be read back verbatim instead of being re-typed.
+/// Whether a column stores its value as text (`VARCHAR(255)` or a JSON
+/// document), so a stored cell has to be read back verbatim instead of being
+/// re-typed.
 pub(crate) fn keeps_cell_text(type_text: &str) -> bool {
     let head = type_text
         .trim()
         .split(|c: char| !c.is_ascii_alphabetic())
         .next()
         .unwrap_or("");
-    head.eq_ignore_ascii_case("varchar")
+    head.eq_ignore_ascii_case("varchar") || head.eq_ignore_ascii_case("json")
 }
 
 /// [`parse_owned_value`] for a cell that was decoded out of a `VARCHAR` column.
@@ -834,7 +848,10 @@ pub(crate) fn decoded_text_value(text: Option<String>, column_type: i32) -> Valu
     use catalog::value_format::logical;
     match text {
         None => Value::Null,
-        Some(text) if column_type as i64 == logical::VARCHAR => Value::Str(text),
+        // 22 is the block format's JSON column code (see `column_type_of`).
+        Some(text) if column_type as i64 == logical::VARCHAR || column_type == 22 => {
+            Value::Str(text)
+        }
         Some(text) => parse_owned_value(text),
     }
 }

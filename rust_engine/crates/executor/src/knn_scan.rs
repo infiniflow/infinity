@@ -312,6 +312,16 @@ impl Engine {
         // `IVF_Index_Storage::SearchIndex`). Candidates are scored exactly
         // below, so ranking matches an exhaustive scan whenever the probe
         // covers the true top-k.
+        // An empty mask admits no row, so answer directly rather than returning
+        // None and falling back to the exact scan. Do this before index lookup
+        // or lazy load so every index type behaves the same.
+        if q.allowed.is_some_and(|mask| mask.is_empty()) {
+            return Some(KnnProbe {
+                candidates: HashSet::new(),
+                uncovered: Vec::new(),
+                scored: None,
+            });
+        }
         let index_id = q.index_id?;
         // spann: one tree per index id, held in memory (`TableEntry::spann`).
         // The tree already speaks row ids, and the caller re-scores every

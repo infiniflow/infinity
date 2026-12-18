@@ -138,8 +138,7 @@ impl Pressure {
 /// can overshoot by at most a fifth of a tick's allocation.
 const CHECK_INTERVAL_MS: u64 = 200;
 
-/// The message [`Engine::admit_statement`] refuses with. One constant, because a
-/// batched insert recognises the refusal by it ([`Engine::is_admission_refusal`]).
+/// The message [`Engine::admit_statement`] refuses with.
 pub(crate) const ADMISSION_REFUSED: &str = "memory limit exceeded";
 
 /// Milliseconds since the first call, monotonic, and never `0`.
@@ -811,14 +810,6 @@ impl super::Engine {
     /// only the statement path: the Thrift `Insert` RPC, the REST handler and
     /// `COPY` insert through the primitives in `dml`, which never pass through
     /// `execute_statements`.
-    /// Whether `error` is the refusal [`Self::admit_statement`] makes, as opposed
-    /// to any other `Error::Invalid` a statement can return. A batched insert
-    /// asks so it can tell "nothing was written" from "the batches before this
-    /// one are durable".
-    pub(crate) fn is_admission_refusal(error: &::common::Error) -> bool {
-        matches!(error, ::common::Error::Invalid(message) if message.starts_with(ADMISSION_REFUSED))
-    }
-
     /// Admission for one statement, read or write.
     ///
     /// It is not only writes that allocate beyond the reclaim ladder's reach.

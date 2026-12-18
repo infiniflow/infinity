@@ -2074,6 +2074,14 @@ impl Engine {
                         continue;
                     }
                 }
+                if *column_type == 22 {
+                    if let Some(value) = rows.varchar(row, col) {
+                        // JSON has the same ambiguity: the JSON scalar `null`
+                        // is a value, only a missing cell is SQL NULL.
+                        slots.push(crate::blocks::encode_json_cell(value)?);
+                        continue;
+                    }
+                }
                 // An embedding the append buffer kept typed: written from the
                 // `f32`s, so the checkpoint pays neither the render nor the
                 // parse the text route would.
@@ -4086,6 +4094,7 @@ impl Engine {
                             .take(block.column_count())
                             .map(|(at_wal, id)| {
                                 let declared = declared_of(id);
+                                let is_json = crate::engine::types::is_json_type(declared.trim());
                                 let wal_float32 = matches!(
                                     wal_columns[at_wal].data_type.type_info,
                                     storage::wal::ddl_def::TypeInfo::Embedding {
@@ -4101,7 +4110,7 @@ impl Engine {
                                         .map(|(_, code)| code == 6)
                                         .unwrap_or(false)
                                         && wal_float32,
-                                    crate::engine::types::is_json_type(&declared),
+                                    is_json,
                                 )
                             })
                             .collect();
@@ -4308,12 +4317,17 @@ impl Engine {
         let Some(value) = value else {
             return Value::Null;
         };
+        if is_json {
+            return match value {
+                BlockValue::Null => Value::Null,
+                BlockValue::Str(text) => Value::Str(text),
+                other => Value::Str(txn::cell_text(&other)),
+            };
+        }
         match value {
             BlockValue::Null => Value::Null,
-            // The typed frame distinguishes SQL NULL from stored text. JSON
-            // scalar text such as `123`, `true` or `null` must stay `Str`,
-            // not be re-typed by `parse_owned_value`.
-            BlockValue::Str(text) if keeps || is_json => Value::Str(text),
+            // The typed frame distinguishes SQL NULL from a stored VARCHAR.
+            BlockValue::Str(text) if keeps => Value::Str(text),
             BlockValue::Str(text) => parse_owned_value(text),
             BlockValue::Bool(v) => Value::Bool(v),
             BlockValue::TinyInt(v) => Value::Int(v as i64),
@@ -4327,9 +4341,7 @@ impl Engine {
             BlockValue::Double(v) => Value::Float(v),
             other => {
                 let text = txn::cell_text(&other);
-                if is_json {
-                    Value::Str(text)
-                } else if keeps {
+                if keeps {
                     if text.eq_ignore_ascii_case("null") {
                         Value::Null
                     } else {
