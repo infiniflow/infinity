@@ -2006,6 +2006,19 @@ pub fn index_filter_evaluator_build_from_and(
     })
 }
 
+fn add_fulltext_group_fields(
+    groups: &mut BTreeMap<u64, (f32, Vec<Box<IndexFilterEvaluatorFulltext>>)>,
+    id: u64,
+    score_threshold: f32,
+    fields: impl IntoIterator<Item = Box<IndexFilterEvaluatorFulltext>>,
+) {
+    let (threshold, grouped_fields) = groups
+        .entry(id)
+        .or_insert_with(|| (score_threshold, Vec::new()));
+    *threshold = (*threshold).max(score_threshold);
+    grouped_fields.extend(fields);
+}
+
 /// C++ `IndexFilterEvaluatorBuildFromOr`.
 pub fn index_filter_evaluator_build_from_or(
     candidates: Vec<IndexFilterEvaluator>,
@@ -2014,7 +2027,7 @@ pub fn index_filter_evaluator_build_from_or(
     let mut secondary = Vec::new();
     let mut fulltext = None;
     let mut other = Vec::new();
-    let mut groups: BTreeMap<u64, Vec<Box<IndexFilterEvaluatorFulltext>>> = BTreeMap::new();
+    let mut groups: BTreeMap<u64, (f32, Vec<Box<IndexFilterEvaluatorFulltext>>)> = BTreeMap::new();
     let mut candidates = candidates;
     if candidates
         .iter()
@@ -2028,17 +2041,21 @@ pub fn index_filter_evaluator_build_from_or(
             IndexFilterEvaluator::Secondary(s) => secondary.push(s),
             IndexFilterEvaluator::Fulltext(f) if f.threshold_group.is_some() => {
                 let id = f.threshold_group.unwrap();
-                groups.entry(id).or_default().push(f);
+                let score_threshold = f.score_threshold;
+                add_fulltext_group_fields(&mut groups, id, score_threshold, std::iter::once(f));
             }
             IndexFilterEvaluator::Fulltext(f) => {
                 merge_fulltext(&mut fulltext, &mut other, f, combine)
             }
             IndexFilterEvaluator::FulltextGroup(g) => {
                 if let Some(id) = g.threshold_group {
-                    groups
-                        .entry(id)
-                        .or_default()
-                        .extend(g.fields.into_iter().map(Box::new));
+                    let score_threshold = g.score_threshold;
+                    add_fulltext_group_fields(
+                        &mut groups,
+                        id,
+                        score_threshold,
+                        g.fields.into_iter().map(Box::new),
+                    );
                 } else {
                     other.push(IndexFilterEvaluator::FulltextGroup(g));
                 }
@@ -2047,7 +2064,13 @@ pub fn index_filter_evaluator_build_from_or(
                 secondary.extend(c.secondary);
                 if let Some(f) = c.fulltext {
                     if let Some(id) = f.threshold_group {
-                        groups.entry(id).or_default().push(f);
+                        let score_threshold = f.score_threshold;
+                        add_fulltext_group_fields(
+                            &mut groups,
+                            id,
+                            score_threshold,
+                            std::iter::once(f),
+                        );
                     } else {
                         merge_fulltext(&mut fulltext, &mut other, f, combine);
                     }
@@ -2055,10 +2078,13 @@ pub fn index_filter_evaluator_build_from_or(
                 for nested in c.other {
                     if let IndexFilterEvaluator::FulltextGroup(g) = nested {
                         if let Some(id) = g.threshold_group {
-                            groups
-                                .entry(id)
-                                .or_default()
-                                .extend(g.fields.into_iter().map(Box::new));
+                            let score_threshold = g.score_threshold;
+                            add_fulltext_group_fields(
+                                &mut groups,
+                                id,
+                                score_threshold,
+                                g.fields.into_iter().map(Box::new),
+                            );
                             continue;
                         }
                         other.push(IndexFilterEvaluator::FulltextGroup(g));
@@ -2070,8 +2096,7 @@ pub fn index_filter_evaluator_build_from_or(
             other_child => other.push(other_child),
         }
     }
-    for (id, mut fields) in groups {
-        let score_threshold = fields.first().map(|f| f.score_threshold).unwrap_or(0.0);
+    for (id, (score_threshold, mut fields)) in groups {
         let mut normalized = Vec::with_capacity(fields.len());
         for field in fields.drain(..) {
             let mut field = *field;
@@ -3821,6 +3846,38 @@ mod tests {
                 );
             }
             other => panic!("expected one merged fulltext evaluator, got {other:?}"),
+        }
+    }
+
+    /// Regrouping an existing threshold group under an OR must keep its
+    /// threshold, both as a direct child and when nested inside an OR node.
+    #[test]
+    fn or_regrouping_preserves_fulltext_group_threshold() {
+        let field = |column| {
+            IndexFilterEvaluatorFulltext::new(
+                Expr::FullText(column, "x".into(), String::new()),
+                FulltextQuery::Term("x".into()),
+            )
+        };
+        let group = |id| {
+            IndexFilterEvaluator::FulltextGroup(Box::new(IndexFilterEvaluatorFulltextGroup {
+                fields: vec![field(0)],
+                score_threshold: 2.0,
+                threshold_group: Some(id),
+            }))
+        };
+        match index_filter_evaluator_build_from_or(vec![group(7)]) {
+            IndexFilterEvaluator::FulltextGroup(g) => assert_eq!(g.score_threshold, 2.0),
+            other => panic!("expected direct group, got {other:?}"),
+        }
+        let nested = IndexFilterEvaluator::Or(IndexFilterEvaluatorLogicalChildren {
+            secondary: vec![],
+            fulltext: None,
+            other: vec![group(9)],
+        });
+        match index_filter_evaluator_build_from_or(vec![nested]) {
+            IndexFilterEvaluator::FulltextGroup(g) => assert_eq!(g.score_threshold, 2.0),
+            other => panic!("expected nested group, got {other:?}"),
         }
     }
 
