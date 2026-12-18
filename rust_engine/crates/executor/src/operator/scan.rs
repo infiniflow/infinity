@@ -231,18 +231,17 @@ impl TableScan {
                 // selection and a named one), so lock each physical index once
                 // and in a fixed order; acquiring the same RwLock twice with a
                 // writer queued between the reads deadlocks.
-                let locked_fulltext = if candidate.evaluator.fulltext_needs_score()
-                    && !fulltext_indexes.is_empty()
-                {
-                    Some(
-                        crate::engine::text_query::LockedTextIndexes::read(
-                            fulltext_indexes.values().map(|(shared, _)| shared),
+                let locked_fulltext =
+                    if candidate.evaluator.fulltext_needs_score() && !fulltext_indexes.is_empty() {
+                        Some(
+                            crate::engine::text_query::LockedTextIndexes::read(
+                                fulltext_indexes.values().map(|(shared, _)| shared),
+                            )
+                            .await,
                         )
-                        .await,
-                    )
-                } else {
-                    None
-                };
+                    } else {
+                        None
+                    };
                 let fulltext_views: Option<
                     std::collections::BTreeMap<(usize, Option<String>), &crate::engine::TextIndex>,
                 > = locked_fulltext.as_ref().map(|locked| {

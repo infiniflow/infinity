@@ -6034,11 +6034,9 @@ mod tests {
         e.execute("CREATE INDEX fgz_body ON fgz (body) USING FULLTEXT;")
             .await
             .unwrap();
-        e.execute(
-            "CREATE INDEX z_ng ON fgz (body) USING FULLTEXT WITH (analyzer='ngram-3');",
-        )
-        .await
-        .unwrap();
+        e.execute("CREATE INDEX z_ng ON fgz (body) USING FULLTEXT WITH (analyzer='ngram-3');")
+            .await
+            .unwrap();
         assert_eq!(
             ids_of(
                 &e,
