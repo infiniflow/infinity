@@ -58,7 +58,7 @@ use index::spann::{
     search::{self, SearchSet},
     Encode, Options, PartitionKey, SpannError, SpannIndex, ROOT_KEY,
 };
-use index::vector::{l2_sq, Metric};
+use index::vector::Metric;
 
 mod chain;
 mod writer;
@@ -1012,7 +1012,7 @@ impl FileIndex {
     /// the mapping (`§8.4`: beam per level, radius bound, exact rescoring by the
     /// caller).
     pub fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
-        self.search_masked(q, k, beam, None)
+        self.run_search(q, k, beam, None).into_sorted()
     }
 
     /// [`Self::search`] with the statement's filter bitmap, tested per slot while
@@ -1025,22 +1025,69 @@ impl FileIndex {
         beam: Option<usize>,
         allowed: &RowMask,
     ) -> Vec<(u64, f32)> {
-        self.search_masked(q, k, beam, Some(allowed))
+        self.run_search(q, k, beam, Some(allowed)).into_sorted()
     }
 
-    fn search_masked(
+    pub fn search_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        beam: Option<usize>,
+    ) -> Vec<(u64, f32, f32)> {
+        self.run_search(q, k, beam, None).into_intervals()
+    }
+
+    pub fn search_filtered_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        beam: Option<usize>,
+        allowed: &RowMask,
+    ) -> Vec<(u64, f32, f32)> {
+        self.run_search(q, k, beam, Some(allowed)).into_intervals()
+    }
+
+    /// The admitted rows this chunk holds, scored exactly.
+    ///
+    /// `SpannHandle::search_filtered` calls this once its widened beam still
+    /// came back short: the beam is a work bound, not a correctness one, so a
+    /// selective filter must fall back to the whole tree rather than answer
+    /// fewer than `k` rows while admitted rows exist.
+    pub fn search_admitted_exact(&self, q: &[f32], k: usize, allowed: &RowMask) -> Vec<(u64, f32)> {
+        self.run_search(q, k, Some(usize::MAX), Some(allowed))
+            .into_sorted()
+    }
+
+    pub fn search_admitted_exact_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        allowed: &RowMask,
+    ) -> Vec<(u64, f32, f32)> {
+        self.run_search(q, k, Some(usize::MAX), Some(allowed))
+            .into_intervals()
+    }
+
+    fn run_search(
         &self,
         q: &[f32],
         k: usize,
         beam: Option<usize>,
         allowed: Option<&RowMask>,
-    ) -> Vec<(u64, f32)> {
+    ) -> SearchSet {
         let dims = self.dims();
         if k == 0 || q.len() != dims {
-            return Vec::new();
+            return SearchSet::new(1, 0);
         }
         let chunk = self.chunk();
         let metric = self.layout.header.metric;
+        let prepared = if metric == Metric::Cos {
+            index::vector::cosine_unit(q)
+        } else {
+            std::borrow::Cow::Borrowed(q)
+        };
+        let q = prepared.as_ref();
+        let q_norm = search::query_metric_norm(q, metric);
         // `beam` is the leaf-scan budget, matching the heap path
         // (`search::Candidate`): a tree grown by 2-way splits is ~log2(rows/CAP)
         // levels deep, so a per-level width dilutes by 2^height by the time it
@@ -1054,18 +1101,16 @@ impl FileIndex {
         // `ROOT_KEY`, a subtree chunk the root of the subtree it holds.
         queue.push(search::Candidate {
             bound: 0.0,
-            lower: 0.0,
+            lower: f32::NEG_INFINITY,
             key: self.first_key() as u64,
         });
         let mut scanned = 0usize;
         while let Some(node) = queue.pop() {
-            // Skip, never break: the queue is ordered by centroid distance, so a
-            // later node may still have a smaller radius-adjusted bound.
-            if metric.is_l2() {
-                if let Some(kth) = set.kth_upper() {
-                    if !search::l2_can_beat(node.lower, kth) {
-                        continue;
-                    }
+            // Skip, never break: the queue is ordered by centroid priority, so a
+            // later node may still have a smaller lower bound.
+            if let Some(kth) = set.kth_upper() {
+                if !search::score_can_beat(node.lower, kth) {
+                    continue;
                 }
             }
             let key = node.key as PartitionKey;
@@ -1091,25 +1136,16 @@ impl FileIndex {
                     continue;
                 };
                 let radius = chunk.meta(child).map(|m| m.radius).unwrap_or(0.0);
-                let distance = l2_sq(q, &centroid).max(0.0).sqrt();
+                let priority = search::partition_priority(q, &centroid, metric);
+                let lower = search::partition_score_lower(q, q_norm, &centroid, radius, metric);
                 queue.push(search::Candidate {
-                    bound: distance,
-                    lower: search::radius_lower(distance, radius, metric),
+                    bound: priority,
+                    lower,
                     key: child as u64,
                 });
             }
         }
-        set.into_sorted()
-    }
-
-    /// The admitted rows this chunk holds, scored exactly.
-    ///
-    /// `SpannHandle::search_filtered` calls this once its widened beam still
-    /// came back short: the beam is a work bound, not a correctness one, so a
-    /// selective filter must fall back to the whole tree rather than answer
-    /// fewer than `k` rows while admitted rows exist.
-    pub fn search_admitted_exact(&self, q: &[f32], k: usize, allowed: &RowMask) -> Vec<(u64, f32)> {
-        self.search_masked(q, k, Some(usize::MAX), Some(allowed))
+        set
     }
 
     /// Scores every slot of one leaf into `set`.

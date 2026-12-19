@@ -26731,7 +26731,280 @@ mod tests {
         let got = rows(&e, &query).await;
         assert_eq!(got.len(), 5, "the filter admits 30 rows");
         assert!(got.iter().all(|r| r[0].parse::<i64>().unwrap() % 100 == 7));
+        // The dimension-aware cost model sends this 4-d, 1.5% filter to the
+        // admitted-row exact path: telemetry records only the 30 admitted rows
+        // fetched/rescored, not the whole table or the tree pool.
+        let stats = e
+            .spann_stats(e.test_index_id("default_db.vf", "v", "SPANN"))
+            .snapshot();
+        assert_eq!(stats.candidates_per_query, 30.0);
+        assert_eq!(stats.rerank_rows_per_query, 30.0);
         e.execute("DROP INDEX vf_i;").await.unwrap();
+        assert_eq!(rows(&e, &query).await, got);
+    }
+
+    #[test]
+    fn spann_filter_cost_model_is_dimension_aware() {
+        // 1536d: slot record 212 B vs vector 6144 B => ~3.5% threshold.
+        let live = 100_000usize;
+        let budget = 128usize;
+        assert!(Engine::exact_admitted_cheaper(
+            3_000,
+            Some(live),
+            budget,
+            1536
+        ));
+        assert!(!Engine::exact_admitted_cheaper(
+            4_000,
+            Some(live),
+            budget,
+            1536
+        ));
+        // 128d: slot 36 B vs vector 512 B => ~7%.
+        assert!(Engine::exact_admitted_cheaper(
+            6_000,
+            Some(live),
+            budget,
+            128
+        ));
+        assert!(!Engine::exact_admitted_cheaper(
+            8_000,
+            Some(live),
+            budget,
+            128
+        ));
+        // 4d: slot 21 B vs vector 16 B => exact admitted scan wins about half.
+        assert!(Engine::exact_admitted_cheaper(
+            40_000,
+            Some(live),
+            budget,
+            4
+        ));
+        // Admitted == live is always a table scan; the tree should answer.
+        assert!(!Engine::exact_admitted_cheaper(
+            live,
+            Some(live),
+            budget,
+            1536
+        ));
+    }
+
+    #[test]
+    fn spann_optimize_decides_per_segment() {
+        use crate::engine::admin::spann_segment_needs_rebuild;
+        // Fully covered, 5% dead: untouched.
+        assert!(!spann_segment_needs_rebuild(1000, Some(1000), 1, 50, 8, 20));
+        // 25% dead in one segment: rebuild that segment.
+        assert!(spann_segment_needs_rebuild(1000, Some(1000), 1, 200, 8, 20));
+        // Gap in coverage, or layer cap: rebuild.
+        assert!(spann_segment_needs_rebuild(1000, Some(900), 1, 0, 8, 20));
+        assert!(spann_segment_needs_rebuild(1000, None, 1, 0, 8, 20));
+        assert!(spann_segment_needs_rebuild(1000, Some(1000), 9, 0, 8, 20));
+    }
+
+    /// End-to-end cosine with large norm differences: the index normalizes
+    /// rows and queries internally and matches the exact cosine scan.
+    #[tokio::test]
+    async fn spann_cosine_handles_varying_norms() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cv (id INT, v EMBEDDING(FLOAT,8));")
+            .await
+            .unwrap();
+        let mut sql = String::from("INSERT INTO cv VALUES ");
+        for i in 0..300usize {
+            let d = i as f32 * 0.37;
+            let norm = 0.01 * 10f32.powf((i % 5) as f32);
+            let vec: Vec<String> = [
+                1.0 + (d * 0.3).sin(),
+                (d * 0.5).cos(),
+                (d * 0.7).sin() + 0.2,
+                (d * 0.2).cos() - 0.1,
+                (d * 1.1).sin() * 0.5,
+                (d * 0.9).cos() * 0.4,
+                0.3,
+                -0.2,
+            ]
+            .iter()
+            .map(|x| format!("{:.6}", x * norm))
+            .collect();
+            sql.push_str(&format!("({i}, [{}])", vec.join(",")));
+            if i + 1 < 300 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute(
+            "CREATE INDEX cv_i ON cv (v) USING SPANN WITH \
+             (min_rows = 1, metric = 'cosine', max_partition_size = 16, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let q = "[2.0, -1.0, 0.5, 1.5, -0.7, 0.3, 1.1, 0.4]";
+        let query =
+            format!("SELECT id FROM cv SEARCH MATCH VECTOR (v, {q}, 'float', 'cosine', 5);");
+        let got = rows(&e, &query).await;
+        assert_eq!(got.len(), 5);
+        e.execute("DROP INDEX cv_i;").await.unwrap();
+        assert_eq!(
+            rows(&e, &query).await,
+            got,
+            "SPANN cosine disagrees with exact"
+        );
+    }
+
+    /// Dynamic rescoring must rescore fewer than the fetched interval entries
+    /// and still answer the top-k, verified through SpannStats telemetry.
+    #[tokio::test]
+    async fn spann_dynamic_rescoring_shrinks_the_exact_set() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE dr (id INT, v EMBEDDING(FLOAT,64));")
+            .await
+            .unwrap();
+        let vec = |i: usize| -> String {
+            let cluster = (i % 30) as f32;
+            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0x1234_5678;
+            let body: Vec<String> = (0..64usize)
+                .map(|d| {
+                    let center = ((cluster * 13.0 + d as f32 * 7.0) * 0.37).sin() * 2.0;
+                    x ^= x >> 12;
+                    x ^= x << 25;
+                    x ^= x >> 27;
+                    let noise = (((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32
+                        / 16_777_216.0)
+                        * 2.0
+                        - 1.0)
+                        * 0.05;
+                    format!("{:.4}", center + noise)
+                })
+                .collect();
+            format!("[{}]", body.join(","))
+        };
+        let mut sql = String::from("INSERT INTO dr VALUES ");
+        for i in 0..3000 {
+            sql.push_str(&format!("({i}, {})", vec(i)));
+            if i + 1 < 3000 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute(
+            "CREATE INDEX dr_i ON dr (v) USING SPANN WITH \
+             (min_rows = 1, metric = 'l2', max_partition_size = 32, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let index_id = e.test_index_id("default_db.dr", "v", "SPANN");
+        for _ in 0..3 {
+            let got = rows(
+                &e,
+                &format!(
+                    "SELECT id FROM dr SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 10);",
+                    vec(77)
+                ),
+            )
+            .await;
+            assert_eq!(got.len(), 10);
+            assert_eq!(got.first().map(|r| r[0].as_str()), Some("77"));
+        }
+        let stats = e.spann_stats(index_id).snapshot();
+        eprintln!(
+            "dynamic rescore: fetched={:.1} rows/query, rerank={:.1} rows/query",
+            stats.candidates_per_query, stats.rerank_rows_per_query
+        );
+        assert!(
+            stats.candidates_per_query > 0.0 && stats.rerank_rows_per_query > 0.0,
+            "stats must record both fetched and rescored rows: {stats:?}"
+        );
+        assert!(
+            stats.rerank_rows_per_query < stats.candidates_per_query,
+            "dynamic interval selection should rescore fewer rows: fetched {:.1}, rescored {:.1}",
+            stats.candidates_per_query,
+            stats.rerank_rows_per_query
+        );
+        // The old fixed pool for this query is 812 rows; clustered data must
+        // actually shrink exact rescoring well below that.
+        assert!(
+            stats.rerank_rows_per_query < 400.0,
+            "dynamic rescoring should beat the fixed 812-row pool: got {:.1}",
+            stats.rerank_rows_per_query
+        );
+    }
+
+    /// Medium-selectivity (50%) high-dimensional filter must take the masked
+    /// tree + interval path and still agree with the exact scan; it must not
+    /// fall back to the admitted-row exact scan at this dimension/selectivity.
+    #[tokio::test]
+    async fn spann_medium_selective_filter_uses_tree_intervals() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE mf (id INT, tag INT, v EMBEDDING(FLOAT,64));")
+            .await
+            .unwrap();
+        let vec = |i: usize| -> String {
+            let mut x = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xabcd_0123;
+            let body: Vec<String> = (0..64)
+                .map(|_| {
+                    x ^= x >> 12;
+                    x ^= x << 25;
+                    x ^= x >> 27;
+                    let v = ((x.wrapping_mul(0x2545_F491_4F6C_DD1D) >> 40) as f32 / 16_777_216.0)
+                        * 2.0
+                        - 1.0;
+                    format!("{:.4}", v)
+                })
+                .collect();
+            format!("[{}]", body.join(","))
+        };
+        let mut sql = String::from("INSERT INTO mf VALUES ");
+        for i in 0..4000 {
+            sql.push_str(&format!("({i}, {}, {})", i % 2, vec(i)));
+            if i + 1 < 4000 {
+                sql.push(',');
+            }
+        }
+        sql.push(';');
+        e.execute(&sql).await.unwrap();
+        e.execute(
+            "CREATE INDEX mf_i ON mf (v) USING SPANN WITH \
+             (min_rows = 1, metric = 'l2', max_partition_size = 32, num_centroids = 8);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let query = format!(
+            "SELECT id FROM mf SEARCH MATCH VECTOR (v, {}, 'float', 'l2', 10) \
+             WITH (nprobe = 256) WHERE tag = 0;",
+            vec(77)
+        );
+        let got = rows(&e, &query).await;
+        assert_eq!(got.len(), 10);
+        assert!(got.iter().all(|r| r[0].parse::<i64>().unwrap() % 2 == 0));
+        let stats = e
+            .spann_stats(e.test_index_id("default_db.mf", "v", "SPANN"))
+            .snapshot();
+        assert!(
+            stats.candidates_per_query > 0.0
+                && stats.rerank_rows_per_query > 0.0
+                && stats.rerank_rows_per_query <= stats.candidates_per_query,
+            "masked tree path must record interval candidates: {stats:?}"
+        );
+        assert!(
+            stats.rerank_rows_per_query < 2000.0,
+            "50% filter at 64d must use the tree interval path, not rescore all 2000 admitted rows: {stats:?}"
+        );
+        e.execute("DROP INDEX mf_i;").await.unwrap();
         assert_eq!(rows(&e, &query).await, got);
     }
 }

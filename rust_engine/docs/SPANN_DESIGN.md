@@ -30,14 +30,14 @@
 
 4. **查询 = 每个 segment 一棵树做 best-first 下降 + 各树结果归并后精确重打分**：
    - 1-bit RaBitQ 码 + 误差界用于候选排序与剪枝；
-   - 解码后的候选池按 Cockroach 的 `IncreaseRerankResults` 公式定大小，执行层流式取原始向量精确打分；
+   - 搜索返回 `(id, lower, upper)` 区间候选，执行层按 turbopuffer 式动态区间选择只精确重打分可能进入 top-n 的行（`lower ≤ 第 n 小 upper`），`candidate_budget` 仅作为旧池上限与截断保护；
    - **覆盖率以"目录记录的行区间前缀"为准**，不按行号枚举树内成员：删除行不会让查询退化到遍历所有叶子页；未覆盖的行按区间枚举后精确扫，代价只与缺口成正比。
 
 5. **质量/成本契约**（沿用并修订 §0.1）：
    - 常驻与行数解耦：文件态只驻留表头、分节表、owner 表（`4 B/分区` 量级）与旋转参数；槽位页是 page cache，`release_pages` 可归还；
    - 写入 = 一次下降 + 一次编码；不在插入路径做 k-means；
    - 分裂/合并是分区级 `O(CAP · dim)`（PageTree 用有界页缓存与脏页预算）；
-   - 质心分裂时确定后冻结，合并只重编码被搬动的行且带邻接门（§5.4）。
+   - 质心分裂时确定后冻结，合并只重编码被搬动的行且带邻接门（§5.4）；`cosine` 在索引内部归一化，`ip/cosine` 使用 metric-aware 的质心排序与 Cauchy-Schwarz 下界（§5.3）。
 
 6. **生产上仍属路线图的项**：对象存储（S3）后端与随之而来的分节懒校验/按段懒加载、按段并行查询的调度、更强的过滤下推（按分区行号范围/二级索引剪枝）、`encode = none` 的落盘格式、跨版本格式迁移工具。见 §12。
 
@@ -216,7 +216,7 @@ pub struct IncPartition {
 |---|---|---|
 | I1 | **质心冻结**：节点创建/由叶晋升为枝时确定质心，此后不变；分裂出的子节点用各自簇均值。例外：`MAX_DEPTH` 的 sideways split 为两个分片重算 c(§5.3)。 | `IncPartition`/`Page` 结构；`split` 清空原节点成员并保留质心；`widen_upwards` 只改 radius |
 | I2 | 每行只属于一个叶（正常路径）；`coverage()` 的 duplicates 为空是发布与测试门禁 | 合并删除源叶、delta 同页覆盖；`Append`/`PageTree` 不产生跨叶复制；测试 `a_delta_over_a_published_tree_keeps_every_row` |
-| I3 | 叶 `level=1`、枝 `level>1`；读端只按 `level<=1` 判叶、其余按 `children` 下降。总高度上限 `MAX_DEPTH=9`；到达叶子深度上限后由 `split_sideways` 增兄弟不增层。bulk/`IncIndex::to_spann` 用 `levels_for` 按子树 `max(level)+1` 重算 level；**PageTree delta 分裂页写 `level=2`（子叶为 1）、不回溯改写未变更祖先页的 level**，因此 delta 链上父子 level 不保证严格相差 1（读端不依赖，见 §12.2 路线图） | `incr.rs::split/split_sideways`、`page_tree.rs`、`chain.rs` |
+| I3 | 叶 `level=1`、枝 `level>1`；读端只按 `level<=1` 判叶、其余按 `children` 下降。总高度上限 `MAX_DEPTH=9`；到达叶子深度上限后由 `split_sideways` 增兄弟不增层。`PageTree::split_or_sideways` 同时用 `leaf_depth(key)`（沿 `parents` 父链到 root 的真实深度）与根 `level` 判定上限，因此未回溯改写祖先 `level` 的 delta 链也不能隐藏真实深度；bulk/`IncIndex::to_spann` 用 `levels_for` 重算 level。PageTree delta 分裂页写 `level=2`、不回溯改写未变更祖先页的 level，delta 链父子 level 仍不保证严格差 1（读端不依赖；仅展示/高度字段精度欠账，见 §12.2） | `incr.rs::split/split_sideways`、`page_tree.rs`、`chain.rs` |
 | I4 | 分区槽位连续存放且 4 KB 对齐；每槽 `row_off u32 + norm/raw_norm/sum/error f32 + codes`（1536d = 212 B） | `writer.rs`、`storage tests::slot_pages_are_page_aligned_and_complete` |
 | I5 | chunk 自包含：魔数/版本/dims/metric/encode/seed/segment/分节表/每节 CRC32C；单文件可搬迁 | `Layout::open`、`SPANN_FORMAT.md` |
 | I6 | **每 segment 一棵树**，树内行号只寻址本段（`segment << 32 \| offset`）；跨段查询 = 各自下降后合并候选 | `FileIndex::open` 校验 segment 元数据、writer 拒绝跨段 id、`SpannHandle::File` |
@@ -225,7 +225,7 @@ pub struct IncPartition {
 | I9 | merge 质量门：(a) 只搬进同父叶子兄弟；(b) 逐行选最近且有空位者；(c) 最近候选须满足 `d(c_s,c_t) ≤ r_s + r_t`（覆盖球相交），否则拒绝 merge。目标半径取搬入行实际距离上界更新 | `incr.rs::merge`、`page_tree.rs::merge` + `a_merge_*` 测试 |
 | I10 | 链解析 = **newest-wins per key**；delta chunk 允许悬空子边，由更老层补全；加载/发布要求整链完整（root 存在、无 dangling、所有记录可打开） | `chain.rs`、`load_spann_index`、`publish_index_chunks` 的 `chain_after.dangling().is_empty()` |
 | I11 | **覆盖前缀契约**：catalog 中该 segment 所有 live chunk 记录的 `[base_row_id, base_row_id+row_count)` 必须首尾相接从段基址 0 起连续；其并 = `FileChain::covered`（段内前缀 `[0, covered)`）。该前缀内的槽位都曾由 writer 从列中复制/编码（NULL 与删除行也在前缀内）。前缀外（其余段 extent、未列出的段）的存活行 + tail 未被回答的行 = `uncovered`，由执行层精确扫 | `chunk_prefix`、`load_spann_index`、`knn_scan` 覆盖计算、`writer` 的段检查 |
-| I12 | `radius` 是子树所有行到本节点质心距离的上界（`widen_upwards` 单调传播；`to_spann_delta` 写前按目录重算）；非 L2 metric 不拿 radius 做剪枝下界（只排序） | `incr.rs`/`page_tree.rs` + 相关单测 |
+| I12 | `radius` 是子树所有行到本节点质心距离的上界（`widen_upwards` 单调传播；`to_spann_delta` 写前按目录重算）。所有 metric 都有合法**分数下界**：L2 `max(0,d-R)²`；IP `-q·c - ‖q‖R`；cosine（归一化后）`-q̂·c - R`，剪枝统一比较 `lower ≤ kth_upper` | `incr.rs`/`page_tree.rs`、`search.rs::partition_score_lower` + 相关单测 |
 
 ### 4.4 构建/分裂/合并规则（现实现）
 
@@ -241,7 +241,7 @@ pub struct IncPartition {
 - 若原节点是 root（没有父节点），树增一层（根 level+1）。
 
 **sideways split（`split_sideways`，达到 `MAX_DEPTH=9` 后）**：
-- 为防"深度封顶后叶子无限超额"（实测 50k×128d 时最大叶 476 行），在叶子到达深度上限时（`IncIndex` 判 `depth + 1 >= MAX_DEPTH`，PageTree 判根 `level < MAX_DEPTH`）让过满叶与一个新兄弟一起成为其父节点的子节点（同一深度，`parent.children` 追加新 key；父已满 `FANOUT=64` 时放弃）；
+- 为防"深度封顶后叶子无限超额"（实测 50k×128d 时最大叶 476 行），在叶子到达深度上限时（`IncIndex` 判 `depth + 1 >= MAX_DEPTH`；`PageTree` 判 `height < MAX_DEPTH && leaf_depth(key) < MAX_DEPTH - 1`，其中 `leaf_depth` 沿 `parents` 父链计算真实深度，避免根 `level` 未随 delta 分裂更新时误判）让过满叶与一个新兄弟一起成为其父节点的子节点（同一深度，`parent.children` 追加新 key；父已满 `FANOUT=64` 时放弃）；
 - 由于两片都有新质心（原 key 的质心被重算），本路径是 I1 的显式例外，但整页在同一 delta 中原子改写并重新编码所有成员，且向上 widen radius。
 
 **merge（`incr.rs::merge` / `page_tree.rs::merge`）**：
@@ -282,7 +282,11 @@ codes    : u64[ceil(dim/64)] 或 u8[ceil(dim/8)]（1 bit/维）
   - L2：`(squared, err)`；
   - Ip：`(-(q_raw + o_raw - squared)/2, err/2)`；
   - Cos：`(-ip / sqrt(q_raw·o_raw), err/2 / sqrt(q_raw·o_raw))`（clamp 到合法范围由调用者/精确重打分兜底）。
-- **说明**：树下降/候选排序一律用查询到质心的 L2 距离（`centroid_distance`）；L2 用 `radius_lower = max(0, d - radius)` 做子树剪枝（单位注意：`l2_can_beat` 比较前平方，`lb² ≤ d_kth²`）；ip/cosine 只用质心距离排序、不拿 L2 半径剪枝（`radius_lower` 返回原距离）。这是一条已记录的启发式：若输入向量长度差异大，建议外部先归一化再用 cosine/ip。精确重打分永远使用执行层 `f64` 计算（D1），所以最终排序正确性不依赖近似分数精度。
+- **Metric-aware 路由与下界**（`search::partition_priority` / `partition_score_lower`）：
+  - **cosine**：所有进入索引的向量（`build_from_source`、`IncIndex::insert/bootstrap`、`PageTree::insert/gather`、查询）先归一化到单位向量（`vector::cosine_unit`）；路由 `-q̂·c`，下界 `-q̂·c - R`（因 `‖q̂‖=1`、`‖ô-c‖≤R`），显著改善模长差异大时的召回；零向量保持为零、由精确重打分决定结果。精确重打分仍用原始向量，语义与 SQL `cosine` 一致。
+  - **IP**：不归一化（保留内积量级）；路由 `-q·c`，下界 `-q·c - ‖q‖·R`（Cauchy-Schwarz）。
+  - **L2**：路由 `‖q-c‖`，下界 `max(0, ‖q-c‖ - R)²`（平方距离，与 `metric_score` 同单位）。
+  - 统一剪枝判据 `score_can_beat(lower, kth_upper) = lower ≤ kth_upper`（`kth_upper` 是 `score+err` 上界），不再只对 L2 生效；`Candidate.bound` 用对应 metric 的路由分数做 best-first 排序。精确重打分永远使用执行层 `f64` 计算（D1），所以最终排序正确性不依赖近似分数精度。
 
 ### 5.4 反向编码/分裂时的码误差
 
@@ -394,7 +398,7 @@ INSERT/COPY/UPDATE(delete+insert)/WAL replay
 
 ### 7.4 维护：optimize / 死行回收 / layer 折叠
 
-- 死行：引擎 tombstone 使查询过滤，但 published 树仍持有成员。`optimize_spann_indexes` 比较 `covered_total`（目录记录/链成员量）与 `live_rows`，**死行比例 ≥ `20%`** 时调用 `publish_index_chunks_forced` 重发整棵段树（会回收删行/空槽，同时清死行）；也处理 `needs_dump`（覆盖缺口）与 `over_cap`（链层数 > `max_open_chunks_per_index`，默认 8）。
+- 死行：引擎 tombstone 使查询过滤，但 published 树仍持有成员。`optimize_spann_indexes` 从 `tombstone_set` 按 row-id 高 32 位统计**每 segment** 死行数，逐段用 `spann_segment_needs_rebuild(rows, prefix, live_chunks, dead, max_open, 20)` 判定缺口/层数超限/死行比例 ≥ `20%`（相对段内存活行），只对受影响 segment 调用新的 `publish_index_chunks_for_segments` 重建（不再一个段有垃圾就重建全表所有段）；default `max_open_chunks_per_index=8`。
 - 链路层数：每次 delta +1；达到上限后由 checkpoint 触发重建/optimize 折叠成 1 层。默认 `max_open_chunks_per_index = 8`（测试可调小）。
 - compaction：`compact_segments` 重编号存活行 → `TableEntry::spann` / `spann_mem` 清空被合并段（admin.rs），重建合并后的新段树（`rebuild_compacted_spann` / `rebuild_spann_in`），未参与合并的段原样保留句柄；新 chunk 记录/旧记录废弃交由清理。
 
@@ -420,37 +424,39 @@ INSERT/COPY/UPDATE(delete+insert)/WAL replay
 
 - `KnnCandidateScan` → `Engine::knn_candidates` 返回 `KnnProbe { candidates, uncovered, scored }`；
 - SPANN 的 `candidates` 来自：所有 segment 链的 best-first 探针结果 + `SpannTail` 的探针结果；`uncovered` 来自覆盖契约（§8.5）；执行层对所有候选与未覆盖行用原始向量精确重打分（`f64`），过滤/阈值/排序由执行层完成；
-- `SpannHandle::File` 每 segment 一条 `ChunkChain`；段数 >1 时用 `index::parallel::map_cpu_bound` 在 runtime 的阻塞池并行下降（串行回退 safe），各段结果先合并（按 metric 分数升序）再截断到 `budget`；绝不在单段或单层提前截断（I8）。
+- `SpannHandle::File` 每 segment 一条 `ChunkChain`；段数 >1 时用 `index::parallel::map_cpu_bound` 在 runtime 的阻塞池并行下降（串行回退 safe），各段结果按 `(id, lower, upper)` 区间保守归并（同 id 取 `min lower/max upper`），再由动态重打分统一选取，不在单段或单层提前截断（I8）。
 - 搜索宽度来源优先级（`statements.rs` + `knn_scan.rs`）：
   1. 语句 `WITH (beam = N)` 或 SPANN 的 `WITH (nprobe = N)` → 硬覆盖（语句解析已校验正整数；`search_width` 对显式值不做上限截断）；
   2. SPANN 无硬覆盖时：`leaf_share = ceil(partitions × LEAF_SHARE / 100)`（`LEAF_SHARE=3`；`partitions = handle.shape().0` 为全索引分区总数，叶子约占一半，实际约为叶子数 1.5%），下限取 `base`（索引选项 `beam`，语句路径缺省 `DEFAULT_SEARCH_BEAM=32`），上限 `LEAF_SHARE_CAP=512`。默认宽度 = `leaf_share`；仅当目录选项显式写 `adaptive_beam = true` 时取 `max(monitor.beam(), leaf_share)`（`Options::adaptive_beam` 默认 false，`SHOW INDEX` 的显示同此）；
   3. 非 SPANN 索引不存在 SPANN handle（`partitions=0`，`leaf_share` 被 clamp 到 `base`），宽度仍取 `max(monitor.beam(), base)`，保持原有行为；
   4. 直接调用 `KnnCandidateScan` 未传 `beam` 时用 `search_width`：`leaves = max(partitions/2,1)`，`clamp(leaves/45, DEFAULT_SEARCH_BEAM=32, MAX_SEARCH_BEAM=256)`；
   5. 索引级 `Options::base_beam`（默认 8）只被直接 API 调用方与 tail 内部 fallback 使用（语句路径默认 32）。
-- 重打分池大小 `candidate_budget(topn, width, multiplier)`：
+- 旧固定重打分池公式 `candidate_budget(topn, width, multiplier)` 仍作为工作/截断上限：
   `results = max(ceil(1.2·topn), 10)`；`extra = floor(log2(width)·log2(topn)) · multiplier`（multiplier 默认 50，`WITH (rerank_multiplier)` 可在 0..=100 覆盖）；上限 `max(1024, results)`。当 `members > live`（表上有删除）时，宽度和池都按 `members/live` 放大（上界分别为分区数与 4×1024），保证主要是 tombstone 时仍能填满 top-k。
+- **动态区间重打分（turbopuffer 式，已实现）**：查询探针返回所有保留候选的 `(id, lower=score-err, upper=score+err)`（每段/多段/ tail 先按 id 归并区间）；设 `U_k` 为第 `topn` 小的上界，所有 `lower > U_k` 的行不可能进入精确 top-n，跳过后只把 `lower ≤ U_k` 的候选交给执行层精确打分（`search::choose_rescore`；旧 `budget` 仅作为候选上限/过大时按 upper 截断）。无错误界的 `uncovered` 行始终精确打分。
 
 ### 8.2 best-first 下降
 
 ```
 queue <- heap of Candidate{bound, lower, key}，按 bound 最小优先
-push(root, bound=0, lower=0)
+push(root, bound=0, lower=-inf)   // lower 均为该 metric 的合法分数下界
 while let Some(node) = pop():
-    if metric == L2 && set.kth_upper() exists && !l2_can_beat(node.lower, kth_upper): continue
+    if set.kth_upper() exists && !score_can_beat(node.lower, kth_upper): continue
     if node is leaf:
         if scanned >= budget: break
         admitted = scan all slots (apply RowMask if Some), add(score, err, row_id)
         if admitted > 0 || mask is None: scanned += 1
     else:
         for child in children(node):
-            d = ||q - centroid(child)|| (L2)
-            push(child, bound = if leaf {d} else {lower}, lower = radius_lower(d, radius, metric))
-return set.into_sorted()   // dedup by row id keeping best (score,err)
+            priority = partition_priority(q, centroid, metric)   // L2: ||q-c||; IP/Cos: -q·c
+            lower    = partition_score_lower(q, q_norm, centroid, radius, metric)
+            push(child, bound = priority, lower)
+return set.into_intervals()   // (id, score-err, score+err) union for duplicate ids
 ```
 
-- **排序键必须是质心距离**（`bound` 对叶用 `d`、对枝用 `lower`），不能只用 `d - radius` 当排序键：半径大于距离的稀疏分区会全部并列 0，堆退化成按 key 顺序（实测 recall 从 1.0 跌到 0.85）。
-- `lower` 只用于 L2 剪枝（`lb = max(0, d - R)`，判据 `lb² ≤ d_k+` 为单位换算）；**不 break 只 continue**（后面弹出节点仍可能 lower 更小）。
-- `SearchSet` 与 Cockroach `search_set.go` 同构：容量 `k + extra`（默认 `k + max(k,1024)` 触发剪枝阈值），`maybe_closer(score,err) = score - err ≤ worst.score + worst.err`；同 row id 多份时保留 best 的 `(score,err)` 下界；`into_sorted` 按行去重后截断 k。
+- **排序键必须是质心优先级的 metric 版本**，不能只用 `d - radius` 当排序键：半径大于距离的稀疏分区会全部并列 0，堆退化成按 key 顺序（实测 recall 从 1.0 跌到 0.85）；IP/Cos 必须用 `-q·c` 而不是 L2 距离，否则模长差异会错误排序叶子。
+- `lower` 对三个 metric 都是最终分数单位的安全下界；剪枝统一用 `lower > kth_upper`（**不 break 只 continue**，后面弹出节点仍可能 lower 更小）。
+- `SearchSet` 与 Cockroach `search_set.go` 同构：容量 `k + extra`（默认 `k + max(k,1024)` 触发剪枝阈值），`maybe_closer(score,err) = score - err ≤ worst.score + worst.err`；同 row id 多份时 `into_intervals` 取区间并（保守）；旧 `into_sorted` 仍按行去重截断 k 供旧 API/测试。
 
 ### 8.3 槽位扫描
 
@@ -461,7 +467,8 @@ return set.into_sorted()   // dedup by row id keeping best (score,err)
 
 ### 8.4 精度与重打分
 
-- 1-bit 码只用于粗排和候选池；最终 `#_distance/#_similarity` 与 top-k 顺序由执行层用原始 `f32` 向量精确重算（`BlockCursor::vectors` / `PhysicalKnnScan`）。
+- 1-bit 码只用于粗排和区间候选；最终 `#_distance/#_similarity` 与 top-k 顺序由执行层用原始 `f32` 向量精确重算（`BlockCursor::vectors` / `PhysicalKnnScan`）。
+- **动态重打分**：`KnnProbe` 的 SPANN 分支把各段/`SpannTail` 的 `(id, lower, upper)` 归并后调用 `choose_rescore(intervals, topn, budget)`，只把 `lower ≤ 第 topn 小 upper` 的行放入 `candidates`；新增 `SpannStats::rerank_rows` / `spann_rerank_rows` 记录实际精确重打分行数。当前 64d 聚类测试（3000 行、topn=10）实测：旧固定池 exact=812 行/查询 → 动态选择 133 行/查询（区间候选 1836 条），召回测试仍命中自身 top-1；随机均匀高维数据上误差界较松，动态集合会被 `budget` 截断回旧上限（等价成本）。
 - 重打分按 64 行一批流式解码，只保留每批 top-n，最终合并；内存峰值与候选池解耦。
 - 单测与基准覆盖：`search::*`、`quantize::*`、`index::spann`（`encode_none_reproduces_the_exact_top_k`、`rabitq_keeps_recall_high`、`tight_cluster_reproduces_the_exact_top_k`）、`storage` 的 `MemStore↔MmapStore` 一致性矩阵（3 metric × k/beam/filter），以及 executor 端到端 `spann_*` 测试；基准见 `SPANN_BENCH.md`。
 
@@ -488,9 +495,11 @@ return set.into_sorted()   // dedup by row id keeping best (score,err)
 
 三条路径（`knn_candidates` SPANN 分支）：
 
-1. **极低选择性捷径**：`allowed` 有显式 admit 集合、`admitted ≤ 4096` 且 `admitted × 32 ≤ live`（约 ≤3% 选择性）时，直接把 `allowed` 枚举出的行作为 `uncovered` 交给精确打分（不进树、不加载索引）。原因：树里掩码是在读页后按槽判断的，1% 选择性的表上走完整棵树要读所有叶页；而按行精确扫只 touch 被允许的行。此路径只针对"存在列式可求值的谓词并已被求成位图"的情形（D6 的核心要求仍然满足：不是全表扫；非列式可求值的 filter 仍由上层走精确扫）。
-2. **中高选择性（位图下沉）**：`search_filtered` 把 `allowed` 传进 `ChunkChain/SpannIndex`，逐槽测试；只有命中 ≥1 的叶才消耗 beam；宽度不足时先 ×2 重试最多 3 次，仍不够则 `search_admitted_exact`（`beam = usize::MAX`，仍按槽过滤）——保证"允许行存在时不能少于 k 行"。候选池截断发生在合并之后。
-3. **tombstone-only 掩码**（无谓词但有删除）：`allowed` 是 `all_true.with_excluded`；每槽过滤掉墓碑行，并按 `members/live` 放大宽度/池（§8.1）。
+1. **成本模型驱动的被允许行精确路径**：当 `allowed` 有显式 admit 集合时，比较精确扫被允许行与掩码树查询的字节成本（`exact_admitted_cheaper`）：
+   `exact = admitted × 4·dim`；`tree = live × (20 + ceil(dim/8)) + budget × 4·dim`；`exact ≤ tree` 时直接把 `allowed.iter()` 交给精确打分（不进树），不再使用固定 4096 行/1/32 阈值。阈值随维度变化：1536d ≈3.5%、128d ≈7%、4d 几乎任何“真子集”都走精确扫；测试覆盖 `spann_filter_cost_model_is_dimension_aware`，4d 极低选择性测试断言只 fetch/rescore 30 行。
+2. **中等/高选择性（位图下沉 + 动态重打分）**：`search_filtered_intervals` 把 `allowed` 传进 `ChunkChain/SpannIndex` 逐槽测试，只有命中 ≥1 的叶消耗 beam；宽度最多 ×2 重试 3 次，且完成条件改为保留 **`topn` 个候选**（非旧 rerank pool `budget`，因此不再因凑不满 `budget` 触发全树扫描）；随后多段与 `SpannTail` 的区间归并、`choose_rescore` 只精确打分可能进入 top-n 的行。仅当区间候选少于 `topn` 且成本模型判定全树掩码扫描比 admitted-row 精确扫更便宜时才 `search_admitted_exact_intervals` 全树掩码扫描（仍按槽过滤，不退回全表向量精确扫）。测试 `spann_medium_selective_filter_uses_tree_intervals` 覆盖 64d 50% filter 的树区间路径并与精确扫逐行一致。
+3. **tombstone-only 掩码**（无谓词但有删除）：`allowed` 是 `all_true.with_excluded`；每槽过滤掉墓碑行，并按 `members/live` 放大宽度/池（§8.1）；`allowed.len()` 为 `None` 不走显式 admit 成本捷径。
+4. **非列式谓词**仍由上层回退全表精确扫（二级索引/谓词位图构造优化在 §12 路线图）。
 
 ### 8.7 召回监控与遥测
 
@@ -542,9 +551,9 @@ CREATE INDEX idx ON t (vec) USING SPANN WITH (
 
 ## 11. 测试与验收
 
-- **算法层**（`cargo test -p index spann --lib`，63+ passed）：旋转正交/可重现、误差界、kmeans 平衡/确定性/pinned、IncrIndex 键稳定/不丢行/召回/合并门/横向分裂、memory 与码宽、PageTree 预算与 delta 页完整性。
-- **格式层**（`cargo test -p storage spann --lib`，21 passed）：往返、槽页对齐、1 字节翻转 CRC 拒绝、截断/魔数/版本/选项不匹配拒绝、关键 chunk 保 key 不重编号、增量树经 chunk 往返、MemStore↔MmapStore 操作等价、链 delta 覆盖所有行、coverage 缺口检测。
-- **执行层端到端**（`cargo test -p executor spann --lib`，新增后 36 passed / 4 ignored bench）：DDL 校验、自查询、重启后从 chunk 加载并确认走索引、插入在 dump 前可见、删除剪 tail、根/段上限 dump、telemetry、filter 下推与未覆盖合并、单一/多段合并、`CREATE INDEX` 复用内存树、flat 降级、链层缺失回退精确扫（新增）、delta 层发布并跨重启恢复（新增）、封存段删除后仍可查且与精确扫一致（新增）、极低选择性 filter 精确打分（新增）。
+- **算法层**（`cargo test -p index spann --lib`，69 passed / 2 ignored）：旋转正交/可重现、误差界、kmeans 平衡/确定性/pinned、IncrIndex 键稳定/不丢行/召回/合并门/横向分裂、memory 与码宽、PageTree 预算与 delta 页完整性；新增 `choose_rescore` 区间保证、三 metric 下界合法性、metric-aware 路由优先级、cosine 模长差异与 IP 保范数精确对照、stale root level 下的真实深度 cap 测试。
+- **格式层**（`cargo test -p storage spann --lib`，21 passed）：往返、槽页对齐、1 字节翻转 CRC 拒绝、截断/魔数/版本/选项不匹配拒绝、关键 chunk 保 key 不重编号、增量树经 chunk 往返、MemStore↔MmapStore 操作等价、链 delta 覆盖所有行、coverage 缺口检测（cosine 归一化后三 metric 等价矩阵继续通过）。
+- **执行层端到端**（`cargo test -p executor spann --lib`，41 passed / 4 ignored bench）：DDL 校验、自查询、重启后从 chunk 加载并确认走索引、插入在 dump 前可见、删除剪 tail、根/段上限 dump、telemetry（新增 `spann_rerank_rows`）、filter 下推与未覆盖合并、单一/多段合并、`CREATE INDEX` 复用内存树、flat 降级、链层缺失回退精确扫、delta 层发布并跨重启恢复、封存段删除后仍可查且与精确扫一致、极低选择性 filter 精确打分、`spann_cosine_handles_varying_norms` 端到端 cosine、`spann_medium_selective_filter_uses_tree_intervals` 50% 64d filter 树区间路径、维度感知成本模型单测、按段 optimize 决策单测、动态重打分 1836 区间→133 精确重打分（旧固定池 812）验证。
 - **崩溃/soak**：`rust_engine/scripts/soak_kill9.sh` 含 `INFINITY_CRASH_SPANN_DELTA` 注入点，验证写 delta 后、写记录前 abort → 重启旧链仍可回答、孤儿文件被清理。
 - **基准**：`docs/SPANN_BENCH.md`（20k/200k×1536d、构建/查询/等延迟对比；注意其中数字早于本次改动，重跑后以新基准为准）；规模与选型对照见 §13 与 `HNSW_BENCH.md`。
 - **未完成的验收**：50M×1536d / 8GB RAM 口径、cold-cache p99、S3 后端、多段并行调度下的等延迟回收曲线（§12）。
@@ -557,20 +566,20 @@ CREATE INDEX idx ON t (vec) USING SPANN WITH (
 
 - 每 segment 独立树 + 稳定 key 增量树（`IncIndex`）+ 页化 delta 写（`PageTree`）+ 只读 mmap `ChunkChain` + catalog 记录链。
 - 质量：质心冻结、平衡 2-way split（pinned）、多路大分裂、深度上限横向分裂、合并邻接门/逐行分派、侧向半径传播、误差界剪枝与重打分。
+- P0 已实现（2026-12-19）：①维度感知 filter 成本模型 + 过滤树下降按 `topn` 早停、不再因凑不满旧 pool 全树扫；②cosine 索引内归一化 + IP/cosine metric-aware 路由与 Cauchy-Schwarz 分数下界、统一 L2 平方剪枝；③`SearchSet::into_intervals` + `choose_rescore` 动态区间重打分 + `spann_rerank_rows` telemetry；④PageTree 用真实 `leaf_depth` 守 `MAX_DEPTH` + optimize 按段死行统计只重建受影响 segment。
 - 资源：PageTree 页/脏字节预算、tail 行数上限与自主 dump、tail 内存记账、映射页释放、后台 drain tick、每索引单构建去重/可取消。
-- 正确性：chunk CRC/版本/选项校验、链完整性校验（新增）、覆盖前缀契约（新增）、filter 下推 + 极低选择性精确路径（新增）、删除不触发 O(n) 行号遍历（新增）、崩溃窗口回退与孤儿回收。
-- 运维：DDL 参数白名单与校验、`SHOW INDEX` telemetry、`RecallMonitor`、optimize（死行 ≥20% / 层数超限 / 缺口）与 compaction 重建。
+- 正确性：chunk CRC/版本/选项校验、链完整性校验（新增）、覆盖前缀契约（新增）、filter 下推 + 成本模型驱动的被允许行精确路径（新增）、删除不触发 O(n) 行号遍历（新增）、崩溃窗口回退与孤儿回收。
+- 运维：DDL 参数白名单与校验、`SHOW INDEX` telemetry（含 `spann_rerank_rows`）、`RecallMonitor`、optimize（按段死行 ≥20% / 层数超限 / 缺口，只重建受影响 segment）与 compaction 重建。
 
 ### 12.2 路线图（按优先级）
 
 1. **对象存储（S3）与增量校验**：抽象 `ObjectStore`（put/get_range/head/delete，不提供 list；manifest 仍由 catalog 记录承担，或在纯对象存储下引入按段的 manifest 对象）；`FileIndex` 支持按节范围取字节、按需 CRC（不在打开时读全对象）；chunk 上传按段整体上传/卸载；缓存层（页缓存 LRU）替代 mmap 假设。
 2. **按段懒加载与并行查询调度**：当前第一次查询把整个索引（所有段所有层）一次映射+CRC；改为按段加载（`spann_lazy_load` 复用已加载段，新段只加载自己），查询调度把 segment 维度真正并行起来（目前仅 `map_cpu_bound` 每段一个任务，多段大索引需要任务池/预算）。加载失败（无链/链被拒）目前每次查询都会重试 `spann_lazy_load`（catalog 读取 + 打开 chunk + 告警日志），应缓存降级态到下次发布/cleanup，避免损坏索引成为查询放大源。
-3. **动态重打分（turbopuffer 式）**：用 `SearchSet` 已保存的 `(score, err)` 区间决定重打分集合（best-case ≤ top-k worst-case 才取出），替代固定 `candidate_budget` 的过量取回；需要把 `SearchSet` 的区间信息透出到执行层分批重打分循环。
-4. **过滤更强下推**：为低-中选择性 filter 建立候选分区剪枝（例如利用 per-leaf row-id 范围/二级索引精确命中集合决定探针），当前极低选择性命中 admit 集合直扫，中高选择性走掩码树下降（最坏仍读所有叶页）。
-5. **更省内存的增量树**：tail `IncIndex` 的 `members/pending` 两段 Vec 与每节点 `OnceLock<Vec<f32>>` 旋转质心在分区多时仍是常数倍行内存；可按需缓存/分配器；右侧 `Vec` 收缩。
-6. **删除/合并质量**：端到端持续删除→merge→optimize 的 recall 稳定性门禁与死行阈值自调（当前固定 20%）；低层稀疏叶的 collapse 策略。
-7. **格式与增量树演进**：`encode=none` 落盘（§4 预留 Sec E）；`VERSION` bump 与跨版本重建工具；按需分节 CRC；compact 后的段树复用/增量重建（减少 `rebuild_compacted_spann` 的全量重训）；PageTree 在 delta split 后回溯维护祖先 `level`/根高度（当前增量页只写 `level=2`，深度上限判断依赖根页 `level`，与真实最长路径可能不同步，读端搜索不受影响但会削弱 `MAX_DEPTH` 约束）。
-8. **指标与告警**：把 `spann_early_stop_ratio`、`spann_refused`、`spann_build_progress`、`spann_fixup_steps` 接入更细的延迟直方图/告警；为 `optimize` 增加限流/预算。
+3. **过滤更强下推**：中等选择性区间路径已去掉“凑不满旧 budget 全树扫”的悬崖，但大表（如 50M 行 × 1536d）的 5–20% 过滤仍缺分区剪枝；下一步为 per-leaf row-id 范围/二级索引命中集合决定探针，并扩展非列式谓词到二级索引位图。
+4. **更省内存的增量树**：tail `IncIndex` 的 `members/pending` 两段 Vec 与每节点 `OnceLock<Vec<f32>>` 旋转质心在分区多时仍是常数倍行内存；可按需缓存/分配器；右侧 `Vec` 收缩。
+5. **删除/合并质量**：端到端持续删除→merge→optimize 的 recall 稳定性门禁与死行阈值自调（当前固定 20%，按段统计已做，还没有叶级死行回收）；低层稀疏叶的 collapse 策略。
+6. **格式与增量树演进**：`encode=none` 落盘（§4 预留 Sec E）；`VERSION` bump 与跨版本重建工具；按需分节 CRC；compact 后的段树复用/增量重建（减少 `rebuild_compacted_spann` 的全量重训）；PageTree 在 delta split 后回溯维护祖先 `level`/根高度字段（深度上限判断已改为真实 `leaf_depth` + 根 level 双保险，但 `FileIndex::height()` 的 `meta(root).level` 在纯 delta 生长链上仍可能滞后，仅影响展示/高度精度，读端搜索不依赖）。
+7. **指标与告警**：把 `spann_early_stop_ratio`、`spann_refused`、`spann_build_progress`、`spann_fixup_steps`、`spann_rerank_rows` 接入更细的延迟直方图/告警；为 `optimize` 增加限流/预算。
 
 ---
 
@@ -597,3 +606,4 @@ SPANN 的价值前提不是"比 HNSW 更快"，而是**高维 + 数据超过内�
 | 2026-11-16 ~ 2026-11-18 | 初版与多轮修订：确定 D1–D6、自适应参数、out-of-core、区间覆盖回退、filter 下沉、多租户资源模型；`§0.1/§6.5` 提出 `ver = 3` 跨段子树 chunk + manifest/CURRENT + `ObjectStore` 目标形态 |
 | 2026-11-19 ~ 2026-11-21 | 实现侧收敛为：**每 segment 独立树 + 稳定创建序 key + chunk delta 链（catalog 记录即 manifest）+ PageTree 页化写 + IncIndex tail**；实现 pinned kmeans、分块 SIMD 赋值、采样估中心、删除/优化/telemetry、spann_chain 等 |
 | 2026-12-19 | **按生产版重写本文**：废弃跨段 `ver=3` 草案并说明原因；对齐实际 `VERSION=1` 格式与每段链；固化质量不变式 I1–I12 与 merge 门；新增/修正覆盖契约（catalog 连续前缀 + 范围枚举，删除不再 O(n) 遍历 row_ids，加载/发布整链校验）；`SpannHandle::search` 用 `len()` 替代 `row_ids()`；新增极低选择性 filter 精确直扫；补充失败语义、资源账、参数、测试与路线图 |
+| 2026-12-19（P0） | 在 64d 聚类 3000 行 topn10 实测：动态区间重打分把旧固定池 812 行/查询降为 133 行/查询（区间候选 1836）；实现维度感知 filter 成本模型（1536d≈3.5%、128d≈7%、4d≈全子集）与 `topn` 早停；实现 cosine 索引内归一化 + IP/cosine metric-aware 路由/Cauchy 下界；PageTree `leaf_depth` 真实深度守 `MAX_DEPTH`；optimize 按段死行统计只重建受影响 segment；修复 `query_metric_norm`/`scan_leaf` 用 `l2_sq(v,v)` 误当范数平方的 bug（改用 `dot(v,v)`） |

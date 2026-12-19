@@ -265,6 +265,7 @@ impl SpannTail {
     /// because the tail is bounded by the dump trigger (`max_partition_size ×
     /// 64` rows) - the same bound the flat candidate list had, without the raw
     /// vectors behind it.
+    #[cfg(test)]
     pub(crate) fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
         let tree = recover_poisoned(self.tree.read(), "tail tree");
         let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
@@ -275,19 +276,33 @@ impl SpannTail {
         hits
     }
 
-    pub(crate) fn search_filtered(
+    pub(crate) fn search_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        beam: Option<usize>,
+    ) -> Vec<(u64, f32, f32)> {
+        let tree = recover_poisoned(self.tree.read(), "tail tree");
+        let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
+        let budget = self.budget(&tree, beam);
+        let mut hits = tree.search_intervals(q, k + dead.len() as usize, budget);
+        hits.retain(|(id, _, _)| !dead.contains(*id));
+        hits
+    }
+
+    pub(crate) fn search_filtered_intervals(
         &self,
         q: &[f32],
         k: usize,
         beam: Option<usize>,
         allowed: &common::RowMask,
-    ) -> Vec<(u64, f32)> {
+    ) -> Vec<(u64, f32, f32)> {
         let tree = recover_poisoned(self.tree.read(), "tail tree");
         let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
         let budget = self.budget(&tree, beam);
-        let mut hits = tree.search_masked(q, k + dead.len() as usize, budget, Some(allowed));
-        hits.retain(|(id, _)| !dead.contains(*id));
-        hits.truncate(k);
+        let mut hits =
+            tree.search_masked_intervals(q, k + dead.len() as usize, budget, Some(allowed));
+        hits.retain(|(id, _, _)| !dead.contains(*id));
         hits
     }
 
@@ -434,6 +449,7 @@ pub(crate) enum SpannHandle {
 
 /// Orders a union of per-chunk answers the way the metric ranks, so truncating
 /// it keeps the global best rather than each chunk's best.
+#[cfg(test)]
 fn merge_chunks(merged: &mut [(u64, f32)]) {
     // Ascending, for every metric: `FileIndex::search` already answers "smaller is
     // better" (ip is `−⟨o,q⟩`, cosine is `−cos`), so reversing the order for those
@@ -456,6 +472,7 @@ impl SpannHandle {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
         let hits = self.search_bounded(q, k, beam).await;
         // The beam is a **work** bound, not a correctness one: `beam`/`nprobe`
@@ -483,6 +500,7 @@ impl SpannHandle {
     }
 
     /// [`Self::search`] with the bound applied and no completion rule.
+    #[cfg(test)]
     async fn search_bounded(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
         match self {
             SpannHandle::Memory(index) => index.search(q, k, beam),
@@ -597,104 +615,123 @@ impl SpannHandle {
         Some(merged)
     }
 
-    /// [`Self::search`] restricted to the rows a statement admits.
-    ///
-    /// The tree's descent is not filter-aware - a partition either holds rows
-    /// the bitmask admits or it does not, and the reference compares the slot's
-    /// `row_id` while it reads the slot (`§12.5`). This asks for a bigger
-    /// candidate list first and keeps the admitted rows, which is the same
-    /// answer for a filter whose selectivity is not tiny, and the caller's
-    /// `uncovered` fallback covers the rest.
-    pub(crate) async fn search_filtered(
+    /// Interval candidates for the dynamic rescoring path: `(id, lower,
+    /// upper)` in the metric's score units, merged across segments.
+    pub(crate) async fn search_intervals(
         &self,
         q: &[f32],
         k: usize,
         beam: Option<usize>,
+    ) -> Vec<(u64, f32, f32)> {
+        let first = self.search_bounded_intervals(q, k, beam, None).await;
+        let held = self.len();
+        if first.len() >= k || beam.is_none() || first.len() >= held {
+            return first;
+        }
+        self.search_bounded_intervals(q, k, Some(usize::MAX), None)
+            .await
+    }
+
+    /// Filtered interval candidates. Width is widened up to three times until
+    /// `wanted` distinct rows are retained; no exhaustive whole-tree fallback
+    /// happens here — the caller chooses admitted-row exact scanning versus a
+    /// full tree based on the byte cost model.
+    pub(crate) async fn search_filtered_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        wanted: usize,
+        beam: Option<usize>,
         allowed: &common::RowMask,
-    ) -> Vec<(u64, f32)> {
+    ) -> Vec<(u64, f32, f32)> {
         if k == 0 || allowed.is_empty() {
             return Vec::new();
         }
-        // The mask is tested per slot inside the tree now (`search_filtered`),
-        // so a short answer means the **beam** was too narrow, not the candidate
-        // pool. Widening the beam costs centroid distances; widening the pool
-        // costs decoded rows - which is why the old `k / selectivity` version
-        // asked for the whole table at 1% selectivity.
-        // One mask for every segment: the bitmap is rows of the whole table, and
-        // a per-chunk copy would rebuild it once per segment per attempt.
-        // One shared mask for every segment: the bitmap is rows of the whole
-        // table, and a per-chunk rebuild would redo it once per segment per
-        // attempt. `RowMask` is `Clone` and its inner sets are treemaps, so the
-        // clone shares nothing but costs a container copy, not a row copy.
-        let ids: Arc<common::RowMask> = Arc::new(allowed.clone());
+        let wanted = wanted.max(1);
         let mut width = beam.unwrap_or(DEFAULT_SEARCH_BEAM).max(1);
+        let mut last = Vec::new();
         for _attempt in 0..3 {
-            let mut hits = match self {
-                SpannHandle::Memory(index) => index.search_filtered(q, k, Some(width), &ids),
-                SpannHandle::File(chains) => {
-                    let per_chunk: Vec<Vec<(u64, f32)>> = if chains.len() > 1 {
-                        let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains
-                            .iter()
-                            .map(|entry| Arc::clone(&entry.chain))
-                            .collect();
-                        let shared_query: Arc<[f32]> = Arc::from(q);
-                        let shared_ids = Arc::clone(&ids);
-                        let workers = chains.len();
-                        match index::parallel::map_cpu_bound(items, workers, move |chain| {
-                            Ok(chain.search_filtered(
-                                shared_query.as_ref(),
-                                k,
-                                Some(width),
-                                &shared_ids,
-                            ))
-                        })
-                        .await
-                        {
-                            Ok(answers) => answers,
-                            Err(_) => chains
-                                .iter()
-                                .map(|entry| entry.chain.search_filtered(q, k, Some(width), &ids))
-                                .collect(),
-                        }
-                    } else {
-                        chains
-                            .iter()
-                            .map(|entry| entry.chain.search_filtered(q, k, Some(width), &ids))
-                            .collect()
-                    };
-                    let mut merged: Vec<(u64, f32)> = per_chunk.into_iter().flatten().collect();
-                    merge_chunks(&mut merged);
-                    merged.truncate(k);
-                    merged
-                }
-            };
-            if hits.len() >= k {
-                hits.truncate(k);
-                return hits;
+            last = self
+                .search_bounded_intervals(q, k, Some(width), Some(allowed))
+                .await;
+            if last.len() >= wanted {
+                break;
             }
-            // A short answer means the beam did not reach enough leaves that
-            // hold admitted rows. Widen it, then **fall back to the whole
-            // tree**: the beam is a work bound, not a correctness one, so a
-            // selective filter must not answer fewer than `k` rows while
-            // admitted rows remain. The exhaustive attempt walks every leaf
-            // that holds an admitted row and is still cheaper than letting the
-            // caller's exact scan re-read the table.
             width = (width * 2).min(MAX_RERANK_CANDIDATES);
         }
-        let mut hits = match self {
-            SpannHandle::Memory(index) => index.search_admitted_exact(q, k, &ids),
+        last
+    }
+
+    pub(crate) async fn search_admitted_exact_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        allowed: &common::RowMask,
+    ) -> Vec<(u64, f32, f32)> {
+        self.search_bounded_intervals(q, k, Some(usize::MAX), Some(allowed))
+            .await
+    }
+
+    async fn search_bounded_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        beam: Option<usize>,
+        allowed: Option<&common::RowMask>,
+    ) -> Vec<(u64, f32, f32)> {
+        match self {
+            SpannHandle::Memory(index) => match allowed {
+                Some(allowed) => index.search_filtered_intervals(q, k, beam, allowed),
+                None => index.search_intervals(q, k, beam),
+            },
             SpannHandle::File(chains) => {
-                let mut merged: Vec<(u64, f32)> = chains
-                    .iter()
-                    .flat_map(|entry| entry.chain.search_admitted_exact(q, k, &ids))
-                    .collect();
-                merge_chunks(&mut merged);
-                merged.truncate(k);
-                merged
+                let per_chunk: Vec<Vec<(u64, f32, f32)>> = if chains.len() > 1 {
+                    let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains
+                        .iter()
+                        .map(|entry| Arc::clone(&entry.chain))
+                        .collect();
+                    let shared_query: Arc<[f32]> = Arc::from(q);
+                    let shared_allowed: Option<Arc<common::RowMask>> =
+                        allowed.cloned().map(Arc::new);
+                    let workers = chains.len();
+                    match index::parallel::map_cpu_bound(items, workers, move |chain| {
+                        Ok(match shared_allowed.as_ref() {
+                            Some(allowed) => chain.search_filtered_intervals(
+                                shared_query.as_ref(),
+                                k,
+                                beam,
+                                allowed,
+                            ),
+                            None => chain.search_intervals(shared_query.as_ref(), k, beam),
+                        })
+                    })
+                    .await
+                    {
+                        Ok(answers) => answers,
+                        Err(_) => chains
+                            .iter()
+                            .map(|entry| match allowed {
+                                Some(allowed) => {
+                                    entry.chain.search_filtered_intervals(q, k, beam, allowed)
+                                }
+                                None => entry.chain.search_intervals(q, k, beam),
+                            })
+                            .collect(),
+                    }
+                } else {
+                    chains
+                        .iter()
+                        .map(|entry| match allowed {
+                            Some(allowed) => {
+                                entry.chain.search_filtered_intervals(q, k, beam, allowed)
+                            }
+                            None => entry.chain.search_intervals(q, k, beam),
+                        })
+                        .collect()
+                };
+                index::spann::search::merge_intervals(per_chunk, MAX_INTERVAL_ENTRIES)
             }
-        };
-        hits.truncate(k);
-        hits
+        }
     }
 
     /// `(partitions, height)`, reported by `SHOW INDEX` (§16.4).
@@ -767,6 +804,8 @@ impl SpannHandle {
 pub(crate) struct SpannStats {
     queries: std::sync::atomic::AtomicU64,
     candidates: std::sync::atomic::AtomicU64,
+    /// Rows actually handed to exact vector rescoring by dynamic selection.
+    rerank_rows: std::sync::atomic::AtomicU64,
     beam: std::sync::atomic::AtomicU64,
     /// Queries whose search returned fewer candidates than the budget allowed:
     /// the beam ran out of partitions before the pool filled, i.e. the search
@@ -806,6 +845,7 @@ pub(crate) struct SpannStats {
 pub(crate) struct SpannStatsSnapshot {
     pub queries: u64,
     pub candidates_per_query: f64,
+    pub rerank_rows_per_query: f64,
     pub beam_actual: f64,
     pub early_stop_ratio: f64,
     pub rebuilds: u64,
@@ -830,6 +870,12 @@ impl SpannStats {
         }
     }
 
+    /// Adds the exact-rescoring rows chosen by dynamic interval selection.
+    pub(crate) fn record_rerank(&self, rows: usize) {
+        self.rerank_rows
+            .fetch_add(rows as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> SpannStatsSnapshot {
         use std::sync::atomic::Ordering;
         let queries = self.queries.load(Ordering::Relaxed);
@@ -843,6 +889,7 @@ impl SpannStats {
         SpannStatsSnapshot {
             queries,
             candidates_per_query: per(self.candidates.load(Ordering::Relaxed)),
+            rerank_rows_per_query: per(self.rerank_rows.load(Ordering::Relaxed)),
             beam_actual: per(self.beam.load(Ordering::Relaxed)),
             early_stop_ratio: per(self.early_stops.load(Ordering::Relaxed)),
             rebuilds: self.rebuilds.load(Ordering::Relaxed),
@@ -958,6 +1005,11 @@ pub(crate) const DEFAULT_RERANK_MULTIPLIER: usize = 50;
 /// with `beam` (Cockroach allows beam up to 2048, which asks for 3650 rows at
 /// k = 100).
 pub(crate) const MAX_RERANK_CANDIDATES: usize = 1024;
+
+/// Cap on the interval candidates merged from all segments before dynamic
+/// rescoring selection (`choose_rescore`). Larger than any normal pool; a
+/// multi-segment query keeps the best-lower-bound entries when exceeded.
+pub(crate) const MAX_INTERVAL_ENTRIES: usize = 16_384;
 
 /// The candidate budget for one query: Cockroach's `IncreaseRerankResults`.
 ///
@@ -1244,8 +1296,9 @@ impl crate::Engine {
              spann_chunks = {chunks}, \
              spann_max_open_chunks = {}, spann_degraded = {degraded}, \
              spann_compaction_backlog = {backlog}, \
-             spann_candidates_per_query = {:.1}, spann_beam_actual = {:.1}, \
-             spann_early_stop_ratio = {:.3}, spann_recall_estimate = {recall}, \
+             spann_candidates_per_query = {:.1}, spann_rerank_rows = {:.1}, \
+             spann_beam_actual = {:.1}, spann_early_stop_ratio = {:.3}, \
+             spann_recall_estimate = {recall}, \
              spann_directory_bytes = {directory_bytes}, spann_chain_layers = {layers}, \
              spann_mapped_bytes = {}, spann_pages_released = {}, \
              spann_rebuilds = {}, spann_deltas = {}, spann_refused = {}, \
@@ -1256,6 +1309,7 @@ impl crate::Engine {
             opts.adaptive_beam,
             self.max_open_chunks_per_index(),
             stats.candidates_per_query,
+            stats.rerank_rows_per_query,
             stats.beam_actual,
             stats.early_stop_ratio,
             storage::buffer::mapped::mapped_bytes(),

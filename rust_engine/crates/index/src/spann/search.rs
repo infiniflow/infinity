@@ -30,6 +30,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 
 use super::PartitionKey;
+use crate::vector::{dot, l2_sq, Metric};
 
 /// One result slot. `score` is the estimate, `err` the bound on its error.
 #[derive(Clone, Copy, Debug)]
@@ -122,6 +123,63 @@ pub fn radius_lower(distance: f32, radius: f32, metric: crate::vector::Metric) -
         (distance - radius).max(0.0)
     } else {
         distance
+    }
+}
+
+/// Priority key of a partition under `metric` (smaller is better, the same
+/// direction as the score returned by `metric_score`):
+///
+/// * L2: Euclidean distance to the centroid;
+/// * Ip: `-q·c` (the best inner product ranks first);
+/// * Cos: `-q̂·c` (the query is already unit-normalized).
+pub fn partition_priority(q: &[f32], centroid: &[f32], metric: Metric) -> f32 {
+    if metric.is_l2() {
+        l2_sq(q, centroid).max(0.0).sqrt()
+    } else {
+        -dot(q, centroid)
+    }
+}
+
+/// A valid lower bound on the **final score** of every row in a child sphere
+/// `(centroid, radius)`, in the same units as `SearchSet`'s scores:
+///
+/// * L2: `max(0, ‖q-c‖-R)²` (squared distance, matching `metric_score`);
+/// * Ip: `-q·c - ‖q‖·R` (Cauchy-Schwarz: `q·o >= q·c - ‖q‖R`);
+/// * Cos: `-q̂·c - R` (the query is unit, and members are unit, so
+///   `q̂·o = q̂·c + q̂·(o-c) >= q̂·c - R`).
+///
+/// For L2 `q_norm` is unused; for Ip it is `‖q‖`; for Cos the query must be
+/// normalized first and `q_norm` is `1.0`.
+pub fn partition_score_lower(
+    q: &[f32],
+    q_norm: f32,
+    centroid: &[f32],
+    radius: f32,
+    metric: Metric,
+) -> f32 {
+    match metric {
+        Metric::L2 => {
+            let reach = (l2_sq(q, centroid).max(0.0).sqrt() - radius.max(0.0)).max(0.0);
+            reach * reach
+        }
+        Metric::Ip => -dot(q, centroid) - q_norm * radius.max(0.0),
+        Metric::Cos => -dot(q, centroid) - radius.max(0.0),
+    }
+}
+
+/// Whether a node whose true scores are all `>= lower` can still contribute to
+/// the top-k given the incumbent upper bound `kth_upper` (both in score units).
+pub fn score_can_beat(lower: f32, kth_upper: f32) -> bool {
+    lower <= kth_upper
+}
+
+/// The `‖q‖` factor `partition_score_lower` needs for `metric` (assumes the
+/// cosine query has already been normalized).
+pub fn query_metric_norm(q: &[f32], metric: Metric) -> f32 {
+    match metric {
+        Metric::L2 => 0.0,
+        Metric::Ip => dot(q, q).max(0.0).sqrt(),
+        Metric::Cos => 1.0,
     }
 }
 
@@ -249,6 +307,38 @@ impl SearchSet {
         out
     }
 
+    /// Every surviving entry as `(row_id, lower, upper)` intervals, one per
+    /// row id.
+    ///
+    /// A row named more than once (the transient duplicate a merge can leave
+    /// in two leaves) gets the union of its intervals: both bounds contain the
+    /// true score, so the union is the conservative interval. This is the
+    /// input of dynamic rescoring (`choose_rescore`).
+    pub fn into_intervals(self) -> Vec<(u64, f32, f32)> {
+        let mut by_id: HashMap<u64, (f32, f32)> = HashMap::with_capacity(self.heap.len());
+        for e in self.heap.into_iter() {
+            let lower = e.score - e.err;
+            let upper = e.score + e.err;
+            by_id
+                .entry(e.id)
+                .and_modify(|(lo, hi)| {
+                    *lo = lo.min(lower);
+                    *hi = hi.max(upper);
+                })
+                .or_insert((lower, upper));
+        }
+        let mut out: Vec<(u64, f32, f32)> = by_id
+            .into_iter()
+            .map(|(id, (lower, upper))| (id, lower, upper))
+            .collect();
+        out.sort_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        out
+    }
+
     /// Best-first without consuming (the tree descent reads the frontier).
     pub fn best(&self) -> Option<(u64, f32)> {
         self.heap
@@ -256,6 +346,84 @@ impl SearchSet {
             .map(|e| (e.id, e.score))
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
+}
+
+/// Chooses the rows that exact rescoring must score from `(id, lower, upper)`
+/// intervals.
+///
+/// Let `U_k` be the `topn`-th smallest upper bound. Every row with
+/// `lower > U_k` loses to at least `topn` rows whose true scores are no larger
+/// than their upper bounds, so it cannot enter the true top-`topn` and can
+/// skip the I/O. Every remaining row has `lower <= U_k` and is returned,
+/// subject to `cap` (the old fixed pool size; only truncates when the
+/// intervals are so wide that dynamic selection would not save any work).
+pub fn choose_rescore(intervals: &[(u64, f32, f32)], topn: usize, cap: usize) -> (Vec<u64>, usize) {
+    let topn = topn.max(1);
+    if intervals.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let selected = if intervals.len() <= topn {
+        intervals.to_vec()
+    } else {
+        let mut uppers: Vec<f32> = intervals.iter().map(|(_, _, upper)| *upper).collect();
+        let nth = topn - 1;
+        uppers.select_nth_unstable_by(nth, |a, b| a.total_cmp(b));
+        let threshold = uppers[nth];
+        let eps = 1e-6 * (1.0 + threshold.abs());
+        let limit = threshold + eps;
+        intervals
+            .iter()
+            .copied()
+            .filter(|(_, lower, _)| *lower <= limit)
+            .collect()
+    };
+    let eligible = selected.len();
+    let mut kept = selected;
+    if cap > 0 && kept.len() > cap {
+        kept.sort_by(|a, b| {
+            a.2.total_cmp(&b.2)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        kept.truncate(cap);
+    } else {
+        kept.sort_by(|a, b| {
+            a.1.total_cmp(&b.1)
+                .then_with(|| a.2.total_cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+    }
+    (kept.into_iter().map(|(id, _, _)| id).collect(), eligible)
+}
+
+/// Merges per-segment/tail intervals conservatively (union per row id) and
+/// caps the result to `cap` by the smallest lower bounds.
+pub fn merge_intervals(mut parts: Vec<Vec<(u64, f32, f32)>>, cap: usize) -> Vec<(u64, f32, f32)> {
+    let mut by_id: HashMap<u64, (f32, f32)> = HashMap::new();
+    for intervals in parts.drain(..) {
+        for (id, lower, upper) in intervals {
+            by_id
+                .entry(id)
+                .and_modify(|(lo, hi)| {
+                    *lo = lo.min(lower);
+                    *hi = hi.max(upper);
+                })
+                .or_insert((lower, upper));
+        }
+    }
+    let mut out: Vec<(u64, f32, f32)> = by_id
+        .into_iter()
+        .map(|(id, (lower, upper))| (id, lower, upper))
+        .collect();
+    out.sort_by(|a, b| {
+        a.1.total_cmp(&b.1)
+            .then_with(|| a.2.total_cmp(&b.2))
+            .then_with(|| a.0.cmp(&b.0))
+    });
+    if cap > 0 && out.len() > cap {
+        out.truncate(cap);
+    }
+    out
 }
 
 /// The beam width at `level` (Cockroach's `beamSize /= 2^(level-LeafLevel)`).
@@ -449,5 +617,118 @@ mod tests {
         assert!(!l2_can_beat(0.6, 0.25));
         // A bound of exactly √kth is still admissible (ties are kept).
         assert!(l2_can_beat(0.5, 0.25));
+    }
+
+    /// Dynamic rescoring keeps every row that can still enter the true top-n
+    /// (`lower <= kth smallest upper`) and skips the rest.
+    #[test]
+    fn choose_rescore_keeps_every_possible_top_row() {
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32 / 16_777_216.0
+        };
+        let n = 1000usize;
+        let topn = 10usize;
+        let mut intervals = Vec::with_capacity(n);
+        let mut true_scores = Vec::with_capacity(n);
+        for id in 0..n {
+            let truth = next() * 10.0;
+            let noise = (next() - 0.5) * 0.08;
+            let err = 0.04;
+            let estimate = truth + noise;
+            assert!((estimate - truth).abs() <= err + 1e-5);
+            true_scores.push((truth, id as u64));
+            intervals.push((id as u64, estimate - err, estimate + err));
+        }
+        let (selected, eligible) = choose_rescore(&intervals, topn, n);
+        let selected_set: HashSet<u64> = selected.iter().copied().collect();
+        true_scores.sort_by(|a, b| a.0.total_cmp(&b.0));
+        for &(_, id) in true_scores.iter().take(topn) {
+            assert!(
+                selected_set.contains(&id),
+                "row {id} is in the true top-{topn} but was rescored away"
+            );
+        }
+        assert_eq!(eligible, selected.len());
+        assert!(
+            selected.len() < n / 2,
+            "tight intervals should select far fewer than all {n} candidates, got {}",
+            selected.len()
+        );
+        // A cap truncates deterministically without exceeding it.
+        let (capped, _) = choose_rescore(&intervals, topn, topn);
+        assert_eq!(capped.len(), topn);
+    }
+
+    /// Routing priority follows the metric: IP prefers the large-projection
+    /// centroid even when it is farther in Euclidean distance.
+    #[test]
+    fn partition_priority_is_metric_aware() {
+        let q = [1.0f32, 0.0];
+        let big_same = [10.0f32, 0.0];
+        let near_other = [0.0f32, 1.0];
+        assert!(partition_priority(&q, &big_same, Metric::Ip) < 0.0);
+        assert!(partition_priority(&q, &near_other, Metric::Ip) > -0.5);
+        assert!(
+            partition_priority(&q, &big_same, Metric::Ip)
+                < partition_priority(&q, &near_other, Metric::Ip)
+        );
+        // Under L2 the Euclidean-near centroid wins instead.
+        assert!(partition_priority(&q, &near_other, Metric::L2) < 2.0);
+        assert!(partition_priority(&q, &big_same, Metric::L2) > 8.0);
+    }
+
+    /// The metric-aware lower bounds are valid for every row inside the
+    /// centroid sphere: the true score never falls below the bound.
+    #[test]
+    fn partition_lower_bounds_hold_for_every_metric() {
+        let dim = 16usize;
+        let mut state = 0xdead_beef_1234_5678u64;
+        let mut next = || {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            (state.wrapping_mul(0x2545_f491_4f6c_dd1d) >> 40) as f32 / 16_777_216.0 - 0.5
+        };
+        for _ in 0..64 {
+            let q: Vec<f32> = (0..dim).map(|_| next() * 2.0).collect();
+            let c: Vec<f32> = (0..dim).map(|_| next() * 2.0).collect();
+            let delta: Vec<f32> = (0..dim).map(|_| next()).collect();
+            let delta_norm = dot(&delta, &delta).sqrt().max(1e-6);
+            let radius = 0.1 + next().abs();
+            let o: Vec<f32> = c
+                .iter()
+                .zip(&delta)
+                .map(|(c, d)| c + d / delta_norm * radius)
+                .collect();
+            let sparse_l2 = partition_score_lower(&q, 0.0, &c, radius, Metric::L2);
+            let true_l2 = l2_sq(&q, &o);
+            assert!(true_l2 + 1e-4 >= sparse_l2, "L2 bound violated");
+
+            let q_norm = dot(&q, &q).sqrt();
+            let ip_lower = partition_score_lower(&q, q_norm, &c, radius, Metric::Ip);
+            let true_ip_score = -dot(&q, &o);
+            assert!(
+                true_ip_score + 1e-4 >= ip_lower,
+                "IP bound violated: {true_ip_score} < {ip_lower}"
+            );
+
+            let q_unit = crate::vector::cosine_unit(&q);
+            let o_unit = crate::vector::cosine_unit(&o);
+            let c_unit = crate::vector::cosine_unit(&c);
+            let r_unit = l2_sq(&o_unit, &c_unit).sqrt();
+            let cos_lower =
+                partition_score_lower(q_unit.as_ref(), 1.0, c_unit.as_ref(), r_unit, Metric::Cos);
+            let true_cos_score = -dot(q_unit.as_ref(), o_unit.as_ref());
+            assert!(
+                true_cos_score + 1e-4 >= cos_lower,
+                "cosine bound violated: {} < {}",
+                true_cos_score,
+                cos_lower
+            );
+        }
     }
 }

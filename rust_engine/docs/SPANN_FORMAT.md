@@ -18,7 +18,7 @@
 |---|---|---|
 | F1 | 一个 chunk 是不可变文件，创建后不改写 | 发布 = 新文件 + catalog 记录；崩溃后旧链仍完整 |
 | F2 | `partitions` 个目录项按 `key` 升序；key 是**稳定创建序 `u32`**，不要求连续 | bulk 建树用 DFS 序（`0..partitions`），之后 `PageTree` 新节点取 `max_key+1`；`slot_of` 先试位置快路径再二分 |
-| F3 | `root` 的 key 恒为 `0`；`level = 1` 为叶，向上递增；在整树 chunk 中 `parent.level = child.level + 1`；增量（delta）树由 `PageTree` 只写改动页，分裂叶写成 `level=2`（子叶 `level=1`），不回溯改写未变更祖先页的 `level`，故 delta 链上父子 `level` 不保证严格相差 1（读端只按 `level <= 1` 判叶、否则按 `children` 下降） | 读取端按 `children` 列表下降或 `level <= 1` 判叶 |
+| F3 | `root` 的 key 恒为 `0`；`level = 1` 为叶，向上递增；在整树 chunk 中 `parent.level = child.level + 1`；增量（delta）树由 `PageTree` 只写改动页，分裂叶写成 `level=2`（子叶 `level=1`），不回溯改写未变更祖先页的 `level`，故 delta 链上父子 `level` 不保证严格相差 1；读端只按 `level <= 1` 判叶、否则按 `children` 下降；PageTree 自身的 `MAX_DEPTH` 判定用真实 `leaf_depth`（父链）而非该 `level` | 读取端按 `children` 列表下降或 `level <= 1` 判叶 |
 | F4 | 槽位首列是**段内偏移 `u32`**；段号在 chunk 头 `segment` 字段；读取端还原 `segment << 32 \| offset` | writer 拒绝不同 segment 的 id |
 | F5 | 叶子槽位行的 `count` 与槽页/列的 `norm/raw_norm/sum/error/codes` 均按成员顺序对齐；`radius` 是成员/子树距离上界 | 读取端不重算 radius，直接使用；writer 写出前重算 |
 | F6 | 所有整数/`f32` 小端；CRC32C（Castagnoli，反射多项式 `0x82F63B78`）每节一个 | CRC 覆盖节内容本身，不含头部、节表、节间填充 |

@@ -54,7 +54,7 @@
 //! through the chunk chain (`storage::knn_index::spann::ChunkChain`), not a
 //! range.
 
-use crate::vector::l2_sq;
+use crate::vector::{dot, l2_sq, Metric};
 use common::RowMask;
 
 use super::partition::{metric_score, Partition};
@@ -551,6 +551,12 @@ impl IncIndex {
                 actual: vector.len(),
             });
         }
+        let prepared = if self.opts.metric == Metric::Cos {
+            crate::vector::cosine_unit(vector)
+        } else {
+            std::borrow::Cow::Borrowed(vector)
+        };
+        let vector = prepared.as_ref();
         if self.parts.is_empty() {
             let mut part = IncPartition::new_leaf(
                 ROOT_KEY,
@@ -709,12 +715,16 @@ impl IncIndex {
         sample: Vec<Vec<f32>>,
     ) -> Result<Self, SpannError> {
         let mut index = Self::new(dim, opts.clone())?;
-        for row in &sample {
+        let mut sample = sample;
+        for row in &mut sample {
             if row.len() != dim {
                 return Err(SpannError::DimensionMismatch {
                     expected: dim,
                     actual: row.len(),
                 });
+            }
+            if opts.metric == Metric::Cos {
+                crate::vector::normalize_in_place(row);
             }
         }
         if sample.len() < BOOTSTRAP_ROWS_PER_CHILD * 2 || est_rows <= opts.max_partition_size {
@@ -1143,20 +1153,38 @@ impl IncIndex {
         let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(part.len());
         let mut ids: Vec<u64> = Vec::with_capacity(part.len());
         let mut slacks: Vec<f32> = Vec::with_capacity(part.len());
+        let metric = self.opts.metric;
+        let unit = |mut v: Vec<f32>| -> Vec<f32> {
+            if metric == Metric::Cos {
+                crate::vector::normalize_in_place(&mut v);
+            }
+            v
+        };
         if let Some(raw) = part.raw.as_ref() {
             for (i, chunk) in raw.chunks_exact(self.dim).enumerate() {
-                vectors.push(chunk.to_vec());
+                vectors.push(unit(chunk.to_vec()));
                 ids.push(part.raw_ids.get(i).copied().unwrap_or(0));
                 slacks.push(0.0);
             }
             return (vectors, ids, slacks);
         }
         for m in part.members.iter().chain(part.pending.iter()) {
+            let raw_slack = quantize::direction_slack(&m.code);
             let (row, slack) = match source.and_then(|fetch| fetch(m.id)) {
-                Some(v) if v.len() == self.dim => (v, 0.0),
+                Some(v) if v.len() == self.dim => (unit(v), 0.0),
                 _ => (
-                    dequantize_member(&self.rot, part.rot_centroid(&self.rot), m),
-                    quantize::direction_slack(&m.code),
+                    unit(dequantize_member(
+                        &self.rot,
+                        part.rot_centroid(&self.rot),
+                        m,
+                    )),
+                    // Re-normalizing a dequantized estimate can move it by up
+                    // to twice the direction slack; cosine radii carry that.
+                    if metric == Metric::Cos {
+                        2.0 * raw_slack
+                    } else {
+                        raw_slack
+                    },
                 ),
             };
             vectors.push(row);
@@ -1357,9 +1385,41 @@ impl IncIndex {
         beam: usize,
         allowed: Option<&RowMask>,
     ) -> Vec<(u64, f32)> {
-        if self.parts.is_empty() || query.len() != self.dim {
-            return Vec::new();
+        self.run_search(query, k, beam, allowed).into_sorted()
+    }
+
+    pub fn search_intervals(&self, query: &[f32], k: usize, beam: usize) -> Vec<(u64, f32, f32)> {
+        self.run_search(query, k, beam, None).into_intervals()
+    }
+
+    pub fn search_masked_intervals(
+        &self,
+        query: &[f32],
+        k: usize,
+        beam: usize,
+        allowed: Option<&RowMask>,
+    ) -> Vec<(u64, f32, f32)> {
+        self.run_search(query, k, beam, allowed).into_intervals()
+    }
+
+    fn run_search(
+        &self,
+        query: &[f32],
+        k: usize,
+        beam: usize,
+        allowed: Option<&RowMask>,
+    ) -> SearchSet {
+        if k == 0 || self.parts.is_empty() || query.len() != self.dim {
+            return SearchSet::new(1, 0);
         }
+        let metric = self.opts.metric;
+        let prepared = if metric == Metric::Cos {
+            crate::vector::cosine_unit(query)
+        } else {
+            std::borrow::Cow::Borrowed(query)
+        };
+        let query = prepared.as_ref();
+        let q_norm = super::search::query_metric_norm(query, metric);
         // Best-first walk with a single budget for the number of leaves scanned.
         // A per-level width loses to the tree's depth - `IncIndex` grows by
         // 2-way splits, so at 100k x 1536d it is 9 levels and the width reaches
@@ -1370,16 +1430,14 @@ impl IncIndex {
             std::collections::BinaryHeap::new();
         queue.push(super::search::Candidate {
             bound: 0.0,
-            lower: 0.0,
+            lower: f32::NEG_INFINITY,
             key: 0,
         });
         let mut scanned = 0usize;
         while let Some(node) = queue.pop() {
-            if self.opts.metric.is_l2() {
-                if let Some(kth) = out.kth_upper() {
-                    if !super::search::l2_can_beat(node.lower, kth) {
-                        continue;
-                    }
+            if let Some(kth) = out.kth_upper() {
+                if !super::search::score_can_beat(node.lower, kth) {
+                    continue;
                 }
             }
             let Some(idx) = self.find(node.key) else {
@@ -1396,21 +1454,23 @@ impl IncIndex {
             for child in &self.parts[idx].children {
                 if let Some(child_idx) = self.find(*child) {
                     let part = &self.parts[child_idx];
-                    let distance = l2_sq(query, &part.centroid).max(0.0).sqrt();
-                    // A parent centroid can be far from its nearest child. Expand
-                    // promising subtrees by their lower bound, but spend the leaf
-                    // budget in centroid order even when many radii overlap.
-                    let lower =
-                        super::search::radius_lower(distance, part.radius, self.opts.metric);
+                    let priority = super::search::partition_priority(query, &part.centroid, metric);
+                    let lower = super::search::partition_score_lower(
+                        query,
+                        q_norm,
+                        &part.centroid,
+                        part.radius,
+                        metric,
+                    );
                     queue.push(super::search::Candidate {
-                        bound: if part.is_leaf() { distance } else { lower },
+                        bound: priority,
                         lower,
                         key: *child,
                     });
                 }
             }
         }
-        out.into_sorted()
+        out
     }
 
     fn scan_leaf(&self, idx: usize, query: &[f32], out: &mut SearchSet, allowed: Option<&RowMask>) {
@@ -1421,7 +1481,7 @@ impl IncIndex {
             // `Partition::search` does the same for a partition it has raw rows
             // for (`raw_member`), and Cockroach's root partition is the one the
             // store encodes with `UnQuantizer`.
-            let query_norm = l2_sq(query, query);
+            let query_norm = dot(query, query);
             for (at, chunk) in raw.chunks_exact(self.dim).enumerate() {
                 let Some(id) = part.raw_ids.get(at) else {
                     continue;
@@ -1437,7 +1497,7 @@ impl IncIndex {
                     squared,
                     0.0,
                     query_norm,
-                    l2_sq(chunk, chunk),
+                    dot(chunk, chunk),
                 );
                 out.add(score, bound, *id);
             }

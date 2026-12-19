@@ -238,6 +238,38 @@ impl Engine {
         (leaves / 45).clamp(crate::spann_mem::DEFAULT_SEARCH_BEAM, MAX_SEARCH_BEAM)
     }
 
+    /// Whether exact-scanning the admitted rows is cheaper than probing the
+    /// masked tree and rescoring its candidates.
+    ///
+    /// Exact: `admitted × 4·dim` bytes of raw vectors.
+    /// Tree:  `live × (20 + ceil(dim/8))` bytes of slot pages plus
+    ///        `budget × 4·dim` of exact rerank vectors.
+    ///
+    /// At 1536d this is ≈3.5% selectivity, at 128d ≈7%, and at 4d almost any
+    /// admitted subset: the old fixed `4096`/`1/32` thresholds ignored both
+    /// dimension and how much vector I/O each path reads.
+    pub(crate) fn exact_admitted_cheaper(
+        admitted: usize,
+        live: Option<usize>,
+        budget: usize,
+        dim: usize,
+    ) -> bool {
+        if admitted == 0 {
+            return false;
+        }
+        let Some(total) = live.filter(|total| *total > 0) else {
+            return admitted <= 4096;
+        };
+        if admitted >= total {
+            return false;
+        }
+        let vector_bytes = dim.max(1) as f64 * 4.0;
+        let slot_bytes = 20.0 + dim.div_ceil(8) as f64;
+        let exact = admitted as f64 * vector_bytes;
+        let tree = total as f64 * slot_bytes + budget.max(1) as f64 * vector_bytes;
+        exact <= tree
+    }
+
     /// The live rows `covered` does not name.
     ///
     /// The ids come from the block versions - the same walk `count(*)` does -
@@ -346,33 +378,6 @@ impl Engine {
             if index.dim() != q.query.len() {
                 return None;
             }
-            // A very selective predicate is cheaper scored on its admitted rows
-            // than walked through the tree: the tree tests the mask per slot
-            // after reading the leaf page, so a mask admitting a few rows out of
-            // a large table would visit every leaf to find them. When the mask
-            // names an explicit admitted set (a columnar predicate, not a
-            // tombstone-only mask) and that set is small relative to the table,
-            // hand the admitted rows to the exact scan directly - the same exact
-            // rescoring, bounded by the admitted count rather than the table.
-            if let Some(allowed) = q.allowed {
-                if let Some(admitted) = allowed.len() {
-                    let live_count = q.live_count.or_else(|| q.live_rows.map(<[usize]>::len));
-                    // ~3% selectivity or lower, and at most 4096 rows to score
-                    // exactly: the exact path touches only those rows' vectors.
-                    let needs_exact = admitted > 0
-                        && admitted <= 4096
-                        && live_count.is_some_and(|total| {
-                            (admitted as usize).saturating_mul(32) <= total.max(1)
-                        })
-                        && allowed.rows().is_some();
-                    if needs_exact {
-                        materialization::reserve_elements::<usize>(admitted as usize).ok()?;
-                        let admitted_rows: Vec<usize> =
-                            allowed.iter().map(|id| id as usize).collect();
-                        return answered(HashSet::new(), admitted_rows);
-                    }
-                }
-            }
             // §8.6: a 1-bit code orders distances to ~1%, so the index hands
             // over a rerank pool sized by the reference's formula (the beam and
             // the multiplier both widen it) and the exact rescoring picks the
@@ -432,44 +437,81 @@ impl Engine {
             };
             materialization::reserve_elements::<(u64, f32)>(budget.saturating_mul(2)).ok()?;
             materialization::reserve_elements::<usize>(budget.saturating_mul(3)).ok()?;
-            let hits = match q.allowed {
-                Some(allowed) => {
-                    index
-                        .search_filtered(q.query, budget, Some(width), allowed)
-                        .await
-                }
-                None => index.search(q.query, budget, Some(width)).await,
-            };
-            // §16.4 telemetry: what this query actually cost. `hits.len() <
-            // budget` means the beam ran out of partitions before the pool
-            // filled - the search stopped early instead of being cut off by the
-            // budget.
-            self.spann_stats(index_id).record(hits.len(), width, budget);
-            let mut candidates: HashSet<usize> =
-                hits.into_iter().map(|(id, _)| id as usize).collect();
-            // The tail (`tail` above): rows inserted since the last dump, held as
-            // a live tree. They are candidates (the exact rescoring decides) and
-            // they are covered, so an insert stays visible without turning the
-            // query into a scan of the whole table (`docs/SPANN_DESIGN.md` §9.2) -
-            // a bounded descent, not a re-score of every pending row (§0.0.3).
-            //
-            // Every row here is re-scored, which is why the list is bounded
-            // (`max_partition_size × 64` triggers a dump) and why a delete prunes
-            // it. It is memory-only: a restart rebuilds it only for the rows the
-            // WAL replay re-buffers, so rows that were already in a block file
-            // fall into `uncovered` below - an exact scan of exactly those rows,
-            // which is correct and costs the gap, not the table.
-            let mut tail_answered: HashSet<usize> = HashSet::new();
-            if let Some(tail) = &tail {
-                let tail_hits = match q.allowed {
-                    Some(allowed) => tail.search_filtered(q.query, budget, None, allowed),
-                    None => tail.search(q.query, budget, None),
-                };
-                for (id, _) in tail_hits {
-                    tail_answered.insert(id as usize);
-                    candidates.insert(id as usize);
-                }
+            let dim = q.query.len();
+            let allowed_explicit = q.allowed.and_then(|allowed| {
+                let admitted = usize::try_from(allowed.len()?).ok()?;
+                (admitted > 0 && allowed.rows().is_some()).then_some((allowed, admitted))
+            });
+            // Cost model: scoring the admitted rows reads one `dim × 4` vector
+            // each; walking the masked tree reads about one slot record per live
+            // row plus the vectors of the rows it hands to rerank. This makes
+            // the threshold dimension-aware (≈3.4% at 1536d, ≈7% at 128d, ~all
+            // at 4d) instead of a fixed 4096 rows / 1/32 of the table.
+            let exact_admitted = allowed_explicit.is_some_and(|(_, admitted)| {
+                Self::exact_admitted_cheaper(admitted, live, budget, dim)
+            });
+            if exact_admitted {
+                let allowed = q.allowed.expect("allowed_explicit implies mask");
+                materialization::reserve_elements::<usize>(budget.saturating_mul(3)).ok()?;
+                let admitted_rows: Vec<usize> = allowed.iter().map(|id| id as usize).collect();
+                self.spann_stats(index_id)
+                    .record(admitted_rows.len(), width, budget);
+                self.spann_stats(index_id)
+                    .record_rerank(admitted_rows.len());
+                return answered(HashSet::new(), admitted_rows);
             }
+            let wanted = q.topn.max(1);
+            let index_entries: Vec<(u64, f32, f32)> = match q.allowed {
+                Some(allowed) => {
+                    let mut found = index
+                        .search_filtered_intervals(q.query, budget, wanted, Some(width), allowed)
+                        .await;
+                    if found.len() < wanted {
+                        // The beam did not reach enough admitted rows. When a
+                        // full masked tree walk is the cheaper fallback (the
+                        // exact-admitted path above was already rejected), walk
+                        // every leaf that holds an admitted row; never widen the
+                        // exact vector scan beyond the cost model.
+                        found = index
+                            .search_admitted_exact_intervals(q.query, budget, allowed)
+                            .await;
+                    }
+                    found
+                }
+                None => index.search_intervals(q.query, budget, Some(width)).await,
+            };
+            // The tail (`tail` above): rows inserted since the last dump, held as
+            // a live tree. They carry interval bounds too; all entries merge
+            // before dynamic selection.
+            let mut tail_answered: HashSet<usize> = HashSet::new();
+            let mut entries = index_entries;
+            if let Some(tail) = &tail {
+                let tail_entries = match q.allowed {
+                    Some(allowed) => tail.search_filtered_intervals(q.query, budget, None, allowed),
+                    None => tail.search_intervals(q.query, budget, None),
+                };
+                for (id, _, _) in &tail_entries {
+                    tail_answered.insert(*id as usize);
+                }
+                entries = index::spann::search::merge_intervals(
+                    vec![entries, tail_entries],
+                    crate::spann_mem::MAX_INTERVAL_ENTRIES,
+                );
+            }
+            materialization::reserve_elements::<(u64, f32, f32)>(entries.len()).ok()?;
+            // Dynamic rescoring: U_k is the topn-th smallest upper bound; rows
+            // whose lower bound is above U_k cannot enter the exact top-k.
+            let (selected, _eligible) = if entries.is_empty() {
+                (Vec::new(), 0)
+            } else {
+                index::spann::search::choose_rescore(&entries, wanted, budget)
+            };
+            // §16.4 telemetry: entries scanned and the subset actually rescored.
+            self.spann_stats(index_id)
+                .record(entries.len(), width, budget);
+            self.spann_stats(index_id).record_rerank(selected.len());
+            let handled: HashSet<usize> = entries.iter().map(|(id, _, _)| *id as usize).collect();
+            let candidates: HashSet<usize> = selected.into_iter().map(|id| id as usize).collect();
             // Uncovered rows: live rows the published tree does not cover.
             // For a file-backed handle the coverage comes from the catalog's
             // chunk records as a segment-local prefix (`SpannHandle::uncovered_ranges`),
@@ -507,7 +549,10 @@ impl Engine {
                         materialization::reserve_elements::<usize>(ranges.len().saturating_mul(64))
                             .ok()?;
                         for id in self.live_row_ids_in_ranges(q.table, &ranges) {
-                            if !candidates.contains(&id) && uncovered_seen.insert(id) {
+                            if !handled.contains(&id)
+                                && !candidates.contains(&id)
+                                && uncovered_seen.insert(id)
+                            {
                                 materialization::reserve_elements::<usize>(1).ok()?;
                                 uncovered.push(id);
                             }

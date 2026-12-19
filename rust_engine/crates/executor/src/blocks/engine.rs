@@ -2647,7 +2647,7 @@ impl Engine {
         table_id: u64,
         only: (&str, u64),
     ) -> Result<()> {
-        self.publish_index_chunks_inner(table, table_id, only, false)
+        self.publish_index_chunks_inner(table, table_id, only, false, None)
             .await
     }
 
@@ -2666,7 +2666,21 @@ impl Engine {
         table_id: u64,
         only: (&str, u64),
     ) -> Result<()> {
-        self.publish_index_chunks_inner(table, table_id, only, true)
+        self.publish_index_chunks_inner(table, table_id, only, true, None)
+            .await
+    }
+
+    /// [`Self::publish_index_chunks`] restricted to `segments`, forcing a full
+    /// rebuild for exactly those segments. The optimize pass uses this so one
+    /// segment's dead rows or layer cap do not rebuild every segment's tree.
+    pub(crate) async fn publish_index_chunks_for_segments(
+        &self,
+        table: &str,
+        table_id: u64,
+        only: (&str, u64),
+        segments: &std::collections::HashSet<u32>,
+    ) -> Result<()> {
+        self.publish_index_chunks_inner(table, table_id, only, false, Some(segments))
             .await
     }
 
@@ -2676,11 +2690,19 @@ impl Engine {
         table_id: u64,
         only: (&str, u64),
         force_rebuild: bool,
+        force_segments: Option<&std::collections::HashSet<u32>>,
     ) -> Result<()> {
         let mut indexes = self.storage.catalog.indexes_of_table(table)?;
         indexes.retain(|im| im.name == only.0);
-        self.publish_index_chunks_of(table, table_id, &indexes, only, force_rebuild)
-            .await
+        self.publish_index_chunks_of(
+            table,
+            table_id,
+            &indexes,
+            only,
+            force_rebuild,
+            force_segments,
+        )
+        .await
     }
 
     async fn publish_index_chunks_of(
@@ -2690,6 +2712,7 @@ impl Engine {
         indexes: &[catalog::IndexMeta],
         only: (&str, u64),
         force_rebuild: bool,
+        force_segments: Option<&std::collections::HashSet<u32>>,
     ) -> Result<()> {
         let db_id = self.database_id_of(table);
         let root = self
@@ -2811,6 +2834,11 @@ impl Engine {
                 .map(|(id, info)| (info.base_row_id, *id as u32))
                 .collect();
             for (segment, seg_rows) in &segments {
+                if force_segments.is_some_and(|only_segments| !only_segments.contains(segment)) {
+                    continue;
+                }
+                let force_rebuild =
+                    force_rebuild || force_segments.is_some_and(|set| set.contains(segment));
                 let seg_dir = root.join(format!("idx_{index_id}/seg_{segment}"));
                 // A chunk's ts is the commit ts of the transaction whose dump
                 // produced it. A segment filled by `COPY` was populated inside
