@@ -370,16 +370,42 @@ impl SearchSet {
         let lower = score - err;
         let entry = Entry { score, err, id };
         if let Some(old) = self.incumbents.get(&id).copied() {
-            // A second copy is kept when it beats the incumbent's lower bound
-            // and dropped when it cannot; the better copy replaces the old
-            // active entry, whose heap copy becomes stale.
-            if old.score - old.err <= lower {
-                return;
-            }
+            // A second copy bounds the same true score, so intersect the two
+            // intervals instead of replacing the incumbent with the wider
+            // one: a better lower bound must not discard a tighter upper
+            // bound (that would rank the row by the longer interval's centre
+            // in `into_sorted` / capped `choose_rescore`). The better copy's
+            // narrower lower end can still shrink the interval; if it adds
+            // nothing, drop it.
+            let old_lower = old.score - old.err;
+            let old_upper = old.score + old.err;
+            let lo = old_lower.max(lower);
+            let hi = old_upper.min(score + err);
+            let merged = if lo <= hi {
+                // Both copies bound the same true score: keep every point the
+                // two intervals agree on. A wider copy cannot loosen the
+                // incumbent's tighter end.
+                if lo == old_lower && hi == old_upper {
+                    return;
+                }
+                Entry {
+                    score: (lo + hi) * 0.5,
+                    err: (hi - lo) * 0.5,
+                    id,
+                }
+            } else {
+                // Inconsistent error bounds (disjoint intervals) cannot be
+                // intersected; fall back to the older rule: keep the copy with
+                // the better lower bound.
+                if old_lower <= lower {
+                    return;
+                }
+                entry
+            };
             self.remove_upper(UpperKey::of(&old));
-            self.insert_upper(UpperKey::of(&entry));
-            self.incumbents.insert(id, entry);
-            self.heap.push(entry);
+            self.insert_upper(UpperKey::of(&merged));
+            self.incumbents.insert(id, merged);
+            self.heap.push(merged);
             self.compact_stale();
             return;
         }
@@ -717,13 +743,13 @@ mod tests {
         // A partition at lower -1.25 can still hold the true second-best row
         // (true score -1): it must not be pruned against the correct cutoff.
         assert!(score_can_beat(-1.25, cutoff));
-        // Updating a row's incumbent must replace its old upper in the order.
-        set.add(-2.4, 0.1, 1); // lower -2.5 > old lower -4.1, ignored
-        set.add(-2.4, 2.0, 1); // lower -4.4 better: new upper -0.4
+        // A duplicate copy that only widens the incumbent's interval is
+        // intersected away: the tighter upper -0.9 must survive.
+        set.add(-2.4, 2.0, 1); // [-4.4,-0.4] intersects old [-4.1,-0.9] = old
         let cutoff = set.kth_upper().expect("two distinct incumbents");
         assert!(
-            (cutoff - (-0.4)).abs() < 1e-6,
-            "updated upper must replace the old one, got {cutoff}"
+            (cutoff - (-0.9)).abs() < 1e-6,
+            "a wider duplicate must keep the incumbent's tighter upper, got {cutoff}"
         );
         let ids: Vec<u64> = set
             .into_intervals()
@@ -731,6 +757,38 @@ mod tests {
             .map(|(id, _, _)| id)
             .collect();
         assert_eq!(ids, vec![1, 2]);
+    }
+
+    /// A duplicate copy that improves only the lower bound must intersect the
+    /// intervals, not discard the incumbent's tighter upper bound: both copies
+    /// bound the same true score.
+    #[test]
+    fn duplicate_row_replacement_intersects_intervals() {
+        // A=[0,0], B=[1,1]; then a wider copy of A=[-1,5] has a better lower
+        // bound but adds no information beyond [0,0].
+        let order = || {
+            let mut set = SearchSet::new(1, 2);
+            set.add(0.0, 0.0, 10); // row A: exact score 0
+            set.add(1.0, 0.0, 20); // row B: score 1
+            set.add(2.0, 3.0, 10); // duplicate A: [-1,5], lower -1 < 0
+            set
+        };
+        assert_eq!(
+            order().into_sorted(),
+            vec![(10, 0.0)],
+            "the exact A interval [0,0] must still rank ahead of B"
+        );
+        let intervals = order().into_intervals();
+        assert!(
+            intervals.contains(&(10, 0.0, 0.0)),
+            "A's interval must stay tight: {intervals:?}"
+        );
+        let (selected, _) = choose_rescore(&intervals, 1, 1);
+        assert_eq!(
+            selected,
+            vec![10],
+            "capped rescoring must keep the tighter row A"
+        );
     }
 
     #[test]
