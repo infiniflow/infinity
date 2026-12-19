@@ -26,6 +26,28 @@ fn reserve_display_row(columns: usize, text: usize) -> Result<()> {
     )
 }
 
+/// Whether a SPANN segment needs a full rebuild: its chain no longer covers
+/// the segment's physical extent, it has more live chunks than `max_open`, or
+/// its tombstoned rows are at least `dead_percent` of its live rows.
+pub(crate) fn spann_segment_needs_rebuild(
+    rows: u64,
+    prefix: Option<u64>,
+    live_chunks: usize,
+    dead: u64,
+    max_open: usize,
+    dead_percent: u64,
+) -> bool {
+    let gap = match prefix {
+        Some(end) => end != rows,
+        None => true,
+    };
+    let over_cap = live_chunks > max_open;
+    let dead = dead.min(rows);
+    let live = rows.saturating_sub(dead);
+    let dead_share = live > 0 && dead.saturating_mul(100) >= live.saturating_mul(dead_percent);
+    gap || over_cap || dead_share
+}
+
 impl Engine {
     /// The upper bound a checkpoint writes at: the last commit whose bottom half
     /// finished (`NewTxnManager::current_ts_`, the checkpoint's `begin_ts`).
@@ -1321,48 +1343,57 @@ impl Engine {
             };
             let prefixes = self.recovery_prefixes(&im, &meta, false)?;
             let segments = self.segment_row_counts(&im.table);
-            // Rows the chains still hold but the table no longer has: a
-            // `DELETE` leaves tombstones and a chunk keeps the member, so the
-            // reclaimable garbage is `chain - live`, read off the row counts
-            // rather than by scanning the delete journal (which is cumulative,
-            // and would make every pass rebuild again).
-            let live_rows = self.row_count(&im.table).unwrap_or(0) as u64;
-            let mut covered_total = 0u64;
-            let mut needs_dump = false;
-            let mut over_cap = false;
-            for (segment, rows) in &segments {
-                let Some(dir) = self.spann_chunk_dir(&im.table, &im.name, *segment) else {
-                    continue;
-                };
-                let live = self.live_chunk_files(&im.table, &im.name, *segment, &dir);
-                if live.len() > max_open {
-                    over_cap = true;
-                }
-                // Legacy delta records describe cumulative membership. They cannot
-                // stand alone; OPTIMIZE replaces the chain with a full snapshot.
-                match prefixes.get(segment).copied().unwrap_or(Some(0)) {
-                    Some(end) => {
-                        covered_total += end;
-                        needs_dump |= end != *rows;
-                    }
-                    None => needs_dump = true,
+            // Per-segment dead rows from the delete journal: a tombstone names
+            // its segment in the high 32 bits. Only segments whose dead share
+            // is over the threshold need rebuilding; one segment with garbage
+            // no longer forces every segment's tree to be re-trained.
+            let deleted = self.tombstone_set(&im.table).unwrap_or_default();
+            let mut dead_by_segment: std::collections::HashMap<u32, u64> =
+                std::collections::HashMap::new();
+            let extent_of: std::collections::HashMap<u32, u64> = segments.iter().copied().collect();
+            for id in deleted.iter() {
+                let segment = (id >> 32) as u32;
+                let offset = id & 0xffff_ffff;
+                if extent_of.get(&segment).is_some_and(|rows| offset < *rows) {
+                    *dead_by_segment.entry(segment).or_default() += 1;
                 }
             }
-            // The dead-row test is table-wide: `segment_row_counts` is a high
-            // water mark (a delete does not lower it), so per-segment attribution
-            // is not available without a scan. One segment's garbage is enough
-            // to make a dump worth it, and a rebuild recomputes every segment.
-            let dead = covered_total.saturating_sub(live_rows);
-            let dead_share = live_rows > 0
-                && dead.saturating_mul(100)
-                    >= live_rows.saturating_mul(Self::SPANN_DEAD_REBUILD_PERCENT);
-            if !needs_dump && !over_cap && !dead_share {
+            let mut affected: std::collections::HashSet<u32> = Default::default();
+            for (segment, rows) in &segments {
+                // Legacy delta records describe cumulative membership. They cannot
+                // stand alone; OPTIMIZE replaces the chain with a full snapshot.
+                let prefix = prefixes.get(segment).copied().unwrap_or(Some(0));
+                let live_chunks = self
+                    .spann_chunk_dir(&im.table, &im.name, *segment)
+                    .map(|dir| {
+                        self.live_chunk_files(&im.table, &im.name, *segment, &dir)
+                            .len()
+                    })
+                    .unwrap_or(0);
+                let dead = dead_by_segment.get(segment).copied().unwrap_or(0);
+                if spann_segment_needs_rebuild(
+                    *rows,
+                    prefix,
+                    live_chunks,
+                    dead,
+                    max_open,
+                    Self::SPANN_DEAD_REBUILD_PERCENT,
+                ) {
+                    affected.insert(*segment);
+                }
+            }
+            if affected.is_empty() {
                 continue;
             }
             // Publish the replacement before deprecating its sources. A member
             // count alone cannot distinguish a legacy delta from a full snapshot.
-            self.publish_index_chunks_forced(&im.table, meta.id, (im.name.as_str(), ts))
-                .await?;
+            self.publish_index_chunks_for_segments(
+                &im.table,
+                meta.id,
+                (im.name.as_str(), ts),
+                &affected,
+            )
+            .await?;
         }
         Ok(())
     }

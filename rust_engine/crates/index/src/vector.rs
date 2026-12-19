@@ -61,6 +61,41 @@ pub fn l2_sq(a: &[f32], b: &[f32]) -> f32 {
     crate::simd::l2_sq(a, b)
 }
 
+/// Inner product `⟨a, b⟩`.
+pub fn dot(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+}
+
+/// Normalizes `v` to unit length in place when the metric needs spherical
+/// routing (`Metric::Cos`). A zero vector stays zero: cosine of a zero vector
+/// is undefined and the exact rescoring decides what to report for it.
+pub fn normalize_in_place(v: &mut [f32]) {
+    let norm_sq = dot(v, v);
+    if !norm_sq.is_finite() || norm_sq <= 1e-24 {
+        return;
+    }
+    let norm = norm_sq.sqrt();
+    if (norm - 1.0).abs() <= 1e-6 {
+        return;
+    }
+    for x in v.iter_mut() {
+        *x /= norm;
+    }
+}
+
+/// Unit-length copy/borrow of `v` for cosine routing.
+pub fn cosine_unit(v: &[f32]) -> std::borrow::Cow<'_, [f32]> {
+    let norm_sq = dot(v, v);
+    if !norm_sq.is_finite() || norm_sq <= 1e-24 {
+        return std::borrow::Cow::Borrowed(v);
+    }
+    let norm = norm_sq.sqrt();
+    if (norm - 1.0).abs() <= 1e-6 {
+        return std::borrow::Cow::Borrowed(v);
+    }
+    std::borrow::Cow::Owned(v.iter().map(|x| *x / norm).collect())
+}
+
 /// Exact brute-force kNN.
 #[derive(Debug, Default)]
 pub struct FlatIndex {

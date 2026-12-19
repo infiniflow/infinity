@@ -138,6 +138,8 @@ pub(crate) type VectorBlockSink<'a> = dyn FnMut(&[(u64, Vec<f32>)]) -> bool + 'a
 /// score; returns whether to keep walking.
 pub(crate) type F32BlockSink<'a> = dyn FnMut(usize, &[f32], &[usize]) -> bool + 'a;
 
+type CheckedVectors = (Vec<(usize, Vec<f32>)>, bool);
+
 impl<'a> BlockCursor<'a> {
     pub(crate) fn new(engine: &'a Engine, table: &str) -> Result<Self> {
         let table = engine.qualified_table(table);
@@ -394,12 +396,28 @@ impl<'a> BlockCursor<'a> {
         element_type: i32,
         ids: &[u64],
     ) -> Result<Vec<(usize, Vec<f32>)>> {
+        self.vectors_checked(col, dim, element_type, ids)
+            .map(|(out, _)| out)
+    }
+
+    /// [`Self::vectors`] plus whether every requested live non-NULL vector was
+    /// actually read. `Ok(None)` NULL slots are valid skips; a missing block,
+    /// a decode failure or a malformed buffered cell leaves `complete == false`
+    /// so a publisher can refuse to advance its covered prefix.
+    pub(crate) fn vectors_checked(
+        &mut self,
+        col: usize,
+        dim: usize,
+        element_type: i32,
+        ids: &[u64],
+    ) -> Result<CheckedVectors> {
         let mut complete = true;
         let mut out = self.vectors_of(col, dim, element_type, ids, &mut complete)?;
         if !complete && self.refresh_visible() {
+            complete = true;
             out = self.vectors_of(col, dim, element_type, ids, &mut complete)?;
         }
-        Ok(out)
+        Ok((out, complete))
     }
 
     /// The exact dense scan's zero-allocation walk: every visible `f32` row of
@@ -853,10 +871,12 @@ impl<'a> BlockCursor<'a> {
                 .pending_vector_cells(&self.table, col, Some(&wanted))?;
             for (seq, cell) in pending {
                 wanted.remove(&seq);
-                if let Some(vector) = cell.into_vector(element_type == 0) {
-                    if vector.len() == dim {
-                        out.push((seq, vector));
-                    }
+                match cell.into_vector_checked(element_type == 0) {
+                    Ok(Some(vector)) if vector.len() == dim => out.push((seq, vector)),
+                    // A NULL slot is valid and contributes no vector; an
+                    // unreadable/wrong-width value is a read failure.
+                    Ok(None) => {}
+                    _ => *complete = false,
                 }
             }
             if wanted.is_empty() {
@@ -886,7 +906,8 @@ impl<'a> BlockCursor<'a> {
             }
             let mut wanted_vec: Vec<usize> = wanted.iter().copied().collect();
             wanted_vec.sort_unstable();
-            let Some(rows) = Engine::decode_vectors_of_block(
+            let mut decode_failed = false;
+            let Some(rows) = Engine::decode_vectors_of_block_checked(
                 &self.meta.ids,
                 crate::blocks::engine::EmbeddingColumn {
                     declared: &self.meta.types,
@@ -899,11 +920,12 @@ impl<'a> BlockCursor<'a> {
                 version,
                 block.as_ref(),
                 Some(&wanted_vec),
+                &mut decode_failed,
             ) else {
                 *complete = false;
                 continue;
             };
-            if rows.len() < wanted_vec.len() {
+            if decode_failed {
                 *complete = false;
             }
             out.extend(rows);

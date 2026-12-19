@@ -6026,15 +6026,17 @@ impl Engine {
                 handle.dim()
             ));
             if let SpannHandle::File(chains) = handle.as_ref() {
-                for (at, chain) in chains.iter().enumerate() {
+                for (at, entry) in chains.iter().enumerate() {
+                    let chain = &entry.chain;
                     let cov = chain.coverage();
                     out.push_str(&format!(
-                        "\n  chain{at} len={} leaves={} slot_rows={} duplicates={} dangling={}",
+                        "\n  chain{at} len={} leaves={} slot_rows={} duplicates={} dangling={} covered={}",
                         chain.len(),
                         chain.tree_meta().len(),
                         cov.rows,
                         cov.duplicates.len(),
-                        cov.dangling.len()
+                        cov.dangling.len(),
+                        entry.covered
                     ));
                     let Some(query) = query else { continue };
                     // Which leaf holds the probe row, and does the descent's
@@ -12741,13 +12743,22 @@ impl Engine {
                 // sampling - that is what `SHOW INDEX`'s recall estimate needs -
                 // but the width stays the index's own. Index types that have no
                 // such option keep the monitor's width.
-                let adaptive = !meta.as_ref().is_some_and(|im| {
-                    im.index_type.eq_ignore_ascii_case("SPANN")
-                        && im.options.iter().any(|(key, value)| {
+                // SPANN defaults to the shape-derived width (`leaf_share`)
+                // below; `adaptive_beam = true` explicitly lets the recall
+                // monitor widen it further (the `Options` default is false,
+                // and a `WITH (beam = …)` override skips both). Other index
+                // kinds keep the monitor's width as their beam.
+                let is_spann = meta
+                    .as_ref()
+                    .is_some_and(|im| im.index_type.eq_ignore_ascii_case("SPANN"));
+                let spann_adaptive = is_spann
+                    && meta.as_ref().is_some_and(|im| {
+                        im.options.iter().any(|(key, value)| {
                             key.eq_ignore_ascii_case("adaptive_beam")
-                                && value.trim().eq_ignore_ascii_case("false")
+                                && value.trim().eq_ignore_ascii_case("true")
                         })
-                });
+                    });
+                let adaptive = !is_spann || spann_adaptive;
                 // The width also has to follow the tree's shape.
                 //
                 // CockroachDB's C-SPANN keeps `BaseBeamSize` an absolute count of
@@ -12779,10 +12790,11 @@ impl Engine {
                     .div_ceil(100)
                     .clamp(base, crate::spann_mem::LEAF_SHARE_CAP.max(base));
                 width_override.unwrap_or_else(|| {
+                    let shape_width = if is_spann { leaf_share } else { base };
                     if adaptive {
-                        monitor.beam().max(leaf_share)
+                        monitor.beam().max(shape_width)
                     } else {
-                        base
+                        shape_width
                     }
                 })
             });

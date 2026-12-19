@@ -33,8 +33,8 @@ use index::spann::{Encode, Partition, PartitionKey, SpannIndex};
 use index::vector::Metric;
 
 use super::{
-    Crc32c, Section, SpannError, HEADER_LEN, MAGIC, META_ENTRY, SECTION_COUNT, SECTION_TABLE_AT,
-    SLOT_ALIGN, TRAILER_LEN, TRAILER_MAGIC, VERSION,
+    expected_version, Crc32c, Section, SpannError, HEADER_LEN, MAGIC, META_ENTRY, SECTION_COUNT,
+    SECTION_TABLE_AT, SLOT_ALIGN, TRAILER_LEN, TRAILER_MAGIC,
 };
 
 /// Rounds `value` up to `align`.
@@ -322,7 +322,7 @@ fn sections_keys<W: Write>(
 
     let mut header = [0u8; HEADER_LEN];
     header[0..8].copy_from_slice(&MAGIC);
-    header[8..10].copy_from_slice(&VERSION.to_le_bytes());
+    header[8..10].copy_from_slice(&expected_version(opts.metric).to_le_bytes());
     header[10..12].copy_from_slice(&(HEADER_LEN as u16).to_le_bytes());
     header[12..16].copy_from_slice(&(dims as u32).to_le_bytes());
     header[16] = match opts.metric {

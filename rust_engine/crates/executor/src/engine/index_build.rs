@@ -1117,8 +1117,13 @@ impl Engine {
                 let mut tables = self.tables.lock().unwrap();
                 let entry = tables.entry(self.table_key(&table)).or_default();
                 let tail = entry.spann_mem.entry(meta.id).or_insert_with(|| {
-                    crate::spann_mem::SpannTail::new(dims, opts.clone())
-                        .expect("a tail over a validated dimension")
+                    crate::spann_mem::SpannTail::new_with_source(
+                        dims,
+                        opts.clone(),
+                        table.clone(),
+                        ci,
+                    )
+                    .expect("a tail over a validated dimension")
                 });
                 let mut held = 0u64;
                 for (seq, vector) in &recovered {
@@ -1830,39 +1835,82 @@ impl Engine {
         if self.spann_dims_of(&table, &meta.column) == 0 {
             return None;
         }
-        // Every live chunk of every segment, newest first **per segment**: a
-        // checkpoint appends the pages it rewrote (a delta chunk) and leaves the
-        // chunk it rewrote them from in place, so one segment's chunks are a
-        // chain whose newest layer wins per key (§5.4). `ChunkChain` does that
-        // resolution; assembling one chain per segment and merging the chains is
-        // the same shape the old "one whole tree per chunk" loader had.
-        let mut per_segment: std::collections::BTreeMap<
-            u32,
-            Vec<(u64, std::sync::Arc<storage::knn_index::spann::FileIndex>)>,
-        > = Default::default();
-        for (segment, chunk_id, path) in self.catalog_index_files(&table, meta.id) {
-            match storage::knn_index::spann::FileIndex::open(&path, &opts) {
-                Ok(chunk) => {
-                    per_segment
-                        .entry(segment)
-                        .or_default()
-                        .push((chunk_id, std::sync::Arc::new(chunk)));
-                }
-                // A chunk whose header disagrees with the catalog is derived
-                // data: skip it, and the next checkpoint republishes the
-                // segment. A query on the gap falls back to the exact scan.
-                Err(_) => continue,
+        let table_meta = self.storage.catalog.get_table_by_name(&table).ok()??;
+        let db_id = self.database_id_of(&table);
+        let layers = catalog::layout::read_index_chunks(
+            self.storage.catalog.store().as_ref(),
+            &db_id.to_string(),
+            &table_meta.id.to_string(),
+            &meta.id.to_string(),
+        )
+        .ok()?;
+        let extents: std::collections::HashMap<u32, u64> = self
+            .spann_probe_segment_extents(&table)
+            .into_iter()
+            .collect();
+        let root = self
+            .blocks_root()
+            .join(format!("db_{db_id}/tbl_{}/idx_{}", table_meta.id, meta.id));
+        // A segment's chain is all-or-nothing. A delta chunk's pages may edge
+        // into an older layer; loading only the layers that parsed would leave
+        // a tree whose ancestors or children silently vanished, which a
+        // count-based coverage check can mistake for complete when a delete
+        // balanced the count. Refuse the segment instead - its rows become
+        // uncovered and the exact scan answers them until a rebuild.
+        let mut chains: Vec<std::sync::Arc<crate::spann_mem::FileChain>> = Vec::new();
+        for (segment, mut entries) in layers {
+            if entries.is_empty() {
+                continue;
             }
-        }
-        let mut chains = Vec::new();
-        for (_, mut layers) in per_segment {
-            // Newest chunk id first: a delta shadows the pages it rewrote.
-            layers.sort_by_key(|a| std::cmp::Reverse(a.0));
-            let layers: Vec<std::sync::Arc<storage::knn_index::spann::FileIndex>> =
-                layers.into_iter().map(|(_, chunk)| chunk).collect();
-            chains.push(std::sync::Arc::new(
-                storage::knn_index::spann::ChunkChain::from_layers(layers, &opts),
-            ));
+            let extent = extents.get(&segment).copied().unwrap_or(0);
+            // The catalog's chunk records are the manifest: their contiguous
+            // `[base_row_id, base_row_id + row_count)` spans give the segment
+            // prefix this tree covers. A record whose span is not contiguous or
+            // lies outside the segment is not trusted.
+            let covered = match chunk_prefix(segment, &mut entries, extent) {
+                Ok(covered) if covered > 0 => covered,
+                _ => continue,
+            };
+            // Open newest first, and any layer that fails rejects the segment.
+            entries.sort_unstable_by_key(|(id, _)| std::cmp::Reverse(*id));
+            let mut opened: Vec<std::sync::Arc<storage::knn_index::spann::FileIndex>> =
+                Vec::with_capacity(entries.len());
+            let mut complete = true;
+            for (chunk_id, info) in &entries {
+                // SPANN chunks are single files with an empty `base_name`; a
+                // full-text-style base name is a different index kind.
+                if !info.base_name.is_empty() {
+                    complete = false;
+                    break;
+                }
+                let path = root.join(format!("seg_{segment}/chunk_{chunk_id}.idx"));
+                match storage::knn_index::spann::FileIndex::open(&path, &opts) {
+                    Ok(chunk) if chunk.segment() == segment => {
+                        opened.push(std::sync::Arc::new(chunk));
+                    }
+                    _ => {
+                        complete = false;
+                        break;
+                    }
+                }
+            }
+            if !complete || opened.is_empty() {
+                continue;
+            }
+            let chain = storage::knn_index::spann::ChunkChain::from_layers(opened, &opts);
+            // The root (key 0, allocated first) must resolve and every child
+            // edge must name a key some layer holds. Both walk the directory
+            // only (partitions, not rows), so they are affordable at load.
+            if chain.meta(index::spann::ROOT_KEY).is_none() || !chain.dangling().is_empty() {
+                common::log_warn!(
+                    "spann: segment {segment} of '{table}' has an incomplete chunk chain; falling back to the exact scan"
+                );
+                continue;
+            }
+            chains.push(std::sync::Arc::new(crate::spann_mem::FileChain {
+                chain: std::sync::Arc::new(chain),
+                covered,
+            }));
         }
         if chains.is_empty() {
             return None;

@@ -58,7 +58,7 @@ use index::spann::{
     search::{self, SearchSet},
     Encode, Options, PartitionKey, SpannError, SpannIndex, ROOT_KEY,
 };
-use index::vector::{l2_sq, Metric};
+use index::vector::Metric;
 
 mod chain;
 mod writer;
@@ -75,12 +75,27 @@ const TRAILER_MAGIC: [u8; 8] = *b"SPEND\x00\x00\x01";
 /// table at 40 so the id sits on the 8-byte alignment `SPANN_FORMAT.md`
 /// tabulates.
 pub const HEADER_LEN: usize = 160;
-/// The only version this build writes and reads.
+/// Format version for metrics whose stored representation has not changed
+/// (L2 and inner product).
 ///
 /// A chunk from another version is refused rather than misread: a spann chunk is
 /// derived data (`index_delta_mode = rebuild`), so the answer is to rebuild it,
 /// not to guess at its layout.
 pub const VERSION: u16 = 1;
+/// Cosine chunks written since unit-space normalization: rows, centroids and
+/// radii are stored on the unit sphere so metric-aware cosine lower bounds are
+/// valid. Legacy version-1 cosine chunks hold unnormalized geometry and must be
+/// rebuilt rather than mixed with the new metric-aware pruning or into a delta
+/// chain.
+pub const COSINE_UNIT_VERSION: u16 = 2;
+
+/// The chunk format version a chunk of `metric` must carry.
+pub(crate) fn expected_version(metric: Metric) -> u16 {
+    match metric {
+        Metric::Cos => COSINE_UNIT_VERSION,
+        Metric::L2 | Metric::Ip => VERSION,
+    }
+}
 /// Where the section table starts inside the header: `magic(8) ver(2)
 /// header_len(2) dims(4) metric(1) encode(1) rot_algo(1) pad(1) seed(8)
 /// partitions(4) segment(4) pad(4)`, then 6 × `{offset u64, len u64}`.
@@ -276,17 +291,6 @@ impl Layout {
         if bytes[0..8] != MAGIC {
             return Err(SpannError::Corrupt("bad magic".to_string()));
         }
-        let version = u16::from_le_bytes([bytes[8], bytes[9]]);
-        if version != VERSION {
-            // Not corruption: the bytes are a chunk of another format version,
-            // so the segment has to be rebuilt from the column. The caller can
-            // tell the two apart and schedule that rebuild instead of treating
-            // a readable index as damaged.
-            return Err(SpannError::NeedsRebuild {
-                found: version,
-                expected: VERSION,
-            });
-        }
         let header_len = u16::from_le_bytes([bytes[10], bytes[11]]) as usize;
         if header_len != HEADER_LEN {
             return Err(SpannError::Corrupt(format!(
@@ -303,6 +307,20 @@ impl Layout {
             2 => Metric::Cos,
             other => return Err(SpannError::Corrupt(format!("bad metric {other}"))),
         };
+        let version = u16::from_le_bytes([bytes[8], bytes[9]]);
+        let expected = expected_version(metric);
+        if version != expected {
+            // Not corruption: the bytes are a chunk of another format version
+            // (including a legacy version-1 cosine chunk whose unnormalized
+            // geometry cannot use unit-space pruning), so the segment has to be
+            // rebuilt from the column. The caller can tell the two apart and
+            // schedule that rebuild instead of treating a readable index as
+            // damaged.
+            return Err(SpannError::NeedsRebuild {
+                found: version,
+                expected,
+            });
+        }
         let encode = match bytes[17] {
             0 => Encode::None,
             1 => Encode::Rabitq,
@@ -736,12 +754,6 @@ pub fn read_header(path: impl AsRef<std::path::Path>) -> Result<ChunkHeader, Spa
         return Err(SpannError::Corrupt("bad magic".to_string()));
     }
     let version = u16::from_le_bytes([head[8], head[9]]);
-    if version != VERSION {
-        return Err(SpannError::NeedsRebuild {
-            found: version,
-            expected: VERSION,
-        });
-    }
     let dims = u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize;
     let metric = match head[16] {
         0 => Metric::L2,
@@ -749,6 +761,13 @@ pub fn read_header(path: impl AsRef<std::path::Path>) -> Result<ChunkHeader, Spa
         2 => Metric::Cos,
         other => return Err(SpannError::Corrupt(format!("bad metric {other}"))),
     };
+    let expected = expected_version(metric);
+    if version != expected {
+        return Err(SpannError::NeedsRebuild {
+            found: version,
+            expected,
+        });
+    }
     let encode = match head[17] {
         0 => Encode::None,
         1 => Encode::Rabitq,
@@ -1012,7 +1031,7 @@ impl FileIndex {
     /// the mapping (`§8.4`: beam per level, radius bound, exact rescoring by the
     /// caller).
     pub fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
-        self.search_masked(q, k, beam, None)
+        self.run_search(q, k, beam, None).into_sorted()
     }
 
     /// [`Self::search`] with the statement's filter bitmap, tested per slot while
@@ -1025,22 +1044,69 @@ impl FileIndex {
         beam: Option<usize>,
         allowed: &RowMask,
     ) -> Vec<(u64, f32)> {
-        self.search_masked(q, k, beam, Some(allowed))
+        self.run_search(q, k, beam, Some(allowed)).into_sorted()
     }
 
-    fn search_masked(
+    pub fn search_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        beam: Option<usize>,
+    ) -> Vec<(u64, f32, f32)> {
+        self.run_search(q, k, beam, None).into_intervals()
+    }
+
+    pub fn search_filtered_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        beam: Option<usize>,
+        allowed: &RowMask,
+    ) -> Vec<(u64, f32, f32)> {
+        self.run_search(q, k, beam, Some(allowed)).into_intervals()
+    }
+
+    /// The admitted rows this chunk holds, scored exactly.
+    ///
+    /// `SpannHandle::search_filtered` calls this once its widened beam still
+    /// came back short: the beam is a work bound, not a correctness one, so a
+    /// selective filter must fall back to the whole tree rather than answer
+    /// fewer than `k` rows while admitted rows exist.
+    pub fn search_admitted_exact(&self, q: &[f32], k: usize, allowed: &RowMask) -> Vec<(u64, f32)> {
+        self.run_search(q, k, Some(usize::MAX), Some(allowed))
+            .into_sorted()
+    }
+
+    pub fn search_admitted_exact_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        allowed: &RowMask,
+    ) -> Vec<(u64, f32, f32)> {
+        self.run_search(q, k, Some(usize::MAX), Some(allowed))
+            .into_intervals()
+    }
+
+    fn run_search(
         &self,
         q: &[f32],
         k: usize,
         beam: Option<usize>,
         allowed: Option<&RowMask>,
-    ) -> Vec<(u64, f32)> {
+    ) -> SearchSet {
         let dims = self.dims();
         if k == 0 || q.len() != dims {
-            return Vec::new();
+            return SearchSet::new(1, 0);
         }
         let chunk = self.chunk();
         let metric = self.layout.header.metric;
+        let prepared = if metric == Metric::Cos {
+            index::vector::cosine_unit(q)
+        } else {
+            std::borrow::Cow::Borrowed(q)
+        };
+        let q = prepared.as_ref();
+        let q_norm = search::query_metric_norm(q, metric);
         // `beam` is the leaf-scan budget, matching the heap path
         // (`search::Candidate`): a tree grown by 2-way splits is ~log2(rows/CAP)
         // levels deep, so a per-level width dilutes by 2^height by the time it
@@ -1054,18 +1120,16 @@ impl FileIndex {
         // `ROOT_KEY`, a subtree chunk the root of the subtree it holds.
         queue.push(search::Candidate {
             bound: 0.0,
-            lower: 0.0,
+            lower: f32::NEG_INFINITY,
             key: self.first_key() as u64,
         });
         let mut scanned = 0usize;
         while let Some(node) = queue.pop() {
-            // Skip, never break: the queue is ordered by centroid distance, so a
-            // later node may still have a smaller radius-adjusted bound.
-            if metric.is_l2() {
-                if let Some(kth) = set.kth_upper() {
-                    if !search::l2_can_beat(node.lower, kth) {
-                        continue;
-                    }
+            // Skip, never break: the queue is ordered by centroid priority, so a
+            // later node may still have a smaller lower bound.
+            if let Some(kth) = set.kth_upper() {
+                if !search::score_can_beat(node.lower, kth) {
+                    continue;
                 }
             }
             let key = node.key as PartitionKey;
@@ -1091,25 +1155,16 @@ impl FileIndex {
                     continue;
                 };
                 let radius = chunk.meta(child).map(|m| m.radius).unwrap_or(0.0);
-                let distance = l2_sq(q, &centroid).max(0.0).sqrt();
+                let priority = search::partition_priority(q, &centroid, metric);
+                let lower = search::partition_score_lower(q, q_norm, &centroid, radius, metric);
                 queue.push(search::Candidate {
-                    bound: distance,
-                    lower: search::radius_lower(distance, radius, metric),
+                    bound: priority,
+                    lower,
                     key: child as u64,
                 });
             }
         }
-        set.into_sorted()
-    }
-
-    /// The admitted rows this chunk holds, scored exactly.
-    ///
-    /// `SpannHandle::search_filtered` calls this once its widened beam still
-    /// came back short: the beam is a work bound, not a correctness one, so a
-    /// selective filter must fall back to the whole tree rather than answer
-    /// fewer than `k` rows while admitted rows exist.
-    pub fn search_admitted_exact(&self, q: &[f32], k: usize, allowed: &RowMask) -> Vec<(u64, f32)> {
-        self.search_masked(q, k, Some(usize::MAX), Some(allowed))
+        set
     }
 
     /// Scores every slot of one leaf into `set`.
@@ -1188,6 +1243,58 @@ mod tests {
         match Layout::open(&bytes) {
             Err(SpannError::NeedsRebuild { found, .. }) => assert_eq!(found, VERSION + 1),
             _ => panic!("the full layout must report the same thing"),
+        }
+    }
+
+    /// Cosine chunks written by this build carry the unit-space version. A
+    /// legacy version-1 cosine chunk has unnormalized centroids/radii and must
+    /// be refused for rebuild instead of entering unit-space pruning (which
+    /// would prune a true best row), while L2/IP keep version 1.
+    #[test]
+    fn legacy_cosine_chunk_asks_for_a_rebuild() {
+        let mut cos = opts();
+        cos.metric = Metric::Cos;
+        let index = SpannIndex::build(rows(48, 8), cos.clone()).unwrap();
+        let bytes = write(&index, 0).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([bytes[8], bytes[9]]),
+            COSINE_UNIT_VERSION,
+            "new cosine chunks use the unit-space version"
+        );
+        let l2 = SpannIndex::build(rows(48, 8), opts()).unwrap();
+        let l2_bytes = write(&l2, 0).unwrap();
+        assert_eq!(
+            u16::from_le_bytes([l2_bytes[8], l2_bytes[9]]),
+            VERSION,
+            "L2 keeps the existing representation version"
+        );
+
+        let mut legacy = bytes.clone();
+        legacy[8..10].copy_from_slice(&VERSION.to_le_bytes());
+        match Layout::open(&legacy) {
+            Err(SpannError::NeedsRebuild { found, expected }) => {
+                assert_eq!(found, VERSION);
+                assert_eq!(expected, COSINE_UNIT_VERSION);
+            }
+            _ => panic!("legacy cosine chunk must ask for a rebuild"),
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy_cos.idx");
+        std::fs::write(&path, &legacy).unwrap();
+        match read_header(&path) {
+            Err(SpannError::NeedsRebuild { found, expected }) => {
+                assert_eq!(found, VERSION);
+                assert_eq!(expected, COSINE_UNIT_VERSION);
+            }
+            _ => panic!("header read must distinguish legacy cosine"),
+        }
+        match FileIndex::open(&path, &cos) {
+            Err(SpannError::NeedsRebuild { found, expected }) => {
+                assert_eq!(found, VERSION);
+                assert_eq!(expected, COSINE_UNIT_VERSION);
+            }
+            _ => panic!("file-backed legacy cosine chunk must be refused"),
         }
     }
 

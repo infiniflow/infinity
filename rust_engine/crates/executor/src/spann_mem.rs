@@ -160,6 +160,10 @@ pub(crate) struct SpannTail {
     dead: Mutex<common::RowBitmap>,
     dim: usize,
     opts: Options,
+    /// The qualified table and embedding-column position raw vectors are read
+    /// from when a fixup would otherwise re-encode a dequantized code. `None`
+    /// in standalone unit tests (they exercise the raw-free path).
+    raw_source: Option<(String, usize)>,
     /// Splits/merges this tail has run, from both the paced insert path and the
     /// background drain - the number `SHOW INDEX` reports as fixup work.
     fixup_steps: std::sync::atomic::AtomicU64,
@@ -203,6 +207,7 @@ fn recover_poisoned<T>(result: std::sync::LockResult<T>, what: &str) -> T {
 }
 
 impl SpannTail {
+    #[cfg(test)]
     pub(crate) fn new(dim: usize, opts: Options) -> Result<Arc<Self>> {
         let tree = IncIndex::new(dim, opts.clone()).map_err(spann_err)?;
         Ok(Arc::new(Self {
@@ -210,13 +215,48 @@ impl SpannTail {
             dead: Mutex::new(common::RowBitmap::new()),
             dim,
             opts,
+            raw_source: None,
             fixup_steps: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
-    /// One row, one descent, at most [`INSERT_FIXUP_BUDGET`] splits. The write
-    /// lock is held for that bounded work, never for a rebuild and never for a
-    /// backlog.
+    /// A tail whose fixups read raw vectors from `table`'s `column`; splits and
+    /// merges refuse to fall back to lossy dequantized codes.
+    pub(crate) fn new_with_source(
+        dim: usize,
+        opts: Options,
+        table: String,
+        column: usize,
+    ) -> Result<Arc<Self>> {
+        let mut tree = IncIndex::new(dim, opts.clone()).map_err(spann_err)?;
+        tree.set_require_raw_source(true);
+        Ok(Arc::new(Self {
+            tree: RwLock::new(tree),
+            dead: Mutex::new(common::RowBitmap::new()),
+            dim,
+            opts,
+            raw_source: Some((table, column)),
+            fixup_steps: std::sync::atomic::AtomicU64::new(0),
+        }))
+    }
+
+    pub(crate) fn raw_source(&self) -> Option<(&str, usize)> {
+        self.raw_source
+            .as_ref()
+            .map(|(table, column)| (table.as_str(), *column))
+    }
+
+    pub(crate) fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub(crate) fn has_pending_fixups(&self) -> bool {
+        recover_poisoned(self.tree.read(), "tail tree").pending_fixups() > 0
+    }
+
+    /// One row, one descent. A raw-sourced tail leaves splits to the caller's
+    /// budgeted drain (which can read the raw column); unit tests without a
+    /// source keep the old inline best-effort drain.
     pub(crate) fn insert(&self, id: u64, vector: &[f32]) -> Result<()> {
         if vector.len() != self.dim {
             return Err(Error::Invalid(format!(
@@ -227,15 +267,7 @@ impl SpannTail {
         }
         let mut tree = recover_poisoned(self.tree.write(), "tail tree");
         tree.insert(id, vector).map_err(spann_err)?;
-        if tree.pending_fixups() > 0 {
-            // The tail holds codes, not vectors; a split dequantizes them, the
-            // same path a chunk-backed split takes (`RowSource = None`).
-            //
-            // Budgeted: an insert pays a couple of splits, not the queue. A
-            // bulk load that crosses a partition bound on every row used to
-            // drain the whole backlog inside the write lock - one insert turned
-            // into a millisecond tail. The rest of the queue is the background
-            // drain's job (`drain_fixups`, called by the periodic task).
+        if self.raw_source.is_none() && tree.pending_fixups() > 0 {
             let steps = tree.run_fixups_budgeted(None, INSERT_FIXUP_BUDGET);
             self.fixup_steps
                 .fetch_add(steps as u64, std::sync::atomic::Ordering::Relaxed);
@@ -249,11 +281,20 @@ impl SpannTail {
     /// the same one inserts take, so a budget keeps it short. `0` means the
     /// queue is empty and the underfull sweep ran.
     pub(crate) fn drain_fixups(&self, budget: usize) -> usize {
+        self.drain_fixups_with(budget, None)
+    }
+
+    /// [`Self::drain_fixups`] with a raw-vector lookup for moved members.
+    pub(crate) fn drain_fixups_with(
+        &self,
+        budget: usize,
+        source: Option<index::spann::incr::RowSource<'_>>,
+    ) -> usize {
         let mut tree = recover_poisoned(self.tree.write(), "tail tree");
         if tree.pending_fixups() == 0 {
             return 0;
         }
-        let steps = tree.run_fixups_budgeted(None, budget);
+        let steps = tree.run_fixups_budgeted(source, budget);
         self.fixup_steps
             .fetch_add(steps as u64, std::sync::atomic::Ordering::Relaxed);
         steps
@@ -265,6 +306,7 @@ impl SpannTail {
     /// because the tail is bounded by the dump trigger (`max_partition_size ×
     /// 64` rows) - the same bound the flat candidate list had, without the raw
     /// vectors behind it.
+    #[cfg(test)]
     pub(crate) fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
         let tree = recover_poisoned(self.tree.read(), "tail tree");
         let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
@@ -275,19 +317,33 @@ impl SpannTail {
         hits
     }
 
-    pub(crate) fn search_filtered(
+    pub(crate) fn search_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        beam: Option<usize>,
+    ) -> Vec<(u64, f32, f32)> {
+        let tree = recover_poisoned(self.tree.read(), "tail tree");
+        let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
+        let budget = self.budget(&tree, beam);
+        let mut hits = tree.search_intervals(q, k + dead.len() as usize, budget);
+        hits.retain(|(id, _, _)| !dead.contains(*id));
+        hits
+    }
+
+    pub(crate) fn search_filtered_intervals(
         &self,
         q: &[f32],
         k: usize,
         beam: Option<usize>,
         allowed: &common::RowMask,
-    ) -> Vec<(u64, f32)> {
+    ) -> Vec<(u64, f32, f32)> {
         let tree = recover_poisoned(self.tree.read(), "tail tree");
         let dead = recover_poisoned(self.dead.lock(), "tail tombstones");
         let budget = self.budget(&tree, beam);
-        let mut hits = tree.search_masked(q, k + dead.len() as usize, budget, Some(allowed));
-        hits.retain(|(id, _)| !dead.contains(*id));
-        hits.truncate(k);
+        let mut hits =
+            tree.search_masked_intervals(q, k + dead.len() as usize, budget, Some(allowed));
+        hits.retain(|(id, _, _)| !dead.contains(*id));
         hits
     }
 
@@ -390,6 +446,7 @@ impl SpannTail {
         {
             *tree =
                 IncIndex::new(self.dim, self.opts.clone()).expect("validated SPANN configuration");
+            tree.set_require_raw_source(self.raw_source.is_some());
             *dead = common::RowBitmap::new();
         }
     }
@@ -397,6 +454,22 @@ impl SpannTail {
 
 fn spann_err(e: index::spann::SpannError) -> Error {
     Error::Invalid(format!("spann: {e}"))
+}
+
+/// One segment's published tree: the newest-wins chunk chain plus the
+/// segment-local **covered prefix** that the catalog's chunk records claim.
+///
+/// The prefix is not the number of tree members: a deleted row is still a
+/// member of its leaf, and a NULL-vector slot is not a member at all, while
+/// both still occupy an offset inside the prefix. Coverage therefore comes from
+/// the chunk records' contiguous `[base_row_id, base_row_id + row_count)` spans
+/// (`chunk_prefix`), which is a property of what the writer copied from the
+/// column, not of what a particular query can read.
+#[derive(Debug)]
+pub(crate) struct FileChain {
+    pub chain: Arc<storage::knn_index::spann::ChunkChain>,
+    /// Segment-local row offsets `[0, covered)` this tree covers.
+    pub covered: u64,
 }
 
 /// A queryable spann index: the tree a `CREATE INDEX` built, or the chunk a
@@ -413,11 +486,12 @@ pub(crate) enum SpannHandle {
     /// slot bytes are page cache, which is what makes 50M rows fit in 8 GB
     /// (§19.3), and a segment's chunks are a chain whose newest layer wins per
     /// key (§5.4) - a checkpoint appends the pages it rewrote.
-    File(Vec<Arc<storage::knn_index::spann::ChunkChain>>),
+    File(Vec<Arc<FileChain>>),
 }
 
 /// Orders a union of per-chunk answers the way the metric ranks, so truncating
 /// it keeps the global best rather than each chunk's best.
+#[cfg(test)]
 fn merge_chunks(merged: &mut [(u64, f32)]) {
     // Ascending, for every metric: `FileIndex::search` already answers "smaller is
     // better" (ip is `−⟨o,q⟩`, cosine is `−cos`), so reversing the order for those
@@ -429,17 +503,18 @@ impl SpannHandle {
     pub(crate) fn len(&self) -> usize {
         match self {
             SpannHandle::Memory(index) => index.len(),
-            SpannHandle::File(chains) => chains.iter().map(|c| c.len()).sum(),
+            SpannHandle::File(chains) => chains.iter().map(|c| c.chain.len()).sum(),
         }
     }
 
     pub(crate) fn dim(&self) -> usize {
         match self {
             SpannHandle::Memory(index) => index.dim(),
-            SpannHandle::File(chains) => chains.first().map(|c| c.dims()).unwrap_or(0),
+            SpannHandle::File(chains) => chains.first().map(|c| c.chain.dims()).unwrap_or(0),
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn search(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
         let hits = self.search_bounded(q, k, beam).await;
         // The beam is a **work** bound, not a correctness one: `beam`/`nprobe`
@@ -459,7 +534,7 @@ impl SpannHandle {
         // `MAX_RERANK_CANDIDATES`), which can exceed the tree's row count, and
         // comparing to it would never retry a tree that answered 19 of its own
         // 600 rows.
-        let held = self.row_ids().len();
+        let held = self.len();
         if hits.len() >= k || beam.is_none() || hits.len() >= held {
             return hits;
         }
@@ -467,6 +542,7 @@ impl SpannHandle {
     }
 
     /// [`Self::search`] with the bound applied and no completion rule.
+    #[cfg(test)]
     async fn search_bounded(&self, q: &[f32], k: usize, beam: Option<usize>) -> Vec<(u64, f32)> {
         match self {
             SpannHandle::Memory(index) => index.search(q, k, beam),
@@ -482,7 +558,10 @@ impl SpannHandle {
                 // reason; the callers that used to drive it synchronously now
                 // await it.
                 let per_chunk: Vec<Vec<(u64, f32)>> = if chains.len() > 1 {
-                    let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains.to_vec();
+                    let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains
+                        .iter()
+                        .map(|entry| Arc::clone(&entry.chain))
+                        .collect();
                     let shared_query: Arc<[f32]> = Arc::from(q);
                     let workers = chains.len();
                     match index::parallel::map_cpu_bound(items, workers, move |chain| {
@@ -494,10 +573,16 @@ impl SpannHandle {
                         // A fan-out that cannot spawn falls back to this
                         // thread: a missing segment is a wrong answer, not a
                         // slow one.
-                        Err(_) => chains.iter().map(|c| c.search(q, k, beam)).collect(),
+                        Err(_) => chains
+                            .iter()
+                            .map(|entry| entry.chain.search(q, k, beam))
+                            .collect(),
                     }
                 } else {
-                    chains.iter().map(|c| c.search(q, k, beam)).collect()
+                    chains
+                        .iter()
+                        .map(|entry| entry.chain.search(q, k, beam))
+                        .collect()
                 };
                 // Every segment answers with its own `k`, and the union is what
                 // the caller's exact rescoring sees: truncating per segment
@@ -512,113 +597,183 @@ impl SpannHandle {
 
     /// The row ids the tree holds, ascending - the coverage check's input
     /// (`docs/SPANN_DESIGN.md` §9.7).
+    ///
+    /// Diagnostic: it reads every reachable leaf's id column (O(rows) page
+    /// touches), which is why the query path no longer calls it on a delete -
+    /// coverage comes from [`Self::uncovered_ranges`] instead.
     pub(crate) fn row_ids(&self) -> Vec<u64> {
         match self {
             SpannHandle::Memory(index) => index.row_ids(),
             SpannHandle::File(chains) => {
-                let mut ids: Vec<u64> = chains.iter().flat_map(|c| c.row_ids()).collect();
+                let mut ids: Vec<u64> = chains
+                    .iter()
+                    .flat_map(|entry| entry.chain.row_ids())
+                    .collect();
                 ids.sort_unstable();
                 ids
             }
         }
     }
 
-    /// [`Self::search`] restricted to the rows a statement admits.
+    /// The live-row ranges **not** covered by this handle, from the catalog's
+    /// covered prefixes.
     ///
-    /// The tree's descent is not filter-aware - a partition either holds rows
-    /// the bitmask admits or it does not, and the reference compares the slot's
-    /// `row_id` while it reads the slot (`§12.5`). This asks for a bigger
-    /// candidate list first and keeps the admitted rows, which is the same
-    /// answer for a filter whose selectivity is not tiny, and the caller's
-    /// `uncovered` fallback covers the rest.
-    pub(crate) async fn search_filtered(
+    /// `segments` is the table's current `(segment, extent)` high water marks.
+    /// A `File` handle answers `Some(ranges)`: every segment's
+    /// `[extent - covered, extent)` tail (the whole segment when no chain
+    /// covers it). A `Memory` handle has no range model (`None`): its tree was
+    /// built from every live row at build time, so the only rows it can miss
+    /// are the tail's (`SpannTail`), which the query path handles separately.
+    pub(crate) fn uncovered_ranges(&self, segments: &[(u32, u64)]) -> Option<Vec<(u64, u64)>> {
+        let SpannHandle::File(chains) = self else {
+            return None;
+        };
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (segment, extent) in segments {
+            if *extent == 0 {
+                continue;
+            }
+            let base = u64::from(*segment) << 32;
+            let covered = chains
+                .iter()
+                .find(|entry| entry.chain.segment() == *segment)
+                .map(|entry| entry.covered.min(*extent))
+                .unwrap_or(0);
+            if covered < *extent {
+                out.push((base | covered, base | *extent));
+            }
+        }
+        out.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::with_capacity(out.len());
+        for (lo, hi) in out {
+            if let Some(last) = merged.last_mut() {
+                if lo <= last.1 {
+                    last.1 = last.1.max(hi);
+                    continue;
+                }
+            }
+            merged.push((lo, hi));
+        }
+        Some(merged)
+    }
+
+    /// Interval candidates for the dynamic rescoring path: `(id, lower,
+    /// upper)` in the metric's score units, merged across segments.
+    pub(crate) async fn search_intervals(
         &self,
         q: &[f32],
         k: usize,
         beam: Option<usize>,
+    ) -> Vec<(u64, f32, f32)> {
+        let first = self.search_bounded_intervals(q, k, beam, None).await;
+        let held = self.len();
+        if first.len() >= k || beam.is_none() || first.len() >= held {
+            return first;
+        }
+        self.search_bounded_intervals(q, k, Some(usize::MAX), None)
+            .await
+    }
+
+    /// Filtered interval candidates. Width is widened up to three times until
+    /// `wanted` distinct rows are retained; no exhaustive whole-tree fallback
+    /// happens here — the caller chooses admitted-row exact scanning versus a
+    /// full tree based on the byte cost model.
+    pub(crate) async fn search_filtered_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        wanted: usize,
+        beam: Option<usize>,
         allowed: &common::RowMask,
-    ) -> Vec<(u64, f32)> {
+    ) -> Vec<(u64, f32, f32)> {
         if k == 0 || allowed.is_empty() {
             return Vec::new();
         }
-        // The mask is tested per slot inside the tree now (`search_filtered`),
-        // so a short answer means the **beam** was too narrow, not the candidate
-        // pool. Widening the beam costs centroid distances; widening the pool
-        // costs decoded rows - which is why the old `k / selectivity` version
-        // asked for the whole table at 1% selectivity.
-        // One mask for every segment: the bitmap is rows of the whole table, and
-        // a per-chunk copy would rebuild it once per segment per attempt.
-        // One shared mask for every segment: the bitmap is rows of the whole
-        // table, and a per-chunk rebuild would redo it once per segment per
-        // attempt. `RowMask` is `Clone` and its inner sets are treemaps, so the
-        // clone shares nothing but costs a container copy, not a row copy.
-        let ids: Arc<common::RowMask> = Arc::new(allowed.clone());
+        let wanted = wanted.max(1);
         let mut width = beam.unwrap_or(DEFAULT_SEARCH_BEAM).max(1);
+        let mut last = Vec::new();
         for _attempt in 0..3 {
-            let mut hits = match self {
-                SpannHandle::Memory(index) => index.search_filtered(q, k, Some(width), &ids),
-                SpannHandle::File(chains) => {
-                    let per_chunk: Vec<Vec<(u64, f32)>> = if chains.len() > 1 {
-                        let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> =
-                            chains.to_vec();
-                        let shared_query: Arc<[f32]> = Arc::from(q);
-                        let shared_ids = Arc::clone(&ids);
-                        let workers = chains.len();
-                        match index::parallel::map_cpu_bound(items, workers, move |chain| {
-                            Ok(chain.search_filtered(
-                                shared_query.as_ref(),
-                                k,
-                                Some(width),
-                                &shared_ids,
-                            ))
-                        })
-                        .await
-                        {
-                            Ok(answers) => answers,
-                            Err(_) => chains
-                                .iter()
-                                .map(|c| c.search_filtered(q, k, Some(width), &ids))
-                                .collect(),
-                        }
-                    } else {
-                        chains
-                            .iter()
-                            .map(|c| c.search_filtered(q, k, Some(width), &ids))
-                            .collect()
-                    };
-                    let mut merged: Vec<(u64, f32)> = per_chunk.into_iter().flatten().collect();
-                    merge_chunks(&mut merged);
-                    merged.truncate(k);
-                    merged
-                }
-            };
-            if hits.len() >= k {
-                hits.truncate(k);
-                return hits;
+            last = self
+                .search_bounded_intervals(q, k, Some(width), Some(allowed))
+                .await;
+            if last.len() >= wanted {
+                break;
             }
-            // A short answer means the beam did not reach enough leaves that
-            // hold admitted rows. Widen it, then **fall back to the whole
-            // tree**: the beam is a work bound, not a correctness one, so a
-            // selective filter must not answer fewer than `k` rows while
-            // admitted rows remain. The exhaustive attempt walks every leaf
-            // that holds an admitted row and is still cheaper than letting the
-            // caller's exact scan re-read the table.
             width = (width * 2).min(MAX_RERANK_CANDIDATES);
         }
-        let mut hits = match self {
-            SpannHandle::Memory(index) => index.search_admitted_exact(q, k, &ids),
+        last
+    }
+
+    pub(crate) async fn search_admitted_exact_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        allowed: &common::RowMask,
+    ) -> Vec<(u64, f32, f32)> {
+        self.search_bounded_intervals(q, k, Some(usize::MAX), Some(allowed))
+            .await
+    }
+
+    async fn search_bounded_intervals(
+        &self,
+        q: &[f32],
+        k: usize,
+        beam: Option<usize>,
+        allowed: Option<&common::RowMask>,
+    ) -> Vec<(u64, f32, f32)> {
+        match self {
+            SpannHandle::Memory(index) => match allowed {
+                Some(allowed) => index.search_filtered_intervals(q, k, beam, allowed),
+                None => index.search_intervals(q, k, beam),
+            },
             SpannHandle::File(chains) => {
-                let mut merged: Vec<(u64, f32)> = chains
-                    .iter()
-                    .flat_map(|c| c.search_admitted_exact(q, k, &ids))
-                    .collect();
-                merge_chunks(&mut merged);
-                merged.truncate(k);
-                merged
+                let per_chunk: Vec<Vec<(u64, f32, f32)>> = if chains.len() > 1 {
+                    let items: Vec<Arc<storage::knn_index::spann::ChunkChain>> = chains
+                        .iter()
+                        .map(|entry| Arc::clone(&entry.chain))
+                        .collect();
+                    let shared_query: Arc<[f32]> = Arc::from(q);
+                    let shared_allowed: Option<Arc<common::RowMask>> =
+                        allowed.cloned().map(Arc::new);
+                    let workers = chains.len();
+                    match index::parallel::map_cpu_bound(items, workers, move |chain| {
+                        Ok(match shared_allowed.as_ref() {
+                            Some(allowed) => chain.search_filtered_intervals(
+                                shared_query.as_ref(),
+                                k,
+                                beam,
+                                allowed,
+                            ),
+                            None => chain.search_intervals(shared_query.as_ref(), k, beam),
+                        })
+                    })
+                    .await
+                    {
+                        Ok(answers) => answers,
+                        Err(_) => chains
+                            .iter()
+                            .map(|entry| match allowed {
+                                Some(allowed) => {
+                                    entry.chain.search_filtered_intervals(q, k, beam, allowed)
+                                }
+                                None => entry.chain.search_intervals(q, k, beam),
+                            })
+                            .collect(),
+                    }
+                } else {
+                    chains
+                        .iter()
+                        .map(|entry| match allowed {
+                            Some(allowed) => {
+                                entry.chain.search_filtered_intervals(q, k, beam, allowed)
+                            }
+                            None => entry.chain.search_intervals(q, k, beam),
+                        })
+                        .collect()
+                };
+                index::spann::search::merge_intervals(per_chunk, MAX_INTERVAL_ENTRIES)
             }
-        };
-        hits.truncate(k);
-        hits
+        }
     }
 
     /// `(partitions, height)`, reported by `SHOW INDEX` (§16.4).
@@ -626,8 +781,8 @@ impl SpannHandle {
         match self {
             SpannHandle::Memory(index) => (index.partitions().len(), index.height()),
             SpannHandle::File(chains) => (
-                chains.iter().map(|c| c.partitions()).sum(),
-                chains.iter().map(|c| c.height()).max().unwrap_or(0),
+                chains.iter().map(|c| c.chain.partitions()).sum(),
+                chains.iter().map(|c| c.chain.height()).max().unwrap_or(0),
             ),
         }
     }
@@ -656,7 +811,7 @@ impl SpannHandle {
     pub(crate) fn directory_bytes(&self) -> usize {
         match self {
             SpannHandle::Memory(index) => index.mem_usage(),
-            SpannHandle::File(chains) => chains.iter().map(|c| c.heap_bytes()).sum(),
+            SpannHandle::File(chains) => chains.iter().map(|c| c.chain.heap_bytes()).sum(),
         }
     }
 
@@ -664,7 +819,7 @@ impl SpannHandle {
     pub(crate) fn layers(&self) -> usize {
         match self {
             SpannHandle::Memory(_) => 1,
-            SpannHandle::File(chains) => chains.iter().map(|c| c.layers()).sum(),
+            SpannHandle::File(chains) => chains.iter().map(|c| c.chain.layers()).sum(),
         }
     }
 
@@ -677,7 +832,7 @@ impl SpannHandle {
     pub(crate) fn release_pages(&self) -> usize {
         match self {
             SpannHandle::Memory(_) => 0,
-            SpannHandle::File(chains) => chains.iter().map(|c| c.release_pages()).sum(),
+            SpannHandle::File(chains) => chains.iter().map(|c| c.chain.release_pages()).sum(),
         }
     }
 }
@@ -691,6 +846,8 @@ impl SpannHandle {
 pub(crate) struct SpannStats {
     queries: std::sync::atomic::AtomicU64,
     candidates: std::sync::atomic::AtomicU64,
+    /// Rows actually handed to exact vector rescoring by dynamic selection.
+    rerank_rows: std::sync::atomic::AtomicU64,
     beam: std::sync::atomic::AtomicU64,
     /// Queries whose search returned fewer candidates than the budget allowed:
     /// the beam ran out of partitions before the pool filled, i.e. the search
@@ -730,6 +887,7 @@ pub(crate) struct SpannStats {
 pub(crate) struct SpannStatsSnapshot {
     pub queries: u64,
     pub candidates_per_query: f64,
+    pub rerank_rows_per_query: f64,
     pub beam_actual: f64,
     pub early_stop_ratio: f64,
     pub rebuilds: u64,
@@ -754,6 +912,12 @@ impl SpannStats {
         }
     }
 
+    /// Adds the exact-rescoring rows chosen by dynamic interval selection.
+    pub(crate) fn record_rerank(&self, rows: usize) {
+        self.rerank_rows
+            .fetch_add(rows as u64, std::sync::atomic::Ordering::Relaxed);
+    }
+
     pub(crate) fn snapshot(&self) -> SpannStatsSnapshot {
         use std::sync::atomic::Ordering;
         let queries = self.queries.load(Ordering::Relaxed);
@@ -767,6 +931,7 @@ impl SpannStats {
         SpannStatsSnapshot {
             queries,
             candidates_per_query: per(self.candidates.load(Ordering::Relaxed)),
+            rerank_rows_per_query: per(self.rerank_rows.load(Ordering::Relaxed)),
             beam_actual: per(self.beam.load(Ordering::Relaxed)),
             early_stop_ratio: per(self.early_stops.load(Ordering::Relaxed)),
             rebuilds: self.rebuilds.load(Ordering::Relaxed),
@@ -883,6 +1048,11 @@ pub(crate) const DEFAULT_RERANK_MULTIPLIER: usize = 50;
 /// k = 100).
 pub(crate) const MAX_RERANK_CANDIDATES: usize = 1024;
 
+/// Cap on the interval candidates merged from all segments before dynamic
+/// rescoring selection (`choose_rescore`). Larger than any normal pool; a
+/// multi-segment query keeps the best-lower-bound entries when exceeded.
+pub(crate) const MAX_INTERVAL_ENTRIES: usize = 16_384;
+
 /// The candidate budget for one query: Cockroach's `IncreaseRerankResults`.
 ///
 /// `maxResults = max(ceil(1.2·topn), 10)` (the 1.2 covers rows the primary
@@ -924,9 +1094,67 @@ impl crate::Engine {
         };
         let mut total = 0usize;
         for tail in tails {
-            total += tail.drain_fixups(budget);
+            total += self.spann_drain_tail_fixups(&tail, budget);
         }
         total
+    }
+
+    pub(crate) fn spann_drain_table_fixups(&self, table: &str, budget: usize) -> usize {
+        let tails: Vec<Arc<SpannTail>> = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(&self.table_key(table))
+                .map(|entry| entry.spann_mem.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        let mut total = 0usize;
+        for tail in tails {
+            total += self.spann_drain_tail_fixups(&tail, budget);
+        }
+        total
+    }
+
+    fn spann_drain_tail_fixups(&self, tail: &Arc<SpannTail>, budget: usize) -> usize {
+        if !tail.has_pending_fixups() {
+            return 0;
+        }
+        if let Some((table, column)) = tail.raw_source() {
+            let ids = tail.row_ids();
+            if let Some(map) = self.spann_tail_raw_vectors(table, column, tail.dim(), &ids) {
+                let source = |id: u64| map.get(&id).cloned();
+                return tail.drain_fixups_with(budget, Some(&source));
+            }
+            // No raw map: the tail refuses the lossy fallback and leaves the
+            // overfull leaf for a later pass.
+            return tail.drain_fixups_with(budget, None);
+        }
+        tail.drain_fixups(budget)
+    }
+
+    /// Raw vectors for tail row ids, read from the column's blocks and append
+    /// buffer without holding the table lock.
+    fn spann_tail_raw_vectors(
+        &self,
+        table: &str,
+        column: usize,
+        dim: usize,
+        ids: &[u64],
+    ) -> Option<std::collections::HashMap<u64, Vec<f32>>> {
+        let table = self.qualified_table(table);
+        let meta = self
+            .storage
+            .catalog
+            .get_table_by_name(&table)
+            .ok()
+            .flatten()?;
+        let declared = meta.types.get(column)?;
+        let (type_dim, element_type) = crate::blocks::embedding_shape(declared)?;
+        if type_dim != dim {
+            return None;
+        }
+        let mut cursor = self.block_cursor(&table).ok()?;
+        let rows = cursor.vectors(column, dim, element_type, ids).ok()?;
+        Some(rows.into_iter().map(|(seq, v)| (seq as u64, v)).collect())
     }
 
     /// Asks a running spann build to stop after the segment it is streaming.
@@ -1168,8 +1396,9 @@ impl crate::Engine {
              spann_chunks = {chunks}, \
              spann_max_open_chunks = {}, spann_degraded = {degraded}, \
              spann_compaction_backlog = {backlog}, \
-             spann_candidates_per_query = {:.1}, spann_beam_actual = {:.1}, \
-             spann_early_stop_ratio = {:.3}, spann_recall_estimate = {recall}, \
+             spann_candidates_per_query = {:.1}, spann_rerank_rows = {:.1}, \
+             spann_beam_actual = {:.1}, spann_early_stop_ratio = {:.3}, \
+             spann_recall_estimate = {recall}, \
              spann_directory_bytes = {directory_bytes}, spann_chain_layers = {layers}, \
              spann_mapped_bytes = {}, spann_pages_released = {}, \
              spann_rebuilds = {}, spann_deltas = {}, spann_refused = {}, \
@@ -1180,6 +1409,7 @@ impl crate::Engine {
             opts.adaptive_beam,
             self.max_open_chunks_per_index(),
             stats.candidates_per_query,
+            stats.rerank_rows_per_query,
             stats.beam_actual,
             stats.early_stop_ratio,
             storage::buffer::mapped::mapped_bytes(),
@@ -1194,32 +1424,9 @@ impl crate::Engine {
         )
     }
 
-    /// Builds a spann tree over `column` **without holding the column in RAM**.
-    ///
-    /// The vectors are read where they already are: `EMBEDDING(FLOAT, dim)` is
-    /// `ColumnLayout::Fixed(dim * 4)` of inline `f32`, so
-    /// `blocks::vector_column` hands the builder a slice of the block that holds
-    /// the row - no text rendering, no second copy of the column on disk, no
-    /// mapping of one. A non-`f32` element type (`FLOAT16`/`DOUBLE`/`BIT`, whose
-    /// body is not an `f32` array) is widened one block at a time, and rows still
-    /// in the append buffer are read from the buffer itself.
-    ///
-    /// Peak heap is therefore the finished tree's codes (208 B/row at 1536d)
-    /// plus one block, instead of `text + f32` for the whole table.
-    pub(crate) fn spann_build(
-        &self,
-        table: &str,
-        column: usize,
-        opts: index::spann::Options,
-        segment: Option<u32>,
-    ) -> Option<index::spann::SpannIndex> {
-        let segments = segment.map(|segment| std::collections::HashSet::from([segment]));
-        self.spann_build_in(table, column, opts, segments.as_ref())
-    }
-
-    /// [`Self::spann_build`] over a **set** of segments (compaction rebuilds
-    /// from the merged segment only: the source segments are dropped at the
-    /// compaction's ts, which the bottom half is still below).
+    /// [`Self::spann_build_in_covered`] over a **set** of segments (compaction
+    /// rebuilds from the merged segment only: the source segments are dropped at
+    /// the compaction's ts, which the bottom half is still below).
     pub(crate) fn spann_build_in(
         &self,
         table: &str,
@@ -1227,6 +1434,21 @@ impl crate::Engine {
         opts: index::spann::Options,
         segments: Option<&std::collections::HashSet<u32>>,
     ) -> Option<index::spann::SpannIndex> {
+        let (index, _) = self.spann_build_in_covered(table, column, opts, segments, None)?;
+        Some(index)
+    }
+
+    /// [`Self::spann_build_in`] that also reports the contiguous segment
+    /// prefix the source snapshot actually holds, so the chunk record never
+    /// claims rows the build could not see (concurrent in-flight inserts).
+    fn spann_build_in_covered(
+        &self,
+        table: &str,
+        column: usize,
+        opts: index::spann::Options,
+        segments: Option<&std::collections::HashSet<u32>>,
+        segment: Option<u32>,
+    ) -> Option<(index::spann::SpannIndex, u64)> {
         // The vectors are already in the column: reading them in place - a
         // borrow of the block's `f32` payload, or one block widened when the
         // element type is not `f32` - is the build's whole input, so no scratch
@@ -1238,11 +1460,20 @@ impl crate::Engine {
             segments,
             crate::blocks::vector_column::Rows::Chunk,
         )?;
-        index::spann::SpannIndex::build_from_source(&source, opts).ok()
+        let covered = match segment {
+            Some(segment) => source.contiguous_prefix(segment)?,
+            None => {
+                <crate::blocks::vector_column::VectorColumn as index::source::VectorSource>::len(
+                    &source,
+                ) as u64
+            }
+        };
+        let index = index::spann::SpannIndex::build_from_source(&source, opts).ok()?;
+        Some((index, covered))
     }
 
     /// Builds `segment`'s tree and **streams** it into `path`, returning the
-    /// chunk's size.
+    /// chunk's size and the contiguous prefix it actually covers.
     ///
     /// One chunk per segment is what bounds a dump: the tree that has to be
     /// resident is one segment's, not the table's, and a checkpoint that only
@@ -1254,13 +1485,20 @@ impl crate::Engine {
         opts: index::spann::Options,
         segment: u32,
         path: &std::path::Path,
-    ) -> Option<u64> {
-        let index = self.spann_build(table, column, opts, Some(segment))?;
+    ) -> Option<(u64, u64)> {
+        let (index, covered) = self.spann_build_in_covered(
+            table,
+            column,
+            opts,
+            Some(&std::collections::HashSet::from([segment])),
+            Some(segment),
+        )?;
         // `write_to` publishes through `storage::chunk_store`: the bytes are
         // fsynced and the directory entry renamed into place there, and on a
         // persistence profile the chunk becomes an object - so there is no
         // separate sync to do here.
-        storage::knn_index::spann::write_to(&index, path, segment).ok()
+        let size = storage::knn_index::spann::write_to(&index, path, segment).ok()?;
+        Some((size, covered))
     }
 }
 
@@ -1303,13 +1541,31 @@ mod tests {
             let path = dir.join(name);
             storage::knn_index::spann::write_to(&index, &path, segment).unwrap();
             let opened = storage::knn_index::spann::FileIndex::open(&path, &options).unwrap();
-            Arc::new(storage::knn_index::spann::ChunkChain::from_layers(
-                vec![Arc::new(opened)],
-                &options,
-            ))
+            Arc::new(FileChain {
+                chain: Arc::new(storage::knn_index::spann::ChunkChain::from_layers(
+                    vec![Arc::new(opened)],
+                    &options,
+                )),
+                covered: 40,
+            })
         };
         let handle = SpannHandle::File(vec![chunk("seg0.idx", 0, 1.0), chunk("seg1.idx", 1, -1.0)]);
         assert_eq!(handle.len(), 80, "coverage is the sum of the chains");
+        // Coverage is the catalog prefix per segment: a larger extent leaves
+        // only the rows beyond it uncovered, and an absent segment is uncovered
+        // in full.
+        assert_eq!(
+            handle.uncovered_ranges(&[(0, 40), (1, 40)]),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            handle.uncovered_ranges(&[(0, 42), (1, 40)]),
+            Some(vec![(40, 42)])
+        );
+        assert_eq!(
+            handle.uncovered_ranges(&[(0, 40), (2, 5)]),
+            Some(vec![(2u64 << 32, (2u64 << 32) | 5)])
+        );
 
         // The origin is between the two clusters, so the six nearest rows are
         // three from each side: a merge that stopped at one chunk would answer

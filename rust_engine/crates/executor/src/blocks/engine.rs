@@ -125,17 +125,28 @@ pub(crate) enum BufferedVectorCell {
 
 impl BufferedVectorCell {
     pub(crate) fn into_vector(self, bit: bool) -> Option<Vec<f32>> {
+        self.into_vector_checked(bit).ok().flatten()
+    }
+
+    /// Checked form of [`Self::into_vector`]: `Ok(None)` is a NULL slot (a
+    /// valid skip for coverage), while `Err(())` is an unreadable stored value
+    /// that a caller advancing coverage must not silently skip.
+    pub(crate) fn into_vector_checked(
+        self,
+        bit: bool,
+    ) -> std::result::Result<Option<Vec<f32>>, ()> {
         match self {
-            Self::Typed(vector) => Some(vector),
-            Self::Stored(Value::Str(text)) if bit => Some(
+            Self::Typed(vector) => Ok(Some(vector)),
+            Self::Stored(Value::Null) => Ok(None),
+            Self::Stored(Value::Str(text)) if bit => Ok(Some(
                 crate::parse_bit_leaves(&text)
                     .into_iter()
                     .flatten()
                     .map(|bit| bit as f32)
                     .collect(),
-            ),
-            Self::Stored(Value::Str(text)) => Some(crate::parse_vec_f32(&text)),
-            Self::Stored(_) => None,
+            )),
+            Self::Stored(Value::Str(text)) => Ok(Some(crate::parse_vec_f32(&text))),
+            Self::Stored(_) => Err(()),
         }
     }
 }
@@ -2272,8 +2283,13 @@ impl Engine {
                     continue;
                 }
                 let tail = entry.spann_mem.entry(*index_id).or_insert_with(|| {
-                    crate::spann_mem::SpannTail::new(*dims, opts.clone())
-                        .expect("a tail over a validated dimension")
+                    crate::spann_mem::SpannTail::new_with_source(
+                        *dims,
+                        opts.clone(),
+                        table.clone(),
+                        *column,
+                    )
+                    .expect("a tail over a validated dimension")
                 });
                 let mut held = 0u64;
                 for (seq, row) in &rows {
@@ -2299,6 +2315,9 @@ impl Engine {
             );
             entry.note_write();
         }
+        // Tail splits must re-encode from the raw column, never from a
+        // dequantized code whose error bound no longer covers the row.
+        self.spann_drain_table_fixups(&table, crate::spann_mem::BACKGROUND_FIXUP_BUDGET);
         Ok(buffered)
     }
 
@@ -2647,7 +2666,7 @@ impl Engine {
         table_id: u64,
         only: (&str, u64),
     ) -> Result<()> {
-        self.publish_index_chunks_inner(table, table_id, only, false)
+        self.publish_index_chunks_inner(table, table_id, only, false, None)
             .await
     }
 
@@ -2666,7 +2685,21 @@ impl Engine {
         table_id: u64,
         only: (&str, u64),
     ) -> Result<()> {
-        self.publish_index_chunks_inner(table, table_id, only, true)
+        self.publish_index_chunks_inner(table, table_id, only, true, None)
+            .await
+    }
+
+    /// [`Self::publish_index_chunks`] restricted to `segments`, forcing a full
+    /// rebuild for exactly those segments. The optimize pass uses this so one
+    /// segment's dead rows or layer cap do not rebuild every segment's tree.
+    pub(crate) async fn publish_index_chunks_for_segments(
+        &self,
+        table: &str,
+        table_id: u64,
+        only: (&str, u64),
+        segments: &std::collections::HashSet<u32>,
+    ) -> Result<()> {
+        self.publish_index_chunks_inner(table, table_id, only, false, Some(segments))
             .await
     }
 
@@ -2676,11 +2709,19 @@ impl Engine {
         table_id: u64,
         only: (&str, u64),
         force_rebuild: bool,
+        force_segments: Option<&std::collections::HashSet<u32>>,
     ) -> Result<()> {
         let mut indexes = self.storage.catalog.indexes_of_table(table)?;
         indexes.retain(|im| im.name == only.0);
-        self.publish_index_chunks_of(table, table_id, &indexes, only, force_rebuild)
-            .await
+        self.publish_index_chunks_of(
+            table,
+            table_id,
+            &indexes,
+            only,
+            force_rebuild,
+            force_segments,
+        )
+        .await
     }
 
     async fn publish_index_chunks_of(
@@ -2690,7 +2731,12 @@ impl Engine {
         indexes: &[catalog::IndexMeta],
         only: (&str, u64),
         force_rebuild: bool,
+        force_segments: Option<&std::collections::HashSet<u32>>,
     ) -> Result<()> {
+        // Before a checkpoint publishes a tail, run its queued splits with the
+        // raw column as source so no published page carries a re-encoded code
+        // whose error bound excludes the row it stands for.
+        self.spann_drain_table_fixups(table, usize::MAX);
         let db_id = self.database_id_of(table);
         let root = self
             .blocks_root()
@@ -2712,11 +2758,8 @@ impl Engine {
         // `(index id, segment, the chain that now answers for it)`: a delta
         // installs the chain it built, so neither the next query nor the next
         // checkpoint has to open the layers again.
-        let mut spann_install: Vec<(
-            u64,
-            u32,
-            std::sync::Arc<storage::knn_index::spann::ChunkChain>,
-        )> = Vec::new();
+        let mut spann_install: Vec<(u64, u32, std::sync::Arc<crate::spann_mem::FileChain>)> =
+            Vec::new();
         // `(index name, segment, chunks it replaces, chunk ts)` - deprecated once the
         // replacement has a record, so `cleanup_index_chunks` can reclaim the bytes of
         // the superseded snapshot without a reader ever losing the one it has open.
@@ -2814,6 +2857,11 @@ impl Engine {
                 .map(|(id, info)| (info.base_row_id, *id as u32))
                 .collect();
             for (segment, seg_rows) in &segments {
+                if force_segments.is_some_and(|only_segments| !only_segments.contains(segment)) {
+                    continue;
+                }
+                let force_rebuild =
+                    force_rebuild || force_segments.is_some_and(|set| set.contains(segment));
                 let seg_dir = root.join(format!("idx_{index_id}/seg_{segment}"));
                 // A chunk's ts is the commit ts of the transaction whose dump
                 // produced it. A segment filled by `COPY` was populated inside
@@ -3079,8 +3127,8 @@ impl Engine {
                             .and_then(|handle| match handle.as_ref() {
                                 crate::spann_mem::SpannHandle::File(chains) => chains
                                     .iter()
-                                    .find(|chain| chain.segment() == *segment)
-                                    .cloned(),
+                                    .find(|entry| entry.chain.segment() == *segment)
+                                    .map(|entry| std::sync::Arc::clone(&entry.chain)),
                                 crate::spann_mem::SpannHandle::Memory(_) => None,
                             })
                             .filter(|chain| chain.layers() == live_chunks.len())
@@ -3192,9 +3240,7 @@ impl Engine {
                         continue;
                     }
                     let rebuild = force_rebuild || chain.is_none() || pending_rows == 0 || over_cap;
-                    let mut installed: Option<
-                        std::sync::Arc<storage::knn_index::spann::ChunkChain>,
-                    > = None;
+                    let mut installed: Option<std::sync::Arc<crate::spann_mem::FileChain>> = None;
                     // An asynchronous build hands the rebuild to the background
                     // task and returns: the segment stays uncovered, the exact
                     // scan answers it, and the chain appears when the task
@@ -3232,10 +3278,10 @@ impl Engine {
                             })
                             .await;
                         stats.set_build_progress(0);
-                        let Ok(Some(size)) = built else {
+                        let Ok(Some((size, covered_rows))) = built else {
                             continue;
                         };
-                        (0, *seg_rows, size)
+                        (0, covered_rows, size)
                     } else {
                         let mut previous = recorded_chunks
                             .iter()
@@ -3349,12 +3395,29 @@ impl Engine {
                                 let stop = (first + INSERT_BATCH as u64).min(end_offset);
                                 let batch: Vec<_> =
                                     (segment_base + first..segment_base + stop).collect();
-                                let Ok(rows) =
-                                    cursor.borrow_mut().vectors(ci, dim, element_type, &batch)
-                                else {
+                                let Ok((rows, complete)) = cursor.borrow_mut().vectors_checked(
+                                    ci,
+                                    dim,
+                                    element_type,
+                                    &batch,
+                                ) else {
                                     refused = true;
                                     break;
                                 };
+                                if !complete {
+                                    // A live slot in the proposed covered range
+                                    // could not be read (missing block, decode
+                                    // failure, malformed buffered cell). NULL
+                                    // and deleted slots do not clear `complete`;
+                                    // this path refuses the delta so the covered
+                                    // prefix cannot advance over a live vector
+                                    // absent from the chain.
+                                    common::log_warn!(
+                                        "spann: delta for segment {segment} refused: live vector in covered range could not be read"
+                                    );
+                                    refused = true;
+                                    break;
+                                }
                                 for (seq, vector) in rows {
                                     let id = seq as u64;
                                     if tree.insert(id, &vector).is_err() {
@@ -3453,7 +3516,10 @@ impl Engine {
                             self.spann_stats(index_id as u64).record_refused();
                             continue;
                         }
-                        installed = Some(chain_after);
+                        installed = Some(std::sync::Arc::new(crate::spann_mem::FileChain {
+                            chain: chain_after,
+                            covered: end_offset,
+                        }));
                         (prefix, end_offset - prefix, size)
                     };
                     // The writer invariant "no row in two leaves" costs one slot
@@ -3617,23 +3683,33 @@ impl Engine {
         // to retire, so the handle is swapped for the mapped form here rather than
         // on the next query (`docs/SPANN_DESIGN.md` §6.4 - a checkpoint is where
         // the memory form hands over to the file form, as it is for HNSW).
+        let mut spann_removed_heap = false;
         if !spann_install.is_empty() {
             let key = self.table_key(table);
             let mut tables = self.tables.lock().unwrap();
             if let Some(entry) = tables.get_mut(&key) {
                 for (id, segment, chain) in std::mem::take(&mut spann_install) {
-                    let Some(handle) = entry.spann.get(&id) else {
+                    let Some(handle) = entry.spann.get(&id).cloned() else {
                         // Nothing mapped: the next query loads from the catalog,
                         // which already lists this chunk.
                         continue;
                     };
                     let crate::spann_mem::SpannHandle::File(chains) = handle.as_ref() else {
-                        // A heap tree answers for this index; it cannot answer for
-                        // a chain, so the reload below is the safe hand-over.
+                        // A heap tree cannot answer for the chain the checkpoint
+                        // just installed, and the tail rows it retired are no
+                        // longer in the tail either. Drop the stale handle so
+                        // the next query reloads the mapped chain from the
+                        // catalog (which already lists this chunk) instead of
+                        // answering short from the old heap snapshot.
+                        entry.spann.remove(&id);
+                        spann_removed_heap = true;
                         continue;
                     };
                     let mut chains = chains.clone();
-                    match chains.iter().position(|chain| chain.segment() == segment) {
+                    match chains
+                        .iter()
+                        .position(|entry| entry.chain.segment() == segment)
+                    {
                         Some(at) => chains[at] = chain,
                         None => chains.push(chain),
                     }
@@ -3643,6 +3719,9 @@ impl Engine {
                     );
                 }
             }
+        }
+        if spann_removed_heap {
+            self.refresh_memindex_charge(table);
         }
         if !spann_ready.is_empty() {
             let key = self.table_key(table);
@@ -5034,6 +5113,45 @@ impl Engine {
         out.into_iter().collect()
     }
 
+    /// Segment extents for the SPANN uncovered-range probe, derived without
+    /// decoding row values.
+    ///
+    /// The allocator's `segments` map is the normal runtime source. When it is
+    /// absent (a directory opened without allocator history), `segment_row_counts`
+    /// falls back to `fetch_rows_including_deleted`, an O(rows) walk that must
+    /// not sit on every query probe; here the fallback reads block `version`
+    /// metadata (created slots) and the append buffer's row-id extents instead.
+    pub(crate) fn spann_probe_segment_extents(&self, table: &str) -> Vec<(u32, u64)> {
+        let key = self.table_key(table);
+        let tracked: Vec<(u32, u64)> = self
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| {
+                entry
+                    .segments
+                    .values()
+                    .map(|segment| (segment.id, u64::from(segment.rows)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !tracked.is_empty() {
+            let mut tracked = tracked;
+            tracked.sort_unstable();
+            return tracked;
+        }
+        let mut counts: std::collections::BTreeMap<u32, u64> =
+            self.block_segment_row_counts(&key).into_iter().collect();
+        for (segment, rows) in self.buffered_segment_extents(&key) {
+            counts
+                .entry(segment)
+                .and_modify(|extent| *extent = (*extent).max(rows))
+                .or_insert(rows);
+        }
+        counts.into_iter().collect()
+    }
+
     /// The rows the block mirror holds, in the very blocks a scan reads.
     ///
     /// The count follows the same visible set and the same `version` the scan
@@ -5080,15 +5198,54 @@ impl Engine {
         scanned.map_or_else(|_| Default::default(), |()| out)
     }
 
+    /// The live row ids inside the half-open `ranges` (sorted, non-overlapping):
+    /// what a SPANN uncovered-range probe scores exactly.
+    ///
+    /// Unlike [`Self::live_row_ids`] this skips every block that does not
+    /// intersect a range, so a gap of a thousand rows behind a sealed segment
+    /// costs the blocks that hold those rows rather than the table.
+    pub(crate) fn live_row_ids_in_ranges(&self, table: &str, ranges: &[(u64, u64)]) -> Vec<usize> {
+        let mut out = Vec::new();
+        if ranges.is_empty() {
+            return out;
+        }
+        let scanned = self.walk_visible_rows_in(table, Some(ranges), |seq| {
+            materialization::reserve_elements::<usize>(1)?;
+            out.push(seq);
+            Ok(())
+        });
+        scanned.map_or_else(|_| Default::default(), |()| out)
+    }
+
     /// Hands every live row id of `table` to `sink`, in block then buffer order.
     ///
     /// The count answers the same question the scan does, so it is taken at the
     /// same timestamp - including which deletes have happened.
-    fn walk_visible_rows(
+    fn walk_visible_rows(&self, table: &str, sink: impl FnMut(usize) -> Result<()>) -> Result<()> {
+        self.walk_visible_rows_in(table, None, sink)
+    }
+
+    fn walk_visible_rows_in(
         &self,
         table: &str,
+        ranges: Option<&[(u64, u64)]>,
         mut sink: impl FnMut(usize) -> Result<()>,
     ) -> Result<()> {
+        let in_ranges = |seq: u64| -> bool {
+            match ranges {
+                None => true,
+                Some(ranges) => {
+                    let at = ranges.partition_point(|(start, _)| *start <= seq);
+                    at > 0 && seq < ranges[at - 1].1
+                }
+            }
+        };
+        let touches = |lo: u64, hi: u64| -> bool {
+            match ranges {
+                None => true,
+                Some(ranges) => ranges.iter().any(|(start, end)| *start < hi && *end > lo),
+            }
+        };
         let read_ts = crate::read_ts();
         let deleted = self.tombstone_set_at(table, read_ts).unwrap_or_default();
         let key = self.table_key(table);
@@ -5112,6 +5269,9 @@ impl Engine {
             let created = Self::created_at(&version, read_ts);
             let base = (id.segment_id as u64) << 32
                 | (u64::from(id.block_id) * DEFAULT_BLOCK_CAPACITY as u64);
+            if !touches(base, base + created as u64) {
+                continue;
+            }
             for slot in 0..created {
                 if !Self::slot_visible(&version, slot, created, read_ts) {
                     continue;
@@ -5120,7 +5280,7 @@ impl Engine {
                 // delete log and not in the block's `version`; a delete it has
                 // written is in both, and counting it twice would under-report.
                 let seq = base | slot as u64;
-                if !deleted.contains(seq) {
+                if in_ranges(seq) && !deleted.contains(seq) {
                     sink(seq as usize)?;
                 }
             }
@@ -5135,6 +5295,7 @@ impl Engine {
         let view = self.append_view(table, read_ts);
         for (seq, is_mirrored) in pending.into_iter().zip(mirrored) {
             if is_mirrored
+                || !in_ranges(seq as u64)
                 || deleted.contains(seq as u64)
                 || view.as_ref().is_some_and(|view| !view.covers(seq, read_ts))
             {
@@ -6245,6 +6406,33 @@ impl Engine {
         // slots already in order, and hashing them was most of its cost.
         rows_wanted: Option<&[usize]>,
     ) -> Option<Vec<(usize, Vec<f32>)>> {
+        let mut failed = false;
+        Self::decode_vectors_of_block_checked(
+            ids,
+            vector,
+            id,
+            version,
+            columns,
+            rows_wanted,
+            &mut failed,
+        )
+    }
+
+    /// [`Self::decode_vectors_of_block`] that reports whether any requested
+    /// live slot could not be decoded. NULL slots are skipped as valid skips;
+    /// a requested slot past the block's created range, a missing column body
+    /// or a failed decode sets `failed` so a coverage publisher can refuse to
+    /// advance its covered prefix silently.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_vectors_of_block_checked(
+        ids: &[u64],
+        vector: EmbeddingColumn<'_>,
+        id: BlockId,
+        version: &storage::definition::format::BlockVersionFile,
+        columns: &dyn BlockColumns,
+        rows_wanted: Option<&[usize]>,
+        failed: &mut bool,
+    ) -> Option<Vec<(usize, Vec<f32>)>> {
         let row_count: usize = version
             .created
             .last()
@@ -6272,6 +6460,7 @@ impl Engine {
         let mut out = Vec::with_capacity(slots.len());
         for row in slots {
             if row >= row_count {
+                *failed = true;
                 continue;
             }
             if body_null.len() > row / 8 && body_null[row / 8] & (1 << (row % 8)) == 0 {
@@ -6280,6 +6469,7 @@ impl Engine {
             let Some(values) =
                 decode_embedding_f32(body_data, row, vector.dim, vector.element_type)
             else {
+                *failed = true;
                 continue;
             };
             out.push((base + row, values));
@@ -9470,7 +9660,7 @@ impl Engine {
         options: &[(String, String)],
         segment: u32,
         path: &std::path::Path,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         let ci = self
             .table_schema(table)
             .ok()?
@@ -9503,7 +9693,7 @@ impl Engine {
         // build below stays for the states that have no tree - a restart, or a
         // compaction that merged several segments into one.
         if let Some(size) = self.spann_write_memory_tree(table, column, segment, rows, path) {
-            return Some(size);
+            return Some((size, rows as u64));
         }
         self.spann_write_chunk(table, ci, opts, segment, path)
     }
