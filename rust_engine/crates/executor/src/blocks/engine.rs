@@ -2283,8 +2283,13 @@ impl Engine {
                     continue;
                 }
                 let tail = entry.spann_mem.entry(*index_id).or_insert_with(|| {
-                    crate::spann_mem::SpannTail::new(*dims, opts.clone())
-                        .expect("a tail over a validated dimension")
+                    crate::spann_mem::SpannTail::new_with_source(
+                        *dims,
+                        opts.clone(),
+                        table.clone(),
+                        *column,
+                    )
+                    .expect("a tail over a validated dimension")
                 });
                 let mut held = 0u64;
                 for (seq, row) in &rows {
@@ -2310,6 +2315,9 @@ impl Engine {
             );
             entry.note_write();
         }
+        // Tail splits must re-encode from the raw column, never from a
+        // dequantized code whose error bound no longer covers the row.
+        self.spann_drain_table_fixups(&table, crate::spann_mem::BACKGROUND_FIXUP_BUDGET);
         Ok(buffered)
     }
 
@@ -2725,6 +2733,10 @@ impl Engine {
         force_rebuild: bool,
         force_segments: Option<&std::collections::HashSet<u32>>,
     ) -> Result<()> {
+        // Before a checkpoint publishes a tail, run its queued splits with the
+        // raw column as source so no published page carries a re-encoded code
+        // whose error bound excludes the row it stands for.
+        self.spann_drain_table_fixups(table, usize::MAX);
         let db_id = self.database_id_of(table);
         let root = self
             .blocks_root()

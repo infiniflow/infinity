@@ -160,6 +160,10 @@ pub(crate) struct SpannTail {
     dead: Mutex<common::RowBitmap>,
     dim: usize,
     opts: Options,
+    /// The qualified table and embedding-column position raw vectors are read
+    /// from when a fixup would otherwise re-encode a dequantized code. `None`
+    /// in standalone unit tests (they exercise the raw-free path).
+    raw_source: Option<(String, usize)>,
     /// Splits/merges this tail has run, from both the paced insert path and the
     /// background drain - the number `SHOW INDEX` reports as fixup work.
     fixup_steps: std::sync::atomic::AtomicU64,
@@ -203,6 +207,7 @@ fn recover_poisoned<T>(result: std::sync::LockResult<T>, what: &str) -> T {
 }
 
 impl SpannTail {
+    #[cfg(test)]
     pub(crate) fn new(dim: usize, opts: Options) -> Result<Arc<Self>> {
         let tree = IncIndex::new(dim, opts.clone()).map_err(spann_err)?;
         Ok(Arc::new(Self {
@@ -210,13 +215,48 @@ impl SpannTail {
             dead: Mutex::new(common::RowBitmap::new()),
             dim,
             opts,
+            raw_source: None,
             fixup_steps: std::sync::atomic::AtomicU64::new(0),
         }))
     }
 
-    /// One row, one descent, at most [`INSERT_FIXUP_BUDGET`] splits. The write
-    /// lock is held for that bounded work, never for a rebuild and never for a
-    /// backlog.
+    /// A tail whose fixups read raw vectors from `table`'s `column`; splits and
+    /// merges refuse to fall back to lossy dequantized codes.
+    pub(crate) fn new_with_source(
+        dim: usize,
+        opts: Options,
+        table: String,
+        column: usize,
+    ) -> Result<Arc<Self>> {
+        let mut tree = IncIndex::new(dim, opts.clone()).map_err(spann_err)?;
+        tree.set_require_raw_source(true);
+        Ok(Arc::new(Self {
+            tree: RwLock::new(tree),
+            dead: Mutex::new(common::RowBitmap::new()),
+            dim,
+            opts,
+            raw_source: Some((table, column)),
+            fixup_steps: std::sync::atomic::AtomicU64::new(0),
+        }))
+    }
+
+    pub(crate) fn raw_source(&self) -> Option<(&str, usize)> {
+        self.raw_source
+            .as_ref()
+            .map(|(table, column)| (table.as_str(), *column))
+    }
+
+    pub(crate) fn dim(&self) -> usize {
+        self.dim
+    }
+
+    pub(crate) fn has_pending_fixups(&self) -> bool {
+        recover_poisoned(self.tree.read(), "tail tree").pending_fixups() > 0
+    }
+
+    /// One row, one descent. A raw-sourced tail leaves splits to the caller's
+    /// budgeted drain (which can read the raw column); unit tests without a
+    /// source keep the old inline best-effort drain.
     pub(crate) fn insert(&self, id: u64, vector: &[f32]) -> Result<()> {
         if vector.len() != self.dim {
             return Err(Error::Invalid(format!(
@@ -227,15 +267,7 @@ impl SpannTail {
         }
         let mut tree = recover_poisoned(self.tree.write(), "tail tree");
         tree.insert(id, vector).map_err(spann_err)?;
-        if tree.pending_fixups() > 0 {
-            // The tail holds codes, not vectors; a split dequantizes them, the
-            // same path a chunk-backed split takes (`RowSource = None`).
-            //
-            // Budgeted: an insert pays a couple of splits, not the queue. A
-            // bulk load that crosses a partition bound on every row used to
-            // drain the whole backlog inside the write lock - one insert turned
-            // into a millisecond tail. The rest of the queue is the background
-            // drain's job (`drain_fixups`, called by the periodic task).
+        if self.raw_source.is_none() && tree.pending_fixups() > 0 {
             let steps = tree.run_fixups_budgeted(None, INSERT_FIXUP_BUDGET);
             self.fixup_steps
                 .fetch_add(steps as u64, std::sync::atomic::Ordering::Relaxed);
@@ -249,11 +281,20 @@ impl SpannTail {
     /// the same one inserts take, so a budget keeps it short. `0` means the
     /// queue is empty and the underfull sweep ran.
     pub(crate) fn drain_fixups(&self, budget: usize) -> usize {
+        self.drain_fixups_with(budget, None)
+    }
+
+    /// [`Self::drain_fixups`] with a raw-vector lookup for moved members.
+    pub(crate) fn drain_fixups_with(
+        &self,
+        budget: usize,
+        source: Option<index::spann::incr::RowSource<'_>>,
+    ) -> usize {
         let mut tree = recover_poisoned(self.tree.write(), "tail tree");
         if tree.pending_fixups() == 0 {
             return 0;
         }
-        let steps = tree.run_fixups_budgeted(None, budget);
+        let steps = tree.run_fixups_budgeted(source, budget);
         self.fixup_steps
             .fetch_add(steps as u64, std::sync::atomic::Ordering::Relaxed);
         steps
@@ -405,6 +446,7 @@ impl SpannTail {
         {
             *tree =
                 IncIndex::new(self.dim, self.opts.clone()).expect("validated SPANN configuration");
+            tree.set_require_raw_source(self.raw_source.is_some());
             *dead = common::RowBitmap::new();
         }
     }
@@ -1052,9 +1094,67 @@ impl crate::Engine {
         };
         let mut total = 0usize;
         for tail in tails {
-            total += tail.drain_fixups(budget);
+            total += self.spann_drain_tail_fixups(&tail, budget);
         }
         total
+    }
+
+    pub(crate) fn spann_drain_table_fixups(&self, table: &str, budget: usize) -> usize {
+        let tails: Vec<Arc<SpannTail>> = {
+            let tables = self.tables.lock().unwrap();
+            tables
+                .get(&self.table_key(table))
+                .map(|entry| entry.spann_mem.values().cloned().collect())
+                .unwrap_or_default()
+        };
+        let mut total = 0usize;
+        for tail in tails {
+            total += self.spann_drain_tail_fixups(&tail, budget);
+        }
+        total
+    }
+
+    fn spann_drain_tail_fixups(&self, tail: &Arc<SpannTail>, budget: usize) -> usize {
+        if !tail.has_pending_fixups() {
+            return 0;
+        }
+        if let Some((table, column)) = tail.raw_source() {
+            let ids = tail.row_ids();
+            if let Some(map) = self.spann_tail_raw_vectors(table, column, tail.dim(), &ids) {
+                let source = |id: u64| map.get(&id).cloned();
+                return tail.drain_fixups_with(budget, Some(&source));
+            }
+            // No raw map: the tail refuses the lossy fallback and leaves the
+            // overfull leaf for a later pass.
+            return tail.drain_fixups_with(budget, None);
+        }
+        tail.drain_fixups(budget)
+    }
+
+    /// Raw vectors for tail row ids, read from the column's blocks and append
+    /// buffer without holding the table lock.
+    fn spann_tail_raw_vectors(
+        &self,
+        table: &str,
+        column: usize,
+        dim: usize,
+        ids: &[u64],
+    ) -> Option<std::collections::HashMap<u64, Vec<f32>>> {
+        let table = self.qualified_table(table);
+        let meta = self
+            .storage
+            .catalog
+            .get_table_by_name(&table)
+            .ok()
+            .flatten()?;
+        let declared = meta.types.get(column)?;
+        let (type_dim, element_type) = crate::blocks::embedding_shape(declared)?;
+        if type_dim != dim {
+            return None;
+        }
+        let mut cursor = self.block_cursor(&table).ok()?;
+        let rows = cursor.vectors(column, dim, element_type, ids).ok()?;
+        Some(rows.into_iter().map(|(seq, v)| (seq as u64, v)).collect())
     }
 
     /// Asks a running spann build to stop after the segment it is streaming.

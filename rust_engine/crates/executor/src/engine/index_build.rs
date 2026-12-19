@@ -1117,8 +1117,13 @@ impl Engine {
                 let mut tables = self.tables.lock().unwrap();
                 let entry = tables.entry(self.table_key(&table)).or_default();
                 let tail = entry.spann_mem.entry(meta.id).or_insert_with(|| {
-                    crate::spann_mem::SpannTail::new(dims, opts.clone())
-                        .expect("a tail over a validated dimension")
+                    crate::spann_mem::SpannTail::new_with_source(
+                        dims,
+                        opts.clone(),
+                        table.clone(),
+                        ci,
+                    )
+                    .expect("a tail over a validated dimension")
                 });
                 let mut held = 0u64;
                 for (seq, vector) in &recovered {
