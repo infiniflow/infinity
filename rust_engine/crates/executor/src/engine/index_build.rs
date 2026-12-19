@@ -1839,8 +1839,10 @@ impl Engine {
             &meta.id.to_string(),
         )
         .ok()?;
-        let extents: std::collections::HashMap<u32, u64> =
-            self.segment_row_counts(&table).into_iter().collect();
+        let extents: std::collections::HashMap<u32, u64> = self
+            .spann_probe_segment_extents(&table)
+            .into_iter()
+            .collect();
         let root = self
             .blocks_root()
             .join(format!("db_{db_id}/tbl_{}/idx_{}", table_meta.id, meta.id));

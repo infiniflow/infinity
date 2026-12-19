@@ -27050,4 +27050,39 @@ mod tests {
             "coverage must stop at the visible contiguous prefix, not extent 5"
         );
     }
+
+    /// The SPANN uncovered-range probe must not trigger `segment_row_counts`'
+    /// row-decoding fallback when the allocator map is absent; block metadata
+    /// plus the append buffer's extents are enough.
+    #[tokio::test]
+    async fn spann_probe_extents_fall_back_to_blocks_and_buffer_without_row_decode() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE pe (id INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO pe VALUES (0, [0,0,0,1]), (1, [1,0,0,1]), \
+             (2, [2,0,0,1]), (3, [3,0,0,1]);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        e.execute("INSERT INTO pe VALUES (4, [4,0,0,1]), (5, [5,0,0,1]);")
+            .await
+            .unwrap();
+        // Simulate a directory opened without allocator history.
+        {
+            let key = e.table_key("default_db.pe");
+            let mut tables = e.tables.lock().unwrap();
+            tables.get_mut(&key).unwrap().segments.clear();
+        }
+        assert_eq!(
+            e.spann_probe_segment_extents("pe"),
+            vec![(0, 6)],
+            "block metadata (4) plus buffered extent (6) must describe the segment"
+        );
+    }
 }

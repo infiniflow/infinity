@@ -512,6 +512,8 @@ impl Engine {
             self.spann_stats(index_id).record_rerank(selected.len());
             let handled: HashSet<usize> = entries.iter().map(|(id, _, _)| *id as usize).collect();
             let candidates: HashSet<usize> = selected.into_iter().map(|id| id as usize).collect();
+            let admitted_row =
+                |id: usize| q.allowed.is_none_or(|allowed| allowed.contains(id as u64));
             // Uncovered rows: live rows the published tree does not cover.
             // For a file-backed handle the coverage comes from the catalog's
             // chunk records as a segment-local prefix (`SpannHandle::uncovered_ranges`),
@@ -526,7 +528,8 @@ impl Engine {
             if let Some(tail) = &tail {
                 for id in tail.row_ids() {
                     let id = id as usize;
-                    if !tail_answered.contains(&id)
+                    if admitted_row(id)
+                        && !tail_answered.contains(&id)
                         && !candidates.contains(&id)
                         && uncovered_seen.insert(id)
                     {
@@ -536,7 +539,7 @@ impl Engine {
                 }
             }
             let segments = match index.as_ref() {
-                crate::spann_mem::SpannHandle::File(_) => self.segment_row_counts(q.table),
+                crate::spann_mem::SpannHandle::File(_) => self.spann_probe_segment_extents(q.table),
                 crate::spann_mem::SpannHandle::Memory(_) => Vec::new(),
             };
             let ranges = match index.uncovered_ranges(&segments) {
@@ -549,7 +552,8 @@ impl Engine {
                         materialization::reserve_elements::<usize>(ranges.len().saturating_mul(64))
                             .ok()?;
                         for id in self.live_row_ids_in_ranges(q.table, &ranges) {
-                            if !handled.contains(&id)
+                            if admitted_row(id)
+                                && !handled.contains(&id)
                                 && !candidates.contains(&id)
                                 && uncovered_seen.insert(id)
                             {

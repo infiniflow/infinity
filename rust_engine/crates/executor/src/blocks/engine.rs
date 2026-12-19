@@ -125,17 +125,28 @@ pub(crate) enum BufferedVectorCell {
 
 impl BufferedVectorCell {
     pub(crate) fn into_vector(self, bit: bool) -> Option<Vec<f32>> {
+        self.into_vector_checked(bit).ok().flatten()
+    }
+
+    /// Checked form of [`Self::into_vector`]: `Ok(None)` is a NULL slot (a
+    /// valid skip for coverage), while `Err(())` is an unreadable stored value
+    /// that a caller advancing coverage must not silently skip.
+    pub(crate) fn into_vector_checked(
+        self,
+        bit: bool,
+    ) -> std::result::Result<Option<Vec<f32>>, ()> {
         match self {
-            Self::Typed(vector) => Some(vector),
-            Self::Stored(Value::Str(text)) if bit => Some(
+            Self::Typed(vector) => Ok(Some(vector)),
+            Self::Stored(Value::Null) => Ok(None),
+            Self::Stored(Value::Str(text)) if bit => Ok(Some(
                 crate::parse_bit_leaves(&text)
                     .into_iter()
                     .flatten()
                     .map(|bit| bit as f32)
                     .collect(),
-            ),
-            Self::Stored(Value::Str(text)) => Some(crate::parse_vec_f32(&text)),
-            Self::Stored(_) => None,
+            )),
+            Self::Stored(Value::Str(text)) => Ok(Some(crate::parse_vec_f32(&text))),
+            Self::Stored(_) => Err(()),
         }
     }
 }
@@ -3372,12 +3383,29 @@ impl Engine {
                                 let stop = (first + INSERT_BATCH as u64).min(end_offset);
                                 let batch: Vec<_> =
                                     (segment_base + first..segment_base + stop).collect();
-                                let Ok(rows) =
-                                    cursor.borrow_mut().vectors(ci, dim, element_type, &batch)
-                                else {
+                                let Ok((rows, complete)) = cursor.borrow_mut().vectors_checked(
+                                    ci,
+                                    dim,
+                                    element_type,
+                                    &batch,
+                                ) else {
                                     refused = true;
                                     break;
                                 };
+                                if !complete {
+                                    // A live slot in the proposed covered range
+                                    // could not be read (missing block, decode
+                                    // failure, malformed buffered cell). NULL
+                                    // and deleted slots do not clear `complete`;
+                                    // this path refuses the delta so the covered
+                                    // prefix cannot advance over a live vector
+                                    // absent from the chain.
+                                    common::log_warn!(
+                                        "spann: delta for segment {segment} refused: live vector in covered range could not be read"
+                                    );
+                                    refused = true;
+                                    break;
+                                }
                                 for (seq, vector) in rows {
                                     let id = seq as u64;
                                     if tree.insert(id, &vector).is_err() {
@@ -3643,19 +3671,26 @@ impl Engine {
         // to retire, so the handle is swapped for the mapped form here rather than
         // on the next query (`docs/SPANN_DESIGN.md` §6.4 - a checkpoint is where
         // the memory form hands over to the file form, as it is for HNSW).
+        let mut spann_removed_heap = false;
         if !spann_install.is_empty() {
             let key = self.table_key(table);
             let mut tables = self.tables.lock().unwrap();
             if let Some(entry) = tables.get_mut(&key) {
                 for (id, segment, chain) in std::mem::take(&mut spann_install) {
-                    let Some(handle) = entry.spann.get(&id) else {
+                    let Some(handle) = entry.spann.get(&id).cloned() else {
                         // Nothing mapped: the next query loads from the catalog,
                         // which already lists this chunk.
                         continue;
                     };
                     let crate::spann_mem::SpannHandle::File(chains) = handle.as_ref() else {
-                        // A heap tree answers for this index; it cannot answer for
-                        // a chain, so the reload below is the safe hand-over.
+                        // A heap tree cannot answer for the chain the checkpoint
+                        // just installed, and the tail rows it retired are no
+                        // longer in the tail either. Drop the stale handle so
+                        // the next query reloads the mapped chain from the
+                        // catalog (which already lists this chunk) instead of
+                        // answering short from the old heap snapshot.
+                        entry.spann.remove(&id);
+                        spann_removed_heap = true;
                         continue;
                     };
                     let mut chains = chains.clone();
@@ -3672,6 +3707,9 @@ impl Engine {
                     );
                 }
             }
+        }
+        if spann_removed_heap {
+            self.refresh_memindex_charge(table);
         }
         if !spann_ready.is_empty() {
             let key = self.table_key(table);
@@ -5063,6 +5101,45 @@ impl Engine {
         out.into_iter().collect()
     }
 
+    /// Segment extents for the SPANN uncovered-range probe, derived without
+    /// decoding row values.
+    ///
+    /// The allocator's `segments` map is the normal runtime source. When it is
+    /// absent (a directory opened without allocator history), `segment_row_counts`
+    /// falls back to `fetch_rows_including_deleted`, an O(rows) walk that must
+    /// not sit on every query probe; here the fallback reads block `version`
+    /// metadata (created slots) and the append buffer's row-id extents instead.
+    pub(crate) fn spann_probe_segment_extents(&self, table: &str) -> Vec<(u32, u64)> {
+        let key = self.table_key(table);
+        let tracked: Vec<(u32, u64)> = self
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .map(|entry| {
+                entry
+                    .segments
+                    .values()
+                    .map(|segment| (segment.id, u64::from(segment.rows)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if !tracked.is_empty() {
+            let mut tracked = tracked;
+            tracked.sort_unstable();
+            return tracked;
+        }
+        let mut counts: std::collections::BTreeMap<u32, u64> =
+            self.block_segment_row_counts(&key).into_iter().collect();
+        for (segment, rows) in self.buffered_segment_extents(&key) {
+            counts
+                .entry(segment)
+                .and_modify(|extent| *extent = (*extent).max(rows))
+                .or_insert(rows);
+        }
+        counts.into_iter().collect()
+    }
+
     /// The rows the block mirror holds, in the very blocks a scan reads.
     ///
     /// The count follows the same visible set and the same `version` the scan
@@ -6317,6 +6394,33 @@ impl Engine {
         // slots already in order, and hashing them was most of its cost.
         rows_wanted: Option<&[usize]>,
     ) -> Option<Vec<(usize, Vec<f32>)>> {
+        let mut failed = false;
+        Self::decode_vectors_of_block_checked(
+            ids,
+            vector,
+            id,
+            version,
+            columns,
+            rows_wanted,
+            &mut failed,
+        )
+    }
+
+    /// [`Self::decode_vectors_of_block`] that reports whether any requested
+    /// live slot could not be decoded. NULL slots are skipped as valid skips;
+    /// a requested slot past the block's created range, a missing column body
+    /// or a failed decode sets `failed` so a coverage publisher can refuse to
+    /// advance its covered prefix silently.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn decode_vectors_of_block_checked(
+        ids: &[u64],
+        vector: EmbeddingColumn<'_>,
+        id: BlockId,
+        version: &storage::definition::format::BlockVersionFile,
+        columns: &dyn BlockColumns,
+        rows_wanted: Option<&[usize]>,
+        failed: &mut bool,
+    ) -> Option<Vec<(usize, Vec<f32>)>> {
         let row_count: usize = version
             .created
             .last()
@@ -6344,6 +6448,7 @@ impl Engine {
         let mut out = Vec::with_capacity(slots.len());
         for row in slots {
             if row >= row_count {
+                *failed = true;
                 continue;
             }
             if body_null.len() > row / 8 && body_null[row / 8] & (1 << (row % 8)) == 0 {
@@ -6352,6 +6457,7 @@ impl Engine {
             let Some(values) =
                 decode_embedding_f32(body_data, row, vector.dim, vector.element_type)
             else {
+                *failed = true;
                 continue;
             };
             out.push((base + row, values));
