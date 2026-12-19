@@ -380,8 +380,15 @@ pub fn choose_rescore(intervals: &[(u64, f32, f32)], topn: usize, cap: usize) ->
     let eligible = selected.len();
     let mut kept = selected;
     if cap > 0 && kept.len() > cap {
+        // The interval guarantee no longer holds once we truncate, so spend the
+        // cap the same way the fixed pool did: by estimated score (the interval
+        // centre), not by its upper end. A row with a low estimate and a wide
+        // error bound (e.g. a tail self-row whose approximate distance is ~0)
+        // would otherwise lose its slot to noisier high-upper candidates that
+        // carry the same eligibility.
         kept.sort_by(|a, b| {
-            a.2.total_cmp(&b.2)
+            (a.1 + a.2)
+                .total_cmp(&(b.1 + b.2))
                 .then_with(|| a.1.total_cmp(&b.1))
                 .then_with(|| a.0.cmp(&b.0))
         });
@@ -661,6 +668,24 @@ mod tests {
         // A cap truncates deterministically without exceeding it.
         let (capped, _) = choose_rescore(&intervals, topn, topn);
         assert_eq!(capped.len(), topn);
+    }
+
+    /// When eligibility exceeds the cap, truncation keeps the rows with the best
+    /// **estimated score** (interval centre), not the tightest upper bound. A
+    /// self-row with a low estimate and a wide error bound must survive.
+    #[test]
+    fn choose_rescore_cap_keeps_low_estimate_over_wide_bound() {
+        let mut intervals: Vec<(u64, f32, f32)> =
+            (1..=100).map(|id| (id as u64, 10.0, 10.005)).collect();
+        // id 999: estimated score 0, but a wide error bound makes its upper 50.
+        intervals.push((999, -50.0, 50.0));
+        let (selected, eligible) = choose_rescore(&intervals, 10, 10);
+        assert_eq!(eligible, 101);
+        assert_eq!(selected.len(), 10);
+        assert!(
+            selected.contains(&999),
+            "the zero-estimate row was dropped by upper-bound truncation: {selected:?}"
+        );
     }
 
     /// Routing priority follows the metric: IP prefers the large-projection

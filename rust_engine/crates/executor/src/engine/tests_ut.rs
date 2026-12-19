@@ -27007,4 +27007,47 @@ mod tests {
         e.execute("DROP INDEX mf_i;").await.unwrap();
         assert_eq!(rows(&e, &query).await, got);
     }
+
+    /// A rebuild's chunk record must claim only the contiguous rows its source
+    /// snapshot read, not the allocator's reserved high-water mark (concurrent
+    /// inserts reserve ids before they become visible; claiming them covered
+    /// made a query trust a tree that never held the in-flight rows).
+    #[tokio::test]
+    async fn spann_chunk_coverage_is_the_snapshot_prefix_not_the_allocator_extent() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE cov (id INT, v EMBEDDING(FLOAT,4));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO cov VALUES (0, [0,0,0,1]), (1, [1,0,0,1]), (2, [2,0,0,1]);")
+            .await
+            .unwrap();
+        // Simulate two rows reserved by an in-flight writer: the allocator
+        // extent is 5 while only rows 0..3 are committed/visible.
+        {
+            let key = e.table_key("default_db.cov");
+            let mut tables = e.tables.lock().unwrap();
+            let entry = tables.entry(key).or_default();
+            entry
+                .segments
+                .entry(0)
+                .or_insert(crate::engine::state::SegmentEntry { id: 0, rows: 5 })
+                .rows = 5;
+        }
+        let options = vec![
+            ("min_rows".to_string(), "1".to_string()),
+            ("max_partition_size".to_string(), "16".to_string()),
+        ];
+        let path = dir.path().join("cov_chunk.idx");
+        let (size, covered) = e
+            .spann_chunk("cov", "v", &options, 0, &path)
+            .expect("the snapshot builds and writes");
+        assert!(size > 0);
+        assert_eq!(
+            covered, 3,
+            "coverage must stop at the visible contiguous prefix, not extent 5"
+        );
+    }
 }

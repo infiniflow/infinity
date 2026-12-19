@@ -137,6 +137,32 @@ impl index::source::VectorSource for VectorColumn {
 }
 
 impl VectorColumn {
+    /// The number of physical slots this snapshot covers from segment offset 0.
+    ///
+    /// A chunk's catalog record claims a **contiguous row interval**
+    /// `[segment_base, segment_base + row_count)`. Concurrent writers reserve
+    /// row ids before their commit becomes visible, so the allocator's segment
+    /// extent can be ahead of the rows this column snapshot actually holds:
+    /// recording the allocator extent would mark those in-flight rows covered
+    /// while the tree never read them. The source rows are unique and (for the
+    /// rebuild path) all from `segment`, so `count == max_offset + 1` is exactly
+    /// a full prefix `0..count`; any gap means the snapshot cannot be published
+    /// as a prefix (the caller skips the publish and lets the next snapshot
+    /// include the committed rows).
+    pub(crate) fn contiguous_prefix(&self, segment: u32) -> Option<u64> {
+        let segment = u64::from(segment);
+        let mut count = 0u64;
+        let mut max_offset = 0u64;
+        for id in &self.ids {
+            if *id >> 32 != segment {
+                return None;
+            }
+            max_offset = max_offset.max(*id & 0xffff_ffff);
+            count += 1;
+        }
+        (count > 0 && max_offset.saturating_add(1) == count).then_some(count)
+    }
+
     /// The vector of `row_id`, or `None` when this column does not hold it.
     ///
     /// Random access, which is what a fixup (split a leaf, re-encode a moved
@@ -481,5 +507,27 @@ mod tests {
                 "row {row}"
             );
         }
+    }
+
+    #[test]
+    fn contiguous_prefix_requires_every_slot_from_zero() {
+        let column = |ids: Vec<u64>| VectorColumn {
+            sealed: ids.len(),
+            ids,
+            dim: 4,
+            buffered: Vec::new(),
+            blocks: Vec::new(),
+        };
+        let base = 1u64 << 32;
+        // A full committed prefix: rows 0..3.
+        assert_eq!(
+            column(vec![base, base | 1, base | 2]).contiguous_prefix(1),
+            Some(3)
+        );
+        // A hole in the middle cannot be recorded as one prefix interval.
+        assert_eq!(column(vec![base, base | 2]).contiguous_prefix(1), None);
+        // Another segment's row cannot be part of this prefix.
+        assert_eq!(column(vec![base, 2u64 << 32]).contiguous_prefix(1), None);
+        assert_eq!(column(Vec::new()).contiguous_prefix(1), None);
     }
 }

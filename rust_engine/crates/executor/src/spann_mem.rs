@@ -1324,32 +1324,9 @@ impl crate::Engine {
         )
     }
 
-    /// Builds a spann tree over `column` **without holding the column in RAM**.
-    ///
-    /// The vectors are read where they already are: `EMBEDDING(FLOAT, dim)` is
-    /// `ColumnLayout::Fixed(dim * 4)` of inline `f32`, so
-    /// `blocks::vector_column` hands the builder a slice of the block that holds
-    /// the row - no text rendering, no second copy of the column on disk, no
-    /// mapping of one. A non-`f32` element type (`FLOAT16`/`DOUBLE`/`BIT`, whose
-    /// body is not an `f32` array) is widened one block at a time, and rows still
-    /// in the append buffer are read from the buffer itself.
-    ///
-    /// Peak heap is therefore the finished tree's codes (208 B/row at 1536d)
-    /// plus one block, instead of `text + f32` for the whole table.
-    pub(crate) fn spann_build(
-        &self,
-        table: &str,
-        column: usize,
-        opts: index::spann::Options,
-        segment: Option<u32>,
-    ) -> Option<index::spann::SpannIndex> {
-        let segments = segment.map(|segment| std::collections::HashSet::from([segment]));
-        self.spann_build_in(table, column, opts, segments.as_ref())
-    }
-
-    /// [`Self::spann_build`] over a **set** of segments (compaction rebuilds
-    /// from the merged segment only: the source segments are dropped at the
-    /// compaction's ts, which the bottom half is still below).
+    /// [`Self::spann_build_in_covered`] over a **set** of segments (compaction
+    /// rebuilds from the merged segment only: the source segments are dropped at
+    /// the compaction's ts, which the bottom half is still below).
     pub(crate) fn spann_build_in(
         &self,
         table: &str,
@@ -1357,6 +1334,21 @@ impl crate::Engine {
         opts: index::spann::Options,
         segments: Option<&std::collections::HashSet<u32>>,
     ) -> Option<index::spann::SpannIndex> {
+        let (index, _) = self.spann_build_in_covered(table, column, opts, segments, None)?;
+        Some(index)
+    }
+
+    /// [`Self::spann_build_in`] that also reports the contiguous segment
+    /// prefix the source snapshot actually holds, so the chunk record never
+    /// claims rows the build could not see (concurrent in-flight inserts).
+    fn spann_build_in_covered(
+        &self,
+        table: &str,
+        column: usize,
+        opts: index::spann::Options,
+        segments: Option<&std::collections::HashSet<u32>>,
+        segment: Option<u32>,
+    ) -> Option<(index::spann::SpannIndex, u64)> {
         // The vectors are already in the column: reading them in place - a
         // borrow of the block's `f32` payload, or one block widened when the
         // element type is not `f32` - is the build's whole input, so no scratch
@@ -1368,11 +1360,20 @@ impl crate::Engine {
             segments,
             crate::blocks::vector_column::Rows::Chunk,
         )?;
-        index::spann::SpannIndex::build_from_source(&source, opts).ok()
+        let covered = match segment {
+            Some(segment) => source.contiguous_prefix(segment)?,
+            None => {
+                <crate::blocks::vector_column::VectorColumn as index::source::VectorSource>::len(
+                    &source,
+                ) as u64
+            }
+        };
+        let index = index::spann::SpannIndex::build_from_source(&source, opts).ok()?;
+        Some((index, covered))
     }
 
     /// Builds `segment`'s tree and **streams** it into `path`, returning the
-    /// chunk's size.
+    /// chunk's size and the contiguous prefix it actually covers.
     ///
     /// One chunk per segment is what bounds a dump: the tree that has to be
     /// resident is one segment's, not the table's, and a checkpoint that only
@@ -1384,13 +1385,20 @@ impl crate::Engine {
         opts: index::spann::Options,
         segment: u32,
         path: &std::path::Path,
-    ) -> Option<u64> {
-        let index = self.spann_build(table, column, opts, Some(segment))?;
+    ) -> Option<(u64, u64)> {
+        let (index, covered) = self.spann_build_in_covered(
+            table,
+            column,
+            opts,
+            Some(&std::collections::HashSet::from([segment])),
+            Some(segment),
+        )?;
         // `write_to` publishes through `storage::chunk_store`: the bytes are
         // fsynced and the directory entry renamed into place there, and on a
         // persistence profile the chunk becomes an object - so there is no
         // separate sync to do here.
-        storage::knn_index::spann::write_to(&index, path, segment).ok()
+        let size = storage::knn_index::spann::write_to(&index, path, segment).ok()?;
+        Some((size, covered))
     }
 }
 

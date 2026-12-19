@@ -380,8 +380,8 @@ INSERT/COPY/UPDATE(delete+insert)/WAL replay
 1. **复用**：段已有 live chunk 链、选项头一致、`covered >= seg_rows`、tail 在该段无 live 行、非强制重建 → 不写。
 2. **重建模式**（`rebuild = force_rebuild || chain.is_none() || pending_rows == 0 || over_cap`）：
    - 首选 `spann_write_memory_tree`：若内存 handle 是 `Memory` 且其 `len == rows`（单段、正好覆盖），直接序列化已建好的树；
-   - 否则 `spann_write_chunk`：按该 segment 的列源建树并流式写文件（`SpannIndex::build_from_source` → `write_to`）。段行数 < `min_rows` 时不建树（`spann_flat`，精确扫）。
-   - 新记录的 `base_row_id = segment_base`，`row_count = seg_rows`（段物理 extent）；旧的该段记录在事务中标记废弃（`deprecate_chunks`），`spann_ready` 让句柄 lazy reload。
+   - 否则 `spann_write_chunk`：按该 segment 的列源建树并流式写文件（`SpannIndex::build_from_source` → `write_to`）。段行数 < `min_rows` 时不建树（`spann_flat`，精确扫）。**覆盖行数取源快照实际连续前缀** `VectorColumn::contiguous_prefix(segment)`（`ids == 0..n`），而不是 `segment_row_counts` 的分配器高水位：并发写入会在提交可见前预留 row id，若把高水位写进 catalog，查询会相信尚未入树的在途行已被覆盖；快照有中间空洞时本 checkpoint 放弃发布，待下一次快照补齐，未覆盖行由区间精确扫兜底。
+   - 新记录的 `base_row_id = segment_base`，`row_count = covered_rows`（源快照连续前缀，可能小于分配器高水位）；旧的该段记录在事务中标记废弃（`deprecate_chunks`），`spann_ready` 让句柄 lazy reload。
 3. **delta 模式**：`chain` 存在、`pending_rows > 0`、非重建、且链层数 < `max_open_chunks_per_index().max(2)`、且 `prefix = chunk_prefix(...) < seg_rows`：
    - 打开 `PageTree`：`dim/opts/rotation`，`PageSource = ChunkChain`（只读链），`root = chain.root()`，`next_key = chain.max_key()+1`，`page_budget = SPANN_PAGE_BUDGET(64 MiB)`，`dirty_budget = SPANN_DIRTY_BUDGET(512 MiB)`；
    - 对本段待发布的 tail 行（`prefix..seg_rows` 内、非死行）分批（2048）取原始向量（`BlockCursor::vectors`，覆盖 append buffer 与块文件）并 `PageTree::insert`；每批后 `run_fixups(Some(lookup), 8)`；结尾 `run_fixups(..., usize::MAX)`；
@@ -433,7 +433,7 @@ INSERT/COPY/UPDATE(delete+insert)/WAL replay
   5. 索引级 `Options::base_beam`（默认 8）只被直接 API 调用方与 tail 内部 fallback 使用（语句路径默认 32）。
 - 旧固定重打分池公式 `candidate_budget(topn, width, multiplier)` 仍作为工作/截断上限：
   `results = max(ceil(1.2·topn), 10)`；`extra = floor(log2(width)·log2(topn)) · multiplier`（multiplier 默认 50，`WITH (rerank_multiplier)` 可在 0..=100 覆盖）；上限 `max(1024, results)`。当 `members > live`（表上有删除）时，宽度和池都按 `members/live` 放大（上界分别为分区数与 4×1024），保证主要是 tombstone 时仍能填满 top-k。
-- **动态区间重打分（turbopuffer 式，已实现）**：查询探针返回所有保留候选的 `(id, lower=score-err, upper=score+err)`（每段/多段/ tail 先按 id 归并区间）；设 `U_k` 为第 `topn` 小的上界，所有 `lower > U_k` 的行不可能进入精确 top-n，跳过后只把 `lower ≤ U_k` 的候选交给执行层精确打分（`search::choose_rescore`；旧 `budget` 仅作为候选上限/过大时按 upper 截断）。无错误界的 `uncovered` 行始终精确打分。
+- **动态区间重打分（turbopuffer 式，已实现）**：查询探针返回所有保留候选的 `(id, lower=score-err, upper=score+err)`（每段/多段/ tail 先按 id 归并区间）；设 `U_k` 为第 `topn` 小的上界，所有 `lower > U_k` 的行不可能进入精确 top-n，跳过后只把 `lower ≤ U_k` 的候选交给执行层精确打分（`search::choose_rescore`；旧 `budget` 仅作为候选上限；当可重打分行超过 cap 时按区间中心估计分数 `(lower+upper)` 截断，保持与旧固定池一致的候选序，不能用 upper 截断，否则低估计但误差界宽的自查询行会被丢掉）。无错误界的 `uncovered` 行始终精确打分。
 
 ### 8.2 best-first 下降
 
@@ -468,7 +468,7 @@ return set.into_intervals()   // (id, score-err, score+err) union for duplicate 
 ### 8.4 精度与重打分
 
 - 1-bit 码只用于粗排和区间候选；最终 `#_distance/#_similarity` 与 top-k 顺序由执行层用原始 `f32` 向量精确重算（`BlockCursor::vectors` / `PhysicalKnnScan`）。
-- **动态重打分**：`KnnProbe` 的 SPANN 分支把各段/`SpannTail` 的 `(id, lower, upper)` 归并后调用 `choose_rescore(intervals, topn, budget)`，只把 `lower ≤ 第 topn 小 upper` 的行放入 `candidates`；新增 `SpannStats::rerank_rows` / `spann_rerank_rows` 记录实际精确重打分行数。当前 64d 聚类测试（3000 行、topn=10）实测：旧固定池 exact=812 行/查询 → 动态选择 133 行/查询（区间候选 1836 条），召回测试仍命中自身 top-1；随机均匀高维数据上误差界较松，动态集合会被 `budget` 截断回旧上限（等价成本）。
+- **动态重打分**：`KnnProbe` 的 SPANN 分支把各段/`SpannTail` 的 `(id, lower, upper)` 归并后调用 `choose_rescore(intervals, topn, budget)`，只把 `lower ≤ 第 topn 小 upper` 的行放入 `candidates`；当可入选行超过 `budget` 时按区间中心估计分数排序截断（与旧 `into_sorted` 的 score 序一致，避免 `upper` 截断丢掉宽误差界的低估计自查询行）。新增 `SpannStats::rerank_rows` / `spann_rerank_rows` 记录实际精确重打分行数。当前 64d 聚类测试（3000 行、topn=10）实测：旧固定池 exact=812 行/查询 → 动态选择 133 行/查询（区间候选 1836 条），召回测试仍命中自身 top-1；随机均匀高维数据上误差界较松，动态集合会被 `budget` 截断回旧上限（等价成本）。
 - 重打分按 64 行一批流式解码，只保留每批 top-n，最终合并；内存峰值与候选池解耦。
 - 单测与基准覆盖：`search::*`、`quantize::*`、`index::spann`（`encode_none_reproduces_the_exact_top_k`、`rabitq_keeps_recall_high`、`tight_cluster_reproduces_the_exact_top_k`）、`storage` 的 `MemStore↔MmapStore` 一致性矩阵（3 metric × k/beam/filter），以及 executor 端到端 `spann_*` 测试；基准见 `SPANN_BENCH.md`。
 

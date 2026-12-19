@@ -3255,10 +3255,10 @@ impl Engine {
                             })
                             .await;
                         stats.set_build_progress(0);
-                        let Ok(Some(size)) = built else {
+                        let Ok(Some((size, covered_rows))) = built else {
                             continue;
                         };
-                        (0, *seg_rows, size)
+                        (0, covered_rows, size)
                     } else {
                         let mut previous = recorded_chunks
                             .iter()
@@ -9542,7 +9542,7 @@ impl Engine {
         options: &[(String, String)],
         segment: u32,
         path: &std::path::Path,
-    ) -> Option<u64> {
+    ) -> Option<(u64, u64)> {
         let ci = self
             .table_schema(table)
             .ok()?
@@ -9575,7 +9575,7 @@ impl Engine {
         // build below stays for the states that have no tree - a restart, or a
         // compaction that merged several segments into one.
         if let Some(size) = self.spann_write_memory_tree(table, column, segment, rows, path) {
-            return Some(size);
+            return Some((size, rows as u64));
         }
         self.spann_write_chunk(table, ci, opts, segment, path)
     }
