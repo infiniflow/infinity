@@ -5,10 +5,12 @@
 写入端与读取端的每个偏移都可在其中核对；本文与代码冲突时以代码为准并修本文。
 
 > 2026-12-19 更新：与当前实现对齐。旧版本文写的是 `version = 2` / `"SPANN\0\1"` /
-> `key ∈ [0, partitions)` DFS 编号 / 每个 chunk 都是整棵树；**实际实现是 `VERSION = 1`、
-> `MAGIC = "SPANN\0\0\1"`、稳定创建序 key（可稀疏）、chunk 可为整树或 delta 页集合**。
-> 版本号 `VERSION` 是 `u16`，任何不等于当前值的 chunk 都返回 `SpannError::NeedsRebuild`
-> （派生数据，重建即可，不猜布局）。
+> `key ∈ [0, partitions)` DFS 编号 / 每个 chunk 都是整棵树；**实际实现按 metric 分版本：
+> L2/IP 为 `VERSION = 1`，cosine（索引内单位球归一化，含质心/半径）为
+> `COSINE_UNIT_VERSION = 2`；`MAGIC = "SPANN\0\0\1"`、稳定创建序 key（可稀疏）、
+> chunk 可为整树或 delta 页集合**。头部版本号 `u16` 必须等于该 metric 期望版本，
+> 否则返回 `SpannError::NeedsRebuild`（旧 `VERSION=1` cosine chunk 的未归一化几何不能
+> 套用单位空间 cosine 剪枝，也不能与新 cosine delta 混链；派生数据重建即可，不猜布局）。
 
 ---
 
@@ -34,10 +36,10 @@
 | 谁写 | `blocks/engine.rs::publish_index_chunks`（`spann_chunk` 全量流式 / `write_dirty_to` delta） |
 | 谁读 | `engine/index_build.rs::load_spann_index` → `FileIndex::open`（惰性：第一次查询/重载时） |
 | 目录记录 | catalog 的 `idx_chunk|{db}|{tbl}|{idx}|{seg}|{chunk_id}` + `chunk_info` JSON；**记录就是 manifest** |
-| 记录字段（SPANN） | `base_row_id = (segment << 32) \| prefix`，`row_count = 本次从列复制并覆盖的行数`（整树：`seg_rows`；delta：`end_offset - prefix`）；所有 live 记录按 base 排序后必须首尾相接从 0 起（`chunk_prefix`） |
+| 记录字段（SPANN） | `base_row_id = (segment << 32) \| prefix`，`row_count = 本次从列复制并覆盖的行数`（整树：源快照实际连续前缀 `covered_rows`，而非分配器高水位；delta：`end_offset - prefix`）；所有 live 记录按 base 排序后必须首尾相接从 0 起（`chunk_prefix`） |
 | 提交顺序 | 写文件（fsync/rename 或 chunk_store 对象）→ 事务写记录 → 句柄安装；文件在而记录未写 = 孤儿（cleanup 回收） |
 | 废弃/回收 | 整树重建后旧记录被 `deprecate_chunks` 标记并删除，旧文件留给 `cleanup_index_chunks`；delta 不废弃旧层 |
-| 版本不匹配 | `VERSION` 不等 → `NeedsRebuild`；`FileIndex::open` 还会拒绝 `metric/encode/seed` 与目录选项不一致 |
+| 版本不匹配 | 头部版本必须等于 `expected_version(metric)`（L2/IP=`1`，cosine=`2`）；旧 v1 cosine chunk 或其它不符 → `NeedsRebuild`，整段重建且不可混链；`FileIndex::open` 还会拒绝 `metric/encode/seed` 与目录选项不一致 |
 
 ---
 

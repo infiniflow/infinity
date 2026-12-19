@@ -27,7 +27,6 @@
 
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
-use std::collections::HashSet;
 
 use super::PartitionKey;
 use crate::vector::{dot, l2_sq, Metric};
@@ -187,23 +186,25 @@ pub fn query_metric_norm(q: &[f32], metric: Metric) -> f32 {
 #[derive(Debug)]
 pub struct SearchSet {
     k: usize,
-    /// Once the heap holds this many entries it starts pruning: a candidate
-    /// that cannot beat the worst is rejected without touching the heap
-    /// (`pruning_threshold` in the reference).
+    /// Once the **active** incumbents reach this many distinct rows it starts
+    /// pruning: a new row that cannot beat the worst active is rejected
+    /// without touching the incumbent map (`pruning_threshold` in the
+    /// reference).
     capacity: usize,
+    /// Lazy heap of active and superseded copies. An entry is active iff it
+    /// equals the current incumbent of its id in `incumbents`; superseded
+    /// copies are discarded when they reach the top.
     heap: BinaryHeap<Entry>,
-    /// Per row id, the best lower bound (`score - err`) any copy of it was
-    /// offered with.
+    /// One incumbent entry per distinct row id.
     ///
-    /// A map rather than a set because a chain **can** name one row twice: a
-    /// leaf a merge copied rows out of without retiring it leaves the same row
-    /// in two reachable leaves (`Coverage::duplicates`, 44 of them in one
-    /// measured soak run). A set froze such a row at whichever copy the walk
-    /// reached first - and the first copy is not the better one: it is whichever
-    /// leaf the descent happened to scan, while the other copy can carry a code
-    /// from a centroid that ranks the row first. Dropping the better copy loses
-    /// a row the exact rescoring would have answered with.
-    best: HashMap<u64, f32>,
+    /// A chain **can** name one row twice: a leaf a merge copied rows out of
+    /// without retiring it leaves the same row in two reachable leaves
+    /// (`Coverage::duplicates`, 44 of them in one measured soak run). Keeping
+    /// one incumbent per id means the heap never spends two slots on the same
+    /// row, so `kth_upper`'s cutoff only turns on once `k` **distinct** rows
+    /// exist; a second copy still displaces the first when it has a better
+    /// lower bound.
+    incumbents: HashMap<u64, Entry>,
     /// Candidates offered, for the metrics in §16.4.
     offered: usize,
 }
@@ -216,7 +217,7 @@ impl SearchSet {
             k,
             capacity,
             heap: BinaryHeap::with_capacity(capacity + 1),
-            best: HashMap::new(),
+            incumbents: HashMap::new(),
             offered: 0,
         }
     }
@@ -227,23 +228,42 @@ impl SearchSet {
     }
 
     pub fn len(&self) -> usize {
-        self.heap.len()
+        self.incumbents.len()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.heap.is_empty()
+        self.incumbents.is_empty()
     }
 
     pub fn offered(&self) -> usize {
         self.offered
     }
 
+    /// Drops superseded copies sitting at the top of the heap until the
+    /// maximum active incumbent is exposed.
+    fn clean_top(&mut self) {
+        while let Some(top) = self.heap.peek() {
+            if self.incumbents.get(&top.id) == Some(top) {
+                break;
+            }
+            self.heap.pop();
+        }
+    }
+
+    /// Rebuilds the heap when superseded copies have accumulated, keeping
+    /// memory bounded without paying a rebuild on every improved duplicate.
+    fn compact_stale(&mut self) {
+        if self.heap.len() > self.capacity.saturating_mul(2).max(64) {
+            self.heap = self.incumbents.values().copied().collect();
+        }
+    }
+
     /// Whether `(score, err)` could still land in the final top-k.
     pub fn maybe_closer(&self, score: f32, err: f32) -> bool {
-        if self.heap.len() < self.capacity {
+        if self.incumbents.len() < self.capacity {
             return true;
         }
-        match self.heap.peek() {
+        match self.incumbents.values().max_by(|a, b| a.cmp(b)) {
             None => true,
             Some(worst) => score - err <= worst.score + worst.err,
         }
@@ -251,12 +271,17 @@ impl SearchSet {
 
     /// The worst surviving entry's upper bound, for the early-stop test
     /// (`d_k+ = dist_k + err_k`).
-    pub fn kth_upper(&self) -> Option<f32> {
-        if self.heap.len() < self.k {
-            None
-        } else {
-            self.heap.peek().map(|w| w.score + w.err)
+    ///
+    /// Returns `None` until at least `k` **distinct** rows are incumbent:
+    /// duplicate copies of one row are not `k` results, and using them as a
+    /// cutoff pruned the rows that would have filled the remaining slots, so
+    /// `into_intervals` could return fewer than `k` row ids.
+    pub fn kth_upper(&mut self) -> Option<f32> {
+        if self.incumbents.len() < self.k {
+            return None;
         }
+        self.clean_top();
+        self.heap.peek().map(|w| w.score + w.err)
     }
 
     pub fn add(&mut self, score: f32, err: f32, id: u64) {
@@ -264,72 +289,54 @@ impl SearchSet {
             return;
         }
         self.offered += 1;
-        // A second copy of a row the index names twice is kept when it beats
-        // the first one and dropped when it cannot: `into_sorted` collapses the
-        // copies, so the row is ranked by its **best** code, not by whichever
-        // leaf the walk reached first.
         let lower = score - err;
-        match self.best.get(&id) {
-            Some(&seen) if seen <= lower => return,
-            _ => {}
-        }
-        self.best.insert(id, lower);
-        if self.heap.len() < self.capacity {
-            self.heap.push(Entry { score, err, id });
+        let entry = Entry { score, err, id };
+        if let Some(old) = self.incumbents.get(&id) {
+            // A second copy is kept when it beats the incumbent's lower bound
+            // and dropped when it cannot; the better copy replaces the old
+            // active entry, whose heap copy becomes stale.
+            if old.score - old.err <= lower {
+                return;
+            }
+            self.incumbents.insert(id, entry);
+            self.heap.push(entry);
+            self.compact_stale();
             return;
         }
-        let Some(worst) = self.heap.peek() else {
-            self.heap.push(Entry { score, err, id });
-            return;
-        };
-        if score - err > worst.score + worst.err {
-            return;
+        if self.incumbents.len() >= self.capacity {
+            self.clean_top();
+            let Some(worst) = self.heap.peek() else {
+                self.incumbents.insert(id, entry);
+                self.heap.push(entry);
+                return;
+            };
+            if score - err > worst.score + worst.err {
+                return;
+            }
+            let evicted = self.heap.pop().expect("peek returned an active entry");
+            self.incumbents.remove(&evicted.id);
         }
-        self.heap.pop();
-        self.heap.push(Entry { score, err, id });
+        self.incumbents.insert(id, entry);
+        self.heap.push(entry);
+        self.compact_stale();
     }
 
     /// The surviving entries, best first, truncated to `k`.
-    ///
-    /// One entry per row id: the pops come out worst-first, so after the
-    /// reverse the **first** copy of an id is its best one and the rest are
-    /// dropped (`add` kept them only because a copy that beats the first one
-    /// has to be able to displace it).
-    pub fn into_sorted(mut self) -> Vec<(u64, f32)> {
-        let mut out: Vec<(u64, f32)> = Vec::with_capacity(self.heap.len());
-        while let Some(e) = self.heap.pop() {
-            out.push((e.id, e.score));
-        }
-        out.reverse();
-        let mut taken: HashSet<u64> = HashSet::with_capacity(self.k);
-        out.retain(|(id, _)| taken.insert(*id));
-        out.truncate(self.k);
-        out
+    pub fn into_sorted(self) -> Vec<(u64, f32)> {
+        let mut entries: Vec<Entry> = self.incumbents.into_values().collect();
+        entries.sort_unstable();
+        entries.truncate(self.k);
+        entries.into_iter().map(|e| (e.id, e.score)).collect()
     }
 
     /// Every surviving entry as `(row_id, lower, upper)` intervals, one per
-    /// row id.
-    ///
-    /// A row named more than once (the transient duplicate a merge can leave
-    /// in two leaves) gets the union of its intervals: both bounds contain the
-    /// true score, so the union is the conservative interval. This is the
-    /// input of dynamic rescoring (`choose_rescore`).
+    /// row id. Both bounds contain the row's true score; the input of dynamic
+    /// rescoring (`choose_rescore`).
     pub fn into_intervals(self) -> Vec<(u64, f32, f32)> {
-        let mut by_id: HashMap<u64, (f32, f32)> = HashMap::with_capacity(self.heap.len());
-        for e in self.heap.into_iter() {
-            let lower = e.score - e.err;
-            let upper = e.score + e.err;
-            by_id
-                .entry(e.id)
-                .and_modify(|(lo, hi)| {
-                    *lo = lo.min(lower);
-                    *hi = hi.max(upper);
-                })
-                .or_insert((lower, upper));
-        }
-        let mut out: Vec<(u64, f32, f32)> = by_id
+        let mut out: Vec<(u64, f32, f32)> = self
+            .incumbents
             .into_iter()
-            .map(|(id, (lower, upper))| (id, lower, upper))
+            .map(|(id, e)| (id, e.score - e.err, e.score + e.err))
             .collect();
         out.sort_by(|a, b| {
             a.1.total_cmp(&b.1)
@@ -341,8 +348,8 @@ impl SearchSet {
 
     /// Best-first without consuming (the tree descent reads the frontier).
     pub fn best(&self) -> Option<(u64, f32)> {
-        self.heap
-            .iter()
+        self.incumbents
+            .values()
             .map(|e| (e.id, e.score))
             .min_by(|a, b| a.1.total_cmp(&b.1))
     }
@@ -531,6 +538,7 @@ impl Beam {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashSet;
 
     /// A row the index names twice - a leaf a merge copied rows out of without
     /// retiring, so the same id sits in two reachable leaves
@@ -579,6 +587,32 @@ mod tests {
         set.add(0.7, 0.2, 2);
         // The worst surviving entry is id 2: 0.7 + 0.2.
         assert!((set.kth_upper().unwrap() - 0.9).abs() < 1e-6);
+    }
+
+    /// Improved copies of one row must not consume the heap's `k` slots or
+    /// arm the pruning cutoff: with fewer than `k` distinct incumbents the
+    /// cutoff stays off, and a later worse-but-new row still fills the set.
+    #[test]
+    fn duplicate_row_does_not_arm_cutoff_before_k_distinct_rows() {
+        let mut set = SearchSet::new(2, 0);
+        set.add(0.5, 0.0, 1);
+        set.add(0.4, 0.0, 1); // better copy of the sole row, old copy superseded
+        assert!(
+            set.kth_upper().is_none(),
+            "one distinct row cannot satisfy k=2"
+        );
+        set.add(0.9, 0.0, 2); // worse than id 1, still a required second distinct row
+        assert_eq!(set.len(), 2);
+        let cutoff = set
+            .kth_upper()
+            .expect("two distinct incumbents enable pruning");
+        assert!((cutoff - 0.9).abs() < 1e-6);
+        let ids: Vec<u64> = set
+            .into_intervals()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(ids, vec![1, 2], "two distinct ids must survive");
     }
 
     #[test]

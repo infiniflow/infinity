@@ -147,7 +147,7 @@ crates/index/src/spann/                纯算法，无 I/O、无 unsafe
   store.rs      SpannStore trait + MemStore
 
 crates/storage/src/knn_index/spann/    字节格式与只读映射
-  mod.rs        MAGIC="SPANN\0\0\1"、VERSION=1、HEADER_LEN=160、Layout/Chunk/FileIndex、
+  mod.rs        MAGIC="SPANN\0\0\1"、VERSION=1（L2/IP）、COSINE_UNIT_VERSION=2（归一化 cosine）、HEADER_LEN=160、Layout/Chunk/FileIndex、
                 槽位列视图 SlotView、CRC32C（slicing-by-4）、read_header
   writer.rs     write/write_to（整 chunk 流式）/write_keys（指定 key 集）/
                 write_dirty(_to)（delta：允许悬空子边）
@@ -346,7 +346,7 @@ codes    : u64[ceil(dim/64)] 或 u8[ceil(dim/8)]（1 bit/维）
   - **记录写了、句柄没换**：重启后首次查询 `spann_lazy_load` 从 catalog 重建链；或进程内下一次查询不用旧句柄（当前进程仍在 checkpoint 内提交前切换，失败则回退旧链）。
   - **重建发布**：先记录新整树 chunk，再 `deprecate_chunks` 旧记录（`Cleanup` 回收旧文件），保证旧读者映射有效、新查询看到新树；中途崩溃最坏留下多余旧 chunk 记录（`optimize` 折叠）。
   - **delta 记录**：旧记录保留不删（链需要它们）；旧 chunk 文件不可提前回收；只有重建/compaction 替换整条链时才废弃旧记录。
-- 版本不符（`VERSION` bump）→ `SpannError::NeedsRebuild`，不猜旧布局；重建段树。
+- 版本不符（`VERSION` bump）→ `SpannError::NeedsRebuild`，不猜旧布局；重建段树。cosine 的单位球归一化使用独立版本 `COSINE_UNIT_VERSION=2`（L2/IP 仍 `VERSION=1`）：旧 `VERSION=1` cosine chunk 的质心/半径/码未归一化，加载时拒绝并整段重建，不能套用单位空间 cosine 下界，也不能与新 cosine delta 混链。
 
 ---
 
@@ -607,3 +607,4 @@ SPANN 的价值前提不是"比 HNSW 更快"，而是**高维 + 数据超过内�
 | 2026-11-19 ~ 2026-11-21 | 实现侧收敛为：**每 segment 独立树 + 稳定创建序 key + chunk delta 链（catalog 记录即 manifest）+ PageTree 页化写 + IncIndex tail**；实现 pinned kmeans、分块 SIMD 赋值、采样估中心、删除/优化/telemetry、spann_chain 等 |
 | 2026-12-19 | **按生产版重写本文**：废弃跨段 `ver=3` 草案并说明原因；对齐实际 `VERSION=1` 格式与每段链；固化质量不变式 I1–I12 与 merge 门；新增/修正覆盖契约（catalog 连续前缀 + 范围枚举，删除不再 O(n) 遍历 row_ids，加载/发布整链校验）；`SpannHandle::search` 用 `len()` 替代 `row_ids()`；新增极低选择性 filter 精确直扫；补充失败语义、资源账、参数、测试与路线图 |
 | 2026-12-19（P0） | 在 64d 聚类 3000 行 topn10 实测：动态区间重打分把旧固定池 812 行/查询降为 133 行/查询（区间候选 1836）；实现维度感知 filter 成本模型（1536d≈3.5%、128d≈7%、4d≈全子集）与 `topn` 早停；实现 cosine 索引内归一化 + IP/cosine metric-aware 路由/Cauchy 下界；PageTree `leaf_depth` 真实深度守 `MAX_DEPTH`；optimize 按段死行统计只重建受影响 segment；修复 `query_metric_norm`/`scan_leaf` 用 `l2_sq(v,v)` 误当范数平方的 bug（改用 `dot(v,v)`） |
+| 2026-12-19（review） | `SearchSet` 改为每个 row id 仅保留一个 active incumbent（heap 懒清理旧副本），`add`/`kth_upper` 在不足 `k` 个不同 row id 时不启用剪枝/容量截断，避免重复行导致 `into_intervals` 少于 `k`；cosine 归一化使用 `COSINE_UNIT_VERSION=2`，旧 `VERSION=1` cosine chunk 返回 `NeedsRebuild` 整段重建（含链拒绝，不混新 delta），L2/IP 保持 `VERSION=1`；新增 legacy cosine 与重复行 cutoff 回归测试 |
