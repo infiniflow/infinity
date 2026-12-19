@@ -5968,7 +5968,7 @@ impl Engine {
         let mut pending = vec![predicate];
         while let Some(expr) = pending.pop() {
             match expr {
-                expression::Expr::FullText(column, text, _) => {
+                expression::Expr::FullText(column, text, options) => {
                     let Some(name) = columns.get(*column).cloned() else {
                         continue;
                     };
@@ -5985,16 +5985,28 @@ impl Engine {
                         .any(|im| {
                             im.column == name && im.index_type.eq_ignore_ascii_case("FULLTEXT")
                         });
+                    let named_record = self.fulltext_filter_record(table, &name, options)?;
                     if indexed {
                         // The analyzer maps, read fallibly: a failed read left
                         // them unfilled, and the text was analyzed with the
                         // default analyzer.
                         self.try_hydrate_analyzers(table)?;
-                        let tokenizer = self.index_tokenizer(table, &name);
+                        // An explicitly named index answers even when its
+                        // analyzer emits no terms: keep the request bound to
+                        // that index with an empty term list rather than
+                        // substituting unnamed (default) analysis.
+                        let (tokenizer, index) = match named_record {
+                            Some((_, tokenizer)) => (
+                                tokenizer,
+                                planner::fulltext_index_option(options).map(str::to_owned),
+                            ),
+                            None => (self.index_tokenizer(table, &name), None),
+                        };
                         out.push(planner::index_scan::FulltextTerms {
                             column: name,
                             text: text.clone(),
                             terms: tokenize_text(text, &tokenizer),
+                            index,
                         });
                     }
                 }
@@ -6629,8 +6641,9 @@ impl Engine {
 
     /// The `FULLTEXT` record of `column` that a `filter_fulltext` names with
     /// `index=<name>` in `options`: its catalog id and the tokenizer it was
-    /// created with. `None` when the options name no index, or one that is
-    /// not a `FULLTEXT` index of `column`.
+    /// created with. `None` when the options name no index; an index named on
+    /// the wrong column or missing entirely is an error rather than a silent
+    /// fallback to the column's default record.
     ///
     /// The `regex()` rewrite names the sparse-gram index this way
     /// (`RegexIndexRewrite`). Resolving the column instead gave the record a
@@ -6641,26 +6654,48 @@ impl Engine {
         table: &str,
         column: &str,
         options: &str,
-    ) -> Option<(u64, TextTokenizer)> {
-        let name = options.split(';').find_map(|part| {
-            let (key, value) = part.split_once('=')?;
-            key.trim()
-                .eq_ignore_ascii_case("index")
-                .then(|| value.trim())
-        })?;
+    ) -> Result<Option<(u64, TextTokenizer)>> {
+        let Some(name) = planner::fulltext_index_option(options) else {
+            return Ok(None);
+        };
         let record = self
             .storage
             .catalog
-            .indexes_of_table(&self.qualified_table(table))
-            .ok()?
+            .indexes_of_table(&self.qualified_table(table))?
             .into_iter()
             .find(|im| {
                 im.name == name
                     && im.column == column
                     && im.index_type.eq_ignore_ascii_case("FULLTEXT")
+            })
+            .ok_or_else(|| {
+                Error::Invalid(format!(
+                    "FULLTEXT index '{name}' doesn't exist on column '{column}'"
+                ))
             })?;
         let tokenizer = TextTokenizer::of_record(&record, self.index_tokenizer(table, column));
-        Some((record.id, tokenizer))
+        Ok(Some((record.id, tokenizer)))
+    }
+
+    /// Rejects a `filter_fulltext` naming a `FULLTEXT` index missing from its column.
+    pub(crate) fn validate_fulltext_filter_indexes(
+        &self,
+        table: &str,
+        filter: &Expr,
+    ) -> Result<()> {
+        let columns = self.table_schema(table)?;
+        for (column, index) in crate::engine::state::fulltext_columns_with_index(filter) {
+            let Some(index_name) = index else {
+                continue;
+            };
+            let Some(name) = columns.get(column) else {
+                return Err(Error::Invalid(
+                    "filter_fulltext names no column of the table".into(),
+                ));
+            };
+            self.fulltext_filter_record(table, name, &format!("index={index_name}"))?;
+        }
+        Ok(())
     }
 }
 
