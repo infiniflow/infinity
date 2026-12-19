@@ -25,6 +25,7 @@
 //! the candidates with `f64` anyway (`D1`), so this ordering only decides which
 //! rows survive.
 
+use std::collections::BTreeSet;
 use std::collections::BinaryHeap;
 use std::collections::HashMap;
 
@@ -37,6 +38,45 @@ struct Entry {
     score: f32,
     err: f32,
     id: u64,
+}
+
+/// Monotonic f32 bit encoding for ordered sets (including ±infinity and ±0).
+fn ordered_bits(value: f32) -> u32 {
+    let bits = value.to_bits();
+    if bits & 0x8000_0000 != 0 {
+        !bits
+    } else {
+        bits ^ 0x8000_0000
+    }
+}
+
+fn ordered_value(bits: u32) -> f32 {
+    let raw = if bits & 0x8000_0000 != 0 {
+        bits ^ 0x8000_0000
+    } else {
+        !bits
+    };
+    f32::from_bits(raw)
+}
+
+/// A row's upper bound ordered by value, with the row id breaking ties.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct UpperKey {
+    upper: u32,
+    id: u64,
+}
+
+impl UpperKey {
+    fn of(entry: &Entry) -> Self {
+        Self {
+            upper: ordered_bits(entry.score + entry.err),
+            id: entry.id,
+        }
+    }
+
+    fn value(self) -> f32 {
+        ordered_value(self.upper)
+    }
 }
 
 impl PartialEq for Entry {
@@ -205,6 +245,11 @@ pub struct SearchSet {
     /// exist; a second copy still displaces the first when it has a better
     /// lower bound.
     incumbents: HashMap<u64, Entry>,
+    /// The `min(k, incumbents)` smallest upper bounds, and the rest. Keeping
+    /// the low side at size `k` makes its maximum the true k-th smallest upper
+    /// bound, independent of the score-ordered search heap.
+    lower_uppers: BTreeSet<UpperKey>,
+    upper_uppers: BTreeSet<UpperKey>,
     /// Candidates offered, for the metrics in §16.4.
     offered: usize,
 }
@@ -218,6 +263,8 @@ impl SearchSet {
             capacity,
             heap: BinaryHeap::with_capacity(capacity + 1),
             incumbents: HashMap::new(),
+            lower_uppers: BTreeSet::new(),
+            upper_uppers: BTreeSet::new(),
             offered: 0,
         }
     }
@@ -258,6 +305,35 @@ impl SearchSet {
         }
     }
 
+    /// Keeps `lower_uppers` at exactly the `min(k, incumbents)` smallest
+    /// upper bounds; `upper_uppers` holds the remainder.
+    fn insert_upper(&mut self, key: UpperKey) {
+        if self.lower_uppers.len() < self.k
+            || self.lower_uppers.last().is_some_and(|max| key < *max)
+        {
+            self.lower_uppers.insert(key);
+        } else {
+            self.upper_uppers.insert(key);
+        }
+        while self.lower_uppers.len() > self.k {
+            if let Some(max) = self.lower_uppers.pop_last() {
+                self.upper_uppers.insert(max);
+            }
+        }
+    }
+
+    fn remove_upper(&mut self, key: UpperKey) {
+        if !self.lower_uppers.remove(&key) {
+            self.upper_uppers.remove(&key);
+        }
+        while self.lower_uppers.len() < self.k {
+            let Some(min) = self.upper_uppers.pop_first() else {
+                break;
+            };
+            self.lower_uppers.insert(min);
+        }
+    }
+
     /// Whether `(score, err)` could still land in the final top-k.
     pub fn maybe_closer(&self, score: f32, err: f32) -> bool {
         if self.incumbents.len() < self.capacity {
@@ -269,19 +345,21 @@ impl SearchSet {
         }
     }
 
-    /// The worst surviving entry's upper bound, for the early-stop test
-    /// (`d_k+ = dist_k + err_k`).
+    /// The `k`-th smallest upper bound among the distinct incumbent rows,
+    /// for the early-stop test (`U_k`, the pruning cutoff).
     ///
     /// Returns `None` until at least `k` **distinct** rows are incumbent:
     /// duplicate copies of one row are not `k` results, and using them as a
     /// cutoff pruned the rows that would have filled the remaining slots, so
-    /// `into_intervals` could return fewer than `k` row ids.
-    pub fn kth_upper(&mut self) -> Option<f32> {
+    /// `into_intervals` could return fewer than `k` row ids. The bound is the
+    /// true `k`-th smallest upper bound, not the score-ordered heap top's
+    /// upper bound: a low-score row can carry a large error bound and its
+    /// upper bound must still participate in the cutoff.
+    pub fn kth_upper(&self) -> Option<f32> {
         if self.incumbents.len() < self.k {
             return None;
         }
-        self.clean_top();
-        self.heap.peek().map(|w| w.score + w.err)
+        self.lower_uppers.last().map(|key| key.value())
     }
 
     pub fn add(&mut self, score: f32, err: f32, id: u64) {
@@ -291,13 +369,15 @@ impl SearchSet {
         self.offered += 1;
         let lower = score - err;
         let entry = Entry { score, err, id };
-        if let Some(old) = self.incumbents.get(&id) {
+        if let Some(old) = self.incumbents.get(&id).copied() {
             // A second copy is kept when it beats the incumbent's lower bound
             // and dropped when it cannot; the better copy replaces the old
             // active entry, whose heap copy becomes stale.
             if old.score - old.err <= lower {
                 return;
             }
+            self.remove_upper(UpperKey::of(&old));
+            self.insert_upper(UpperKey::of(&entry));
             self.incumbents.insert(id, entry);
             self.heap.push(entry);
             self.compact_stale();
@@ -305,7 +385,8 @@ impl SearchSet {
         }
         if self.incumbents.len() >= self.capacity {
             self.clean_top();
-            let Some(worst) = self.heap.peek() else {
+            let Some(worst) = self.heap.peek().copied() else {
+                self.insert_upper(UpperKey::of(&entry));
                 self.incumbents.insert(id, entry);
                 self.heap.push(entry);
                 return;
@@ -314,8 +395,13 @@ impl SearchSet {
                 return;
             }
             let evicted = self.heap.pop().expect("peek returned an active entry");
-            self.incumbents.remove(&evicted.id);
+            let old = self
+                .incumbents
+                .remove(&evicted.id)
+                .expect("heap top names an incumbent");
+            self.remove_upper(UpperKey::of(&old));
         }
+        self.insert_upper(UpperKey::of(&entry));
         self.incumbents.insert(id, entry);
         self.heap.push(entry);
         self.compact_stale();
@@ -613,6 +699,38 @@ mod tests {
             .map(|(id, _, _)| id)
             .collect();
         assert_eq!(ids, vec![1, 2], "two distinct ids must survive");
+    }
+
+    /// The cutoff is the k-th smallest **upper bound**, not the upper bound
+    /// of the score-heap top: a row with the worse score can still have a
+    /// larger error and a larger upper bound that must be part of U_k.
+    #[test]
+    fn kth_upper_is_the_kth_smallest_upper_bound_not_the_score_heap_top() {
+        let mut set = SearchSet::new(2, 0);
+        set.add(-2.5, 1.6, 1); // upper -0.9, lower -4.1
+        set.add(-1.5, 0.01, 2); // upper -1.49, lower -1.51 (heap top by score)
+        let cutoff = set.kth_upper().expect("two distinct incumbents");
+        assert!(
+            (cutoff - (-0.9)).abs() < 1e-6,
+            "U_2 must be -0.9 (max of the two uppers), got {cutoff}"
+        );
+        // A partition at lower -1.25 can still hold the true second-best row
+        // (true score -1): it must not be pruned against the correct cutoff.
+        assert!(score_can_beat(-1.25, cutoff));
+        // Updating a row's incumbent must replace its old upper in the order.
+        set.add(-2.4, 0.1, 1); // lower -2.5 > old lower -4.1, ignored
+        set.add(-2.4, 2.0, 1); // lower -4.4 better: new upper -0.4
+        let cutoff = set.kth_upper().expect("two distinct incumbents");
+        assert!(
+            (cutoff - (-0.4)).abs() < 1e-6,
+            "updated upper must replace the old one, got {cutoff}"
+        );
+        let ids: Vec<u64> = set
+            .into_intervals()
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        assert_eq!(ids, vec![1, 2]);
     }
 
     #[test]

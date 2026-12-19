@@ -286,7 +286,7 @@ codes    : u64[ceil(dim/64)] 或 u8[ceil(dim/8)]（1 bit/维）
   - **cosine**：所有进入索引的向量（`build_from_source`、`IncIndex::insert/bootstrap`、`PageTree::insert/gather`、查询）先归一化到单位向量（`vector::cosine_unit`）；路由 `-q̂·c`，下界 `-q̂·c - R`（因 `‖q̂‖=1`、`‖ô-c‖≤R`），显著改善模长差异大时的召回；零向量保持为零、由精确重打分决定结果。精确重打分仍用原始向量，语义与 SQL `cosine` 一致。
   - **IP**：不归一化（保留内积量级）；路由 `-q·c`，下界 `-q·c - ‖q‖·R`（Cauchy-Schwarz）。
   - **L2**：路由 `‖q-c‖`，下界 `max(0, ‖q-c‖ - R)²`（平方距离，与 `metric_score` 同单位）。
-  - 统一剪枝判据 `score_can_beat(lower, kth_upper) = lower ≤ kth_upper`（`kth_upper` 是 `score+err` 上界），不再只对 L2 生效；`Candidate.bound` 用对应 metric 的路由分数做 best-first 排序。精确重打分永远使用执行层 `f64` 计算（D1），所以最终排序正确性不依赖近似分数精度。
+  - 统一剪枝判据 `score_can_beat(lower, kth_upper) = lower ≤ kth_upper`（`kth_upper` 是不同 row id 的 incumbent 中第 `k` 小的 `score+err` 上界，由双 BTreeSet 维护，不是 score 堆顶的 upper），不再只对 L2 生效；`Candidate.bound` 用对应 metric 的路由分数做 best-first 排序。精确重打分永远使用执行层 `f64` 计算（D1），所以最终排序正确性不依赖近似分数精度。
 
 ### 5.4 反向编码/分裂时的码误差
 
@@ -456,7 +456,7 @@ return set.into_intervals()   // (id, score-err, score+err) union for duplicate 
 
 - **排序键必须是质心优先级的 metric 版本**，不能只用 `d - radius` 当排序键：半径大于距离的稀疏分区会全部并列 0，堆退化成按 key 顺序（实测 recall 从 1.0 跌到 0.85）；IP/Cos 必须用 `-q·c` 而不是 L2 距离，否则模长差异会错误排序叶子。
 - `lower` 对三个 metric 都是最终分数单位的安全下界；剪枝统一用 `lower > kth_upper`（**不 break 只 continue**，后面弹出节点仍可能 lower 更小）。
-- `SearchSet` 与 Cockroach `search_set.go` 同构：容量 `k + extra`（默认 `k + max(k,1024)` 触发剪枝阈值），`maybe_closer(score,err) = score - err ≤ worst.score + worst.err`；同 row id 多份时 `into_intervals` 取区间并（保守）；旧 `into_sorted` 仍按行去重截断 k 供旧 API/测试。
+- `SearchSet` 与 Cockroach `search_set.go` 同构：容量 `k + extra`（默认 `k + max(k,1024)` 触发剪枝阈值）；每 row id 仅保留一个 active incumbent（heap 懒清理旧副本，重复 copy 仅在 lower 更优时替换）；`kth_upper` 仅在至少 `k` 个不同 row id 时启用，返回这 `k` 个中最大的 upper（即第 `k` 小 `score+err`），不是 score 堆顶 upper；`into_intervals`/`into_sorted` 从 incumbent map 输出；`maybe_closer(score,err)` 保留旧兼容接口。
 
 ### 8.3 槽位扫描
 
@@ -607,4 +607,4 @@ SPANN 的价值前提不是"比 HNSW 更快"，而是**高维 + 数据超过内�
 | 2026-11-19 ~ 2026-11-21 | 实现侧收敛为：**每 segment 独立树 + 稳定创建序 key + chunk delta 链（catalog 记录即 manifest）+ PageTree 页化写 + IncIndex tail**；实现 pinned kmeans、分块 SIMD 赋值、采样估中心、删除/优化/telemetry、spann_chain 等 |
 | 2026-12-19 | **按生产版重写本文**：废弃跨段 `ver=3` 草案并说明原因；对齐实际 `VERSION=1` 格式与每段链；固化质量不变式 I1–I12 与 merge 门；新增/修正覆盖契约（catalog 连续前缀 + 范围枚举，删除不再 O(n) 遍历 row_ids，加载/发布整链校验）；`SpannHandle::search` 用 `len()` 替代 `row_ids()`；新增极低选择性 filter 精确直扫；补充失败语义、资源账、参数、测试与路线图 |
 | 2026-12-19（P0） | 在 64d 聚类 3000 行 topn10 实测：动态区间重打分把旧固定池 812 行/查询降为 133 行/查询（区间候选 1836）；实现维度感知 filter 成本模型（1536d≈3.5%、128d≈7%、4d≈全子集）与 `topn` 早停；实现 cosine 索引内归一化 + IP/cosine metric-aware 路由/Cauchy 下界；PageTree `leaf_depth` 真实深度守 `MAX_DEPTH`；optimize 按段死行统计只重建受影响 segment；修复 `query_metric_norm`/`scan_leaf` 用 `l2_sq(v,v)` 误当范数平方的 bug（改用 `dot(v,v)`） |
-| 2026-12-19（review） | `SearchSet` 改为每个 row id 仅保留一个 active incumbent（heap 懒清理旧副本），`add`/`kth_upper` 在不足 `k` 个不同 row id 时不启用剪枝/容量截断，避免重复行导致 `into_intervals` 少于 `k`；cosine 归一化使用 `COSINE_UNIT_VERSION=2`，旧 `VERSION=1` cosine chunk 返回 `NeedsRebuild` 整段重建（含链拒绝，不混新 delta），L2/IP 保持 `VERSION=1`；新增 legacy cosine 与重复行 cutoff 回归测试 |
+| 2026-12-19（review） | `SearchSet` 改为每个 row id 仅保留一个 active incumbent（heap 懒清理旧副本），`add`/`kth_upper` 在不足 `k` 个不同 row id 时不启用剪枝/容量截断，避免重复行导致 `into_intervals` 少于 `k`；`kth_upper` 改为不同 incumbent 的第 `k` 小 `score+err` 上界（双 BTreeSet 维护 low-k），修复 score 堆顶 upper 偏小导致 `run_search` 误剪枝；cosine 归一化使用 `COSINE_UNIT_VERSION=2`，旧 `VERSION=1` cosine chunk 返回 `NeedsRebuild` 整段重建（含链拒绝，不混新 delta），L2/IP 保持 `VERSION=1`；新增 legacy cosine、重复行 cutoff 与 U_k 回归测试 |
