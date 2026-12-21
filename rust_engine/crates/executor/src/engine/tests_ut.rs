@@ -6470,6 +6470,121 @@ mod tests {
         assert_eq!(substring, vec![1, 2]);
     }
 
+    /// A table-scan `col@index` threshold query must validate the named index
+    /// and use its analyzer instead of the column default.
+    #[tokio::test]
+    async fn table_scan_named_fulltext_index_threshold_validates_and_uses_analyzer() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fni (id INT, a VARCHAR, b VARCHAR);",
+            "INSERT INTO fni VALUES (1,'rare,alpha','rare'), (2,'rare gamma','other');",
+            "CREATE INDEX fni_b ON fni (b) USING FULLTEXT;",
+            "CREATE INDEX fni_std ON fni (a) USING FULLTEXT;",
+            "CREATE INDEX fni_kw ON fni (a) USING FULLTEXT WITH (analyzer='keyword');",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        let missing = e
+            .execute(
+                "SELECT id FROM fni \
+                 WHERE filter_fulltext('a@fni_missing','rare','threshold=0.0001');",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            missing
+                .to_string()
+                .contains("FULLTEXT index 'fni_missing' doesn't exist on column 'a'"),
+            "unexpected error: {missing}"
+        );
+        let wrong_column = e
+            .execute(
+                "SELECT id FROM fni \
+                 WHERE filter_fulltext('a@fni_b','rare','threshold=0.0001');",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            wrong_column
+                .to_string()
+                .contains("FULLTEXT index 'fni_b' doesn't exist on column 'a'"),
+            "unexpected error: {wrong_column}"
+        );
+        let mut standard = ids_of(
+            &e,
+            "fni",
+            "filter_fulltext('a@fni_std','rare','threshold=0.0001')",
+        )
+        .await;
+        standard.sort_unstable();
+        assert_eq!(standard, vec![1, 2]);
+        assert_eq!(
+            ids_of(
+                &e,
+                "fni",
+                "filter_fulltext('a@fni_kw','rare','threshold=0.0001')"
+            )
+            .await,
+            vec![2]
+        );
+    }
+
+    /// Multi-field threshold groups must stay grouped when combined with a
+    /// non-columnar residual in SEARCH text and vector filters.
+    #[tokio::test]
+    async fn search_multi_field_threshold_group_under_non_fulltext_residual() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE gtg (id INT, a VARCHAR, b VARCHAR, v EMBEDDING(FLOAT, 2));",
+            "INSERT INTO gtg VALUES (1,'x','x',[1.0,0.0]), (2,'y','y',[0.0,1.0]);",
+            "CREATE INDEX gtg_a ON gtg (a) USING FULLTEXT;",
+            "CREATE INDEX gtg_b ON gtg (b) USING FULLTEXT;",
+            "CREATE INDEX gtg_v ON gtg (v) USING HNSW WITH (metric = l2);",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            int_ids(
+                &e,
+                "SELECT id FROM gtg SEARCH MATCH TEXT('a','x','topn=10') \
+                 WHERE filter_fulltext('a,b','x','threshold=1.2') OR id IN (99);",
+            )
+            .await,
+            vec![1]
+        );
+        assert_eq!(
+            int_ids(
+                &e,
+                "SELECT id FROM gtg SEARCH MATCH TEXT('a','x','topn=10') \
+                 WHERE filter_fulltext('a,b','x','threshold=1.2') OR a LIKE 'zzz%';",
+            )
+            .await,
+            vec![1]
+        );
+        assert!(int_ids(
+            &e,
+            "SELECT id FROM gtg SEARCH MATCH TEXT('a','x','topn=10') \
+             WHERE NOT filter_fulltext('a,b','x','threshold=1.2');",
+        )
+        .await
+        .is_empty());
+        assert_eq!(
+            int_ids(
+                &e,
+                "SELECT id FROM gtg SEARCH MATCH VECTOR (v, [1.0, 0.0], 'float', 'l2', 5, \
+                 'filter=filter_fulltext(''a,b'', ''x'', ''threshold=1.2'') OR id IN (99)');",
+            )
+            .await,
+            vec![1]
+        );
+    }
+
     /// IVF rows inserted after index creation live in the memory tail; that
     /// candidate path must honor the allowed mask from a full-text filter.
     #[tokio::test]

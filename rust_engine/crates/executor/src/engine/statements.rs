@@ -4125,11 +4125,13 @@ impl Engine {
                             .any(|o| o.trim().to_ascii_lowercase().starts_with("threshold="));
                         if !sparsegram && !has_threshold {
                             override_rows = None;
-                        } else if sparsegram && has_threshold {
+                        } else if !hint.is_empty() && has_threshold {
                             // A positive threshold needs the index-aware BM25
-                            // score; substring matching would ignore it. Use
-                            // the exact provider so the bare form agrees with
-                            // the indexed-scan path.
+                            // score, and a named `col@index` must validate and
+                            // use that record's analyzer instead of falling back
+                            // to the column default. Use the exact provider so
+                            // the bare named form agrees with the indexed-scan
+                            // path.
                             let schema = self.table_schema(t)?;
                             let expr = planner::predicate_expr(p, &schema)?;
                             let mut ids: Vec<u64> = self
@@ -7378,25 +7380,25 @@ impl Engine {
         Ok(out)
     }
 
-    /// Exact row set for predicates that mix `filter_fulltext` leaves with
+    /// Exact row set for predicates that mix `filter_fulltext` groups with
     /// shapes the columnar evaluator cannot answer (`IN`, `LIKE`, a negated
-    /// full-text predicate, ...). Full-text leaves keep their index semantics
-    /// (thresholds, named analyzers, literal runs); the rest of the boolean
-    /// tree is evaluated per row.
+    /// full-text predicate, ...). Maximal all-fulltext subexpressions are
+    /// resolved together so multi-field `__threshold_group` scores are not
+    /// split across leaves; the rest of the boolean tree is evaluated per row.
     async fn fulltext_aware_filter_rows(
         &self,
         table: &str,
         filters: &[&Expr],
     ) -> Result<std::collections::HashSet<u64>> {
-        let mut leaves: Vec<&Expr> = Vec::new();
+        let mut subexpressions: Vec<&Expr> = Vec::new();
         for filter in filters {
-            collect_fulltext_leaves(filter, &mut leaves);
+            collect_fulltext_subexpressions(filter, &mut subexpressions);
         }
         let mut resolved: Vec<(&Expr, std::collections::HashSet<u64>)> =
-            Vec::with_capacity(leaves.len());
-        for leaf in leaves {
-            let rows = self.fulltext_filter_rows(table, leaf).await?;
-            resolved.push((leaf, rows));
+            Vec::with_capacity(subexpressions.len());
+        for subexpression in subexpressions {
+            let rows = self.fulltext_filter_rows(table, subexpression).await?;
+            resolved.push((subexpression, rows));
         }
         let mut out = std::collections::HashSet::new();
         for (seq, row) in self.fetch_rows_with_ids(table).await? {
@@ -14925,38 +14927,41 @@ fn pure_fulltext(expr: &Expr) -> bool {
     }
 }
 
-fn collect_fulltext_leaves<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+fn collect_fulltext_subexpressions<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    if pure_fulltext(expr) {
+        out.push(expr);
+        return;
+    }
     match expr {
-        Expr::FullText(..) => out.push(expr),
         Expr::And(a, b) | Expr::Or(a, b) => {
-            collect_fulltext_leaves(a, out);
-            collect_fulltext_leaves(b, out);
+            collect_fulltext_subexpressions(a, out);
+            collect_fulltext_subexpressions(b, out);
         }
-        Expr::Not(a) => collect_fulltext_leaves(a, out),
+        Expr::Not(a) => collect_fulltext_subexpressions(a, out),
         _ => {}
     }
 }
 
-/// `Expr::eval` with each `FullText` leaf answered by its exact index row set,
-/// preserving three-valued boolean logic for the remaining tree.
+/// `Expr::eval` with each resolved full-text subexpression answered by its
+/// exact index row set, preserving three-valued boolean logic for the remaining
+/// tree.
 fn eval_filter_with_fulltext(
     expr: &Expr,
     row: &[Value],
     row_id: u64,
-    leaves: &[(&Expr, std::collections::HashSet<u64>)],
+    resolved: &[(&Expr, std::collections::HashSet<u64>)],
 ) -> Value {
+    if let Some((_, rows)) = resolved
+        .iter()
+        .find(|(resolved_expr, _)| std::ptr::eq(*resolved_expr, expr))
+    {
+        return Value::Bool(rows.contains(&row_id));
+    }
     match expr {
-        Expr::FullText(..) => {
-            let matched = leaves
-                .iter()
-                .find(|(leaf, _)| std::ptr::eq(*leaf, expr))
-                .is_some_and(|(_, rows)| rows.contains(&row_id));
-            Value::Bool(matched)
-        }
         Expr::And(a, b) => {
             let (x, y) = (
-                eval_filter_with_fulltext(a, row, row_id, leaves),
-                eval_filter_with_fulltext(b, row, row_id, leaves),
+                eval_filter_with_fulltext(a, row, row_id, resolved),
+                eval_filter_with_fulltext(b, row, row_id, resolved),
             );
             match (x, y) {
                 (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
@@ -14966,8 +14971,8 @@ fn eval_filter_with_fulltext(
         }
         Expr::Or(a, b) => {
             let (x, y) = (
-                eval_filter_with_fulltext(a, row, row_id, leaves),
-                eval_filter_with_fulltext(b, row, row_id, leaves),
+                eval_filter_with_fulltext(a, row, row_id, resolved),
+                eval_filter_with_fulltext(b, row, row_id, resolved),
             );
             match (x, y) {
                 (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
@@ -14975,7 +14980,7 @@ fn eval_filter_with_fulltext(
                 _ => Value::Null,
             }
         }
-        Expr::Not(a) => match eval_filter_with_fulltext(a, row, row_id, leaves) {
+        Expr::Not(a) => match eval_filter_with_fulltext(a, row, row_id, resolved) {
             Value::Bool(b) => Value::Bool(!b),
             _ => Value::Null,
         },
