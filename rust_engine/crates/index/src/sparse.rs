@@ -194,16 +194,18 @@ pub struct BlockFwd {
     /// `term_post_starts[t]..term_post_starts[t + 1]` indexes
     /// `offsets`/`values`, where `t` is an index into `term_ids`.
     term_post_starts: Vec<u32>,
-    offsets: Vec<u16>,
+    offsets: Vec<u8>,
     values: Vec<f32>,
     tail: TailFwd,
 }
 
 impl BlockFwd {
-    /// C++: `BlockFwd(block_size)`.
+    /// C++: `BlockFwd(block_size)`. The on-disk layout stores u8 offsets, so
+    /// a block holds at most 256 documents (the SQL option validates the same
+    /// bound); clamping keeps a direct caller from silently wrapping an offset.
     pub fn new(block_size: usize) -> Self {
         Self {
-            block_size: block_size.max(1),
+            block_size: block_size.clamp(1, 256),
             block_term_starts: vec![0],
             term_ids: Vec::new(),
             term_post_starts: vec![0],
@@ -241,7 +243,7 @@ impl BlockFwd {
             let term = triples[i].0;
             self.term_ids.push(term);
             while i < triples.len() && triples[i].0 == term {
-                self.offsets.push(triples[i].1);
+                self.offsets.push(triples[i].1 as u8);
                 self.values.push(triples[i].2);
                 i += 1;
             }
@@ -269,7 +271,10 @@ impl BlockFwd {
                 let pe = self.term_post_starts[ti + 1] as usize;
                 BlockTerm {
                     term_id: self.term_ids[ti],
-                    block_offsets: self.offsets[ps..pe].to_vec(),
+                    block_offsets: self.offsets[ps..pe]
+                        .iter()
+                        .map(|offset| u16::from(*offset))
+                        .collect(),
                     values: self.values[ps..pe].to_vec(),
                 }
             })
@@ -300,9 +305,38 @@ impl BlockFwd {
 
     /// Adds every posting of `block_id` matching `query` into `scores`.
     /// `query` must be sorted by term id.
+    ///
+    /// A sparse query selects between the two walks: few query terms binary
+    /// search the block's sorted `term_ids` (O(Q log U)); a dense query (SMVE
+    /// codes can have hundreds of terms) merges the whole block once
+    /// (O(Q + U)). Scanning every block term for an 8-term query dominated
+    /// dense-code block scoring when pruning had to visit most blocks.
     fn accumulate_block_scores(&self, block_id: usize, query: &[(u32, f32)], scores: &mut [f32]) {
+        let range = self.block_term_range(block_id);
+        let u = range.len();
+        if u == 0 || query.is_empty() {
+            return;
+        }
+        if query.len().saturating_mul(8) < u {
+            let block_terms = &self.term_ids[range.clone()];
+            for &(term, q_score) in query {
+                let Ok(off) = block_terms.binary_search(&term) else {
+                    continue;
+                };
+                let ti = range.start + off;
+                let ps = self.term_post_starts[ti] as usize;
+                let pe = self.term_post_starts[ti + 1] as usize;
+                for p in ps..pe {
+                    let offset = usize::from(self.offsets[p]);
+                    if let Some(slot) = scores.get_mut(offset) {
+                        *slot += q_score * self.values[p];
+                    }
+                }
+            }
+            return;
+        }
         let mut qi = 0usize;
-        for ti in self.block_term_range(block_id) {
+        for ti in range {
             let term = self.term_ids[ti];
             while qi < query.len() && query[qi].0 < term {
                 qi += 1;
@@ -315,7 +349,7 @@ impl BlockFwd {
                 let ps = self.term_post_starts[ti] as usize;
                 let pe = self.term_post_starts[ti + 1] as usize;
                 for p in ps..pe {
-                    let offset = self.offsets[p] as usize;
+                    let offset = usize::from(self.offsets[p]);
                     if let Some(slot) = scores.get_mut(offset) {
                         *slot += q_score * self.values[p];
                     }
@@ -556,7 +590,10 @@ impl BmpAlg {
             let block_id = self.fwd.block_num().saturating_sub(1) as u32;
             self.ivt.add_block(block_id, &self.fwd);
         }
-        if self.optimized && self.doc_count >= self.thresholds_at_docs.saturating_mul(2).max(256) {
+        if self.optimized
+            && !self.has_negative
+            && self.doc_count >= self.thresholds_at_docs.saturating_mul(2).max(256)
+        {
             self.rebuild_thresholds();
         }
         doc_id
@@ -564,7 +601,13 @@ impl BmpAlg {
 
     /// C++: `BMPIvt::Optimize` — must run before [`BmpAlg::search_knn`].
     pub fn build(&mut self) {
-        self.rebuild_thresholds();
+        if self.has_negative {
+            // Threshold pruning is disabled for signed data; there is no point
+            // scanning all postings for values that search will not use.
+            self.thresholds_at_docs = self.doc_count;
+        } else {
+            self.rebuild_thresholds();
+        }
         self.optimized = true;
     }
 
@@ -580,7 +623,7 @@ impl BmpAlg {
             + fwd.block_term_starts.capacity() * size_of::<u32>()
             + fwd.term_ids.capacity() * size_of::<u32>()
             + fwd.term_post_starts.capacity() * size_of::<u32>()
-            + fwd.offsets.capacity() * size_of::<u16>()
+            + fwd.offsets.capacity() * size_of::<u8>()
             + fwd.values.capacity() * size_of::<f32>()
             + fwd
                 .tail
@@ -709,20 +752,23 @@ impl BmpAlg {
         } else {
             0.0
         };
-        let mut block_scores: Vec<(f32, u32)> = upper_bounds
+        // Max-heap of candidate block upper bounds: heapify is O(B) and only
+        // the blocks actually visited pay the log B pop, instead of sorting
+        // every candidate block on every query.
+        let blocks: Vec<BlockOrder> = upper_bounds
             .iter()
             .enumerate()
             .filter(|(_, ub)| **ub > 0.0 && **ub >= cutoff)
-            .map(|(id, ub)| (*ub, id as u32))
+            .map(|(id, ub)| BlockOrder(*ub, id as u32))
             .collect();
-        block_scores.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        let mut block_scores: BinaryHeap<BlockOrder> = BinaryHeap::from(blocks);
 
         // Min-heap of the current best (score, doc); `Reverse` keeps the worst
         // on top, matching `HeapResultHandler<CompareMin>`.
         let mut best: BinaryHeap<std::cmp::Reverse<OrdF32>> = BinaryHeap::new();
         let mut scores = vec![0.0f32; block_size];
 
-        for (ub_score, block_id) in block_scores {
+        while let Some(BlockOrder(ub_score, block_id)) = block_scores.pop() {
             let block_id = block_id as usize;
             scores.fill(0.0);
             self.fwd.accumulate_block_scores(block_id, &q, &mut scores);
@@ -762,8 +808,8 @@ impl BmpAlg {
         // zero-score rows in document order, matching the reference's `ub >=
         // threshold` candidate set.
         if best.len() < topk {
-            for block_id in 0..block_num {
-                if upper_bounds[block_id] > 0.0 {
+            for (block_id, &upper_bound) in upper_bounds.iter().enumerate() {
+                if upper_bound > 0.0 {
                     continue;
                 }
                 let start = block_id * block_size;
@@ -786,12 +832,31 @@ impl BmpAlg {
         }
 
         let mut out: Vec<(usize, f32)> = best.into_iter().map(|r| ((r.0).1, (r.0).0)).collect();
-        out.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         out
+    }
+}
+
+/// Max-heap order for candidate blocks: largest upper bound is popped first.
+#[derive(Clone, Copy, Debug)]
+struct BlockOrder(f32, u32);
+
+impl PartialEq for BlockOrder {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == std::cmp::Ordering::Equal && self.1 == other.1
+    }
+}
+impl Eq for BlockOrder {}
+impl PartialOrd for BlockOrder {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for BlockOrder {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Equal bounds keep the lower block id first (the stable sort order
+        // of the original `bounds` scan), so alpha pruning is deterministic.
+        self.0.total_cmp(&other.0).then(other.1.cmp(&self.1))
     }
 }
 
@@ -1438,5 +1503,46 @@ mod bmp_reference_suite {
         let got = index.search_knn(&[(0, 1.0)], 1, BmpSearchOptions::default());
         assert_eq!(got, vec![(599, 599.0)]);
         assert!(index.heap_bytes() > 0);
+    }
+
+    #[test]
+    fn large_incremental_appends_match_brute_force() {
+        let mut docs = dataset(1024, 64, 0.25);
+        let mut index = BmpAlg::new(16);
+        for doc in &docs {
+            index.add_doc(doc);
+        }
+        index.build();
+        // Cross two threshold-refresh doublings after build.
+        let extra = dataset(2048, 64, 0.25);
+        for doc in &extra {
+            index.add_doc(doc);
+        }
+        docs.extend(extra);
+        assert_eq!(index.len(), docs.len());
+        let state_seed: u64 = 0xDEAD_BEEF;
+        for qn in 0..8u64 {
+            let mut q: SparseVec = (0..4)
+                .map(|k| {
+                    let t = ((state_seed.wrapping_mul(qn + 1).wrapping_add(k * 17)) % 64) as u32;
+                    (t, 0.5 + (k as f32) * 0.25)
+                })
+                .collect();
+            q.sort_by_key(|(t, _)| *t);
+            q.dedup_by_key(|(t, _)| *t);
+            let mut exact: Vec<(usize, f32)> = docs
+                .iter()
+                .enumerate()
+                .map(|(i, d)| (i, dot(&q, d)))
+                .collect();
+            exact.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+            exact.truncate(10);
+            let got = index.search_knn(&q, 10, BmpSearchOptions::default());
+            assert_eq!(got.len(), exact.len(), "query {qn}");
+            for (g, e) in got.iter().zip(&exact) {
+                assert!((g.1 - e.1).abs() < 1e-5, "query {qn}: {got:?} vs {exact:?}");
+                assert_eq!(g.0, e.0, "query {qn}: {got:?} vs {exact:?}");
+            }
+        }
     }
 }

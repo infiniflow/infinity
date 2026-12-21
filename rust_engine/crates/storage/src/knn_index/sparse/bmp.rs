@@ -385,6 +385,8 @@ pub struct MappedReader {
     block_num: usize,
     offsets_at: usize,
     data_start: usize,
+    doc_ids_at: usize,
+    doc_num: usize,
     meta: OnceLock<MappedMeta>,
 }
 
@@ -435,6 +437,17 @@ impl MappedReader {
     #[inline]
     fn bytes(&self) -> &[u8] {
         &self.map
+    }
+
+    #[inline]
+    fn doc_id(&self, index: usize) -> Option<u32> {
+        if index >= self.doc_num {
+            return None;
+        }
+        let at = self.doc_ids_at.checked_add(index.checked_mul(4)?)?;
+        self.bytes()
+            .get(at..at.checked_add(4)?)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
     }
 
     fn block_layout(&self, block: usize) -> Option<BlockLayout> {
@@ -662,7 +675,12 @@ impl BmpReader {
         };
         let doc_num = usize::try_from(end.u64_aligned()?)
             .map_err(|_| FormatError::Invalid("doc_num too large".into()))?;
-        let doc_ids = end.u32s_aligned(doc_num)?;
+        end.align(4);
+        let doc_ids_at = end.at;
+        let doc_bytes = doc_num
+            .checked_mul(4)
+            .ok_or_else(|| FormatError::Invalid("doc_num overflow".into()))?;
+        end.take(doc_bytes)?;
 
         Ok(Self {
             block_size,
@@ -676,7 +694,7 @@ impl BmpReader {
             post_offsets: Vec::new(),
             post_values: Vec::new(),
             block_abs_max: Vec::new(),
-            doc_ids,
+            doc_ids: Vec::new(),
             has_negative: false,
             mapped: Some(MappedReader {
                 map,
@@ -689,6 +707,8 @@ impl BmpReader {
                 block_num,
                 offsets_at,
                 data_start,
+                doc_ids_at,
+                doc_num,
                 meta: OnceLock::new(),
             }),
         })
@@ -848,7 +868,16 @@ impl BmpReader {
     }
 
     pub fn doc_count(&self) -> usize {
-        self.doc_ids.len()
+        match &self.mapped {
+            Some(mapped) => mapped.doc_num,
+            None => self.doc_ids.len(),
+        }
+    }
+
+    /// True when this reader is backed by the mapped file rather than the
+    /// transient flat tables built from an in-memory image.
+    pub fn is_mapped(&self) -> bool {
+        self.mapped.is_some()
     }
 
     pub fn search_workspace_bytes(&self, query_terms: usize, topk: usize) -> usize {
@@ -861,18 +890,43 @@ impl BmpReader {
     /// a segment dumped twice has two chunks and the second starts where the
     /// first ended (`BMPIndexInMem::GetChunkIndexMetaInfo`).
     pub fn first_doc(&self) -> u32 {
-        self.doc_ids.first().copied().unwrap_or(0)
+        match &self.mapped {
+            Some(mapped) => mapped.doc_id(0).unwrap_or(0),
+            None => self.doc_ids.first().copied().unwrap_or(0),
+        }
     }
 
-    /// Every document id the chunk holds, ascending.
+    /// Document id at plain index `index` within the chunk.
+    pub fn doc_id_at(&self, index: usize) -> Option<u32> {
+        match &self.mapped {
+            Some(mapped) => mapped.doc_id(index),
+            None => self.doc_ids.get(index).copied(),
+        }
+    }
+
+    /// Visits every document id the chunk holds, ascending.
     ///
     /// A BMP image stores one entry per row that **has postings**, so its
     /// document ids are not a contiguous span: a `NULL` sparse cell between two
     /// stored rows leaves a hole (`first_doc`/`doc_count` would claim the span
     /// covers it). Coverage has to be judged on these ids, not on
-    /// `[first_doc, first_doc + doc_count)`.
-    pub fn doc_ids(&self) -> &[u32] {
-        &self.doc_ids
+    /// `[first_doc, first_doc + doc_count)`. On a mapped reader the ids stay in
+    /// the page cache instead of a heap `Vec`.
+    pub fn for_each_doc_id(&self, mut visit: impl FnMut(u32)) {
+        match &self.mapped {
+            Some(mapped) => {
+                for i in 0..mapped.doc_num {
+                    if let Some(id) = mapped.doc_id(i) {
+                        visit(id);
+                    }
+                }
+            }
+            None => {
+                for &id in &self.doc_ids {
+                    visit(id);
+                }
+            }
+        }
     }
 
     /// `BMPAlgBase::SearchKnn`: `beta` term selection, threshold from the k-th
@@ -920,7 +974,6 @@ impl BmpReader {
         if let Some(mapped) = &self.mapped {
             return search_mapped(
                 mapped,
-                &self.doc_ids,
                 self.block_size,
                 query,
                 topk,
@@ -1002,37 +1055,56 @@ impl BmpReader {
         } else {
             0.0
         };
-        let mut order: Vec<(f32, usize)> = bounds
+        let blocks: Vec<BlockOrder> = bounds
             .iter()
             .enumerate()
             .filter(|(_, b)| **b > 0.0 && **b >= cutoff)
-            .map(|(i, b)| (*b, i))
+            .map(|(i, b)| BlockOrder(*b, i))
             .collect();
-        order.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let mut order: BinaryHeap<BlockOrder> = BinaryHeap::from(blocks);
 
         let mut best: BinaryHeap<std::cmp::Reverse<HeapOrd>> = BinaryHeap::new();
         let mut scores = vec![0.0f32; self.block_size];
-        for (ub, block) in order {
+        while let Some(BlockOrder(ub, block)) = order.pop() {
             scores.fill(0.0);
             let term_start = self.block_term_starts[block] as usize;
             let term_end = self.block_term_starts[block + 1] as usize;
-            let mut qi = 0usize;
-            for ti in term_start..term_end {
-                let term = self.term_ids[ti];
-                while qi < q.len() && q[qi].0 < term {
-                    qi += 1;
-                }
-                if qi == q.len() {
-                    break;
-                }
-                if q[qi].0 == term {
-                    let q_score = q[qi].1;
+            let u = term_end - term_start;
+            if q.len().saturating_mul(8) < u {
+                let block_terms = &self.term_ids[term_start..term_end];
+                for &(term, q_score) in &q {
+                    let Ok(off) = block_terms.binary_search(&term) else {
+                        continue;
+                    };
+                    let ti = term_start + off;
                     let ps = self.term_post_starts[ti] as usize;
                     let pe = self.term_post_starts[ti + 1] as usize;
                     for p in ps..pe {
                         let off = self.post_offsets[p] as usize;
                         if let Some(slot) = scores.get_mut(off) {
                             *slot += q_score * self.post_values[p];
+                        }
+                    }
+                }
+            } else {
+                let mut qi = 0usize;
+                for ti in term_start..term_end {
+                    let term = self.term_ids[ti];
+                    while qi < q.len() && q[qi].0 < term {
+                        qi += 1;
+                    }
+                    if qi == q.len() {
+                        break;
+                    }
+                    if q[qi].0 == term {
+                        let q_score = q[qi].1;
+                        let ps = self.term_post_starts[ti] as usize;
+                        let pe = self.term_post_starts[ti + 1] as usize;
+                        for p in ps..pe {
+                            let off = self.post_offsets[p] as usize;
+                            if let Some(slot) = scores.get_mut(off) {
+                                *slot += q_score * self.post_values[p];
+                            }
                         }
                     }
                 }
@@ -1059,8 +1131,8 @@ impl BmpReader {
         // fill with their zero-score rows in document order.
         if best.len() < topk {
             let mut full = false;
-            for block in 0..block_num {
-                if bounds[block] > 0.0 {
+            for (block, &bound) in bounds.iter().enumerate() {
+                if bound > 0.0 {
                     continue;
                 }
                 let base = block * self.block_size;
@@ -1090,11 +1162,9 @@ impl BmpReader {
         let _ = options.use_tail;
 
         let mut out: Vec<(usize, f32)> = best.into_iter().map(|r| ((r.0).1, (r.0).0)).collect();
-        out.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.0.cmp(&b.0))
-        });
+        // Keep `Reverse` wrapper around the comparator used by BmpAlg/HeapOrd
+        // so ties prefer the lower document id.
+        out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
         out
     }
 }
@@ -1106,7 +1176,6 @@ impl BmpReader {
 #[allow(clippy::too_many_arguments)]
 fn search_mapped<F>(
     mapped: &MappedReader,
-    doc_ids: &[u32],
     block_size: usize,
     query: &[(i32, f32)],
     topk: usize,
@@ -1117,10 +1186,10 @@ fn search_mapped<F>(
 where
     F: FnMut(usize) -> bool,
 {
-    if topk == 0 || doc_ids.is_empty() || mapped.block_num == 0 || block_size == 0 {
+    if topk == 0 || mapped.doc_num == 0 || mapped.block_num == 0 || block_size == 0 {
         return Vec::new();
     }
-    let topk = topk.min(doc_ids.len());
+    let topk = topk.min(mapped.doc_num);
     let bytes = mapped.bytes();
     let block_num = mapped.block_num;
     let meta = mapped.metadata();
@@ -1192,41 +1261,52 @@ where
     } else {
         0.0
     };
-    let mut order: Vec<(f32, usize)> = bounds
+    let blocks: Vec<BlockOrder> = bounds
         .iter()
         .enumerate()
         .filter(|(_, b)| **b > 0.0 && **b >= cutoff)
-        .map(|(i, b)| (*b, i))
+        .map(|(i, b)| BlockOrder(*b, i))
         .collect();
-    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
+    let mut order: BinaryHeap<BlockOrder> = BinaryHeap::from(blocks);
 
     let mut best: BinaryHeap<std::cmp::Reverse<HeapOrd>> = BinaryHeap::new();
     let mut scores = vec![0.0f32; block_size];
-    for (ub, block) in order {
+    while let Some(BlockOrder(ub, block)) = order.pop() {
         scores.fill(0.0);
         if let Some(layout) = mapped.block_layout(block) {
-            let mut qi = 0usize;
-            for t in 0..layout.terms {
-                let Some(term) = read_term_le(
+            let term_at = |t: usize| {
+                read_term_le(
                     bytes,
                     layout.ids_at + t * layout.term_size,
                     layout.term_size,
-                ) else {
-                    break;
-                };
-                while qi < q.len() && q[qi].0 < term {
-                    qi += 1;
-                }
-                if qi == q.len() {
-                    break;
-                }
-                if q[qi].0 == term {
-                    let q_score = q[qi].1;
-                    let lo = read_u64_le(bytes, layout.prefix_at + t * 8).unwrap_or(0) as usize;
-                    let hi =
+                )
+            };
+            if q.len().saturating_mul(8) < layout.terms {
+                for &(term, q_score) in &q {
+                    let (mut lo, mut hi) = (0usize, layout.terms);
+                    let mut found = None;
+                    while lo < hi {
+                        let mid = (lo + hi) / 2;
+                        let Some(mid_term) = term_at(mid) else {
+                            break;
+                        };
+                        match mid_term.cmp(&term) {
+                            std::cmp::Ordering::Less => lo = mid + 1,
+                            std::cmp::Ordering::Greater => hi = mid,
+                            std::cmp::Ordering::Equal => {
+                                found = Some(mid);
+                                break;
+                            }
+                        }
+                    }
+                    let Some(t) = found else {
+                        continue;
+                    };
+                    let ps = read_u64_le(bytes, layout.prefix_at + t * 8).unwrap_or(0) as usize;
+                    let pe =
                         read_u64_le(bytes, layout.prefix_at + (t + 1) * 8).unwrap_or(0) as usize;
-                    let hi = hi.min(layout.total);
-                    for j in lo.min(hi)..hi {
+                    let pe = pe.min(layout.total);
+                    for j in ps.min(pe)..pe {
                         let Some(off) = bytes.get(layout.offs_at + j).map(|v| *v as usize) else {
                             break;
                         };
@@ -1238,11 +1318,43 @@ where
                         }
                     }
                 }
+            } else {
+                let mut qi = 0usize;
+                for t in 0..layout.terms {
+                    let Some(term) = term_at(t) else {
+                        break;
+                    };
+                    while qi < q.len() && q[qi].0 < term {
+                        qi += 1;
+                    }
+                    if qi == q.len() {
+                        break;
+                    }
+                    if q[qi].0 == term {
+                        let q_score = q[qi].1;
+                        let lo = read_u64_le(bytes, layout.prefix_at + t * 8).unwrap_or(0) as usize;
+                        let hi = read_u64_le(bytes, layout.prefix_at + (t + 1) * 8).unwrap_or(0)
+                            as usize;
+                        let hi = hi.min(layout.total);
+                        for j in lo.min(hi)..hi {
+                            let Some(off) = bytes.get(layout.offs_at + j).map(|v| *v as usize)
+                            else {
+                                break;
+                            };
+                            let Some(value) = read_f32_le(bytes, layout.vals_at + j * 4) else {
+                                break;
+                            };
+                            if let Some(slot) = scores.get_mut(off) {
+                                *slot += q_score * value;
+                            }
+                        }
+                    }
+                }
             }
             let base = block * block_size;
             for (off, &score) in scores.iter().enumerate() {
                 let doc = base + off;
-                let Some(&doc_id) = doc_ids.get(doc) else {
+                let Some(doc_id) = mapped.doc_id(doc) else {
                     break;
                 };
                 if allow(doc_id as usize) {
@@ -1260,14 +1372,14 @@ where
 
     if best.len() < topk {
         let mut full = false;
-        for block in 0..block_num {
-            if bounds[block] > 0.0 {
+        for (block, &bound) in bounds.iter().enumerate() {
+            if bound > 0.0 {
                 continue;
             }
             let base = block * block_size;
             for off in 0..block_size {
                 let doc = base + off;
-                let Some(&doc_id) = doc_ids.get(doc) else {
+                let Some(doc_id) = mapped.doc_id(doc) else {
                     break;
                 };
                 if allow(doc_id as usize) {
@@ -1285,12 +1397,31 @@ where
     }
 
     let mut out: Vec<(usize, f32)> = best.into_iter().map(|r| ((r.0).1, (r.0).0)).collect();
-    out.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then(a.0.cmp(&b.0))
-    });
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     out
+}
+
+/// Max-heap order for candidate blocks: largest upper bound first.
+#[derive(Clone, Copy, Debug)]
+struct BlockOrder(f32, usize);
+
+impl PartialEq for BlockOrder {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.total_cmp(&other.0) == std::cmp::Ordering::Equal && self.1 == other.1
+    }
+}
+impl Eq for BlockOrder {}
+impl PartialOrd for BlockOrder {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+impl Ord for BlockOrder {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        // Equal bounds keep the lower block id first (the stable sort order
+        // of the original `bounds` scan), so alpha pruning is deterministic.
+        self.0.total_cmp(&other.0).then(other.1.cmp(&self.1))
+    }
 }
 
 /// `HeapResultHandler::CompareMin`: larger score is better; on a tie the
@@ -1636,6 +1767,52 @@ mod tests {
             bytes.len()
         );
         write_bmp_file(&path, 16, IdxWidth::I32, &docs, 16).unwrap();
-        assert!(BmpReader::open(&path, IdxWidth::I32).is_ok());
+        let mapped = BmpReader::open(&path, IdxWidth::I32).unwrap();
+        let _ = mapped.search(&[(0, 1.0)], 5, BmpSearchOptions::default());
+        assert!(
+            mapped.heap_bytes() <= bytes.len() / 2 + 4096,
+            "mapped heap {} vs image {}",
+            mapped.heap_bytes(),
+            bytes.len()
+        );
+    }
+
+    #[test]
+    fn mapped_reader_matches_the_flat_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunk_mapped_eq.bmp");
+        let docs: Vec<SparseDoc> = (0..120u64)
+            .map(|i| {
+                (
+                    i,
+                    vec![
+                        ((i % 11) as i32, ((i % 7) as f32) - 2.0),
+                        (11 + (i % 5) as i32, ((i % 4) as f32) * 0.5),
+                    ],
+                )
+            })
+            .collect();
+        write_bmp_file(&path, 16, IdxWidth::I32, &docs, 16).unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let flat = BmpReader::from_bytes(&bytes, IdxWidth::I32).unwrap();
+        let mapped = BmpReader::open(&path, IdxWidth::I32).unwrap();
+        let queries = [
+            vec![(0, 1.0), (1, 0.5)],
+            vec![(3, -1.0), (4, 2.0)],
+            vec![(11, 0.25)],
+            vec![],
+        ];
+        for query in &queries {
+            for topk in [1, 5, 20] {
+                let a = flat.search(query, topk, BmpSearchOptions::default());
+                let b = mapped.search(query, topk, BmpSearchOptions::default());
+                assert_eq!(a, b, "query {query:?} topk {topk}");
+                let a =
+                    flat.search_filtered(query, topk, BmpSearchOptions::default(), |d| d % 3 == 0);
+                let b = mapped
+                    .search_filtered(query, topk, BmpSearchOptions::default(), |d| d % 3 == 0);
+                assert_eq!(a, b, "filtered query {query:?} topk {topk}");
+            }
+        }
     }
 }

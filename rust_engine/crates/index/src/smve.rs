@@ -81,75 +81,69 @@ pub fn smve_transform(
     if tensor.len() < n_tokens * dim || projection_matrix.len() < width * dim {
         return Err(Error::Invalid("SMVETransform: buffer too short".into()));
     }
-    let mut sparse = vec![0f32; n_tokens * width];
     let keep = topk.min(width);
-    // Column-major traversal: each projection column is read from memory once
-    // and dotted with every token. The old token-major loop streamed the whole
-    // `dim × width` matrix (6+ MB at dim=768, width=2048) once per token, which
-    // dominated both build and query for real token counts.
+    if keep == 0 || n_tokens == 0 {
+        return Ok(SmveResult::default());
+    }
+    // Column-major projection with an online per-token top-k: each column is
+    // read from memory once and dotted with every token, and only the `keep`
+    // winners per token are retained. This avoids materializing the whole
+    // `tokens × width` score matrix (the old token-major loop additionally
+    // streamed the `dim × width` matrix once per token).
+    let tokens: Vec<&[f32]> = (0..n_tokens)
+        .map(|t| &tensor[t * dim..(t + 1) * dim])
+        .collect();
+    let mut bests: Vec<Vec<(f32, u32)>> = (0..n_tokens)
+        .map(|_| Vec::with_capacity(keep + 1))
+        .collect();
+    let mut worsts = vec![f32::NEG_INFINITY; n_tokens];
     let mut column_scores = vec![0f32; n_tokens];
     for j in 0..width {
         let col = &projection_matrix[j * dim..(j + 1) * dim];
         for t in 0..n_tokens {
-            let token = &tensor[t * dim..(t + 1) * dim];
-            column_scores[t] = crate::simd::ip(token, col);
+            column_scores[t] = crate::simd::ip(tokens[t], col);
         }
         for t in 0..n_tokens {
             let score = column_scores[t];
-            if keep > 0 {
-                sparse[t * width + j] = score;
-            }
-        }
-    }
-    // Per-token top-k sparsification. `sparse` already holds the column-major
-    // dot products, so read them per token, then zero the row and scatter only
-    // the kept values.
-    let mut best: Vec<(f32, u32)> = Vec::with_capacity(keep + 1);
-    for t in 0..n_tokens {
-        let base = t * width;
-        best.clear();
-        let mut worst = f32::NEG_INFINITY;
-        for j in 0..width {
-            let score = sparse[base + j];
-            if best.len() == keep && score <= worst {
+            let best = &mut bests[t];
+            if best.len() == keep && score <= worsts[t] {
                 continue;
             }
             let at = best.partition_point(|(s, _)| *s >= score);
             best.insert(at, (score, j as u32));
             if best.len() > keep {
                 best.pop();
-                worst = best.last().map(|(s, _)| *s).unwrap_or(f32::NEG_INFINITY);
+                worsts[t] = best.last().map(|(s, _)| *s).unwrap_or(f32::NEG_INFINITY);
             }
         }
-        sparse[base..base + width].fill(0.0);
-        for &(score, idx) in best.iter() {
-            sparse[base + idx as usize] = score;
+    }
+    let mut sums = vec![0f32; width];
+    let mut counts = vec![0usize; width];
+    for best in &bests {
+        for &(score, idx) in best {
+            let idx = idx as usize;
+            if is_query {
+                sums[idx] += score;
+            } else if score.abs() > 1e-12 {
+                sums[idx] += score;
+                counts[idx] += 1;
+            }
         }
     }
     let mut indices = Vec::new();
     let mut values = Vec::new();
     if is_query {
-        for j in 0..width {
-            let sum: f32 = (0..n_tokens).map(|t| sparse[t * width + j]).sum();
+        for (j, &sum) in sums.iter().enumerate() {
             if sum.abs() > 1e-12 {
                 indices.push(j as u32);
                 values.push(sum);
             }
         }
     } else {
-        for j in 0..width {
-            let mut sum = 0f32;
-            let mut cnt = 0usize;
-            for t in 0..n_tokens {
-                let v = sparse[t * width + j];
-                if v.abs() > 1e-12 {
-                    sum += v;
-                    cnt += 1;
-                }
-            }
-            if cnt > 0 {
+        for (j, &sum) in sums.iter().enumerate() {
+            if counts[j] > 0 {
                 indices.push(j as u32);
-                values.push(sum / cnt as f32);
+                values.push(sum / counts[j] as f32);
             }
         }
     }

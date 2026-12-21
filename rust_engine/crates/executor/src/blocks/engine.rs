@@ -3615,6 +3615,29 @@ impl Engine {
                         ..c
                     })
                     .collect();
+                if im.index_type.eq_ignore_ascii_case("BMP") {
+                    // The seal built its reader from the in-memory image so
+                    // queries could see the rows before publication. With the
+                    // file now written, switch to the mapped reader and let
+                    // the flat copy go.
+                    let key = self.table_key(table);
+                    if let Some(shared) = self
+                        .tables
+                        .lock()
+                        .unwrap()
+                        .get(&key)
+                        .and_then(|entry| entry.sparse.get(&(index_id as u64)))
+                        .cloned()
+                    {
+                        let refs: Vec<(u32, u64)> =
+                            chunks.iter().map(|c| (c.chunk_id, c.base_row_id)).collect();
+                        let chunk_dir = root.join(format!("idx_{index_id}/seg_{segment}"));
+                        shared
+                            .write()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .remap_sealed_to_mapped(u64::from(*segment), &chunk_dir, &refs);
+                    }
+                }
                 published.push(IndexSegment {
                     index_id: index_id as u64,
                     segment_id: *segment,

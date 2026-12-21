@@ -8531,7 +8531,7 @@ impl Engine {
             let offset = seq as u64 & 0xffff_ffff;
             if covered
                 .get(&segment)
-                .is_some_and(|ids| ids.contains(&offset))
+                .is_some_and(|ids| ids.binary_search(&offset).is_ok())
             {
                 continue;
             }

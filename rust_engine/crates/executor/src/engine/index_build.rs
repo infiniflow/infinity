@@ -4008,11 +4008,15 @@ impl Engine {
     /// Bytes one table's in-memory index forms hold right now.
     ///
     /// This is the accounting the quota compares against, so it covers every
-    /// family a dump can release: full-text, sparse, multi-vector, secondary,
-    /// the HNSW charge and the IVF rows. PLAID, SMVE and the EMVB tail are
-    /// deliberately not counted (they are whole-column objects whose `seal`
-    /// only clears `tail`, so counting them would keep the engine over the
-    /// limit forever).
+    /// family a dump can release: full-text, sparse (raw tail, tail `BmpAlg`
+    /// and pending images), multi-vector, secondary, the HNSW charge and the
+    /// IVF rows. BMP chunks themselves are mapped and their pages are OS page
+    /// cache, not heap; a dump swaps the transient flat reader for the mapped
+    /// one (and the tail index is dropped on seal). PLAID, SMVE and the EMVB
+    /// tail are deliberately not counted (they are whole-column objects whose
+    /// `seal` only clears `tail`, so counting them would keep the engine over
+    /// the limit forever; SMVE has its own heap budget instead, capped at a
+    /// quarter of the cgroup limit when one is set).
     /// [`Self::memindex_bytes_of`], or `None` when an index lock is held by
     /// someone else and the figure would be an under-count.
     ///
@@ -4130,7 +4134,11 @@ impl Engine {
         }
         for idx in sparse {
             match idx.read() {
-                Ok(g) => total += g.tail_bytes,
+                Ok(g) => match g.memory_bytes_try() {
+                    Some(bytes) => total += bytes,
+                    None if tolerant => {}
+                    None => return None,
+                },
                 Err(_) if tolerant => {}
                 Err(_) => return None,
             }
@@ -6962,7 +6970,12 @@ impl Engine {
         }
         if kind.eq_ignore_ascii_case("bmp") || kind.eq_ignore_ascii_case("sparse") {
             return sparse
-                .and_then(|index| index.read().ok().map(|guard| guard.tail_bytes))
+                .and_then(|index| {
+                    index
+                        .read()
+                        .ok()
+                        .map(|guard| guard.memory_bytes_try().unwrap_or(guard.tail_bytes))
+                })
                 .unwrap_or(0);
         }
         mv.and_then(|index| index.read().ok().map(|guard| guard.tail_bytes))

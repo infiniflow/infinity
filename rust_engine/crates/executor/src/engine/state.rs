@@ -4427,6 +4427,17 @@ pub(crate) fn smve_memory_budget() -> usize {
     })
 }
 
+/// Effective SMVE heap cap: never more than a quarter of the cgroup memory
+/// ceiling when the container declares one, in addition to the explicit cap.
+pub(crate) fn effective_smve_budget() -> usize {
+    let base = smve_memory_budget();
+    let Some(limit) = crate::memory::cgroup_memory_limit_bytes() else {
+        return base;
+    };
+    let cap = usize::try_from(limit / 4).unwrap_or(usize::MAX);
+    base.min(cap)
+}
+
 pub(crate) fn multivector_doc_bytes(doc: &[Vec<f32>]) -> usize {
     doc.iter().map(|t| t.len() * 4 + 4).sum()
 }
@@ -4571,16 +4582,25 @@ impl MultiVectorIndex {
         }
         // `SMVEIndexInMem::BuildFromColumn` runs per inserted block; the BMP
         // accepts one document at a time, incrementally (no per-row rebuild).
+        // A row id already present in `smve_seqs` (a same-id re-add/update that
+        // bypassed `tail`) would name two documents for one row; drop the
+        // in-memory SMVE and let the exact scan answer rather than return a
+        // duplicate row id.
+        let smve_duplicate_or_out_of_order = self.smve_seqs.last().is_some_and(|last| seq <= *last);
         if let Some(index) = self.smve.as_mut() {
             let label = index.row_count() as u32;
-            if replacing || index.add_document(label, &doc).is_err() {
+            if replacing
+                || smve_duplicate_or_out_of_order
+                || index.add_document(label, &doc).is_err()
+            {
                 self.smve = None;
                 self.smve_seqs.clear();
             } else {
                 self.smve_seqs.push(seq);
                 // Check the memory budget at power-of-two growth points so
                 // `heap_bytes` is amortised over the writes, not paid per row.
-                if index.row_count().is_power_of_two() && index.heap_bytes() > smve_memory_budget()
+                if index.row_count().is_power_of_two()
+                    && index.heap_bytes() > effective_smve_budget()
                 {
                     self.smve = None;
                     self.smve_seqs.clear();
@@ -4849,8 +4869,32 @@ impl MultiVectorIndex {
         if docs.is_empty() {
             return;
         }
+        // Pre-flight bound: a worst-case code has `min(width, tokens * topk)`
+        // distinct terms per document, and each entry ends up in the docs
+        // copy plus forward/inverted tables. Refuse before allocating when the
+        // estimate already exceeds the SMVE budget instead of peaking past it
+        // and dropping the result afterwards.
+        let entries_bound: usize = docs
+            .iter()
+            .map(|(_, tokens)| {
+                tokens
+                    .len()
+                    .saturating_mul(cfg.topk as usize)
+                    .min(cfg.width as usize)
+            })
+            .fold(0usize, usize::saturating_add);
+        let estimated = self
+            .dims
+            .saturating_mul(cfg.width as usize)
+            .saturating_mul(4)
+            .saturating_add(docs.len().saturating_mul(64))
+            .saturating_add(entries_bound.saturating_mul(28));
+        if estimated > effective_smve_budget() {
+            return;
+        }
         let mut index = index::smve::SmveIndex::new(cfg.width, cfg.topk, self.dims as u32);
-        if index.build_from_column_refs(&docs).is_ok() && index.heap_bytes() <= smve_memory_budget()
+        if index.build_from_column_refs(&docs).is_ok()
+            && index.heap_bytes() <= effective_smve_budget()
         {
             self.smve = Some(index);
             self.smve_seqs = seqs;
@@ -5546,6 +5590,52 @@ impl SparseIndex {
         }
     }
 
+    /// Resident bytes of this sparse index that the engine can reclaim by
+    /// dumping: raw tail rows + the tail's `BmpAlg` + any unpublished chunk
+    /// images. Sealed readers are mapped (page cache, not heap); a reader
+    /// materialized under a bounded scope is covered by that scope's budget.
+    /// Returns `None` when the tail index is busy so a ledged probe does not
+    /// mistake "locked" for "empty".
+    pub(crate) fn memory_bytes_try(&self) -> Option<usize> {
+        let mut total = self.tail_bytes;
+        total = total.saturating_add(self.pending.iter().map(|p| p.1.capacity()).sum::<usize>());
+        match self.tail_index.try_lock() {
+            Ok(guard) => {
+                if let Some(tail) = guard.as_ref() {
+                    total = total.saturating_add(tail.alg.heap_bytes());
+                }
+            }
+            Err(_) => return None,
+        }
+        Some(total)
+    }
+
+    /// After a dump publishes the chunk images, swap the flat reader created
+    /// from `pending` bytes for a mapped reader over the published file. The
+    /// flat copy otherwise stayed resident for the life of the engine.
+    pub(crate) fn remap_sealed_to_mapped(
+        &mut self,
+        segment: u64,
+        seg_dir: &std::path::Path,
+        chunks: &[(u32, u64)],
+    ) {
+        for &(chunk_id, base_row_id) in chunks {
+            if base_row_id >> 32 != segment {
+                continue;
+            }
+            let first = (base_row_id & 0xffff_ffff) as u32;
+            let Some(pos) = self.sealed.iter().rposition(|(seg, reader)| {
+                *seg == segment && reader.first_doc() == first && !reader.is_mapped()
+            }) else {
+                continue;
+            };
+            let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
+            if let Ok(reader) = storage::bmp::BmpReader::open(&path, self.width) {
+                self.sealed[pos].1 = Arc::new(reader);
+            }
+        }
+    }
+
     pub(crate) fn doc_count(&self) -> usize {
         self.tail.len()
             + self
@@ -5576,9 +5666,11 @@ impl SparseIndex {
     pub(crate) fn load_sealed(
         &mut self,
         chunks: &[(u64, std::path::PathBuf, u64, u64)],
-    ) -> Result<std::collections::HashMap<u64, std::collections::BTreeSet<u64>>> {
-        let mut covered: std::collections::HashMap<u64, std::collections::BTreeSet<u64>> =
-            Default::default();
+    ) -> Result<std::collections::HashMap<u64, Vec<u64>>> {
+        // Sorted deduplicated row ids per segment: a BTreeSet node took ~40
+        // bytes per document while this is 8, which matters for a large
+        // reopened sparse index.
+        let mut covered: std::collections::HashMap<u64, Vec<u64>> = Default::default();
         for (segment, path, base_row_id, row_count) in chunks {
             let reader = if materialization::active() {
                 let Ok(map) = storage::chunk_store::chunk_store().open(path) else {
@@ -5597,15 +5689,19 @@ impl SparseIndex {
             materialization::reserve_elements::<(u64, storage::bmp::BmpReader)>(1)?;
             materialization::reserve_elements::<[u64; 4]>(reader.doc_count().max(1))?;
             let ids = covered.entry(*segment).or_default();
-            ids.extend(reader.doc_ids().iter().map(|id| u64::from(*id)));
+            reader.for_each_doc_id(|id| ids.push(u64::from(id)));
             // A chunk whose image reports no document still covers the first
             // row its record names: the record is the minimum the reference
             // publishes, and treating it as empty would re-index that row.
             let first = base_row_id & 0xffff_ffff;
             self.sealed.push((*segment, Arc::new(reader)));
             if ids.is_empty() && *row_count > 0 {
-                ids.insert(first);
+                ids.push(first);
             }
+        }
+        for ids in covered.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
         }
         Ok(covered)
     }
