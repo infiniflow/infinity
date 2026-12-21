@@ -1469,7 +1469,7 @@ impl Engine {
                 secondary_key_kind(&build.declared),
             );
         } else {
-            self.install_secondary_build(build);
+            self.install_secondary_build(build, only_segment);
         }
         // A build over every segment replaces the index from the rows (which
         // already carry the patched values), so its postings are exact again
@@ -1512,7 +1512,7 @@ impl Engine {
                 })
                 .await?;
         }
-        self.install_secondary_build(build);
+        self.install_secondary_build(build, None);
         self.clear_secondary_index_stale_if_snapshot(
             &clear_table,
             index_id,
@@ -1523,17 +1523,36 @@ impl Engine {
         Ok(())
     }
 
-    fn install_secondary_build(&self, build: SecondaryBuild) {
+    /// Publishes a secondary build. An import's per-segment rebuild replaces
+    /// only that segment's low-cardinality readers and metadata; a full build
+    /// replaces the whole set.
+    fn install_secondary_build(&self, build: SecondaryBuild, only_segment: Option<u32>) {
         let key = self.table_key(&build.table);
         let mut tables = self.tables.lock().unwrap();
         let secondary = &mut tables.entry(key).or_default().secondary;
         secondary.incomplete.remove(&build.index_id);
         if build.low_card {
-            secondary.low.insert(build.index_id, build.low);
+            let readers = secondary.low.entry(build.index_id).or_default();
+            let meta = secondary.chunk_meta.entry(build.index_id).or_default();
+            if let Some(segment) = only_segment {
+                // An import rebuilds one segment. Its new chunk supersedes that
+                // segment's readers and metadata, but the other segments still
+                // answer from the chunks they published earlier. Replacing the
+                // whole map here made rows from those segments disappear from
+                // low-cardinality lookups.
+                let segment = u64::from(segment);
+                readers.retain(|(base, _)| *base >> 32 != segment);
+                meta.retain(|(base, _)| *base >> 32 != segment);
+            } else {
+                readers.clear();
+                meta.clear();
+            }
+            readers.extend(build.low);
+            meta.extend(build.meta);
         } else {
             secondary.disk.insert(build.index_id, build.disk);
+            secondary.chunk_meta.insert(build.index_id, build.meta);
         }
-        secondary.chunk_meta.insert(build.index_id, build.meta);
     }
 
     fn start_secondary_build(

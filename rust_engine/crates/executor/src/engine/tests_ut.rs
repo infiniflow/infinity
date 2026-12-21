@@ -12070,6 +12070,69 @@ mod tests {
         );
     }
 
+    /// A COPY rebuilds only the segment it wrote. Installing that restricted
+    /// build must not evict the low-cardinality readers of earlier segments.
+    #[tokio::test]
+    async fn copy_into_next_segment_keeps_earlier_low_card_readers() {
+        let dir = tempdir().unwrap();
+        let first = dir.path().join("lc_first.csv");
+        let second = dir.path().join("lc_second.csv");
+        std::fs::write(&first, "1,7\n2,8\n").unwrap();
+        std::fs::write(&second, "3,7\n4,9\n").unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE lcc (id INT, v INT);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX lcc_v ON lcc (v) WITH (cardinality='low');")
+            .await
+            .unwrap();
+        let copy = |path: &std::path::Path| {
+            format!(
+                "COPY lcc FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+                path.display()
+            )
+        };
+        e.execute(&copy(&first)).await.unwrap();
+        e.execute(&copy(&second)).await.unwrap();
+
+        let q = "SELECT id FROM lcc WHERE v = 7;";
+        assert_eq!(
+            rows(&e, q).await,
+            vec![vec!["1".to_string()], vec!["3".to_string()]]
+        );
+        {
+            let tables = e.tables.lock().unwrap();
+            let low = tables
+                .values()
+                .find_map(|t| t.secondary.low.get(&e.test_secondary_id("lcc", "v")))
+                .expect("a low-cardinality index has bitmap readers");
+            let bases: Vec<u64> = low.iter().map(|(base, _)| *base).collect();
+            assert!(
+                bases.contains(&0),
+                "segment 0's readers were dropped: {bases:?}"
+            );
+            assert!(
+                bases.contains(&(1u64 << 32)),
+                "segment 1's readers are missing: {bases:?}"
+            );
+            let meta = tables
+                .values()
+                .find_map(|t| t.secondary.chunk_meta.get(&e.test_secondary_id("lcc", "v")))
+                .expect("a low-cardinality index has chunk metadata");
+            let segments: Vec<u64> = meta.iter().map(|(base, _)| *base >> 32).collect();
+            assert!(
+                segments.contains(&0),
+                "segment 0's chunk metadata was dropped: {segments:?}"
+            );
+            assert!(
+                segments.contains(&1),
+                "segment 1's chunk metadata is missing: {segments:?}"
+            );
+        }
+    }
+
     /// Concurrent inserts, dumps and index reads on one secondary index must
     /// agree with the rows: no ghost row, and no row missing from the final
     /// index.
