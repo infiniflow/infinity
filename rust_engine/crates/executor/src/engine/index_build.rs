@@ -349,7 +349,7 @@ impl Engine {
             .or_else(|| meta.types.get(ci).cloned())
             .unwrap_or_default();
         let kind = secondary_key_kind(&ty);
-        let is_low = self.secondary_low_cardinality(&table, &im.column, &ty);
+        let is_low = self.secondary_low_cardinality(&table, im.id, &ty);
         let dir = self
             .blocks_root()
             .join(format!("db_{db_id}/tbl_{table_id}/idx_{}", im.id));
@@ -393,36 +393,55 @@ impl Engine {
             for (chunk_id, mut info) in entries {
                 let span = info.secondary_span();
                 let path = dir.join(format!("seg_{segment}/chunk_{chunk_id}.idx"));
-                let offsets = if is_low {
-                    let Ok(reader) =
-                        storage::secondary_lowcard::LowCardReader::open_with_kind(&path, kind)
-                    else {
-                        common::log_error!(
-                            "mem index recovery: {table}.{} segment {segment} cannot read {}",
-                            im.name,
-                            path.display()
-                        );
-                        continue;
-                    };
-                    let offsets = reader.offsets();
-                    low.push((u64::from(segment) << 32, Arc::new(reader)));
-                    offsets
+                // An older chunk can carry the other layout. Try the expected
+                // reader, then fall back; register it under the layout that
+                // actually opened the file.
+                enum RecoveredReader {
+                    Low(std::sync::Arc<storage::secondary_lowcard::LowCardReader>),
+                    Disk(std::sync::Arc<storage::secondary_segment::SecondarySegmentReader>),
+                }
+                let opened = if is_low {
+                    match storage::secondary_lowcard::LowCardReader::open_with_kind(&path, kind) {
+                        Ok(reader) => Some(RecoveredReader::Low(std::sync::Arc::new(reader))),
+                        Err(_) => {
+                            storage::secondary_segment::SecondarySegmentReader::open_with_kind(
+                                &path, kind,
+                            )
+                            .ok()
+                            .map(|reader| RecoveredReader::Disk(std::sync::Arc::new(reader)))
+                        }
+                    }
                 } else {
-                    let Ok(reader) =
-                        storage::secondary_segment::SecondarySegmentReader::open_with_kind(
-                            &path, kind,
-                        )
-                    else {
-                        common::log_error!(
-                            "mem index recovery: {table}.{} segment {segment} cannot read {}",
-                            im.name,
-                            path.display()
-                        );
-                        continue;
-                    };
-                    let offsets = reader.offsets();
-                    disk.push((u64::from(segment) << 32, Arc::new(reader)));
-                    offsets
+                    match storage::secondary_segment::SecondarySegmentReader::open_with_kind(
+                        &path, kind,
+                    ) {
+                        Ok(reader) => Some(RecoveredReader::Disk(std::sync::Arc::new(reader))),
+                        Err(_) => {
+                            storage::secondary_lowcard::LowCardReader::open_with_kind(&path, kind)
+                                .ok()
+                                .map(|reader| RecoveredReader::Low(std::sync::Arc::new(reader)))
+                        }
+                    }
+                };
+                let Some(reader) = opened else {
+                    common::log_error!(
+                        "mem index recovery: {table}.{} segment {segment} cannot read {}",
+                        im.name,
+                        path.display()
+                    );
+                    continue;
+                };
+                let offsets = match &reader {
+                    RecoveredReader::Low(reader) => {
+                        let offsets = reader.offsets();
+                        low.push((u64::from(segment) << 32, std::sync::Arc::clone(reader)));
+                        offsets
+                    }
+                    RecoveredReader::Disk(reader) => {
+                        let offsets = reader.offsets();
+                        disk.push((u64::from(segment) << 32, std::sync::Arc::clone(reader)));
+                        offsets
+                    }
                 };
                 let first = u64::from(info.base_row_id as u32);
                 if let Some(offset) = offsets
@@ -459,11 +478,10 @@ impl Engine {
             let key = self.table_key(&table);
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(key).or_default();
-            if is_low {
-                entry.secondary.low.insert(im.id, low);
-            } else {
-                entry.secondary.disk.insert(im.id, disk);
-            }
+            // Publish whichever layouts the chunks actually have; a mixed set
+            // can contain both after falling back on an older chunk.
+            entry.secondary.low.insert(im.id, low);
+            entry.secondary.disk.insert(im.id, disk);
             entry.secondary.chunk_meta.insert(im.id, chunk_meta);
             entry.secondary.disk_backed.insert(im.id);
             // The ordered key domain of the column: the gap rows below are
@@ -1597,7 +1615,7 @@ impl Engine {
                 .indexes
                 .insert(index_id, Arc::new(SecondaryIndex::new()));
         }
-        let low_card = self.secondary_low_cardinality(table, column, &type_upper);
+        let low_card = self.secondary_low_cardinality(table, index_id, &type_upper);
         let build = SecondaryBuild {
             table: table.to_owned(),
             index_id,
@@ -3709,7 +3727,6 @@ impl Engine {
             else {
                 continue;
             };
-            let column = im.column.clone();
             // The key type is what the writer recorded beside the tail
             // (`declared_types`), and a functional index records the function's
             // return type there (`IndexSecondaryFunctional::GetFuncReturnType`):
@@ -3742,7 +3759,7 @@ impl Engine {
                     }
                 }
             };
-            let low_card = self.secondary_low_cardinality(&im.table, &column, &ty);
+            let low_card = self.secondary_low_cardinality(&im.table, im.id, &ty);
             let tail_kind = secondary_key_kind(&ty);
             // Frozen tails an earlier attempt could not finish come first: a
             // failed segment keeps its tail in `sealing` (readable, but not
@@ -4311,16 +4328,12 @@ impl Engine {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// `SecondaryIndexCardinality` of one indexed column.
-    ///
-    /// `BOOL` is inherently low cardinality and a JSON index exists only in the
-    /// low form (`NewSecondaryIndexInMem`, `secondary_index_in_mem_impl.cpp:
-    /// 250-334`); `WITH (cardinality='low')` asks for the low layout on any
-    /// other column.
+    /// Cardinality of one index: BOOL/JSON are always low; other indexes use
+    /// their own `CARDINALITY` option, never a sibling's.
     pub(crate) fn secondary_low_cardinality(
         &self,
         table: &str,
-        column: &str,
+        index_id: u64,
         declared: &str,
     ) -> bool {
         let declared = declared.trim().to_ascii_uppercase();
@@ -4331,7 +4344,7 @@ impl Engine {
             .catalog
             .indexes_of_table(table)
             .ok()
-            .and_then(|list| list.into_iter().find(|im| im.column == column))
+            .and_then(|list| list.into_iter().find(|im| im.id == index_id))
             .is_some_and(|im| {
                 im.options.iter().any(|(key, value)| {
                     key.eq_ignore_ascii_case("CARDINALITY") && value.eq_ignore_ascii_case("low")
@@ -4611,7 +4624,7 @@ impl Engine {
         };
         let spans = self.recovery_prefixes(&index, &meta, false)?;
         let declared = self.secondary_declared_type(table, index_id, column);
-        if self.secondary_low_cardinality(table, column, &declared) {
+        if self.secondary_low_cardinality(table, index_id, &declared) {
             return self.merge_low_card_chunks(table, index_id, &declared, &spans);
         }
         use storage::secondary_segment::{write_secondary_segment_typed, SecondarySegmentReader};
