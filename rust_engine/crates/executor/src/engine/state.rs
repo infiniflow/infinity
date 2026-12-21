@@ -5447,7 +5447,7 @@ pub(crate) struct SparseIndex {
     /// Bumped on every tail mutation; the in-memory BMP index below is rebuilt
     /// when it lags (the reference's `BMPAlg` held by the mem index).
     pub(crate) tail_generation: u64,
-    pub(crate) tail_index: std::sync::Mutex<Option<SparseTailBmp>>,
+    pub(crate) tail_index: std::sync::Mutex<Option<std::sync::Arc<SparseTailBmp>>>,
     /// Rows this index has *seen*, whether or not they contributed postings.
     ///
     /// A NULL (or unparseable) sparse cell writes no term, so `doc_count` is
@@ -5469,6 +5469,7 @@ pub(crate) struct SparseIndex {
 /// (`BMPHandler::SaveToPtr`), its first document and its document count.
 pub(crate) type PendingSparseChunk = (u64, Vec<u8>, u32, usize);
 
+#[derive(Clone)]
 pub(crate) struct SparseTailBmp {
     pub(crate) generation: u64,
     pub(crate) alg: index::sparse::BmpAlg,
@@ -5805,72 +5806,80 @@ impl SparseIndex {
         // (which cannot be applied to block maxima incrementally) rebuild it.
         materialization::reserve_elements::<(u32, f32)>(query.len())?;
         let qv: Vec<(u32, f32)> = query.iter().map(|(t, v)| (*t as u32, *v)).collect();
-        let mut guard = self.tail_index.lock().unwrap();
-        if guard
-            .as_ref()
-            .map(|t| t.generation != self.tail_generation)
-            .unwrap_or(true)
-        {
-            let mut incremental_ok = false;
-            if !self
-                .tail_rebuild_needed
-                .load(std::sync::atomic::Ordering::Relaxed)
+        let tail_snapshot = {
+            let mut guard = self.tail_index.lock().unwrap();
+            if guard
+                .as_ref()
+                .map(|t| t.generation != self.tail_generation)
+                .unwrap_or(true)
             {
-                if let Some(tail) = guard.as_mut() {
-                    let added = self.tail.len().saturating_sub(tail.seqs.len());
-                    if added > 0 {
-                        materialization::reserve(added.saturating_mul(64))?;
-                        materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(added)?;
+                let mut incremental_ok = false;
+                if !self
+                    .tail_rebuild_needed
+                    .load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    if let Some(tail_arc) = guard.as_mut() {
+                        // Only this query holds the lock; `make_mut` avoids a
+                        // clone while a previous query is still searching the
+                        // snapshot, and clones safely if one is.
+                        let tail = std::sync::Arc::make_mut(tail_arc);
+                        let added = self.tail.len().saturating_sub(tail.seqs.len());
+                        if added > 0 {
+                            materialization::reserve(added.saturating_mul(64))?;
+                            materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(added)?;
+                        }
+                        let last = tail.seqs.last().copied();
+                        let add = |tail: &mut SparseTailBmp, seq: u64, doc: &Vec<(i32, f32)>| {
+                            let doc32: Vec<(u32, f32)> =
+                                doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
+                            tail.alg.add_doc(&doc32);
+                            tail.seqs.push(seq);
+                        };
+                        if let Some(last) = last {
+                            for (seq, doc) in self.tail.range((
+                                std::ops::Bound::Excluded(last),
+                                std::ops::Bound::Unbounded,
+                            )) {
+                                add(tail, *seq, doc);
+                            }
+                        } else {
+                            for (seq, doc) in &self.tail {
+                                add(tail, *seq, doc);
+                            }
+                        }
+                        incremental_ok = tail.seqs.len() == self.tail.len();
+                        if incremental_ok {
+                            tail.generation = self.tail_generation;
+                        }
                     }
-                    let last = tail.seqs.last().copied();
-                    let add = |tail: &mut SparseTailBmp, seq: u64, doc: &Vec<(i32, f32)>| {
+                }
+                if !incremental_ok {
+                    // Each nonzero can have its own postings and forward group in
+                    // addition to copies of the document. Empty documents still
+                    // have sequence ids and vector headers.
+                    materialization::reserve(self.tail_bytes.saturating_mul(64))?;
+                    materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(self.tail.len())?;
+                    let mut alg = index::sparse::BmpAlg::new(index::sparse::BMP_BLOCK_SIZE);
+                    let mut seqs = Vec::with_capacity(self.tail.len());
+                    for (seq, doc) in &self.tail {
                         let doc32: Vec<(u32, f32)> =
                             doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
-                        tail.alg.add_doc(&doc32);
-                        tail.seqs.push(seq);
-                    };
-                    if let Some(last) = last {
-                        for (seq, doc) in self
-                            .tail
-                            .range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
-                        {
-                            add(tail, *seq, doc);
-                        }
-                    } else {
-                        for (seq, doc) in &self.tail {
-                            add(tail, *seq, doc);
-                        }
+                        alg.add_doc(&doc32);
+                        seqs.push(*seq);
                     }
-                    incremental_ok = tail.seqs.len() == self.tail.len();
-                    if incremental_ok {
-                        tail.generation = self.tail_generation;
-                    }
+                    alg.build();
+                    *guard = Some(std::sync::Arc::new(SparseTailBmp {
+                        generation: self.tail_generation,
+                        alg,
+                        seqs,
+                    }));
+                    self.tail_rebuild_needed
+                        .store(false, std::sync::atomic::Ordering::Relaxed);
                 }
             }
-            if !incremental_ok {
-                // Each nonzero can have its own postings and forward group in
-                // addition to copies of the document. Empty documents still
-                // have sequence ids and vector headers.
-                materialization::reserve(self.tail_bytes.saturating_mul(64))?;
-                materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(self.tail.len())?;
-                let mut alg = index::sparse::BmpAlg::new(index::sparse::BMP_BLOCK_SIZE);
-                let mut seqs = Vec::with_capacity(self.tail.len());
-                for (seq, doc) in &self.tail {
-                    let doc32: Vec<(u32, f32)> = doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
-                    alg.add_doc(&doc32);
-                    seqs.push(*seq);
-                }
-                alg.build();
-                *guard = Some(SparseTailBmp {
-                    generation: self.tail_generation,
-                    alg,
-                    seqs,
-                });
-                self.tail_rebuild_needed
-                    .store(false, std::sync::atomic::Ordering::Relaxed);
-            }
-        }
-        if let Some(tail) = guard.as_ref() {
+            guard.clone()
+        };
+        if let Some(tail) = tail_snapshot.as_ref() {
             materialization::reserve(index::sparse::search_workspace_bytes(
                 query.len(),
                 k,
@@ -5903,7 +5912,6 @@ impl SparseIndex {
                 }
             }
         }
-        drop(guard);
         hits.sort_by(|a, b| {
             b.1.partial_cmp(&a.1)
                 .unwrap_or(std::cmp::Ordering::Equal)

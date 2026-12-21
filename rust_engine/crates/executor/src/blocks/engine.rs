@@ -2566,23 +2566,10 @@ impl Engine {
             for v in smve.projection() {
                 out.extend_from_slice(&v.to_le_bytes());
             }
-            let docs: Vec<storage::bmp::SparseDoc> = smve
-                .docs()
-                .iter()
-                .map(|(row, entries)| {
-                    (
-                        *row as u64,
-                        entries
-                            .iter()
-                            .map(|(term, value)| (*term as i32, *value))
-                            .collect(),
-                    )
-                })
-                .collect();
-            out.extend_from_slice(&storage::bmp::encode_bmp(
+            out.extend_from_slice(&storage::bmp::encode_bmp_encoded(
                 index::sparse::BMP_BLOCK_SIZE,
                 storage::bmp::IdxWidth::I32,
-                &docs,
+                smve.docs(),
                 smve.width() as usize,
             ));
             Some(out)
@@ -8528,6 +8515,7 @@ impl Engine {
                                 "optimize: deprecating the chunks {index} superseded failed: {error}"
                             );
                         }
+                        self.refresh_sparse_chunks_after_optimize(table, index, *segment);
                     }
                     // The decoded graphs of the superseded chunks are no longer
                     // part of the index; reconcile the in-memory set now instead
@@ -11849,6 +11837,64 @@ impl Engine {
     /// one new chunk and returns the rewrites the optimize transaction
     /// records/deprecates. The merged image carries the union of the decoded
     /// sparse documents, sorted by row offset.
+    /// Reloads one segment's in-memory BMP sealed readers after optimize
+    /// merged its chunks, releasing the superseded mapped readers.
+    fn refresh_sparse_chunks_after_optimize(&self, table: &str, index_name: &str, segment: u32) {
+        let table_name = self.qualified_table(table);
+        let Ok(Some(im)) = self.storage.catalog.index_by_name(&table_name, index_name) else {
+            return;
+        };
+        if !im.index_type.eq_ignore_ascii_case("BMP") {
+            return;
+        }
+        let Ok(index_id) = self.index_position(&table_name, index_name) else {
+            return;
+        };
+        let key = self.table_key(&table_name);
+        let Some(shared) = self
+            .tables
+            .lock()
+            .unwrap()
+            .get(&key)
+            .and_then(|e| e.sparse.get(&(index_id as u64)))
+            .cloned()
+        else {
+            return;
+        };
+        let Ok(Some(meta)) = self.storage.catalog.get_table_by_name(&table_name) else {
+            return;
+        };
+        let db_id = self.database_id_of(&table_name);
+        let records = catalog::layout::read_index_chunks(
+            self.storage.catalog.store().as_ref(),
+            &db_id.to_string(),
+            &meta.id.to_string(),
+            &index_id.to_string(),
+        )
+        .unwrap_or_default();
+        let Some((_, chunks)) = records.into_iter().find(|(seg, _)| *seg == segment) else {
+            return;
+        };
+        let dir = self.blocks_root().join(format!(
+            "db_{db_id}/tbl_{}/idx_{index_id}/seg_{segment}",
+            meta.id
+        ));
+        let mut guard = shared.write().unwrap_or_else(|p| p.into_inner());
+        let width = guard.width;
+        let mut fresh = Vec::new();
+        let segment_key = u64::from(segment);
+        for (chunk_id, _) in chunks {
+            let path = dir.join(format!("chunk_{chunk_id}.idx"));
+            if let Ok(reader) = storage::bmp::BmpReader::open(&path, width) {
+                fresh.push((segment_key, Arc::new(reader)));
+            }
+        }
+        if !fresh.is_empty() {
+            guard.sealed.retain(|(seg, _)| *seg != segment_key);
+            guard.sealed.extend(fresh);
+        }
+    }
+
     pub(crate) fn merge_bmp_index(
         &self,
         table: &str,
@@ -11894,35 +11940,133 @@ impl Engine {
                 continue;
             }
             let seg_dir = root.join(format!("seg_{segment}"));
-            let mut merged: std::collections::BTreeMap<u32, Vec<(i32, f32)>> = Default::default();
-            let mut readable = 0usize;
-            for (chunk_id, _) in &chunks {
-                let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
-                let Ok(reader) = storage::bmp::BmpReader::open(&path, width) else {
+            // The merge decodes every chunk's sparse documents and then builds
+            // the new image; a very large segment can transiently need several
+            // times the chunk bytes. Refuse to start when that peak would push
+            // the process past the configured/cgroup ceiling instead of
+            // OOM-killing a production process; the next optimize retries.
+            let chunk_bytes: usize = chunks
+                .iter()
+                .map(|(_, info)| info.index_size as usize)
+                .fold(0usize, usize::saturating_add);
+            let configured = self
+                .context
+                .memory_limit
+                .load(std::sync::atomic::Ordering::Relaxed);
+            let cgroup = crate::memory::cgroup_memory_limit_bytes().unwrap_or(0);
+            let limit = match (configured, cgroup) {
+                (0, 0) => 0,
+                (0, c) => c,
+                (s, 0) => s,
+                (s, c) => s.min(c),
+            };
+            if limit > 0 {
+                let needed = chunk_bytes.saturating_mul(6).saturating_add(8 << 20);
+                let rss = crate::engine::state::process_rss_bytes();
+                if rss.saturating_add(needed as u64) > limit.saturating_mul(85) / 100 {
+                    common::log_warn!(
+                        "BMP optimize: skipping merge of {table}.{index_name} segment {segment}: estimated peak {} MiB would exceed memory ceiling (rss {} MiB, limit {} MiB)",
+                        needed / (1 << 20),
+                        rss / (1 << 20),
+                        limit / (1 << 20)
+                    );
                     continue;
-                };
-                readable += 1;
-                for (row_id, entries) in reader.decode_sparse_docs() {
-                    merged.insert(row_id as u32, entries);
                 }
             }
-            if readable < 2 {
-                continue;
+            let dead = self.deleted_set(&table_name);
+            let seg_shift = u64::from(segment) << 32;
+            let mut bytes: Option<Vec<u8>> = None;
+            let mut base_row_id = 0u64;
+            let mut row_count = 0u32;
+            // Fast path: no tombstones and chunks cover disjoint increasing
+            // row ranges -> stream rows from each mapped chunk directly into
+            // the incremental encoder without retaining the decoded segment.
+            if dead.is_empty() {
+                let mut sorted: Vec<(u64, &catalog::layout::ChunkInfo)> =
+                    chunks.iter().map(|(id, info)| (*id, info)).collect();
+                sorted.sort_by_key(|(id, info)| (info.base_row_id, *id));
+                let disjoint = sorted.windows(2).all(|w| {
+                    let a = w[0].1;
+                    let b = w[1].1;
+                    a.base_row_id.saturating_add(a.row_count) <= b.base_row_id
+                }) && sorted.iter().all(|(_, info)| info.row_count > 0);
+                if disjoint {
+                    let mut readers = Vec::with_capacity(sorted.len());
+                    for (chunk_id, _) in &sorted {
+                        let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
+                        if let Ok(reader) = storage::bmp::BmpReader::open(&path, width) {
+                            readers.push(reader);
+                        }
+                    }
+                    if readers.len() >= 2 {
+                        let term_num = readers
+                            .iter()
+                            .map(storage::bmp::BmpReader::term_space)
+                            .max()
+                            .unwrap_or(1)
+                            .max(1);
+                        let mut encoder = storage::bmp::BmpStreamEncoder::new(block_size, term_num);
+                        let mut first_row = None;
+                        let mut count = 0u32;
+                        for reader in &readers {
+                            reader.for_each_sparse_doc(|row, entries| {
+                                if first_row.is_none() {
+                                    first_row = Some(row);
+                                }
+                                encoder.push_doc(row, entries);
+                                count = count.saturating_add(1);
+                            });
+                        }
+                        if count > 0 {
+                            bytes = Some(encoder.finish());
+                            base_row_id = seg_shift | (first_row.unwrap_or(0) & 0xffff_ffff);
+                            row_count = count;
+                        }
+                    }
+                }
             }
-            let docs: Vec<storage::bmp::SparseDoc> = merged
-                .into_iter()
-                .map(|(row_id, entries)| (u64::from(row_id), entries))
-                .collect();
-            if docs.is_empty() {
-                continue;
+            if bytes.is_none() {
+                let mut docs: Vec<storage::bmp::SparseDoc> = Vec::new();
+                let mut readable = 0usize;
+                for (chunk_id, _) in &chunks {
+                    let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
+                    let Ok(reader) = storage::bmp::BmpReader::open(&path, width) else {
+                        continue;
+                    };
+                    readable += 1;
+                    docs.extend(reader.decode_sparse_docs());
+                }
+                if readable < 2 {
+                    continue;
+                }
+                docs.sort_by_key(|(row_id, _)| *row_id);
+                let mut deduped: Vec<storage::bmp::SparseDoc> = Vec::with_capacity(docs.len());
+                for doc in docs {
+                    match deduped.last_mut() {
+                        Some(last) if last.0 == doc.0 => *last = doc,
+                        _ => deduped.push(doc),
+                    }
+                }
+                let docs: Vec<storage::bmp::SparseDoc> = deduped
+                    .into_iter()
+                    .filter(|(row_id, _)| !dead.contains(seg_shift | (*row_id & 0xffff_ffff)))
+                    .collect();
+                if docs.is_empty() {
+                    continue;
+                }
+                let max_term = docs
+                    .iter()
+                    .flat_map(|(_, entries)| entries.iter().map(|(t, _)| *t + 1))
+                    .max()
+                    .unwrap_or(0)
+                    .max(1) as usize;
+                bytes = Some(storage::bmp::encode_bmp(block_size, width, &docs, max_term));
+                base_row_id = seg_shift | (docs[0].0 & 0xffff_ffff);
+                row_count = docs.len() as u32;
             }
-            let max_term = docs
-                .iter()
-                .flat_map(|(_, entries)| entries.iter().map(|(t, _)| *t + 1))
-                .max()
-                .unwrap_or(0)
-                .max(1) as usize;
-            let bytes = storage::bmp::encode_bmp(block_size, width, &docs, max_term);
+            let Some(bytes) = bytes else {
+                continue;
+            };
             let next_id = self.storage.catalog.take_next_chunk_id(
                 &set.db_id,
                 &set.table_id,
@@ -11932,8 +12076,6 @@ impl Engine {
             storage::format::create_dir_all_synced(&seg_dir).map_err(|e| Error::io(&seg_dir, e))?;
             let path = seg_dir.join(format!("chunk_{next_id}.idx"));
             storage::format::write_synced(&path, &bytes).map_err(|e| Error::io(&path, e))?;
-            let base_row_id = (u64::from(segment) << 32) | u64::from(docs[0].0 as u32);
-            let row_count = docs.len() as u32;
             self.record_chunk(
                 &set,
                 crate::engine::RecordedChunk {
