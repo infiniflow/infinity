@@ -58,7 +58,6 @@ supported way — and the only one CI uses — is to build inside a builder imag
 
 | Image | Triplet | Arch | Used by |
 |---|---|---|---|
-| `infiniflow/infinity-x64-x64-v2-builder:latest` | `x64-linux-v2` | x86-64 (AVX2) | `tests.yml` (PR/push tests) |
 | `infiniflow/infinity-x64-x64-v3-builder:latest` | `x64-linux-v3` | x86-64-v3 | `release.yml` (release packaging) |
 | `infiniflow/infinity-x64-arm64-builder:latest` | `arm64-linux` | aarch64 | cross-compile |
 

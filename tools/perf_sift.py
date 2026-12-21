@@ -1,4 +1,4 @@
-"""CI benchmark (tests.yml: reldeb_amd64_benchmark) reproduced over SQL.
+"""Benchmark (reldeb_amd64_benchmark) reproduced over SQL.
 
 The CI job runs `knn_import_benchmark` / `knn_query_benchmark` against the SIFT
 or GIST 1M dataset with an HNSW index (`M=16`, `ef_construction=200`,
