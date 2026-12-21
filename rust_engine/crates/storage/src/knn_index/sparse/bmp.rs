@@ -12,32 +12,18 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Sparse BMP index in the reference's byte layout.
+//! Quantized, compressed sparse BMP chunk format (own layout).
 //!
-//! Mirrors `BMPAlg::SaveToPtr` / `LoadFromPtr` (`bmp_alg.cppm:362,380`):
-//!
-//! ```text
-//! ivt:  u64 term_num                       (aligned 8)
-//!       i32 kth[term_num]                  (aligned 4)
-//!       f32 kth_score[term_num]            (aligned 4)
-//!       u64 block_prefix[term_num + 1]     (aligned 8)
-//!       i32 block_id[sum]                  (aligned 4)
-//!       f32 max_score[sum]                 (aligned 4)
-//! fwd:  u64 block_size                     (aligned 8)
-//!       u64 block_num                      (aligned 8)
-//!       u64 block_offsets[block_num + 1]   (aligned 8, relative to the data start)
-//!       per block: u64 term_num            (aligned 8)
-//!                  u64 term_prefix[term_num + 1] (aligned 8)
-//!                  I term_ids[term_num]    (aligned to sizeof(I))
-//!                  u8 offsets[sum]         (aligned 1)
-//!                  f32 values[sum]         (aligned 4)
-//! docs: u64 doc_num                        (aligned 8)
-//!       u32 doc_ids[doc_num]               (aligned 4)
-//! ```
-//!
-//! Alignment is computed from the absolute buffer address exactly as
-//! `GetSizeInBytesVecAligned` does (`serialize.h:143`); a heap buffer is
-//! 16-byte aligned, so padding is `align_to(offset, align)`.
+//! Header: 8-byte magic `RBMPQ\0\0\1`, block size / term space / block count /
+//! doc count / posting count, width flags (u8/u16 scores, u16/u32 term/block
+//! ids, signed flag), then ten u64 section offsets: block term starts, term
+//! ids, term post starts, per-block quantization params (base, step, scale,
+//! abs max), posting offsets, quantized posting scores, inverted term starts,
+//! inverted block ids, normalized block maxima, and document ids. Scores use
+//! an exact integer grid after the first fitting block plan (u8 or u16 fixed
+//! point); arbitrary data falls back to lossy u8. Inverted postings carry
+//! one entry per term-block maximum normalized to a u16 fraction of the
+//! block absolute maximum.
 
 use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
@@ -45,7 +31,10 @@ use std::sync::OnceLock;
 
 use crate::mapped::MappedFile;
 
-use index::sparse::{BmpSearchOptions, ThresholdBuilder, THRESHOLD_HEAP_BUDGET_SLOTS};
+use index::sparse::{
+    decode_quant, encode_quant, plan_quant, BmpSearchOptions, ThresholdBuilder,
+    THRESHOLD_HEAP_BUDGET_SLOTS,
+};
 
 use crate::format::FormatError;
 
@@ -57,257 +46,225 @@ pub enum IdxWidth {
     I32,
 }
 
-impl IdxWidth {
-    fn size(self) -> usize {
-        match self {
-            IdxWidth::I8 => 1,
-            IdxWidth::I16 => 2,
-            IdxWidth::I32 => 4,
-        }
-    }
-}
-
-struct AlignedWriter {
-    buf: Vec<u8>,
-    /// Absolute offset of `buf[0]` in the file: the reference aligns to the
-    /// address of the output buffer, not to the offset inside a sub-region.
-    base: usize,
-}
-
-impl AlignedWriter {
-    fn new() -> Self {
-        Self {
-            buf: Vec::new(),
-            base: 0,
-        }
-    }
-
-    fn new_at(base: usize) -> Self {
-        Self {
-            buf: Vec::new(),
-            base,
-        }
-    }
-
-    fn pad(&mut self, align: usize) {
-        while !(self.base + self.buf.len()).is_multiple_of(align) {
-            self.buf.push(0);
-        }
-    }
-
-    fn u64(&mut self, v: u64) {
-        self.pad(8);
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    #[allow(dead_code)]
-    fn i32(&mut self, v: i32) {
-        self.pad(4);
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    #[allow(dead_code)]
-    fn f32(&mut self, v: f32) {
-        self.pad(4);
-        self.buf.extend_from_slice(&v.to_le_bytes());
-    }
-
-    fn u64s(&mut self, vs: &[u64]) {
-        self.pad(8);
-        for v in vs {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    fn i32s(&mut self, vs: &[i32]) {
-        self.pad(4);
-        for v in vs {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    fn f32s(&mut self, vs: &[f32]) {
-        self.pad(4);
-        for v in vs {
-            self.buf.extend_from_slice(&v.to_le_bytes());
-        }
-    }
-
-    fn bytes(&mut self, vs: &[u8]) {
-        self.buf.extend_from_slice(vs);
-    }
-
-    fn terms(&mut self, width: IdxWidth, vs: &[i32]) {
-        self.pad(width.size());
-        for v in vs {
-            match width {
-                IdxWidth::I8 => self.buf.push(*v as i8 as u8),
-                IdxWidth::I16 => self.buf.extend_from_slice(&(*v as i16).to_le_bytes()),
-                IdxWidth::I32 => self.buf.extend_from_slice(&v.to_le_bytes()),
-            }
-        }
-    }
-}
-
-/// A block's term list: `(term, [(offset in block, value)])`.
-type BlockTerms = Vec<(i32, Vec<(u8, f32)>)>;
-
 /// One document: `(row id, [(term, value)])`, terms sorted ascending.
 pub type SparseDoc = (u64, Vec<(i32, f32)>);
 
 /// Upper bound for buffers owned while building a temporary BMP with
-/// [`encode_bmp`] and opening it with [`BmpReader::from_bytes`]. Each term has
-/// an inverted-list header even if it has no postings. Every nonzero can add
-/// a forward term group and a block maximum, plus copies in the byte image.
+/// [`encode_bmp`] and opening it with [`BmpReader::from_bytes`].
 pub fn temporary_index_bytes(block_size: usize, docs: &[SparseDoc], term_count: usize) -> usize {
     let blocks = docs.len().div_ceil(block_size.max(1));
     let nonzeros = docs.iter().map(|(_, entries)| entries.len()).sum::<usize>();
     term_count
-        .saturating_mul(128)
-        .saturating_add(nonzeros.saturating_mul(512))
-        .saturating_add(blocks.saturating_mul(256))
-        .saturating_add(docs.len().saturating_mul(16))
-        .saturating_add(256)
+        .saturating_mul(32)
+        .saturating_add(nonzeros.saturating_mul(64))
+        .saturating_add(blocks.saturating_mul(128))
+        .saturating_add(docs.len().saturating_mul(8))
+        .saturating_add(1024)
 }
 
-/// Writes the BMP index for `docs` (already in row order) and returns the bytes.
+/// Magic + version of the quantized/compressed BMP image.
+pub const BMP_MAGIC: &[u8; 8] = b"RBMPQ\x00\x00\x01";
+
+/// Number of fixed header bytes before the section table (8 magic + 5 u32 +
+/// 4 flag bytes) and the section table itself (10 u64 offsets).
+const BMP_HEADER_BYTES: usize = 32 + 10 * 8;
+
+fn push_u32(out: &mut Vec<u8>, v: u32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_aligned(out: &mut Vec<u8>) {
+    while !out.len().is_multiple_of(8) {
+        out.push(0);
+    }
+}
+
+/// Writes the quantized, compressed BMP image for `docs` (already in row
+/// order). Scores are quantized per block to u8 or u16, term/block ids are
+/// narrowed to u16 when they fit, and inverted block maxima are stored as
+/// normalized u16 fractions of per-block absolute maxima.
 pub fn encode_bmp(
     block_size: usize,
-    width: IdxWidth,
+    _width: IdxWidth,
     docs: &[SparseDoc],
     term_num: usize,
 ) -> Vec<u8> {
-    let block_size = block_size.max(1);
+    let block_size = block_size.clamp(1, 256);
     let block_num = docs.len().div_ceil(block_size);
-    // Per term: block maxima and k-th score.
-    let mut term_blocks: Vec<Vec<(i32, f32)>> = vec![Vec::new(); term_num];
-    // Per block: term -> [(offset in block, value)].
-    let mut blocks: Vec<BlockTerms> = Vec::with_capacity(block_num);
-    for b in 0..block_num {
-        let start = b * block_size;
+    let mut block_term_starts: Vec<u32> = vec![0];
+    let mut term_ids: Vec<u32> = Vec::new();
+    let mut term_post_starts: Vec<u32> = vec![0];
+    let mut offsets: Vec<u8> = Vec::new();
+    let mut q_values: Vec<u16> = Vec::new();
+    let mut block_quants: Vec<[f32; 4]> = Vec::with_capacity(block_num);
+    let mut term_blocks: Vec<Vec<(u32, u16)>> = vec![Vec::new(); term_num];
+    let mut any_u16 = false;
+    let mut has_negative = false;
+
+    for block in 0..block_num {
+        let start = block * block_size;
         let end = (start + block_size).min(docs.len());
-        // The reference's `TailFwd::ToBlockFwd` (`bmp_fwd.cppm:298`): the
-        // block's `(term, offset, value)` triples in document order, then a
-        // `std::stable_sort` on the term id, so the rows of one term stay in
-        // document order. Sorting on `(term, offset)` gives exactly that.
-        let mut triples: Vec<(i32, u8, f32)> = Vec::new();
-        for (i, (_, entries)) in docs[start..end].iter().enumerate() {
-            for (term, value) in entries {
-                let t = *term;
-                if t < 0 || t as usize >= term_num {
+        let mut triples: Vec<(u32, u16, f32)> = Vec::new();
+        for (offset, (_, entries)) in docs[start..end].iter().enumerate() {
+            for &(term, value) in entries {
+                if term < 0 || term as usize >= term_num {
                     continue;
                 }
-                triples.push((t, i as u8, *value));
+                if value < 0.0 {
+                    has_negative = true;
+                }
+                triples.push((term as u32, offset as u16, value));
             }
         }
-        triples.sort_unstable_by_key(|(t, offset, _)| (*t, *offset));
-        // Group consecutive equal term ids.
-        let mut terms: Vec<(i32, Vec<(u8, f32)>)> = Vec::new();
-        for (t, offset, value) in triples {
-            match terms.last_mut() {
-                Some((last, rows)) if *last == t => rows.push((offset, value)),
-                _ => terms.push((t, vec![(offset, value)])),
+        triples.sort_unstable_by_key(|(term, offset, _)| (*term, *offset));
+        let (base, step, bits, scale) = plan_quant(&triples);
+        any_u16 |= bits > 8;
+        let mut abs_max = 0.0f32;
+        let mut i = 0usize;
+        while i < triples.len() {
+            let term = triples[i].0;
+            term_ids.push(term);
+            let mut term_max_abs = 0.0f32;
+            while i < triples.len() && triples[i].0 == term {
+                let q = encode_quant(triples[i].2, base, step, scale);
+                offsets.push(triples[i].1 as u8);
+                q_values.push(q);
+                let decoded = decode_quant(q, base, step, scale);
+                abs_max = abs_max.max(decoded.abs());
+                term_max_abs = term_max_abs.max(decoded.abs());
+                i += 1;
             }
+            term_post_starts.push(q_values.len() as u32);
+            let qmax = if abs_max <= 0.0 {
+                0
+            } else {
+                ((term_max_abs / abs_max) * 65535.0)
+                    .ceil()
+                    .clamp(0.0, 65535.0) as u16
+            };
+            term_blocks[term as usize].push((block as u32, qmax));
         }
-        for (t, list) in &terms {
-            // Store max(|value|): an upper bound for signed sparse scores and
-            // negative query weights as well. For the usual non-negative data
-            // this is byte-identical to the reference's `max`.
-            let max = list.iter().map(|(_, v)| v.abs()).fold(0.0f32, f32::max);
-            let entry = &mut term_blocks[*t as usize];
-            // `AddBlock` pushes one entry per block, in block order.
-            if entry.last().map(|(id, _)| *id) != Some(b as i32) {
-                entry.push((b as i32, max));
-            }
-        }
-        blocks.push(terms);
+        block_term_starts.push(term_ids.len() as u32);
+        block_quants.push([base, step, scale, abs_max]);
     }
 
-    let mut w = AlignedWriter::new();
-    // ---- ivt ----
-    w.u64(term_num as u64);
-    let kths: Vec<i32> = vec![-1; term_num];
-    let kth_scores: Vec<f32> = vec![0.0; term_num];
-    w.i32s(&kths);
-    w.f32s(&kth_scores);
-    let mut prefix: Vec<u64> = Vec::with_capacity(term_num + 1);
-    prefix.push(0);
-    let mut block_ids: Vec<i32> = Vec::new();
-    let mut max_scores: Vec<f32> = Vec::new();
-    for entry in &term_blocks {
-        for (id, score) in entry {
-            block_ids.push(*id);
-            max_scores.push(*score);
-        }
-        prefix.push(block_ids.len() as u64);
-    }
-    w.u64s(&prefix);
-    w.i32s(&block_ids);
-    w.f32s(&max_scores);
-
-    // ---- fwd ----
-    // The offsets array sits after block_size/block_num; each block's bytes are
-    // aligned to their absolute position, so the sizes are computed against the
-    // final layout.
-    let block_bytes = |terms: &BlockTerms, base: usize| -> Vec<u8> {
-        let mut bw = AlignedWriter::new_at(base);
-        let mut prefix: Vec<u64> = Vec::with_capacity(terms.len() + 1);
-        prefix.push(0);
-        let mut ids: Vec<i32> = Vec::with_capacity(terms.len());
-        let mut offs: Vec<u8> = Vec::new();
-        let mut vals: Vec<f32> = Vec::new();
-        for (t, list) in terms {
-            ids.push(*t);
-            for (o, v) in list {
-                offs.push(*o);
-                vals.push(*v);
-            }
-            prefix.push(offs.len() as u64);
-        }
-        bw.u64(terms.len() as u64);
-        bw.u64s(&prefix);
-        bw.terms(width, &ids);
-        bw.bytes(&offs);
-        bw.f32s(&vals);
-        bw.buf
+    let score_bits: u8 = if any_u16 { 16 } else { 8 };
+    let term_bits: u8 = if term_num <= usize::from(u16::MAX) + 1 {
+        16
+    } else {
+        32
+    };
+    let block_bits: u8 = if block_num <= usize::from(u16::MAX) + 1 {
+        16
+    } else {
+        32
     };
 
-    // `fwd_start` is 8-aligned (every preceding write padded), so
-    // block_size, block_num and the offsets array are contiguous.
-    let fwd_start = {
-        let mut at = w.buf.len();
-        while !at.is_multiple_of(8) {
-            at += 1;
+    let mut ivt_term_starts: Vec<u32> = Vec::with_capacity(term_num + 1);
+    ivt_term_starts.push(0);
+    let mut ivt_block_ids: Vec<u32> = Vec::new();
+    let mut ivt_max_q: Vec<u16> = Vec::new();
+    for entries in &term_blocks {
+        for &(block, qmax) in entries {
+            ivt_block_ids.push(block);
+            ivt_max_q.push(qmax);
         }
-        at
-    };
-    let data_start = fwd_start + 16 + 8 * (block_num + 1);
-    let mut offsets: Vec<u64> = Vec::with_capacity(block_num + 1);
-    let mut rendered: Vec<Vec<u8>> = Vec::with_capacity(block_num);
-    for terms in &blocks {
-        let at = data_start + offsets.last().copied().unwrap_or(0) as usize;
-        let bytes = block_bytes(terms, at);
-        offsets.push(offsets.last().copied().unwrap_or(0) + bytes.len() as u64);
-        rendered.push(bytes);
+        ivt_term_starts.push(ivt_block_ids.len() as u32);
     }
-    // The first offset is 0 (pushed implicitly).
-    let mut all_offsets: Vec<u64> = Vec::with_capacity(block_num + 1);
-    all_offsets.push(0);
-    all_offsets.extend_from_slice(&offsets);
-    w.u64(block_size as u64);
-    w.u64(block_num as u64);
-    w.u64s(&all_offsets);
-    for bytes in &rendered {
-        w.buf.extend_from_slice(bytes);
+
+    let mut sections: Vec<Vec<u8>> = Vec::with_capacity(10);
+    // 0: block term starts
+    let mut sec = Vec::with_capacity(block_term_starts.len() * 4);
+    for v in &block_term_starts {
+        push_u32(&mut sec, *v);
     }
-    // ---- doc ids ----
-    w.u64(docs.len() as u64);
-    let ids: Vec<u32> = docs.iter().map(|(row, _)| *row as u32).collect();
-    w.pad(4);
-    for id in &ids {
-        w.buf.extend_from_slice(&id.to_le_bytes());
+    sections.push(sec);
+    // 1: term ids
+    let mut sec = Vec::new();
+    for id in &term_ids {
+        if term_bits == 16 {
+            sec.extend_from_slice(&(*id as u16).to_le_bytes());
+        } else {
+            push_u32(&mut sec, *id);
+        }
     }
-    w.buf
+    sections.push(sec);
+    // 2: term post starts
+    let mut sec = Vec::with_capacity(term_post_starts.len() * 4);
+    for v in &term_post_starts {
+        push_u32(&mut sec, *v);
+    }
+    sections.push(sec);
+    // 3: block quantization table (base, step, scale, abs_max)
+    let mut sec = Vec::with_capacity(block_quants.len() * 16);
+    for q in &block_quants {
+        for v in q {
+            sec.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    sections.push(sec);
+    // 4: posting offsets in block
+    sections.push(offsets.clone());
+    // 5: posting scores
+    let mut sec = Vec::with_capacity(q_values.len() * usize::from(score_bits / 8));
+    for &q in &q_values {
+        if score_bits == 8 {
+            sec.push(q as u8);
+        } else {
+            sec.extend_from_slice(&q.to_le_bytes());
+        }
+    }
+    sections.push(sec);
+    // 6: ivt term starts
+    let mut sec = Vec::with_capacity(ivt_term_starts.len() * 4);
+    for v in &ivt_term_starts {
+        push_u32(&mut sec, *v);
+    }
+    sections.push(sec);
+    // 7: ivt block ids
+    let mut sec = Vec::new();
+    for &id in &ivt_block_ids {
+        if block_bits == 16 {
+            sec.extend_from_slice(&(id as u16).to_le_bytes());
+        } else {
+            push_u32(&mut sec, id);
+        }
+    }
+    sections.push(sec);
+    // 8: ivt normalized block maxima
+    let mut sec = Vec::with_capacity(ivt_max_q.len() * 2);
+    for &q in &ivt_max_q {
+        sec.extend_from_slice(&q.to_le_bytes());
+    }
+    sections.push(sec);
+    // 9: doc ids
+    let mut sec = Vec::with_capacity(docs.len() * 4);
+    for (row, _) in docs {
+        push_u32(&mut sec, *row as u32);
+    }
+    sections.push(sec);
+
+    let mut out = vec![0u8; BMP_HEADER_BYTES];
+    let mut section_offsets: [u64; 10] = [0; 10];
+    for (i, sec) in sections.iter().enumerate() {
+        push_aligned(&mut out);
+        section_offsets[i] = out.len() as u64;
+        out.extend_from_slice(sec);
+    }
+    out[0..8].copy_from_slice(BMP_MAGIC);
+    out[8..12].copy_from_slice(&(block_size as u32).to_le_bytes());
+    out[12..16].copy_from_slice(&(term_num as u32).to_le_bytes());
+    out[16..20].copy_from_slice(&(block_num as u32).to_le_bytes());
+    out[20..24].copy_from_slice(&(docs.len() as u32).to_le_bytes());
+    out[24..28].copy_from_slice(&(q_values.len() as u32).to_le_bytes());
+    out[28] = score_bits;
+    out[29] = term_bits;
+    out[30] = block_bits;
+    out[31] = u8::from(has_negative);
+    for (i, off) in section_offsets.iter().enumerate() {
+        out[32 + i * 8..40 + i * 8].copy_from_slice(&off.to_le_bytes());
+    }
+    out
 }
 
 /// Writes the encoded index to `path`.
@@ -423,36 +380,40 @@ impl TermThresholds {
 pub struct MappedMeta {
     term_thresholds: TermThresholds,
     has_negative: bool,
-    /// Populated only when a negative value was seen.
-    block_abs_max: Vec<f32>,
 }
 
-/// Memory-mapped BMP image: section offsets + lazy metadata, no heap copy of
-/// the posting tables.
+/// Memory-mapped BMP image in the quantized compressed format: section
+/// offsets + lazy metadata, no heap copy of the posting tables.
 pub struct MappedReader {
     map: MappedFile,
-    width: IdxWidth,
+    block_size: usize,
     term_num: usize,
-    ivt_prefix_at: usize,
-    ivt_block_ids_at: usize,
-    ivt_max_at: usize,
-    ivt_len: usize,
     block_num: usize,
-    offsets_at: usize,
-    data_start: usize,
-    doc_ids_at: usize,
     doc_num: usize,
+    post_count: usize,
+    score_bits: u8,
+    term_bits: u8,
+    block_bits: u8,
+    has_negative: bool,
+    term_block_starts_at: usize,
+    term_ids_at: usize,
+    term_post_starts_at: usize,
+    quant_at: usize,
+    offsets_at: usize,
+    values_at: usize,
+    ivt_term_starts_at: usize,
+    ivt_block_ids_at: usize,
+    ivt_max_q_at: usize,
+    doc_ids_at: usize,
     meta: OnceLock<MappedMeta>,
 }
 
-struct BlockLayout {
-    terms: usize,
-    prefix_at: usize,
-    ids_at: usize,
-    offs_at: usize,
-    vals_at: usize,
-    total: usize,
-    term_size: usize,
+#[derive(Clone, Copy)]
+struct BlockQuantView {
+    base: f32,
+    step: f32,
+    scale: f32,
+    abs_max: f32,
 }
 
 #[inline]
@@ -460,6 +421,20 @@ fn read_u64_le(bytes: &[u8], at: usize) -> Option<u64> {
     bytes
         .get(at..at.checked_add(8)?)
         .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
+}
+
+#[inline]
+fn read_u16_le(bytes: &[u8], at: usize) -> Option<u16> {
+    bytes
+        .get(at..at.checked_add(2)?)
+        .map(|b| u16::from_le_bytes(b.try_into().unwrap()))
+}
+
+#[inline]
+fn read_u32_le(bytes: &[u8], at: usize) -> Option<u32> {
+    bytes
+        .get(at..at.checked_add(4)?)
+        .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
 }
 
 #[inline]
@@ -476,18 +451,6 @@ fn read_f32_le(bytes: &[u8], at: usize) -> Option<f32> {
         .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
 }
 
-#[inline]
-fn read_term_le(bytes: &[u8], at: usize, term_size: usize) -> Option<i32> {
-    match term_size {
-        1 => bytes.get(at).map(|v| *v as i8 as i32),
-        2 => bytes
-            .get(at..at + 2)
-            .map(|b| i16::from_le_bytes(b.try_into().unwrap()) as i32),
-        4 => read_i32_le(bytes, at),
-        _ => None,
-    }
-}
-
 impl MappedReader {
     #[inline]
     fn bytes(&self) -> &[u8] {
@@ -500,112 +463,143 @@ impl MappedReader {
             return None;
         }
         let at = self.doc_ids_at.checked_add(index.checked_mul(4)?)?;
-        self.bytes()
-            .get(at..at.checked_add(4)?)
-            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+        read_u32_le(self.bytes(), at)
     }
 
-    fn block_layout(&self, block: usize) -> Option<BlockLayout> {
-        let bytes = self.bytes();
-        let rel = read_u64_le(bytes, self.offsets_at.checked_add(block.checked_mul(8)?)?)? as usize;
-        let start = self.data_start.checked_add(rel)?;
-        let mut cur = Cursor {
-            buf: bytes,
-            at: start,
-        };
-        let terms = usize::try_from(cur.u64_aligned().ok()?).ok()?;
-        cur.align(8);
-        let prefix_at = cur.at;
-        let prefix_bytes = terms.checked_add(1)?.checked_mul(8)?;
-        cur.take(prefix_bytes).ok()?;
-        let total = usize::try_from(read_u64_le(
-            bytes,
-            prefix_at.checked_add(terms.checked_mul(8)?)?,
-        )?)
-        .ok()?;
-        let term_size = self.width.size();
-        cur.align(term_size);
-        let ids_at = cur.at;
-        cur.take(terms.checked_mul(term_size)?).ok()?;
-        let offs_at = cur.at;
-        cur.take(total).ok()?;
-        cur.align(4);
-        let vals_at = cur.at;
-        let end = vals_at.checked_add(total.checked_mul(4)?)?;
-        if end > bytes.len()
-            || prefix_at.checked_add(prefix_bytes)? > bytes.len()
-            || ids_at.checked_add(terms.checked_mul(term_size)?)? > bytes.len()
-        {
+    fn term_id_at(&self, index: usize) -> Option<u32> {
+        let width = usize::from(self.term_bits / 8);
+        let at = self.term_ids_at.checked_add(index.checked_mul(width)?)?;
+        if self.term_bits == 16 {
+            read_u16_le(self.bytes(), at).map(u32::from)
+        } else {
+            read_u32_le(self.bytes(), at)
+        }
+    }
+
+    fn term_range(&self, block: usize) -> Option<(usize, usize)> {
+        if block >= self.block_num {
+            return Some((0, 0));
+        }
+        let at = self
+            .term_block_starts_at
+            .checked_add(block.checked_mul(4)?)?;
+        let lo = read_u32_le(self.bytes(), at)? as usize;
+        let hi = read_u32_le(self.bytes(), at + 4)? as usize;
+        if lo > hi {
             return None;
         }
-        Some(BlockLayout {
-            terms,
-            prefix_at,
-            ids_at,
-            offs_at,
-            vals_at,
-            total,
-            term_size,
-        })
+        Some((lo, hi))
+    }
+
+    fn post_range(&self, term_index: usize) -> Option<(usize, usize)> {
+        let at = self
+            .term_post_starts_at
+            .checked_add(term_index.checked_mul(4)?)?;
+        let lo = read_u32_le(self.bytes(), at)? as usize;
+        let hi = read_u32_le(self.bytes(), at + 4)? as usize;
+        if lo > hi || hi > self.post_count {
+            return None;
+        }
+        Some((lo, hi))
+    }
+
+    fn quant_at(&self, block: usize) -> BlockQuantView {
+        let at = self.quant_at + block * 16;
+        let b = self.bytes();
+        BlockQuantView {
+            base: read_f32_le(b, at).unwrap_or(0.0),
+            step: read_f32_le(b, at + 4).unwrap_or(1.0),
+            scale: read_f32_le(b, at + 8).unwrap_or(0.0),
+            abs_max: read_f32_le(b, at + 12).unwrap_or(0.0),
+        }
+    }
+
+    fn raw_q_at(&self, p: usize) -> Option<u16> {
+        if self.score_bits == 8 {
+            Some(u16::from(
+                *self.bytes().get(self.values_at.checked_add(p)?)?,
+            ))
+        } else {
+            read_u16_le(self.bytes(), self.values_at.checked_add(p.checked_mul(2)?)?)
+        }
+    }
+
+    fn value_at(&self, block: usize, p: usize) -> Option<f32> {
+        let quant = self.quant_at(block);
+        let raw = self.raw_q_at(p)?;
+        Some(decode_quant(raw, quant.base, quant.step, quant.scale))
+    }
+
+    fn ivt_range(&self, term: usize) -> Option<(usize, usize)> {
+        if term >= self.term_num {
+            return Some((0, 0));
+        }
+        let at = self.ivt_term_starts_at.checked_add(term.checked_mul(4)?)?;
+        let lo = read_u32_le(self.bytes(), at)? as usize;
+        let hi = read_u32_le(self.bytes(), at + 4)? as usize;
+        if lo > hi {
+            return None;
+        }
+        Some((lo, hi))
+    }
+
+    fn ivt_block_id(&self, index: usize) -> Option<u32> {
+        let width = usize::from(self.block_bits / 8);
+        let at = self
+            .ivt_block_ids_at
+            .checked_add(index.checked_mul(width)?)?;
+        if self.block_bits == 16 {
+            read_u16_le(self.bytes(), at).map(u32::from)
+        } else {
+            read_u32_le(self.bytes(), at)
+        }
+    }
+
+    fn ivt_max_q(&self, index: usize) -> Option<u16> {
+        read_u16_le(
+            self.bytes(),
+            self.ivt_max_q_at.checked_add(index.checked_mul(2)?)?,
+        )
+    }
+
+    fn decode_upper_bound(&self, block: usize, max_q: u16) -> f32 {
+        if max_q == 0 {
+            return 0.0;
+        }
+        self.quant_at(block).abs_max * (f32::from(max_q) / 65535.0) * (1.0 + 1e-6)
+    }
+
+    fn decode_value(&self, block: usize, p: usize) -> Option<f32> {
+        self.value_at(block, p)
     }
 
     fn compute_meta(&self) -> MappedMeta {
-        let bytes = self.bytes();
         let mut builder = ThresholdBuilder::new(THRESHOLD_HEAP_BUDGET_SLOTS);
-        let mut has_negative = false;
-        let mut block_abs_max = Vec::with_capacity(self.block_num);
         let mut tmp_values: Vec<f32> = Vec::new();
         for block in 0..self.block_num {
-            let Some(layout) = self.block_layout(block) else {
-                block_abs_max.push(0.0);
+            let Some((lo, hi)) = self.term_range(block) else {
                 continue;
             };
-            let mut bmax = 0.0f32;
-            for t in 0..layout.terms {
-                let term = read_term_le(
-                    bytes,
-                    layout.ids_at + t * layout.term_size,
-                    layout.term_size,
-                )
-                .unwrap_or(-1);
-                let Some(lo) = read_u64_le(bytes, layout.prefix_at + t * 8) else {
+            for ti in lo..hi {
+                let Some(term) = self.term_id_at(ti) else {
+                    break;
+                };
+                let Some((ps, pe)) = self.post_range(ti) else {
                     continue;
                 };
-                let Some(hi) = read_u64_le(bytes, layout.prefix_at + (t + 1) * 8) else {
-                    continue;
-                };
-                let lo = lo as usize;
-                let hi = (hi as usize).min(layout.total);
-                if lo >= hi {
-                    continue;
-                }
                 tmp_values.clear();
-                tmp_values.reserve(hi - lo);
-                for j in lo..hi {
-                    let Some(v) = read_f32_le(bytes, layout.vals_at + j * 4) else {
-                        continue;
-                    };
-                    if v < 0.0 {
-                        has_negative = true;
+                tmp_values.reserve(pe.saturating_sub(ps));
+                for p in ps..pe {
+                    if let Some(v) = self.decode_value(block, p) {
+                        tmp_values.push(v);
                     }
-                    bmax = bmax.max(v.abs());
-                    tmp_values.push(v);
                 }
-                if term >= 0 {
-                    builder.observe_slice(term as u32, &tmp_values);
-                }
+                builder.observe_slice(term, &tmp_values);
             }
-            block_abs_max.push(bmax);
         }
-        let term_thresholds = TermThresholds::from_map(builder.finish(), self.term_num);
         MappedMeta {
-            term_thresholds,
-            has_negative,
-            block_abs_max: if has_negative {
-                block_abs_max
-            } else {
-                Vec::new()
-            },
+            term_thresholds: TermThresholds::from_map(builder.finish(), self.term_num),
+            has_negative: self.has_negative,
         }
     }
 
@@ -630,14 +624,110 @@ impl MappedReader {
         let meta = self
             .meta
             .get()
-            .map(|m| {
-                std::mem::size_of::<MappedMeta>()
-                    + m.term_thresholds.heap_bytes()
-                    + m.block_abs_max.capacity() * 4
-            })
+            .map(|m| std::mem::size_of::<MappedMeta>() + m.term_thresholds.heap_bytes())
             .unwrap_or(0);
         std::mem::size_of::<Self>() + meta
     }
+}
+
+struct BmpHeader {
+    block_size: usize,
+    term_num: usize,
+    block_num: usize,
+    doc_num: usize,
+    post_count: usize,
+    term_count: usize,
+    ivt_len: usize,
+    score_bits: u8,
+    term_bits: u8,
+    block_bits: u8,
+    has_negative: bool,
+    sections: [usize; 10],
+}
+
+fn check_section(len: usize, start: usize, extra: usize) -> Result<(), FormatError> {
+    let end = start
+        .checked_add(extra)
+        .ok_or_else(|| FormatError::Invalid("BMP section overflow".into()))?;
+    if end > len {
+        return Err(FormatError::Truncated {
+            need: end,
+            got: len,
+        });
+    }
+    Ok(())
+}
+
+fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError> {
+    let len = bytes.len();
+    let head_end = base
+        .checked_add(BMP_HEADER_BYTES)
+        .ok_or_else(|| FormatError::Invalid("BMP header offset overflow".into()))?;
+    if head_end > len {
+        return Err(FormatError::Truncated {
+            need: head_end,
+            got: len,
+        });
+    }
+    if &bytes[base..base + 8] != BMP_MAGIC {
+        return Err(FormatError::Invalid("bad BMP image magic".into()));
+    }
+    let rd = |at: usize| -> Result<u32, FormatError> {
+        read_u32_le(bytes, base + at)
+            .ok_or_else(|| FormatError::Invalid("truncated BMP header".into()))
+    };
+    let block_size = rd(8)? as usize;
+    let term_num = rd(12)? as usize;
+    let block_num = rd(16)? as usize;
+    let doc_num = rd(20)? as usize;
+    let post_count = rd(24)? as usize;
+    let score_bits = bytes[base + 28];
+    let term_bits = bytes[base + 29];
+    let block_bits = bytes[base + 30];
+    let has_negative = bytes[base + 31] & 1 != 0;
+    if !matches!(score_bits, 8 | 16)
+        || !matches!(term_bits, 16 | 32)
+        || !matches!(block_bits, 16 | 32)
+    {
+        return Err(FormatError::Invalid("unsupported BMP width flags".into()));
+    }
+    let mut sections = [0usize; 10];
+    for (i, slot) in sections.iter_mut().enumerate() {
+        let rel = read_u64_le(bytes, base + 32 + i * 8)
+            .ok_or_else(|| FormatError::Invalid("truncated BMP section table".into()))?
+            as usize;
+        *slot = base
+            .checked_add(rel)
+            .ok_or_else(|| FormatError::Invalid("BMP section offset overflow".into()))?;
+        if *slot > len {
+            return Err(FormatError::Truncated {
+                need: *slot,
+                got: len,
+            });
+        }
+    }
+    check_section(len, sections[0], (block_num + 1) * 4)?;
+    let term_count = read_u32_le(bytes, sections[0] + block_num * 4)
+        .ok_or_else(|| FormatError::Invalid("truncated BMP term starts".into()))?
+        as usize;
+    check_section(len, sections[6], (term_num + 1) * 4)?;
+    let ivt_len = read_u32_le(bytes, sections[6] + term_num * 4)
+        .ok_or_else(|| FormatError::Invalid("truncated BMP ivt prefix".into()))?
+        as usize;
+    Ok(BmpHeader {
+        block_size,
+        term_num,
+        block_num,
+        doc_num,
+        post_count,
+        term_count,
+        ivt_len,
+        score_bits,
+        term_bits,
+        block_bits,
+        has_negative,
+        sections,
+    })
 }
 
 impl BmpReader {
@@ -656,90 +746,32 @@ impl BmpReader {
     pub fn open_mapped_at(
         map: MappedFile,
         offset: usize,
-        width: IdxWidth,
+        _width: IdxWidth,
     ) -> Result<Self, FormatError> {
-        let bytes: &[u8] = &map;
-        let len = bytes.len();
-        let mut cur = Cursor {
-            buf: bytes,
-            at: offset,
-        };
-        let term_num = usize::try_from(cur.u64_aligned()?)
-            .map_err(|_| FormatError::Invalid("term_num too large".into()))?;
-        let term_bytes = term_num
-            .checked_mul(4)
-            .ok_or_else(|| FormatError::Invalid("term_num overflow".into()))?;
-        cur.skip_aligned(4, term_bytes)?;
-        cur.skip_aligned(4, term_bytes)?;
-        cur.align(8);
-        let ivt_prefix_at = cur.at;
-        let prefix_bytes = term_num
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(8))
-            .ok_or_else(|| FormatError::Invalid("IVT prefix overflow".into()))?;
-        cur.take(prefix_bytes)?;
-        let ivt_len = usize::try_from(read_u64_le(bytes, ivt_prefix_at + term_num * 8).ok_or(
-            FormatError::Truncated {
-                need: len + 1,
-                got: len,
-            },
-        )?)
-        .map_err(|_| FormatError::Invalid("IVT length too large".into()))?;
-        let ivt_bytes = ivt_len
-            .checked_mul(4)
-            .ok_or_else(|| FormatError::Invalid("IVT length overflow".into()))?;
-        cur.align(4);
-        let ivt_block_ids_at = cur.at;
-        cur.take(ivt_bytes)?;
-        cur.align(4);
-        let ivt_max_at = cur.at;
-        cur.take(ivt_bytes)?;
-        let block_size = usize::try_from(cur.u64_aligned()?)
-            .map_err(|_| FormatError::Invalid("block_size too large".into()))?;
-        let block_num = usize::try_from(cur.u64_aligned()?)
-            .map_err(|_| FormatError::Invalid("block_num too large".into()))?;
-        cur.align(8);
-        let offsets_at = cur.at;
-        let offsets_bytes = block_num
-            .checked_add(1)
-            .and_then(|n| n.checked_mul(8))
-            .ok_or_else(|| FormatError::Invalid("block offsets overflow".into()))?;
-        cur.take(offsets_bytes)?;
-        let data_start = cur.at;
-        let mut last = 0usize;
-        for b in 0..=block_num {
-            let rel = read_u64_le(bytes, offsets_at + b * 8).ok_or(FormatError::Truncated {
-                need: len + 1,
-                got: len,
-            })?;
-            let rel = usize::try_from(rel)
-                .map_err(|_| FormatError::Invalid("block offset too large".into()))?;
-            let abs = data_start
-                .checked_add(rel)
-                .ok_or_else(|| FormatError::Invalid("block offset overflow".into()))?;
-            if abs > len {
-                return Err(FormatError::Truncated {
-                    need: abs,
-                    got: len,
-                });
-            }
-            last = rel;
-        }
-        let doc_at = data_start
-            .checked_add(last)
-            .ok_or_else(|| FormatError::Invalid("doc region offset overflow".into()))?;
-        let mut end = Cursor {
-            buf: bytes,
-            at: doc_at,
-        };
-        let doc_num = usize::try_from(end.u64_aligned()?)
-            .map_err(|_| FormatError::Invalid("doc_num too large".into()))?;
-        end.align(4);
-        let doc_ids_at = end.at;
-        let doc_bytes = doc_num
-            .checked_mul(4)
-            .ok_or_else(|| FormatError::Invalid("doc_num overflow".into()))?;
-        end.take(doc_bytes)?;
+        let header = parse_bmp_header(&map, offset)?;
+        let (block_size, term_num, block_num, doc_num, post_count, term_count, ivt_len) = (
+            header.block_size,
+            header.term_num,
+            header.block_num,
+            header.doc_num,
+            header.post_count,
+            header.term_count,
+            header.ivt_len,
+        );
+        let term_bytes = usize::from(header.term_bits / 8);
+        let block_bytes = usize::from(header.block_bits / 8);
+        let score_bytes = usize::from(header.score_bits / 8);
+        let sec = header.sections;
+        check_section(map.len(), sec[0], (block_num + 1) * 4)?;
+        check_section(map.len(), sec[1], term_count * term_bytes)?;
+        check_section(map.len(), sec[2], (term_count + 1) * 4)?;
+        check_section(map.len(), sec[3], block_num * 16)?;
+        check_section(map.len(), sec[4], post_count)?;
+        check_section(map.len(), sec[5], post_count * score_bytes)?;
+        check_section(map.len(), sec[6], (term_num + 1) * 4)?;
+        check_section(map.len(), sec[7], ivt_len * block_bytes)?;
+        check_section(map.len(), sec[8], ivt_len * 2)?;
+        check_section(map.len(), sec[9], doc_num * 4)?;
 
         Ok(Self {
             block_size,
@@ -755,20 +787,28 @@ impl BmpReader {
             post_values: Vec::new(),
             block_abs_max: Vec::new(),
             doc_ids: Vec::new(),
-            has_negative: false,
+            has_negative: header.has_negative,
             mapped: Some(MappedReader {
                 map,
-                width,
+                block_size,
                 term_num,
-                ivt_prefix_at,
-                ivt_block_ids_at,
-                ivt_max_at,
-                ivt_len,
                 block_num,
-                offsets_at,
-                data_start,
-                doc_ids_at,
                 doc_num,
+                post_count,
+                score_bits: header.score_bits,
+                term_bits: header.term_bits,
+                block_bits: header.block_bits,
+                has_negative: header.has_negative,
+                term_block_starts_at: sec[0],
+                term_ids_at: sec[1],
+                term_post_starts_at: sec[2],
+                quant_at: sec[3],
+                offsets_at: sec[4],
+                values_at: sec[5],
+                ivt_term_starts_at: sec[6],
+                ivt_block_ids_at: sec[7],
+                ivt_max_q_at: sec[8],
+                doc_ids_at: sec[9],
                 meta: OnceLock::new(),
             }),
         })
@@ -777,100 +817,158 @@ impl BmpReader {
     /// The same parse, over bytes the caller already holds.
     ///
     /// The parse produces owned flat tables, so the returned reader does not
-    /// borrow `bytes`: a caller may drop them.
-    pub fn from_bytes(bytes: &[u8], width: IdxWidth) -> Result<Self, FormatError> {
+    /// borrow `bytes`: a caller may drop them. The file image itself is the
+    /// quantized/compressed format; this path decodes it into f32 arrays for
+    /// the materialization-budgeted and temporary-index callers.
+    pub fn from_bytes(bytes: &[u8], _width: IdxWidth) -> Result<Self, FormatError> {
+        let header = parse_bmp_header(bytes, 0)?;
         let map = bytes;
-        let mut cur = Cursor { buf: map, at: 0 };
-        let term_num_u64 = cur.u64_aligned()?;
-        let term_num = usize::try_from(term_num_u64)
-            .map_err(|_| FormatError::Invalid(format!("term_num too large: {term_num_u64}")))?;
-        // Reserve space in the file for the reference's kth arrays; our
-        // thresholds are recomputed from the postings on load.
-        cur.skip_aligned(
-            4,
-            term_num
-                .checked_mul(4)
-                .ok_or_else(|| FormatError::Invalid(format!("term_num overflow: {term_num}")))?,
-        )?;
-        cur.skip_aligned(
-            4,
-            term_num
-                .checked_mul(4)
-                .ok_or_else(|| FormatError::Invalid(format!("term_num overflow: {term_num}")))?,
-        )?;
-        let mut term_block_starts = Vec::with_capacity(term_num + 1);
-        for _ in 0..=term_num {
-            let v = cur.u64_aligned()?;
-            let v = u32::try_from(v)
-                .map_err(|_| FormatError::Invalid(format!("IVT prefix too large: {v}")))?;
-            term_block_starts.push(v);
-        }
-        let sum = *term_block_starts.last().unwrap_or(&0) as usize;
-        let ivt_block_ids = cur.i32s_aligned(sum)?;
-        let ivt_max_scores = cur.f32s_aligned(sum)?;
-        let block_size = usize::try_from(cur.u64_aligned()?)
-            .map_err(|_| FormatError::Invalid("block_size too large".into()))?;
-        let block_num = usize::try_from(cur.u64_aligned()?)
-            .map_err(|_| FormatError::Invalid("block_num too large".into()))?;
-        let offsets = cur.u64s_aligned(block_num + 1)?;
-        let data_start = cur.at;
+        let sec = header.sections;
+        let block_num = header.block_num;
+        let doc_num = header.doc_num;
+        let term_num = header.term_num;
+        let term_count = header.term_count;
+        let post_count = header.post_count;
+        let ivt_len = header.ivt_len;
+        let term_bytes = usize::from(header.term_bits / 8);
+        let block_bytes = usize::from(header.block_bits / 8);
+        let score_bytes = usize::from(header.score_bits / 8);
 
         let mut block_term_starts = Vec::with_capacity(block_num + 1);
-        block_term_starts.push(0u32);
-        let mut term_ids: Vec<i32> = Vec::new();
-        let mut term_post_starts: Vec<u32> = Vec::new();
-        let mut post_offsets: Vec<u8> = Vec::new();
-        let mut post_values: Vec<f32> = Vec::new();
-        let mut block_abs_max = Vec::with_capacity(block_num);
-        let mut has_negative = false;
-        let mut thresholds = ThresholdBuilder::new(THRESHOLD_HEAP_BUDGET_SLOTS);
-
-        for &offset in offsets.iter().take(block_num) {
-            let mut bc = Cursor {
-                buf: map,
-                at: data_start + offset as usize,
+        for i in 0..=block_num {
+            block_term_starts.push(
+                read_u32_le(
+                    map,
+                    sec[0]
+                        .checked_add(i * 4)
+                        .ok_or_else(|| FormatError::Invalid("block term start overflow".into()))?,
+                )
+                .ok_or_else(|| FormatError::Invalid("truncated block term starts".into()))?,
+            );
+        }
+        let mut term_ids = Vec::with_capacity(term_count);
+        for i in 0..term_count {
+            let at = sec[1] + i * term_bytes;
+            let term = if header.term_bits == 16 {
+                i32::from(
+                    read_u16_le(map, at)
+                        .ok_or_else(|| FormatError::Invalid("truncated term ids".into()))?,
+                )
+            } else {
+                read_i32_le(map, at)
+                    .ok_or_else(|| FormatError::Invalid("truncated term ids".into()))?
             };
-            let terms = usize::try_from(bc.u64_aligned()?)
-                .map_err(|_| FormatError::Invalid("block term count too large".into()))?;
-            let term_prefix = bc.u64s_aligned(terms + 1)?;
-            let ids = bc.terms_aligned(width, terms)?;
-            let total = *term_prefix.last().unwrap_or(&0) as usize;
-            let offs = bc.bytes(total)?;
-            let vals = bc.f32s_aligned(total)?;
-            let mut block_max_abs = 0.0f32;
-            for t in 0..terms {
-                let term = ids[t];
-                let lo = term_prefix[t] as usize;
-                let hi = term_prefix[t + 1] as usize;
-                term_ids.push(term);
-                term_post_starts.push(post_offsets.len() as u32);
-                for j in lo..hi {
-                    let v = vals[j];
-                    if v < 0.0 {
-                        has_negative = true;
-                    }
-                    block_max_abs = block_max_abs.max(v.abs());
-                    post_offsets.push(offs[j]);
-                    post_values.push(v);
-                }
-                if term >= 0 {
-                    thresholds.observe_slice(term as u32, &vals[lo..hi]);
+            term_ids.push(term);
+        }
+        let mut term_post_starts = Vec::with_capacity(term_count + 1);
+        for i in 0..=term_count {
+            term_post_starts.push(
+                read_u32_le(map, sec[2] + i * 4)
+                    .ok_or_else(|| FormatError::Invalid("truncated term post starts".into()))?,
+            );
+        }
+        let post_offsets = map[sec[4]..sec[4] + post_count].to_vec();
+        let mut quants: Vec<BlockQuantView> = Vec::with_capacity(block_num);
+        let mut block_abs_max = Vec::with_capacity(block_num);
+        for b in 0..block_num {
+            let at = sec[3] + b * 16;
+            let q = BlockQuantView {
+                base: read_f32_le(map, at)
+                    .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
+                step: read_f32_le(map, at + 4)
+                    .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
+                scale: read_f32_le(map, at + 8)
+                    .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
+                abs_max: read_f32_le(map, at + 12)
+                    .ok_or_else(|| FormatError::Invalid("truncated quant".into()))?,
+            };
+            quants.push(q);
+            block_abs_max.push(q.abs_max);
+        }
+        let mut raw_values = Vec::with_capacity(post_count);
+        for p in 0..post_count {
+            let at = sec[5] + p * score_bytes;
+            let q = if header.score_bits == 8 {
+                u16::from(
+                    *map.get(at)
+                        .ok_or_else(|| FormatError::Invalid("truncated values".into()))?,
+                )
+            } else {
+                read_u16_le(map, at)
+                    .ok_or_else(|| FormatError::Invalid("truncated values".into()))?
+            };
+            raw_values.push(q);
+        }
+        let mut post_values = vec![0.0f32; post_count];
+        for b in 0..block_num {
+            let (lo, hi) = (
+                block_term_starts[b] as usize,
+                block_term_starts[b + 1] as usize,
+            );
+            let q = quants[b];
+            for ti in lo..hi {
+                let ps = term_post_starts[ti] as usize;
+                let pe = term_post_starts[ti + 1] as usize;
+                for p in ps..pe {
+                    post_values[p] = decode_quant(raw_values[p], q.base, q.step, q.scale);
                 }
             }
-            block_abs_max.push(block_max_abs);
-            block_term_starts.push(term_ids.len() as u32);
         }
-        term_post_starts.push(post_offsets.len() as u32);
-
-        cur.at = data_start + offsets[block_num] as usize;
-        let doc_num = usize::try_from(cur.u64_aligned()?)
-            .map_err(|_| FormatError::Invalid("doc_num too large".into()))?;
-        let doc_ids = cur.u32s_aligned(doc_num)?;
-
-        let term_thresholds = TermThresholds::from_map(thresholds.finish(), term_num);
-
+        let mut term_block_starts = Vec::with_capacity(term_num + 1);
+        for i in 0..=term_num {
+            term_block_starts.push(
+                read_u32_le(map, sec[6] + i * 4)
+                    .ok_or_else(|| FormatError::Invalid("truncated ivt prefix".into()))?,
+            );
+        }
+        let mut ivt_block_ids = Vec::with_capacity(ivt_len);
+        for i in 0..ivt_len {
+            let at = sec[7] + i * block_bytes;
+            let id = if header.block_bits == 16 {
+                i32::from(
+                    read_u16_le(map, at)
+                        .ok_or_else(|| FormatError::Invalid("truncated ivt block ids".into()))?,
+                )
+            } else {
+                read_i32_le(map, at)
+                    .ok_or_else(|| FormatError::Invalid("truncated ivt block ids".into()))?
+            };
+            ivt_block_ids.push(id);
+        }
+        let mut ivt_max_scores = Vec::with_capacity(ivt_len);
+        for (i, &block) in ivt_block_ids.iter().enumerate() {
+            let q = read_u16_le(map, sec[8] + i * 2)
+                .ok_or_else(|| FormatError::Invalid("truncated ivt maxima".into()))?;
+            let abs_max = if block >= 0 && (block as usize) < block_num {
+                quants[block as usize].abs_max
+            } else {
+                0.0
+            };
+            ivt_max_scores.push(if q == 0 {
+                0.0
+            } else {
+                abs_max * (f32::from(q) / 65535.0) * (1.0 + 1e-6)
+            });
+        }
+        let mut doc_ids = Vec::with_capacity(doc_num);
+        for i in 0..doc_num {
+            doc_ids.push(
+                read_u32_le(map, sec[9] + i * 4)
+                    .ok_or_else(|| FormatError::Invalid("truncated doc ids".into()))?,
+            );
+        }
+        let mut builder = ThresholdBuilder::new(THRESHOLD_HEAP_BUDGET_SLOTS);
+        for ti in 0..term_count {
+            let term = term_ids[ti];
+            if term >= 0 {
+                let ps = term_post_starts[ti] as usize;
+                let pe = term_post_starts[ti + 1] as usize;
+                builder.observe_slice(term as u32, &post_values[ps..pe]);
+            }
+        }
+        let term_thresholds = TermThresholds::from_map(builder.finish(), term_num);
         Ok(Self {
-            block_size,
+            block_size: header.block_size,
             term_block_starts,
             ivt_block_ids,
             ivt_max_scores,
@@ -881,13 +979,9 @@ impl BmpReader {
             term_post_starts,
             post_offsets,
             post_values,
-            block_abs_max: if has_negative {
-                block_abs_max
-            } else {
-                Vec::new()
-            },
+            block_abs_max,
             doc_ids,
-            has_negative,
+            has_negative: header.has_negative,
             mapped: None,
         })
     }
@@ -941,32 +1035,31 @@ impl BmpReader {
         let count = self.doc_count();
         let mut entries: Vec<Vec<(i32, f32)>> = vec![Vec::new(); count];
         if let Some(mapped) = &self.mapped {
-            let bytes = mapped.bytes();
             for block in 0..mapped.block_num {
-                let Some(layout) = mapped.block_layout(block) else {
+                let Some((term_lo, term_hi)) = mapped.term_range(block) else {
                     continue;
                 };
+                let quant = mapped.quant_at(block);
                 let base = block * self.block_size;
-                for t in 0..layout.terms {
-                    let Some(term) = read_term_le(
-                        bytes,
-                        layout.ids_at + t * layout.term_size,
-                        layout.term_size,
-                    ) else {
+                for ti in term_lo..term_hi {
+                    let Some(term) = mapped.term_id_at(ti).map(|t| t as i32) else {
                         break;
                     };
-                    let lo = read_u64_le(bytes, layout.prefix_at + t * 8).unwrap_or(0) as usize;
-                    let hi =
-                        read_u64_le(bytes, layout.prefix_at + (t + 1) * 8).unwrap_or(0) as usize;
-                    let hi = hi.min(layout.total);
-                    for j in lo.min(hi)..hi {
-                        let Some(offset) = bytes.get(layout.offs_at + j).map(|v| *v as usize)
+                    let Some((ps, pe)) = mapped.post_range(ti) else {
+                        continue;
+                    };
+                    for p in ps..pe {
+                        let Some(offset) = mapped
+                            .bytes()
+                            .get(mapped.offsets_at + p)
+                            .map(|v| *v as usize)
                         else {
                             break;
                         };
-                        let Some(value) = read_f32_le(bytes, layout.vals_at + j * 4) else {
+                        let Some(raw) = mapped.raw_q_at(p) else {
                             break;
                         };
+                        let value = decode_quant(raw, quant.base, quant.step, quant.scale);
                         let doc = base + offset;
                         if let Some(slot) = entries.get_mut(doc) {
                             slot.push((term, value));
@@ -1103,15 +1196,7 @@ impl BmpReader {
         F: FnMut(usize) -> bool,
     {
         if let Some(mapped) = &self.mapped {
-            return search_mapped(
-                mapped,
-                self.block_size,
-                query,
-                topk,
-                options,
-                &mut allow,
-                filtered,
-            );
+            return search_mapped(mapped, query, topk, options, &mut allow, filtered);
         }
         if topk == 0 || self.doc_ids.is_empty() {
             return Vec::new();
@@ -1300,14 +1385,11 @@ impl BmpReader {
     }
 }
 
-/// Search a memory-mapped BMP image without materializing its posting tables.
-/// Semantics match the flat reader: `beta` term selection, safe k-th threshold
-/// (non-negative data/query and unfiltered only), `|q| * max_abs` block bounds,
-/// alpha early stop, zero-bound fill.
+/// Search a memory-mapped quantized BMP image without materializing its
+/// posting tables. Semantics match the flat reader.
 #[allow(clippy::too_many_arguments)]
 fn search_mapped<F>(
     mapped: &MappedReader,
-    block_size: usize,
     query: &[(i32, f32)],
     topk: usize,
     options: BmpSearchOptions,
@@ -1317,18 +1399,18 @@ fn search_mapped<F>(
 where
     F: FnMut(usize) -> bool,
 {
-    if topk == 0 || mapped.doc_num == 0 || mapped.block_num == 0 || block_size == 0 {
+    if topk == 0 || mapped.doc_num == 0 || mapped.block_num == 0 || mapped.block_size == 0 {
         return Vec::new();
     }
     let topk = topk.min(mapped.doc_num);
-    let bytes = mapped.bytes();
     let block_num = mapped.block_num;
+    let block_size = mapped.block_size;
     let meta = mapped.metadata();
 
     let mut q: Vec<(i32, f32)> = query.to_vec();
     if options.beta < 1.0 {
         let keep = ((query.len() as f32) * options.beta).ceil() as usize;
-        q.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+        q.sort_by(|a, b| b.1.total_cmp(&a.1));
         q.truncate(keep.max(1));
     }
     q.sort_by_key(|(term, _)| *term);
@@ -1345,44 +1427,32 @@ where
     let mut threshold = 0.0f32;
     let threshold_allowed =
         !meta.has_negative && !filtered && q.iter().all(|(_, q_score)| *q_score >= 0.0);
-    if meta.has_negative {
-        let q_abs: f32 = q.iter().map(|(_, q_score)| q_score.abs()).sum();
-        if q_abs > 0.0 {
-            for (b, bound) in bounds.iter_mut().enumerate() {
-                *bound = q_abs * meta.block_abs_max.get(b).copied().unwrap_or(0.0);
-            }
+    for &(term, q_score) in &q {
+        if term < 0 {
+            continue;
         }
-    } else {
-        for &(term, q_score) in &q {
-            if term < 0 {
-                continue;
-            }
-            let term = term as usize;
-            if term >= mapped.term_num {
-                continue;
-            }
-            let start = read_u64_le(bytes, mapped.ivt_prefix_at + term * 8)
-                .map(|v| v as usize)
-                .unwrap_or(0);
-            let end = read_u64_le(bytes, mapped.ivt_prefix_at + (term + 1) * 8)
-                .map(|v| v as usize)
-                .unwrap_or(0)
-                .min(mapped.ivt_len);
-            if start >= end || start >= mapped.ivt_len {
-                continue;
-            }
-            if threshold_allowed {
-                threshold = threshold.max(q_score * mapped.kth(topk, term));
-            }
-            let abs_q = q_score.abs();
-            for i in start..end {
-                let Some(block) = read_i32_le(bytes, mapped.ivt_block_ids_at + i * 4) else {
-                    break;
-                };
-                let max = read_f32_le(bytes, mapped.ivt_max_at + i * 4).unwrap_or(0.0);
-                if block >= 0 && (block as usize) < block_num {
-                    bounds[block as usize] += abs_q * max;
-                }
+        let term = term as usize;
+        if term >= mapped.term_num {
+            continue;
+        }
+        let Some((start, end)) = mapped.ivt_range(term) else {
+            continue;
+        };
+        if start >= end {
+            continue;
+        }
+        if threshold_allowed {
+            threshold = threshold.max(q_score * mapped.kth(topk, term));
+        }
+        let abs_q = q_score.abs();
+        for i in start..end {
+            let Some(block) = mapped.ivt_block_id(i) else {
+                break;
+            };
+            let block_id = block as usize;
+            if block_id < block_num {
+                let max_q = mapped.ivt_max_q(i).unwrap_or(0);
+                bounds[block_id] += abs_q * mapped.decode_upper_bound(block_id, max_q);
             }
         }
     }
@@ -1399,49 +1469,89 @@ where
         .map(|(i, b)| BlockOrder(*b, i))
         .collect();
     let mut order: BinaryHeap<BlockOrder> = BinaryHeap::from(blocks);
-
     let mut best: BinaryHeap<std::cmp::Reverse<HeapOrd>> = BinaryHeap::new();
     let mut scores = vec![0.0f32; block_size];
+
     while let Some(BlockOrder(ub, block)) = order.pop() {
         scores.fill(0.0);
-        if let Some(layout) = mapped.block_layout(block) {
-            let term_at = |t: usize| {
-                read_term_le(
-                    bytes,
-                    layout.ids_at + t * layout.term_size,
-                    layout.term_size,
-                )
-            };
-            if q.len().saturating_mul(8) < layout.terms {
-                for &(term, q_score) in &q {
-                    let (mut lo, mut hi) = (0usize, layout.terms);
-                    let mut found = None;
-                    while lo < hi {
-                        let mid = (lo + hi) / 2;
-                        let Some(mid_term) = term_at(mid) else {
+        let Some((term_lo, term_hi)) = mapped.term_range(block) else {
+            continue;
+        };
+        let quant = mapped.quant_at(block);
+        let u = term_hi.saturating_sub(term_lo);
+        if u == 0 {
+            continue;
+        }
+        if q.len().saturating_mul(8) < u {
+            for &(term, q_score) in &q {
+                if term < 0 {
+                    continue;
+                }
+                let term = term as u32;
+                let (mut lo, mut hi) = (term_lo, term_hi);
+                let mut found = None;
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    let Some(mid_term) = mapped.term_id_at(mid) else {
+                        break;
+                    };
+                    match mid_term.cmp(&term) {
+                        std::cmp::Ordering::Less => lo = mid + 1,
+                        std::cmp::Ordering::Greater => hi = mid,
+                        std::cmp::Ordering::Equal => {
+                            found = Some(mid);
                             break;
-                        };
-                        match mid_term.cmp(&term) {
-                            std::cmp::Ordering::Less => lo = mid + 1,
-                            std::cmp::Ordering::Greater => hi = mid,
-                            std::cmp::Ordering::Equal => {
-                                found = Some(mid);
-                                break;
-                            }
                         }
                     }
-                    let Some(t) = found else {
+                }
+                let Some(ti) = found else {
+                    continue;
+                };
+                let Some((ps, pe)) = mapped.post_range(ti) else {
+                    continue;
+                };
+                for p in ps..pe {
+                    let Some(off) = mapped
+                        .bytes()
+                        .get(mapped.offsets_at + p)
+                        .map(|v| *v as usize)
+                    else {
+                        break;
+                    };
+                    let Some(value) = mapped.value_at(block, p) else {
+                        break;
+                    };
+                    if let Some(slot) = scores.get_mut(off) {
+                        *slot += q_score * value;
+                    }
+                }
+            }
+        } else {
+            let mut qi = 0usize;
+            for ti in term_lo..term_hi {
+                let Some(term) = mapped.term_id_at(ti).map(|t| t as i32) else {
+                    break;
+                };
+                while qi < q.len() && q[qi].0 < term {
+                    qi += 1;
+                }
+                if qi == q.len() {
+                    break;
+                }
+                if q[qi].0 == term {
+                    let q_score = q[qi].1;
+                    let Some((ps, pe)) = mapped.post_range(ti) else {
                         continue;
                     };
-                    let ps = read_u64_le(bytes, layout.prefix_at + t * 8).unwrap_or(0) as usize;
-                    let pe =
-                        read_u64_le(bytes, layout.prefix_at + (t + 1) * 8).unwrap_or(0) as usize;
-                    let pe = pe.min(layout.total);
-                    for j in ps.min(pe)..pe {
-                        let Some(off) = bytes.get(layout.offs_at + j).map(|v| *v as usize) else {
+                    for p in ps..pe {
+                        let Some(off) = mapped
+                            .bytes()
+                            .get(mapped.offsets_at + p)
+                            .map(|v| *v as usize)
+                        else {
                             break;
                         };
-                        let Some(value) = read_f32_le(bytes, layout.vals_at + j * 4) else {
+                        let Some(value) = mapped.value_at(block, p) else {
                             break;
                         };
                         if let Some(slot) = scores.get_mut(off) {
@@ -1449,48 +1559,17 @@ where
                         }
                     }
                 }
-            } else {
-                let mut qi = 0usize;
-                for t in 0..layout.terms {
-                    let Some(term) = term_at(t) else {
-                        break;
-                    };
-                    while qi < q.len() && q[qi].0 < term {
-                        qi += 1;
-                    }
-                    if qi == q.len() {
-                        break;
-                    }
-                    if q[qi].0 == term {
-                        let q_score = q[qi].1;
-                        let lo = read_u64_le(bytes, layout.prefix_at + t * 8).unwrap_or(0) as usize;
-                        let hi = read_u64_le(bytes, layout.prefix_at + (t + 1) * 8).unwrap_or(0)
-                            as usize;
-                        let hi = hi.min(layout.total);
-                        for j in lo.min(hi)..hi {
-                            let Some(off) = bytes.get(layout.offs_at + j).map(|v| *v as usize)
-                            else {
-                                break;
-                            };
-                            let Some(value) = read_f32_le(bytes, layout.vals_at + j * 4) else {
-                                break;
-                            };
-                            if let Some(slot) = scores.get_mut(off) {
-                                *slot += q_score * value;
-                            }
-                        }
-                    }
-                }
             }
-            let base = block * block_size;
-            for (off, &score) in scores.iter().enumerate() {
-                let doc = base + off;
-                let Some(doc_id) = mapped.doc_id(doc) else {
-                    break;
-                };
-                if allow(doc_id as usize) {
-                    push_topk(&mut best, score, doc_id as usize, topk);
-                }
+        }
+        let _ = quant;
+        let base = block * block_size;
+        for (off, &score) in scores.iter().enumerate() {
+            let doc = base + off;
+            let Some(doc_id) = mapped.doc_id(doc) else {
+                break;
+            };
+            if allow(doc_id as usize) {
+                push_topk(&mut best, score, doc_id as usize, topk);
             }
         }
         if best.len() == topk {
@@ -1549,8 +1628,6 @@ impl PartialOrd for BlockOrder {
 }
 impl Ord for BlockOrder {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Equal bounds keep the lower block id first (the stable sort order
-        // of the original `bounds` scan), so alpha pruning is deterministic.
         self.0.total_cmp(&other.0).then(other.1.cmp(&self.1))
     }
 }
@@ -1587,100 +1664,6 @@ fn push_topk(
     best.push(std::cmp::Reverse(HeapOrd(score, doc)));
     if best.len() > topk {
         best.pop();
-    }
-}
-
-struct Cursor<'a> {
-    buf: &'a [u8],
-    at: usize,
-}
-
-impl<'a> Cursor<'a> {
-    fn align(&mut self, align: usize) {
-        while !self.at.is_multiple_of(align) {
-            self.at += 1;
-        }
-    }
-
-    fn u64_aligned(&mut self) -> Result<u64, FormatError> {
-        self.align(8);
-        self.take(8)
-            .map(|b| u64::from_le_bytes(b.try_into().unwrap()))
-    }
-
-    fn u64s_aligned(&mut self, n: usize) -> Result<Vec<u64>, FormatError> {
-        self.align(8);
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            out.push(u64::from_le_bytes(self.take(8)?.try_into().unwrap()));
-        }
-        Ok(out)
-    }
-
-    fn i32s_aligned(&mut self, n: usize) -> Result<Vec<i32>, FormatError> {
-        self.align(4);
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            out.push(i32::from_le_bytes(self.take(4)?.try_into().unwrap()));
-        }
-        Ok(out)
-    }
-
-    fn f32s_aligned(&mut self, n: usize) -> Result<Vec<f32>, FormatError> {
-        self.align(4);
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            out.push(f32::from_le_bytes(self.take(4)?.try_into().unwrap()));
-        }
-        Ok(out)
-    }
-
-    fn u32s_aligned(&mut self, n: usize) -> Result<Vec<u32>, FormatError> {
-        self.align(4);
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            out.push(u32::from_le_bytes(self.take(4)?.try_into().unwrap()));
-        }
-        Ok(out)
-    }
-
-    fn terms_aligned(&mut self, width: IdxWidth, n: usize) -> Result<Vec<i32>, FormatError> {
-        self.align(width.size());
-        let mut out = Vec::with_capacity(n);
-        for _ in 0..n {
-            let v = match width {
-                IdxWidth::I8 => self.take(1)?[0] as i8 as i32,
-                IdxWidth::I16 => i16::from_le_bytes(self.take(2)?.try_into().unwrap()) as i32,
-                IdxWidth::I32 => i32::from_le_bytes(self.take(4)?.try_into().unwrap()),
-            };
-            out.push(v);
-        }
-        Ok(out)
-    }
-
-    fn skip_aligned(&mut self, align: usize, bytes: usize) -> Result<(), FormatError> {
-        self.align(align);
-        self.take(bytes).map(|_| ())
-    }
-
-    fn bytes(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
-        self.take(n)
-    }
-
-    fn take(&mut self, n: usize) -> Result<&'a [u8], FormatError> {
-        let end = self.at.checked_add(n).ok_or(FormatError::Truncated {
-            need: usize::MAX,
-            got: self.buf.len(),
-        })?;
-        if end > self.buf.len() {
-            return Err(FormatError::Truncated {
-                need: end,
-                got: self.buf.len(),
-            });
-        }
-        let out = &self.buf[self.at..end];
-        self.at = end;
-        Ok(out)
     }
 }
 

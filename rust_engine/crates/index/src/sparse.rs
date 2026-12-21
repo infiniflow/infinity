@@ -177,25 +177,166 @@ impl TailFwd {
     }
 }
 
+/// Compact term-id array: u16 while all ids fit, promoted once to u32 if a
+/// larger term appears.
+#[derive(Clone, Debug)]
+enum TermIds {
+    U16(Vec<u16>),
+    U32(Vec<u32>),
+}
+
+impl TermIds {
+    fn new() -> Self {
+        Self::U16(Vec::new())
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::U16(v) => v.len(),
+            Self::U32(v) => v.len(),
+        }
+    }
+
+    fn push(&mut self, term: u32) {
+        match self {
+            Self::U16(v) if term <= u32::from(u16::MAX) => v.push(term as u16),
+            Self::U16(v) => {
+                let mut wide: Vec<u32> = v.iter().map(|&t| u32::from(t)).collect();
+                wide.push(term);
+                *self = Self::U32(wide);
+            }
+            Self::U32(v) => v.push(term),
+        }
+    }
+
+    fn get(&self, index: usize) -> u32 {
+        match self {
+            Self::U16(v) => u32::from(v[index]),
+            Self::U32(v) => v[index],
+        }
+    }
+
+    fn binary_search_range(
+        &self,
+        range: std::ops::Range<usize>,
+        term: u32,
+    ) -> Result<usize, usize> {
+        let (mut lo, mut hi) = (range.start, range.end);
+        while lo < hi {
+            let mid = (lo + hi) / 2;
+            match self.get(mid).cmp(&term) {
+                std::cmp::Ordering::Less => lo = mid + 1,
+                std::cmp::Ordering::Greater => hi = mid,
+                std::cmp::Ordering::Equal => return Ok(mid),
+            }
+        }
+        Err(lo)
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::U16(v) => v.capacity() * size_of::<u16>(),
+            Self::U32(v) => v.capacity() * size_of::<u32>(),
+        }
+    }
+}
+
+/// Per-block score quantization: decoded posting value = base + step * q.
+#[derive(Clone, Copy, Debug)]
+struct BlockQuant {
+    base: f32,
+    step: f32,
+    /// Non-zero for an exact grid (`value = base + q / scale`); zero for the
+    /// lossy fallback (`value = base + q * step`).
+    scale: f32,
+    /// max(|decoded value|) in the block; scales the per-term block maxima.
+    abs_max: f32,
+}
+
+pub fn plan_quant(values: &[(u32, u16, f32)]) -> (f32, f32, u8, f32) {
+    const SCALES: [f32; 21] = [
+        1.0, 2.0, 4.0, 5.0, 10.0, 20.0, 25.0, 50.0, 100.0, 200.0, 250.0, 500.0, 1000.0, 2000.0,
+        2500.0, 5000.0, 10000.0, 20000.0, 25000.0, 50000.0, 65535.0,
+    ];
+    let mut min = f32::INFINITY;
+    let mut max = f32::NEG_INFINITY;
+    for &(_, _, v) in values {
+        if !v.is_finite() {
+            return (0.0, 1.0, 8, 0.0);
+        }
+        min = min.min(v);
+        max = max.max(v);
+    }
+    if !min.is_finite() || !max.is_finite() {
+        return (0.0, 1.0, 8, 0.0);
+    }
+    // Non-negative blocks anchor at zero so `q / scale` reproduces the
+    // original decimal `f32` value directly; signed blocks anchor at `min`.
+    let base = if min >= 0.0 { 0.0 } else { min };
+    let span = max - base;
+    if span == 0.0 {
+        return (base, 1.0, 8, 1.0);
+    }
+    for &scale in &SCALES {
+        if span * scale <= 255.5 && fits_exact_grid(values, base, scale) {
+            return (base, 1.0 / scale, 8, scale);
+        }
+    }
+    for &scale in &SCALES {
+        if span * scale <= 65535.5 && fits_exact_grid(values, base, scale) {
+            return (base, 1.0 / scale, 16, scale);
+        }
+    }
+    (base, span / 255.0, 8, 0.0)
+}
+
+pub fn encode_quant(value: f32, base: f32, step: f32, scale: f32) -> u16 {
+    let q = if scale > 0.0 {
+        ((value - base) * scale).round().max(0.0)
+    } else {
+        ((value - base) / step).round().max(0.0)
+    };
+    q.min(65535.0) as u16
+}
+
+pub fn decode_quant(q: u16, base: f32, step: f32, scale: f32) -> f32 {
+    let q = f32::from(q);
+    if scale > 0.0 {
+        base + q / scale
+    } else {
+        base + step * q
+    }
+}
+
+fn fits_exact_grid(values: &[(u32, u16, f32)], base: f32, scale: f32) -> bool {
+    for &(_, _, v) in values {
+        let q = ((v - base) * scale).round();
+        if ((base + q / scale) - v).abs() > 1.5e-6 {
+            return false;
+        }
+    }
+    true
+}
+
 /// The forward index: per block, its terms sorted by term id.
 ///
-/// Stored as flat arrays (`block_term_starts` -> `term_ids` ->
-/// `term_post_starts` -> `offsets`/`values`) for the same reason the on-disk
-/// image is flat: a sparse block with `U` distinct terms would otherwise pay
-/// `2 * U` heap allocations plus allocator headers, which dominated both RSS
-/// and build time on wide sparse codes (SMVE).
-/// C++: `BlockFwd<DataType, IdxType, BMPOwnMem::kTrue>` (`bmp_fwd.cppm`).
+/// Flat arrays with per-block u8/u16 score quantization; a sparse block with
+/// `U` terms pays no per-term `Vec` allocations. C++:
+/// `BlockFwd<DataType, IdxType, BMPOwnMem::kTrue>` (`bmp_fwd.cppm`).
 #[derive(Clone, Debug)]
 pub struct BlockFwd {
     block_size: usize,
     /// `block_term_starts[b]..block_term_starts[b + 1]` indexes `term_ids`.
     block_term_starts: Vec<u32>,
-    term_ids: Vec<u32>,
+    term_ids: TermIds,
     /// `term_post_starts[t]..term_post_starts[t + 1]` indexes
-    /// `offsets`/`values`, where `t` is an index into `term_ids`.
+    /// `offsets`/`values`.
     term_post_starts: Vec<u32>,
     offsets: Vec<u8>,
-    values: Vec<f32>,
+    values_u8: Vec<u8>,
+    values_u16: Vec<u16>,
+    use16: bool,
+    block_quant: Vec<BlockQuant>,
     tail: TailFwd,
 }
 
@@ -207,10 +348,13 @@ impl BlockFwd {
         Self {
             block_size: block_size.clamp(1, 256),
             block_term_starts: vec![0],
-            term_ids: Vec::new(),
+            term_ids: TermIds::new(),
             term_post_starts: vec![0],
             offsets: Vec::new(),
-            values: Vec::new(),
+            values_u8: Vec::new(),
+            values_u16: Vec::new(),
+            use16: false,
+            block_quant: Vec::new(),
             tail: TailFwd::new(),
         }
     }
@@ -226,6 +370,52 @@ impl BlockFwd {
         Some(done)
     }
 
+    fn promote_to_u16(&mut self) {
+        if self.use16 {
+            return;
+        }
+        self.values_u16.reserve(self.values_u8.len());
+        self.values_u16
+            .extend(self.values_u8.iter().map(|&q| u16::from(q)));
+        self.values_u8 = Vec::new();
+        self.use16 = true;
+    }
+
+    fn postings_len(&self) -> usize {
+        if self.use16 {
+            self.values_u16.len()
+        } else {
+            self.values_u8.len()
+        }
+    }
+
+    fn q_at(&self, p: usize) -> u16 {
+        if self.use16 {
+            self.values_u16[p]
+        } else {
+            u16::from(self.values_u8[p])
+        }
+    }
+
+    fn value_at(&self, block_id: usize, p: usize) -> f32 {
+        let quant = self.block_quant[block_id];
+        decode_quant(self.q_at(p), quant.base, quant.step, quant.scale)
+    }
+
+    fn block_abs_max(&self, block_id: usize) -> f32 {
+        self.block_quant
+            .get(block_id)
+            .map(|q| q.abs_max)
+            .unwrap_or(0.0)
+    }
+
+    fn decode_upper_bound(&self, block_id: usize, max_q: u16) -> f32 {
+        if max_q == 0 {
+            return 0.0;
+        }
+        self.block_abs_max(block_id) * (f32::from(max_q) / 65535.0) * (1.0 + 1e-6)
+    }
+
     fn push_block(&mut self, done: &TailFwd) {
         let postings: usize = done.docs.iter().map(Vec::len).sum();
         let mut triples: Vec<(u32, u16, f32)> = Vec::with_capacity(postings);
@@ -238,18 +428,36 @@ impl BlockFwd {
         // Stable in effect: sorting on (term, offset) keeps the rows of a term
         // in document order, matching `TailFwd::ToBlockFwd`.
         triples.sort_unstable_by_key(|(term, offset, _)| (*term, *offset));
+        let (base, step, bits, scale) = plan_quant(&triples);
+        if bits > 8 {
+            self.promote_to_u16();
+        }
+        let mut abs_max = 0.0f32;
         let mut i = 0usize;
         while i < triples.len() {
             let term = triples[i].0;
             self.term_ids.push(term);
             while i < triples.len() && triples[i].0 == term {
+                let q = encode_quant(triples[i].2, base, step, scale);
                 self.offsets.push(triples[i].1 as u8);
-                self.values.push(triples[i].2);
+                if self.use16 {
+                    self.values_u16.push(q);
+                } else {
+                    self.values_u8.push(q.min(255) as u8);
+                }
+                let decoded = decode_quant(q, base, step, scale);
+                abs_max = abs_max.max(decoded.abs());
                 i += 1;
             }
-            self.term_post_starts.push(self.offsets.len() as u32);
+            self.term_post_starts.push(self.postings_len() as u32);
         }
         self.block_term_starts.push(self.term_ids.len() as u32);
+        self.block_quant.push(BlockQuant {
+            base,
+            step,
+            scale,
+            abs_max,
+        });
     }
 
     fn block_term_range(&self, block_id: usize) -> std::ops::Range<usize> {
@@ -270,12 +478,12 @@ impl BlockFwd {
                 let ps = self.term_post_starts[ti] as usize;
                 let pe = self.term_post_starts[ti + 1] as usize;
                 BlockTerm {
-                    term_id: self.term_ids[ti],
+                    term_id: self.term_ids.get(ti),
                     block_offsets: self.offsets[ps..pe]
                         .iter()
                         .map(|offset| u16::from(*offset))
                         .collect(),
-                    values: self.values[ps..pe].to_vec(),
+                    values: (ps..pe).map(|p| self.value_at(block_id, p)).collect(),
                 }
             })
             .collect()
@@ -317,19 +525,19 @@ impl BlockFwd {
         if u == 0 || query.is_empty() {
             return;
         }
+        let quant = self.block_quant[block_id];
         if query.len().saturating_mul(8) < u {
-            let block_terms = &self.term_ids[range.clone()];
             for &(term, q_score) in query {
-                let Ok(off) = block_terms.binary_search(&term) else {
+                let Ok(ti) = self.term_ids.binary_search_range(range.clone(), term) else {
                     continue;
                 };
-                let ti = range.start + off;
                 let ps = self.term_post_starts[ti] as usize;
                 let pe = self.term_post_starts[ti + 1] as usize;
                 for p in ps..pe {
                     let offset = usize::from(self.offsets[p]);
                     if let Some(slot) = scores.get_mut(offset) {
-                        *slot += q_score * self.values[p];
+                        let value = quant.base + quant.step * f32::from(self.q_at(p));
+                        *slot += q_score * value;
                     }
                 }
             }
@@ -337,7 +545,7 @@ impl BlockFwd {
         }
         let mut qi = 0usize;
         for ti in range {
-            let term = self.term_ids[ti];
+            let term = self.term_ids.get(ti);
             while qi < query.len() && query[qi].0 < term {
                 qi += 1;
             }
@@ -351,7 +559,8 @@ impl BlockFwd {
                 for p in ps..pe {
                     let offset = usize::from(self.offsets[p]);
                     if let Some(slot) = scores.get_mut(offset) {
-                        *slot += q_score * self.values[p];
+                        let value = quant.base + quant.step * f32::from(self.q_at(p));
+                        *slot += q_score * value;
                     }
                 }
             }
@@ -463,15 +672,16 @@ impl ThresholdBuilder {
 #[derive(Clone, Debug, Default)]
 pub struct Postings {
     block_ids: Vec<u32>,
-    block_max: Vec<f32>,
+    /// Per-entry term-block maximum as a normalized u16 fraction of the
+    /// block's absolute maximum (see `BlockFwd::decode_upper_bound`).
+    block_max_q: Vec<u16>,
     thresholds: [f32; 3],
 }
 
 impl Postings {
     /// C++: `BlockPostings::kth` — a safe lower bound on the k-th largest
-    /// score of the term. Buckets mirror the reference's `10/100/1000` idea
-    /// (plus the exact maximum for `topk == 1`); k > 100 has no precomputed
-    /// bound and returns 0.
+    /// score of the term. Buckets mirror the reference's `10/100/1000` idea;
+    /// k > 100 has no precomputed bound and returns 0.
     pub fn kth(&self, topk: usize) -> f32 {
         match topk {
             0 => 0.0,
@@ -487,9 +697,13 @@ impl Postings {
         &self.block_ids
     }
 
-    /// C++: `BlockData::max_scores` (absolute maxima).
-    pub fn max_scores(&self) -> &[f32] {
-        &self.block_max
+    pub fn max_q(&self, index: usize) -> u16 {
+        self.block_max_q.get(index).copied().unwrap_or(0)
+    }
+
+    pub(crate) fn heap_bytes(&self) -> usize {
+        self.block_ids.capacity() * size_of::<u32>()
+            + self.block_max_q.capacity() * size_of::<u16>()
     }
 }
 
@@ -514,17 +728,25 @@ impl BMPIvt {
     /// block id and the term's maximum absolute score in that block. Reads
     /// the already-grouped block terms once (linear in the block's postings).
     fn add_block(&mut self, block_id: u32, fwd: &BlockFwd) {
+        let block_abs_max = fwd.block_abs_max(block_id as usize);
         for ti in fwd.block_term_range(block_id as usize) {
-            let term = fwd.term_ids[ti];
+            let term = fwd.term_ids.get(ti);
             let ps = fwd.term_post_starts[ti] as usize;
             let pe = fwd.term_post_starts[ti + 1] as usize;
-            let max_abs = fwd.values[ps..pe]
-                .iter()
-                .fold(0.0f32, |m, v| m.max(v.abs()));
+            let max_abs = (ps..pe)
+                .map(|p| fwd.value_at(block_id as usize, p).abs())
+                .fold(0.0f32, f32::max);
             self.term_num = self.term_num.max(term as usize + 1);
             let entry = self.postings.entry(term).or_default();
             entry.block_ids.push(block_id);
-            entry.block_max.push(max_abs);
+            let q = if block_abs_max <= 0.0 {
+                0
+            } else {
+                ((max_abs / block_abs_max) * 65535.0)
+                    .ceil()
+                    .clamp(0.0, 65535.0) as u16
+            };
+            entry.block_max_q.push(q);
         }
     }
 
@@ -621,10 +843,12 @@ impl BmpAlg {
         let fwd = &self.fwd;
         let mut bytes = std::mem::size_of::<Self>()
             + fwd.block_term_starts.capacity() * size_of::<u32>()
-            + fwd.term_ids.capacity() * size_of::<u32>()
+            + fwd.term_ids.heap_bytes()
             + fwd.term_post_starts.capacity() * size_of::<u32>()
             + fwd.offsets.capacity() * size_of::<u8>()
-            + fwd.values.capacity() * size_of::<f32>()
+            + fwd.values_u8.capacity() * size_of::<u8>()
+            + fwd.values_u16.capacity() * size_of::<u16>()
+            + fwd.block_quant.capacity() * size_of::<BlockQuant>()
             + fwd
                 .tail
                 .docs
@@ -633,20 +857,22 @@ impl BmpAlg {
                 .sum::<usize>()
             + self.ivt.postings.capacity() * (size_of::<u32>() + size_of::<Postings>() + 8);
         for postings in self.ivt.postings.values() {
-            bytes += postings.block_ids.capacity() * size_of::<u32>()
-                + postings.block_max.capacity() * size_of::<f32>();
+            bytes += postings.heap_bytes();
         }
         bytes
     }
 
     fn rebuild_thresholds(&mut self) {
         let mut builder = ThresholdBuilder::new(THRESHOLD_HEAP_BUDGET_SLOTS);
+        let mut tmp = Vec::new();
         for block_id in 0..self.fwd.block_num() {
             for ti in self.fwd.block_term_range(block_id) {
-                let term = self.fwd.term_ids[ti];
+                let term = self.fwd.term_ids.get(ti);
                 let ps = self.fwd.term_post_starts[ti] as usize;
                 let pe = self.fwd.term_post_starts[ti + 1] as usize;
-                builder.observe_slice(term, &self.fwd.values[ps..pe]);
+                tmp.clear();
+                tmp.extend((ps..pe).map(|p| self.fwd.value_at(block_id, p)));
+                builder.observe_slice(term, &tmp);
             }
         }
         let mut found = builder.finish();
@@ -764,10 +990,11 @@ impl BmpAlg {
                 threshold = threshold.max(q_score * postings.kth(topk));
             }
             let abs_q = q_score.abs();
-            for (i, block) in postings.block_ids().iter().enumerate() {
-                let block = *block as usize;
+            for i in 0..postings.block_ids().len() {
+                let block = postings.block_ids()[i] as usize;
                 if block < upper_bounds.len() {
-                    upper_bounds[block] += abs_q * postings.max_scores()[i];
+                    upper_bounds[block] +=
+                        abs_q * self.fwd.decode_upper_bound(block, postings.max_q(i));
                 }
             }
         }
@@ -1074,7 +1301,16 @@ mod tests {
         for (term, maxima) in expected {
             let postings = alg.ivt.get_postings(term).expect("term present");
             assert_eq!(postings.block_ids().len(), maxima.len());
-            assert_eq!(postings.max_scores(), maxima.as_slice());
+            for (i, block) in postings.block_ids().iter().enumerate() {
+                let got = alg
+                    .fwd
+                    .decode_upper_bound(*block as usize, postings.max_q(i));
+                let want = maxima[i];
+                assert!(
+                    got >= want * 0.999 && got <= want * 1.01 + 1e-4,
+                    "term {term} block {block}: bound {got} vs max {want}"
+                );
+            }
             // `kth` is the k-th largest term score across the *complete* blocks
             // (`Optimize` is fed `GetIvtScores`, which excludes the tail).
             let mut all: Vec<f32> = data[..block_num * BMP_BLOCK_SIZE]
@@ -1380,9 +1616,13 @@ mod bmp_reference_suite {
                 assert_eq!(disk_hits.len(), mem_hits.len());
                 for (mem, disk) in mem_hits.iter().zip(&disk_hits) {
                     assert_eq!(mem.0, disk.0, "doc id differs across the round trip");
+                    // Scores are quantized to u8/u16 in both backings; the
+                    // remaining difference is one f32 rounding step from the
+                    // block accumulation order, not a posting mismatch.
                     assert!(
-                        (mem.1 - disk.1).abs() < 1e-5,
-                        "score differs across the round trip: {:?} vs {:?}",
+                        (mem.1 - disk.1).abs() < 1e-3,
+                        "score differs across the round trip block {block_size} doc {}: {:?} vs {:?}",
+                        mem.0,
                         mem.1,
                         disk.1
                     );
