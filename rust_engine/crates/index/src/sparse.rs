@@ -671,7 +671,7 @@ impl BmpAlg {
         topk: usize,
         options: BmpSearchOptions,
     ) -> Vec<(usize, f32)> {
-        self.search_impl(query, topk, options, None)
+        self.search_impl(query, topk, options, |_| true, false)
     }
 
     /// C++: `BMPAlgBase::SearchKnn` with the reference's per-document filter
@@ -684,16 +684,41 @@ impl BmpAlg {
         options: BmpSearchOptions,
         allowed: Option<&[bool]>,
     ) -> Vec<(usize, f32)> {
-        self.search_impl(query, topk, options, allowed)
+        self.search_impl(
+            query,
+            topk,
+            options,
+            |doc| allowed.is_none_or(|a| a.get(doc).copied().unwrap_or(false)),
+            allowed.is_some(),
+        )
     }
 
-    fn search_impl(
+    /// Filter callback form: no full-column `Vec<bool>` allocation is needed
+    /// when the caller's filter is a predicate over row ids.
+    pub fn search_knn_filtered_fn<F>(
         &self,
         query: &[(u32, f32)],
         topk: usize,
         options: BmpSearchOptions,
-        allowed: Option<&[bool]>,
-    ) -> Vec<(usize, f32)> {
+        allow: F,
+    ) -> Vec<(usize, f32)>
+    where
+        F: FnMut(usize) -> bool,
+    {
+        self.search_impl(query, topk, options, allow, true)
+    }
+
+    fn search_impl<F>(
+        &self,
+        query: &[(u32, f32)],
+        topk: usize,
+        options: BmpSearchOptions,
+        mut allow: F,
+        filtered: bool,
+    ) -> Vec<(usize, f32)>
+    where
+        F: FnMut(usize) -> bool,
+    {
         if topk == 0 || self.doc_count == 0 {
             return Vec::new();
         }
@@ -729,7 +754,7 @@ impl BmpAlg {
         // filter can exclude the documents that attain it.
         let threshold_allowed = self.optimized
             && !self.has_negative
-            && allowed.is_none()
+            && !filtered
             && q.iter().all(|(_, q_score)| *q_score >= 0.0);
         for &(term, q_score) in &q {
             let Some(postings) = self.ivt.get_postings(term) else {
@@ -775,9 +800,7 @@ impl BmpAlg {
             let start = block_id * block_size;
             for (offset, &score) in scores.iter().enumerate() {
                 let doc = start + offset;
-                if doc < self.doc_count
-                    && allowed.is_none_or(|a| a.get(doc).copied().unwrap_or(false))
-                {
+                if doc < self.doc_count && allow(doc) {
                     push_topk(&mut best, score, doc, topk);
                 }
             }
@@ -795,9 +818,7 @@ impl BmpAlg {
         if options.use_tail {
             for (i, score) in self.fwd.get_scores_tail(&q).into_iter().enumerate() {
                 let doc = block_num * block_size + i;
-                if doc < self.doc_count
-                    && allowed.is_none_or(|a| a.get(doc).copied().unwrap_or(false))
-                {
+                if doc < self.doc_count && allow(doc) {
                     push_topk(&mut best, score, doc, topk);
                 }
             }
@@ -818,7 +839,7 @@ impl BmpAlg {
                     if doc >= self.doc_count {
                         break;
                     }
-                    if allowed.is_none_or(|a| a.get(doc).copied().unwrap_or(false)) {
+                    if allow(doc) {
                         push_topk(&mut best, 0.0, doc, topk);
                         if best.len() == topk {
                             break;

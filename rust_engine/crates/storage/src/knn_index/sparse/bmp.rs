@@ -39,7 +39,7 @@
 //! `GetSizeInBytesVecAligned` does (`serialize.h:143`); a heap buffer is
 //! 16-byte aligned, so padding is `align_to(offset, align)`.
 
-use std::collections::BinaryHeap;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -344,8 +344,10 @@ pub struct BmpReader {
     ivt_block_ids: Vec<i32>,
     /// `max(|value|)` per (term, block); valid upper bound for signed data.
     ivt_max_scores: Vec<f32>,
+    /// Term space size (the file's `term_num`); bounds sparse threshold lookups.
+    term_num: usize,
     /// `[max, 10th, 100th]` posting score per term (zero if unavailable).
-    term_thresholds: Vec<[f32; 3]>,
+    term_thresholds: TermThresholds,
     /// `block_term_starts[b]..block_term_starts[b + 1]` indexes `term_ids`.
     block_term_starts: Vec<u32>,
     term_ids: Vec<i32>,
@@ -364,9 +366,62 @@ pub struct BmpReader {
     mapped: Option<MappedReader>,
 }
 
+/// Term threshold table. A chunk's `term_num` is the column's declared sparse
+/// bound (e.g. 30000) while a chunk may contain only a few distinct terms:
+/// storing one `[f32; 3]` per **declared** term wasted 12 bytes per empty
+/// term per chunk. Sparse mode keeps 16 bytes per present term and binary
+/// searches it; dense mode (most of term space present) keeps direct indexing.
+pub enum TermThresholds {
+    Dense(Vec<[f32; 3]>),
+    Sparse(Vec<(u32, [f32; 3])>),
+}
+
+impl Default for TermThresholds {
+    fn default() -> Self {
+        Self::Dense(Vec::new())
+    }
+}
+
+impl TermThresholds {
+    fn from_map(mut map: HashMap<u32, [f32; 3]>, term_num: usize) -> Self {
+        if map.len().saturating_mul(size_of::<(u32, [f32; 3])>())
+            < term_num.saturating_mul(size_of::<[f32; 3]>())
+        {
+            let mut sparse: Vec<(u32, [f32; 3])> = map.drain().collect();
+            sparse.sort_unstable_by_key(|(term, _)| *term);
+            Self::Sparse(sparse)
+        } else {
+            let mut dense = vec![[0.0f32; 3]; term_num];
+            for (term, threshold) in map.drain() {
+                if let Some(slot) = dense.get_mut(term as usize) {
+                    *slot = threshold;
+                }
+            }
+            Self::Dense(dense)
+        }
+    }
+
+    fn get(&self, term: usize) -> Option<[f32; 3]> {
+        match self {
+            Self::Dense(dense) => dense.get(term).copied(),
+            Self::Sparse(sparse) => sparse
+                .binary_search_by_key(&(term as u32), |(t, _)| *t)
+                .ok()
+                .map(|index| sparse[index].1),
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Dense(dense) => dense.capacity() * size_of::<[f32; 3]>(),
+            Self::Sparse(sparse) => sparse.capacity() * size_of::<(u32, [f32; 3])>(),
+        }
+    }
+}
+
 /// Lazily computed search metadata for a mapped BMP image.
 pub struct MappedMeta {
-    term_thresholds: Vec<[f32; 3]>,
+    term_thresholds: TermThresholds,
     has_negative: bool,
     /// Populated only when a negative value was seen.
     block_abs_max: Vec<f32>,
@@ -542,20 +597,15 @@ impl MappedReader {
             }
             block_abs_max.push(bmax);
         }
-        let mut found = builder.finish();
-        let mut term_thresholds = vec![[0.0f32; 3]; self.term_num];
-        for (term, th) in found.drain() {
-            if let Some(slot) = term_thresholds.get_mut(term as usize) {
-                *slot = th;
-            }
-        }
-        if !has_negative {
-            block_abs_max.clear();
-        }
+        let term_thresholds = TermThresholds::from_map(builder.finish(), self.term_num);
         MappedMeta {
             term_thresholds,
             has_negative,
-            block_abs_max,
+            block_abs_max: if has_negative {
+                block_abs_max
+            } else {
+                Vec::new()
+            },
         }
     }
 
@@ -582,7 +632,7 @@ impl MappedReader {
             .get()
             .map(|m| {
                 std::mem::size_of::<MappedMeta>()
-                    + m.term_thresholds.capacity() * 12
+                    + m.term_thresholds.heap_bytes()
                     + m.block_abs_max.capacity() * 4
             })
             .unwrap_or(0);
@@ -598,13 +648,22 @@ impl BmpReader {
         let map = crate::chunk_store::chunk_store()
             .open(path)
             .map_err(|e| FormatError::Io(format!("{}: {e}", path.display())))?;
-        Self::open_mapped(map, width)
+        Self::open_mapped_at(map, 0, width)
     }
 
-    fn open_mapped(map: MappedFile, width: IdxWidth) -> Result<Self, FormatError> {
+    /// Opens a BMP image embedded at `offset` inside a larger mapped file (a
+    /// SMVE chunk carries a header and projection matrix before its BMP body).
+    pub fn open_mapped_at(
+        map: MappedFile,
+        offset: usize,
+        width: IdxWidth,
+    ) -> Result<Self, FormatError> {
         let bytes: &[u8] = &map;
         let len = bytes.len();
-        let mut cur = Cursor { buf: bytes, at: 0 };
+        let mut cur = Cursor {
+            buf: bytes,
+            at: offset,
+        };
         let term_num = usize::try_from(cur.u64_aligned()?)
             .map_err(|_| FormatError::Invalid("term_num too large".into()))?;
         let term_bytes = term_num
@@ -687,7 +746,8 @@ impl BmpReader {
             term_block_starts: Vec::new(),
             ivt_block_ids: Vec::new(),
             ivt_max_scores: Vec::new(),
-            term_thresholds: Vec::new(),
+            term_num,
+            term_thresholds: TermThresholds::Dense(Vec::new()),
             block_term_starts: Vec::new(),
             term_ids: Vec::new(),
             term_post_starts: Vec::new(),
@@ -807,26 +867,25 @@ impl BmpReader {
             .map_err(|_| FormatError::Invalid("doc_num too large".into()))?;
         let doc_ids = cur.u32s_aligned(doc_num)?;
 
-        let mut counts = thresholds.finish();
-        let mut term_thresholds = vec![[0.0f32; 3]; term_num];
-        for (term, th) in counts.drain() {
-            if let Some(slot) = term_thresholds.get_mut(term as usize) {
-                *slot = th;
-            }
-        }
+        let term_thresholds = TermThresholds::from_map(thresholds.finish(), term_num);
 
         Ok(Self {
             block_size,
             term_block_starts,
             ivt_block_ids,
             ivt_max_scores,
+            term_num,
             term_thresholds,
             block_term_starts,
             term_ids,
             term_post_starts,
             post_offsets,
             post_values,
-            block_abs_max,
+            block_abs_max: if has_negative {
+                block_abs_max
+            } else {
+                Vec::new()
+            },
             doc_ids,
             has_negative,
             mapped: None,
@@ -841,7 +900,7 @@ impl BmpReader {
             + self.term_block_starts.capacity() * 4
             + self.ivt_block_ids.capacity() * 4
             + self.ivt_max_scores.capacity() * 4
-            + self.term_thresholds.capacity() * 12
+            + self.term_thresholds.heap_bytes()
             + self.block_term_starts.capacity() * 4
             + self.term_ids.capacity() * 4
             + self.term_post_starts.capacity() * 4
@@ -872,6 +931,78 @@ impl BmpReader {
             Some(mapped) => mapped.doc_num,
             None => self.doc_ids.len(),
         }
+    }
+
+    /// Reconstructs the per-document sparse entries from the forward blocks
+    /// (row ids are the image's `doc_ids`). Used by the SMVE cold-start loader
+    /// so a persisted SMVE chunk restores its in-memory index without re-reading
+    /// or re-projecting the tensor column.
+    pub fn decode_sparse_docs(&self) -> Vec<SparseDoc> {
+        let count = self.doc_count();
+        let mut entries: Vec<Vec<(i32, f32)>> = vec![Vec::new(); count];
+        if let Some(mapped) = &self.mapped {
+            let bytes = mapped.bytes();
+            for block in 0..mapped.block_num {
+                let Some(layout) = mapped.block_layout(block) else {
+                    continue;
+                };
+                let base = block * self.block_size;
+                for t in 0..layout.terms {
+                    let Some(term) = read_term_le(
+                        bytes,
+                        layout.ids_at + t * layout.term_size,
+                        layout.term_size,
+                    ) else {
+                        break;
+                    };
+                    let lo = read_u64_le(bytes, layout.prefix_at + t * 8).unwrap_or(0) as usize;
+                    let hi =
+                        read_u64_le(bytes, layout.prefix_at + (t + 1) * 8).unwrap_or(0) as usize;
+                    let hi = hi.min(layout.total);
+                    for j in lo.min(hi)..hi {
+                        let Some(offset) = bytes.get(layout.offs_at + j).map(|v| *v as usize)
+                        else {
+                            break;
+                        };
+                        let Some(value) = read_f32_le(bytes, layout.vals_at + j * 4) else {
+                            break;
+                        };
+                        let doc = base + offset;
+                        if let Some(slot) = entries.get_mut(doc) {
+                            slot.push((term, value));
+                        }
+                    }
+                }
+            }
+        } else {
+            let block_num = self.block_term_starts.len().saturating_sub(1);
+            for block in 0..block_num {
+                let term_start = self.block_term_starts[block] as usize;
+                let term_end = self.block_term_starts[block + 1] as usize;
+                let base = block * self.block_size;
+                for ti in term_start..term_end {
+                    let term = self.term_ids[ti];
+                    let ps = self.term_post_starts[ti] as usize;
+                    let pe = self.term_post_starts[ti + 1] as usize;
+                    for p in ps..pe {
+                        let doc = base + usize::from(self.post_offsets[p]);
+                        if let Some(slot) = entries.get_mut(doc) {
+                            slot.push((term, self.post_values[p]));
+                        }
+                    }
+                }
+            }
+        }
+        entries
+            .into_iter()
+            .enumerate()
+            .map(|(index, values)| {
+                (
+                    u64::from(self.doc_id_at(index).unwrap_or(index as u32)),
+                    values,
+                )
+            })
+            .collect()
     }
 
     /// True when this reader is backed by the mapped file rather than the
@@ -1026,7 +1157,7 @@ impl BmpReader {
                 }
             }
         } else {
-            let term_num = self.term_thresholds.len();
+            let term_num = self.term_num;
             for &(term, q_score) in &q {
                 if term < 0 {
                     continue;
@@ -1774,6 +1905,39 @@ mod tests {
             "mapped heap {} vs image {}",
             mapped.heap_bytes(),
             bytes.len()
+        );
+    }
+
+    #[test]
+    fn sparse_threshold_table_does_not_pay_for_the_declared_bound() {
+        // A chunk declares the column's sparse bound (e.g. 10,000) but uses
+        // only a handful of terms: thresholds must not allocate 12 bytes for
+        // every empty term.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("chunk_sparse_thresholds.bmp");
+        let docs: Vec<SparseDoc> = (0..32u64)
+            .map(|i| (i, vec![((i % 4) as i32, 1.0 + (i % 5) as f32)]))
+            .collect();
+        write_bmp_file(&path, 16, IdxWidth::I32, &docs, 10_000).unwrap();
+        let flat = BmpReader::from_bytes(&std::fs::read(&path).unwrap(), IdxWidth::I32).unwrap();
+        assert!(
+            matches!(flat.term_thresholds, TermThresholds::Sparse(_)),
+            "few present terms must use the sparse threshold table"
+        );
+        assert!(
+            flat.term_thresholds.heap_bytes() <= 64 * size_of::<(u32, [f32; 3])>(),
+            "thresholds {} bytes",
+            flat.term_thresholds.heap_bytes()
+        );
+        let mapped = BmpReader::open(&path, IdxWidth::I32).unwrap();
+        let _ = mapped.search(&[(0, 1.0)], 4, BmpSearchOptions::default());
+        assert!(matches!(
+            mapped.mapped.as_ref().unwrap().metadata().term_thresholds,
+            TermThresholds::Sparse(_)
+        ));
+        assert_eq!(
+            flat.search(&[(0, 1.0)], 4, BmpSearchOptions::default()),
+            mapped.search(&[(0, 1.0)], 4, BmpSearchOptions::default())
         );
     }
 

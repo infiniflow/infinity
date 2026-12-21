@@ -5149,27 +5149,21 @@ impl MultiVectorIndex {
         if let Some(index) = &self.smve {
             if index.row_count() == self.smve_seqs.len() {
                 let filter_active = !dead.is_empty() || allowed.is_some();
-                let permitted: Option<Vec<bool>> = if filter_active {
-                    materialization::reserve_elements::<bool>(self.smve_seqs.len())?;
-                    Some(
-                        self.smve_seqs
-                            .iter()
-                            .map(|seq| {
-                                !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq))
-                            })
-                            .collect(),
-                    )
-                } else {
-                    None
-                };
                 let candidate_k = k.max(1).saturating_mul(5);
                 materialization::reserve(index.search_workspace_bytes(
                     query.len(),
                     candidate_k,
                     1,
                 ))?;
-                let (scores, docs) =
-                    index.search_candidates(query, candidate_k, permitted.as_deref());
+                let (scores, docs) = if filter_active {
+                    index.search_candidates_filtered(query, candidate_k, |label| {
+                        self.smve_seqs.get(label as usize).is_some_and(|seq| {
+                            !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq))
+                        })
+                    })
+                } else {
+                    index.search_candidates(query, candidate_k, None)
+                };
                 materialization::reserve_elements::<(u64, f32)>(docs.len())?;
                 let mut hits: Vec<(u64, f32)> = docs
                     .iter()

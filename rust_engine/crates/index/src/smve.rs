@@ -193,6 +193,48 @@ impl SmveIndex {
         self.labels.len()
     }
 
+    /// Restores an index from already-encoded sparse documents and the
+    /// persisted projection matrix (the SMVE chunk format). Avoids re-reading
+    /// and re-projecting the tensor column on cold start.
+    pub fn from_encoded_docs(
+        width: u32,
+        topk: u32,
+        embedding_dim: u32,
+        projection_matrix: Vec<f32>,
+        docs: Vec<(u32, Vec<(u32, f32)>)>,
+    ) -> Result<Self> {
+        if width == 0 || embedding_dim == 0 {
+            return Err(Error::Invalid("SMVEIndexInMem: empty dimension".into()));
+        }
+        let expected = (width as usize)
+            .checked_mul(embedding_dim as usize)
+            .ok_or_else(|| Error::Invalid("SMVEIndexInMem: projection size overflow".into()))?;
+        if projection_matrix.len() != expected {
+            return Err(Error::Invalid(format!(
+                "SMVEIndexInMem: projection has {} values, expected {expected}",
+                projection_matrix.len()
+            )));
+        }
+        let mut index = Self {
+            width,
+            topk,
+            embedding_dim,
+            projection_matrix,
+            bmp: BmpAlg::new(crate::sparse::BMP_BLOCK_SIZE),
+            docs: Vec::with_capacity(docs.len()),
+            labels: Vec::with_capacity(docs.len()),
+            built: false,
+        };
+        for (row_id, entries) in docs {
+            index.bmp.add_doc(&entries);
+            index.docs.push((row_id, entries));
+            index.labels.push(row_id);
+        }
+        index.bmp.build();
+        index.built = true;
+        Ok(index)
+    }
+
     /// C++: `SMVEIndexInMem::BuildFromColumn` — the sparse code of each
     /// document is its average-pooled SMVE transform.
     pub fn build_from_column(&mut self, docs: &[(u32, Vec<Vec<f32>>)]) -> Result<usize> {
@@ -321,7 +363,6 @@ impl SmveIndex {
             .saturating_mul(2 * size_of::<f32>())
             .saturating_add(width.saturating_mul(8 * size_of::<(f32, u32)>()));
         transform
-            .saturating_add(self.labels.len())
             .saturating_add(crate::sparse::search_workspace_bytes(
                 width,
                 candidates,
@@ -335,18 +376,16 @@ impl SmveIndex {
             )
     }
 
-    /// C++: `SMVEIndexInMem::Search`.
-    ///
-    /// The query transform is sum-pooled; BMP returns up to `candidate_k`
-    /// candidates ordered by the approximate sparse score. The caller exact
-    /// re-ranks all of them (`search_candidates`) so `overfetch` actually buys
-    /// recall instead of being truncated before re-ranking.
-    pub fn search_candidates(
+    fn search_candidates_impl<F>(
         &self,
         query: &[Vec<f32>],
         candidate_k: usize,
-        allowed: Option<&[bool]>,
-    ) -> (Vec<f32>, Vec<u32>) {
+        mut allow: F,
+        filtered: bool,
+    ) -> (Vec<f32>, Vec<u32>)
+    where
+        F: FnMut(u32) -> bool,
+    {
         if !self.built || candidate_k == 0 {
             return (Vec::new(), Vec::new());
         }
@@ -371,27 +410,67 @@ impl SmveIndex {
             beta: 1.0,
             use_tail: true,
         };
-        // Translate the row-id filter to BMP document ids. No filter means
-        // `None` all the way down: building an all-true `Vec<bool>` of the whole
-        // column on every query was O(N) per lookup and disabled the k-th
-        // threshold in the BMP search.
-        let bmp_allowed: Option<Vec<bool>> = allowed.map(|a| {
-            self.labels
-                .iter()
-                .map(|label| a.get(*label as usize).copied().unwrap_or(false))
+        // Filter by callback over BMP doc id → label instead of materializing
+        // an N-sized `Vec<bool>` per query. Unfiltered searches keep the BMP
+        // k-th threshold enabled; filtered ones disable it safely.
+        let mut hits: Vec<(u32, f32)> = if filtered {
+            self.bmp
+                .search_knn_filtered_fn(&query, candidate_k, options, |doc| {
+                    self.labels.get(doc).is_some_and(|label| allow(*label))
+                })
+                .into_iter()
+                .filter_map(|(doc, score)| self.labels.get(doc).map(|label| (*label, score)))
                 .collect()
-        });
-        let mut hits: Vec<(u32, f32)> = self
-            .bmp
-            .search_knn_filtered(&query, candidate_k, options, bmp_allowed.as_deref())
-            .into_iter()
-            .filter_map(|(doc, score)| self.labels.get(doc).map(|label| (*label, score)))
-            .collect();
+        } else {
+            self.bmp
+                .search_knn(&query, candidate_k, options)
+                .into_iter()
+                .filter_map(|(doc, score)| self.labels.get(doc).map(|label| (*label, score)))
+                .collect()
+        };
         hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
         (
             hits.iter().map(|(_, score)| *score).collect(),
             hits.iter().map(|(id, _)| *id).collect(),
         )
+    }
+
+    /// C++: `SMVEIndexInMem::Search`.
+    ///
+    /// The query transform is sum-pooled; BMP returns up to `candidate_k`
+    /// candidates ordered by the approximate sparse score. The caller exact
+    /// re-ranks all of them (`search_candidates`) so `overfetch` actually buys
+    /// recall instead of being truncated before re-ranking.
+    pub fn search_candidates(
+        &self,
+        query: &[Vec<f32>],
+        candidate_k: usize,
+        allowed: Option<&[bool]>,
+    ) -> (Vec<f32>, Vec<u32>) {
+        match allowed {
+            Some(allowed) => self.search_candidates_impl(
+                query,
+                candidate_k,
+                |label| allowed.get(label as usize).copied().unwrap_or(false),
+                true,
+            ),
+            None => self.search_candidates_impl(query, candidate_k, |_| true, false),
+        }
+    }
+
+    /// Filtered candidate retrieval with a predicate over stored labels: the
+    /// executor can check tombstones/`allowed` by row id without allocating an
+    /// O(N) `Vec<bool>` for every lookup.
+    pub fn search_candidates_filtered<F>(
+        &self,
+        query: &[Vec<f32>],
+        candidate_k: usize,
+        allow: F,
+    ) -> (Vec<f32>, Vec<u32>)
+    where
+        F: FnMut(u32) -> bool,
+    {
+        self.search_candidates_impl(query, candidate_k, allow, true)
     }
 
     pub fn search(

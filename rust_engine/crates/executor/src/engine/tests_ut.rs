@@ -11509,6 +11509,76 @@ mod tests {
         assert_eq!(rows(&e, q).await, before);
     }
 
+    /// A cold reopen restores SMVE from the chunk's BMP + projection matrix
+    /// instead of re-projecting the tensor column.
+    #[tokio::test]
+    async fn smve_reopen_restores_from_chunk() {
+        let dir = tempdir().unwrap();
+        let q = "SELECT id FROM smvr SEARCH MATCH TENSOR \
+                 (t, [[1.0,0.0,0.0,0.0]], 'float', 'maxsim', 'topn=1');";
+        let before = {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE smvr (id INT, t TENSOR(FLOAT,4));")
+                .await
+                .unwrap();
+            let mut values = Vec::new();
+            for i in 0..40 {
+                let t = if i == 0 {
+                    "1.0,0.0,0.0,0.0".to_string()
+                } else {
+                    format!("{},1.0,0.5,0.0", (i % 5) as f32 * 0.1)
+                };
+                values.push(format!("({i}, [[{t}]])"));
+            }
+            e.execute(&format!("INSERT INTO smvr VALUES {};", values.join(",")))
+                .await
+                .unwrap();
+            e.flush().await.unwrap();
+            e.execute("CREATE INDEX smvr_t ON smvr (t) USING SMVE WITH (width = 64, topk = 8);")
+                .await
+                .unwrap();
+            e.dump_all_memory_indexes().await;
+            let hit = rows(&e, q).await;
+            assert_eq!(hit, vec![vec!["0".to_string()]]);
+            let index_id = e
+                .storage
+                .catalog
+                .list_indexes()
+                .unwrap()
+                .into_iter()
+                .find(|im| im.name == "smvr_t")
+                .map(|im| im.id)
+                .unwrap();
+            assert!(
+                !e.catalog_index_files("smvr", index_id).is_empty(),
+                "the dump published an SMVE chunk"
+            );
+            hit
+        };
+        let loads_before =
+            crate::engine::statements::SMVE_CHUNK_LOADS.load(std::sync::atomic::Ordering::Relaxed);
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&reopened, q).await, before);
+        let smve_present = {
+            let tables = reopened.tables.lock().unwrap();
+            tables
+                .values()
+                .find_map(|entry| entry.mv.values().next())
+                .map(|shared| shared.read().unwrap().smve.is_some())
+                .unwrap_or(false)
+        };
+        assert!(smve_present);
+        assert!(
+            crate::engine::statements::SMVE_CHUNK_LOADS.load(std::sync::atomic::Ordering::Relaxed)
+                > loads_before,
+            "the reopened SMVE index must come from the published chunk"
+        );
+    }
+
     /// The multi-vector index is built once (first use), appended at write time,
     /// and dumped by `flush()`; queries never rebuild it.
     #[tokio::test]
