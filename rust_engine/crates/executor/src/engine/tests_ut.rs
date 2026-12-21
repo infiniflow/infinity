@@ -12133,6 +12133,132 @@ mod tests {
         }
     }
 
+    /// Recovery can register a legacy PGM chunk for a low-declared index. A
+    /// restricted COPY must keep that non-target reader answerable.
+    #[tokio::test]
+    async fn restricted_low_build_keeps_recovered_pgm_readers() {
+        use storage::secondary_segment::Key;
+
+        let dir = tempdir().unwrap();
+        let second = dir.path().join("lc_pgm_second.csv");
+        std::fs::write(&second, "3,7\n").unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE lcp (id INT, v INT);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX lcp_v ON lcp (v) WITH (cardinality='low');")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO lcp VALUES (1, 7);").await.unwrap();
+
+        let table = "default_db.lcp";
+        let id = e.test_secondary_id("lcp", "v");
+        let spans = std::collections::BTreeMap::from([(0u64, (0u32, 0u32))]);
+        let by_segment = std::collections::HashMap::from([(0u64, vec![(Key::I32(7), 0u32)])]);
+        let readers = e.write_secondary_pgm_chunks(
+            table,
+            id,
+            storage::secondary_segment::KeyKind::I32,
+            by_segment,
+            &spans,
+        );
+        assert!(!readers.is_empty(), "the legacy PGM chunk was not written");
+        {
+            let mut tables = e.tables.lock().unwrap();
+            let entry = tables.entry(e.table_key(table)).or_default();
+            // Simulate recovery: segment 0's only chunk is the legacy PGM one,
+            // so its low reader and tail are both empty.
+            entry.secondary.low.insert(id, Vec::new());
+            entry.secondary.disk.insert(id, readers);
+            entry.secondary.chunk_meta.insert(id, vec![(0, 1)]);
+            entry
+                .secondary
+                .indexes
+                .insert(id, std::sync::Arc::new(index::SecondaryIndex::default()));
+        }
+        assert_eq!(
+            e.index_lookup("lcp", "v", &Literal::Int(7)).unwrap(),
+            vec![0],
+            "the recovered PGM reader must answer before the restricted build"
+        );
+
+        e.execute(&format!(
+            "COPY lcp FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            second.display()
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            rows(&e, "SELECT id FROM lcp WHERE v = 7;").await,
+            vec![vec!["1".to_string()], vec!["3".to_string()]]
+        );
+        {
+            let tables = e.tables.lock().unwrap();
+            let disk = tables
+                .values()
+                .find_map(|t| t.secondary.disk.get(&id))
+                .expect("a recovered PGM reader is registered");
+            assert!(
+                disk.iter().any(|(base, _)| *base == 0),
+                "segment 0's PGM reader was dropped"
+            );
+        }
+    }
+
+    /// APPEND rows still in the live tail of an older segment are not rebuilt
+    /// by a later COPY into a new segment. The restricted build must carry them
+    /// into the replacement tail.
+    #[tokio::test]
+    async fn restricted_low_build_keeps_other_segments_live_tail() {
+        let dir = tempdir().unwrap();
+        let second = dir.path().join("lc_tail_second.csv");
+        std::fs::write(&second, "3,7\n").unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE lct (id INT, v INT);")
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX lct_v ON lct (v) WITH (cardinality='low');")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO lct VALUES (1, 7);").await.unwrap();
+        assert_eq!(
+            e.index_lookup("lct", "v", &Literal::Int(7)).unwrap(),
+            vec![0],
+            "the appended row is live in the tail before COPY"
+        );
+
+        e.execute(&format!(
+            "COPY lct FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            second.display()
+        ))
+        .await
+        .unwrap();
+
+        assert_eq!(
+            rows(&e, "SELECT id FROM lct WHERE v = 7;").await,
+            vec![vec!["1".to_string()], vec!["3".to_string()]]
+        );
+        {
+            let tables = e.tables.lock().unwrap();
+            let id = e.test_secondary_id("lct", "v");
+            let tail = tables
+                .values()
+                .find_map(|t| t.secondary.indexes.get(&id))
+                .expect("a live secondary tail is registered");
+            let key = storage::secondary_segment::Key::I32(7).ordered_bytes();
+            assert_eq!(
+                tail.lookup(&key),
+                vec![0],
+                "segment 0's live tail entry was dropped"
+            );
+        }
+    }
+
     /// Concurrent inserts, dumps and index reads on one secondary index must
     /// agree with the rows: no ghost row, and no row missing from the final
     /// index.

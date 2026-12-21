@@ -1456,7 +1456,7 @@ impl Engine {
         let (build_epoch, build_read_ts, pending_at_build) =
             self.patch_build_snapshot_with_read_ts(table, read_ts_override);
         let (mut build, spans) =
-            self.start_secondary_build(table, column, index_id, build_read_ts)?;
+            self.start_secondary_build(table, column, index_id, build_read_ts, only_segment)?;
         for (segment, slots) in spans {
             if only_segment.is_none_or(|id| id == segment) {
                 self.build_secondary_segment(&mut build, segment, slots)?;
@@ -1500,7 +1500,7 @@ impl Engine {
         let (build_epoch, build_read_ts, pending_at_build) = self.patch_build_snapshot(&table);
         let (mut build, spans) = scheduler
             .spawn_blocking(move || {
-                engine.start_secondary_build(&table, &column, index_id, build_read_ts)
+                engine.start_secondary_build(&table, &column, index_id, build_read_ts, None)
             })
             .await?;
         for (segment, slots) in spans {
@@ -1561,6 +1561,7 @@ impl Engine {
         column: &str,
         index_id: u64,
         read_ts: u64,
+        only_segment: Option<u32>,
     ) -> Result<(SecondaryBuild, std::collections::BTreeMap<u32, u64>)> {
         // Every secondary column has a chunk form, so the build only reads the
         // indexed column (not the wide vectors in the same row): `index_lookup`
@@ -1619,20 +1620,38 @@ impl Engine {
             let entry = tables.entry(tkey).or_default();
             entry.secondary.disk_backed.insert(index_id);
             entry.secondary.incomplete.insert(index_id);
-            entry.secondary.disk.remove(&index_id);
+            // Recovery can accept a legacy PGM chunk for a low-declared index
+            // and register it in `disk`. A restricted build only rewrites one
+            // segment, so dropping every PGM reader here would silently drop
+            // the other segments' rows from indexed lookups. A full build
+            // still replaces the whole set from the rows.
+            if let Some(segment) = only_segment {
+                let segment = u64::from(segment);
+                if let Some(readers) = entry.secondary.disk.get_mut(&index_id) {
+                    readers.retain(|(base, _)| *base >> 32 != segment);
+                }
+            } else {
+                entry.secondary.disk.remove(&index_id);
+            }
             entry
                 .secondary
                 .declared_types
                 .insert(index_id, type_upper.clone());
-            // The tail starts empty: a build re-reads every row the chunks are
-            // about to cover, so keeping what was there would double those
-            // entries. A row committed *while* the build runs lands in the new
-            // tail through the write hook (it is registered before the scan for
-            // exactly that reason).
-            entry
-                .secondary
-                .indexes
-                .insert(index_id, Arc::new(SecondaryIndex::new()));
+            // A full build re-reads every row the chunks are about to cover,
+            // so its tail starts empty; a row committed while it runs lands in
+            // the new tail through the write hook. A restricted build only
+            // rewrites one segment, so the other segments' live tail entries
+            // remain authoritative and must be carried into the new tail.
+            let tail = match only_segment {
+                Some(segment) => entry
+                    .secondary
+                    .indexes
+                    .get(&index_id)
+                    .map(|tail| tail.without_segment(segment))
+                    .unwrap_or_default(),
+                None => SecondaryIndex::new(),
+            };
+            entry.secondary.indexes.insert(index_id, Arc::new(tail));
         }
         let low_card = self.secondary_low_cardinality(table, index_id, &type_upper);
         let build = SecondaryBuild {

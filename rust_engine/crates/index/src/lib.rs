@@ -467,6 +467,29 @@ impl SecondaryIndex {
         begin.map(|b| (b, count))
     }
 
+    /// A copy of this tail without `segment`, for a build restricted to other
+    /// segments. The rebuilt segment's rows are re-read from its blocks into a
+    /// new chunk, so its tail entries must go; every other segment's live tail
+    /// entries, including keyless bounds, stay answerable.
+    pub fn without_segment(&self, segment: u32) -> Self {
+        let segment = u64::from(segment);
+        let out = Self::default();
+        self.for_each_in_order(|key, ids| {
+            for &id in ids {
+                if id >> 32 != segment {
+                    out.insert(key, id);
+                }
+            }
+        });
+        for (&seg, &(lo, hi)) in self.unindexed.lock().unwrap().iter() {
+            if seg != segment {
+                out.note_unindexed((seg << 32) | u64::from(lo));
+                out.note_unindexed((seg << 32) | u64::from(hi));
+            }
+        }
+        out
+    }
+
     /// Persists to `path` (length-prefixed entries, ascending key order).
     /// Durable via `sync_all`.
     pub fn flush_to(&self, path: impl AsRef<Path>) -> Result<()> {
@@ -759,6 +782,23 @@ mod tests {
             ]
         );
         assert_eq!(idx.row_count(), 4);
+    }
+
+    /// A restricted build keeps the other segments' live tail entries.
+    #[test]
+    fn without_segment_keeps_other_segments_tail_entries() {
+        let idx = SecondaryIndex::new();
+        let seg1 = 1u64 << 32;
+        idx.insert(b"a", 1);
+        idx.insert(b"a", seg1);
+        idx.insert(b"b", seg1 | 1);
+
+        let kept = idx.without_segment(1);
+        assert_eq!(kept.lookup(b"a"), vec![1]);
+        assert!(kept.lookup(b"b").is_empty());
+        assert_eq!(kept.row_count(), 1);
+        assert_eq!(kept.segment_begin_and_count(0), Some((1, 1)));
+        assert_eq!(kept.segment_begin_and_count(1), None);
     }
 
     /// Keys are order-preserving encodings, so a numeric range is a real
