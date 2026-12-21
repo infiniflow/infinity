@@ -6393,6 +6393,83 @@ mod tests {
         }
     }
 
+    /// A full-text filter combined with a disjunction or negation must keep its
+    /// exact threshold semantics instead of falling back to raw evaluation.
+    #[tokio::test]
+    async fn search_fulltext_filter_honors_threshold_under_disjunction_and_negation() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE fds (id INT, title VARCHAR);",
+            "INSERT INTO fds VALUES (10,'rare alpha'), (20,'rare beta'), (30,'other');",
+            "CREATE INDEX fds_ft ON fds (title) USING FULLTEXT;",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert_eq!(
+            int_ids(
+                &e,
+                "SELECT id FROM fds SEARCH MATCH TEXT('title','rare','topn=10') \
+                 WHERE filter_fulltext('title','rare','threshold=999') OR id IN (20);",
+            )
+            .await,
+            vec![20]
+        );
+        assert_eq!(
+            int_ids(
+                &e,
+                "SELECT id FROM fds SEARCH MATCH TEXT('title','rare','topn=10') \
+                 WHERE filter_fulltext('title','rare','threshold=999') OR title LIKE 'rare beta%';",
+            )
+            .await,
+            vec![20]
+        );
+        let mut negated = int_ids(
+            &e,
+            "SELECT id FROM fds SEARCH MATCH TEXT('title','rare','topn=10') \
+             WHERE NOT filter_fulltext('title','rare','threshold=999');",
+        )
+        .await;
+        negated.sort_unstable();
+        assert_eq!(negated, vec![10, 20]);
+    }
+
+    /// The bare sparse-gram fast path must not bypass a positive threshold.
+    #[tokio::test]
+    async fn bare_sparsegram_fulltext_filter_honors_threshold() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        for sql in [
+            "CREATE TABLE bsg (id INT, body VARCHAR);",
+            "INSERT INTO bsg VALUES (1,'ab'), (2,'ab cd'), (3,'cd');",
+            "CREATE INDEX bsg_std ON bsg (body) USING FULLTEXT;",
+            "CREATE INDEX bsg_grams ON bsg (body) USING FULLTEXT WITH (analyzer='sparsegram-3-3');",
+        ] {
+            e.execute(sql).await.unwrap();
+        }
+        assert!(ids_of(
+            &e,
+            "bsg",
+            "filter_fulltext('body@bsg_grams','ab','threshold=0.0001')",
+        )
+        .await
+        .is_empty());
+        assert!(ids_of(
+            &e,
+            "bsg",
+            "filter_fulltext('body@bsg_grams','ab','threshold=0.0001') AND id > 0",
+        )
+        .await
+        .is_empty());
+        let mut substring = ids_of(&e, "bsg", "filter_fulltext('body@bsg_grams','ab')").await;
+        substring.sort_unstable();
+        assert_eq!(substring, vec![1, 2]);
+    }
+
     /// IVF rows inserted after index creation live in the memory tail; that
     /// candidate path must honor the allowed mask from a full-text filter.
     #[tokio::test]
@@ -6418,6 +6495,14 @@ mod tests {
         )
         .await
         .is_empty());
+        let mut disjunction = int_ids(
+            &e,
+            "SELECT id FROM ivi SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 5, \
+             'filter=filter_fulltext(''doc@ivi_std'', ''rare'', ''threshold=999'') OR id IN (2)');",
+        )
+        .await;
+        disjunction.sort_unstable();
+        assert_eq!(disjunction, vec![2]);
         let mut search_ids = int_ids(
             &e,
             "SELECT id FROM ivi SEARCH MATCH VECTOR (v, [0.0, 0.0], 'float', 'l2', 5, \

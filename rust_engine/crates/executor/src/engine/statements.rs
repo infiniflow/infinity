@@ -4125,6 +4125,32 @@ impl Engine {
                             .any(|o| o.trim().to_ascii_lowercase().starts_with("threshold="));
                         if !sparsegram && !has_threshold {
                             override_rows = None;
+                        } else if sparsegram && has_threshold {
+                            // A positive threshold needs the index-aware BM25
+                            // score; substring matching would ignore it. Use
+                            // the exact provider so the bare form agrees with
+                            // the indexed-scan path.
+                            let schema = self.table_schema(t)?;
+                            let expr = planner::predicate_expr(p, &schema)?;
+                            let mut ids: Vec<u64> = self
+                                .fulltext_filter_rows(t, &expr)
+                                .await?
+                                .into_iter()
+                                .collect();
+                            ids.sort_unstable();
+                            let wanted = if dependent.is_none() {
+                                plan_wanted_schema_cols(&schema, &plan, None)
+                            } else {
+                                None
+                            };
+                            let mut out =
+                                self.fetch_rows_by_ids_wanted(t, &ids, wanted.as_deref())?;
+                            if rowid_col {
+                                for (r, id) in out.iter_mut().zip(ids.iter()) {
+                                    r.push(Value::Int(*id as i64));
+                                }
+                            }
+                            override_rows = Some(out);
                         } else if sparsegram {
                             let schema = self.table_schema(t)?;
                             let needle = query.trim().trim_matches('"').to_lowercase();
@@ -7352,6 +7378,41 @@ impl Engine {
         Ok(out)
     }
 
+    /// Exact row set for predicates that mix `filter_fulltext` leaves with
+    /// shapes the columnar evaluator cannot answer (`IN`, `LIKE`, a negated
+    /// full-text predicate, ...). Full-text leaves keep their index semantics
+    /// (thresholds, named analyzers, literal runs); the rest of the boolean
+    /// tree is evaluated per row.
+    async fn fulltext_aware_filter_rows(
+        &self,
+        table: &str,
+        filters: &[&Expr],
+    ) -> Result<std::collections::HashSet<u64>> {
+        let mut leaves: Vec<&Expr> = Vec::new();
+        for filter in filters {
+            collect_fulltext_leaves(filter, &mut leaves);
+        }
+        let mut resolved: Vec<(&Expr, std::collections::HashSet<u64>)> =
+            Vec::with_capacity(leaves.len());
+        for leaf in leaves {
+            let rows = self.fulltext_filter_rows(table, leaf).await?;
+            resolved.push((leaf, rows));
+        }
+        let mut out = std::collections::HashSet::new();
+        for (seq, row) in self.fetch_rows_with_ids(table).await? {
+            let seq = seq as u64;
+            if filters.iter().all(|filter| {
+                matches!(
+                    eval_filter_with_fulltext(filter, &row, seq, &resolved),
+                    Value::Bool(true)
+                )
+            }) {
+                out.insert(seq);
+            }
+        }
+        Ok(out)
+    }
+
     /// The rows `filters` admit, as a row-id set, or `None` when their shapes
     /// are not columnar-evaluable.
     ///
@@ -7436,17 +7497,19 @@ impl Engine {
             if pure_fulltext(conjunct) {
                 fulltext_filters.push(conjunct);
             } else if crate::engine::state::fulltext_column(conjunct).is_some() {
-                if matches!(conjunct, Expr::Or(..)) {
-                    let Some(set) = self.disjunct_rows(table, conjunct).await? else {
-                        return Ok(None);
-                    };
-                    admitted = Some(match admitted {
-                        None => set,
-                        Some(prev) => prev.intersection(&set).copied().collect(),
-                    });
+                let set = if matches!(conjunct, Expr::Or(..)) {
+                    self.disjunct_rows(table, conjunct).await?
                 } else {
-                    return Ok(None);
-                }
+                    None
+                };
+                let set = match set {
+                    Some(set) => set,
+                    None => self.fulltext_aware_filter_rows(table, &[conjunct]).await?,
+                };
+                admitted = Some(match admitted {
+                    None => set,
+                    Some(prev) => prev.intersection(&set).copied().collect(),
+                });
             } else {
                 other_filters.push(conjunct);
             }
@@ -11231,6 +11294,7 @@ impl Engine {
     /// counts, per-term document frequency) and per-document term frequency
     /// and length, `k1 = 1.2`, `b = 0.75`, and the leaf's `^boost` weight.
     #[allow(clippy::type_complexity)]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn search_field_query_bm25(
         &self,
         table: &str,
@@ -14858,6 +14922,64 @@ fn pure_fulltext(expr: &Expr) -> bool {
         Expr::FullText(..) => true,
         Expr::And(a, b) | Expr::Or(a, b) => pure_fulltext(a) && pure_fulltext(b),
         _ => false,
+    }
+}
+
+fn collect_fulltext_leaves<'a>(expr: &'a Expr, out: &mut Vec<&'a Expr>) {
+    match expr {
+        Expr::FullText(..) => out.push(expr),
+        Expr::And(a, b) | Expr::Or(a, b) => {
+            collect_fulltext_leaves(a, out);
+            collect_fulltext_leaves(b, out);
+        }
+        Expr::Not(a) => collect_fulltext_leaves(a, out),
+        _ => {}
+    }
+}
+
+/// `Expr::eval` with each `FullText` leaf answered by its exact index row set,
+/// preserving three-valued boolean logic for the remaining tree.
+fn eval_filter_with_fulltext(
+    expr: &Expr,
+    row: &[Value],
+    row_id: u64,
+    leaves: &[(&Expr, std::collections::HashSet<u64>)],
+) -> Value {
+    match expr {
+        Expr::FullText(..) => {
+            let matched = leaves
+                .iter()
+                .find(|(leaf, _)| std::ptr::eq(*leaf, expr))
+                .is_some_and(|(_, rows)| rows.contains(&row_id));
+            Value::Bool(matched)
+        }
+        Expr::And(a, b) => {
+            let (x, y) = (
+                eval_filter_with_fulltext(a, row, row_id, leaves),
+                eval_filter_with_fulltext(b, row, row_id, leaves),
+            );
+            match (x, y) {
+                (Value::Bool(false), _) | (_, Value::Bool(false)) => Value::Bool(false),
+                (Value::Bool(true), Value::Bool(true)) => Value::Bool(true),
+                _ => Value::Null,
+            }
+        }
+        Expr::Or(a, b) => {
+            let (x, y) = (
+                eval_filter_with_fulltext(a, row, row_id, leaves),
+                eval_filter_with_fulltext(b, row, row_id, leaves),
+            );
+            match (x, y) {
+                (Value::Bool(true), _) | (_, Value::Bool(true)) => Value::Bool(true),
+                (Value::Bool(false), Value::Bool(false)) => Value::Bool(false),
+                _ => Value::Null,
+            }
+        }
+        Expr::Not(a) => match eval_filter_with_fulltext(a, row, row_id, leaves) {
+            Value::Bool(b) => Value::Bool(!b),
+            _ => Value::Null,
+        },
+        _ => expr.eval(row),
     }
 }
 

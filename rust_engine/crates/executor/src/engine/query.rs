@@ -3652,7 +3652,15 @@ impl Engine {
                 (Some(catalog), false) => planner::optimize::Optimizer::with_catalog(catalog, None),
                 (None, false) => planner::optimize::Optimizer::with_default_rules(),
             };
-            optimizer.optimize(plan)?
+            let plan = optimizer.optimize(plan)?;
+            // SEARCH already applied its WHERE predicate through the exact
+            // index-aware row mask. Leaving the planner's Filter in place
+            // re-evaluates full-text leaves with the raw tokenizer fallback.
+            if search.is_some() {
+                strip_search_where_filter(plan)
+            } else {
+                plan
+            }
         };
         // `ResultCacheGetter` is registered last in the reference's optimizer
         // list, so it keys the *rewritten* nodes the scan actually produces.
@@ -3843,5 +3851,72 @@ fn expr_has_fulltext_call(e: &ExprAst) -> bool {
         }
         ExprAst::Not(x) => expr_has_fulltext_call(x),
         _ => false,
+    }
+}
+
+/// Removes the planner's `WHERE` filter from a `SEARCH` plan: the search
+/// executor already applied that predicate with index-aware full-text
+/// semantics, so keeping the `Filter` would re-evaluate full-text leaves via
+/// the raw tokenizer fallback. A `HAVING` filter (directly above `Aggregate`)
+/// is preserved.
+fn strip_search_where_filter(plan: LogicalPlan) -> LogicalPlan {
+    match plan {
+        LogicalPlan::Filter { input, predicate } => {
+            let input = strip_search_where_filter(*input);
+            if matches!(input, LogicalPlan::Aggregate { .. }) {
+                LogicalPlan::Filter {
+                    input: Box::new(input),
+                    predicate,
+                }
+            } else {
+                input
+            }
+        }
+        LogicalPlan::Projection {
+            input,
+            exprs,
+            names,
+        } => LogicalPlan::Projection {
+            input: Box::new(strip_search_where_filter(*input)),
+            exprs,
+            names,
+        },
+        LogicalPlan::Aggregate {
+            input,
+            group_keys,
+            group_names,
+            aggs,
+        } => LogicalPlan::Aggregate {
+            input: Box::new(strip_search_where_filter(*input)),
+            group_keys,
+            group_names,
+            aggs,
+        },
+        LogicalPlan::Sort { input, keys } => LogicalPlan::Sort {
+            input: Box::new(strip_search_where_filter(*input)),
+            keys,
+        },
+        LogicalPlan::Limit { input, n } => LogicalPlan::Limit {
+            input: Box::new(strip_search_where_filter(*input)),
+            n,
+        },
+        LogicalPlan::Offset { input, n } => LogicalPlan::Offset {
+            input: Box::new(strip_search_where_filter(*input)),
+            n,
+        },
+        LogicalPlan::Join {
+            left,
+            right,
+            left_key,
+            right_key,
+            left_width,
+        } => LogicalPlan::Join {
+            left: Box::new(strip_search_where_filter(*left)),
+            right: Box::new(strip_search_where_filter(*right)),
+            left_key,
+            right_key,
+            left_width,
+        },
+        other => other,
     }
 }
