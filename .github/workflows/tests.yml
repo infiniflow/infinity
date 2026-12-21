@@ -1,9 +1,23 @@
 name: tests
 
 on:
-  # C++ CI is manual only. PR events (including the `ci` label) and pushes to
-  # main / release branches must not build the C++ engine.
-  workflow_dispatch:
+  push:
+    branches:
+      - 'main'
+      - '*.*.*'
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - '*.mdx'
+  # The only difference between pull_request and pull_request_target is the context in which the workflow runs:
+  # — pull_request_target workflows use the workflow files from the default branch, and secrets are available.
+  # — pull_request workflows use the workflow files from the pull request branch, and secrets are unavailable.
+  pull_request:
+    types: [ synchronize, ready_for_review, labeled ]
+    paths-ignore:
+      - 'docs/**'
+      - '*.md'
+      - '*.mdx'
 
 permissions:
   contents: read
@@ -19,6 +33,7 @@ concurrency:
 jobs:
   code_static_check:
     name: code_static_check
+    if: ${{ github.event_name != 'pull_request' || (github.event.pull_request.draft == false && contains(github.event.pull_request.labels.*.name, 'ci') && (github.event.action != 'labeled' || github.event.label.name == 'ci')) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
