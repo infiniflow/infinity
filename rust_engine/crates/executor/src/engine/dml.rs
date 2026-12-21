@@ -263,22 +263,31 @@ impl Engine {
                 segment_id: segment as u32,
                 chunks: vec![record.clone()],
             };
-            if self
+            // Open the file **before** publishing the catalog record: the
+            // catalog is the source of truth for readers (`catalog_index_files`),
+            // so a record whose file cannot be opened would make a later reload
+            // drop the segment's rows. A failed append after a successful open
+            // leaves at most an orphan chunk file (the id is consumed and never
+            // reused), which is inert.
+            let Ok(reader) =
+                storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
+            else {
+                continue;
+            };
+            if let Err(error) = self
                 .storage
                 .catalog
                 .append_index_chunk(&set, &index, &record)
-                .is_err()
             {
+                common::log_error!(
+                    "secondary pgm dump: {table} index {index_id} segment {segment}: {error}"
+                );
                 continue;
             }
-            if let Ok(reader) =
-                storage::secondary_segment::SecondarySegmentReader::open_with_kind(&path, kind)
-            {
-                // The chunk's offsets are already segment-relative, so the base
-                // is the segment alone; its `ChunkIndexMetaInfo` covers every
-                // row the segment holds.
-                readers.push((segment << 32, Arc::new(reader)));
-            }
+            // The chunk's offsets are already segment-relative, so the base
+            // is the segment alone; its `ChunkIndexMetaInfo` covers every
+            // row the segment holds.
+            readers.push((segment << 32, Arc::new(reader)));
         }
         readers
     }
