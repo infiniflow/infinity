@@ -4414,6 +4414,19 @@ pub(crate) fn plaid_memory_budget() -> usize {
     })
 }
 
+/// Heap an SMVE (projection matrix + encoded documents + BMP) may occupy.
+/// Over budget the in-memory SMVE falls back to the exact scan instead of
+/// growing without bound.
+pub(crate) fn smve_memory_budget() -> usize {
+    static BUDGET: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *BUDGET.get_or_init(|| {
+        std::env::var("INFINITY_SMVE_MAX_BYTES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1_000_000_000)
+    })
+}
+
 pub(crate) fn multivector_doc_bytes(doc: &[Vec<f32>]) -> usize {
     doc.iter().map(|t| t.len() * 4 + 4).sum()
 }
@@ -4557,7 +4570,7 @@ impl MultiVectorIndex {
             }
         }
         // `SMVEIndexInMem::BuildFromColumn` runs per inserted block; the BMP
-        // accepts one document at a time.
+        // accepts one document at a time, incrementally (no per-row rebuild).
         if let Some(index) = self.smve.as_mut() {
             let label = index.row_count() as u32;
             if replacing || index.add_document(label, &doc).is_err() {
@@ -4565,6 +4578,13 @@ impl MultiVectorIndex {
                 self.smve_seqs.clear();
             } else {
                 self.smve_seqs.push(seq);
+                // Check the memory budget at power-of-two growth points so
+                // `heap_bytes` is amortised over the writes, not paid per row.
+                if index.row_count().is_power_of_two() && index.heap_bytes() > smve_memory_budget()
+                {
+                    self.smve = None;
+                    self.smve_seqs.clear();
+                }
             }
         }
         if let Some(old) = self.tail.remove(&seq) {
@@ -4799,6 +4819,13 @@ impl MultiVectorIndex {
     }
 
     /// C++: `SMVEIndexInMem::BuildFromColumn` over the buffered documents.
+    ///
+    /// Only a full build over every row is valid. Once rows have been sealed,
+    /// `tail` holds just the rows written since that dump; building over it
+    /// would replace the whole-column SMVE index with a partial one and drop
+    /// every earlier row from the indexed answers. Append-only writes after a
+    /// build already update `self.smve` in place, so an existing index is kept
+    /// as is.
     pub(crate) fn build_smve(&mut self) {
         if std::env::var_os("INFINITY_DEBUG_PLAN").is_some() {
             eprintln!(
@@ -4807,20 +4834,24 @@ impl MultiVectorIndex {
                 self.tail.len()
             );
         }
+        if self.smve.is_some() || !self.sealed.is_empty() {
+            return;
+        }
         let Some(cfg) = self.smve_config else {
             return;
         };
-        let mut docs: Vec<(u32, Vec<Vec<f32>>)> = Vec::with_capacity(self.tail.len());
+        let mut docs: Vec<(u32, &[Vec<f32>])> = Vec::with_capacity(self.tail.len());
         let mut seqs = Vec::with_capacity(self.tail.len());
         for (i, (seq, doc)) in self.tail.iter().enumerate() {
             seqs.push(*seq);
-            docs.push((i as u32, doc.clone()));
+            docs.push((i as u32, doc.as_slice()));
         }
         if docs.is_empty() {
             return;
         }
         let mut index = index::smve::SmveIndex::new(cfg.width, cfg.topk, self.dims as u32);
-        if index.build_from_column(&docs).is_ok() {
+        if index.build_from_column_refs(&docs).is_ok() && index.heap_bytes() <= smve_memory_budget()
+        {
             self.smve = Some(index);
             self.smve_seqs = seqs;
         }
@@ -5073,14 +5104,28 @@ impl MultiVectorIndex {
         // `exact` callback supplies that score here.
         if let Some(index) = &self.smve {
             if index.row_count() == self.smve_seqs.len() {
-                materialization::reserve_elements::<bool>(self.smve_seqs.len())?;
-                materialization::reserve(index.search_workspace_bytes(query.len(), topn, 5))?;
-                let permitted: Vec<bool> = self
-                    .smve_seqs
-                    .iter()
-                    .map(|seq| !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq)))
-                    .collect();
-                let (scores, docs) = index.search(query, k.max(1), 5, Some(&permitted));
+                let filter_active = !dead.is_empty() || allowed.is_some();
+                let permitted: Option<Vec<bool>> = if filter_active {
+                    materialization::reserve_elements::<bool>(self.smve_seqs.len())?;
+                    Some(
+                        self.smve_seqs
+                            .iter()
+                            .map(|seq| {
+                                !dead.contains(*seq) && allowed.is_none_or(|set| set.contains(seq))
+                            })
+                            .collect(),
+                    )
+                } else {
+                    None
+                };
+                let candidate_k = k.max(1).saturating_mul(5);
+                materialization::reserve(index.search_workspace_bytes(
+                    query.len(),
+                    candidate_k,
+                    1,
+                ))?;
+                let (scores, docs) =
+                    index.search_candidates(query, candidate_k, permitted.as_deref());
                 materialization::reserve_elements::<(u64, f32)>(docs.len())?;
                 let mut hits: Vec<(u64, f32)> = docs
                     .iter()
@@ -5090,8 +5135,8 @@ impl MultiVectorIndex {
                     })
                     .filter(|(seq, _)| !dead.contains(*seq))
                     .collect();
-                // The BMP ranks candidates; the score the caller sees is the
-                // exact one, read from the column.
+                // All over-fetched candidates are exact re-ranked; truncating
+                // to `k` before this step made `overfetch` pure cost.
                 if let Some(rank) = exact.as_mut() {
                     rerank_tensor_hits(&mut hits, *rank)?;
                 }
@@ -5374,6 +5419,10 @@ pub(crate) struct SparseIndex {
     /// the rows it scanned (NULL included) and the write hook bumps it per row
     /// it is handed, so it can only run ahead of the truth, never behind it.
     pub(crate) scanned_rows: usize,
+    /// Set when the tail saw a replacement/out-of-order insert or a removal:
+    /// the cached `tail_index` can only be extended by appending new keys in
+    /// order, so such a change requires a full rebuild on the next search.
+    pub(crate) tail_rebuild_needed: std::sync::atomic::AtomicBool,
 }
 
 /// The in-memory `BMPAlg` over the sparse tail, plus the `ROW_ID` of each
@@ -5453,6 +5502,7 @@ impl SparseIndex {
             tail_generation: 0,
             tail_index: std::sync::Mutex::new(None),
             scanned_rows: 0,
+            tail_rebuild_needed: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -5472,6 +5522,13 @@ impl SparseIndex {
     }
 
     pub(crate) fn insert(&mut self, seq: u64, doc: Vec<(i32, f32)>) {
+        use std::sync::atomic::Ordering;
+        let replaced = self.tail.contains_key(&seq);
+        let out_of_order =
+            !replaced && self.tail.keys().next_back().is_some_and(|last| seq < *last);
+        if replaced || out_of_order {
+            self.tail_rebuild_needed.store(true, Ordering::Relaxed);
+        }
         if let Some(old) = self.tail.remove(&seq) {
             self.tail_bytes = self.tail_bytes.saturating_sub(sparse_doc_bytes(&old));
         }
@@ -5481,7 +5538,9 @@ impl SparseIndex {
     }
 
     pub(crate) fn remove(&mut self, seq: u64) {
+        use std::sync::atomic::Ordering;
         if let Some(old) = self.tail.remove(&seq) {
+            self.tail_rebuild_needed.store(true, Ordering::Relaxed);
             self.tail_bytes = self.tail_bytes.saturating_sub(sparse_doc_bytes(&old));
             self.tail_generation += 1;
         }
@@ -5525,10 +5584,9 @@ impl SparseIndex {
                 let Ok(map) = storage::chunk_store::chunk_store().open(path) else {
                     continue;
                 };
-                // The reader builds owned forward and inverted tables from
-                // the mapped file. Allow for their descriptors and the
-                // temporary decode arrays as well as the encoded entries.
-                materialization::reserve(map.len().saturating_mul(8))?;
+                // The reader builds flat owned tables from the mapped file
+                // (roughly the encoded size plus allocator slack).
+                materialization::reserve(map.len().saturating_mul(2))?;
                 storage::bmp::BmpReader::from_bytes(&map, self.width)
             } else {
                 storage::bmp::BmpReader::open(path, self.width)
@@ -5577,6 +5635,12 @@ impl SparseIndex {
                 .push((seq & 0xffff_ffff, doc));
         }
         self.tail_bytes = 0;
+        // Drop the tail's in-memory BmpAlg together with the tail itself: it
+        // otherwise stayed resident until the next query noticed the stale
+        // generation.
+        *self.tail_index.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        self.tail_rebuild_needed
+            .store(false, std::sync::atomic::Ordering::Relaxed);
         self.tail_generation += 1;
         for (segment, mut docs) in by_segment {
             docs.sort_by_key(|(row, _)| *row);
@@ -5626,22 +5690,29 @@ impl SparseIndex {
         allowed: Option<&common::RowMask>,
     ) -> Result<Vec<(u64, f32)>> {
         let mut hits: Vec<(u64, f32)> = Vec::new();
+        let filtered = !dead.is_empty() || allowed.is_some();
         for (segment, reader) in &self.sealed {
             materialization::reserve(reader.search_workspace_bytes(query.len(), k))?;
             materialization::reserve_elements::<(u64, f32)>(k.min(reader.doc_count()))?;
-            // Filter tombstones and `allowed` inside the BMP search so
-            // excluded rows never occupy top-k slots or skew `alpha` early
-            // stopping.
-            for (row, score) in reader.search_filtered(query, k, options, |row| {
-                let seq = (segment << 32) | u64::from(row as u32);
-                !dead.contains(seq) && allowed.is_none_or(|mask| mask.contains(seq))
-            }) {
+            let rows: Vec<(usize, f32)> = if filtered {
+                // Filter tombstones and `allowed` inside the BMP search so
+                // excluded rows never occupy top-k slots or skew `alpha`
+                // early stopping.
+                reader.search_filtered(query, k, options, |row| {
+                    let seq = (segment << 32) | u64::from(row as u32);
+                    !dead.contains(seq) && allowed.is_none_or(|mask| mask.contains(seq))
+                })
+            } else {
+                reader.search(query, k, options)
+            };
+            for (row, score) in rows {
                 let seq = (segment << 32) | u64::from(row as u32);
                 hits.push((seq, score));
             }
         }
-        // The memory segment is the reference's in-memory `BMPAlg`: rebuild it
-        // when the tail changed since the last query.
+        // The memory segment is the reference's in-memory `BMPAlg`. It is
+        // extended in place for ordinary appends; only replacements/removals
+        // (which cannot be applied to block maxima incrementally) rebuild it.
         materialization::reserve_elements::<(u32, f32)>(query.len())?;
         let qv: Vec<(u32, f32)> = query.iter().map(|(t, v)| (*t as u32, *v)).collect();
         let mut guard = self.tail_index.lock().unwrap();
@@ -5650,24 +5721,64 @@ impl SparseIndex {
             .map(|t| t.generation != self.tail_generation)
             .unwrap_or(true)
         {
-            // Each nonzero can have its own postings and forward group in
-            // addition to copies of the document. Empty documents still
-            // have sequence ids and vector headers.
-            materialization::reserve(self.tail_bytes.saturating_mul(64))?;
-            materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(self.tail.len())?;
-            let mut alg = index::sparse::BmpAlg::new(index::sparse::BMP_BLOCK_SIZE);
-            let mut seqs = Vec::with_capacity(self.tail.len());
-            for (seq, doc) in &self.tail {
-                let doc32: Vec<(u32, f32)> = doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
-                alg.add_doc(&doc32);
-                seqs.push(*seq);
+            let mut incremental_ok = false;
+            if !self
+                .tail_rebuild_needed
+                .load(std::sync::atomic::Ordering::Relaxed)
+            {
+                if let Some(tail) = guard.as_mut() {
+                    let added = self.tail.len().saturating_sub(tail.seqs.len());
+                    if added > 0 {
+                        materialization::reserve(added.saturating_mul(64))?;
+                        materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(added)?;
+                    }
+                    let last = tail.seqs.last().copied();
+                    let add = |tail: &mut SparseTailBmp, seq: u64, doc: &Vec<(i32, f32)>| {
+                        let doc32: Vec<(u32, f32)> =
+                            doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
+                        tail.alg.add_doc(&doc32);
+                        tail.seqs.push(seq);
+                    };
+                    if let Some(last) = last {
+                        for (seq, doc) in self
+                            .tail
+                            .range((std::ops::Bound::Excluded(last), std::ops::Bound::Unbounded))
+                        {
+                            add(tail, *seq, doc);
+                        }
+                    } else {
+                        for (seq, doc) in &self.tail {
+                            add(tail, *seq, doc);
+                        }
+                    }
+                    incremental_ok = tail.seqs.len() == self.tail.len();
+                    if incremental_ok {
+                        tail.generation = self.tail_generation;
+                    }
+                }
             }
-            alg.build();
-            *guard = Some(SparseTailBmp {
-                generation: self.tail_generation,
-                alg,
-                seqs,
-            });
+            if !incremental_ok {
+                // Each nonzero can have its own postings and forward group in
+                // addition to copies of the document. Empty documents still
+                // have sequence ids and vector headers.
+                materialization::reserve(self.tail_bytes.saturating_mul(64))?;
+                materialization::reserve_elements::<(u64, Vec<(u32, f32)>)>(self.tail.len())?;
+                let mut alg = index::sparse::BmpAlg::new(index::sparse::BMP_BLOCK_SIZE);
+                let mut seqs = Vec::with_capacity(self.tail.len());
+                for (seq, doc) in &self.tail {
+                    let doc32: Vec<(u32, f32)> = doc.iter().map(|(t, v)| (*t as u32, *v)).collect();
+                    alg.add_doc(&doc32);
+                    seqs.push(*seq);
+                }
+                alg.build();
+                *guard = Some(SparseTailBmp {
+                    generation: self.tail_generation,
+                    alg,
+                    seqs,
+                });
+                self.tail_rebuild_needed
+                    .store(false, std::sync::atomic::Ordering::Relaxed);
+            }
         }
         if let Some(tail) = guard.as_ref() {
             materialization::reserve(index::sparse::search_workspace_bytes(

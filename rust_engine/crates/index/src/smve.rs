@@ -83,19 +83,34 @@ pub fn smve_transform(
     }
     let mut sparse = vec![0f32; n_tokens * width];
     let keep = topk.min(width);
+    // Column-major traversal: each projection column is read from memory once
+    // and dotted with every token. The old token-major loop streamed the whole
+    // `dim × width` matrix (6+ MB at dim=768, width=2048) once per token, which
+    // dominated both build and query for real token counts.
+    let mut column_scores = vec![0f32; n_tokens];
+    for j in 0..width {
+        let col = &projection_matrix[j * dim..(j + 1) * dim];
+        for t in 0..n_tokens {
+            let token = &tensor[t * dim..(t + 1) * dim];
+            column_scores[t] = crate::simd::ip(token, col);
+        }
+        for t in 0..n_tokens {
+            let score = column_scores[t];
+            if keep > 0 {
+                sparse[t * width + j] = score;
+            }
+        }
+    }
+    // Per-token top-k sparsification. `sparse` already holds the column-major
+    // dot products, so read them per token, then zero the row and scatter only
+    // the kept values.
+    let mut best: Vec<(f32, u32)> = Vec::with_capacity(keep + 1);
     for t in 0..n_tokens {
-        let token = &tensor[t * dim..(t + 1) * dim];
-        // A token keeps its `topk` best-scoring columns out of `width`, and
-        // `width` is 2048 by default. Sorting all of them per token put an
-        // O(width log width) sort on the build for a result of `topk` entries;
-        // a bounded insertion keeps the same set in O(width * topk).
-        let mut best: Vec<(f32, u32)> = Vec::with_capacity(keep + 1);
+        let base = t * width;
+        best.clear();
         let mut worst = f32::NEG_INFINITY;
         for j in 0..width {
-            let col = &projection_matrix[j * dim..(j + 1) * dim];
-            // SIMD inner product: this is `n_tokens * width` calls per build
-            // (2048 columns by default), the whole cost of `smve_transform`.
-            let score = crate::simd::ip(token, col);
+            let score = sparse[base + j];
             if best.len() == keep && score <= worst {
                 continue;
             }
@@ -106,8 +121,9 @@ pub fn smve_transform(
                 worst = best.last().map(|(s, _)| *s).unwrap_or(f32::NEG_INFINITY);
             }
         }
+        sparse[base..base + width].fill(0.0);
         for &(score, idx) in best.iter() {
-            sparse[t * width + idx as usize] = score;
+            sparse[base + idx as usize] = score;
         }
     }
     let mut indices = Vec::new();
@@ -186,10 +202,16 @@ impl SmveIndex {
     /// C++: `SMVEIndexInMem::BuildFromColumn` — the sparse code of each
     /// document is its average-pooled SMVE transform.
     pub fn build_from_column(&mut self, docs: &[(u32, Vec<Vec<f32>>)]) -> Result<usize> {
-        // `add_document` rebuilds the BMP so the incremental insert path can
-        // query right after one row; a bulk build must not pay that per row -
-        // 20k rows of full rebuilds was 4.2 s, the whole SMVE build.
-        //
+        let refs: Vec<(u32, &[Vec<f32>])> = docs
+            .iter()
+            .map(|(row, tokens)| (*row, tokens.as_slice()))
+            .collect();
+        self.build_from_column_refs(&refs)
+    }
+
+    /// `build_from_column` over borrowed token rows: avoids cloning the whole
+    /// tensor tail just to encode it.
+    pub fn build_from_column_refs(&mut self, docs: &[(u32, &[Vec<f32>])]) -> Result<usize> {
         // The transform only reads the projection matrix, so the documents are
         // independent: encode them across the available parallelism and add
         // the codes in order, which keeps the BMP's document ids stable.
@@ -214,7 +236,7 @@ impl SmveIndex {
                     rest = tail;
                     handles.push(scope.spawn(move || {
                         for (offset, slot) in mine.iter_mut().enumerate() {
-                            *slot = Some(index.encode_tokens(&docs[start + offset].1));
+                            *slot = Some(index.encode_tokens(docs[start + offset].1));
                         }
                     }));
                     start = end;
@@ -280,7 +302,13 @@ impl SmveIndex {
         self.bmp.add_doc(&entries);
         self.docs.push((row_id, entries));
         self.labels.push(row_id);
-        self.bmp.build();
+        // Do NOT rebuild thresholds here: `BmpAlg::build` sorts/scans every
+        // posting, so doing it per inserted row made incremental SMVE inserts
+        // quadratic. Append-only updates keep the previous thresholds (a safe
+        // lower bound); `BmpAlg::add_doc` refreshes them on doubling.
+        if !self.bmp.is_optimized() && self.labels.len() >= 256 {
+            self.bmp.build();
+        }
         self.built = true;
         Ok(())
     }
@@ -315,16 +343,17 @@ impl SmveIndex {
 
     /// C++: `SMVEIndexInMem::Search`.
     ///
-    /// The query transform is sum-pooled; BMP returns `top_k * overfetch`
-    /// candidates, the bitmask filters them, and the best `top_k` are kept.
-    pub fn search(
+    /// The query transform is sum-pooled; BMP returns up to `candidate_k`
+    /// candidates ordered by the approximate sparse score. The caller exact
+    /// re-ranks all of them (`search_candidates`) so `overfetch` actually buys
+    /// recall instead of being truncated before re-ranking.
+    pub fn search_candidates(
         &self,
         query: &[Vec<f32>],
-        top_k: usize,
-        overfetch: usize,
+        candidate_k: usize,
         allowed: Option<&[bool]>,
     ) -> (Vec<f32>, Vec<u32>) {
-        if !self.built || top_k == 0 {
+        if !self.built || candidate_k == 0 {
             return (Vec::new(), Vec::new());
         }
         let flat: Vec<f32> = query.iter().flatten().copied().collect();
@@ -343,13 +372,15 @@ impl SmveIndex {
             return (Vec::new(), Vec::new());
         }
         let query: Vec<(u32, f32)> = smve.indices.into_iter().zip(smve.values).collect();
-        let candidate = top_k.saturating_mul(overfetch.max(1));
         let options = BmpSearchOptions {
             alpha: 1.0,
             beta: 1.0,
             use_tail: true,
         };
-        // Translate the row-id filter to BMP document ids.
+        // Translate the row-id filter to BMP document ids. No filter means
+        // `None` all the way down: building an all-true `Vec<bool>` of the whole
+        // column on every query was O(N) per lookup and disabled the k-th
+        // threshold in the BMP search.
         let bmp_allowed: Option<Vec<bool>> = allowed.map(|a| {
             self.labels
                 .iter()
@@ -358,24 +389,51 @@ impl SmveIndex {
         });
         let mut hits: Vec<(u32, f32)> = self
             .bmp
-            .search_knn_filtered(&query, candidate, options, bmp_allowed.as_deref())
+            .search_knn_filtered(&query, candidate_k, options, bmp_allowed.as_deref())
             .into_iter()
             .filter_map(|(doc, score)| self.labels.get(doc).map(|label| (*label, score)))
             .collect();
         hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        hits.truncate(top_k);
         (
             hits.iter().map(|(_, score)| *score).collect(),
             hits.iter().map(|(id, _)| *id).collect(),
         )
     }
 
+    pub fn search(
+        &self,
+        query: &[Vec<f32>],
+        top_k: usize,
+        overfetch: usize,
+        allowed: Option<&[bool]>,
+    ) -> (Vec<f32>, Vec<u32>) {
+        let candidate_k = top_k.saturating_mul(overfetch.max(1));
+        let (scores, docs) = self.search_candidates(query, candidate_k, allowed);
+        let n = top_k.min(docs.len());
+        (scores[..n].to_vec(), docs[..n].to_vec())
+    }
+
+    /// Resident heap bytes of the projection matrix, encoded documents, label
+    /// table and the underlying BMP index.
+    pub fn heap_bytes(&self) -> usize {
+        let docs = self
+            .docs
+            .iter()
+            .map(|(_, entries)| {
+                size_of::<(u32, f32)>() * entries.capacity() + size_of::<(u32, Vec<(u32, f32)>)>()
+            })
+            .sum::<usize>();
+        std::mem::size_of::<Self>()
+            + self.projection_matrix.capacity() * size_of::<f32>()
+            + self.labels.capacity() * size_of::<u32>()
+            + self.docs.capacity() * size_of::<(u32, Vec<(u32, f32)>)>()
+            + docs
+            + self.bmp.heap_bytes()
+    }
+
     /// C++: `SMVEIndexInMem::GetSizeInBytes`.
     pub fn size_in_bytes(&self) -> usize {
-        std::mem::size_of::<Self>()
-            + self.width as usize * self.embedding_dim as usize * 4
-            + self.labels.len() * 4
-            + self.bmp.len() * 16
+        self.heap_bytes()
     }
 
     /// The `dim × width` projection matrix (the reference's own sequence).
@@ -463,6 +521,32 @@ mod tests {
         let (_, ids) = index.search(&query, 3, 4, Some(&allowed));
         assert_eq!(ids, vec![5]);
         assert!(index.size_in_bytes() > 0);
+        assert!(index.heap_bytes() > 0);
+    }
+
+    #[test]
+    fn incremental_adds_after_build_are_searchable_and_keep_candidates() {
+        let mut data = docs(40);
+        let mut index = SmveIndex::new(64, 8, 8);
+        index.build_from_column(&data).unwrap();
+        let query = data[7].1.clone();
+        let (_, ids) = index.search(&query, 2, 5, None);
+        assert_eq!(ids.len(), 2);
+        // Candidate retrieval returns the over-fetched set, sorted.
+        let (cand_scores, cand_ids) = index.search_candidates(&query, 10, None);
+        assert!(cand_ids.len() >= 2 && cand_ids.len() <= 10);
+        assert!(cand_scores.windows(2).all(|w| w[0] >= w[1]));
+        assert!(cand_ids.contains(&7));
+
+        // Append a document after the build (the incremental insert path):
+        // no per-row rebuild, and the new row must be visible immediately.
+        let mut new_doc = data[7].1.clone();
+        new_doc[0][0] = 5.0;
+        data.push((40, new_doc.clone()));
+        index.add_document(40, &new_doc).unwrap();
+        assert_eq!(index.row_count(), 41);
+        let (_, ids) = index.search(&data[40].1, 1, 5, None);
+        assert_eq!(ids.first().copied(), Some(40));
     }
 
     /// The projection matrix is written into the chunk, so it has to be the

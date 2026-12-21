@@ -11473,6 +11473,42 @@ mod tests {
         assert_eq!(indexed[0], baseline[0]);
     }
 
+    /// APPEND + dump must not replace the whole-column SMVE index with one
+    /// built only over the new tail rows.
+    #[tokio::test]
+    async fn smve_incremental_rows_survive_a_dump() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE smv (id INT, t TENSOR(FLOAT,4));")
+            .await
+            .unwrap();
+        let mut values = vec!["(0, [[1.0,0.0,0.0,0.0]])".to_string()];
+        for i in 1..24 {
+            values.push(format!("({i}, [[0.0,1.0,0.5,0.0]])"));
+        }
+        e.execute(&format!("INSERT INTO smv VALUES {};", values.join(",")))
+            .await
+            .unwrap();
+        e.execute("CREATE INDEX smv_t ON smv (t) USING SMVE WITH (width = 64, topk = 8);")
+            .await
+            .unwrap();
+        let q = "SELECT id FROM smv SEARCH MATCH TENSOR \
+                 (t, [[1.0,0.0,0.0,0.0]], 'float', 'maxsim', 'topn=1');";
+        let before = rows(&e, q).await;
+        assert_eq!(before, vec![vec!["0".to_string()]]);
+
+        e.execute("INSERT INTO smv VALUES (99, [[0.0,0.0,0.0,0.0]]);")
+            .await
+            .unwrap();
+        // The append is served from the updated in-memory SMVE index.
+        assert_eq!(rows(&e, q).await, before);
+        e.dump_all_memory_indexes().await;
+        // After the dump the earlier rows must still answer through the index.
+        assert_eq!(rows(&e, q).await, before);
+    }
+
     /// The multi-vector index is built once (first use), appended at write time,
     /// and dumped by `flush()`; queries never rebuild it.
     #[tokio::test]

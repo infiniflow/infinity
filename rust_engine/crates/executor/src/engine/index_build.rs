@@ -7162,8 +7162,9 @@ impl Engine {
         for im in indexes {
             let bmp = im.index_type.eq_ignore_ascii_case("BMP")
                 || im.index_type.eq_ignore_ascii_case("SPARSE");
-            let plaid = im.index_type.eq_ignore_ascii_case("PLAID");
-            if !((bmp && sparse_full.contains(&im.id)) || (plaid && mv_full.contains(&im.id))) {
+            let mv_kind = im.index_type.eq_ignore_ascii_case("PLAID")
+                || im.index_type.eq_ignore_ascii_case("SMVE");
+            if !((bmp && sparse_full.contains(&im.id)) || (mv_kind && mv_full.contains(&im.id))) {
                 continue;
             }
             // The **dump transaction**, not the chunk writer: it seals this
