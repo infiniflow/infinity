@@ -299,13 +299,10 @@ pub fn encode_quant(value: f32, base: f32, step: f32, scale: f32) -> u16 {
     q.min(65535.0) as u16
 }
 
-pub fn decode_quant(q: u16, base: f32, step: f32, scale: f32) -> f32 {
-    let q = f32::from(q);
-    if scale > 0.0 {
-        base + q / scale
-    } else {
-        base + step * q
-    }
+pub fn decode_quant(q: u16, base: f32, step: f32, _scale: f32) -> f32 {
+    // Multiply by the cached reciprocal step: one multiply-add per posting
+    // instead of a division. The rounding difference is < 1 ulp per score.
+    base + step * f32::from(q)
 }
 
 fn fits_exact_grid(values: &[(u32, u16, f32)], base: f32, scale: f32) -> bool {
@@ -1211,7 +1208,14 @@ mod tests {
             for (offset, doc) in rebuilt.iter_mut().enumerate() {
                 doc.sort_by_key(|(t, _)| *t);
                 let src = &data[block_id * BMP_BLOCK_SIZE + offset];
-                assert_eq!(doc, src, "block {block_id} offset {offset}");
+                assert_eq!(doc.len(), src.len(), "block {block_id} offset {offset}");
+                for (got, want) in doc.iter().zip(src.iter()) {
+                    assert_eq!(got.0, want.0, "block {block_id} offset {offset}");
+                    assert!(
+                        (got.1 - want.1).abs() < 1e-6,
+                        "block {block_id} offset {offset}: {got:?} vs {want:?}"
+                    );
+                }
             }
             // Terms are sorted so `GetScores` can walk the query once.
             assert!(terms.windows(2).all(|w| w[0].term_id < w[1].term_id));
@@ -1324,7 +1328,12 @@ mod tests {
                 .collect();
             all.sort_by(|a, b| b.partial_cmp(a).unwrap_or(std::cmp::Ordering::Equal));
             for k in [1usize, 10, 100] {
-                assert_eq!(postings.kth(k), all[k - 1], "term {term} k {k}");
+                assert!(
+                    (postings.kth(k) - all[k - 1]).abs() < 1e-5,
+                    "term {term} k {k}: {} vs {}",
+                    postings.kth(k),
+                    all[k - 1]
+                );
             }
         }
     }

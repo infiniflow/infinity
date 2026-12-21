@@ -10870,6 +10870,58 @@ mod tests {
         }
     }
 
+    /// `OPTIMIZE` folds multiple BMP chunks of a segment into one chunk and a
+    /// cold reopen answers from the merged image.
+    #[tokio::test]
+    async fn sparse_optimize_merges_bmp_chunks() {
+        let dir = tempdir().unwrap();
+        let q = "SELECT id FROM spm SEARCH MATCH SPARSE (v, [0:1.0], 'ip', 3);";
+        let query_rows;
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute("CREATE TABLE spm (id INT, v SPARSE(FLOAT, 16));")
+                .await
+                .unwrap();
+            e.execute("CREATE INDEX idx ON spm (v) USING BMP;")
+                .await
+                .unwrap();
+            for batch in 0..3 {
+                for i in 0..8 {
+                    e.execute(&format!(
+                        "INSERT INTO spm VALUES ({}, [0:1.0, {}:1.0]);",
+                        batch * 8 + i,
+                        batch + 1
+                    ))
+                    .await
+                    .unwrap();
+                }
+                e.dump_index_transaction("spm", "idx").await.unwrap();
+            }
+            let index_id = e
+                .storage
+                .catalog
+                .list_indexes()
+                .unwrap()
+                .into_iter()
+                .find(|im| im.name == "idx")
+                .map(|im| im.id)
+                .unwrap();
+            let before = e.catalog_index_files("spm", index_id).len();
+            assert!(before >= 2, "expected multiple BMP chunks, got {before}");
+            e.optimize_indexes().await.unwrap();
+            let after = e.catalog_index_files("spm", index_id);
+            assert_eq!(after.len(), 1, "optimize must fold BMP chunks: {after:?}");
+            query_rows = rows(&e, q).await;
+            assert!(!query_rows.is_empty());
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&e, q).await, query_rows);
+    }
+
     /// Two `CREATE INDEX … USING PLAID` on one column are two multi-vector
     /// indexes, each with its own chunk directory.
     #[tokio::test]

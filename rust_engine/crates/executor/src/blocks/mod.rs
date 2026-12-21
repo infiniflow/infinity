@@ -32,6 +32,7 @@ use txn::{OptimizeEntry, TxnOp};
 pub(crate) struct ChunkRewrite {
     pub segment: u32,
     pub chunk_id: u32,
+    pub base_row_id: u64,
     pub row_count: u32,
     pub deprecate_ids: Vec<u32>,
 }

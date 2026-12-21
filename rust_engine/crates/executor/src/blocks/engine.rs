@@ -8429,6 +8429,7 @@ impl Engine {
             rewrites.push(ChunkRewrite {
                 segment: *segment,
                 chunk_id,
+                base_row_id,
                 row_count: span as u32,
                 deprecate_ids: chunks.iter().map(|(id, _)| *id as u32).collect(),
             });
@@ -8600,6 +8601,24 @@ impl Engine {
         entries: &mut Vec<OptimizeEntry>,
     ) -> Result<()> {
         for im in self.storage.catalog.list_indexes()? {
+            if im.index_type.eq_ignore_ascii_case("BMP") {
+                let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
+                    continue;
+                };
+                let publication = self.derived_dump_gate(meta.id, im.id).lock_owned().await;
+                let table = im.table.clone();
+                let index = im.name.clone();
+                let rewrites = self
+                    .flush_leaf(move |engine| {
+                        let _publication = publication;
+                        engine.merge_bmp_index(&table, &index)
+                    })
+                    .await?;
+                for rewrite in rewrites {
+                    entries.push(self.optimize_entry(&im.table, &im.name, &rewrite));
+                }
+                continue;
+            }
             if im.index_type.eq_ignore_ascii_case("PLAID") {
                 let Some(meta) = self.storage.catalog.get_table_by_name(&im.table)? else {
                     continue;
@@ -8727,7 +8746,10 @@ impl Engine {
             chunk_infos: vec![storage::wal_entry::WalChunkIndexInfo {
                 chunk_id: rewrite.chunk_id,
                 base_name: String::new(),
-                base_row_id: storage::wal_entry::WalRowId::new(rewrite.segment, 0),
+                base_row_id: storage::wal_entry::WalRowId::new(
+                    rewrite.segment,
+                    (rewrite.base_row_id & 0xffff_ffff) as u32,
+                ),
                 row_count: rewrite.row_count,
                 term_count: 0,
                 index_size: 0,
@@ -11823,6 +11845,118 @@ impl Engine {
     }
 
     /// [`Self::merge_plaid_index`] for an explicit subset of chunks.
+    /// `OptimizeIndex` for BMP chunks: folds every segment's live chunks into
+    /// one new chunk and returns the rewrites the optimize transaction
+    /// records/deprecates. The merged image carries the union of the decoded
+    /// sparse documents, sorted by row offset.
+    pub(crate) fn merge_bmp_index(
+        &self,
+        table: &str,
+        index_name: &str,
+    ) -> Result<Vec<ChunkRewrite>> {
+        let table_name = self.qualified_table(table);
+        let Some(meta) = self.storage.catalog.get_table_by_name(&table_name)? else {
+            return Ok(Vec::new());
+        };
+        let Some(index_meta) = self
+            .storage
+            .catalog
+            .index_by_name(&table_name, index_name)?
+        else {
+            return Ok(Vec::new());
+        };
+        let index_id = self.index_position(&table_name, index_name)?;
+        let db_id = self.database_id_of(&table_name);
+        let records = catalog::layout::read_index_chunks(
+            self.storage.catalog.store().as_ref(),
+            &db_id.to_string(),
+            &meta.id.to_string(),
+            &index_id.to_string(),
+        )
+        .unwrap_or_default();
+        let declared = self
+            .table_schema(&table_name)
+            .ok()
+            .and_then(|schema| {
+                let ci = schema.iter().position(|c| c == &index_meta.column)?;
+                self.column_types(&table_name).ok()?.get(ci).cloned()
+            })
+            .unwrap_or_default();
+        let width = crate::sparse_idx_width(&declared);
+        let block_size = crate::index_block_size(&index_meta);
+        let root = self
+            .blocks_root()
+            .join(format!("db_{db_id}/tbl_{}/idx_{index_id}", meta.id));
+        let set = self.index_segment_set(&table_name);
+        let mut rewrites = Vec::new();
+        for (segment, chunks) in records {
+            if chunks.len() < 2 {
+                continue;
+            }
+            let seg_dir = root.join(format!("seg_{segment}"));
+            let mut merged: std::collections::BTreeMap<u32, Vec<(i32, f32)>> = Default::default();
+            let mut readable = 0usize;
+            for (chunk_id, _) in &chunks {
+                let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
+                let Ok(reader) = storage::bmp::BmpReader::open(&path, width) else {
+                    continue;
+                };
+                readable += 1;
+                for (row_id, entries) in reader.decode_sparse_docs() {
+                    merged.insert(row_id as u32, entries);
+                }
+            }
+            if readable < 2 {
+                continue;
+            }
+            let docs: Vec<storage::bmp::SparseDoc> = merged
+                .into_iter()
+                .map(|(row_id, entries)| (u64::from(row_id), entries))
+                .collect();
+            if docs.is_empty() {
+                continue;
+            }
+            let max_term = docs
+                .iter()
+                .flat_map(|(_, entries)| entries.iter().map(|(t, _)| *t + 1))
+                .max()
+                .unwrap_or(0)
+                .max(1) as usize;
+            let bytes = storage::bmp::encode_bmp(block_size, width, &docs, max_term);
+            let next_id = self.storage.catalog.take_next_chunk_id(
+                &set.db_id,
+                &set.table_id,
+                index_id as u64,
+                segment,
+            )?;
+            storage::format::create_dir_all_synced(&seg_dir).map_err(|e| Error::io(&seg_dir, e))?;
+            let path = seg_dir.join(format!("chunk_{next_id}.idx"));
+            storage::format::write_synced(&path, &bytes).map_err(|e| Error::io(&path, e))?;
+            let base_row_id = (u64::from(segment) << 32) | u64::from(docs[0].0 as u32);
+            let row_count = docs.len() as u32;
+            self.record_chunk(
+                &set,
+                crate::engine::RecordedChunk {
+                    index_id: index_id as u64,
+                    chunk_id: next_id,
+                    segment,
+                    base_row_id,
+                    row_count: u64::from(row_count),
+                    index_size: bytes.len() as u64,
+                },
+            );
+            let deprecate_ids = chunks.iter().map(|(id, _)| *id as u32).collect();
+            rewrites.push(ChunkRewrite {
+                segment,
+                chunk_id: next_id,
+                base_row_id,
+                row_count,
+                deprecate_ids,
+            });
+        }
+        Ok(rewrites)
+    }
+
     pub(crate) fn merge_plaid_index_selected(
         &self,
         table: &str,
@@ -11924,6 +12058,7 @@ impl Engine {
         Ok(Some(ChunkRewrite {
             segment: 0,
             chunk_id: next,
+            base_row_id,
             row_count: merged.doc_num(),
             deprecate_ids,
         }))

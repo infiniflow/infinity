@@ -67,7 +67,7 @@ pub const BMP_MAGIC: &[u8; 8] = b"RBMPQ\x00\x00\x01";
 
 /// Number of fixed header bytes before the section table (8 magic + 5 u32 +
 /// 4 flag bytes) and the section table itself (10 u64 offsets).
-const BMP_HEADER_BYTES: usize = 32 + 10 * 8;
+const BMP_HEADER_BYTES: usize = 32 + 11 * 8;
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -98,6 +98,8 @@ pub fn encode_bmp(
     let mut q_values: Vec<u16> = Vec::new();
     let mut block_quants: Vec<[f32; 4]> = Vec::with_capacity(block_num);
     let mut term_blocks: Vec<Vec<(u32, u16)>> = vec![Vec::new(); term_num];
+    let mut threshold_builder = ThresholdBuilder::new(THRESHOLD_HEAP_BUDGET_SLOTS);
+    let mut term_values: Vec<f32> = Vec::new();
     let mut any_u16 = false;
     let mut has_negative = false;
 
@@ -125,15 +127,18 @@ pub fn encode_bmp(
             let term = triples[i].0;
             term_ids.push(term);
             let mut term_max_abs = 0.0f32;
+            term_values.clear();
             while i < triples.len() && triples[i].0 == term {
                 let q = encode_quant(triples[i].2, base, step, scale);
                 offsets.push(triples[i].1 as u8);
                 q_values.push(q);
                 let decoded = decode_quant(q, base, step, scale);
+                term_values.push(decoded);
                 abs_max = abs_max.max(decoded.abs());
                 term_max_abs = term_max_abs.max(decoded.abs());
                 i += 1;
             }
+            threshold_builder.observe_slice(term, &term_values);
             term_post_starts.push(q_values.len() as u32);
             let qmax = if abs_max <= 0.0 {
                 0
@@ -172,7 +177,11 @@ pub fn encode_bmp(
         ivt_term_starts.push(ivt_block_ids.len() as u32);
     }
 
-    let mut sections: Vec<Vec<u8>> = Vec::with_capacity(10);
+    let mut threshold_entries: Vec<(u32, [f32; 3])> =
+        threshold_builder.finish().into_iter().collect();
+    threshold_entries.sort_unstable_by_key(|(term, _)| *term);
+
+    let mut sections: Vec<Vec<u8>> = Vec::with_capacity(11);
     // 0: block term starts
     let mut sec = Vec::with_capacity(block_term_starts.len() * 4);
     for v in &block_term_starts {
@@ -243,9 +252,19 @@ pub fn encode_bmp(
         push_u32(&mut sec, *row as u32);
     }
     sections.push(sec);
+    // 10: precomputed sparse k-th threshold entries
+    let mut sec = Vec::with_capacity(4 + threshold_entries.len() * 16);
+    push_u32(&mut sec, threshold_entries.len() as u32);
+    for (term, th) in &threshold_entries {
+        push_u32(&mut sec, *term);
+        for v in th {
+            sec.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    sections.push(sec);
 
     let mut out = vec![0u8; BMP_HEADER_BYTES];
-    let mut section_offsets: [u64; 10] = [0; 10];
+    let mut section_offsets: [u64; 11] = [0; 11];
     for (i, sec) in sections.iter().enumerate() {
         push_aligned(&mut out);
         section_offsets[i] = out.len() as u64;
@@ -405,6 +424,7 @@ pub struct MappedReader {
     ivt_block_ids_at: usize,
     ivt_max_q_at: usize,
     doc_ids_at: usize,
+    thresholds_at: usize,
     meta: OnceLock<MappedMeta>,
 }
 
@@ -524,12 +544,6 @@ impl MappedReader {
         }
     }
 
-    fn value_at(&self, block: usize, p: usize) -> Option<f32> {
-        let quant = self.quant_at(block);
-        let raw = self.raw_q_at(p)?;
-        Some(decode_quant(raw, quant.base, quant.step, quant.scale))
-    }
-
     fn ivt_range(&self, term: usize) -> Option<(usize, usize)> {
         if term >= self.term_num {
             return Some((0, 0));
@@ -569,36 +583,10 @@ impl MappedReader {
         self.quant_at(block).abs_max * (f32::from(max_q) / 65535.0) * (1.0 + 1e-6)
     }
 
-    fn decode_value(&self, block: usize, p: usize) -> Option<f32> {
-        self.value_at(block, p)
-    }
-
     fn compute_meta(&self) -> MappedMeta {
-        let mut builder = ThresholdBuilder::new(THRESHOLD_HEAP_BUDGET_SLOTS);
-        let mut tmp_values: Vec<f32> = Vec::new();
-        for block in 0..self.block_num {
-            let Some((lo, hi)) = self.term_range(block) else {
-                continue;
-            };
-            for ti in lo..hi {
-                let Some(term) = self.term_id_at(ti) else {
-                    break;
-                };
-                let Some((ps, pe)) = self.post_range(ti) else {
-                    continue;
-                };
-                tmp_values.clear();
-                tmp_values.reserve(pe.saturating_sub(ps));
-                for p in ps..pe {
-                    if let Some(v) = self.decode_value(block, p) {
-                        tmp_values.push(v);
-                    }
-                }
-                builder.observe_slice(term, &tmp_values);
-            }
-        }
         MappedMeta {
-            term_thresholds: TermThresholds::from_map(builder.finish(), self.term_num),
+            term_thresholds: read_thresholds(self.bytes(), self.thresholds_at, self.term_num)
+                .unwrap_or_default(),
             has_negative: self.has_negative,
         }
     }
@@ -642,7 +630,7 @@ struct BmpHeader {
     term_bits: u8,
     block_bits: u8,
     has_negative: bool,
-    sections: [usize; 10],
+    sections: [usize; 11],
 }
 
 fn check_section(len: usize, start: usize, extra: usize) -> Result<(), FormatError> {
@@ -691,7 +679,7 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     {
         return Err(FormatError::Invalid("unsupported BMP width flags".into()));
     }
-    let mut sections = [0usize; 10];
+    let mut sections = [0usize; 11];
     for (i, slot) in sections.iter_mut().enumerate() {
         let rel = read_u64_le(bytes, base + 32 + i * 8)
             .ok_or_else(|| FormatError::Invalid("truncated BMP section table".into()))?
@@ -714,6 +702,21 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     let ivt_len = read_u32_le(bytes, sections[6] + term_num * 4)
         .ok_or_else(|| FormatError::Invalid("truncated BMP ivt prefix".into()))?
         as usize;
+    check_section(len, sections[10], 4)?;
+    let threshold_count = read_u32_le(bytes, sections[10])
+        .ok_or_else(|| FormatError::Invalid("truncated BMP thresholds".into()))?
+        as usize;
+    check_section(
+        len,
+        sections[10],
+        4usize
+            .checked_add(
+                threshold_count
+                    .checked_mul(16)
+                    .ok_or_else(|| FormatError::Invalid("BMP threshold count overflow".into()))?,
+            )
+            .ok_or_else(|| FormatError::Invalid("BMP threshold size overflow".into()))?,
+    )?;
     Ok(BmpHeader {
         block_size,
         term_num,
@@ -728,6 +731,29 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
         has_negative,
         sections,
     })
+}
+
+fn read_thresholds(
+    bytes: &[u8],
+    at: usize,
+    term_num: usize,
+) -> Result<TermThresholds, FormatError> {
+    let count = read_u32_le(bytes, at)
+        .ok_or_else(|| FormatError::Invalid("truncated BMP thresholds".into()))?
+        as usize;
+    let mut map = HashMap::with_capacity(count);
+    for i in 0..count {
+        let base = at + 4 + i * 16;
+        let term = read_u32_le(bytes, base)
+            .ok_or_else(|| FormatError::Invalid("truncated BMP threshold entry".into()))?;
+        let mut th = [0.0f32; 3];
+        for (j, slot) in th.iter_mut().enumerate() {
+            *slot = read_f32_le(bytes, base + 4 + j * 4)
+                .ok_or_else(|| FormatError::Invalid("truncated BMP threshold entry".into()))?;
+        }
+        map.insert(term, th);
+    }
+    Ok(TermThresholds::from_map(map, term_num))
 }
 
 impl BmpReader {
@@ -809,6 +835,7 @@ impl BmpReader {
                 ivt_block_ids_at: sec[7],
                 ivt_max_q_at: sec[8],
                 doc_ids_at: sec[9],
+                thresholds_at: sec[10],
                 meta: OnceLock::new(),
             }),
         })
@@ -957,16 +984,7 @@ impl BmpReader {
                     .ok_or_else(|| FormatError::Invalid("truncated doc ids".into()))?,
             );
         }
-        let mut builder = ThresholdBuilder::new(THRESHOLD_HEAP_BUDGET_SLOTS);
-        for ti in 0..term_count {
-            let term = term_ids[ti];
-            if term >= 0 {
-                let ps = term_post_starts[ti] as usize;
-                let pe = term_post_starts[ti + 1] as usize;
-                builder.observe_slice(term as u32, &post_values[ps..pe]);
-            }
-        }
-        let term_thresholds = TermThresholds::from_map(builder.finish(), term_num);
+        let term_thresholds = read_thresholds(map, sec[10], term_num)?;
         Ok(Self {
             block_size: header.block_size,
             term_block_starts,
@@ -1479,6 +1497,7 @@ where
         };
         let quant = mapped.quant_at(block);
         let u = term_hi.saturating_sub(term_lo);
+        let decode_q = |q: u16| quant.base + quant.step * f32::from(q);
         if u == 0 {
             continue;
         }
@@ -1518,9 +1537,10 @@ where
                     else {
                         break;
                     };
-                    let Some(value) = mapped.value_at(block, p) else {
+                    let Some(raw) = mapped.raw_q_at(p) else {
                         break;
                     };
+                    let value = decode_q(raw);
                     if let Some(slot) = scores.get_mut(off) {
                         *slot += q_score * value;
                     }
@@ -1551,9 +1571,10 @@ where
                         else {
                             break;
                         };
-                        let Some(value) = mapped.value_at(block, p) else {
+                        let Some(raw) = mapped.raw_q_at(p) else {
                             break;
                         };
+                        let value = decode_q(raw);
                         if let Some(slot) = scores.get_mut(off) {
                             *slot += q_score * value;
                         }
@@ -1561,7 +1582,6 @@ where
                 }
             }
         }
-        let _ = quant;
         let base = block * block_size;
         for (off, &score) in scores.iter().enumerate() {
             let doc = base + off;
