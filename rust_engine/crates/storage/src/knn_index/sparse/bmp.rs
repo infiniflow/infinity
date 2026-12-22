@@ -63,7 +63,7 @@ pub fn temporary_index_bytes(block_size: usize, docs: &[SparseDoc], term_count: 
 }
 
 /// Magic + version of the quantized/compressed BMP image.
-pub const BMP_MAGIC: &[u8; 8] = b"RBMPQ\x00\x00\x02";
+pub const BMP_MAGIC: &[u8; 8] = b"RBMPQ\x00\x00\x03";
 
 /// Number of fixed header bytes before the section table (8 magic + 5 u32 +
 /// 4 flag bytes) and the section table itself (12 u64 offsets).
@@ -416,10 +416,41 @@ impl BmpStreamEncoder {
 
 pub fn encode_bmp_lossless(
     block_size: usize,
-    _width: IdxWidth,
+    width: IdxWidth,
     docs: &[SparseDoc],
     term_num: usize,
 ) -> Vec<u8> {
+    let block_size = block_size.clamp(1, 256);
+    // Prefer the compact u8/u16 fixed-point representation when every block
+    // round-trips every decoded value bit-for-bit. Only fall back to f32
+    // (`score_bits = 32`) when regrouping cannot preserve exact scores.
+    let mut all_exact = true;
+    for block in docs.chunks(block_size) {
+        let mut triples: Vec<(u32, u16, f32)> = Vec::new();
+        for (offset, doc) in block.iter().enumerate() {
+            for ei in 0..doc.entry_len() {
+                let (term, value) = doc.entry_at(ei);
+                if term < 0 || term as usize >= term_num {
+                    continue;
+                }
+                triples.push((term as u32, offset as u16, value));
+            }
+        }
+        let (base, step, _bits, scale) = plan_quant(&triples);
+        for &(_, _, value) in &triples {
+            let q = encode_quant(value, base, step, scale);
+            if decode_quant(q, base, step, scale).to_bits() != value.to_bits() {
+                all_exact = false;
+                break;
+            }
+        }
+        if !all_exact {
+            break;
+        }
+    }
+    if all_exact {
+        return encode_bmp_generic(block_size, width, docs, term_num);
+    }
     let mut encoder = BmpStreamEncoder::new_lossless(block_size, term_num);
     for doc in docs {
         encoder.push_doc(doc.row_id(), (0..doc.entry_len()).map(|i| doc.entry_at(i)));

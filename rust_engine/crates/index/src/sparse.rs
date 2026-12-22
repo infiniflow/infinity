@@ -320,7 +320,15 @@ pub fn plan_quant(values: &[(u32, u16, f32)]) -> (f32, f32, u8, f32) {
             }
         }
     }
-    (base, span / 255.0, 8, 0.0)
+    if force_u8_quantization() {
+        (base, span / 255.0, 8, 0.0)
+    } else {
+        // Arbitrary f32 data: keep 16-bit precision by default. The former
+        // lossy u8 fallback changed near-tie rankings on amd64 CI; env
+        // `INFINITY_BMP_FORCE_U8=1` remains the explicit memory/precision
+        // trade-off.
+        (base, span / 65535.0, 16, 0.0)
+    }
 }
 
 pub fn encode_quant(value: f32, base: f32, step: f32, scale: f32) -> u16 {
