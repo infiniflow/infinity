@@ -34,6 +34,7 @@
 //!      `upper_bound * alpha` is below the current k-th score,
 //!   5. optionally scores the tail rows that do not fill a whole block.
 
+use rayon::prelude::*;
 use std::collections::{BinaryHeap, HashMap};
 use std::sync::OnceLock;
 
@@ -684,10 +685,9 @@ impl ThresholdBuilder {
         for &value in values {
             if heap.len() < THRESHOLD_KEEP {
                 heap.push(std::cmp::Reverse(ScoreOrd(value)));
-            } else if let Some(std::cmp::Reverse(worst)) = heap.peek() {
-                if value > worst.0 {
-                    heap.pop();
-                    heap.push(std::cmp::Reverse(ScoreOrd(value)));
+            } else if heap.peek().is_some_and(|worst| value > worst.0 .0) {
+                if let Some(mut worst) = heap.peek_mut() {
+                    *worst = std::cmp::Reverse(ScoreOrd(value));
                 }
             }
         }
@@ -695,17 +695,24 @@ impl ThresholdBuilder {
 
     /// Returns `term -> [max, 10th, 100th, 1000th largest]`.
     pub fn finish(self) -> HashMap<u32, [f32; 4]> {
-        let mut out = HashMap::with_capacity(self.slots.len());
-        for (term, heap) in self.slots {
-            let mut vals: Vec<f32> = heap.into_iter().map(|r| (r.0).0).collect();
-            vals.sort_by(|a, b| b.total_cmp(a));
-            let max = vals.first().copied().unwrap_or(0.0);
-            let k10 = vals.get(9).copied().unwrap_or(0.0);
-            let k100 = vals.get(99).copied().unwrap_or(0.0);
-            let k1000 = vals.get(999).copied().unwrap_or(0.0);
-            out.insert(term, [max, k10, k100, k1000]);
-        }
-        out
+        let entries: Vec<(u32, BinaryHeap<std::cmp::Reverse<ScoreOrd>>)> =
+            self.slots.into_iter().collect();
+        let finish_one =
+            |(term, heap): (u32, BinaryHeap<std::cmp::Reverse<ScoreOrd>>)| -> (u32, [f32; 4]) {
+                let mut vals: Vec<f32> = heap.into_iter().map(|r| (r.0).0).collect();
+                vals.sort_unstable_by(|a, b| b.total_cmp(a));
+                let max = vals.first().copied().unwrap_or(0.0);
+                let k10 = vals.get(9).copied().unwrap_or(0.0);
+                let k100 = vals.get(99).copied().unwrap_or(0.0);
+                let k1000 = vals.get(999).copied().unwrap_or(0.0);
+                (term, [max, k10, k100, k1000])
+            };
+        let finished: Vec<(u32, [f32; 4])> = if entries.len() >= 64 {
+            entries.into_par_iter().map(finish_one).collect()
+        } else {
+            entries.into_iter().map(finish_one).collect()
+        };
+        finished.into_iter().collect()
     }
 }
 
@@ -1064,24 +1071,16 @@ impl BmpAlg {
         } else {
             0.0
         };
-        // Max-heap of candidate block upper bounds: heapify is O(B) and only
-        // the blocks actually visited pay the log B pop, instead of sorting
-        // every candidate block on every query.
-        let blocks: Vec<BlockOrder> = upper_bounds
-            .iter()
-            .enumerate()
-            .filter(|(_, ub)| **ub > 0.0 && **ub >= cutoff)
-            .map(|(id, ub)| BlockOrder(*ub, id as u32))
-            .collect();
-        let mut block_scores: BinaryHeap<BlockOrder> = BinaryHeap::from(blocks);
+        // Linear radix ordering of candidate block upper bounds, descending
+        // bound and ascending block id on ties.
+        let block_order = order_blocks_by_bound(&upper_bounds, cutoff);
 
         // Min-heap of the current best (score, doc); `Reverse` keeps the worst
         // on top, matching `HeapResultHandler<CompareMin>`.
         let mut best: BinaryHeap<std::cmp::Reverse<OrdF32>> = BinaryHeap::new();
         let mut scores = vec![0.0f32; block_size];
 
-        while let Some(BlockOrder(ub_score, block_id)) = block_scores.pop() {
-            let block_id = block_id as usize;
+        for &(ub_score, block_id) in &block_order {
             scores.fill(0.0);
             self.fwd.accumulate_block_scores(block_id, &q, &mut scores);
             let start = block_id * block_size;
@@ -1145,27 +1144,44 @@ impl BmpAlg {
     }
 }
 
-/// Max-heap order for candidate blocks: largest upper bound is popped first.
-#[derive(Clone, Copy, Debug)]
-struct BlockOrder(f32, u32);
-
-impl PartialEq for BlockOrder {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.total_cmp(&other.0) == std::cmp::Ordering::Equal && self.1 == other.1
+/// Orders candidate blocks by descending upper bound (ties by ascending block
+/// id) using an 8-bit LSD radix sort over the IEEE-754 bits. Replaces the
+/// per-query `BinaryHeap` pop loop with an O(blocks) linear pass; all bounds
+/// are non-negative finite floats after accumulation.
+pub fn order_blocks_by_bound(bounds: &[f32], cutoff: f32) -> Vec<(f32, usize)> {
+    let mut items: Vec<(u64, (f32, usize))> = bounds
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| **b > 0.0 && **b >= cutoff)
+        .map(|(id, b)| {
+            let key = (u64::from(b.to_bits()) << 32) | u64::from(u32::MAX - id as u32);
+            (key, (*b, id))
+        })
+        .collect();
+    if items.len() <= 1 {
+        return items.into_iter().map(|(_, item)| item).collect();
     }
-}
-impl Eq for BlockOrder {}
-impl PartialOrd for BlockOrder {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
+    let mut tmp = vec![(0u64, (0.0f32, 0usize)); items.len()];
+    let mut counts = [0usize; 256];
+    for shift in (0..64).step_by(8) {
+        counts.fill(0);
+        for &(key, _) in &items {
+            counts[((key >> shift) & 0xff) as usize] += 1;
+        }
+        let mut sum = 0usize;
+        for c in &mut counts {
+            let n = *c;
+            *c = sum;
+            sum += n;
+        }
+        for &(key, item) in &items {
+            let bucket = ((key >> shift) & 0xff) as usize;
+            tmp[counts[bucket]] = (key, item);
+            counts[bucket] += 1;
+        }
+        std::mem::swap(&mut items, &mut tmp);
     }
-}
-impl Ord for BlockOrder {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Equal bounds keep the lower block id first (the stable sort order
-        // of the original `bounds` scan), so alpha pruning is deterministic.
-        self.0.total_cmp(&other.0).then(other.1.cmp(&self.1))
-    }
+    items.into_iter().rev().map(|(_, item)| item).collect()
 }
 
 /// `HeapResultHandler::AddResult`: keep the largest `topk` scores.
@@ -1175,9 +1191,15 @@ fn push_topk(
     doc: usize,
     topk: usize,
 ) {
-    best.push(std::cmp::Reverse(OrdF32(score, doc)));
-    if best.len() > topk {
-        best.pop();
+    let entry = OrdF32(score, doc);
+    if best.len() < topk {
+        best.push(std::cmp::Reverse(entry));
+    } else if let Some(worst) = best.peek() {
+        if entry > worst.0 {
+            if let Some(mut top) = best.peek_mut() {
+                *top = std::cmp::Reverse(entry);
+            }
+        }
     }
 }
 

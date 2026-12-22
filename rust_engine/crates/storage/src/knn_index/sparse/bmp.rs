@@ -32,8 +32,8 @@ use std::sync::OnceLock;
 use crate::mapped::MappedFile;
 
 use index::sparse::{
-    decode_quant, encode_quant, plan_quant, BmpSearchOptions, ThresholdBuilder,
-    THRESHOLD_HEAP_BUDGET_SLOTS,
+    decode_quant, encode_quant, order_blocks_by_bound, plan_quant, BmpSearchOptions,
+    ThresholdBuilder, THRESHOLD_HEAP_BUDGET_SLOTS,
 };
 
 use crate::format::FormatError;
@@ -383,14 +383,7 @@ impl BmpStreamEncoder {
             push_u32(&mut sec, id);
         }
         sections.push(sec);
-        let mut sec = Vec::with_capacity(4 + threshold_entries.len() * 20);
-        push_u32(&mut sec, threshold_entries.len() as u32);
-        for (term, th) in &threshold_entries {
-            push_u32(&mut sec, *term);
-            for v in th {
-                sec.extend_from_slice(&v.to_le_bytes());
-            }
-        }
+        let sec = encode_threshold_section(&threshold_entries);
         sections.push(sec);
         let mut sec = Vec::with_capacity(self.block_post_starts.len() * 4);
         for v in &self.block_post_starts {
@@ -636,14 +629,7 @@ fn encode_bmp_generic<T: SparseDocAccess>(
     }
     sections.push(sec);
     // 10: precomputed sparse k-th threshold entries
-    let mut sec = Vec::with_capacity(4 + threshold_entries.len() * 20);
-    push_u32(&mut sec, threshold_entries.len() as u32);
-    for (term, th) in &threshold_entries {
-        push_u32(&mut sec, *term);
-        for v in th {
-            sec.extend_from_slice(&v.to_le_bytes());
-        }
-    }
+    let sec = encode_threshold_section(&threshold_entries);
     sections.push(sec);
     // 11: global posting start per block
     let mut sec = Vec::with_capacity(block_post_starts.len() * 4);
@@ -802,6 +788,7 @@ pub struct MappedReader {
     term_num: usize,
     block_num: usize,
     doc_num: usize,
+    ivt_len: usize,
     post_count: usize,
     score_bits: u8,
     term_bits: u8,
@@ -829,6 +816,59 @@ struct BlockQuantView {
     step: f32,
     scale: f32,
     abs_max: f32,
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+#[inline]
+fn prefetch_read(ptr: *const u8) {
+    // SAFETY: `_mm_prefetch` only reads a cache hint from a valid address; the
+    // caller checks the offset lies inside the mapped byte slice.
+    unsafe {
+        std::arch::x86_64::_mm_prefetch(ptr as *const i8, std::arch::x86_64::_MM_HINT_T0);
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[allow(unsafe_code)]
+#[inline]
+fn prefetch_read(ptr: *const u8) {
+    // SAFETY: `prfm` is a cache hint and does not fault on a readable address;
+    // the caller checks the offset lies inside the mapped byte slice.
+    unsafe {
+        std::arch::asm!(
+            "prfm pldl1keep, [{ptr}]",
+            ptr = in(reg) ptr,
+            options(readonly, nostack, preserves_flags),
+        );
+    }
+}
+
+#[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[inline]
+fn prefetch_read(_ptr: *const u8) {}
+
+#[allow(unsafe_code)]
+#[inline]
+fn prefetch_bytes(bytes: &[u8], offset: usize) {
+    if offset < bytes.len() {
+        // SAFETY: offset is in bounds, so the pointer is valid for the hint.
+        prefetch_read(unsafe { bytes.as_ptr().add(offset) });
+    }
+}
+
+fn prefetch_mapped_block(mapped: &MappedReader, block: usize) {
+    if block >= mapped.block_num {
+        return;
+    }
+    let bytes = mapped.bytes();
+    prefetch_bytes(bytes, mapped.quant_at + block * 16);
+    if let Some((lo, _)) = mapped.term_range(block) {
+        let width = usize::from(mapped.term_bits / 8);
+        if let Some(at) = mapped.term_ids_at.checked_add(lo.saturating_mul(width)) {
+            prefetch_bytes(bytes, at);
+        }
+    }
 }
 
 #[inline]
@@ -983,25 +1023,6 @@ impl MappedReader {
         Some((lo, hi))
     }
 
-    fn ivt_block_id(&self, index: usize) -> Option<u32> {
-        let width = usize::from(self.block_bits / 8);
-        let at = self
-            .ivt_block_ids_at
-            .checked_add(index.checked_mul(width)?)?;
-        if self.block_bits == 16 {
-            read_u16_le(self.bytes(), at).map(u32::from)
-        } else {
-            read_u32_le(self.bytes(), at)
-        }
-    }
-
-    fn ivt_max_q(&self, index: usize) -> Option<u16> {
-        read_u16_le(
-            self.bytes(),
-            self.ivt_max_q_at.checked_add(index.checked_mul(2)?)?,
-        )
-    }
-
     fn compute_meta(&self) -> MappedMeta {
         let mut block_bound_scale = Vec::with_capacity(self.block_num);
         for block in 0..self.block_num {
@@ -1077,15 +1098,32 @@ fn check_section(len: usize, start: usize, extra: usize) -> Result<(), FormatErr
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_bmp_prefixes(
     bytes: &[u8],
     sec: &[usize; 12],
     block_num: usize,
+    term_num: usize,
     term_count: usize,
+    ivt_len: usize,
     post_count: usize,
     post_bits: u8,
 ) -> Result<(), FormatError> {
     let bad = || FormatError::Invalid("invalid BMP prefix ordering".into());
+    let mut ivt_starts = Vec::with_capacity(term_num.saturating_add(1));
+    for i in 0..=term_num {
+        let at = i
+            .checked_mul(4)
+            .and_then(|o| sec[6].checked_add(o))
+            .ok_or_else(bad)?;
+        ivt_starts.push(read_u32_le(bytes, at).ok_or_else(bad)? as usize);
+    }
+    if ivt_starts.first() != Some(&0)
+        || ivt_starts.last() != Some(&ivt_len)
+        || ivt_starts.windows(2).any(|w| w[0] > w[1] || w[1] > ivt_len)
+    {
+        return Err(bad());
+    }
     let mut term_starts = Vec::with_capacity(block_num + 1);
     for i in 0..=block_num {
         let at = i
@@ -1286,13 +1324,13 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
         4usize
             .checked_add(
                 threshold_count
-                    .checked_mul(20)
+                    .checked_mul(THRESHOLD_ENTRY_BYTES)
                     .ok_or_else(|| FormatError::Invalid("BMP threshold count overflow".into()))?,
             )
             .ok_or_else(|| FormatError::Invalid("BMP threshold size overflow".into()))?,
     )?;
     validate_bmp_prefixes(
-        bytes, &sections, block_num, term_count, post_count, post_bits,
+        bytes, &sections, block_num, term_num, term_count, ivt_len, post_count, post_bits,
     )?;
     Ok(BmpHeader {
         block_size,
@@ -1311,6 +1349,36 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     })
 }
 
+const THRESHOLD_ENTRY_BYTES: usize = 14;
+
+fn encode_threshold_section(entries: &[(u32, [f32; 4])]) -> Vec<u8> {
+    let mut kept: Vec<(u32, f32, [u16; 3])> = Vec::with_capacity(entries.len());
+    for &(term, th) in entries {
+        let max = th[0];
+        if !max.is_finite() || max <= 0.0 {
+            continue;
+        }
+        let pack = |v: f32| -> u16 {
+            if !v.is_finite() || v <= 0.0 {
+                0
+            } else {
+                ((v / max) * 65535.0).floor().clamp(0.0, 65535.0) as u16
+            }
+        };
+        kept.push((term, max, [pack(th[1]), pack(th[2]), pack(th[3])]));
+    }
+    let mut sec = Vec::with_capacity(4 + kept.len() * THRESHOLD_ENTRY_BYTES);
+    push_u32(&mut sec, kept.len() as u32);
+    for (term, max, qs) in kept {
+        push_u32(&mut sec, term);
+        sec.extend_from_slice(&max.to_le_bytes());
+        for q in qs {
+            sec.extend_from_slice(&q.to_le_bytes());
+        }
+    }
+    sec
+}
+
 fn read_thresholds(
     bytes: &[u8],
     at: usize,
@@ -1321,15 +1389,24 @@ fn read_thresholds(
         as usize;
     let mut map = HashMap::with_capacity(count);
     for i in 0..count {
-        let base = at + 4 + i * 20;
+        let base = at + 4 + i * THRESHOLD_ENTRY_BYTES;
         let term = read_u32_le(bytes, base)
             .ok_or_else(|| FormatError::Invalid("truncated BMP threshold entry".into()))?;
-        let mut th = [0.0f32; 4];
-        for (j, slot) in th.iter_mut().enumerate() {
-            *slot = read_f32_le(bytes, base + 4 + j * 4)
+        let max = read_f32_le(bytes, base + 4)
+            .ok_or_else(|| FormatError::Invalid("truncated BMP threshold entry".into()))?;
+        let mut qs = [0u16; 3];
+        for (j, slot) in qs.iter_mut().enumerate() {
+            *slot = read_u16_le(bytes, base + 8 + j * 2)
                 .ok_or_else(|| FormatError::Invalid("truncated BMP threshold entry".into()))?;
         }
-        map.insert(term, th);
+        let dec = |q: u16| -> f32 {
+            if q == 0 {
+                0.0
+            } else {
+                max * (f32::from(q) / 65535.0) * (1.0 - 1e-6)
+            }
+        };
+        map.insert(term, [max, dec(qs[0]), dec(qs[1]), dec(qs[2])]);
     }
     Ok(TermThresholds::from_map(map, term_num))
 }
@@ -1401,6 +1478,7 @@ impl BmpReader {
                 term_num,
                 block_num,
                 doc_num,
+                ivt_len,
                 post_count,
                 score_bits: header.score_bits,
                 term_bits: header.term_bits,
@@ -2007,17 +2085,11 @@ impl BmpReader {
         } else {
             0.0
         };
-        let blocks: Vec<BlockOrder> = bounds
-            .iter()
-            .enumerate()
-            .filter(|(_, b)| **b > 0.0 && **b >= cutoff)
-            .map(|(i, b)| BlockOrder(*b, i))
-            .collect();
-        let mut order: BinaryHeap<BlockOrder> = BinaryHeap::from(blocks);
+        let order = order_blocks_by_bound(&bounds, cutoff);
 
         let mut best: BinaryHeap<std::cmp::Reverse<HeapOrd>> = BinaryHeap::new();
         let mut scores = vec![0.0f32; self.block_size];
-        while let Some(BlockOrder(ub, block)) = order.pop() {
+        for &(ub, block) in &order {
             scores.fill(0.0);
             let term_start = self.block_term_starts[block] as usize;
             let term_end = self.block_term_starts[block + 1] as usize;
@@ -2159,6 +2231,11 @@ where
     let mut threshold = 0.0f32;
     let threshold_allowed =
         !meta.has_negative && !filtered && q.iter().all(|(_, q_score)| *q_score >= 0.0);
+    let ivt_bytes = mapped.bytes();
+    let ivt_block_width = usize::from(mapped.block_bits / 8);
+    let ivt_blocks = &ivt_bytes
+        [mapped.ivt_block_ids_at..mapped.ivt_block_ids_at + mapped.ivt_len * ivt_block_width];
+    let ivt_max_q = &ivt_bytes[mapped.ivt_max_q_at..mapped.ivt_max_q_at + mapped.ivt_len * 2];
     for &(term, q_score) in &q {
         if term < 0 {
             continue;
@@ -2178,12 +2255,21 @@ where
         }
         let abs_q = q_score.abs();
         for i in start..end {
-            let Some(block) = mapped.ivt_block_id(i) else {
-                break;
+            let off = i * ivt_block_width;
+            let block = if ivt_block_width == 2 {
+                u32::from(u16::from_le_bytes([ivt_blocks[off], ivt_blocks[off + 1]]))
+            } else {
+                u32::from_le_bytes([
+                    ivt_blocks[off],
+                    ivt_blocks[off + 1],
+                    ivt_blocks[off + 2],
+                    ivt_blocks[off + 3],
+                ])
             };
             let block_id = block as usize;
             if block_id < block_num {
-                let max_q = mapped.ivt_max_q(i).unwrap_or(0);
+                let max_off = i * 2;
+                let max_q = u16::from_le_bytes([ivt_max_q[max_off], ivt_max_q[max_off + 1]]);
                 let scale = meta.block_bound_scale.get(block_id).copied().unwrap_or(0.0);
                 bounds[block_id] += abs_q * scale * f32::from(max_q);
             }
@@ -2195,13 +2281,7 @@ where
     } else {
         0.0
     };
-    let blocks: Vec<BlockOrder> = bounds
-        .iter()
-        .enumerate()
-        .filter(|(_, b)| **b > 0.0 && **b >= cutoff)
-        .map(|(i, b)| BlockOrder(*b, i))
-        .collect();
-    let mut order: BinaryHeap<BlockOrder> = BinaryHeap::from(blocks);
+    let order = order_blocks_by_bound(&bounds, cutoff);
     let mut best: BinaryHeap<std::cmp::Reverse<HeapOrd>> = BinaryHeap::new();
     let mut scores = vec![0.0f32; block_size];
     // The open path validated these sections; slicing once per query turns
@@ -2228,7 +2308,10 @@ where
         Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize)
     };
 
-    while let Some(BlockOrder(ub, block)) = order.pop() {
+    for (order_index, &(ub, block)) in order.iter().enumerate() {
+        if let Some(&(_, next_block)) = order.get(order_index + 1) {
+            prefetch_mapped_block(mapped, next_block);
+        }
         scores.fill(0.0);
         let Some((term_lo, term_hi)) = mapped.term_range(block) else {
             continue;
@@ -2355,27 +2438,6 @@ where
     out
 }
 
-/// Max-heap order for candidate blocks: largest upper bound first.
-#[derive(Clone, Copy, Debug)]
-struct BlockOrder(f32, usize);
-
-impl PartialEq for BlockOrder {
-    fn eq(&self, other: &Self) -> bool {
-        self.0.total_cmp(&other.0) == std::cmp::Ordering::Equal && self.1 == other.1
-    }
-}
-impl Eq for BlockOrder {}
-impl PartialOrd for BlockOrder {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-impl Ord for BlockOrder {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.0.total_cmp(&other.0).then(other.1.cmp(&self.1))
-    }
-}
-
 /// `HeapResultHandler::CompareMin`: larger score is better; on a tie the
 /// lower document id is better. Wrapped in `Reverse` the heap keeps the worst
 /// kept entry on top.
@@ -2405,9 +2467,15 @@ fn push_topk(
     doc: usize,
     topk: usize,
 ) {
-    best.push(std::cmp::Reverse(HeapOrd(score, doc)));
-    if best.len() > topk {
-        best.pop();
+    let entry = HeapOrd(score, doc);
+    if best.len() < topk {
+        best.push(std::cmp::Reverse(entry));
+    } else if let Some(worst) = best.peek() {
+        if entry > worst.0 {
+            if let Some(mut top) = best.peek_mut() {
+                *top = std::cmp::Reverse(entry);
+            }
+        }
     }
 }
 
