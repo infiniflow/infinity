@@ -12,7 +12,7 @@
 # Outside a checkout it stops with an error instead of guessing a path.
 #
 # The image and every cmake argument are copied from
-# .github/workflows/tests.yml (build) and release.yml (packaging), so a local
+# .github/workflows/release.yml (packaging), so a local
 # build resolves its dependencies exactly the way CI does. The parts that
 # matter, and that are easy to get wrong:
 #
@@ -55,7 +55,7 @@ sys_root="/x86_64-linux-gnu/x86_64-linux-gnu/sysroot/"
 gcc_toolchain="/x86_64-linux-gnu/"
 stdlib_modules_json="/x86_64-linux-gnu/lib/gcc/x86_64-linux-gnu/15.2.0/libstdc++.modules.json"
 # The checkout copy placed at $stdlib_modules_json inside the container,
-# exactly as tests.yml does it.
+# exactly as the release workflow does it.
 stdlib_modules_source=".github/workflows/x64-x64-libstdc++.modules.json"
 
 # Resolve the checkout root from the current directory, or stop. Two marker
@@ -120,7 +120,7 @@ function get_link_pool_size() {
 function create_container() {
     docker rm -f $container 2>/dev/null
     TZ=$(readlink -f /etc/localtime | awk -F '/zoneinfo/' '{print $2}')
-    # Same mounts as tests.yml, plus $HOME and the checkout root so both are
+    # Same mounts as the CI builder, plus $HOME and the checkout root so both are
     # visible at the same paths inside the container. When the checkout is not
     # under $HOME it needs its own mount, or cmake would be handed a path that
     # does not exist there. Deliberately absent: any mount over
@@ -140,9 +140,9 @@ function create_container() {
     fix_stdlib_modules
 }
 
-# libstdc++'s C++23 module metadata is not in the image; tests.yml copies it
-# from the checkout into the sysroot. Doing it here means `ymake init` works on
-# a fresh container without a separate step.
+# libstdc++'s C++23 module metadata is not in the image; the CI builder
+# workflow copies it from the checkout into the sysroot. Doing it here means
+# `ymake init` works on a fresh container without a separate step.
 function fix_stdlib_modules() {
     if docker exec "$container" bash -c \
         "cp '$root/$stdlib_modules_source' '$stdlib_modules_json'" 2>/dev/null; then
@@ -236,9 +236,9 @@ function ymake() {
         init)
             rm -rf "$build_dir" 2>/dev/null || sudo rm -rf "$build_dir"
             mkdir -p "$build_dir"
-            # The cmake line from tests.yml, with the build directory and type
-            # parameterised. $VCPKG_ROOT is expanded inside the container, so it
-            # stays escaped here.
+            # The cmake line from the CI release build, with the build directory
+            # and type parameterised. $VCPKG_ROOT is expanded inside the
+            # container, so it stays escaped here.
             docker exec "$container" bash -c "\
                 git config --global safe.directory \"*\" && \
                 cd '$root' && \
