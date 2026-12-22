@@ -3609,7 +3609,11 @@ impl Engine {
     /// A driver that writes a chunk itself (PLAID/IVF/index dumps) therefore has
     /// to publish its record in the same step, under the id
     /// [`catalog::Catalog::take_next_chunk_id`] handed out.
-    pub(crate) fn record_chunk(&self, set: &catalog::layout::SegmentSet, chunk: RecordedChunk) {
+    pub(crate) fn record_chunk(
+        &self,
+        set: &catalog::layout::SegmentSet,
+        chunk: RecordedChunk,
+    ) -> Result<()> {
         let RecordedChunk {
             index_id,
             chunk_id,
@@ -3632,10 +3636,10 @@ impl Engine {
             segment_id: segment,
             chunks: vec![record.clone()],
         };
-        let _ = self
-            .storage
+        self.storage
             .catalog
-            .append_index_chunk(set, &index, &record);
+            .append_index_chunk(set, &index, &record)?;
+        Ok(())
     }
 
     /// Seals every spill-backed secondary tail.
@@ -4008,11 +4012,15 @@ impl Engine {
     /// Bytes one table's in-memory index forms hold right now.
     ///
     /// This is the accounting the quota compares against, so it covers every
-    /// family a dump can release: full-text, sparse, multi-vector, secondary,
-    /// the HNSW charge and the IVF rows. PLAID, SMVE and the EMVB tail are
-    /// deliberately not counted (they are whole-column objects whose `seal`
-    /// only clears `tail`, so counting them would keep the engine over the
-    /// limit forever).
+    /// family a dump can release: full-text, sparse (raw tail, tail `BmpAlg`
+    /// and pending images), multi-vector, secondary, the HNSW charge and the
+    /// IVF rows. BMP chunks themselves are mapped and their pages are OS page
+    /// cache, not heap; a dump swaps the transient flat reader for the mapped
+    /// one (and the tail index is dropped on seal). PLAID, SMVE and the EMVB
+    /// tail are deliberately not counted (they are whole-column objects whose
+    /// `seal` only clears `tail`, so counting them would keep the engine over
+    /// the limit forever; SMVE has its own heap budget instead, capped at a
+    /// quarter of the cgroup limit when one is set).
     /// [`Self::memindex_bytes_of`], or `None` when an index lock is held by
     /// someone else and the figure would be an under-count.
     ///
@@ -4130,7 +4138,11 @@ impl Engine {
         }
         for idx in sparse {
             match idx.read() {
-                Ok(g) => total += g.tail_bytes,
+                Ok(g) => match g.memory_bytes_try() {
+                    Some(bytes) => total += bytes,
+                    None if tolerant => {}
+                    None => return None,
+                },
                 Err(_) if tolerant => {}
                 Err(_) => return None,
             }
@@ -6962,7 +6974,12 @@ impl Engine {
         }
         if kind.eq_ignore_ascii_case("bmp") || kind.eq_ignore_ascii_case("sparse") {
             return sparse
-                .and_then(|index| index.read().ok().map(|guard| guard.tail_bytes))
+                .and_then(|index| {
+                    index
+                        .read()
+                        .ok()
+                        .map(|guard| guard.memory_bytes_try().unwrap_or(guard.tail_bytes))
+                })
                 .unwrap_or(0);
         }
         mv.and_then(|index| index.read().ok().map(|guard| guard.tail_bytes))
@@ -7162,8 +7179,9 @@ impl Engine {
         for im in indexes {
             let bmp = im.index_type.eq_ignore_ascii_case("BMP")
                 || im.index_type.eq_ignore_ascii_case("SPARSE");
-            let plaid = im.index_type.eq_ignore_ascii_case("PLAID");
-            if !((bmp && sparse_full.contains(&im.id)) || (plaid && mv_full.contains(&im.id))) {
+            let mv_kind = im.index_type.eq_ignore_ascii_case("PLAID")
+                || im.index_type.eq_ignore_ascii_case("SMVE");
+            if !((bmp && sparse_full.contains(&im.id)) || (mv_kind && mv_full.contains(&im.id))) {
                 continue;
             }
             // The **dump transaction**, not the chunk writer: it seals this

@@ -458,8 +458,11 @@ async fn self_hit(engine: &Engine, sql: &str, id: i64, index: &str, table: &str)
     // Same window the `filter_text` probes wait out: a publication needs a few
     // statements to become visible, so a single immediate retry can still land
     // inside it.
-    for _ in 0..3 {
-        tokio::time::sleep(Duration::from_millis(2)).await;
+    for _ in 0..20 {
+        // CI can spend tens of milliseconds inside a chunk publication swap
+        // while the writer tasks are already done; 3 x 2 ms was too short and
+        // reported a permanent miss for a row that was merely between layers.
+        tokio::time::sleep(Duration::from_millis(5)).await;
         if ids(engine, sql).await.is_ok_and(|ids| ids.contains(&id)) {
             TRANSIENT_SELF_QUERY_MISSES.fetch_add(1, Ordering::Relaxed);
             return None;
@@ -506,8 +509,11 @@ async fn exact_hit(
     if right(&first) {
         return None;
     }
-    for _ in 0..3 {
-        tokio::time::sleep(Duration::from_millis(2)).await;
+    for _ in 0..20 {
+        // CI can spend tens of milliseconds inside a chunk publication swap
+        // while the writer tasks are already done; 3 x 2 ms was too short and
+        // reported a permanent miss for a row that was merely between layers.
+        tokio::time::sleep(Duration::from_millis(5)).await;
         if right(&ids(engine, sql).await) {
             TRANSIENT_SELF_QUERY_MISSES.fetch_add(1, Ordering::Relaxed);
             return None;

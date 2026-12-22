@@ -15,6 +15,12 @@
 use super::*;
 use crate::engine::pg_compat::materialization;
 
+/// Test probe: number of SMVE indexes successfully restored from a persisted
+/// chunk instead of being rebuilt from the column.
+#[cfg(test)]
+pub(crate) static SMVE_CHUNK_LOADS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
 impl QueryResult {
     /// This result's rows as display text (what a `.slt` file or the CLI shows).
     pub fn rows_text(&self) -> Vec<Vec<String>> {
@@ -6958,6 +6964,187 @@ impl Engine {
             .await
     }
 
+    /// Loads a persisted SMVE index from its chunk instead of re-projecting
+    /// the tensor column. Only a whole-column chunk matching the live row count
+    /// with no tombstones is used; anything else returns `None` and falls back
+    /// to the rebuild path.
+    #[allow(clippy::too_many_arguments)]
+    async fn load_smve_chunk_index(
+        &self,
+        table: &str,
+        index_id: u64,
+        index_name: &str,
+        dir: &std::path::Path,
+        dims: usize,
+        ci: usize,
+        reserved: usize,
+    ) -> Option<Arc<std::sync::RwLock<MultiVectorIndex>>> {
+        if reserved == 0 || !self.deleted_set(table).is_empty() {
+            return None;
+        }
+        let cfg = self.mv_smve_config(table, index_name)?;
+        let chunks = self.catalog_index_files(table, index_id);
+        if chunks.is_empty() {
+            return None;
+        }
+        let width = cfg.width;
+        let topk = cfg.topk;
+        let paths: Vec<std::path::PathBuf> = chunks.into_iter().map(|(_, _, p)| p).collect();
+        let selected = crate::scheduler::scheduler()
+            .spawn_blocking(move || {
+                let mut files: Vec<(storage::mapped::MappedFile, usize, usize)> = Vec::new();
+                let mut first_projection: Option<Vec<u8>> = None;
+                let mut projection: Vec<f32> = Vec::new();
+                let mut total_count = 0usize;
+                let mut total_bytes = 0usize;
+                for path in paths {
+                    let Ok(map) = storage::chunk_store::chunk_store().open(&path) else {
+                        continue;
+                    };
+                    let bytes: &[u8] = &map;
+                    if bytes.len() < 20 {
+                        continue;
+                    }
+                    let w = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                    let k = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                    let embedding_dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                    let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+                    let stored_projection_len =
+                        u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
+                    if w != width || k != topk || embedding_dim != dims as u32 || count == 0 {
+                        continue;
+                    }
+                    let Some(projection_bytes) = (w as usize)
+                        .checked_mul(embedding_dim as usize)
+                        .and_then(|n| n.checked_mul(4))
+                    else {
+                        continue;
+                    };
+                    if stored_projection_len != 0 && stored_projection_len != projection_bytes {
+                        continue;
+                    }
+                    let Some(bmp_offset) = 20usize.checked_add(stored_projection_len) else {
+                        continue;
+                    };
+                    if bmp_offset >= bytes.len() {
+                        continue;
+                    }
+                    if stored_projection_len != 0 {
+                        let raw_projection = &bytes[20..20 + stored_projection_len];
+                        match &first_projection {
+                            Some(first) if first.as_slice() != raw_projection => continue,
+                            Some(_) => {}
+                            None => {
+                                projection = raw_projection
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|b| f32::from_le_bytes(*b))
+                                    .collect();
+                                first_projection = Some(raw_projection.to_vec());
+                            }
+                        }
+                    }
+                    total_count = total_count.saturating_add(count);
+                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    files.push((map, bmp_offset, count));
+                }
+                if files.is_empty() || total_count != reserved || first_projection.is_none() {
+                    return None;
+                }
+                if total_bytes.saturating_mul(4) > crate::engine::state::effective_smve_budget() {
+                    return None;
+                }
+                Some((files, projection))
+            })
+            .await?;
+        let (files, projection) = selected;
+        let smve = crate::scheduler::scheduler()
+            .spawn_blocking(move || -> Option<index::smve::SmveIndex> {
+                type SmveDoc = (u32, Vec<(u32, f32)>);
+                let mut chunk_docs: Vec<Vec<SmveDoc>> = Vec::with_capacity(files.len());
+                for (map, bmp_offset, count) in files {
+                    let reader = storage::bmp::BmpReader::open_mapped_at(
+                        map,
+                        bmp_offset,
+                        storage::bmp::IdxWidth::I32,
+                    )
+                    .ok()?;
+                    if reader.doc_count() != count {
+                        return None;
+                    }
+                    let mut local: Vec<SmveDoc> = Vec::with_capacity(count);
+                    let mut prev_row: Option<u32> = None;
+                    for (row_id, entries) in reader.decode_sparse_docs() {
+                        if row_id >= reserved as u64 {
+                            return None;
+                        }
+                        let row = row_id as u32;
+                        if prev_row.is_some_and(|prev| row <= prev) {
+                            return None;
+                        }
+                        prev_row = Some(row);
+                        let entries = entries
+                            .into_iter()
+                            .filter(|(term, value)| *term >= 0 && *value != 0.0)
+                            .map(|(term, value)| (term as u32, value))
+                            .collect();
+                        local.push((row, entries));
+                    }
+                    if local.is_empty() {
+                        return None;
+                    }
+                    chunk_docs.push(local);
+                }
+                chunk_docs.sort_unstable_by_key(|chunk| chunk[0].0);
+                let mut docs: Vec<(u32, Vec<(u32, f32)>)> = Vec::with_capacity(reserved);
+                for chunk in chunk_docs {
+                    for (row, entries) in chunk {
+                        if row != docs.len() as u32 {
+                            return None;
+                        }
+                        docs.push((row, entries));
+                    }
+                }
+                if docs.len() != reserved {
+                    return None;
+                }
+                let smve = index::smve::SmveIndex::from_encoded_docs(
+                    width,
+                    topk,
+                    dims as u32,
+                    projection,
+                    docs,
+                )
+                .ok()?;
+                if smve.heap_bytes() > crate::engine::state::effective_smve_budget() {
+                    return None;
+                }
+                Some(smve)
+            })
+            .await?;
+        let seqs = self.tensor_row_ids(table, ci)?;
+        if seqs.len() != reserved {
+            return None;
+        }
+        let mut index = MultiVectorIndex::new(
+            dir.to_path_buf(),
+            dims,
+            self.mv_plaid_config(table, index_name),
+            self.mv_smve_config(table, index_name),
+            self.mv_emvb_config(table, index_name),
+        );
+        index.scanned_rows = reserved;
+        index.smve = Some(smve);
+        // Restored SMVE covers every row through sealed; the fallback exact
+        // path scores from sealed row IDs when the BMP candidate set is short.
+        index.sealed.push((Arc::new(seqs.clone()), None));
+        index.smve_seqs = seqs;
+        #[cfg(test)]
+        SMVE_CHUNK_LOADS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Some(Arc::new(std::sync::RwLock::new(index)))
+    }
+
     /// [`Self::multivector_index_for`] for one specific catalog record.
     ///
     /// The registry is keyed by the catalog index id: a column may carry
@@ -7027,6 +7214,29 @@ impl Engine {
             .find(|im| im.id == index_id)
             .ok_or_else(|| Error::NotFound(format!("index {index_id} on '{column}'")))?;
         let index_name = record.name.clone();
+        if cached.is_none() && record.index_type.eq_ignore_ascii_case("SMVE") {
+            if let Some(shared) = self
+                .load_smve_chunk_index(
+                    table,
+                    index_id,
+                    &index_name,
+                    &dir,
+                    dims,
+                    ci,
+                    reserved as usize,
+                )
+                .await
+            {
+                self.tables
+                    .lock()
+                    .unwrap()
+                    .entry(tkey)
+                    .or_default()
+                    .mv
+                    .insert(index_id, shared.clone());
+                return Ok(shared);
+            }
+        }
         // A previous dump wrote the index out as C++ PLAID chunks; loading them
         // costs O(chunks), while the rebuild below retrains the centroids and
         // re-adds every embedding. The chunk's document order is the row order,
@@ -8484,7 +8694,7 @@ impl Engine {
                 catalog_chunks.push((u64::from(segment), path, info.base_row_id, info.row_count));
             }
         }
-        let covered = index.load_sealed(&catalog_chunks)?;
+        let (covered, all_loaded) = index.load_sealed(&catalog_chunks)?;
         // Every row is sealed already: the gap this rebuild exists for is empty,
         // and the scan below would only rediscover that by decoding the whole
         // column again - which is what made a reopen of a fully dumped table
@@ -8508,7 +8718,7 @@ impl Engine {
             .map(|(_, rows)| *rows)
             .sum();
         let holeless = slot_rows == live_rows;
-        if holeless && live_rows > 0 && covered_rows >= live_rows {
+        if all_loaded && holeless && live_rows > 0 && covered_rows >= live_rows {
             index.scanned_rows = reserved;
             let shared = Arc::new(std::sync::RwLock::new(index));
             self.tables
@@ -8531,7 +8741,7 @@ impl Engine {
             let offset = seq as u64 & 0xffff_ffff;
             if covered
                 .get(&segment)
-                .is_some_and(|ids| ids.contains(&offset))
+                .is_some_and(|ids| ids.binary_search(&offset).is_ok())
             {
                 continue;
             }
@@ -12735,7 +12945,19 @@ impl Engine {
                             .and_then(|e| e.mv.get(&id))
                             .cloned()
                     });
-                    if let Some(index) = index {
+                    let usable = index
+                        .as_ref()
+                        .and_then(|index| {
+                            index.read().ok().map(|guard| {
+                                guard.plaid.is_some()
+                                    || !guard.plaid_chunks.is_empty()
+                                    || !guard.tail.is_empty()
+                                    || !guard.sealed.is_empty()
+                                    || guard.smve.is_some()
+                            })
+                        })
+                        .unwrap_or(false);
+                    if let Some(index) = index.filter(|_| usable) {
                         let dead = self.tombstone_set(table)?;
                         // The index names the candidates; their score is the
                         // column's. One batch per query, so the blocks are
@@ -14026,6 +14248,17 @@ impl Engine {
                 };
                 if self.live_chunk_files(&im.table, &im.name, 0, &dir).len() > 1 {
                     return true;
+                }
+                continue;
+            }
+            if im.index_type.eq_ignore_ascii_case("BMP") {
+                let mut per_segment: std::collections::HashMap<u32, usize> = Default::default();
+                for (segment, _, _) in self.catalog_index_files(&im.table, im.id) {
+                    let count = per_segment.entry(segment).or_default();
+                    *count += 1;
+                    if *count > 1 {
+                        return true;
+                    }
                 }
                 continue;
             }
