@@ -7002,13 +7002,15 @@ impl Engine {
                         continue;
                     };
                     let bytes: &[u8] = &map;
-                    if bytes.len() < 16 {
+                    if bytes.len() < 20 {
                         continue;
                     }
                     let w = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
                     let k = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
                     let embedding_dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
                     let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+                    let stored_projection_len =
+                        u32::from_le_bytes(bytes[16..20].try_into().unwrap()) as usize;
                     if w != width || k != topk || embedding_dim != dims as u32 || count == 0 {
                         continue;
                     }
@@ -7018,31 +7020,36 @@ impl Engine {
                     else {
                         continue;
                     };
-                    let Some(bmp_offset) = 16usize.checked_add(projection_bytes) else {
+                    if stored_projection_len != 0 && stored_projection_len != projection_bytes {
+                        continue;
+                    }
+                    let Some(bmp_offset) = 20usize.checked_add(stored_projection_len) else {
                         continue;
                     };
                     if bmp_offset >= bytes.len() {
                         continue;
                     }
-                    let raw_projection = &bytes[16..16 + projection_bytes];
-                    match &first_projection {
-                        Some(first) if first.as_slice() != raw_projection => continue,
-                        Some(_) => {}
-                        None => {
-                            projection = raw_projection
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|b| f32::from_le_bytes(*b))
-                                .collect();
-                            first_projection = Some(raw_projection.to_vec());
+                    if stored_projection_len != 0 {
+                        let raw_projection = &bytes[20..20 + stored_projection_len];
+                        match &first_projection {
+                            Some(first) if first.as_slice() != raw_projection => continue,
+                            Some(_) => {}
+                            None => {
+                                projection = raw_projection
+                                    .as_chunks::<4>()
+                                    .0
+                                    .iter()
+                                    .map(|b| f32::from_le_bytes(*b))
+                                    .collect();
+                                first_projection = Some(raw_projection.to_vec());
+                            }
                         }
                     }
                     total_count = total_count.saturating_add(count);
                     total_bytes = total_bytes.saturating_add(bytes.len());
                     files.push((map, bmp_offset, count));
                 }
-                if files.is_empty() || total_count != reserved {
+                if files.is_empty() || total_count != reserved || first_projection.is_none() {
                     return None;
                 }
                 if total_bytes.saturating_mul(4) > crate::engine::state::effective_smve_budget() {
@@ -7054,7 +7061,8 @@ impl Engine {
         let (files, projection) = selected;
         let smve = crate::scheduler::scheduler()
             .spawn_blocking(move || -> Option<index::smve::SmveIndex> {
-                let mut docs: Vec<(u32, Vec<(u32, f32)>)> = Vec::with_capacity(reserved);
+                type SmveDoc = (u32, Vec<(u32, f32)>);
+                let mut chunk_docs: Vec<Vec<SmveDoc>> = Vec::with_capacity(files.len());
                 for (map, bmp_offset, count) in files {
                     let reader = storage::bmp::BmpReader::open_mapped_at(
                         map,
@@ -7065,25 +7073,40 @@ impl Engine {
                     if reader.doc_count() != count {
                         return None;
                     }
+                    let mut local: Vec<SmveDoc> = Vec::with_capacity(count);
+                    let mut prev_row: Option<u32> = None;
                     for (row_id, entries) in reader.decode_sparse_docs() {
                         if row_id >= reserved as u64 {
                             return None;
                         }
+                        let row = row_id as u32;
+                        if prev_row.is_some_and(|prev| row <= prev) {
+                            return None;
+                        }
+                        prev_row = Some(row);
                         let entries = entries
                             .into_iter()
                             .filter(|(term, value)| *term >= 0 && *value != 0.0)
                             .map(|(term, value)| (term as u32, value))
                             .collect();
-                        docs.push((row_id as u32, entries));
+                        local.push((row, entries));
+                    }
+                    if local.is_empty() {
+                        return None;
+                    }
+                    chunk_docs.push(local);
+                }
+                chunk_docs.sort_unstable_by_key(|chunk| chunk[0].0);
+                let mut docs: Vec<(u32, Vec<(u32, f32)>)> = Vec::with_capacity(reserved);
+                for chunk in chunk_docs {
+                    for (row, entries) in chunk {
+                        if row != docs.len() as u32 {
+                            return None;
+                        }
+                        docs.push((row, entries));
                     }
                 }
-                docs.sort_unstable_by_key(|(row, _)| *row);
-                if docs.len() != reserved
-                    || docs
-                        .iter()
-                        .enumerate()
-                        .any(|(i, (row, _))| *row as usize != i)
-                {
+                if docs.len() != reserved {
                     return None;
                 }
                 let smve = index::smve::SmveIndex::from_encoded_docs(
@@ -14225,6 +14248,17 @@ impl Engine {
                 };
                 if self.live_chunk_files(&im.table, &im.name, 0, &dir).len() > 1 {
                     return true;
+                }
+                continue;
+            }
+            if im.index_type.eq_ignore_ascii_case("BMP") {
+                let mut per_segment: std::collections::HashMap<u32, usize> = Default::default();
+                for (segment, _, _) in self.catalog_index_files(&im.table, im.id) {
+                    let count = per_segment.entry(segment).or_default();
+                    *count += 1;
+                    if *count > 1 {
+                        return true;
+                    }
                 }
                 continue;
             }

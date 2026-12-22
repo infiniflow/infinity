@@ -30,6 +30,7 @@ use std::path::Path;
 use std::sync::OnceLock;
 
 use crate::mapped::MappedFile;
+use rayon::prelude::*;
 
 use index::sparse::{
     decode_quant, encode_quant, order_blocks_by_bound, plan_quant, BmpSearchOptions,
@@ -478,7 +479,19 @@ pub fn encode_bmp(
     encode_bmp_generic(block_size, width, docs, term_num)
 }
 
-fn encode_bmp_generic<T: SparseDocAccess>(
+struct EncodedBlock {
+    term_ids: Vec<u32>,
+    term_post_starts: Vec<u32>,
+    offsets: Vec<u8>,
+    q_values: Vec<u16>,
+    quant: [f32; 4],
+    term_blocks: Vec<(u32, u16)>,
+    term_values: Vec<(u32, Vec<f32>)>,
+    any_u16: bool,
+    has_negative: bool,
+}
+
+fn encode_bmp_generic<T: SparseDocAccess + Sync>(
     block_size: usize,
     _width: IdxWidth,
     docs: &[T],
@@ -496,14 +509,18 @@ fn encode_bmp_generic<T: SparseDocAccess>(
     let mut block_quants: Vec<[f32; 4]> = Vec::with_capacity(block_num);
     let mut term_blocks: Vec<Vec<(u32, u16)>> = vec![Vec::new(); term_num];
     let mut threshold_builder = ThresholdBuilder::new(THRESHOLD_HEAP_BUDGET_SLOTS);
-    let mut term_values: Vec<f32> = Vec::new();
     let mut any_u16 = false;
     let mut has_negative = false;
 
-    for block in 0..block_num {
+    // Encode blocks in bounded parallel batches. Keeping the batch small
+    // bounds the transient per-block triples/values while using all cores for
+    // the CPU-heavy sort + quantization work.
+    const ENCODE_BATCH_BLOCKS: usize = 64;
+    let encode_block = |block: usize| -> EncodedBlock {
         let start = block * block_size;
         let end = (start + block_size).min(docs.len());
         let mut triples: Vec<(u32, u16, f32)> = Vec::new();
+        let mut has_negative = false;
         for (offset, doc) in docs[start..end].iter().enumerate() {
             for ei in 0..doc.entry_len() {
                 let (term, value) = doc.entry_at(ei);
@@ -518,41 +535,83 @@ fn encode_bmp_generic<T: SparseDocAccess>(
         }
         triples.sort_unstable_by_key(|(term, offset, _)| (*term, *offset));
         let (base, step, bits, scale) = plan_quant(&triples);
-        any_u16 |= bits > 8;
-        let mut abs_max = 0.0f32;
-        let mut i = 0usize;
-        let block_post_base = q_values.len();
-        while i < triples.len() {
-            let term = triples[i].0;
-            term_ids.push(term);
-            let local_start = (q_values.len() - block_post_base) as u32;
-            any_post_u32 |= local_start > u32::from(u16::MAX);
-            term_post_starts.push(local_start);
+        let mut out = EncodedBlock {
+            term_ids: Vec::new(),
+            term_post_starts: Vec::new(),
+            offsets: Vec::with_capacity(triples.len()),
+            q_values: Vec::with_capacity(triples.len()),
+            quant: [base, step, scale, 0.0],
+            term_blocks: Vec::new(),
+            term_values: Vec::new(),
+            any_u16: bits > 8,
+            has_negative,
+        };
+        let mut offset_pos = 0usize;
+        while offset_pos < triples.len() {
+            let term = triples[offset_pos].0;
+            out.term_ids.push(term);
+            out.term_post_starts.push(out.q_values.len() as u32);
+            let mut values = Vec::new();
             let mut term_max_abs = 0.0f32;
-            term_values.clear();
-            while i < triples.len() && triples[i].0 == term {
-                let q = encode_quant(triples[i].2, base, step, scale);
-                offsets.push(triples[i].1 as u8);
-                q_values.push(q);
+            while offset_pos < triples.len() && triples[offset_pos].0 == term {
+                let value = triples[offset_pos].2;
+                let q = encode_quant(value, base, step, scale);
+                out.offsets.push(triples[offset_pos].1 as u8);
+                out.q_values.push(q);
                 let decoded = decode_quant(q, base, step, scale);
-                term_values.push(decoded);
-                abs_max = abs_max.max(decoded.abs());
+                out.quant[3] = out.quant[3].max(decoded.abs());
                 term_max_abs = term_max_abs.max(decoded.abs());
-                i += 1;
+                values.push(decoded);
+                offset_pos += 1;
             }
-            threshold_builder.observe_slice(term, &term_values);
-            let qmax = if abs_max <= 0.0 {
+            out.term_values.push((term, values));
+            let qmax = if out.quant[3] <= 0.0 {
                 0
             } else {
-                ((term_max_abs / abs_max) * 65535.0)
+                ((term_max_abs / out.quant[3]) * 65535.0)
                     .ceil()
                     .clamp(0.0, 65535.0) as u16
             };
-            term_blocks[term as usize].push((block as u32, qmax));
+            out.term_blocks.push((term, qmax));
         }
-        block_term_starts.push(term_ids.len() as u32);
-        block_post_starts.push(q_values.len() as u32);
-        block_quants.push([base, step, scale, abs_max]);
+        out
+    };
+
+    let mut batch_start = 0usize;
+    while batch_start < block_num {
+        let batch_end = (batch_start + ENCODE_BATCH_BLOCKS).min(block_num);
+        let encoded: Vec<EncodedBlock> = (batch_start..batch_end)
+            .into_par_iter()
+            .map(encode_block)
+            .collect();
+        for (rel, block_out) in encoded.into_iter().enumerate() {
+            let block = batch_start + rel;
+            any_u16 |= block_out.any_u16;
+            has_negative |= block_out.has_negative;
+            for &local in &block_out.term_post_starts {
+                any_post_u32 |= local > u32::from(u16::MAX);
+                term_post_starts.push(local);
+            }
+            for (term, values) in &block_out.term_values {
+                threshold_builder.observe_slice(*term, values);
+            }
+            term_ids.extend(block_out.term_ids);
+            offsets.extend(block_out.offsets);
+            q_values.extend(block_out.q_values);
+            let abs_max = block_out.quant[3];
+            block_quants.push([
+                block_out.quant[0],
+                block_out.quant[1],
+                block_out.quant[2],
+                abs_max,
+            ]);
+            for (term, qmax) in block_out.term_blocks {
+                term_blocks[term as usize].push((block as u32, qmax));
+            }
+            block_term_starts.push(term_ids.len() as u32);
+            block_post_starts.push(q_values.len() as u32);
+        }
+        batch_start = batch_end;
     }
 
     let score_bits: u8 = if any_u16 { 16 } else { 8 };
@@ -1349,17 +1408,31 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     let threshold_count = read_u32_le(bytes, sections[10])
         .ok_or_else(|| FormatError::Invalid("truncated BMP thresholds".into()))?
         as usize;
-    check_section(
-        len,
-        sections[10],
-        4usize
-            .checked_add(
-                threshold_count
-                    .checked_mul(THRESHOLD_ENTRY_BYTES)
-                    .ok_or_else(|| FormatError::Invalid("BMP threshold count overflow".into()))?,
-            )
-            .ok_or_else(|| FormatError::Invalid("BMP threshold size overflow".into()))?,
-    )?;
+    let rel_sec10 = sections[10]
+        .checked_sub(base)
+        .ok_or_else(|| FormatError::Invalid("BMP threshold offset underflow".into()))?;
+    let threshold_size = 4usize
+        .checked_add(
+            threshold_count
+                .checked_mul(THRESHOLD_ENTRY_BYTES)
+                .ok_or_else(|| FormatError::Invalid("BMP threshold count overflow".into()))?,
+        )
+        .ok_or_else(|| FormatError::Invalid("BMP threshold size overflow".into()))?;
+    check_section(len, sections[10], threshold_size)?;
+    let threshold_end_rel = rel_sec10
+        .checked_add(threshold_size)
+        .ok_or_else(|| FormatError::Invalid("BMP threshold offset overflow".into()))?;
+    let aligned_next_rel = threshold_end_rel
+        .checked_add((8 - threshold_end_rel % 8) % 8)
+        .ok_or_else(|| FormatError::Invalid("BMP section alignment overflow".into()))?;
+    let aligned_next = base
+        .checked_add(aligned_next_rel)
+        .ok_or_else(|| FormatError::Invalid("BMP section alignment overflow".into()))?;
+    if sections[11] != aligned_next {
+        return Err(FormatError::Invalid(
+            "BMP threshold section extent mismatch".into(),
+        ));
+    }
     validate_bmp_prefixes(
         bytes, &sections, block_num, term_num, term_count, ivt_len, post_count, post_bits,
     )?;
@@ -2804,5 +2877,32 @@ mod tests {
                 assert_eq!(a, b, "filtered query {query:?} topk {topk}");
             }
         }
+    }
+    #[test]
+    fn corrupt_threshold_extent_is_rejected() {
+        let docs: Vec<SparseDoc> = (0..16u64).map(|i| (i, vec![(1, 1.0)])).collect();
+        let mut bytes = encode_bmp(8, IdxWidth::I32, &docs, 4);
+        let sec10 =
+            u64::from_le_bytes(bytes[32 + 10 * 8..40 + 10 * 8].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes(bytes[sec10..sec10 + 4].try_into().unwrap());
+        bytes[sec10..sec10 + 4].copy_from_slice(&(count + 1).to_le_bytes());
+        assert!(BmpReader::from_bytes(&bytes, IdxWidth::I32).is_err());
+    }
+
+    #[test]
+    fn corrupt_prefix_returns_error_instead_of_panicking() {
+        let docs: Vec<SparseDoc> = (0..16u64).map(|i| (i, vec![(1, 1.0)])).collect();
+        let mut bytes = encode_bmp(8, IdxWidth::I32, &docs, 4);
+        // Corrupt the first block term-start prefix: make it non-monotone /
+        // past the declared term count.
+        let sec0 = u64::from_le_bytes(bytes[32..40].try_into().unwrap()) as usize;
+        let bad = 9999u32.to_le_bytes();
+        bytes[sec0..sec0 + 4].copy_from_slice(&bad);
+        assert!(BmpReader::from_bytes(&bytes, IdxWidth::I32).is_err());
+        let mut bytes = encode_bmp(8, IdxWidth::I32, &docs, 4);
+        let sec6 = u64::from_le_bytes(bytes[32 + 6 * 8..40 + 6 * 8].try_into().unwrap()) as usize;
+        let bad = u32::MAX.to_le_bytes();
+        bytes[sec6 + 4..sec6 + 8].copy_from_slice(&bad);
+        assert!(BmpReader::from_bytes(&bytes, IdxWidth::I32).is_err());
     }
 }
