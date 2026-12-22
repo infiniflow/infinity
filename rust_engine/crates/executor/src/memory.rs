@@ -1221,8 +1221,9 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::await_holding_lock)] // the guard serialises the *whole* test
     async fn a_reclaim_pass_gives_back_the_idle_block_mappings() {
-        // `mapped_bytes` is process-wide, so an exact reading needs no other
-        // test mapping a file while this one runs.
+        // The guard keeps this test from unmapping another exact-count test's
+        // idle objects. The measurement itself is per-file so unrelated tests
+        // mapping their own files cannot perturb it.
         let _serialised = storage::mapped::test_guard();
         storage::mapped::unmap_idle_mappings();
         let dir = tempfile::tempdir().unwrap();
@@ -1234,37 +1235,43 @@ mod tests {
         e.flush().await.unwrap();
         let root = e.blocks_root();
         let id = e.visible_block_ids("default_db.memu")[0];
-        let _ = e.block_map("default_db.memu", &root, id).unwrap();
+        let block = e.block_map("default_db.memu", &root, id).unwrap();
+        let block_dir = block.dir(&root);
+        drop(block);
         assert_eq!(e.buffer_objects().len(), 1);
+        let files: Vec<std::path::PathBuf> = std::fs::read_dir(&block_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .collect();
+        assert!(!files.is_empty(), "the block has mapped files");
+        let mapped_for_block =
+            || -> usize { files.iter().map(storage::mapped::mapped_file_bytes).sum() };
+        assert!(
+            mapped_for_block() > 0,
+            "the block's files are mapped while its symbol is cached"
+        );
 
         // A one-byte ceiling: the process is certainly over its middle
         // watermark, so the pass runs and has to reach the block map rather than
         // stop once the cheap steps reported something.
         e.set_memory_limit(1);
-        let before = storage::mapped::mapped_bytes();
         // The pass's own figure is a net resident delta, and a dump allocates
         // while it runs, so it is not the measure of *this* lever. What the lever
-        // did is asserted directly: the symbols go, and the mapped bytes drop.
+        // did is asserted directly: the symbols go, and this block's mappings go.
         let _ = e.reclaim_memory().await;
         assert!(
             e.buffer_objects().is_empty(),
             "the block symbols were dropped, which is what makes the mapping idle"
         );
-        assert!(
-            storage::mapped::mapped_bytes() < before,
-            "the address space came back: {before} -> {}",
-            storage::mapped::mapped_bytes()
-        );
+        assert_eq!(mapped_for_block(), 0, "the block's address space came back");
 
         // The rows are untouched: the next read maps the block again.
         assert_eq!(
             e.execute("SELECT COUNT(*) FROM memu;").await.unwrap().len(),
             1
         );
-        assert!(
-            storage::mapped::mapped_bytes() > 0,
-            "the read remapped the block"
-        );
+        assert!(mapped_for_block() > 0, "the read remapped the block");
     }
 
     /// A mapping a reader still holds stays **valid** across a reclaim pass.

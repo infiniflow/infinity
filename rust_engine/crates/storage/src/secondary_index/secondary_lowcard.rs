@@ -200,6 +200,62 @@ pub fn write_lowcard_segment(path: &Path, entries: &[(u64, Vec<u32>)]) -> Result
     write_lowcard_segment_typed(path, &entries)
 }
 
+/// Reject a file whose bitmap postings do not end exactly at EOF. With no
+/// header, that check keeps PGM bytes from being read as a bitmap chunk.
+fn validate_lowcard_tail(map: &[u8], count: usize, start: usize) -> Result<(), FormatError> {
+    if start > map.len() {
+        return Err(FormatError::Truncated {
+            need: start,
+            got: map.len(),
+        });
+    }
+    let mut at = start;
+    for i in 0..count {
+        let size_at = at
+            .checked_add(4)
+            .ok_or_else(|| FormatError::Invalid("bitmap size overflow".to_string()))?;
+        if size_at > map.len() {
+            return Err(FormatError::Truncated {
+                need: size_at,
+                got: map.len(),
+            });
+        }
+        let size = i32::from_le_bytes(map[at..size_at].try_into().unwrap());
+        if size < 8 {
+            return Err(FormatError::Invalid(format!(
+                "bitmap {i}: size {size} is smaller than its headers"
+            )));
+        }
+        let size = size as usize;
+        let end = size_at
+            .checked_add(size)
+            .ok_or_else(|| FormatError::Invalid("bitmap length overflow".to_string()))?;
+        if end > map.len() {
+            return Err(FormatError::Truncated {
+                need: end,
+                got: map.len(),
+            });
+        }
+        let record = &map[size_at..end];
+        let nested = i32::from_le_bytes(record[4..8].try_into().unwrap());
+        if nested < 0 || nested as usize + 8 != size {
+            return Err(FormatError::Invalid(format!(
+                "bitmap {i}: nested size {nested} does not match {size}"
+            )));
+        }
+        decode_bitmap(&record[8..])
+            .map_err(|e| FormatError::Invalid(format!("bitmap {i}: {e}")))?;
+        at = end;
+    }
+    if at != map.len() {
+        return Err(FormatError::Invalid(format!(
+            "low-cardinality bitmap array ends at {at}, file ends at {}",
+            map.len()
+        )));
+    }
+    Ok(())
+}
+
 /// A low-cardinality chunk mapped read-only.
 ///
 /// The chunk carries no key-kind header, so the reader is told the kind (from
@@ -258,6 +314,17 @@ impl LowCardReader {
                 key_offsets.push(at as u32);
             }
         }
+        let bitmap_start = if kind == KeyKind::Bytes {
+            key_offsets.last().copied().unwrap_or(4) as usize
+        } else {
+            let key_bytes = count
+                .checked_mul(kind.key_width())
+                .ok_or_else(|| FormatError::Invalid("key array length overflow".to_string()))?;
+            4usize
+                .checked_add(key_bytes)
+                .ok_or_else(|| FormatError::Invalid("key array length overflow".to_string()))?
+        };
+        validate_lowcard_tail(&map, count, bitmap_start)?;
         Ok(Self {
             map,
             count,
@@ -547,16 +614,17 @@ mod tests {
         assert_eq!(reader.lookup(key), vec![3, 7]);
         assert!(reader.lookup(key + 1).is_empty());
 
-        // A run-optimised image (a shape only CRoaring's `RunOptimize` emits)
-        // must decode as well.
+        // A run-optimised image must decode as well; use a fresh path so the
+        // mmap cache does not serve the previous fixture's length.
+        let run_path = dir.path().join("cpp_run.idx");
         let mut chunk = Vec::new();
         chunk.extend_from_slice(&1u32.to_le_bytes());
         chunk.extend_from_slice(&key.to_le_bytes());
         chunk.extend_from_slice(&23i32.to_le_bytes());
         chunk.extend_from_slice(CPP_WRITE_ADV_RUN);
-        std::fs::write(&path, &chunk).unwrap();
+        std::fs::write(&run_path, &chunk).unwrap();
 
-        let reader = LowCardReader::open(&path).unwrap();
+        let reader = LowCardReader::open(&run_path).unwrap();
         assert_eq!(reader.lookup(key), (0..10000).collect::<Vec<u32>>());
     }
 

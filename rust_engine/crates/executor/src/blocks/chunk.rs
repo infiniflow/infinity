@@ -47,6 +47,7 @@ pub(crate) fn publish_secondary_chunks_from_dir(
     kind: storage::secondary_segment::KeyKind,
     segment: u32,
 ) -> Vec<IndexChunk> {
+    use storage::secondary_lowcard::LowCardReader;
     use storage::secondary_segment::SecondarySegmentReader;
     let Ok(entries) = std::fs::read_dir(seg_dir) else {
         return Vec::new();
@@ -62,34 +63,65 @@ pub(crate) fn publish_secondary_chunks_from_dir(
             continue;
         };
         let path = entry.path();
-        let Ok(bytes) = storage::chunk_store::read_file(&path) else {
+        if let Ok(reader) = SecondarySegmentReader::open_with_kind(&path, kind) {
+            let Ok(bytes) = storage::chunk_store::read_file(&path) else {
+                continue;
+            };
+            let width = kind.key_width();
+            let stride = width + 4;
+            let n = reader.row_count();
+            if bytes.len() < n * stride {
+                continue;
+            }
+            let mut min_offset = u32::MAX;
+            let mut max_offset = 0u32;
+            for i in 0..n {
+                let at = n * width + i * 4;
+                let offset = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+                min_offset = min_offset.min(offset);
+                max_offset = max_offset.max(offset);
+            }
+            let base_offset = if min_offset != u32::MAX {
+                min_offset
+            } else {
+                0
+            };
+            let span = if min_offset != u32::MAX {
+                u64::from(max_offset) + 1 - u64::from(min_offset)
+            } else {
+                0
+            };
+            let row_count = n as u64;
+            chunks.push(IndexChunk {
+                chunk_id: id,
+                base_name: String::new(),
+                base_row_id: (u64::from(segment) << 32) | u64::from(base_offset),
+                row_count,
+                term_count: catalog::layout::secondary_span_hint(row_count, span),
+                index_size: 0,
+                commit_ts: 0,
+            });
+            continue;
+        }
+        // A chunk of the other layout (a bitmap chunk under an index whose own
+        // cardinality says high, or the reverse) is recorded too: retiring it
+        // merely because its bytes are not the expected layout would drop the
+        // rows it still covers.
+        let Ok(reader) = LowCardReader::open_with_kind(&path, kind) else {
             continue;
         };
-        let Ok(reader) = SecondarySegmentReader::open_with_kind(&path, kind) else {
-            continue;
+        let offsets = reader.offsets();
+        let (base_offset, span) = match (offsets.first(), offsets.last()) {
+            (Some(&first), Some(&last)) => (first, u64::from(last) + 1 - u64::from(first)),
+            _ => (0, 0),
         };
-        let width = kind.key_width();
-        let stride = width + 4;
-        let n = reader.row_count();
-        if bytes.len() < n * stride {
-            continue;
-        }
-        let mut base_row_id = u64::from(segment) << 32;
-        let mut min_offset = u32::MAX;
-        for i in 0..n {
-            let at = n * width + i * 4;
-            let offset = u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
-            min_offset = min_offset.min(offset);
-        }
-        if min_offset != u32::MAX {
-            base_row_id |= u64::from(min_offset);
-        }
+        let row_count = offsets.len() as u64;
         chunks.push(IndexChunk {
             chunk_id: id,
             base_name: String::new(),
-            base_row_id,
-            row_count: n as u64,
-            term_count: 0,
+            base_row_id: (u64::from(segment) << 32) | u64::from(base_offset),
+            row_count,
+            term_count: catalog::layout::secondary_span_hint(row_count, span),
             index_size: 0,
             commit_ts: 0,
         });
