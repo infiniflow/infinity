@@ -64,7 +64,7 @@ pub fn temporary_index_bytes(block_size: usize, docs: &[SparseDoc], term_count: 
 }
 
 /// Magic + version of the quantized/compressed BMP image.
-pub const BMP_MAGIC: &[u8; 8] = b"RBMPQ\x00\x00\x03";
+pub const BMP_MAGIC: &[u8; 8] = b"RBMPQ\x00\x00\x04";
 
 /// Number of fixed header bytes before the section table (8 magic + 5 u32 +
 /// 4 flag bytes) and the section table itself (12 u64 offsets).
@@ -374,9 +374,9 @@ impl BmpStreamEncoder {
             }
         }
         sections.push(sec);
-        let mut sec = Vec::with_capacity(ivt_max_q.len() * 2);
+        let mut sec = Vec::with_capacity(ivt_max_q.len());
         for &q in &ivt_max_q {
-            sec.extend_from_slice(&q.to_le_bytes());
+            sec.push(pack_ivt_max_q(q));
         }
         sections.push(sec);
         let mut sec = Vec::with_capacity(self.doc_ids.len() * 4);
@@ -707,9 +707,9 @@ fn encode_bmp_generic<T: SparseDocAccess + Sync>(
     }
     sections.push(sec);
     // 8: ivt normalized block maxima
-    let mut sec = Vec::with_capacity(ivt_max_q.len() * 2);
+    let mut sec = Vec::with_capacity(ivt_max_q.len());
     for &q in &ivt_max_q {
-        sec.extend_from_slice(&q.to_le_bytes());
+        sec.push(pack_ivt_max_q(q));
     }
     sections.push(sec);
     // 9: doc ids
@@ -1117,7 +1117,7 @@ impl MappedReader {
         let mut block_bound_scale = Vec::with_capacity(self.block_num);
         for block in 0..self.block_num {
             let abs_max = read_f32_le(self.bytes(), self.quant_at + block * 16 + 12).unwrap_or(0.0);
-            block_bound_scale.push(abs_max / 65535.0 * (1.0 + 1e-6));
+            block_bound_scale.push(abs_max / 255.0 * (1.0 + 1e-6));
         }
         MappedMeta {
             term_thresholds: read_thresholds(self.bytes(), self.thresholds_at, self.term_num)
@@ -1390,13 +1390,7 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
             .checked_mul(block_bytes)
             .ok_or_else(|| FormatError::Invalid("BMP ivt ids overflow".into()))?,
     )?;
-    check_section(
-        len,
-        sections[8],
-        ivt_len
-            .checked_mul(2)
-            .ok_or_else(|| FormatError::Invalid("BMP ivt maxima overflow".into()))?,
-    )?;
+    check_section(len, sections[8], ivt_len)?;
     check_section(
         len,
         sections[9],
@@ -1411,12 +1405,29 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     let rel_sec10 = sections[10]
         .checked_sub(base)
         .ok_or_else(|| FormatError::Invalid("BMP threshold offset underflow".into()))?;
-    let threshold_size = 4usize
-        .checked_add(
-            threshold_count
-                .checked_mul(THRESHOLD_ENTRY_BYTES)
-                .ok_or_else(|| FormatError::Invalid("BMP threshold count overflow".into()))?,
-        )
+    let mut threshold_cursor = sections[10]
+        .checked_add(4)
+        .ok_or_else(|| FormatError::Invalid("BMP threshold offset overflow".into()))?;
+    let mut prev_term = 0u32;
+    for _ in 0..threshold_count {
+        let delta = read_varint_u32(bytes, &mut threshold_cursor)
+            .ok_or_else(|| FormatError::Invalid("truncated BMP threshold term".into()))?;
+        let term = prev_term
+            .checked_add(delta)
+            .ok_or_else(|| FormatError::Invalid("BMP threshold term overflow".into()))?;
+        if term as usize >= term_num {
+            return Err(FormatError::Invalid(
+                "BMP threshold term out of range".into(),
+            ));
+        }
+        prev_term = term;
+        threshold_cursor = threshold_cursor
+            .checked_add(10)
+            .filter(|end| *end <= len)
+            .ok_or_else(|| FormatError::Invalid("truncated BMP threshold entry".into()))?;
+    }
+    let threshold_size = threshold_cursor
+        .checked_sub(sections[10])
         .ok_or_else(|| FormatError::Invalid("BMP threshold size overflow".into()))?;
     check_section(len, sections[10], threshold_size)?;
     let threshold_end_rel = rel_sec10
@@ -1453,7 +1464,43 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     })
 }
 
-const THRESHOLD_ENTRY_BYTES: usize = 14;
+fn pack_ivt_max_q(q: u16) -> u8 {
+    if q == 0 {
+        0
+    } else {
+        ((f32::from(q) / 257.0).ceil().clamp(1.0, 255.0)) as u8
+    }
+}
+
+#[inline]
+fn push_varint_u32(out: &mut Vec<u8>, mut value: u32) {
+    while value >= 0x80 {
+        out.push((value as u8) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+#[inline]
+fn read_varint_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
+    let mut value = 0u64;
+    let mut shift = 0u32;
+    loop {
+        if shift > 28 {
+            return None;
+        }
+        let byte = *bytes.get(*at)?;
+        *at = at.checked_add(1)?;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            if value > u64::from(u32::MAX) {
+                return None;
+            }
+            return Some(value as u32);
+        }
+        shift += 7;
+    }
+}
 
 fn encode_threshold_section(entries: &[(u32, [f32; 4])]) -> Vec<u8> {
     let mut kept: Vec<(u32, f32, [u16; 3])> = Vec::with_capacity(entries.len());
@@ -1471,10 +1518,13 @@ fn encode_threshold_section(entries: &[(u32, [f32; 4])]) -> Vec<u8> {
         };
         kept.push((term, max, [pack(th[1]), pack(th[2]), pack(th[3])]));
     }
-    let mut sec = Vec::with_capacity(4 + kept.len() * THRESHOLD_ENTRY_BYTES);
+    kept.sort_unstable_by_key(|(term, _, _)| *term);
+    let mut sec = Vec::with_capacity(4 + kept.len() * 11);
     push_u32(&mut sec, kept.len() as u32);
+    let mut prev_term = 0u32;
     for (term, max, qs) in kept {
-        push_u32(&mut sec, term);
+        push_varint_u32(&mut sec, term - prev_term);
+        prev_term = term;
         sec.extend_from_slice(&max.to_le_bytes());
         for q in qs {
             sec.extend_from_slice(&q.to_le_bytes());
@@ -1492,17 +1542,34 @@ fn read_thresholds(
         .ok_or_else(|| FormatError::Invalid("truncated BMP thresholds".into()))?
         as usize;
     let mut map = HashMap::with_capacity(count);
-    for i in 0..count {
-        let base = at + 4 + i * THRESHOLD_ENTRY_BYTES;
-        let term = read_u32_le(bytes, base)
+    let mut cursor = at
+        .checked_add(4)
+        .ok_or_else(|| FormatError::Invalid("BMP threshold offset overflow".into()))?;
+    let mut prev_term = 0u32;
+    for _ in 0..count {
+        let delta = read_varint_u32(bytes, &mut cursor)
+            .ok_or_else(|| FormatError::Invalid("truncated BMP threshold term".into()))?;
+        let term = prev_term
+            .checked_add(delta)
+            .ok_or_else(|| FormatError::Invalid("BMP threshold term overflow".into()))?;
+        prev_term = term;
+        if term as usize >= term_num {
+            return Err(FormatError::Invalid(
+                "BMP threshold term out of range".into(),
+            ));
+        }
+        let end = cursor
+            .checked_add(10)
+            .filter(|end| *end <= bytes.len())
             .ok_or_else(|| FormatError::Invalid("truncated BMP threshold entry".into()))?;
-        let max = read_f32_le(bytes, base + 4)
+        let max = read_f32_le(bytes, cursor)
             .ok_or_else(|| FormatError::Invalid("truncated BMP threshold entry".into()))?;
         let mut qs = [0u16; 3];
         for (j, slot) in qs.iter_mut().enumerate() {
-            *slot = read_u16_le(bytes, base + 8 + j * 2)
+            *slot = read_u16_le(bytes, cursor + 4 + j * 2)
                 .ok_or_else(|| FormatError::Invalid("truncated BMP threshold entry".into()))?;
         }
+        cursor = end;
         let dec = |q: u16| -> f32 {
             if q == 0 {
                 0.0
@@ -1556,7 +1623,7 @@ impl BmpReader {
         check_section(map.len(), sec[5], post_count * score_bytes)?;
         check_section(map.len(), sec[6], (term_num + 1) * 4)?;
         check_section(map.len(), sec[7], ivt_len * block_bytes)?;
-        check_section(map.len(), sec[8], ivt_len * 2)?;
+        check_section(map.len(), sec[8], ivt_len)?;
         check_section(map.len(), sec[9], doc_num * 4)?;
         check_section(map.len(), sec[11], (block_num + 1) * 4)?;
 
@@ -1756,7 +1823,8 @@ impl BmpReader {
         }
         let mut ivt_max_scores = Vec::with_capacity(ivt_len);
         for (i, &block) in ivt_block_ids.iter().enumerate() {
-            let q = read_u16_le(map, sec[8] + i * 2)
+            let q = *map
+                .get(sec[8] + i)
                 .ok_or_else(|| FormatError::Invalid("truncated ivt maxima".into()))?;
             let abs_max = if block >= 0 && (block as usize) < block_num {
                 quants[block as usize].abs_max
@@ -1766,7 +1834,7 @@ impl BmpReader {
             ivt_max_scores.push(if q == 0 {
                 0.0
             } else {
-                abs_max * (f32::from(q) / 65535.0) * (1.0 + 1e-6)
+                abs_max * (f32::from(q) / 255.0) * (1.0 + 1e-6)
             });
         }
         let mut doc_ids = Vec::with_capacity(doc_num);
@@ -2339,7 +2407,7 @@ where
     let ivt_block_width = usize::from(mapped.block_bits / 8);
     let ivt_blocks = &ivt_bytes
         [mapped.ivt_block_ids_at..mapped.ivt_block_ids_at + mapped.ivt_len * ivt_block_width];
-    let ivt_max_q = &ivt_bytes[mapped.ivt_max_q_at..mapped.ivt_max_q_at + mapped.ivt_len * 2];
+    let ivt_max_q = &ivt_bytes[mapped.ivt_max_q_at..mapped.ivt_max_q_at + mapped.ivt_len];
     for &(term, q_score) in &q {
         if term < 0 {
             continue;
@@ -2358,7 +2426,8 @@ where
             threshold = threshold.max(q_score * mapped.kth(topk, term));
         }
         let abs_q = q_score.abs();
-        for i in start..end {
+        for (offset, &max_q_byte) in ivt_max_q[start..end].iter().enumerate() {
+            let i = start + offset;
             let off = i * ivt_block_width;
             let block = if ivt_block_width == 2 {
                 u32::from(u16::from_le_bytes([ivt_blocks[off], ivt_blocks[off + 1]]))
@@ -2372,8 +2441,7 @@ where
             };
             let block_id = block as usize;
             if block_id < block_num {
-                let max_off = i * 2;
-                let max_q = u16::from_le_bytes([ivt_max_q[max_off], ivt_max_q[max_off + 1]]);
+                let max_q = u16::from(max_q_byte);
                 let scale = meta.block_bound_scale.get(block_id).copied().unwrap_or(0.0);
                 bounds[block_id] += abs_q * scale * f32::from(max_q);
             }
