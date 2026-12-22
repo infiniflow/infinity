@@ -8,6 +8,7 @@ license.workspace = true
 common.workspace = true
 bytemuck.workspace = true
 rayon.workspace = true
+fst.workspace = true
 index.workspace = true
 lz4_flex.workspace = true
 hmac.workspace = true

@@ -64,11 +64,11 @@ pub fn temporary_index_bytes(block_size: usize, docs: &[SparseDoc], term_count: 
 }
 
 /// Magic + version of the quantized/compressed BMP image.
-pub const BMP_MAGIC: &[u8; 8] = b"RBMPQ\x00\x00\x04";
+pub const BMP_MAGIC: &[u8; 8] = b"RBMPQ\x00\x00\x05";
 
 /// Number of fixed header bytes before the section table (8 magic + 5 u32 +
 /// 4 flag bytes) and the section table itself (12 u64 offsets).
-const BMP_HEADER_BYTES: usize = 32 + 12 * 8;
+const BMP_HEADER_BYTES: usize = 32 + 13 * 8;
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
@@ -308,7 +308,7 @@ impl BmpStreamEncoder {
         let mut threshold_entries: Vec<(u32, [f32; 4])> =
             threshold_builder.finish().into_iter().collect();
         threshold_entries.sort_unstable_by_key(|(term, _)| *term);
-        let mut sections: Vec<Vec<u8>> = Vec::with_capacity(12);
+        let mut sections: Vec<Vec<u8>> = Vec::with_capacity(13);
         let mut sec = Vec::with_capacity(self.block_term_starts.len() * 4);
         for v in &self.block_term_starts {
             push_u32(&mut sec, *v);
@@ -391,8 +391,12 @@ impl BmpStreamEncoder {
             push_u32(&mut sec, *v);
         }
         sections.push(sec);
+        // 12: optional fst::Map term dictionary ([u32 len][fst bytes]);
+        // populated by `attach_term_dictionary`.
+        sections.push(vec![0u8; 4]);
+
         let mut out = vec![0u8; BMP_HEADER_BYTES];
-        let mut section_offsets: [u64; 12] = [0; 12];
+        let mut section_offsets: [u64; 13] = [0; 13];
         for (i, sec) in sections.iter().enumerate() {
             push_aligned(&mut out);
             section_offsets[i] = out.len() as u64;
@@ -643,7 +647,7 @@ fn encode_bmp_generic<T: SparseDocAccess + Sync>(
         threshold_builder.finish().into_iter().collect();
     threshold_entries.sort_unstable_by_key(|(term, _)| *term);
 
-    let mut sections: Vec<Vec<u8>> = Vec::with_capacity(12);
+    let mut sections: Vec<Vec<u8>> = Vec::with_capacity(13);
     // 0: block term starts
     let mut sec = Vec::with_capacity(block_term_starts.len() * 4);
     for v in &block_term_starts {
@@ -728,8 +732,12 @@ fn encode_bmp_generic<T: SparseDocAccess + Sync>(
     }
     sections.push(sec);
 
+    // 12: optional fst::Map term dictionary ([u32 len][fst bytes]);
+    // populated by `attach_term_dictionary`.
+    sections.push(vec![0u8; 4]);
+
     let mut out = vec![0u8; BMP_HEADER_BYTES];
-    let mut section_offsets: [u64; 12] = [0; 12];
+    let mut section_offsets: [u64; 13] = [0; 13];
     for (i, sec) in sections.iter().enumerate() {
         push_aligned(&mut out);
         section_offsets[i] = out.len() as u64;
@@ -749,6 +757,72 @@ fn encode_bmp_generic<T: SparseDocAccess + Sync>(
         out[32 + i * 8..40 + i * 8].copy_from_slice(&off.to_le_bytes());
     }
     out
+}
+
+/// Attaches an optional string-term dictionary (`fst::Map`: term string ->
+/// numeric term id) to an encoded BMP image. `vocab[term_id]` is the string
+/// for that numeric id; empty strings are ignored. Standalone BMP images only
+/// (the BMP must occupy the tail of `image`).
+pub fn attach_term_dictionary(
+    mut image: Vec<u8>,
+    vocab: &[String],
+) -> Result<Vec<u8>, FormatError> {
+    let header = parse_bmp_header(&image, 0)?;
+    let sec12 = header.sections[12];
+    if sec12.checked_add(4) != Some(image.len()) {
+        return Err(FormatError::Invalid(
+            "BMP term dictionary requires an empty trailing section".into(),
+        ));
+    }
+    if read_u32_le(&image, sec12).unwrap_or(1) != 0 {
+        return Err(FormatError::Invalid(
+            "BMP term dictionary already populated".into(),
+        ));
+    }
+    if vocab.len() > header.term_num {
+        return Err(FormatError::Invalid(
+            "BMP vocabulary exceeds declared term space".into(),
+        ));
+    }
+    let mut pairs: Vec<(&[u8], u64)> = vocab
+        .iter()
+        .enumerate()
+        .filter(|(_, name)| !name.is_empty())
+        .map(|(id, name)| (name.as_bytes(), id as u64))
+        .collect();
+    pairs.sort_unstable_by(|a, b| a.0.cmp(b.0));
+    if pairs.windows(2).any(|w| w[0].0 == w[1].0) {
+        return Err(FormatError::Invalid("duplicate BMP vocabulary term".into()));
+    }
+    if pairs.is_empty() {
+        return Ok(image);
+    }
+    let mut builder = fst::MapBuilder::memory();
+    for (key, value) in pairs {
+        builder
+            .insert(key, value)
+            .map_err(|e| FormatError::Invalid(format!("BMP FST dictionary: {e}")))?;
+    }
+    let fst_bytes = builder
+        .into_inner()
+        .map_err(|e| FormatError::Invalid(format!("BMP FST dictionary: {e}")))?;
+    let dict_len = u32::try_from(fst_bytes.len())
+        .map_err(|_| FormatError::Invalid("BMP FST dictionary too large".into()))?;
+    image.truncate(sec12);
+    image.extend_from_slice(&dict_len.to_le_bytes());
+    image.extend_from_slice(&fst_bytes);
+    Ok(image)
+}
+
+/// Encodes a BMP image with an attached `fst::Map` string term dictionary.
+pub fn encode_bmp_with_vocab(
+    block_size: usize,
+    width: IdxWidth,
+    docs: &[SparseDoc],
+    term_num: usize,
+    vocab: &[String],
+) -> Result<Vec<u8>, FormatError> {
+    attach_term_dictionary(encode_bmp(block_size, width, docs, term_num), vocab)
 }
 
 /// Writes the encoded index to `path`.
@@ -804,6 +878,9 @@ pub struct BmpReader {
     block_abs_max: Vec<f32>,
     doc_ids: Vec<u32>,
     has_negative: bool,
+    /// Optional fst::Map term dictionary copied for flat readers; mapped
+    /// readers keep an offset into the map instead.
+    term_dictionary: Vec<u8>,
     /// Mapped backing; when set, the flat tables above are empty.
     mapped: Option<MappedReader>,
 }
@@ -897,6 +974,8 @@ pub struct MappedReader {
     ivt_max_q_at: usize,
     doc_ids_at: usize,
     thresholds_at: usize,
+    term_dict_at: usize,
+    term_dict_len: usize,
     meta: OnceLock<MappedMeta>,
 }
 
@@ -1172,7 +1251,7 @@ struct BmpHeader {
     block_bits: u8,
     post_bits: u8,
     has_negative: bool,
-    sections: [usize; 12],
+    sections: [usize; 13],
 }
 
 fn check_section(len: usize, start: usize, extra: usize) -> Result<(), FormatError> {
@@ -1191,7 +1270,7 @@ fn check_section(len: usize, start: usize, extra: usize) -> Result<(), FormatErr
 #[allow(clippy::too_many_arguments)]
 fn validate_bmp_prefixes(
     bytes: &[u8],
-    sec: &[usize; 12],
+    sec: &[usize; 13],
     block_num: usize,
     term_num: usize,
     term_count: usize,
@@ -1307,7 +1386,7 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     {
         return Err(FormatError::Invalid("unsupported BMP width flags".into()));
     }
-    let mut sections = [0usize; 12];
+    let mut sections = [0usize; 13];
     for (i, slot) in sections.iter_mut().enumerate() {
         let rel = read_u64_le(bytes, base + 32 + i * 8)
             .ok_or_else(|| FormatError::Invalid("truncated BMP section table".into()))?
@@ -1443,6 +1522,27 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
         return Err(FormatError::Invalid(
             "BMP threshold section extent mismatch".into(),
         ));
+    }
+    let dict_len = read_u32_le(bytes, sections[12])
+        .ok_or_else(|| FormatError::Invalid("truncated BMP term dictionary".into()))?
+        as usize;
+    let dict_at = sections[12]
+        .checked_add(4)
+        .ok_or_else(|| FormatError::Invalid("BMP term dictionary overflow".into()))?;
+    let dict_end = dict_at
+        .checked_add(dict_len)
+        .ok_or_else(|| FormatError::Invalid("BMP term dictionary overflow".into()))?;
+    if dict_end != len {
+        return Err(FormatError::Invalid(
+            "BMP term dictionary extent mismatch".into(),
+        ));
+    }
+    if dict_len > 0
+        && fst::Map::new(&bytes[dict_at..dict_end])
+            .map(|_| ())
+            .is_err()
+    {
+        return Err(FormatError::Invalid("invalid BMP term dictionary".into()));
     }
     validate_bmp_prefixes(
         bytes, &sections, block_num, term_num, term_count, ivt_len, post_count, post_bits,
@@ -1615,6 +1715,20 @@ impl BmpReader {
         let score_bytes = usize::from(header.score_bits / 8);
         let post_bytes = usize::from(header.post_bits / 8);
         let sec = header.sections;
+        let dict_len = read_u32_le(&map, sec[12])
+            .ok_or_else(|| FormatError::Invalid("truncated BMP term dictionary".into()))?
+            as usize;
+        let dict_at = sec[12]
+            .checked_add(4)
+            .ok_or_else(|| FormatError::Invalid("BMP term dictionary overflow".into()))?;
+        let dict_end = dict_at
+            .checked_add(dict_len)
+            .ok_or_else(|| FormatError::Invalid("BMP term dictionary overflow".into()))?;
+        if dict_end != map.len() {
+            return Err(FormatError::Invalid(
+                "BMP term dictionary extent mismatch".into(),
+            ));
+        }
         check_section(map.len(), sec[0], (block_num + 1) * 4)?;
         check_section(map.len(), sec[1], term_count * term_bytes)?;
         check_section(map.len(), sec[2], term_count * post_bytes)?;
@@ -1642,6 +1756,7 @@ impl BmpReader {
             post_values: Vec::new(),
             block_abs_max: Vec::new(),
             doc_ids: Vec::new(),
+            term_dictionary: Vec::new(),
             has_negative: header.has_negative,
             mapped: Some(MappedReader {
                 map,
@@ -1668,6 +1783,8 @@ impl BmpReader {
                 ivt_max_q_at: sec[8],
                 doc_ids_at: sec[9],
                 thresholds_at: sec[10],
+                term_dict_at: dict_at,
+                term_dict_len: dict_len,
                 meta: OnceLock::new(),
             }),
         })
@@ -1683,6 +1800,14 @@ impl BmpReader {
         let header = parse_bmp_header(bytes, 0)?;
         let map = bytes;
         let sec = header.sections;
+        let dict_len = read_u32_le(map, sec[12])
+            .ok_or_else(|| FormatError::Invalid("truncated BMP term dictionary".into()))?
+            as usize;
+        let dict_at = sec[12] + 4;
+        let term_dictionary = map
+            .get(dict_at..dict_at + dict_len)
+            .ok_or_else(|| FormatError::Invalid("truncated BMP term dictionary".into()))?
+            .to_vec();
         let block_num = header.block_num;
         let doc_num = header.doc_num;
         let term_num = header.term_num;
@@ -1860,6 +1985,7 @@ impl BmpReader {
             post_values,
             block_abs_max,
             doc_ids,
+            term_dictionary,
             has_negative: header.has_negative,
             mapped: None,
         })
@@ -1882,6 +2008,7 @@ impl BmpReader {
             + self.post_values.capacity() * 4
             + self.block_abs_max.capacity() * 4
             + self.doc_ids.capacity() * 4
+            + self.term_dictionary.capacity()
             + self.mapped.as_ref().map_or(0, MappedReader::heap_bytes)
     }
 
@@ -1899,6 +2026,46 @@ impl BmpReader {
             101..=1000 => th[3],
             _ => 0.0,
         }
+    }
+
+    fn dictionary_bytes(&self) -> Option<&[u8]> {
+        if let Some(mapped) = &self.mapped {
+            if mapped.term_dict_len == 0 {
+                return None;
+            }
+            mapped
+                .bytes()
+                .get(mapped.term_dict_at..mapped.term_dict_at + mapped.term_dict_len)
+        } else if self.term_dictionary.is_empty() {
+            None
+        } else {
+            Some(&self.term_dictionary)
+        }
+    }
+
+    /// Resolves a string term through the optional FST dictionary to its
+    /// numeric term id. `None` when the chunk has no dictionary or the term
+    /// is absent.
+    pub fn term_id(&self, term: &str) -> Option<u32> {
+        let dict = self.dictionary_bytes()?;
+        let map = fst::Map::new(dict).ok()?;
+        let id = u32::try_from(map.get(term.as_bytes())?).ok()?;
+        ((id as usize) < self.term_num).then_some(id)
+    }
+
+    /// Reverse lookup for diagnostics. FST is optimized for forward lookup,
+    /// so this scans the dictionary and is not intended for query hot paths.
+    pub fn term_name(&self, term_id: u32) -> Option<String> {
+        use fst::Streamer;
+        let dict = self.dictionary_bytes()?;
+        let map = fst::Map::new(dict).ok()?;
+        let mut stream = map.stream();
+        while let Some((key, value)) = stream.next() {
+            if value == u64::from(term_id) {
+                return Some(String::from_utf8_lossy(key).into_owned());
+            }
+        }
+        None
     }
 
     pub fn term_space(&self) -> usize {
@@ -2972,5 +3139,48 @@ mod tests {
         let bad = u32::MAX.to_le_bytes();
         bytes[sec6 + 4..sec6 + 8].copy_from_slice(&bad);
         assert!(BmpReader::from_bytes(&bytes, IdxWidth::I32).is_err());
+    }
+
+    #[test]
+    fn fst_term_dictionary_roundtrips_flat_and_mapped() {
+        let docs: Vec<SparseDoc> = vec![(0, vec![(0, 1.0)]), (1, vec![(2, 2.0)])];
+        let vocab = vec!["apple".to_string(), String::new(), "banana".to_string()];
+        let image = encode_bmp_with_vocab(8, IdxWidth::I32, &docs, 4, &vocab).unwrap();
+        let flat = BmpReader::from_bytes(&image, IdxWidth::I32).unwrap();
+        assert_eq!(flat.term_id("apple"), Some(0));
+        assert_eq!(flat.term_id("banana"), Some(2));
+        assert_eq!(flat.term_id("missing"), None);
+        assert_eq!(flat.term_name(0).as_deref(), Some("apple"));
+        assert_eq!(flat.term_name(2).as_deref(), Some("banana"));
+        let path = std::env::temp_dir().join(format!(
+            "bmp-fst-dict-{}-{}.idx",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::write(&path, &image).unwrap();
+        let mapped = BmpReader::open(&path, IdxWidth::I32).unwrap();
+        let _ = std::fs::remove_file(&path);
+        assert_eq!(mapped.term_id("apple"), Some(0));
+        assert_eq!(mapped.term_id("banana"), Some(2));
+        assert_eq!(mapped.term_id("missing"), None);
+    }
+
+    #[test]
+    fn fst_term_dictionary_rejects_duplicates_and_corruption() {
+        let docs: Vec<SparseDoc> = vec![(0, vec![(0, 1.0)])];
+        let dup = vec!["same".to_string(), "same".to_string()];
+        assert!(encode_bmp_with_vocab(8, IdxWidth::I32, &docs, 2, &dup).is_err());
+        let vocab = vec!["apple".to_string()];
+        let mut image = encode_bmp_with_vocab(8, IdxWidth::I32, &docs, 2, &vocab).unwrap();
+        let header = parse_bmp_header(&image, 0).unwrap();
+        let at = header.sections[12] + 4;
+        let end = at + 8.min(image.len() - at);
+        for byte in &mut image[at..end] {
+            *byte = 0xff;
+        }
+        assert!(BmpReader::from_bytes(&image, IdxWidth::I32).is_err());
     }
 }

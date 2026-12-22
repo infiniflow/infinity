@@ -67,6 +67,7 @@ warnings = "deny"
 
 [workspace.dependencies]
 rust-stemmers = "1.2"
+fst = "0.4.7"
 rayon = "1.12"
 # Checked, zero-copy casts between byte slices and `f32`/`i8` slices. The
 # alternative is `#[allow(unsafe_code)]` + `from_raw_parts` in every module that
