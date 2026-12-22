@@ -14,16 +14,21 @@
 
 //! Quantized, compressed sparse BMP chunk format (own layout).
 //!
-//! Header: 8-byte magic `RBMPQ\0\0\1`, block size / term space / block count /
-//! doc count / posting count, width flags (u8/u16 scores, u16/u32 term/block
-//! ids, signed flag), then ten u64 section offsets: block term starts, term
-//! ids, term post starts, per-block quantization params (base, step, scale,
-//! abs max), posting offsets, quantized posting scores, inverted term starts,
-//! inverted block ids, normalized block maxima, and document ids. Scores use
-//! an exact integer grid after the first fitting block plan (u8 or u16 fixed
-//! point); arbitrary data falls back to lossy u8. Inverted postings carry
-//! one entry per term-block maximum normalized to a u16 fraction of the
-//! block absolute maximum.
+//! Single on-disk version: 8-byte magic `RBMPQ\0\0\1`. No earlier BMP chunk
+//! format was ever shipped, so the parser accepts only this layout rather than
+//! carrying compatibility branches for intermediate development versions.
+//!
+//! Header: magic, block size / term space / block count / doc count / posting
+//! count, width flags (u8/u16/f32 scores, u16/u32 term/block ids, post prefix
+//! width, signed flag), then 13 u64 section offsets: block term starts, term
+//! ids, block-local term post starts, per-block quantization params (base,
+//! step, scale, abs max), posting offsets, quantized posting scores, inverted
+//! term starts, inverted block ids, normalized block maxima (u8 ceil-safe),
+//! document ids, compressed threshold sidecar (delta-varint terms), per-block
+//! global posting starts, and an optional fst::Map string term dictionary.
+//! Scores use an exact integer grid after a fitting block plan (u8 or u16
+//! fixed point); arbitrary floating-point data falls back to lossy u16 unless
+//! `INFINITY_BMP_FORCE_U8` explicitly trades precision for memory.
 
 use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
@@ -63,11 +68,13 @@ pub fn temporary_index_bytes(block_size: usize, docs: &[SparseDoc], term_count: 
         .saturating_add(1024)
 }
 
-/// Magic + version of the quantized/compressed BMP image.
-pub const BMP_MAGIC: &[u8; 8] = b"RBMPQ\x00\x00\x05";
+/// Magic + sole format version of the quantized/compressed BMP image.
+/// Only version 1 has ever been released; intermediate PR revisions were
+/// collapsed before any user-visible BMP chunks existed.
+pub const BMP_MAGIC: &[u8; 8] = b"RBMPQ\x00\x00\x01";
 
 /// Number of fixed header bytes before the section table (8 magic + 5 u32 +
-/// 4 flag bytes) and the section table itself (12 u64 offsets).
+/// 4 flag bytes) and the section table itself (13 u64 offsets).
 const BMP_HEADER_BYTES: usize = 32 + 13 * 8;
 
 fn push_u32(out: &mut Vec<u8>, v: u32) {
