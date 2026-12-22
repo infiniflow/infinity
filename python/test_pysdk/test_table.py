@@ -899,7 +899,7 @@ class TestInfinity:
 
         # drop
         res = db_obj.drop_table("test_create_drop_table" + suffix, ConflictType.Error)
-        res.error_code == ErrorCode.OK
+        assert res.error_code == ErrorCode.OK
 
         with pytest.raises(InfinityException) as e:
             db_obj.drop_table("test_create_drop_table" + suffix, ConflictType.Error)
@@ -945,7 +945,7 @@ class TestInfinity:
         res = db_obj.drop_table(
             "test_after_disconnect_use_table" + suffix, ConflictType.Error
         )
-        res.error_code == ErrorCode.OK
+        assert res.error_code == ErrorCode.OK
 
         # show table
         with pytest.raises(InfinityException) as e:
