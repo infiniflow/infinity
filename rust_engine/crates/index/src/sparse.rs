@@ -626,8 +626,6 @@ impl BlockFwd {
 /// values; the rest fall back to zero thresholds (safe, just less pruning).
 pub const THRESHOLD_HEAP_BUDGET_SLOTS: usize = 8_000_000;
 
-const THRESHOLD_KEEP: usize = 1000;
-
 #[derive(Clone, Copy, Debug)]
 struct ScoreOrd(f32);
 
@@ -652,8 +650,10 @@ impl Ord for ScoreOrd {
 /// Keeping only the top 100 scores per term bounds memory regardless of the
 /// number of documents, and stores 12 bytes per tracked term in the finished
 /// map instead of a copy of every posting score.
+type TermThresholdHeap = (usize, BinaryHeap<std::cmp::Reverse<ScoreOrd>>);
+
 pub struct ThresholdBuilder {
-    slots: HashMap<u32, BinaryHeap<std::cmp::Reverse<ScoreOrd>>>,
+    slots: HashMap<u32, TermThresholdHeap>,
     budget_slots: usize,
     used_slots: usize,
 }
@@ -678,20 +678,34 @@ impl ThresholdBuilder {
             return;
         }
         if !self.slots.contains_key(&term) {
-            if self.used_slots + THRESHOLD_KEEP > self.budget_slots {
+            // Adaptive buckets: keep exact top-1000 while budget allows,
+            // then fall back to top-100 / top-10 / max-only for remaining
+            // terms instead of dropping their thresholds entirely. Values
+            // below the kept `k` stay zero, which only weakens pruning.
+            let remaining = self.budget_slots.saturating_sub(self.used_slots);
+            let keep = if remaining >= 1000 {
+                1000
+            } else if remaining >= 100 {
+                100
+            } else if remaining >= 10 {
+                10
+            } else if remaining >= 1 {
+                1
+            } else {
                 return;
-            }
-            self.used_slots += THRESHOLD_KEEP;
+            };
+            self.used_slots += keep;
             self.slots.insert(
                 term,
-                BinaryHeap::with_capacity(THRESHOLD_KEEP.min(values.len())),
+                (keep, BinaryHeap::with_capacity(keep.min(values.len()))),
             );
         }
-        let Some(heap) = self.slots.get_mut(&term) else {
+        let Some((keep, heap)) = self.slots.get_mut(&term) else {
             return;
         };
+        let keep = *keep;
         for &value in values {
-            if heap.len() < THRESHOLD_KEEP {
+            if heap.len() < keep {
                 heap.push(std::cmp::Reverse(ScoreOrd(value)));
             } else if heap.peek().is_some_and(|worst| value > worst.0 .0) {
                 if let Some(mut worst) = heap.peek_mut() {
@@ -703,18 +717,16 @@ impl ThresholdBuilder {
 
     /// Returns `term -> [max, 10th, 100th, 1000th largest]`.
     pub fn finish(self) -> HashMap<u32, [f32; 4]> {
-        let entries: Vec<(u32, BinaryHeap<std::cmp::Reverse<ScoreOrd>>)> =
-            self.slots.into_iter().collect();
-        let finish_one =
-            |(term, heap): (u32, BinaryHeap<std::cmp::Reverse<ScoreOrd>>)| -> (u32, [f32; 4]) {
-                let mut vals: Vec<f32> = heap.into_iter().map(|r| (r.0).0).collect();
-                vals.sort_unstable_by(|a, b| b.total_cmp(a));
-                let max = vals.first().copied().unwrap_or(0.0);
-                let k10 = vals.get(9).copied().unwrap_or(0.0);
-                let k100 = vals.get(99).copied().unwrap_or(0.0);
-                let k1000 = vals.get(999).copied().unwrap_or(0.0);
-                (term, [max, k10, k100, k1000])
-            };
+        let entries: Vec<(u32, TermThresholdHeap)> = self.slots.into_iter().collect();
+        let finish_one = |(term, (_keep, heap)): (u32, TermThresholdHeap)| -> (u32, [f32; 4]) {
+            let mut vals: Vec<f32> = heap.into_iter().map(|r| (r.0).0).collect();
+            vals.sort_unstable_by(|a, b| b.total_cmp(a));
+            let max = vals.first().copied().unwrap_or(0.0);
+            let k10 = vals.get(9).copied().unwrap_or(0.0);
+            let k100 = vals.get(99).copied().unwrap_or(0.0);
+            let k1000 = vals.get(999).copied().unwrap_or(0.0);
+            (term, [max, k10, k100, k1000])
+        };
         let finished: Vec<(u32, [f32; 4])> = if entries.len() >= 64 {
             entries.into_par_iter().map(finish_one).collect()
         } else {

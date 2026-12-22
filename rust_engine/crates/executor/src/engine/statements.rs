@@ -6991,91 +6991,100 @@ impl Engine {
         let topk = cfg.topk;
         let paths: Vec<std::path::PathBuf> = chunks.into_iter().map(|(_, _, p)| p).collect();
         let selected = crate::scheduler::scheduler()
-            .spawn_blocking(
-                move || -> Option<(storage::mapped::MappedFile, usize, Vec<f32>, usize)> {
-                    let mut best: Option<(
-                        usize,
-                        storage::mapped::MappedFile,
-                        usize,
-                        usize,
-                        Vec<f32>,
-                    )> = None;
-                    for path in paths {
-                        let Ok(map) = storage::chunk_store::chunk_store().open(&path) else {
-                            continue;
-                        };
-                        let bytes: &[u8] = &map;
-                        if bytes.len() < 16 {
-                            continue;
-                        }
-                        let w = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
-                        let k = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
-                        let embedding_dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
-                        let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
-                        if w != width
-                            || k != topk
-                            || embedding_dim != dims as u32
-                            || count != reserved
-                        {
-                            continue;
-                        }
-                        let Some(projection_bytes) = (w as usize)
-                            .checked_mul(embedding_dim as usize)
-                            .and_then(|n| n.checked_mul(4))
-                        else {
-                            continue;
-                        };
-                        let Some(bmp_offset) = 16usize.checked_add(projection_bytes) else {
-                            continue;
-                        };
-                        if bmp_offset >= bytes.len() {
-                            continue;
-                        }
-                        if bytes.len().saturating_mul(4)
-                            > crate::engine::state::effective_smve_budget()
-                        {
-                            continue;
-                        }
-                        let projection: Vec<f32> = bytes[16..16 + projection_bytes]
-                            .as_chunks::<4>()
-                            .0
-                            .iter()
-                            .map(|b| f32::from_le_bytes(*b))
-                            .collect();
-                        if best.as_ref().is_none_or(|(old, _, _, _, _)| count >= *old) {
-                            best = Some((count, map, bmp_offset, projection_bytes, projection));
+            .spawn_blocking(move || {
+                let mut files: Vec<(storage::mapped::MappedFile, usize, usize)> = Vec::new();
+                let mut first_projection: Option<Vec<u8>> = None;
+                let mut projection: Vec<f32> = Vec::new();
+                let mut total_count = 0usize;
+                let mut total_bytes = 0usize;
+                for path in paths {
+                    let Ok(map) = storage::chunk_store::chunk_store().open(&path) else {
+                        continue;
+                    };
+                    let bytes: &[u8] = &map;
+                    if bytes.len() < 16 {
+                        continue;
+                    }
+                    let w = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+                    let k = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+                    let embedding_dim = u32::from_le_bytes(bytes[8..12].try_into().unwrap());
+                    let count = u32::from_le_bytes(bytes[12..16].try_into().unwrap()) as usize;
+                    if w != width || k != topk || embedding_dim != dims as u32 || count == 0 {
+                        continue;
+                    }
+                    let Some(projection_bytes) = (w as usize)
+                        .checked_mul(embedding_dim as usize)
+                        .and_then(|n| n.checked_mul(4))
+                    else {
+                        continue;
+                    };
+                    let Some(bmp_offset) = 16usize.checked_add(projection_bytes) else {
+                        continue;
+                    };
+                    if bmp_offset >= bytes.len() {
+                        continue;
+                    }
+                    let raw_projection = &bytes[16..16 + projection_bytes];
+                    match &first_projection {
+                        Some(first) if first.as_slice() != raw_projection => continue,
+                        Some(_) => {}
+                        None => {
+                            projection = raw_projection
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .map(|b| f32::from_le_bytes(*b))
+                                .collect();
+                            first_projection = Some(raw_projection.to_vec());
                         }
                     }
-                    let (count, map, bmp_offset, _, projection) = best?;
-                    Some((map, bmp_offset, projection, count))
-                },
-            )
-            .await?;
-        let (map, bmp_offset, projection, count) = selected;
-        let smve = crate::scheduler::scheduler()
-            .spawn_blocking(move || -> Option<index::smve::SmveIndex> {
-                let reader = storage::bmp::BmpReader::open_mapped_at(
-                    map,
-                    bmp_offset,
-                    storage::bmp::IdxWidth::I32,
-                )
-                .ok()?;
-                if reader.doc_count() != count {
+                    total_count = total_count.saturating_add(count);
+                    total_bytes = total_bytes.saturating_add(bytes.len());
+                    files.push((map, bmp_offset, count));
+                }
+                if files.is_empty() || total_count != reserved {
                     return None;
                 }
-                let mut docs: Vec<(u32, Vec<(u32, f32)>)> = Vec::with_capacity(count);
-                for (index, (row_id, entries)) in
-                    reader.decode_sparse_docs().into_iter().enumerate()
-                {
-                    if row_id != index as u64 {
+                if total_bytes.saturating_mul(4) > crate::engine::state::effective_smve_budget() {
+                    return None;
+                }
+                Some((files, projection))
+            })
+            .await?;
+        let (files, projection) = selected;
+        let smve = crate::scheduler::scheduler()
+            .spawn_blocking(move || -> Option<index::smve::SmveIndex> {
+                let mut docs: Vec<(u32, Vec<(u32, f32)>)> = Vec::with_capacity(reserved);
+                for (map, bmp_offset, count) in files {
+                    let reader = storage::bmp::BmpReader::open_mapped_at(
+                        map,
+                        bmp_offset,
+                        storage::bmp::IdxWidth::I32,
+                    )
+                    .ok()?;
+                    if reader.doc_count() != count {
                         return None;
                     }
-                    let entries = entries
-                        .into_iter()
-                        .filter(|(term, value)| *term >= 0 && *value != 0.0)
-                        .map(|(term, value)| (term as u32, value))
-                        .collect();
-                    docs.push((index as u32, entries));
+                    for (row_id, entries) in reader.decode_sparse_docs() {
+                        if row_id >= reserved as u64 {
+                            return None;
+                        }
+                        let entries = entries
+                            .into_iter()
+                            .filter(|(term, value)| *term >= 0 && *value != 0.0)
+                            .map(|(term, value)| (term as u32, value))
+                            .collect();
+                        docs.push((row_id as u32, entries));
+                    }
+                }
+                docs.sort_unstable_by_key(|(row, _)| *row);
+                if docs.len() != reserved
+                    || docs
+                        .iter()
+                        .enumerate()
+                        .any(|(i, (row, _))| *row as usize != i)
+                {
+                    return None;
                 }
                 let smve = index::smve::SmveIndex::from_encoded_docs(
                     width,
@@ -7092,7 +7101,7 @@ impl Engine {
             })
             .await?;
         let seqs = self.tensor_row_ids(table, ci)?;
-        if seqs.len() != count {
+        if seqs.len() != reserved {
             return None;
         }
         let mut index = MultiVectorIndex::new(

@@ -11561,6 +11561,32 @@ mod tests {
         e.dump_all_memory_indexes().await;
         // After the dump the earlier rows must still answer through the index.
         assert_eq!(rows(&e, q).await, before);
+        // A second append with no intervening reset publishes an incremental
+        // delta chunk instead of rewriting the first full snapshot.
+        e.execute("INSERT INTO smv VALUES (100, [[0.0,0.0,0.0,0.0]]);")
+            .await
+            .unwrap();
+        e.dump_all_memory_indexes().await;
+        assert_eq!(rows(&e, q).await, before);
+        let index_id = e
+            .storage
+            .catalog
+            .list_indexes()
+            .unwrap()
+            .into_iter()
+            .find(|im| im.name == "smv_t")
+            .map(|im| im.id)
+            .unwrap();
+        assert_eq!(
+            e.catalog_index_files("smv", index_id).len(),
+            2,
+            "second dump should append one SMVE delta chunk"
+        );
+        drop(e);
+        let reopened = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&reopened, q).await, before);
     }
 
     /// A cold reopen restores SMVE from the chunk's BMP + projection matrix

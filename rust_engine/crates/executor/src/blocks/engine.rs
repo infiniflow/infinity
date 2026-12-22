@@ -2545,32 +2545,41 @@ impl Engine {
         index_id: u64,
         kind: &str,
         segment: u32,
-    ) -> Option<Vec<u8>> {
+        start_row: usize,
+    ) -> Option<(Vec<u8>, usize, u32)> {
         let key = self.table_key(table);
         let index = {
             let tables = self.tables.lock().unwrap();
             tables.get(&key)?.mv.get(&index_id).cloned()?
         };
         if kind.eq_ignore_ascii_case("SMVE") {
-            // Copy one consistent snapshot under the read guard, then release
-            // the guard before moving the CPU-bound encode to the blocking
-            // pool so writers/readers never wait behind BMP serialization.
             let snapshot = {
                 let guard = index.read().ok()?;
                 let smve = guard.smve.as_ref()?;
+                let docs = smve.docs();
+                let mut start = start_row;
+                if start > docs.len()
+                    || (start > 0 && docs.get(start).map(|d| d.0 as usize) != Some(start))
+                {
+                    start = 0;
+                }
+                if start == docs.len() {
+                    return None;
+                }
                 (
                     smve.width(),
                     smve.topk(),
                     smve.embedding_dim(),
-                    smve.chunk_row_count(),
+                    start,
+                    docs[start..].to_vec(),
                     smve.projection().to_vec(),
-                    smve.docs().to_vec(),
                 )
             };
             return Some(
                 crate::scheduler::scheduler()
                     .spawn_blocking(move || {
-                        let (width, topk, embedding_dim, count, projection, docs) = snapshot;
+                        let (width, topk, embedding_dim, start, docs, projection) = snapshot;
+                        let count = docs.len() as u32;
                         let mut out = Vec::new();
                         for v in [width, topk, embedding_dim, count] {
                             out.extend_from_slice(&v.to_le_bytes());
@@ -2584,7 +2593,7 @@ impl Engine {
                             &docs,
                             width as usize,
                         ));
-                        out
+                        (out, start, count)
                     })
                     .await,
             );
@@ -2593,7 +2602,7 @@ impl Engine {
         {
             let emvb = guard.tail_emvb.lock().ok()?;
             if let Some(tail) = emvb.as_ref() {
-                return Some(tail.data.encode());
+                return Some((tail.data.encode(), 0, 0));
             }
             // The tail was sealed before this publish: `MultiVectorIndex::seal`
             // wrote the memory index's EMVB next to the raw-token segment
@@ -2617,7 +2626,9 @@ impl Engine {
                     newest = Some((ordinal, entry.path()));
                 }
             }
-            newest.and_then(|(_, path)| storage::chunk_store::read_file(path).ok())
+            newest
+                .and_then(|(_, path)| storage::chunk_store::read_file(path).ok())
+                .map(|bytes| (bytes, 0, 0))
         }
     }
 
@@ -3032,43 +3043,85 @@ impl Engine {
                     // `chunk_{id}.idx` with the id `GetAndSetNextChunkID` hands
                     // out (`ChunkIndexMeta::IndexFileName`) - never a literal
                     // `chunk_0`, which two dumps would share.
-                    let Some(bytes) = self
-                        .multivector_chunk(table, index_id as u64, &im.index_type, *segment)
+                    let mut existing: Vec<(u64, catalog::layout::ChunkInfo)> = recorded_chunks
+                        .iter()
+                        .find(|(seg, _)| seg == segment)
+                        .map(|(_, chunks)| chunks.clone())
+                        .unwrap_or_default();
+                    existing.sort_by_key(|(id, info)| (info.base_row_id & 0xffff_ffff, *id));
+                    let mut coverage = 0u64;
+                    let mut chain_ok = true;
+                    for (_, info) in &existing {
+                        if info.base_row_id & 0xffff_ffff != coverage {
+                            chain_ok = false;
+                            break;
+                        }
+                        coverage = coverage.saturating_add(info.row_count);
+                    }
+                    let requested_start = if chain_ok {
+                        usize::try_from(coverage).unwrap_or(usize::MAX)
+                    } else {
+                        0
+                    };
+                    let Some((bytes, actual_start, count)) = self
+                        .multivector_chunk(
+                            table,
+                            index_id as u64,
+                            &im.index_type,
+                            *segment,
+                            requested_start,
+                        )
                         .await
                     else {
                         continue;
                     };
+                    if count == 0 {
+                        continue;
+                    }
                     let set = SegmentSet {
                         db_id: db_id.to_string(),
                         table_id: table_id.to_string(),
                         segments: Vec::new(),
                     };
-                    // A capacity dump is a full snapshot of this segment. Reuse
-                    // its existing chunk id so the record list never holds two
-                    // overlapping snapshots; any older duplicates are retired
-                    // after the replacement record lands.
-                    let existing: Vec<(u64, catalog::layout::ChunkInfo)> = recorded_chunks
-                        .iter()
-                        .find(|(seg, _)| seg == segment)
-                        .map(|(_, chunks)| chunks.clone())
-                        .unwrap_or_default();
-                    let chunk_id = if let Some((id, _)) = existing.last() {
-                        *id as u32
+                    let seg_shift = u64::from(*segment) << 32;
+                    let (chunk_id, base_row_id, chunk_row_count) = if actual_start == 0 {
+                        let chunk_id = if let Some((id, _)) = existing.last() {
+                            *id as u32
+                        } else {
+                            self.storage.catalog.take_next_chunk_id(
+                                &set.db_id,
+                                &set.table_id,
+                                index_id as u64,
+                                *segment,
+                            )?
+                        };
+                        let superseded: Vec<u32> = existing
+                            .iter()
+                            .filter(|(id, _)| *id != u64::from(chunk_id))
+                            .map(|(id, _)| *id as u32)
+                            .collect();
+                        if !superseded.is_empty() {
+                            spann_superseded.push((
+                                im.name.clone(),
+                                *segment,
+                                superseded,
+                                chunk_ts,
+                            ));
+                        }
+                        (chunk_id, seg_shift, count)
                     } else {
-                        self.storage.catalog.take_next_chunk_id(
+                        let chunk_id = self.storage.catalog.take_next_chunk_id(
                             &set.db_id,
                             &set.table_id,
                             index_id as u64,
                             *segment,
-                        )?
+                        )?;
+                        (
+                            chunk_id,
+                            seg_shift | (actual_start as u64 & 0xffff_ffff),
+                            count,
+                        )
                     };
-                    if existing.len() > 1 {
-                        let superseded: Vec<u32> = existing[..existing.len() - 1]
-                            .iter()
-                            .map(|(id, _)| *id as u32)
-                            .collect();
-                        spann_superseded.push((im.name.clone(), *segment, superseded, chunk_ts));
-                    }
                     let index_size = bytes.len() as u64;
                     if Self::publish_chunk_file(
                         seg_dir.join(format!("chunk_{chunk_id}.idx")),
@@ -3082,8 +3135,8 @@ impl Engine {
                     vec![IndexChunk {
                         chunk_id,
                         base_name: String::new(),
-                        base_row_id: u64::from(*segment) << 32,
-                        row_count: *seg_rows,
+                        base_row_id,
+                        row_count: u64::from(chunk_row_count),
                         term_count: 0,
                         index_size,
                         commit_ts: chunk_ts,
@@ -11989,6 +12042,7 @@ impl Engine {
             guard.width
         };
         let mut fresh = Vec::with_capacity(chunks.len());
+        let mut fresh_bounds = Vec::with_capacity(chunks.len());
         for (chunk_id, _) in &chunks {
             let path = dir.join(format!("chunk_{chunk_id}.idx"));
             let Ok(reader) = storage::bmp::BmpReader::open(&path, width) else {
@@ -11996,6 +12050,9 @@ impl Engine {
                 // must not silently drop a still-live source chunk.
                 return;
             };
+            if let Some(bounds) = reader.doc_id_bounds() {
+                fresh_bounds.push(bounds);
+            }
             fresh.push(reader);
         }
         let segment_key = u64::from(segment);
@@ -12005,9 +12062,20 @@ impl Engine {
                 return true;
             }
             // Flat readers are pending/unpublished snapshots; keep them
-            // searchable until their own publication retries. Published mapped
-            // readers for this segment are replaced by the fresh catalog set.
-            !existing.is_mapped()
+            // searchable until their own publication retries.
+            if !existing.is_mapped() {
+                return true;
+            }
+            // Drop a mapped reader only when the fresh committed snapshot
+            // covers its whole document range. An in-memory reader for an
+            // image that is not in the catalog (after a failed publication
+            // handoff) must stay searchable; keeping it also preserves the
+            // meaning of the completeness marker.
+            existing.doc_id_bounds().is_none_or(|(first, last)| {
+                !fresh_bounds
+                    .iter()
+                    .any(|(lo, hi)| *lo <= first && last <= *hi)
+            })
         });
         guard.sealed.extend(
             fresh
@@ -12118,6 +12186,7 @@ impl Engine {
             let mut base_row_id = 0u64;
             let mut row_count = 0u32;
             let mut source_failed = false;
+            let mut verified_ids: Vec<u32> = Vec::new();
             // Fast path: no tombstones and chunks' actual document-id bounds
             // are disjoint and increasing. Stream rows from each mapped chunk
             // directly into a lossless encoder without retaining the segment.
@@ -12126,10 +12195,14 @@ impl Engine {
                     chunks.iter().map(|(id, info)| (*id, info)).collect();
                 sorted.sort_by_key(|(id, info)| (info.base_row_id, *id));
                 let mut readers = Vec::with_capacity(sorted.len());
+                verified_ids.reserve(sorted.len());
                 for (chunk_id, _) in &sorted {
                     let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
                     match storage::bmp::BmpReader::open(&path, width) {
-                        Ok(reader) => readers.push(reader),
+                        Ok(reader) => {
+                            readers.push(reader);
+                            verified_ids.push(*chunk_id as u32);
+                        }
                         Err(_) => {
                             source_failed = true;
                             break;
@@ -12159,8 +12232,11 @@ impl Engine {
                             storage::bmp::BmpStreamEncoder::new_lossless(block_size, term_num);
                         let mut first_row = None;
                         let mut count = 0u32;
+                        let mut expected_total = 0u64;
                         for reader in &readers {
                             let before = count;
+                            expected_total =
+                                expected_total.saturating_add(reader.doc_count() as u64);
                             reader.for_each_sparse_doc(|row, entries| {
                                 if first_row.is_none() {
                                     first_row = Some(row);
@@ -12173,10 +12249,16 @@ impl Engine {
                                 break;
                             }
                         }
-                        if !source_failed && count > 0 {
+                        if !source_failed
+                            && count > 0
+                            && u64::from(count) == expected_total
+                            && verified_ids.len() == chunks.len()
+                        {
                             bytes = Some(encoder.finish());
                             base_row_id = seg_shift | (first_row.unwrap_or(0) & 0xffff_ffff);
                             row_count = count;
+                        } else if !source_failed {
+                            source_failed = true;
                         }
                     }
                 }
@@ -12187,16 +12269,23 @@ impl Engine {
             if bytes.is_none() {
                 let mut docs: Vec<storage::bmp::SparseDoc> = Vec::new();
                 let mut readable = 0usize;
+                verified_ids.clear();
                 for (chunk_id, _) in &chunks {
                     let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
                     let Ok(reader) = storage::bmp::BmpReader::open(&path, width) else {
                         source_failed = true;
                         break;
                     };
+                    let decoded = reader.decode_sparse_docs();
+                    if decoded.len() != reader.doc_count() {
+                        source_failed = true;
+                        break;
+                    }
                     readable += 1;
-                    docs.extend(reader.decode_sparse_docs());
+                    verified_ids.push(*chunk_id as u32);
+                    docs.extend(decoded);
                 }
-                if source_failed || readable != chunks.len() {
+                if source_failed || readable != chunks.len() || verified_ids.len() != chunks.len() {
                     continue;
                 }
                 docs.sort_by_key(|(row_id, _)| *row_id);
@@ -12249,7 +12338,10 @@ impl Engine {
                     index_size: bytes.len() as u64,
                 },
             )?;
-            let deprecate_ids = chunks.iter().map(|(id, _)| *id as u32).collect();
+            if verified_ids.len() != chunks.len() {
+                continue;
+            }
+            let deprecate_ids = verified_ids;
             rewrites.push(ChunkRewrite {
                 segment,
                 chunk_id: next_id,
