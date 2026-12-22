@@ -128,6 +128,8 @@ pub struct BmpStreamEncoder {
     block_post_starts: Vec<u32>,
     offsets: Vec<u8>,
     q_values: Vec<u16>,
+    values_f32: Vec<f32>,
+    lossless: bool,
     block_quants: Vec<[f32; 4]>,
     term_blocks: Vec<Vec<(u32, u16)>>,
     threshold_builder: ThresholdBuilder,
@@ -142,6 +144,14 @@ pub struct BmpStreamEncoder {
 
 impl BmpStreamEncoder {
     pub fn new(block_size: usize, term_num: usize) -> Self {
+        Self::new_mode(block_size, term_num, false)
+    }
+
+    pub fn new_lossless(block_size: usize, term_num: usize) -> Self {
+        Self::new_mode(block_size, term_num, true)
+    }
+
+    fn new_mode(block_size: usize, term_num: usize, lossless: bool) -> Self {
         Self {
             block_size: block_size.clamp(1, 256),
             term_num,
@@ -152,6 +162,8 @@ impl BmpStreamEncoder {
             block_post_starts: vec![0],
             offsets: Vec::new(),
             q_values: Vec::new(),
+            values_f32: Vec::new(),
+            lossless,
             block_quants: Vec::new(),
             term_blocks: vec![Vec::new(); term_num],
             threshold_builder: ThresholdBuilder::new(THRESHOLD_HEAP_BUDGET_SLOTS),
@@ -192,24 +204,45 @@ impl BmpStreamEncoder {
         let mut triples = std::mem::take(&mut self.pending);
         self.pending_docs = 0;
         triples.sort_unstable_by_key(|(term, offset, _)| (*term, *offset));
-        let (base, step, bits, scale) = plan_quant(&triples);
-        self.any_u16 |= bits > 8;
+        let (mut base, mut step, mut bits, mut scale) = plan_quant(&triples);
+        if self.lossless {
+            base = 0.0;
+            step = 0.0;
+            bits = 32;
+            scale = 0.0;
+        }
+        self.any_u16 |= bits > 8 && !self.lossless;
         let mut abs_max = 0.0f32;
         let mut i = 0usize;
-        let block_post_base = self.q_values.len();
+        let block_post_base = if self.lossless {
+            self.values_f32.len()
+        } else {
+            self.q_values.len()
+        };
         while i < triples.len() {
             let term = triples[i].0;
             self.term_ids.push(term);
-            let local_start = (self.q_values.len() - block_post_base) as u32;
+            let before = if self.lossless {
+                self.values_f32.len()
+            } else {
+                self.q_values.len()
+            };
+            let local_start = (before - block_post_base) as u32;
             self.any_post_u32 |= local_start > u32::from(u16::MAX);
             self.term_post_starts.push(local_start);
             let mut term_max_abs = 0.0f32;
             self.term_values.clear();
             while i < triples.len() && triples[i].0 == term {
-                let q = encode_quant(triples[i].2, base, step, scale);
+                let decoded = if self.lossless {
+                    let value = triples[i].2;
+                    self.values_f32.push(value);
+                    value
+                } else {
+                    let q = encode_quant(triples[i].2, base, step, scale);
+                    self.q_values.push(q);
+                    decode_quant(q, base, step, scale)
+                };
                 self.offsets.push(triples[i].1 as u8);
-                self.q_values.push(q);
-                let decoded = decode_quant(q, base, step, scale);
                 self.term_values.push(decoded);
                 abs_max = abs_max.max(decoded.abs());
                 term_max_abs = term_max_abs.max(decoded.abs());
@@ -227,7 +260,11 @@ impl BmpStreamEncoder {
             self.term_blocks[term as usize].push((block, qmax));
         }
         self.block_term_starts.push(self.term_ids.len() as u32);
-        self.block_post_starts.push(self.q_values.len() as u32);
+        self.block_post_starts.push(if self.lossless {
+            self.values_f32.len() as u32
+        } else {
+            self.q_values.len() as u32
+        });
         self.block_quants.push([base, step, scale, abs_max]);
     }
 
@@ -236,7 +273,13 @@ impl BmpStreamEncoder {
             self.flush_block();
         }
         let block_num = self.block_quants.len();
-        let score_bits: u8 = if self.any_u16 { 16 } else { 8 };
+        let score_bits: u8 = if self.lossless {
+            32
+        } else if self.any_u16 {
+            16
+        } else {
+            8
+        };
         let post_bits: u8 = if self.any_post_u32 { 32 } else { 16 };
         let term_bits: u8 = if self.term_num <= usize::from(u16::MAX) + 1 {
             16
@@ -296,12 +339,23 @@ impl BmpStreamEncoder {
         }
         sections.push(sec);
         sections.push(std::mem::take(&mut self.offsets));
-        let mut sec = Vec::with_capacity(self.q_values.len() * usize::from(score_bits / 8));
-        for &q in &self.q_values {
-            if score_bits == 8 {
-                sec.push(q as u8);
-            } else {
-                sec.extend_from_slice(&q.to_le_bytes());
+        let post_count = if self.lossless {
+            self.values_f32.len()
+        } else {
+            self.q_values.len()
+        };
+        let mut sec = Vec::with_capacity(post_count * usize::from(score_bits / 8));
+        if self.lossless {
+            for &v in &self.values_f32 {
+                sec.extend_from_slice(&v.to_le_bytes());
+            }
+        } else {
+            for &q in &self.q_values {
+                if score_bits == 8 {
+                    sec.push(q as u8);
+                } else {
+                    sec.extend_from_slice(&q.to_le_bytes());
+                }
             }
         }
         sections.push(sec);
@@ -355,7 +409,7 @@ impl BmpStreamEncoder {
         out[12..16].copy_from_slice(&(self.term_num as u32).to_le_bytes());
         out[16..20].copy_from_slice(&(block_num as u32).to_le_bytes());
         out[20..24].copy_from_slice(&(self.doc_ids.len() as u32).to_le_bytes());
-        out[24..28].copy_from_slice(&(self.q_values.len() as u32).to_le_bytes());
+        out[24..28].copy_from_slice(&(post_count as u32).to_le_bytes());
         out[28] = score_bits;
         out[29] = term_bits;
         out[30] = block_bits;
@@ -365,6 +419,19 @@ impl BmpStreamEncoder {
         }
         out
     }
+}
+
+pub fn encode_bmp_lossless(
+    block_size: usize,
+    _width: IdxWidth,
+    docs: &[SparseDoc],
+    term_num: usize,
+) -> Vec<u8> {
+    let mut encoder = BmpStreamEncoder::new_lossless(block_size, term_num);
+    for doc in docs {
+        encoder.push_doc(doc.row_id(), (0..doc.entry_len()).map(|i| doc.entry_at(i)));
+    }
+    encoder.finish()
 }
 
 /// Encodes pre-projected SMVE documents without copying them into
@@ -894,6 +961,15 @@ impl MappedReader {
         }
     }
 
+    fn value_with(&self, p: usize, quant: BlockQuantView) -> Option<f32> {
+        if self.score_bits == 32 {
+            read_f32_le(self.bytes(), self.values_at.checked_add(p.checked_mul(4)?)?)
+        } else {
+            let raw = self.raw_q_at(p)?;
+            Some(decode_quant(raw, quant.base, quant.step, quant.scale))
+        }
+    }
+
     fn ivt_range(&self, term: usize) -> Option<(usize, usize)> {
         if term >= self.term_num {
             return Some((0, 0));
@@ -1001,6 +1077,74 @@ fn check_section(len: usize, start: usize, extra: usize) -> Result<(), FormatErr
     Ok(())
 }
 
+fn validate_bmp_prefixes(
+    bytes: &[u8],
+    sec: &[usize; 12],
+    block_num: usize,
+    term_count: usize,
+    post_count: usize,
+    post_bits: u8,
+) -> Result<(), FormatError> {
+    let bad = || FormatError::Invalid("invalid BMP prefix ordering".into());
+    let mut term_starts = Vec::with_capacity(block_num + 1);
+    for i in 0..=block_num {
+        let at = i
+            .checked_mul(4)
+            .and_then(|o| sec[0].checked_add(o))
+            .ok_or_else(bad)?;
+        term_starts.push(read_u32_le(bytes, at).ok_or_else(bad)? as usize);
+    }
+    if term_starts.first() != Some(&0)
+        || term_starts.last() != Some(&term_count)
+        || term_starts
+            .windows(2)
+            .any(|w| w[0] > w[1] || w[1] > term_count)
+    {
+        return Err(bad());
+    }
+    let mut post_starts = Vec::with_capacity(block_num + 1);
+    for i in 0..=block_num {
+        let at = i
+            .checked_mul(4)
+            .and_then(|o| sec[11].checked_add(o))
+            .ok_or_else(bad)?;
+        post_starts.push(read_u32_le(bytes, at).ok_or_else(bad)? as usize);
+    }
+    if post_starts.first() != Some(&0)
+        || post_starts.last() != Some(&post_count)
+        || post_starts
+            .windows(2)
+            .any(|w| w[0] > w[1] || w[1] > post_count)
+    {
+        return Err(bad());
+    }
+    let width = usize::from(post_bits / 8);
+    for block in 0..block_num {
+        let (lo, hi) = (term_starts[block], term_starts[block + 1]);
+        let span = post_starts[block + 1].saturating_sub(post_starts[block]);
+        if lo > hi {
+            return Err(bad());
+        }
+        let mut prev = 0usize;
+        for ti in lo..hi {
+            let at = ti
+                .checked_mul(width)
+                .and_then(|o| sec[2].checked_add(o))
+                .ok_or_else(bad)?;
+            let local = if post_bits == 16 {
+                read_u16_le(bytes, at).ok_or_else(bad)? as usize
+            } else {
+                read_u32_le(bytes, at).ok_or_else(bad)? as usize
+            };
+            if local < prev || local > span {
+                return Err(bad());
+            }
+            prev = local;
+        }
+    }
+    Ok(())
+}
+
 fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError> {
     let len = bytes.len();
     let head_end = base
@@ -1029,7 +1173,7 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
     let block_bits = bytes[base + 30];
     let has_negative = bytes[base + 31] & 1 != 0;
     let post_bits = if bytes[base + 31] & 2 != 0 { 32 } else { 16 };
-    if !matches!(score_bits, 8 | 16)
+    if !matches!(score_bits, 8 | 16 | 32)
         || !matches!(term_bits, 16 | 32)
         || !matches!(block_bits, 16 | 32)
     {
@@ -1050,10 +1194,25 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
             });
         }
     }
-    check_section(len, sections[0], (block_num + 1) * 4)?;
+    check_section(
+        len,
+        sections[0],
+        block_num
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| FormatError::Invalid("BMP block term starts overflow".into()))?,
+    )?;
     let term_count = read_u32_le(bytes, sections[0] + block_num * 4)
         .ok_or_else(|| FormatError::Invalid("truncated BMP term starts".into()))?
         as usize;
+    let term_bytes = usize::from(term_bits / 8);
+    check_section(
+        len,
+        sections[1],
+        term_count
+            .checked_mul(term_bytes)
+            .ok_or_else(|| FormatError::Invalid("BMP term ids overflow".into()))?,
+    )?;
     check_section(
         len,
         sections[2],
@@ -1061,11 +1220,62 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
             .checked_mul(usize::from(post_bits / 8))
             .ok_or_else(|| FormatError::Invalid("BMP posting starts overflow".into()))?,
     )?;
-    check_section(len, sections[11], (block_num + 1) * 4)?;
-    check_section(len, sections[6], (term_num + 1) * 4)?;
+    check_section(
+        len,
+        sections[11],
+        block_num
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| FormatError::Invalid("BMP block post starts overflow".into()))?,
+    )?;
+    check_section(
+        len,
+        sections[3],
+        block_num
+            .checked_mul(16)
+            .ok_or_else(|| FormatError::Invalid("BMP quant table overflow".into()))?,
+    )?;
+    check_section(len, sections[4], post_count)?;
+    check_section(
+        len,
+        sections[5],
+        post_count
+            .checked_mul(usize::from(score_bits / 8))
+            .ok_or_else(|| FormatError::Invalid("BMP values overflow".into()))?,
+    )?;
+    check_section(
+        len,
+        sections[6],
+        term_num
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(4))
+            .ok_or_else(|| FormatError::Invalid("BMP ivt prefix overflow".into()))?,
+    )?;
     let ivt_len = read_u32_le(bytes, sections[6] + term_num * 4)
         .ok_or_else(|| FormatError::Invalid("truncated BMP ivt prefix".into()))?
         as usize;
+    let block_bytes = usize::from(block_bits / 8);
+    check_section(
+        len,
+        sections[7],
+        ivt_len
+            .checked_mul(block_bytes)
+            .ok_or_else(|| FormatError::Invalid("BMP ivt ids overflow".into()))?,
+    )?;
+    check_section(
+        len,
+        sections[8],
+        ivt_len
+            .checked_mul(2)
+            .ok_or_else(|| FormatError::Invalid("BMP ivt maxima overflow".into()))?,
+    )?;
+    check_section(
+        len,
+        sections[9],
+        doc_num
+            .checked_mul(4)
+            .ok_or_else(|| FormatError::Invalid("BMP doc ids overflow".into()))?,
+    )?;
     check_section(len, sections[10], 4)?;
     let threshold_count = read_u32_le(bytes, sections[10])
         .ok_or_else(|| FormatError::Invalid("truncated BMP thresholds".into()))?
@@ -1080,6 +1290,9 @@ fn parse_bmp_header(bytes: &[u8], base: usize) -> Result<BmpHeader, FormatError>
                     .ok_or_else(|| FormatError::Invalid("BMP threshold count overflow".into()))?,
             )
             .ok_or_else(|| FormatError::Invalid("BMP threshold size overflow".into()))?,
+    )?;
+    validate_bmp_prefixes(
+        bytes, &sections, block_num, term_count, post_count, post_bits,
     )?;
     Ok(BmpHeader {
         block_size,
@@ -1328,7 +1541,13 @@ impl BmpReader {
                     block_end
                 };
                 for p in ps..pe {
-                    post_values[p] = decode_quant(raw_values[p], q.base, q.step, q.scale);
+                    post_values[p] = if header.score_bits == 32 {
+                        read_f32_le(map, sec[5] + p * 4).ok_or_else(|| {
+                            FormatError::Invalid("truncated lossless values".into())
+                        })?
+                    } else {
+                        decode_quant(raw_values[p], q.base, q.step, q.scale)
+                    };
                 }
             }
         }
@@ -1483,10 +1702,9 @@ impl BmpReader {
                         else {
                             break;
                         };
-                        let Some(raw) = mapped.raw_q_at(p) else {
+                        let Some(value) = mapped.value_with(p, quant) else {
                             break;
                         };
-                        let value = decode_quant(raw, quant.base, quant.step, quant.scale);
                         let doc = base + offset;
                         if let Some(slot) = entries.get_mut(doc) {
                             slot.push((term, value));
@@ -1550,10 +1768,9 @@ impl BmpReader {
                         else {
                             break;
                         };
-                        let Some(raw) = mapped.raw_q_at(p) else {
+                        let Some(value) = mapped.value_with(p, quant) else {
                             break;
                         };
-                        let value = decode_quant(raw, quant.base, quant.step, quant.scale);
                         if let Some(slot) = entries.get_mut(offset) {
                             slot.push((term, value));
                         }
@@ -1620,6 +1837,26 @@ impl BmpReader {
     }
 
     /// Document id at plain index `index` within the chunk.
+    /// Actual first/last document ids when the chunk's id list is non-empty
+    /// and sorted ascending. Merge uses these, not `row_count`, to prove
+    /// source chunks do not overlap.
+    pub fn doc_id_bounds(&self) -> Option<(u32, u32)> {
+        let count = self.doc_count();
+        if count == 0 {
+            return None;
+        }
+        let first = self.doc_id_at(0)?;
+        let mut prev = first;
+        for index in 1..count {
+            let id = self.doc_id_at(index)?;
+            if id < prev {
+                return None;
+            }
+            prev = id;
+        }
+        Some((first, prev))
+    }
+
     pub fn doc_id_at(&self, index: usize) -> Option<u32> {
         match &self.mapped {
             Some(mapped) => mapped.doc_id(index),
@@ -1981,6 +2218,10 @@ where
             u16::from_le_bytes([values[p * 2], values[p * 2 + 1]])
         }
     };
+    let value32 = |p: usize| -> f32 {
+        let at = p * 4;
+        f32::from_le_bytes([values[at], values[at + 1], values[at + 2], values[at + 3]])
+    };
     let doc_id_at = |doc: usize| -> Option<usize> {
         let at = doc.checked_mul(4)?;
         let b = doc_ids.get(at..at + 4)?;
@@ -2027,7 +2268,11 @@ where
                     continue;
                 };
                 for (p, &off) in offsets.iter().enumerate().take(pe).skip(ps) {
-                    let value = decode_q(raw_q(p));
+                    let value = if mapped.score_bits == 32 {
+                        value32(p)
+                    } else {
+                        decode_q(raw_q(p))
+                    };
                     if let Some(slot) = scores.get_mut(usize::from(off)) {
                         *slot += q_score * value;
                     }
@@ -2051,7 +2296,11 @@ where
                         continue;
                     };
                     for (p, &off) in offsets.iter().enumerate().take(pe).skip(ps) {
-                        let value = decode_q(raw_q(p));
+                        let value = if mapped.score_bits == 32 {
+                            value32(p)
+                        } else {
+                            decode_q(raw_q(p))
+                        };
                         if let Some(slot) = scores.get_mut(usize::from(off)) {
                             *slot += q_score * value;
                         }

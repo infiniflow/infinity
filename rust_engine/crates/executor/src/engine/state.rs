@@ -5608,26 +5608,19 @@ impl SparseIndex {
     /// After a dump publishes the chunk images, swap the flat reader created
     /// from `pending` bytes for a mapped reader over the published file. The
     /// flat copy otherwise stayed resident for the life of the engine.
-    pub(crate) fn remap_sealed_to_mapped(
+    /// Installs one newly mapped reader over an already sealed flat reader
+    /// for the same segment/first row. A failed open leaves the flat reader in
+    /// place so queries never lose their current snapshot.
+    pub(crate) fn install_mapped_reader(
         &mut self,
         segment: u64,
-        seg_dir: &std::path::Path,
-        chunks: &[(u32, u64)],
+        first: u32,
+        reader: Arc<storage::bmp::BmpReader>,
     ) {
-        for &(chunk_id, base_row_id) in chunks {
-            if base_row_id >> 32 != segment {
-                continue;
-            }
-            let first = (base_row_id & 0xffff_ffff) as u32;
-            let Some(pos) = self.sealed.iter().rposition(|(seg, reader)| {
-                *seg == segment && reader.first_doc() == first && !reader.is_mapped()
-            }) else {
-                continue;
-            };
-            let path = seg_dir.join(format!("chunk_{chunk_id}.idx"));
-            if let Ok(reader) = storage::bmp::BmpReader::open(&path, self.width) {
-                self.sealed[pos].1 = Arc::new(reader);
-            }
+        if let Some(pos) = self.sealed.iter().rposition(|(seg, existing)| {
+            *seg == segment && existing.first_doc() == first && !existing.is_mapped()
+        }) {
+            self.sealed[pos].1 = reader;
         }
     }
 
@@ -5661,11 +5654,12 @@ impl SparseIndex {
     pub(crate) fn load_sealed(
         &mut self,
         chunks: &[(u64, std::path::PathBuf, u64, u64)],
-    ) -> Result<std::collections::HashMap<u64, Vec<u64>>> {
+    ) -> Result<(std::collections::HashMap<u64, Vec<u64>>, bool)> {
         // Sorted deduplicated row ids per segment: a BTreeSet node took ~40
         // bytes per document while this is 8, which matters for a large
         // reopened sparse index.
         let mut covered: std::collections::HashMap<u64, Vec<u64>> = Default::default();
+        let mut all_loaded = true;
         for (segment, path, base_row_id, row_count) in chunks {
             let reader = if materialization::active() {
                 let Ok(map) = storage::chunk_store::chunk_store().open(path) else {
@@ -5679,6 +5673,7 @@ impl SparseIndex {
                 storage::bmp::BmpReader::open(path, self.width)
             };
             let Ok(reader) = reader else {
+                all_loaded = false;
                 continue;
             };
             materialization::reserve_elements::<(u64, storage::bmp::BmpReader)>(1)?;
@@ -5698,7 +5693,7 @@ impl SparseIndex {
             ids.sort_unstable();
             ids.dedup();
         }
-        Ok(covered)
+        Ok((covered, all_loaded))
     }
 
     /// Dumps the memory tail into one BMP file per `ROW_ID` segment per seal.

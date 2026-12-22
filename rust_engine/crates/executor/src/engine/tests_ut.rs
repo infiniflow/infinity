@@ -81,9 +81,11 @@ mod tests {
         assert_eq!(index.doc_count(), 0);
 
         let memory = Arc::new(std::sync::Mutex::new(Materialization::new(1024 * 1024)));
-        let loaded = materialization::scope(memory, async { index.load_sealed(&chunks) })
-            .await
-            .unwrap();
+        let (loaded, all_loaded) =
+            materialization::scope(memory, async { index.load_sealed(&chunks) })
+                .await
+                .unwrap();
+        assert!(all_loaded);
         assert!(loaded[&0].contains(&2));
         assert_eq!(index.doc_count(), 1);
     }

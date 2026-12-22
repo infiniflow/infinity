@@ -3609,7 +3609,11 @@ impl Engine {
     /// A driver that writes a chunk itself (PLAID/IVF/index dumps) therefore has
     /// to publish its record in the same step, under the id
     /// [`catalog::Catalog::take_next_chunk_id`] handed out.
-    pub(crate) fn record_chunk(&self, set: &catalog::layout::SegmentSet, chunk: RecordedChunk) {
+    pub(crate) fn record_chunk(
+        &self,
+        set: &catalog::layout::SegmentSet,
+        chunk: RecordedChunk,
+    ) -> Result<()> {
         let RecordedChunk {
             index_id,
             chunk_id,
@@ -3632,10 +3636,10 @@ impl Engine {
             segment_id: segment,
             chunks: vec![record.clone()],
         };
-        let _ = self
-            .storage
+        self.storage
             .catalog
-            .append_index_chunk(set, &index, &record);
+            .append_index_chunk(set, &index, &record)?;
+        Ok(())
     }
 
     /// Seals every spill-backed secondary tail.
