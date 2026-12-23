@@ -527,7 +527,9 @@ impl Engine {
                     if let Some(width) = width {
                         let _ = self.sparse_index_by_id(table, &im.column, im.id, width);
                     }
-                    self.seal_sparse_index(table, im.id).await;
+                    let _ = self
+                        .seal_index_tail(table, im, None, Some(compact_ts))
+                        .await;
                 } else if im.index_type.eq_ignore_ascii_case("HNSW") {
                     // `PopulateIndex(…, kCompact)` rebuilds the merged segment
                     // and dumps its chunk, all inside the transaction.
@@ -550,11 +552,11 @@ impl Engine {
                 } else if im.index_type.eq_ignore_ascii_case("PLAID")
                     || im.index_type.eq_ignore_ascii_case("SMVE")
                     || im.index_type.eq_ignore_ascii_case("EMVB")
+                    || im.index_type.eq_ignore_ascii_case("MULTIVECTOR")
                 {
-                    self.seal_multivector_index(table, im.id).await;
-                    if im.index_type.eq_ignore_ascii_case("PLAID") {
-                        let _ = self.write_plaid_index(table, &im.name).await;
-                    }
+                    let _ = self
+                        .seal_index_tail(table, im, None, Some(compact_ts))
+                        .await;
                 }
             }
             // The catalog records: `AddChunkIndexID1` inside the compaction
@@ -1309,7 +1311,7 @@ impl Engine {
                 // `write_plaid_index` from the rows below.
                 index.build_plaid();
             }
-            if let Err(e) = self.write_plaid_index(&im.table, &im.name).await {
+            if let Err(e) = self.seal_index_tail(&im.table, &im, None, None).await {
                 common::log_warn!("plaid publish {}: {e}", im.name);
             }
         }

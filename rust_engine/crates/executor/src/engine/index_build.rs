@@ -2989,8 +2989,11 @@ impl Engine {
             // on this task instead of being handed to the blocking pool: a
             // blocking-pool job cannot `.await`, and wrapping an async body in
             // one would only put the file writes behind a second thread.
-            crate::engine::with_chunk_ts(ts, self.seal_index_tail(&seal_table, &seal_index))
-                .await?;
+            crate::engine::with_chunk_ts(
+                ts,
+                self.seal_index_tail(&seal_table, &seal_index, None, None),
+            )
+            .await?;
             if let Some(meta) = self.storage.catalog.get_table_by_name(&table)? {
                 self.publish_index_chunks(&table, meta.id, (index, ts))
                     .await?;
@@ -3189,7 +3192,9 @@ impl Engine {
             // `seal_index_tail` seals without re-taking `flush_lock`: the dump
             // transaction already holds it, and `seal_secondary_index` (the
             // locking form) would self-deadlock from here.
-            return self.seal_index_tail(table, &version.index).await;
+            return self
+                .seal_index_tail(table, &version.index, None, None)
+                .await;
         }
         Err(Error::Invalid(format!(
             "DumpMemIndex is not supported for index type '{}'",
@@ -3303,34 +3308,8 @@ impl Engine {
         segments: &[u32],
         ts: u64,
     ) -> Result<()> {
-        if is_secondary_kind(&im.index_type) {
-            // `PopulateSecondaryIndexInner` is handed one `SegmentMeta` and
-            // builds only that segment's blocks (`new_txn_data_impl.cpp:376`),
-            // so an import chunks exactly the segments it wrote.
-            let index_id = im.id;
-            for &segment in segments {
-                let table = table.to_owned();
-                let column = im.column.clone();
-                self.flush_leaf(move |engine| {
-                    engine.build_index_of_segment_at(
-                        &table,
-                        &column,
-                        index_id,
-                        Some(segment),
-                        Some(ts),
-                    )
-                })
-                .await?;
-            }
-            return Ok(());
-        }
-        if im.index_type.eq_ignore_ascii_case("FULLTEXT") {
-            // The text seal queues its chunks; recording them here (rather than
-            // through the append path's `record_sealed_text_chunks`) is what
-            // gives them the import's ts.
-            return self.seal_text_index_at(table, im.id, Some(ts)).await;
-        }
-        self.seal_index_tail(table, im).await
+        self.seal_index_tail(table, im, Some(segments), Some(ts))
+            .await
     }
 
     /// Seals one index's memory tail into its spill/chunk files, in the form
@@ -3345,22 +3324,55 @@ impl Engine {
     /// The dump transaction calls this before `publish_index_chunks`, so the
     /// chunks it publishes are the ones this statement sealed and carry its
     /// commit ts.
-    async fn seal_index_tail(&self, table: &str, meta: &IndexMeta) -> Result<()> {
+    pub(crate) async fn seal_index_tail(
+        &self,
+        table: &str,
+        meta: &IndexMeta,
+        import_segments: Option<&[u32]>,
+        chunk_ts: Option<u64>,
+    ) -> Result<()> {
         let table = self.qualified_table(table);
         if is_secondary_kind(&meta.index_type) {
+            if let Some(segments) = import_segments {
+                // `PopulateSecondaryIndexInner` is handed one `SegmentMeta` and
+                // builds only that segment's blocks (`new_txn_data_impl.cpp:376`),
+                // so an import chunks exactly the segments it wrote. Keeping this
+                // in the common seal entry makes Secondary follow the same
+                // dispatch path as every other index family.
+                let ts = chunk_ts.ok_or_else(|| {
+                    Error::Invalid("Secondary import sealing requires a chunk timestamp".into())
+                })?;
+                let index_id = meta.id;
+                for &segment in segments {
+                    let table = table.clone();
+                    let column = meta.column.clone();
+                    self.flush_leaf(move |engine| {
+                        engine.build_index_of_segment_at(
+                            &table,
+                            &column,
+                            index_id,
+                            Some(segment),
+                            Some(ts),
+                        )
+                    })
+                    .await?;
+                }
+                storage::trim_allocator();
+                self.sync_unsealed_mark(&table, meta);
+                return Ok(());
+            }
             // The dump transaction already holds `flush_lock`, so this takes the
             // body directly instead of re-locking.
             let table = table.clone();
             let id = meta.id;
             let _ = self
-                .flush_leaf(move |engine| {
-                    engine.seal_secondary_indexes_of(&table, id);
-                    Ok(())
-                })
+                .flush_leaf(move |engine| engine.seal_secondary_tail_blocking(&table, id))
                 .await;
         } else if meta.index_type.eq_ignore_ascii_case("FULLTEXT") {
-            self.seal_text_index_at(&table, meta.id, None).await?;
-        } else if meta.index_type.eq_ignore_ascii_case("BMP") {
+            self.seal_text_index_at(&table, meta.id, chunk_ts).await?;
+        } else if meta.index_type.eq_ignore_ascii_case("BMP")
+            || meta.index_type.eq_ignore_ascii_case("SPARSE")
+        {
             self.seal_sparse_index(&table, meta.id).await;
         } else if meta.index_type.eq_ignore_ascii_case("HNSW") {
             // The rewrites say which segments reached a chunk; the graphs of the
@@ -3391,11 +3403,16 @@ impl Engine {
             // No raw-token file beside it, and none for any other multi-vector
             // kind either: the chunk *is* the index, and an uncoded column is
             // scored from its blocks.
-            if self.write_plaid_index(&table, &meta.name).await.is_ok() {
-                // A reused instance must not serve the rows the chunk now
-                // holds from its memory tail.
-                self.invalidate_multivector_index(&table, meta.id);
+            if let Some(ts) = chunk_ts {
+                crate::engine::with_chunk_ts(ts, self.write_plaid_index(&table, &meta.name))
+                    .await?;
+            } else {
+                self.write_plaid_index(&table, &meta.name).await?;
             }
+            // The chunk now owns the rows written by this dump. Drop the
+            // in-memory PLAID instance so searches cannot score the same rows
+            // from both the cache and the newly recorded chunk.
+            self.invalidate_multivector_index(&table, meta.id);
         } else if meta.index_type.eq_ignore_ascii_case("SMVE")
             || meta.index_type.eq_ignore_ascii_case("EMVB")
             || meta.index_type.eq_ignore_ascii_case("MULTIVECTOR")
@@ -3416,6 +3433,11 @@ impl Engine {
         // strand those rows in memory, which is worse. Asking the index makes
         // both impossible.
         self.sync_unsealed_mark(&table, meta);
+        Ok(())
+    }
+
+    fn seal_secondary_tail_blocking(&self, table: &str, index_id: u64) -> Result<()> {
+        self.seal_secondary_indexes_of(table, index_id);
         Ok(())
     }
 
@@ -7880,8 +7902,16 @@ impl Engine {
         let table = table.to_owned();
         let _ = self
             .flush_leaf(move |engine| {
+                let indexes = engine
+                    .storage
+                    .catalog
+                    .indexes_of_table(&table)
+                    .unwrap_or_default();
                 for id in full {
-                    engine.seal_secondary_indexes_of(&table, id);
+                    let Some(meta) = indexes.iter().find(|meta| meta.id == id) else {
+                        continue;
+                    };
+                    let _ = engine.seal_secondary_tail_blocking(&table, meta.id);
                 }
                 storage::trim_allocator();
                 Ok(())

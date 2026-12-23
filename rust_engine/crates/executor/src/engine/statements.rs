@@ -7527,8 +7527,8 @@ impl Engine {
         // on one 62 k-unit directory). Best effort, and safe if it under-covers:
         // the fast path compares the chunk's document count with the rows it can
         // read and falls back to a rebuild when they disagree.
-        if record.index_type.eq_ignore_ascii_case("PLAID") {
-            let _ = self.write_plaid_index(table, &index_name).await;
+        if let Ok(Some(index_meta)) = self.storage.catalog.index_by_name(table, &index_name) {
+            let _ = self.seal_index_tail(table, &index_meta, None, None).await;
         }
         Ok(shared)
     }

@@ -3018,7 +3018,7 @@ impl Engine {
                     .find(|(s, _)| *s == *segment)
                     .map(|(_, chunks)| chunks.len())
                     .unwrap_or(0);
-                    let _ = self.write_plaid_index(table, &im.name).await;
+                    let _ = self.seal_index_tail(table, im, None, None).await;
                     catalog::layout::read_index_chunks(
                         self.storage.catalog.store().as_ref(),
                         &db_id.to_string(),
