@@ -6140,8 +6140,13 @@ impl DropScope<'_> {
 /// empty and `Cleanup` had no files to reclaim).
 #[derive(Default)]
 pub(crate) struct SecondaryIndexes {
+    /// Changes when a build or seal mutates a shared tail; invalidates old probes.
+    pub(crate) build_generation: u64,
     /// Readers must scan while the initial build is incomplete or failed.
     pub(crate) incomplete: std::collections::HashSet<u64>,
+    /// A build left coverage unproven; reader reload alone cannot restore it.
+    /// Cleared only after a successful full build installs its replacement.
+    pub(crate) coverage_incomplete: std::collections::HashSet<u64>,
     /// Memory tails: rows written since the last chunk dump, one per index.
     ///
     /// Shared behind an `Arc` so a scan or a bulk insert can hold one index's

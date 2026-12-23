@@ -285,8 +285,9 @@ impl SecondaryIndex {
     /// `CheckSwapInLock`, minus the copy-of-dirty: readers merge both sides, so
     /// the pending map can start out empty afterwards).
     ///
-    /// Lock order is `published` -> `pending`; `insert` only ever takes
-    /// `pending`, so the two cannot deadlock.
+    /// Lock order is `pending` -> `published`, the same order `lookup` and
+    /// `remove_segment_prefix` take; `insert` only ever takes `pending`, so
+    /// the two cannot deadlock.
     fn fold(&self) {
         let mut pending = self.pending.lock().unwrap();
         if pending.is_empty() {
@@ -295,7 +296,12 @@ impl SecondaryIndex {
         let mut merged = (*self.snapshot()).clone();
         for (key, ids) in pending.iter() {
             match merged.get_mut(key) {
-                Some(existing) => existing.extend_from_slice(ids),
+                Some(existing) => {
+                    existing.extend_from_slice(ids);
+                    // Both maps charged a key header; the merged map owns one.
+                    self.bytes
+                        .fetch_sub(key.len() + 16 + 24, AtomicOrdering::Relaxed);
+                }
                 None => {
                     merged.insert(key.clone(), ids.clone());
                 }
@@ -613,6 +619,87 @@ impl SecondaryIndex {
             let _ = bytes;
         }
     }
+
+    /// Drops the row ids of `segment` whose offset is below `end_offset` from
+    /// both maps, leaving newer rows of the same segment and all other
+    /// segments untouched.
+    ///
+    /// Used after a restricted build writes one segment's sealed chunk: the
+    /// build's frozen row range covers `0..end_offset`, while rows appended
+    /// to that segment afterwards must stay in the memory tail.
+    pub fn remove_segment_prefix(&self, segment: u32, end_offset: u64) {
+        fn prune(map: &Map, segment: u32, end_offset: u64) -> (Map, usize, usize) {
+            let mut out = Map::new();
+            let mut removed = 0usize;
+            let mut bytes = 0usize;
+            for (key, ids) in map {
+                let before = ids.len();
+                let kept: Vec<RowID> = ids
+                    .iter()
+                    .copied()
+                    .filter(|id| {
+                        let in_segment = (*id >> 32) == u64::from(segment);
+                        let offset = *id & 0xffff_ffff;
+                        !(in_segment && offset < end_offset)
+                    })
+                    .collect();
+                let gone = before - kept.len();
+                if gone == 0 {
+                    out.insert(key.clone(), kept);
+                    continue;
+                }
+                removed += gone;
+                if kept.is_empty() {
+                    bytes += key.len() + 16 + 24 + before * std::mem::size_of::<RowID>();
+                    continue;
+                }
+                bytes += gone * std::mem::size_of::<RowID>();
+                out.insert(key.clone(), kept);
+            }
+            (out, removed, bytes)
+        }
+        {
+            let mut unindexed = self.unindexed.lock().unwrap();
+            if let Some((lo, hi)) = unindexed.get(&u64::from(segment)).copied() {
+                if u64::from(hi) < end_offset {
+                    unindexed.remove(&u64::from(segment));
+                } else if u64::from(lo) < end_offset {
+                    unindexed.insert(u64::from(segment), (end_offset as u32, hi));
+                }
+            }
+        }
+        let mut pending = self.pending.lock().unwrap();
+        let (next, removed, bytes) = prune(&pending, segment, end_offset);
+        *pending = next;
+        if removed > 0 {
+            self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
+        }
+        if bytes > 0 {
+            let _ = self.bytes.try_update(
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+                |current| Some(current.saturating_sub(bytes)),
+            );
+        }
+        // Keep `pending` held across the published-map update: `fold` takes
+        // `pending` before copying `published`, so releasing it in between
+        // would let a fold restore the pruned entries without their row charge.
+        let mut published = self.published.write().unwrap();
+        let (next, removed, bytes) = prune(&published, segment, end_offset);
+        if removed > 0 {
+            let keys = next.len();
+            *published = Arc::new(next);
+            self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
+            self.published_keys.store(keys, AtomicOrdering::Relaxed);
+        }
+        if bytes > 0 {
+            let _ = self.bytes.try_update(
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+                |current| Some(current.saturating_sub(bytes)),
+            );
+        }
+    }
 }
 
 impl Index for SecondaryIndex {
@@ -909,5 +996,31 @@ mod tests {
         copy.insert(b"a", 2);
         assert_eq!(idx.lookup(b"a"), vec![1]);
         assert_eq!(copy.lookup(b"a"), vec![1, 2]);
+    }
+
+    #[test]
+    fn remove_segment_prefix_keeps_newer_rows_and_updates_bytes() {
+        let idx = SecondaryIndex::new();
+        let segment = 1u32;
+        let base = u64::from(segment) << 32;
+        for offset in 0..10u64 {
+            idx.insert(b"k", base | offset);
+        }
+        idx.fold();
+        // A row appended to the same segment after the built prefix, plus one
+        // from another segment, must both survive the prefix removal.
+        idx.insert(b"k", base | 10);
+        idx.fold();
+        idx.insert(b"k", 2u64 << 32);
+        let before = idx.approx_bytes();
+        idx.remove_segment_prefix(segment, 10);
+        assert_eq!(idx.lookup(b"k"), vec![base | 10, (2u64 << 32)]);
+        assert!(idx.approx_bytes() < before);
+        idx.remove_segment_prefix(segment, 100);
+        assert_eq!(idx.lookup(b"k"), vec![(2u64 << 32)]);
+        idx.remove_segment_prefix(2, 100);
+        assert!(idx.lookup(b"k").is_empty());
+        assert_eq!(idx.row_count(), 0);
+        assert_eq!(idx.approx_bytes(), 0);
     }
 }
