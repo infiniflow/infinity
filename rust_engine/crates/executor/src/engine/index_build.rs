@@ -1670,7 +1670,7 @@ impl Engine {
             // A previous reload failed or coverage was unproven: re-open every
             // catalog-listed chunk before clearing `incomplete`. A normal COPY
             // whose existing readers were complete only installs this segment's
-            // reader, keeping the per-segment cost linear.
+            // reader, avoiding a disk re-open of every earlier chunk.
             self.reload_secondary_chunks(
                 table,
                 index_id,
@@ -4999,7 +4999,13 @@ impl Engine {
                 .push((chunk_id, path));
         }
         let mut merged = false;
-        let mut coverage_gap = false;
+        let mark_gap = || {
+            let key = self.table_key(table);
+            if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
+                entry.secondary.coverage_incomplete.insert(index_id);
+                entry.secondary.incomplete.insert(index_id);
+            }
+        };
         for (segment, chunks) in by_segment {
             if chunks.len() < 2 {
                 continue;
@@ -5119,9 +5125,15 @@ impl Engine {
                         .is_err()
                     {
                         if covered_end(&derived) < extent {
-                            coverage_gap = true;
+                            mark_gap();
                         }
                         continue;
+                    }
+                    #[cfg(test)]
+                    if let Some(hook) =
+                        SECONDARY_MERGE_REBUILD_HOOK.with(|slot| slot.borrow_mut().take())
+                    {
+                        hook(self);
                     }
                     // A rebuild that wrote no chunk (for example a segment whose
                     // rows are all gone) must leave the old files and records
@@ -5132,7 +5144,7 @@ impl Engine {
                         .collect();
                     if rebuilt.is_empty() {
                         if covered_end(&derived) < extent {
-                            coverage_gap = true;
+                            mark_gap();
                         }
                         continue;
                     }
@@ -5142,7 +5154,11 @@ impl Engine {
                     derived = rebuilt;
                 }
                 if covered_end(&derived) < extent {
-                    coverage_gap = true;
+                    // Publish the gap before this record is removed: a later
+                    // segment in the same OPTIMIZE pass may rebuild and call
+                    // `install_secondary_pgm_readers`, which must not clear
+                    // `incomplete` for the rows still missing here.
+                    mark_gap();
                 }
                 // Note: the rebuild is *not* run when the surviving chunk files
                 // form a continuous prefix from 0. `build_index_of_segment`
@@ -5220,17 +5236,6 @@ impl Engine {
                 let _ = storage::chunk_store::remove_file(old);
             }
             merged = true;
-        }
-        if coverage_gap {
-            // Removing an unreadable record only proves the surviving files
-            // load; it does not cover the rows past their prefix. Keep the
-            // index on scan fallback until a rebuild or recovery supplies the
-            // missing postings.
-            let key = self.table_key(table);
-            if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
-                entry.secondary.coverage_incomplete.insert(index_id);
-                entry.secondary.incomplete.insert(index_id);
-            }
         }
         if merged {
             self.reload_secondary_chunks(table, index_id, kind, false);
@@ -8163,11 +8168,20 @@ impl Drop for DumpSlotGuard<'_> {
 type SecondaryProbeHook = Box<dyn FnOnce(&Engine)>;
 
 #[cfg(test)]
+type SecondaryMergeRebuildHook = Box<dyn FnOnce(&Engine)>;
+
+#[cfg(test)]
 thread_local! {
     static FAIL_SECONDARY_BUILD_SEGMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_SECONDARY_IDENTITY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static FAIL_SECONDARY_ENUMERATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static SECONDARY_PROBE_HOOK: std::cell::RefCell<Option<SecondaryProbeHook>> = const { std::cell::RefCell::new(None) };
+    static SECONDARY_MERGE_REBUILD_HOOK: std::cell::RefCell<Option<SecondaryMergeRebuildHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_secondary_merge_rebuild_hook(hook: SecondaryMergeRebuildHook) {
+    SECONDARY_MERGE_REBUILD_HOOK.with(|slot| *slot.borrow_mut() = Some(hook));
 }
 
 #[cfg(test)]
@@ -8426,6 +8440,86 @@ mod secondary_review_tests {
             panic!("expected query rows");
         };
         assert_eq!(rows.len(), 1, "scan fallback must still find the row");
+    }
+
+    #[tokio::test]
+    async fn optimize_keeps_fallback_while_rebuilding_another_segment() {
+        let (dir, engine, _) = engine(false).await;
+        let id = engine.secondary_index_ids_on_column("t", "id")[0];
+        // Segment 0: two chunks, the trailing one later removed -> gap suffix.
+        engine.seal_secondary_indexes_of("t", id);
+        engine.execute("INSERT INTO t VALUES (3);").await.unwrap();
+        engine.seal_secondary_indexes_of("t", id);
+        // Segment 1: one chunk from an import, then continue the segment after
+        // a reopen and seal a second chunk -> leading chunk later removed.
+        engine
+            .import_literals("default_db.t", None, vec![vec![Literal::Int(4)]])
+            .await
+            .unwrap();
+        engine.seal_secondary_indexes_of("t", id);
+        drop(engine);
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let id = engine.secondary_index_ids_on_column("t", "id")[0];
+        engine.execute("INSERT INTO t VALUES (5);").await.unwrap();
+        engine.seal_secondary_indexes_of("t", id);
+
+        let files = engine.catalog_index_files("t", id);
+        let seg0: Vec<_> = files
+            .iter()
+            .filter(|(segment, _, _)| *segment == 0)
+            .collect();
+        let seg1: Vec<_> = files
+            .iter()
+            .filter(|(segment, _, _)| *segment == 1)
+            .collect();
+        assert_eq!(seg0.len(), 2, "segment 0 chunks: {files:?}");
+        assert_eq!(seg1.len(), 2, "segment 1 chunks: {files:?}");
+        let tail_missing = seg0
+            .iter()
+            .max_by_key(|(_, chunk_id, _)| *chunk_id)
+            .unwrap()
+            .2
+            .clone();
+        let leading_missing = seg1
+            .iter()
+            .min_by_key(|(_, chunk_id, _)| *chunk_id)
+            .unwrap()
+            .2
+            .clone();
+        std::fs::remove_file(&tail_missing).unwrap();
+        std::fs::remove_file(&leading_missing).unwrap();
+        assert!(!engine.reload_secondary_chunks("t", id, secondary_key_kind("INT"), false));
+        let key = engine.table_key("t");
+        assert!(engine.tables.lock().unwrap()[&key]
+            .secondary
+            .incomplete
+            .contains(&id));
+
+        let rebuilt = std::rc::Rc::new(std::cell::Cell::new(false));
+        let observed = std::rc::Rc::clone(&rebuilt);
+        set_secondary_merge_rebuild_hook(Box::new(move |engine| {
+            observed.set(true);
+            let key = engine.table_key("t");
+            assert!(
+                engine.tables.lock().unwrap()[&key]
+                    .secondary
+                    .incomplete
+                    .contains(&id),
+                "rebuilding segment 1 must not certify segment 0's uncovered suffix"
+            );
+            assert!(
+                engine.index_lookup("t", "id", &Literal::Int(3)).is_none(),
+                "queries must stay on scan fallback while segment 0 has a gap"
+            );
+        }));
+        assert!(engine.merge_secondary_chunks_of("t", "id", id).unwrap());
+        assert!(rebuilt.get(), "segment 1 rebuild hook did not run");
+        assert!(engine.tables.lock().unwrap()[&key]
+            .secondary
+            .incomplete
+            .contains(&id));
     }
 
     #[tokio::test]
