@@ -8137,6 +8137,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wal_replay_preserves_non_float_embedding_precision() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE utp (id INT, note VARCHAR, d EMBEDDING(DOUBLE, 4));")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO utp VALUES \
+             (1, 'a', [0.1, 0.123456789012345, 1.23456789012345, 3.25]);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        let before = rows(&e, "SELECT d FROM utp WHERE id = 1;").await;
+        e.execute("UPDATE utp SET note = 'b' WHERE id = 1;")
+            .await
+            .unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&e, "SELECT d FROM utp WHERE id = 1;").await, before);
+    }
+
+    #[tokio::test]
     async fn update_embedding_dimension_mismatch_is_rejected() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())

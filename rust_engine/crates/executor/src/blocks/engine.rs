@@ -4287,8 +4287,7 @@ impl Engine {
                 .collect();
             let mut attributed: Vec<(usize, std::collections::BTreeMap<u64, Value>)> =
                 Vec::with_capacity(append.rows.len());
-            // The frame's typed vector cells, `(column id, row id, f32s)`;
-            // they join the buffer's side map with `attributed`.
+            // Typed FLOAT32 replay keeps the existing side-map fast path.
             let mut typed_vectors: Vec<(u64, usize, Vec<f32>)> = Vec::new();
             let declared_of = |id: &u64| -> String {
                 frame_types
@@ -4322,12 +4321,6 @@ impl Engine {
                         let wal_columns = block;
                         let block = &decoded;
                         let held = block.row_count();
-                        // The third flag is decided once per frame per column,
-                        // from BOTH sides: the WAL frame's own element type
-                        // before decoding and the declared type (what the blocks
-                        // store). A `f32` narrowed by the decoder must not be
-                        // re-widened into `EMBEDDING(DOUBLE, …)` or a
-                        // `FLOAT16`/`BFLOAT16` variant.
                         let columns: Vec<(u64, String, bool)> = frame_ids
                             .iter()
                             .enumerate()
@@ -4368,21 +4361,27 @@ impl Engine {
                                     columns.iter().enumerate()
                                 {
                                     let cell = block.get_value(at, at_row);
-                                    let embedding_fast = *embedding_float32
-                                        && matches!(
-                                            cell,
-                                            Some(storage::data_block::BlockValue::Embedding(_))
-                                        );
-                                    if embedding_fast {
+                                    if *embedding_float32 {
                                         if let Some(storage::data_block::BlockValue::Embedding(v)) =
                                             cell
                                         {
                                             typed_vectors.push((*id, seq as usize, v));
                                             placed.insert(*id, Value::Null);
+                                        } else {
+                                            placed.insert(
+                                                *id,
+                                                Self::replay_cell_value(cell, declared),
+                                            );
                                         }
                                         continue;
                                     }
-                                    placed.insert(*id, Self::replay_cell_value(cell, declared));
+                                    let value = Self::replay_embedding_cell(
+                                        &wal_columns[at],
+                                        at_row,
+                                        declared,
+                                    )
+                                    .unwrap_or_else(|| Self::replay_cell_value(cell, declared));
+                                    placed.insert(*id, value);
                                 }
                                 attributed.push((seq as usize, placed));
                             }
@@ -4408,9 +4407,6 @@ impl Engine {
                 let mut tables = self.tables.lock().unwrap();
                 let entry = tables.entry(self.table_key(&table)).or_default();
                 entry.buffer_attributed_rows(attributed, &current_ids, &live_defaults);
-                // The frame's typed vectors, after the cells: the side map is
-                // keyed by row id, so the order does not matter - only that the
-                // cells they belong to are already buffered.
                 for (column_id, rows) in typed_vectors.into_iter().fold(
                     std::collections::BTreeMap::new(),
                     |mut acc, (id, seq, v)| {
@@ -4511,13 +4507,20 @@ impl Engine {
                     if col_index >= block.column_count() {
                         continue;
                     }
-                    let cell = block.get_value(col_index, row_index);
                     let declared_type = declared.get(col_index).map(String::as_str).unwrap_or("");
-                    cells.push((
-                        *row,
-                        column_id,
-                        Self::replay_cell_value(cell, declared_type),
-                    ));
+                    let value = patch
+                        .block
+                        .get(col_index)
+                        .and_then(|column| {
+                            Self::replay_embedding_cell(column, row_index, declared_type)
+                        })
+                        .unwrap_or_else(|| {
+                            Self::replay_cell_value(
+                                block.get_value(col_index, row_index),
+                                declared_type,
+                            )
+                        });
+                    cells.push((*row, column_id, value));
                 }
             }
             self.note_patched_cells(&table, &cells, patch.commit_ts)?;
@@ -4532,6 +4535,36 @@ impl Engine {
             self.mark_secondary_indexes_stale_for_columns(&table, &changed_names)?;
         }
         Ok(())
+    }
+
+    /// A matching embedding slot from a WAL column's raw bytes, bypassing the
+    /// f32-narrowing `to_data_block` decode.
+    fn replay_embedding_cell(
+        column: &storage::wal::block::BlockColumn,
+        row: usize,
+        declared: &str,
+    ) -> Option<Value> {
+        let (dim, elem) = embedding_shape(declared)?;
+        let declared_type = crate::wal_bridge::data_type_of_text(declared)?;
+        if column.data_type.logical_type != storage::wal::ddl_def::LogicalType::Embedding
+            || column.data_type.type_info != declared_type.type_info
+        {
+            return None;
+        }
+        if column.nulls.contains(&(row as u32)) {
+            return Some(Value::Null);
+        }
+        let storage::wal::block::ColumnValues::Embedding { data } = &column.values else {
+            return None;
+        };
+        let width = storage::definition::format::embedding_size(elem, dim);
+        let start = row.checked_mul(width)?;
+        let bytes = data.get(start..start.checked_add(width)?)?;
+        Some(Value::Embedding {
+            dimension: dim,
+            element_type: elem,
+            bytes: bytes.to_vec(),
+        })
     }
 
     /// One typed cell of a replayed frame as the `Value` the append buffer holds.
