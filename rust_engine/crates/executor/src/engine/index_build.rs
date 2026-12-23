@@ -3357,7 +3357,7 @@ impl Engine {
                     })
                     .await?;
                 }
-                storage::trim_allocator();
+                crate::engine::reclaim::trim_allocator_async().await;
                 self.sync_unsealed_mark(&table, meta);
                 return Ok(());
             }
@@ -3424,7 +3424,7 @@ impl Engine {
         // the periodic trigger only fires every checkpoint interval, so without
         // this the peak of a dump stays resident until then (and on macOS,
         // forever).
-        storage::trim_allocator();
+        crate::engine::reclaim::trim_allocator_async().await;
         // Re-derive the index's unsealed mark from the index itself rather than
         // tracking which arm released what: this is the one place every dump
         // passes through, and it already holds the locks the probe needs. A mark

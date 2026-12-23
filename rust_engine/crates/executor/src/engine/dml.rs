@@ -2464,29 +2464,39 @@ impl Engine {
     /// calling one here costs the gap and not the table, and an index already
     /// registered is returned as it stands.
     async fn ensure_multivector_and_sparse_caches(&self, table: &str) {
+        let Ok(indexes) = self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))
+        else {
+            return;
+        };
         let tkey = self.table_key(table);
         let (mv_missing, sparse_missing) = {
             let tables = self.tables.lock().unwrap();
             let entry = tables.get(&tkey);
-            let mv = entry.is_none_or(|e| e.mv.is_empty());
-            let sparse = entry.is_none_or(|e| e.sparse.is_empty());
-            (mv, sparse)
-        };
-        if mv_missing {
-            let Ok(indexes) = self
-                .storage
-                .catalog
-                .indexes_of_table(&self.qualified_table(table))
-            else {
-                return;
-            };
-            let Ok(schema) = self.table_schema(table) else {
-                return;
-            };
-            for im in indexes
+            let mv = indexes
                 .iter()
                 .filter(|im| is_multivector_kind(&im.index_type))
-            {
+                .filter(|im| entry.is_none_or(|e| !e.mv.contains_key(&im.id)))
+                .map(|im| im.id)
+                .collect::<std::collections::HashSet<_>>();
+            let sparse = indexes
+                .iter()
+                .filter(|im| {
+                    im.index_type.eq_ignore_ascii_case("BMP")
+                        || im.index_type.eq_ignore_ascii_case("SPARSE")
+                })
+                .filter(|im| entry.is_none_or(|e| !e.sparse.contains_key(&im.id)))
+                .map(|im| im.id)
+                .collect::<std::collections::HashSet<_>>();
+            (mv, sparse)
+        };
+        let Ok(schema) = self.table_schema(table) else {
+            return;
+        };
+        if !mv_missing.is_empty() {
+            for im in indexes.iter().filter(|im| mv_missing.contains(&im.id)) {
                 let Some(ci) = schema.iter().position(|c| c == &im.column) else {
                     continue;
                 };
@@ -2505,21 +2515,8 @@ impl Engine {
                     .await;
             }
         }
-        if sparse_missing {
-            let Ok(indexes) = self
-                .storage
-                .catalog
-                .indexes_of_table(&self.qualified_table(table))
-            else {
-                return;
-            };
-            let Ok(schema) = self.table_schema(table) else {
-                return;
-            };
-            for im in indexes.iter().filter(|im| {
-                im.index_type.eq_ignore_ascii_case("BMP")
-                    || im.index_type.eq_ignore_ascii_case("SPARSE")
-            }) {
+        if !sparse_missing.is_empty() {
+            for im in indexes.iter().filter(|im| sparse_missing.contains(&im.id)) {
                 let Some(ci) = schema.iter().position(|c| c == &im.column) else {
                     continue;
                 };
