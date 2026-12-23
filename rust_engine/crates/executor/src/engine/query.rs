@@ -3394,7 +3394,7 @@ impl Engine {
                         let normalized = crate::engine::state::normalize_value_for_column(
                             &value,
                             types.get(pos),
-                        );
+                        )?;
                         let coerced = crate::blocks::engine::coerce_cell(normalized, coercions[pi]);
                         cells.push((*seq as u64, column_id, coerced.clone()));
                         row_literals.push(value_to_literal(coerced));
@@ -3428,8 +3428,9 @@ impl Engine {
                                 Some(value) => value?,
                                 None => expr.eval(&row),
                             };
-                        nr[*idx] = if canonical_wal {
-                            crate::engine::state::normalize_value_for_column(&raw, types.get(*idx))
+                        let ty = types.get(*idx);
+                        nr[*idx] = if canonical_wal || ty.is_some_and(|t| is_embedding_type(t)) {
+                            crate::engine::state::normalize_value_for_column(&raw, ty)?
                         } else {
                             raw
                         };
@@ -3446,13 +3447,8 @@ impl Engine {
             // then `Append`). The port's `build_commands` would order
             // them the other way round and encode the rewritten rows as
             // text, so both commands are supplied here.
-            let literals: Vec<Vec<Literal>> = new_rows
-                .iter()
-                .map(|r| r.iter().map(|v| value_to_literal(v.clone())).collect())
-                .collect();
             let delete_ids = to_del.clone();
-            let types = types.clone();
-            let block = typed_append_block(&literals, &types);
+            let block = typed_append_block_values(&new_rows, &types);
             #[cfg(test)]
             let block = if self
                 .force_typed_wal_failure

@@ -686,7 +686,7 @@ pub(crate) fn typed_append_block_values(
 ) -> Option<Vec<storage::wal::block::BlockColumn>> {
     use storage::data_block::{Column, DataBlock};
     use storage::wal::block::{self, BlockColumn};
-    use storage::wal::ddl_def::{EmbeddingDataType, LogicalType as RefType, TypeInfo};
+    use storage::wal::ddl_def::LogicalType as RefType;
 
     let declared: Vec<_> = types
         .iter()
@@ -761,18 +761,8 @@ pub(crate) fn typed_append_block_values(
             continue;
         }
         let dt = &declared[i];
-        let TypeInfo::Embedding {
-            element_type,
-            dimension,
-        } = &dt.type_info
-        else {
-            return None;
-        };
-        if !matches!(element_type, EmbeddingDataType::Float) {
-            return None;
-        }
-        let dim = usize::try_from(*dimension).ok()?;
-        let width = dim.checked_mul(4)?;
+        let (dim, elem) = crate::blocks::embedding_shape(&types[i])?;
+        let width = storage::definition::format::embedding_size(elem, dim);
         let mut data = Vec::with_capacity(rows.len().checked_mul(width)?);
         let mut nulls = Vec::new();
         for (r, row) in rows.iter().enumerate() {
@@ -785,15 +775,24 @@ pub(crate) fn typed_append_block_values(
                     dimension: d,
                     element_type: e,
                     bytes,
-                } if *d == dim && *e == 6 && bytes.len() == width => {
+                } if *d == dim && *e == elem && bytes.len() == width => {
                     data.extend_from_slice(bytes);
                 }
                 value => {
-                    let vector = crate::blocks::embedding_value_f32(value)?;
-                    for k in 0..dim {
-                        data.extend_from_slice(
-                            &vector.get(k).copied().unwrap_or(0.0).to_le_bytes(),
-                        );
+                    let converted = normalize_value_for_column(value, types.get(i)).ok()?;
+                    match &converted {
+                        Value::Null => {
+                            nulls.push(r as u32);
+                            data.resize(data.len() + width, 0);
+                        }
+                        Value::Embedding {
+                            dimension: d,
+                            element_type: e,
+                            bytes,
+                        } if *d == dim && *e == elem && bytes.len() == width => {
+                            data.extend_from_slice(bytes);
+                        }
+                        _ => return None,
                     }
                 }
             }
@@ -1404,15 +1403,80 @@ pub(crate) fn literal_rows_to_values(
 /// One UPDATE/INSERT value through the same declaration conversion: used for
 /// assigned UPDATE values (which arrive as runtime `Value`s) before the
 /// rewritten row is fed to the Block buffer, indexes and typed WAL.
-pub(crate) fn normalize_value_for_column(value: &Value, ty: Option<&String>) -> Value {
+pub(crate) fn normalize_value_for_column(value: &Value, ty: Option<&String>) -> Result<Value> {
     if let Some(t) = ty {
         if is_embedding_type(t) && matches!(value, Value::Embedding { .. }) {
-            return value.clone();
+            return convert_embedding_value(value, t);
         }
     }
     let lit = value_to_literal(value.clone());
     let rendered = lit.to_slt_string();
-    literal_cell_value(&lit, &rendered, ty)
+    Ok(literal_cell_value(&lit, &rendered, ty))
+}
+
+/// Casts a typed embedding cell to the destination declaration; rejects
+/// dimension and byte-width mismatches.
+fn convert_embedding_value(value: &Value, declared: &str) -> Result<Value> {
+    let Value::Embedding {
+        dimension,
+        element_type,
+        bytes,
+    } = value
+    else {
+        return Ok(value.clone());
+    };
+    let (dim, elem) = crate::blocks::embedding_shape(declared).ok_or_else(|| {
+        Error::Invalid(format!("column type '{declared}' has no embedding shape"))
+    })?;
+    if *dimension != dim {
+        return Err(Error::Invalid(format!(
+            "embedding dimension mismatch: source has {dimension}, column '{declared}' expects {dim}"
+        )));
+    }
+    let src_width = storage::definition::format::embedding_size(*element_type, *dimension);
+    if bytes.len() != src_width {
+        return Err(Error::Invalid(format!(
+            "invalid embedding byte length for column type '{declared}'"
+        )));
+    }
+    let width = storage::definition::format::embedding_size(elem, dim);
+    if *element_type == elem && bytes.len() == width {
+        return Ok(value.clone());
+    }
+    let values = crate::blocks::embedding_value_f64(value).ok_or_else(|| {
+        Error::Invalid(format!(
+            "invalid embedding value for column type '{declared}'"
+        ))
+    })?;
+    let mut out = Vec::with_capacity(width);
+    if elem == 0 {
+        out.resize(width, 0);
+        for (k, raw) in values.iter().enumerate().take(dim) {
+            if *raw != 0.0 {
+                out[k / 8] |= 1 << (k % 8);
+            }
+        }
+    } else {
+        for raw in values.iter().take(dim) {
+            // C++ Float -> Integer/BigInt uses nearbyint; narrower targets truncate.
+            let value = if matches!(elem, 4 | 5) {
+                raw.round_ties_even()
+            } else {
+                *raw
+            };
+            storage::definition::format::push_embedding_element(&mut out, elem, value);
+        }
+    }
+    if out.len() != width {
+        return Err(Error::Invalid(format!(
+            "invalid embedding value for column type '{declared}'"
+        )));
+    }
+    Ok(Value::Embedding {
+        dimension: dim,
+        element_type: elem,
+        bytes: out,
+    })
 }
 
 /// Whether every declared column is inside the scalar/JSON/EMBEDDING(FLOAT)

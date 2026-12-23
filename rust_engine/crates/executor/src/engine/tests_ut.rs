@@ -8050,6 +8050,117 @@ mod tests {
         }
     }
 
+    /// UPDATE converts copied embeddings to the destination type across WAL replay and checkpoint.
+    #[tokio::test]
+    async fn update_embedding_converts_to_destination_declaration() {
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE ut (id INT, f EMBEDDING(FLOAT, 4), \
+                 i EMBEDDING(INT, 4), d EMBEDDING(DOUBLE, 4));",
+            )
+            .await
+            .unwrap();
+            e.execute(
+                "INSERT INTO ut VALUES \
+                 (1, [1.0, 2.0, 3.0, 4.0], NULL, NULL), \
+                 (2, NULL, [5, 6, 7, 8], NULL);",
+            )
+            .await
+            .unwrap();
+            e.execute("UPDATE ut SET i = f WHERE id = 1;")
+                .await
+                .unwrap();
+            e.execute("UPDATE ut SET f = i WHERE id = 2;")
+                .await
+                .unwrap();
+            e.execute("UPDATE ut SET d = f WHERE id = 1;")
+                .await
+                .unwrap();
+            assert_eq!(
+                rows(&e, "SELECT i, d FROM ut WHERE id = 1;").await,
+                vec![vec!["[1,2,3,4]".to_string(), "[1,2,3,4]".to_string()]]
+            );
+            assert_eq!(
+                rows(&e, "SELECT f FROM ut WHERE id = 2;").await,
+                vec![vec!["[5,6,7,8]".to_string()]]
+            );
+            e.flush().await.unwrap();
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT i, d FROM ut WHERE id = 1;").await,
+            vec![vec!["[1,2,3,4]".to_string(), "[1,2,3,4]".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT f FROM ut WHERE id = 2;").await,
+            vec![vec!["[5,6,7,8]".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn update_embedding_conversion_survives_wal_replay() {
+        let dir = tempdir().unwrap();
+        {
+            let e = Engine::open_async(dir.path(), Default::default())
+                .await
+                .unwrap();
+            e.execute(
+                "CREATE TABLE utw (id INT, f EMBEDDING(FLOAT, 4), \
+                 i EMBEDDING(INT, 4), n EMBEDDING(TINYINT, 4));",
+            )
+            .await
+            .unwrap();
+            e.execute(
+                "INSERT INTO utw VALUES \
+                 (1, [3.0, 4.0, 5.0, 6.0], NULL, NULL), \
+                 (2, [7.0, 8.0, 9.0, 10.0], NULL, NULL);",
+            )
+            .await
+            .unwrap();
+            e.execute("UPDATE utw SET i = f, n = f WHERE id = 1;")
+                .await
+                .unwrap();
+        }
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT i, n FROM utw WHERE id = 1;").await,
+            vec![vec!["[3,4,5,6]".to_string(), "[3,4,5,6]".to_string()]]
+        );
+    }
+
+    #[tokio::test]
+    async fn update_embedding_dimension_mismatch_is_rejected() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE utm (id INT, src EMBEDDING(FLOAT, 4), \
+             dst EMBEDDING(INT, 8));",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO utm VALUES (1, [1.0, 2.0, 3.0, 4.0], NULL);")
+            .await
+            .unwrap();
+        assert!(e
+            .execute("UPDATE utm SET dst = src WHERE id = 1;")
+            .await
+            .is_err());
+        assert_eq!(
+            rows(&e, "SELECT dst FROM utm WHERE id = 1;").await,
+            vec![vec!["null".to_string()]]
+        );
+    }
+
     #[tokio::test]
     async fn multi_row_insert() {
         let dir = tempdir().unwrap();
