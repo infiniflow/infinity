@@ -1097,43 +1097,56 @@ pub(crate) fn encode_row(row: &[Literal], types: &[String]) -> String {
     common::row_text::encode(&cells)
 }
 
-/// Builds the single-column row-text `AppendV2` block that older builds can
-/// replay without narrowing embedding cells through `f32`.
-pub(crate) fn row_text_wal_block(
+/// Builds a typed WAL block with one text column and its own null bitmap per
+/// column. Older builds replay these columns through their text path without
+/// narrowing embeddings through `f32`; the per-column bitmap keeps SQL NULL
+/// distinct from the VARCHAR text `null`.
+pub(crate) fn text_columns_wal_block(
     rows: &[Vec<Value>],
     types: &[String],
-) -> Vec<storage::wal::block::BlockColumn> {
-    use storage::wal::block::{BlockColumn, ColumnValues, VECTOR_ROW_TEXT};
+) -> Option<Vec<storage::wal::block::BlockColumn>> {
+    use storage::wal::block::{BlockColumn, ColumnValues};
     use storage::wal::ddl_def::{DataType, LogicalType, TypeInfo};
-    let texts: Vec<String> = rows
-        .iter()
-        .map(|row| {
-            let cells: Vec<String> = row
-                .iter()
-                .enumerate()
-                .map(|(i, v)| {
-                    let declared = types.get(i).map(String::as_str);
-                    if declared.is_some_and(is_embedding_type) {
-                        v.to_slt_string()
-                    } else {
-                        let lit = value_to_literal(v.clone());
-                        encode_cell_stored(&lit, declared)
+    if rows.iter().any(|row| row.len() != types.len()) {
+        return None;
+    }
+    let mut columns = Vec::with_capacity(types.len());
+    for (i, ty) in types.iter().enumerate() {
+        let mut texts: Vec<Option<String>> = Vec::with_capacity(rows.len());
+        let mut nulls = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            if matches!(row[i], Value::Null) {
+                nulls.push(r as u32);
+                texts.push(None);
+                continue;
+            }
+            if is_embedding_type(ty) {
+                let value = normalize_value_for_column(&row[i], Some(ty)).ok()?;
+                match &value {
+                    Value::Null => {
+                        nulls.push(r as u32);
+                        texts.push(None);
                     }
-                })
-                .collect();
-            common::row_text::encode(&cells)
-        })
-        .collect();
-    let cells: Vec<Option<&str>> = texts.iter().map(|text| Some(text.as_str())).collect();
-    let mut column = BlockColumn::new(
-        DataType {
-            logical_type: LogicalType::Varchar,
-            type_info: TypeInfo::None,
-        },
-        ColumnValues::varchars(&cells),
-    );
-    column.vector_type = VECTOR_ROW_TEXT;
-    vec![column]
+                    Value::Embedding { .. } => texts.push(Some(value.to_slt_string())),
+                    _ => return None,
+                }
+                continue;
+            }
+            let lit = value_to_literal(row[i].clone());
+            texts.push(Some(encode_cell_stored(&lit, Some(ty.as_str()))));
+        }
+        let cells: Vec<Option<&str>> = texts.iter().map(|text| text.as_deref()).collect();
+        let mut column = BlockColumn::new(
+            DataType {
+                logical_type: LogicalType::Varchar,
+                type_info: TypeInfo::None,
+            },
+            ColumnValues::varchars(&cells),
+        );
+        column.nulls = nulls;
+        columns.push(column);
+    }
+    Some(columns)
 }
 
 /// The stored text of one cell, normalised by its declared type.

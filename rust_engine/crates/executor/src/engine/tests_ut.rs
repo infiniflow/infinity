@@ -8168,6 +8168,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wal_replay_keeps_varchar_null_distinct_from_literal_null() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE utn (id INT, note VARCHAR, d EMBEDDING(DOUBLE, 4));")
+            .await
+            .unwrap();
+        e.execute(
+            "INSERT INTO utn VALUES \
+             (1, 'null', [0.1, 0.123456789012345, 1.23456789012345, 3.25]), \
+             (2, NULL, [0.2, 0.2, 0.2, 0.2]);",
+        )
+        .await
+        .unwrap();
+        e.flush().await.unwrap();
+        e.execute("UPDATE utn SET id = 7 WHERE id = 1;")
+            .await
+            .unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note = 'null';").await,
+            vec![vec!["7".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note IS NULL;").await,
+            vec![vec!["2".to_string()]]
+        );
+        e.flush().await.unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note = 'null';").await,
+            vec![vec!["7".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id FROM utn WHERE note IS NULL;").await,
+            vec![vec!["2".to_string()]]
+        );
+    }
+
+    #[tokio::test]
     async fn update_embedding_dimension_mismatch_is_rejected() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())

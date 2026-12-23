@@ -3449,12 +3449,12 @@ impl Engine {
             // text, so both commands are supplied here.
             let delete_ids = to_del.clone();
             // Older builds decode typed embedding columns through `f32` on
-            // replay; the row-text frame remains lossless there.
+            // replay; per-column text keeps the exact values and NULL bitmap.
             let uses_text_wal = types
                 .iter()
                 .any(|ty| crate::blocks::embedding_shape(ty).is_some_and(|(_, elem)| elem != 6));
             let block = if uses_text_wal {
-                Some(crate::engine::state::row_text_wal_block(&new_rows, &types))
+                crate::engine::state::text_columns_wal_block(&new_rows, &types)
             } else {
                 typed_append_block_values(&new_rows, &types)
             };
