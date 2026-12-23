@@ -8086,6 +8086,71 @@ mod tests {
         }
     }
 
+    /// CSV export quotes embeddings so `COPY FROM` does not split `[a,b,c]`.
+    #[tokio::test]
+    async fn copy_to_csv_quotes_embedding_for_reimport() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute("CREATE TABLE ex_vec (c1 INT, c2 EMBEDDING(INT, 3));")
+            .await
+            .unwrap();
+        e.execute("INSERT INTO ex_vec VALUES (1, [2,3,4]), (5, [6,7,8]);")
+            .await
+            .unwrap();
+        let csv = dir.path().join("export.csv");
+        e.execute(&format!(
+            "COPY ex_vec TO '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            csv.display()
+        ))
+        .await
+        .unwrap();
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert_eq!(text.lines().count(), 2, "{text}");
+        assert!(text.contains("\"[2,3,4]\""), "{text}");
+
+        e.execute("CREATE TABLE ex_vec2 (c1 INT, c2 EMBEDDING(INT, 3));")
+            .await
+            .unwrap();
+        let reimported = e
+            .execute(&format!(
+                "COPY ex_vec2 FROM '{}' WITH (DELIMITER ',', FORMAT CSV);",
+                csv.display()
+            ))
+            .await;
+        assert!(reimported.is_ok(), "{reimported:?}");
+        assert_eq!(e.row_count("ex_vec2").unwrap(), 2);
+    }
+
+    /// Reference type switch: dim-1 vector still quoted, JSON quotes
+    /// doubled, plain VARCHAR raw.
+    #[tokio::test]
+    async fn copy_to_csv_quotes_by_column_type() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE ex_types (c1 INT, c2 EMBEDDING(INT, 1), \
+             c3 VARCHAR, c4 JSON);",
+        )
+        .await
+        .unwrap();
+        e.execute("INSERT INTO ex_types VALUES (1, [2], 'a,b', '{\"a\":\"b\"}');")
+            .await
+            .unwrap();
+        let csv = dir.path().join("types.csv");
+        e.execute(&format!(
+            "COPY ex_types TO '{}' WITH (DELIMITER ',', FORMAT CSV);",
+            csv.display()
+        ))
+        .await
+        .unwrap();
+        let text = std::fs::read_to_string(&csv).unwrap();
+        assert_eq!(text.trim_end(), r#"1,"[2]",a,b,"{""a"":""b""}""#, "{text}");
+    }
+
     #[tokio::test]
     async fn copy_csv_then_vector_search() {
         let dir = tempdir().unwrap();

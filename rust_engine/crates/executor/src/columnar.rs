@@ -454,11 +454,7 @@ impl ColumnData {
                 ..
             } => {
                 let width = embedding_row_width(*dimension, *element_type);
-                if width == 0 {
-                    0
-                } else {
-                    data.len() / width
-                }
+                data.len().checked_div(width).unwrap_or(0)
             }
         }
     }

@@ -106,10 +106,20 @@ impl Engine {
             for row in &selected {
                 let line = indices
                     .iter()
-                    .map(|&i| match row.get(i) {
-                        Some(Value::Str(s)) if s.contains(',') => format!("\"{s}\""),
-                        Some(other) => other.to_slt_string(),
-                        None => String::new(),
+                    .map(|&i| {
+                        let text = match row.get(i) {
+                            Some(v) => v.to_slt_string(),
+                            None => String::new(),
+                        };
+                        let ty = column_types.get(i).map(String::as_str).unwrap_or("");
+                        if is_compound_export_type(ty) {
+                            format!("\"{text}\"")
+                        } else if is_json_type(ty) {
+                            // `JsonManager::escapeQuotes` doubles `"` before wrapping.
+                            format!("\"{}\"", text.replace('"', "\"\""))
+                        } else {
+                            text
+                        }
                     })
                     .collect::<Vec<_>>()
                     .join(",");
@@ -126,6 +136,12 @@ impl Engine {
             count: selected.len(),
         })
     }
+}
+
+/// Compound types `PhysicalExport::ExportToCSV` always quotes:
+/// Array / Embedding / MultiVector / Tensor / TensorArray / Sparse.
+fn is_compound_export_type(ty: &str) -> bool {
+    is_array_type(ty) || is_embedding_type(ty) || is_tensor_type(ty) || is_sparse_type(ty)
 }
 
 /// `ExportToPARQUET`: writes the projected rows as one Parquet file. A scalar
