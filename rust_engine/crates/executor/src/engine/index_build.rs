@@ -3409,10 +3409,6 @@ impl Engine {
             } else {
                 self.write_plaid_index(&table, &meta.name).await?;
             }
-            // The chunk now owns the rows written by this dump. Drop the
-            // in-memory PLAID instance so searches cannot score the same rows
-            // from both the cache and the newly recorded chunk.
-            self.invalidate_multivector_index(&table, meta.id);
         } else if meta.index_type.eq_ignore_ascii_case("SMVE")
             || meta.index_type.eq_ignore_ascii_case("EMVB")
             || meta.index_type.eq_ignore_ascii_case("MULTIVECTOR")
