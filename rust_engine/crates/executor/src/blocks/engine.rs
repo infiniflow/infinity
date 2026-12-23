@@ -6373,11 +6373,31 @@ impl Engine {
                 // miss a patch that replaces non-null text with NULL).
                 if patched_cols.as_ref().is_some_and(|cols| cols[col]) {
                     if let Some(value) = patch.and_then(|p| p.get(seq as u64, column_id)) {
-                        let mut value = value.clone();
-                        if let Some((dim, elem)) = column.shape {
-                            match &value {
-                                Value::Null | Value::Embedding { .. } => {}
+                        let owned;
+                        let value = if let Some((dim, elem)) = column.shape {
+                            match value {
+                                Value::Null => value,
+                                Value::Embedding { .. } => {
+                                    if bounded {
+                                        if let Value::Embedding { bytes, .. } = value {
+                                            materialization::reserve(
+                                                bytes.len().saturating_mul(64),
+                                            )
+                                            .ok()?;
+                                        }
+                                    }
+                                    value
+                                }
                                 other => {
+                                    let renders_null = matches!(
+                                        other,
+                                        Value::Str(text) if text.eq_ignore_ascii_case("null")
+                                    );
+                                    if bounded && !renders_null {
+                                        let width =
+                                            storage::definition::format::embedding_size(elem, dim);
+                                        materialization::reserve(width.saturating_mul(64)).ok()?;
+                                    }
                                     let rendered;
                                     let text = match other {
                                         Value::Str(text) => text.as_str(),
@@ -6393,15 +6413,15 @@ impl Engine {
                                         text,
                                     ) {
                                         Ok(Some(bytes)) => {
-                                            value = Value::Embedding {
+                                            owned = Value::Embedding {
                                                 dimension: dim,
                                                 element_type: elem,
                                                 bytes,
                                             };
                                         }
-                                        Ok(None) => value = Value::Null,
+                                        Ok(None) => owned = Value::Null,
                                         Err(_) => {
-                                            value = Value::Embedding {
+                                            owned = Value::Embedding {
                                                 dimension: dim,
                                                 element_type: elem,
                                                 bytes: vec![
@@ -6413,24 +6433,27 @@ impl Engine {
                                             };
                                         }
                                     }
+                                    &owned
                                 }
                             }
-                        }
-                        if bounded {
-                            match &value {
-                                Value::Str(text) => {
-                                    let factor = if *column_type == 22 { 64 } else { 2 };
-                                    materialization::reserve(text.len().saturating_mul(factor))
-                                        .ok()?;
+                        } else {
+                            if bounded {
+                                match value {
+                                    Value::Str(text) => {
+                                        let factor = if *column_type == 22 { 64 } else { 2 };
+                                        materialization::reserve(text.len().saturating_mul(factor))
+                                            .ok()?;
+                                    }
+                                    Value::Embedding { bytes, .. } => {
+                                        materialization::reserve(bytes.len().saturating_mul(64))
+                                            .ok()?;
+                                    }
+                                    _ => {}
                                 }
-                                Value::Embedding { bytes, .. } => {
-                                    materialization::reserve(bytes.len().saturating_mul(64))
-                                        .ok()?;
-                                }
-                                _ => {}
                             }
-                        }
-                        cells.push(value);
+                            value
+                        };
+                        cells.push(value.clone());
                         continue;
                     }
                 }
@@ -6958,26 +6981,87 @@ impl Engine {
         }
     }
 
-    fn convert_pending_row_embeddings(
+    fn pending_embedding_conversion_bytes(declared: &str, value: &Value) -> Option<usize> {
+        let (dimension, element_type) = embedding_shape(declared)?;
+        match value {
+            Value::Null | Value::Embedding { .. } => None,
+            Value::Str(text) if text.eq_ignore_ascii_case("null") => None,
+            _ => Some(storage::definition::format::embedding_size(
+                element_type,
+                dimension,
+            )),
+        }
+    }
+
+    fn pending_row_for_query(
+        pending: &crate::engine::state::PendingRows,
+        k: usize,
+        order: &[u64],
+        fill: &[Value],
         declared: &[String],
-        row: &mut [Value],
-        typed: &[(usize, Vec<f32>)],
-    ) {
-        for (at, vector) in typed {
-            let decl = declared.get(*at).map(String::as_str).unwrap_or("");
-            let value = Self::pending_typed_embedding(decl, vector);
-            if let Some(cell) = row.get_mut(*at) {
-                *cell = value;
+        wanted: Option<&[usize]>,
+        bounded: bool,
+    ) -> Result<Option<Vec<Value>>> {
+        if k >= pending.len() {
+            return Ok(None);
+        }
+        let selected = |pos: usize| wanted.is_none_or(|wanted| wanted.contains(&pos));
+        if bounded {
+            let raw_cells = order.iter().enumerate().map(|(pos, id)| {
+                if !selected(pos) || pending.vector_at(k, *id).is_some() {
+                    return &Value::Null;
+                }
+                pending
+                    .raw_cell(k, *id)
+                    .or_else(|| fill.get(pos))
+                    .unwrap_or(&Value::Null)
+            });
+            materialization::reserve_values(raw_cells)?;
+            for (pos, id) in order.iter().enumerate() {
+                if !selected(pos) {
+                    continue;
+                }
+                if let Some(vector) = pending.vector_at(k, *id) {
+                    materialization::reserve(
+                        crate::engine::state::PendingRows::vector_text_bytes(vector),
+                    )?;
+                } else {
+                    let raw = pending
+                        .raw_cell(k, *id)
+                        .or_else(|| fill.get(pos))
+                        .unwrap_or(&Value::Null);
+                    let decl = declared.get(pos).map(String::as_str).unwrap_or("");
+                    if let Some(bytes) = Self::pending_embedding_conversion_bytes(decl, raw) {
+                        materialization::reserve(bytes)?;
+                        if !matches!(raw, Value::Str(_)) {
+                            materialization::reserve(64)?;
+                        }
+                    }
+                }
             }
         }
-        for (at, cell) in row.iter_mut().enumerate() {
-            let Some(decl) = declared.get(at) else {
+        let mut row = Vec::with_capacity(order.len());
+        for (pos, id) in order.iter().enumerate() {
+            if !selected(pos) {
+                row.push(Value::Null);
                 continue;
-            };
-            if let Some(value) = Self::pending_embedding_value(decl, cell) {
-                *cell = value;
             }
+            if let Some(vector) = pending.vector_at(k, *id) {
+                let decl = declared.get(pos).map(String::as_str).unwrap_or("");
+                row.push(Self::pending_typed_embedding(decl, vector));
+                continue;
+            }
+            let raw = pending
+                .raw_cell(k, *id)
+                .or_else(|| fill.get(pos))
+                .unwrap_or(&Value::Null);
+            let value = declared
+                .get(pos)
+                .and_then(|decl| Self::pending_embedding_value(decl, raw))
+                .unwrap_or_else(|| raw.clone());
+            row.push(value);
         }
+        Ok(Some(row))
     }
 
     fn collect_pending_rows(&self, table: &str, bounded: bool) -> Result<DecodedRows> {
@@ -6993,13 +7077,18 @@ impl Engine {
         };
         let mut rows = Vec::new();
         for k in 0..entry.pending_rows.len() {
-            let Some((mut row, typed)) = entry.pending_rows.row_typed(k, &order, &fill) else {
+            let Some(row) = Self::pending_row_for_query(
+                &entry.pending_rows,
+                k,
+                &order,
+                &fill,
+                &declared,
+                None,
+                bounded,
+            )?
+            else {
                 continue;
             };
-            Self::convert_pending_row_embeddings(&declared, &mut row, &typed);
-            if bounded {
-                materialization::reserve_values(row.iter())?;
-            }
             rows.push((entry.pending_rows.row_id(k), row));
         }
         Ok(rows)
@@ -7049,15 +7138,20 @@ impl Engine {
             return Ok(Default::default());
         }
         let mut rows = std::collections::HashMap::new();
+        let bounded = materialization::active();
         for &seq in ids {
             let Some(k) = entry.pending_rows.index_of(seq) else {
                 continue;
             };
-            if let Some((mut values, typed)) = entry.pending_rows.row_typed(k, &order, &fill) {
-                Self::convert_pending_row_embeddings(&declared, &mut values, &typed);
-                if materialization::active() {
-                    materialization::reserve_values(values.iter())?;
-                }
+            if let Some(values) = Self::pending_row_for_query(
+                &entry.pending_rows,
+                k,
+                &order,
+                &fill,
+                &declared,
+                None,
+                bounded,
+            )? {
                 rows.insert(seq, values);
             }
         }
@@ -7173,6 +7267,7 @@ impl Engine {
                 .saturating_mul(size_of::<(usize, Vec<Value>)>()),
         )?;
         let mut out: Vec<(usize, Vec<Value>)> = Vec::with_capacity(entry.pending_rows.len());
+        let bounded = materialization::active();
         for k in 0..entry.pending_rows.len() {
             let seq = entry.pending_rows.row_id(k);
             if dead.contains(seq as u64) {
@@ -7183,20 +7278,18 @@ impl Engine {
                     continue;
                 }
             }
-            let Some((mut values, typed)) = entry.pending_rows.row_typed(k, &order, &fill) else {
+            let Some(values) = Self::pending_row_for_query(
+                &entry.pending_rows,
+                k,
+                &order,
+                &fill,
+                &declared,
+                wanted,
+                bounded,
+            )?
+            else {
                 continue;
             };
-            Self::convert_pending_row_embeddings(&declared, &mut values, &typed);
-            if materialization::active() {
-                materialization::reserve_values(values.iter())?;
-            }
-            if let Some(wanted) = wanted {
-                for (index, value) in values.iter_mut().enumerate() {
-                    if !wanted.contains(&index) {
-                        *value = Value::Null;
-                    }
-                }
-            }
             out.push((seq, values));
         }
         drop(tables);
@@ -7677,9 +7770,16 @@ impl Engine {
                             if !requested.contains(&seq) {
                                 return None;
                             }
-                            let (mut values, typed) =
-                                entry.pending_rows.row_typed(k, &meta.ids, &[])?;
-                            Self::convert_pending_row_embeddings(&meta.types, &mut values, &typed);
+                            let values = Self::pending_row_for_query(
+                                &entry.pending_rows,
+                                k,
+                                &meta.ids,
+                                &[],
+                                &meta.types,
+                                None,
+                                false,
+                            )
+                            .ok()??;
                             Some((seq, values))
                         })
                         .collect()
@@ -7894,8 +7994,26 @@ impl Engine {
                     let owned;
                     let value = if let Some((dim, elem)) = shape {
                         match value {
-                            Value::Null | Value::Embedding { .. } => value,
+                            Value::Null => value,
+                            Value::Embedding { .. } => {
+                                if let Some(limit) = limit.as_deref_mut() {
+                                    if let Value::Embedding { bytes, .. } = value {
+                                        limit.charge(bytes.len().saturating_mul(64))?;
+                                    }
+                                }
+                                value
+                            }
                             other => {
+                                let renders_null = matches!(
+                                    other,
+                                    Value::Str(text) if text.eq_ignore_ascii_case("null")
+                                );
+                                let width = storage::definition::format::embedding_size(elem, dim);
+                                if let Some(limit) = limit.as_deref_mut() {
+                                    if !renders_null {
+                                        limit.charge(width.saturating_mul(64))?;
+                                    }
+                                }
                                 let rendered;
                                 let text = match other {
                                     Value::Str(text) => text.as_str(),
@@ -7922,12 +8040,7 @@ impl Engine {
                                         owned = Value::Embedding {
                                             dimension: dim,
                                             element_type: elem,
-                                            bytes: vec![
-                                                0u8;
-                                                storage::definition::format::embedding_size(
-                                                    elem, dim,
-                                                )
-                                            ],
+                                            bytes: vec![0u8; width],
                                         };
                                     }
                                 }
@@ -7935,20 +8048,20 @@ impl Engine {
                             }
                         }
                     } else {
+                        if let Some(limit) = limit.as_deref_mut() {
+                            match value {
+                                Value::Str(text) => {
+                                    let factor = if *column_type == 22 { 64 } else { 2 };
+                                    limit.charge(text.len().saturating_mul(factor))?;
+                                }
+                                Value::Embedding { bytes, .. } => {
+                                    limit.charge(bytes.len().saturating_mul(64))?;
+                                }
+                                _ => {}
+                            }
+                        }
                         value
                     };
-                    if let Some(limit) = limit.as_deref_mut() {
-                        match value {
-                            Value::Str(text) => {
-                                let factor = if *column_type == 22 { 64 } else { 2 };
-                                limit.charge(text.len().saturating_mul(factor))?;
-                            }
-                            Value::Embedding { bytes, .. } => {
-                                limit.charge(bytes.len().saturating_mul(64))?;
-                            }
-                            _ => {}
-                        }
-                    }
                     out.push_value(value);
                     continue;
                 }

@@ -1097,6 +1097,45 @@ pub(crate) fn encode_row(row: &[Literal], types: &[String]) -> String {
     common::row_text::encode(&cells)
 }
 
+/// Builds the single-column row-text `AppendV2` block that older builds can
+/// replay without narrowing embedding cells through `f32`.
+pub(crate) fn row_text_wal_block(
+    rows: &[Vec<Value>],
+    types: &[String],
+) -> Vec<storage::wal::block::BlockColumn> {
+    use storage::wal::block::{BlockColumn, ColumnValues, VECTOR_ROW_TEXT};
+    use storage::wal::ddl_def::{DataType, LogicalType, TypeInfo};
+    let texts: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let cells: Vec<String> = row
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    let declared = types.get(i).map(String::as_str);
+                    if declared.is_some_and(is_embedding_type) {
+                        v.to_slt_string()
+                    } else {
+                        let lit = value_to_literal(v.clone());
+                        encode_cell_stored(&lit, declared)
+                    }
+                })
+                .collect();
+            common::row_text::encode(&cells)
+        })
+        .collect();
+    let cells: Vec<Option<&str>> = texts.iter().map(|text| Some(text.as_str())).collect();
+    let mut column = BlockColumn::new(
+        DataType {
+            logical_type: LogicalType::Varchar,
+            type_info: TypeInfo::None,
+        },
+        ColumnValues::varchars(&cells),
+    );
+    column.vector_type = VECTOR_ROW_TEXT;
+    vec![column]
+}
+
 /// The stored text of one cell, normalised by its declared type.
 ///
 /// Split out of [`encode_row`] so a bulk `COPY` can render the text the block
@@ -7355,6 +7394,12 @@ impl PendingRows {
     /// Every buffered row id, ascending.
     pub(crate) fn row_ids(&self) -> &[usize] {
         &self.row_ids
+    }
+
+    /// The borrowed stored cell of `col_id` at row index `k`, without
+    /// rendering a typed side-map vector.
+    pub(crate) fn raw_cell(&self, k: usize, col_id: u64) -> Option<&Value> {
+        self.columns.get(&col_id)?.get(k)
     }
 
     /// One cell of the column `col_id` at row index `k`.

@@ -8142,17 +8142,21 @@ mod tests {
         let e = Engine::open_async(dir.path(), Default::default())
             .await
             .unwrap();
-        e.execute("CREATE TABLE utp (id INT, note VARCHAR, d EMBEDDING(DOUBLE, 4));")
-            .await
-            .unwrap();
+        e.execute(
+            "CREATE TABLE utp (id INT, note VARCHAR, \
+             d EMBEDDING(DOUBLE, 4), i EMBEDDING(INT, 2));",
+        )
+        .await
+        .unwrap();
         e.execute(
             "INSERT INTO utp VALUES \
-             (1, 'a', [0.1, 0.123456789012345, 1.23456789012345, 3.25]);",
+             (1, 'a', [0.1, 0.123456789012345, 1.23456789012345, 3.25], \
+             [16777217, 123456789]);",
         )
         .await
         .unwrap();
         e.flush().await.unwrap();
-        let before = rows(&e, "SELECT d FROM utp WHERE id = 1;").await;
+        let before = rows(&e, "SELECT d, i FROM utp WHERE id = 1;").await;
         e.execute("UPDATE utp SET note = 'b' WHERE id = 1;")
             .await
             .unwrap();
@@ -8160,7 +8164,7 @@ mod tests {
         let e = Engine::open_async(dir.path(), Default::default())
             .await
             .unwrap();
-        assert_eq!(rows(&e, "SELECT d FROM utp WHERE id = 1;").await, before);
+        assert_eq!(rows(&e, "SELECT d, i FROM utp WHERE id = 1;").await, before);
     }
 
     #[tokio::test]

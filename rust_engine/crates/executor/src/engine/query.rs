@@ -3448,7 +3448,16 @@ impl Engine {
             // them the other way round and encode the rewritten rows as
             // text, so both commands are supplied here.
             let delete_ids = to_del.clone();
-            let block = typed_append_block_values(&new_rows, &types);
+            // Older builds decode typed embedding columns through `f32` on
+            // replay; the row-text frame remains lossless there.
+            let uses_text_wal = types
+                .iter()
+                .any(|ty| crate::blocks::embedding_shape(ty).is_some_and(|(_, elem)| elem != 6));
+            let block = if uses_text_wal {
+                Some(crate::engine::state::row_text_wal_block(&new_rows, &types))
+            } else {
+                typed_append_block_values(&new_rows, &types)
+            };
             #[cfg(test)]
             let block = if self
                 .force_typed_wal_failure
@@ -3458,7 +3467,7 @@ impl Engine {
             } else {
                 block
             };
-            if canonical_wal && block.is_none() {
+            if (canonical_wal || uses_text_wal) && block.is_none() {
                 return Err(Error::Invalid(format!(
                     "typed WAL encoder cannot encode rewritten row(s) for table '{table}'"
                 )));
