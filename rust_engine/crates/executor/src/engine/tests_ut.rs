@@ -1290,7 +1290,7 @@ mod tests {
         // the block write retired the buffered copies: only the blocks hold them.
         let merged: Vec<u64> = (0..120).map(|i| (1u64 << 32) + i).collect();
         let resolved: Vec<usize> = cursor
-            .rows(&merged)
+            .rows_wanted_cols(&merged, None)
             .unwrap()
             .into_iter()
             .map(|(seq, _)| seq)

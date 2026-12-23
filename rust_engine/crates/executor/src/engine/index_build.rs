@@ -6405,26 +6405,41 @@ impl Engine {
             column_kinds: kinds.clone(),
             ..Default::default()
         };
+        // One catalog scan for the table instead of one per column:
+        // `indexes_of_table` clones metadata and takes the cache lock.
+        let mut secondary_ids: std::collections::HashMap<String, u64> = Default::default();
+        if let Ok(indexes) = self
+            .storage
+            .catalog
+            .indexes_of_table(&self.qualified_table(table))
+        {
+            for im in indexes {
+                if im.id == 0
+                    || !(im.index_type.eq_ignore_ascii_case("SECONDARY")
+                        || im.index_type.eq_ignore_ascii_case("SECONDARYFUNCTIONAL"))
+                {
+                    continue;
+                }
+                secondary_ids.entry(im.column).or_insert(im.id);
+            }
+        }
         let tables = self.tables.lock().unwrap();
         if let Some(entry) = tables.get(&key) {
             for (i, column) in columns.iter().enumerate() {
                 // The planner asks "does this column have a secondary index";
                 // the registry is keyed by index id, so resolve the column to
                 // its first secondary record (`GetIndexBase`).
-                let indexed = self
-                    .secondary_index_ids_on_column(table, column)
-                    .into_iter()
-                    .next()
-                    .is_some_and(|id| {
-                        if entry.secondary.incomplete.contains(&id)
-                            || entry.secondary.stale.contains(&id)
-                        {
-                            return false;
-                        }
-                        entry.secondary.indexes.contains_key(&id)
-                            || entry.secondary.disk.contains_key(&id)
-                            || entry.secondary.low.contains_key(&id)
-                    });
+                let indexed = secondary_ids.get(column).is_some_and(|id| {
+                    let id = *id;
+                    if entry.secondary.incomplete.contains(&id)
+                        || entry.secondary.stale.contains(&id)
+                    {
+                        return false;
+                    }
+                    entry.secondary.indexes.contains_key(&id)
+                        || entry.secondary.disk.contains_key(&id)
+                        || entry.secondary.low.contains_key(&id)
+                });
                 if indexed {
                     catalog.secondary.insert(
                         column.clone(),
@@ -6481,6 +6496,24 @@ impl Engine {
         columns: &[String],
         predicate: &expression::Expr,
     ) -> Result<Vec<planner::index_scan::FulltextTerms>> {
+        if crate::engine::state::fulltext_column(predicate).is_none() {
+            return Ok(Vec::new());
+        }
+        // Fetch the table's index records once; a per-leaf catalog lookup made
+        // planning a multi-field full-text mask cost milliseconds.
+        let indexes = self.storage.catalog.indexes_of_table(table)?;
+        let fulltext_columns: std::collections::HashSet<&str> = indexes
+            .iter()
+            .filter(|im| im.index_type.eq_ignore_ascii_case("FULLTEXT"))
+            .map(|im| im.column.as_str())
+            .collect();
+        let mut hydrated = false;
+        // Cache analyzer/tokenizer per (column, index) and terms per
+        // (tokenizer, text): duplicate fields of one `filter_fulltext` share both.
+        let mut tokenizers: std::collections::HashMap<(String, Option<String>), TextTokenizer> =
+            Default::default();
+        // Keyed by tokenizer so fields sharing an analyzer analyze the text once.
+        let mut analyzed: Vec<(TextTokenizer, String, Vec<String>)> = Vec::new();
         let mut out = Vec::new();
         let mut pending = vec![predicate];
         while let Some(expr) = pending.pop() {
@@ -6494,38 +6527,76 @@ impl Engine {
                     // the words as written rather than inventing an analyzer.
                     // A failed read is an error: read as no index, an indexed
                     // column kept the words as written too.
-                    let indexed = self
-                        .storage
-                        .catalog
-                        .indexes_of_table(table)?
-                        .iter()
-                        .any(|im| {
-                            im.column == name && im.index_type.eq_ignore_ascii_case("FULLTEXT")
-                        });
-                    let named_record = self.fulltext_filter_record(table, &name, options)?;
-                    if indexed {
+                    if !fulltext_columns.contains(name.as_str()) {
+                        continue;
+                    }
+                    let index_opt = planner::fulltext_index_option(options).map(str::to_owned);
+                    let named_record = match index_opt.as_deref() {
+                        Some(index_name) => {
+                            let record = indexes
+                                .iter()
+                                .find(|im| {
+                                    im.name == index_name
+                                        && im.column == name
+                                        && im.index_type.eq_ignore_ascii_case("FULLTEXT")
+                                })
+                                .ok_or_else(|| {
+                                    Error::Invalid(format!(
+                                        "FULLTEXT index '{index_name}' doesn't exist on column '{name}'"
+                                    ))
+                                })?;
+                            let has_analyzer = record
+                                .options
+                                .iter()
+                                .any(|(key, _)| key.eq_ignore_ascii_case("analyzer"));
+                            let tokenizer = if has_analyzer {
+                                TextTokenizer::of_record(record, TextTokenizer::default())
+                            } else {
+                                TextTokenizer::of_record(record, self.index_tokenizer(table, &name))
+                            };
+                            Some((record.id, tokenizer))
+                        }
+                        None => None,
+                    };
+                    if !hydrated {
                         // The analyzer maps, read fallibly: a failed read left
                         // them unfilled, and the text was analyzed with the
                         // default analyzer.
                         self.try_hydrate_analyzers(table)?;
-                        // An explicitly named index answers even when its
-                        // analyzer emits no terms: keep the request bound to
-                        // that index with an empty term list rather than
-                        // substituting unnamed (default) analysis.
-                        let (tokenizer, index) = match named_record {
-                            Some((_, tokenizer)) => (
-                                tokenizer,
-                                planner::fulltext_index_option(options).map(str::to_owned),
-                            ),
-                            None => (self.index_tokenizer(table, &name), None),
-                        };
-                        out.push(planner::index_scan::FulltextTerms {
-                            column: name,
-                            text: text.clone(),
-                            terms: tokenize_text(text, &tokenizer),
-                            index,
-                        });
+                        hydrated = true;
                     }
+                    let key = (name.clone(), index_opt.clone());
+                    let tokenizer = match tokenizers.get(&key) {
+                        Some(tokenizer) => tokenizer.clone(),
+                        None => {
+                            let tokenizer = match named_record {
+                                Some((_, tokenizer)) => tokenizer,
+                                None => self.index_tokenizer(table, &name),
+                            };
+                            tokenizers.insert(key.clone(), tokenizer.clone());
+                            tokenizer
+                        }
+                    };
+                    let terms = match analyzed
+                        .iter()
+                        .find(|(analyzer, analyzed_text, _)| {
+                            analyzer == &tokenizer && analyzed_text == text
+                        })
+                        .map(|(_, _, terms)| terms.clone())
+                    {
+                        Some(terms) => terms,
+                        None => {
+                            let terms = tokenize_text(text, &tokenizer);
+                            analyzed.push((tokenizer.clone(), text.clone(), terms.clone()));
+                            terms
+                        }
+                    };
+                    out.push(planner::index_scan::FulltextTerms {
+                        column: name,
+                        text: text.clone(),
+                        terms,
+                        index: index_opt,
+                    });
                 }
                 expression::Expr::And(a, b) | expression::Expr::Or(a, b) => {
                     pending.push(a);
@@ -7190,7 +7261,15 @@ impl Engine {
                     "FULLTEXT index '{name}' doesn't exist on column '{column}'"
                 ))
             })?;
-        let tokenizer = TextTokenizer::of_record(&record, self.index_tokenizer(table, column));
+        let has_analyzer = record
+            .options
+            .iter()
+            .any(|(key, _)| key.eq_ignore_ascii_case("analyzer"));
+        let tokenizer = if has_analyzer {
+            TextTokenizer::of_record(&record, TextTokenizer::default())
+        } else {
+            TextTokenizer::of_record(&record, self.index_tokenizer(table, column))
+        };
         Ok(Some((record.id, tokenizer)))
     }
 
