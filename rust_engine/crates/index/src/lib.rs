@@ -285,8 +285,9 @@ impl SecondaryIndex {
     /// `CheckSwapInLock`, minus the copy-of-dirty: readers merge both sides, so
     /// the pending map can start out empty afterwards).
     ///
-    /// Lock order is `published` -> `pending`; `insert` only ever takes
-    /// `pending`, so the two cannot deadlock.
+    /// Lock order is `pending` -> `published`, the same order `lookup` and
+    /// `remove_segment_prefix` take; `insert` only ever takes `pending`, so
+    /// the two cannot deadlock.
     fn fold(&self) {
         let mut pending = self.pending.lock().unwrap();
         if pending.is_empty() {
@@ -667,21 +668,22 @@ impl SecondaryIndex {
                 }
             }
         }
-        {
-            let mut pending = self.pending.lock().unwrap();
-            let (next, removed, bytes) = prune(&pending, segment, end_offset);
-            *pending = next;
-            if removed > 0 {
-                self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
-            }
-            if bytes > 0 {
-                let _ = self.bytes.try_update(
-                    AtomicOrdering::Relaxed,
-                    AtomicOrdering::Relaxed,
-                    |current| Some(current.saturating_sub(bytes)),
-                );
-            }
+        let mut pending = self.pending.lock().unwrap();
+        let (next, removed, bytes) = prune(&pending, segment, end_offset);
+        *pending = next;
+        if removed > 0 {
+            self.rows.fetch_sub(removed, AtomicOrdering::Relaxed);
         }
+        if bytes > 0 {
+            let _ = self.bytes.try_update(
+                AtomicOrdering::Relaxed,
+                AtomicOrdering::Relaxed,
+                |current| Some(current.saturating_sub(bytes)),
+            );
+        }
+        // Keep `pending` held across the published-map update: `fold` takes
+        // `pending` before copying `published`, so releasing it in between
+        // would let a fold restore the pruned entries without their row charge.
         let mut published = self.published.write().unwrap();
         let (next, removed, bytes) = prune(&published, segment, end_offset);
         if removed > 0 {

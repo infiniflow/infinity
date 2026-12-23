@@ -432,6 +432,16 @@ impl Engine {
         Ok(())
     }
 
+    /// Marks a secondary index's coverage unproven so queries scan and a
+    /// later restricted install or reload cannot certify it.
+    fn mark_secondary_coverage_incomplete(&self, table: &str, index_id: u64) {
+        let key = self.table_key(table);
+        let mut tables = self.tables.lock().unwrap();
+        let entry = tables.entry(key).or_default();
+        entry.secondary.coverage_incomplete.insert(index_id);
+        entry.secondary.incomplete.insert(index_id);
+    }
+
     /// Maps a secondary index's published chunks and indexes the rows they do
     /// not cover.
     ///
@@ -550,6 +560,7 @@ impl Engine {
                     .find(|&offset| offset < first || offset - first >= span)
                 {
                     common::log_error!("mem index recovery: {table}.{} segment {segment}: chunk {chunk_id} offset {offset} outside base {first}, length {span}; skipping index", im.name);
+                    self.mark_secondary_coverage_incomplete(&table, im.id);
                     return Ok(());
                 }
                 match &reader {
@@ -610,6 +621,7 @@ impl Engine {
         // Predicate lookups use this reader for the whole table. If a
         // segment is invalid, leave the reader unpublished so queries scan.
         if prefixes.values().any(Option::is_none) {
+            self.mark_secondary_coverage_incomplete(&table, im.id);
             return Ok(());
         }
         {
@@ -1859,8 +1871,13 @@ impl Engine {
         {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey).or_default();
+            let has_readers = entry.secondary.low.contains_key(&index_id)
+                || entry.secondary.disk.contains_key(&index_id);
+            let has_tail = entry.secondary.indexes.contains_key(&index_id);
             readers_were_incomplete = entry.secondary.incomplete.contains(&index_id)
-                || entry.secondary.coverage_incomplete.contains(&index_id);
+                || entry.secondary.coverage_incomplete.contains(&index_id)
+                || !has_readers
+                || !has_tail;
             entry.secondary.disk_backed.insert(index_id);
             entry.secondary.build_generation = entry.secondary.build_generation.wrapping_add(1);
             entry.secondary.incomplete.insert(index_id);
@@ -5004,13 +5021,7 @@ impl Engine {
                 .push((chunk_id, path));
         }
         let mut merged = false;
-        let mark_gap = || {
-            let key = self.table_key(table);
-            if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
-                entry.secondary.coverage_incomplete.insert(index_id);
-                entry.secondary.incomplete.insert(index_id);
-            }
-        };
+        let mark_gap = || self.mark_secondary_coverage_incomplete(table, index_id);
         for (segment, chunks) in by_segment {
             if chunks.len() < 2 {
                 continue;
@@ -8530,6 +8541,89 @@ mod secondary_review_tests {
             .secondary
             .incomplete
             .contains(&id));
+    }
+
+    #[tokio::test]
+    async fn copy_after_withheld_recovery_keeps_scan_fallback() {
+        let (dir, engine, id) = engine(true).await;
+        engine.seal_secondary_indexes_of("t", id);
+        let qualified = engine.qualified_table("t");
+        let db = engine.database_id_of(&qualified);
+        let table_id = engine
+            .storage
+            .catalog
+            .get_table_by_name(&qualified)
+            .unwrap()
+            .unwrap()
+            .id;
+        let chunks = catalog::layout::read_index_chunks(
+            engine.storage.catalog.store().as_ref(),
+            &db.to_string(),
+            &table_id.to_string(),
+            &id.to_string(),
+        )
+        .unwrap();
+        let (segment, entries) = chunks
+            .into_iter()
+            .find(|(segment, _)| *segment == 0)
+            .unwrap();
+        let (chunk_id, info) = entries.into_iter().next().unwrap();
+        // Recovery refuses a chunk whose physical range lies outside the
+        // segment, leaving the index unpublished.
+        let bad = catalog::layout::IndexChunk {
+            chunk_id: chunk_id as u32,
+            base_name: info.base_name,
+            base_row_id: 99,
+            row_count: info.row_count,
+            term_count: info.term_count,
+            index_size: info.index_size,
+            commit_ts: chunk_commit_ts(&engine),
+        };
+        let set = engine.index_segment_set("t");
+        engine
+            .storage
+            .catalog
+            .replace_segment_chunks(&set, id, segment, &[bad])
+            .unwrap();
+        drop(engine);
+
+        let engine = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        let id = engine.secondary_index_ids_on_column("t", "id")[0];
+        let key = engine.table_key("t");
+        {
+            let tables = engine.tables.lock().unwrap();
+            let secondary = &tables[&key].secondary;
+            assert!(secondary.coverage_incomplete.contains(&id));
+            assert!(secondary.incomplete.contains(&id));
+            assert!(!secondary.low.contains_key(&id));
+            assert!(!secondary.disk.contains_key(&id));
+        }
+
+        let csv = dir.path().join("after-withheld.csv");
+        std::fs::write(&csv, "3\n4\n").unwrap();
+        engine
+            .execute(&format!(
+                "COPY t FROM '{}' WITH (FORMAT CSV, DELIMITER ',');",
+                csv.display()
+            ))
+            .await
+            .unwrap();
+        assert!(engine.index_lookup("t", "id", &Literal::Int(1)).is_none());
+        assert!(engine.index_lookup("t", "id", &Literal::Int(3)).is_none());
+        let result = engine
+            .execute("SELECT id FROM t WHERE id >= 1 ORDER BY id;")
+            .await
+            .unwrap();
+        let [QueryResult::Rows { rows, .. }] = result.as_slice() else {
+            panic!("expected query rows");
+        };
+        assert_eq!(
+            rows.len(),
+            4,
+            "old and copied rows must all be found by scan"
+        );
     }
 
     #[tokio::test]
