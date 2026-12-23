@@ -8215,6 +8215,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wal_replay_preserves_non_float_embedding_insert_precision() {
+        let dir = tempdir().unwrap();
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        e.execute(
+            "CREATE TABLE uti (id INT, note VARCHAR, \
+             d EMBEDDING(DOUBLE, 4), i EMBEDDING(INT, 2));",
+        )
+        .await
+        .unwrap();
+        e.execute(
+            "INSERT INTO uti VALUES \
+             (1, 'null', [0.1, 0.123456789012345, 1.23456789012345, 3.25], \
+             [16777217, 123456789]), \
+             (2, NULL, [0.2, 0.2, 0.2, 0.2], [1, 2]);",
+        )
+        .await
+        .unwrap();
+        let before = rows(&e, "SELECT d, i FROM uti ORDER BY id;").await;
+        assert_eq!(
+            before,
+            vec![
+                vec![
+                    "[0.1,0.123456789012345,1.23456789012345,3.25]".to_string(),
+                    "[16777217,123456789]".to_string(),
+                ],
+                vec!["[0.2,0.2,0.2,0.2]".to_string(), "[1,2]".to_string(),],
+            ]
+        );
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&e, "SELECT d, i FROM uti ORDER BY id;").await, before);
+        assert_eq!(
+            rows(&e, "SELECT id FROM uti WHERE note = 'null';").await,
+            vec![vec!["1".to_string()]]
+        );
+        assert_eq!(
+            rows(&e, "SELECT id FROM uti WHERE note IS NULL;").await,
+            vec![vec!["2".to_string()]]
+        );
+        e.flush().await.unwrap();
+        drop(e);
+        let e = Engine::open_async(dir.path(), Default::default())
+            .await
+            .unwrap();
+        assert_eq!(rows(&e, "SELECT d, i FROM uti ORDER BY id;").await, before);
+    }
+
+    #[tokio::test]
     async fn update_embedding_dimension_mismatch_is_rejected() {
         let dir = tempdir().unwrap();
         let e = Engine::open_async(dir.path(), Default::default())

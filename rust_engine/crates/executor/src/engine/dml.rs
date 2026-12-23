@@ -949,8 +949,11 @@ impl Engine {
         // the commit: the typed WAL and the append buffer must see the same
         // values (including VARCHAR 'null' vs SQL NULL). Other schemas keep the
         // legacy literal path unchanged.
+        let uses_text_wal = types
+            .iter()
+            .any(|ty| crate::blocks::embedding_shape(ty).is_some_and(|(_, elem)| elem != 6));
         let canonical_values: Option<Arc<Vec<Vec<Value>>>> =
-            if crate::engine::state::typed_wal_canonical_types(&types) {
+            if crate::engine::state::typed_wal_canonical_types(&types) || uses_text_wal {
                 Some(Arc::new(crate::engine::state::literal_rows_to_values(
                     &rows,
                     &cells,
@@ -1019,11 +1022,21 @@ impl Engine {
                     reason = "pure-CPU leaf: reads only `rows` and `types`, so it needs no session or read_ts"
                 )]
                 let handle = tokio::task::spawn_blocking(move || {
-                    typed_append_block_values(&values_b, &types_bg)
+                    if uses_text_wal {
+                        crate::engine::state::text_columns_wal_block(&values_b, &types_bg)
+                    } else {
+                        typed_append_block_values(&values_b, &types_bg)
+                    }
                 });
-                handle
-                    .await
-                    .unwrap_or_else(|_| typed_append_block_values(&values_bg, &types))
+                handle.await.unwrap_or_else(|_| {
+                    if uses_text_wal {
+                        crate::engine::state::text_columns_wal_block(&values_bg, &types)
+                    } else {
+                        typed_append_block_values(&values_bg, &types)
+                    }
+                })
+            } else if uses_text_wal {
+                crate::engine::state::text_columns_wal_block(values, &types)
             } else {
                 typed_append_block_values(values, &types)
             };
