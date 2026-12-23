@@ -259,12 +259,8 @@ impl<'a> BlockCursor<'a> {
         Some(block)
     }
 
-    pub(crate) fn rows(&mut self, ids: &[u64]) -> Result<Vec<(usize, Vec<Value>)>> {
-        self.rows_wanted_cols(ids, None)
-    }
-
-    /// [`Self::rows`] decoding only `wanted_cols` (leaving other slots as
-    /// `Value::Null` so column indices stay aligned with the table schema).
+    /// Reads `ids`, decoding only `wanted_cols` when given (leaving other slots
+    /// as `Value::Null` so column indices stay aligned with the table schema).
     pub(crate) fn rows_wanted_cols(
         &mut self,
         ids: &[u64],

@@ -21,9 +21,9 @@
 //!
 //! This module evaluates the same predicate over a whole [`Batch`] and returns
 //! one mask. It covers the shapes a `WHERE` actually takes - `col <op> literal`,
-//! `AND`/`OR`/`NOT`, `IS [NOT] NULL`, and a boolean column used as the predicate
-//! itself. SELECT scans also support simple literal `LIKE`. Other shapes
-//! return `None` so the caller can use the row path.
+//! `col IN (literal, ...)`, `AND`/`OR`/`NOT`, `IS [NOT] NULL`, and a boolean
+//! column used as the predicate itself. SELECT scans also support simple literal
+//! `LIKE`. Other shapes return `None` so the caller can use the row path.
 //!
 //! The mask is three-valued (`None` = unknown) so `NOT (c = 1)` keeps a NULL `c`
 //! out, exactly as `Expr::eval` does; a plain `Vec<bool>` cannot express that.
@@ -113,6 +113,49 @@ fn evaluate_mask(
                 nulls
                     .into_iter()
                     .map(|is_null| Some(is_null != *neg))
+                    .collect(),
+            )
+        }
+        Expr::In(a, values, negated) => {
+            let Expr::Column(pos) = **a else {
+                return None;
+            };
+            let data = &batch.data[column(pos)?];
+            let nulls = data.null_mask();
+            let has_null_literal = values
+                .iter()
+                .any(|v| matches!(v, Expr::Literal(Value::Null)));
+            let mut matched = vec![false; batch.row_count];
+            for value in values {
+                let Expr::Literal(value) = value else {
+                    return None;
+                };
+                if matches!(value, Value::Null) {
+                    continue;
+                }
+                // A pairing `cmp_mask` does not evaluate (e.g. text vs number)
+                // falls back to the row path, which applies the implicit coercion.
+                let equal = data.cmp_mask(CmpOp::Eq, value)?;
+                for (hit, bit) in matched.iter_mut().zip(equal) {
+                    *hit |= bit == Some(true);
+                }
+            }
+            // Same three-valued rules as `Expr::eval`: a NULL cell is unknown, a
+            // match decides regardless of NULLs in the list, and no match with a
+            // NULL in the list is unknown.
+            Some(
+                (0..batch.row_count)
+                    .map(|row| {
+                        if nulls[row] {
+                            None
+                        } else if matched[row] {
+                            Some(!*negated)
+                        } else if has_null_literal {
+                            None
+                        } else {
+                            Some(*negated)
+                        }
+                    })
                     .collect(),
             )
         }
@@ -288,6 +331,36 @@ mod tests {
                 CmpOp::Eq,
                 col(Expr::Literal(Value::Bool(true))),
             ),
+            // IN / NOT IN over a numeric and a text column, a NULL cell, and a
+            // NULL in the list.
+            Expr::In(
+                col(Expr::Column(0)),
+                vec![Expr::Literal(Value::Int(1)), Expr::Literal(Value::Int(3))],
+                false,
+            ),
+            Expr::In(
+                col(Expr::Column(0)),
+                vec![Expr::Literal(Value::Int(1)), Expr::Literal(Value::Int(3))],
+                true,
+            ),
+            Expr::In(
+                col(Expr::Column(0)),
+                vec![Expr::Literal(Value::Int(2)), Expr::Literal(Value::Null)],
+                false,
+            ),
+            Expr::In(
+                col(Expr::Column(1)),
+                vec![
+                    Expr::Literal(Value::Str("a".into())),
+                    Expr::Literal(Value::Str("c".into())),
+                ],
+                false,
+            ),
+            Expr::In(
+                col(Expr::Column(3)),
+                vec![Expr::Literal(Value::Int(5))],
+                false,
+            ),
             // Combinations, including NOT over an unknown.
             Expr::And(
                 col(Expr::Cmp(
@@ -439,5 +512,14 @@ mod tests {
             col(Expr::Literal(Value::Int(1))),
         );
         assert!(predicate_mask(&cmp, &batch, &column).is_none());
+        // IN only evaluates literal lists; an expression in the list falls back.
+        let dynamic_in = Expr::In(col(Expr::Column(0)), vec![Expr::Column(0)], false);
+        assert!(predicate_mask(&dynamic_in, &batch, &column).is_none());
+        // Empty IN list: a valid row is false (or true under NOT IN), NULL unknown.
+        let empty = Expr::In(col(Expr::Column(3)), vec![], false);
+        assert_eq!(
+            predicate_mask(&empty, &batch, &column),
+            Some(vec![None, Some(false), Some(false)])
+        );
     }
 }

@@ -10549,7 +10549,7 @@ impl planner::index_scan::FulltextIndex for RowFulltextProvider<'_> {
 
 /// BM25 score of one row over analyzed `terms`, matching the reference
 /// `TermDocIterator` (`k1 = 1.2`, `b = 0.75`, `delta = 0`).
-fn bm25_score(index: &TextIndex, doc_id: u64, terms: &[String]) -> f32 {
+pub(crate) fn bm25_score(index: &TextIndex, doc_id: u64, terms: &[String]) -> f32 {
     let n_docs = index.total_docs().max(1) as f32;
     let avgdl = ((index.corpus_len() as f64 / n_docs as f64) as f32).max(1e-9);
     let dl = index.doc_len_opt(doc_id).unwrap_or(0) as f32;
