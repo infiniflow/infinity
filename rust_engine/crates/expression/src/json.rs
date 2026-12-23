@@ -120,6 +120,7 @@ fn json_matches(a: &Json, target: &Value) -> bool {
             }
         }
         Value::Null => matches!(a, Json::Null),
+        Value::Embedding { .. } => false,
     }
 }
 

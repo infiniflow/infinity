@@ -675,6 +675,136 @@ pub(crate) fn typed_append_block(
     adapted.into_iter().collect()
 }
 
+/// [`typed_append_block`] for already-canonical `Value` rows.
+///
+/// Embedding cells arrive here as `Value::Embedding` raw bytes and are written
+/// straight into the WAL's `ColumnValues::Embedding`, avoiding the
+/// `Value::Embedding → Literal::Str → parse text` round trip.
+pub(crate) fn typed_append_block_values(
+    rows: &[Vec<Value>],
+    types: &[String],
+) -> Option<Vec<storage::wal::block::BlockColumn>> {
+    use storage::data_block::{Column, DataBlock};
+    use storage::wal::block::{self, BlockColumn};
+    use storage::wal::ddl_def::{EmbeddingDataType, LogicalType as RefType, TypeInfo};
+
+    let declared: Vec<_> = types
+        .iter()
+        .map(|t| crate::wal_bridge::data_type_of_text(t))
+        .collect::<Option<Vec<_>>>()?;
+    if declared.len() != types.len() {
+        return None;
+    }
+    for row in rows {
+        if row.len() != declared.len() {
+            return None;
+        }
+    }
+    let direct = |i: usize| {
+        matches!(
+            declared[i].logical_type,
+            RefType::Tensor | RefType::TensorArray | RefType::MultiVector | RefType::Sparse
+        )
+    };
+    let embedding = |i: usize| matches!(declared[i].logical_type, RefType::Embedding);
+
+    let port_indexes: Vec<usize> = (0..types.len())
+        .filter(|i| !direct(*i) && !embedding(*i))
+        .collect();
+    let mut adapted: Vec<Option<BlockColumn>> = vec![None; types.len()];
+    if !port_indexes.is_empty() {
+        let mut columns = Vec::with_capacity(port_indexes.len());
+        let mut logical_types = Vec::with_capacity(port_indexes.len());
+        let mut port_types = Vec::with_capacity(port_indexes.len());
+        for &i in &port_indexes {
+            let lt = port_logical_type(&types[i])?;
+            columns.push(Column::new(lt)?);
+            logical_types.push(lt);
+            port_types.push(declared[i].clone());
+        }
+        let mut block = DataBlock::new(columns, rows.len());
+        for row in rows {
+            for (slot, &i) in port_indexes.iter().enumerate() {
+                let lit = value_to_literal(row[i].clone());
+                block
+                    .append_value(
+                        slot,
+                        literal_to_block_value(&lit, &logical_types[slot], &port_types[slot])?,
+                    )
+                    .ok()?;
+            }
+        }
+        block.finalize();
+        for (slot, column) in block::from_data_block_with(&block, Some(&port_types))?
+            .into_iter()
+            .enumerate()
+        {
+            adapted[port_indexes[slot]] = Some(column);
+        }
+    }
+    for i in 0..types.len() {
+        if !direct(i) {
+            continue;
+        }
+        let literals: Vec<Literal> = rows
+            .iter()
+            .map(|row| value_to_literal(row[i].clone()))
+            .collect();
+        let cells: Vec<&Literal> = literals.iter().collect();
+        adapted[i] = Some(match declared[i].logical_type {
+            RefType::Sparse => sparse_column(&cells, &declared[i])?,
+            _ => tensor_column(&cells, &declared[i])?,
+        });
+    }
+    for i in 0..types.len() {
+        if !embedding(i) {
+            continue;
+        }
+        let dt = &declared[i];
+        let TypeInfo::Embedding {
+            element_type,
+            dimension,
+        } = &dt.type_info
+        else {
+            return None;
+        };
+        if !matches!(element_type, EmbeddingDataType::Float) {
+            return None;
+        }
+        let dim = usize::try_from(*dimension).ok()?;
+        let width = dim.checked_mul(4)?;
+        let mut data = Vec::with_capacity(rows.len().checked_mul(width)?);
+        let mut nulls = Vec::new();
+        for (r, row) in rows.iter().enumerate() {
+            match &row[i] {
+                Value::Null => {
+                    nulls.push(r as u32);
+                    data.resize(data.len() + width, 0);
+                }
+                Value::Embedding {
+                    dimension: d,
+                    element_type: e,
+                    bytes,
+                } if *d == dim && *e == 6 && bytes.len() == width => {
+                    data.extend_from_slice(bytes);
+                }
+                value => {
+                    let vector = crate::blocks::embedding_value_f32(value)?;
+                    for k in 0..dim {
+                        data.extend_from_slice(
+                            &vector.get(k).copied().unwrap_or(0.0).to_le_bytes(),
+                        );
+                    }
+                }
+            }
+        }
+        let mut column = BlockColumn::embedding(dt.clone(), rows.len(), data);
+        column.nulls = nulls;
+        adapted[i] = Some(column);
+    }
+    adapted.into_iter().collect()
+}
+
 /// `TENSOR` / `TENSORARRAY` / `MULTIVECTOR`: the value's numbers are laid out
 /// row-major in the heap and the slot counts how many `dim`-sized vectors it
 /// holds (`TensorType{embedding_num, file_offset}`).
@@ -963,7 +1093,7 @@ pub(crate) fn encode_row(row: &[Literal], types: &[String]) -> String {
     let cells: Vec<String> = row
         .iter()
         .enumerate()
-        .map(|(i, v)| encode_cell_stored(v, types.get(i)))
+        .map(|(i, v)| encode_cell_stored(v, types.get(i).map(String::as_str)))
         .collect();
     common::row_text::encode(&cells)
 }
@@ -973,7 +1103,7 @@ pub(crate) fn encode_row(row: &[Literal], types: &[String]) -> String {
 /// Split out of [`encode_row`] so a bulk `COPY` can render the text the block
 /// writer needs and the value the append buffer needs in one pass: it used to
 /// join the row into text and then parse that text back into `Value`s.
-pub(crate) fn encode_cell_stored(v: &Literal, ty: Option<&String>) -> String {
+pub(crate) fn encode_cell_stored(v: &Literal, ty: Option<&str>) -> String {
     {
         let s = v.to_slt_string();
         // A `NULL` is a null bit in storage and no type may re-spell it: the
@@ -1082,6 +1212,70 @@ pub(crate) fn stored_text_is_display(ty: &str) -> bool {
     true
 }
 
+/// One embedding literal as its typed raw bytes.
+///
+/// `Literal::Vector` is the normal Thrift/REST form and is encoded straight
+/// from the numbers; text/array literals are normalised once and parsed into
+/// bytes. PendingRows stores these bytes so query reads and checkpoints never
+/// have to parse `[a,b,...]` text again.
+fn literal_embedding_value(declared: &str, lit: &Literal) -> Option<Value> {
+    let (dimension, element_type) = crate::blocks::embedding_shape(declared)?;
+    if matches!(lit, Literal::Null) {
+        return Some(Value::Null);
+    }
+    if let Literal::Vector(values) = lit {
+        let width = storage::definition::format::embedding_size(element_type, dimension);
+        if element_type == 0 {
+            let mut bytes = vec![0u8; width];
+            for k in 0..dimension.min(values.len()) {
+                if values[k] != 0.0 {
+                    bytes[k / 8] |= 1 << (k % 8);
+                }
+            }
+            return Some(Value::Embedding {
+                dimension,
+                element_type,
+                bytes,
+            });
+        }
+        let round = declared_elem_is_int(declared);
+        let mut bytes = Vec::with_capacity(width);
+        for k in 0..dimension {
+            let mut value = values.get(k).copied().unwrap_or(0.0);
+            if round {
+                // Matches `truncate_numbers`, which rounds before narrowing.
+                value = value.round();
+            }
+            storage::definition::format::push_embedding_element(&mut bytes, element_type, value);
+        }
+        return Some(Value::Embedding {
+            dimension,
+            element_type,
+            bytes,
+        });
+    }
+    let stored = encode_cell_stored(lit, Some(declared));
+    let column_type = crate::blocks::column_type_of(declared).unwrap_or(10);
+    match crate::blocks::encode_value_with_shape(
+        declared,
+        Some((dimension, element_type)),
+        column_type,
+        &stored,
+    ) {
+        Ok(Some(bytes)) => Some(Value::Embedding {
+            dimension,
+            element_type,
+            bytes,
+        }),
+        Ok(None) => Some(Value::Null),
+        Err(_) => Some(Value::Embedding {
+            dimension,
+            element_type,
+            bytes: vec![0u8; storage::definition::format::embedding_size(element_type, dimension,)],
+        }),
+    }
+}
+
 /// The stored value one INSERT cell becomes, applying the declaration's
 /// conversion exactly as the append path already does before it enters the
 /// Block buffer. Shared by the bottom-half publish and the typed-WAL input so
@@ -1095,8 +1289,13 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
         if is_json_type(t) {
             return match lit {
                 Literal::Null => Value::Null,
-                _ => Value::Str(encode_cell_stored(lit, Some(t))),
+                _ => Value::Str(encode_cell_stored(lit, Some(t.as_str()))),
             };
+        }
+        if is_embedding_type(t) {
+            if let Some(value) = literal_embedding_value(t, lit) {
+                return value;
+            }
         }
         // Integer columns truncate to i64 first; narrow columns then wrap
         // to their declared width. BIGINT keeps the i64 unchanged. Normalize
@@ -1151,7 +1350,7 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
             if keeps_text {
                 Value::Str(s.clone())
             } else if ty.is_some_and(|t| !stored_text_is_display(t)) {
-                parse_value(&encode_cell_stored(lit, ty))
+                parse_value(&encode_cell_stored(lit, ty.map(String::as_str)))
             } else if ty
                 .is_some_and(|t| is_int_type_text(t) || is_float_type(t) || is_bool_type_text(t))
             {
@@ -1164,7 +1363,7 @@ pub(crate) fn literal_cell_value(lit: &Literal, ren_str: &str, ty: Option<&Strin
         }
         Literal::Array(_) | Literal::Vector(_) => {
             if ty.is_some_and(|t| !stored_text_is_display(t)) {
-                Value::Str(encode_cell_stored(lit, ty))
+                Value::Str(encode_cell_stored(lit, ty.map(String::as_str)))
             } else {
                 Value::Str(ren_str.to_string())
             }
@@ -1206,6 +1405,11 @@ pub(crate) fn literal_rows_to_values(
 /// assigned UPDATE values (which arrive as runtime `Value`s) before the
 /// rewritten row is fed to the Block buffer, indexes and typed WAL.
 pub(crate) fn normalize_value_for_column(value: &Value, ty: Option<&String>) -> Value {
+    if let Some(t) = ty {
+        if is_embedding_type(t) && matches!(value, Value::Embedding { .. }) {
+            return value.clone();
+        }
+    }
     let lit = value_to_literal(value.clone());
     let rendered = lit.to_slt_string();
     literal_cell_value(&lit, &rendered, ty)
@@ -1858,6 +2062,29 @@ pub(crate) fn validate_search_pseudo_columns(s: &SearchClause, items: &[SelectIt
     Ok(())
 }
 
+/// Validates an INSERT embedding literal without first rendering a
+/// `Literal::Vector` to a large `[a,b,...]` string.
+pub(crate) fn validate_insert_embedding_literal(type_text: &str, lit: &Literal) -> Result<()> {
+    match lit {
+        Literal::Null => Ok(()),
+        Literal::Str(s) => validate_insert_value(type_text, s.trim()),
+        Literal::Vector(values) => {
+            let dim = type_dim(type_text).unwrap_or(0);
+            if dim > 0 && !values.is_empty() && values.len() != dim {
+                return Err(Error::Invalid(format!(
+                    "embedding dimension mismatch: expected {dim}, got {}",
+                    values.len()
+                )));
+            }
+            Ok(())
+        }
+        other => {
+            let rendered = other.to_slt_string();
+            validate_insert_value(type_text, rendered.trim())
+        }
+    }
+}
+
 /// Validates an INSERT value against its declared column type (dimension or
 /// sparse index range).
 pub(crate) fn validate_insert_value(type_text: &str, lit: &str) -> Result<()> {
@@ -2128,6 +2355,7 @@ pub(crate) fn literal_from_value(value: &Value, type_text: &str) -> Literal {
                 Ok(i) => Literal::Int(i),
                 Err(_) => Literal::Str(s.clone()),
             },
+            Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
             Value::Null => Literal::Null,
         };
     }
@@ -2140,6 +2368,7 @@ pub(crate) fn literal_from_value(value: &Value, type_text: &str) -> Literal {
                 Ok(f) => Literal::Float(f),
                 Err(_) => Literal::Str(s.clone()),
             },
+            Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
             Value::Null => Literal::Null,
         };
     }
@@ -2149,6 +2378,7 @@ pub(crate) fn literal_from_value(value: &Value, type_text: &str) -> Literal {
             Value::Int(i) => Literal::Str((*i != 0).to_string()),
             Value::Str(s) => Literal::Str(s.clone()),
             Value::Float(f) => Literal::Str((*f != 0.0).to_string()),
+            Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
             Value::Null => Literal::Null,
         };
     }
@@ -2157,6 +2387,7 @@ pub(crate) fn literal_from_value(value: &Value, type_text: &str) -> Literal {
         Value::Float(f) => Literal::Str(f.to_string()),
         Value::Bool(b) => Literal::Str(b.to_string()),
         Value::Str(s) => Literal::Str(s.clone()),
+        Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
         Value::Null => Literal::Null,
     }
 }
@@ -2266,6 +2497,7 @@ pub(crate) fn outer_literal(value: &Value) -> String {
         }
         Value::Bool(b) => b.to_string(),
         Value::Str(s) => format!("'{}'", s.replace('\'', "''")),
+        Value::Embedding { .. } => format!("'{}'", value.to_slt_string().replace('\'', "''")),
     }
 }
 
@@ -2365,6 +2597,7 @@ pub(crate) fn value_to_literal(value: Value) -> Literal {
         Value::Float(f) => Literal::Float(f),
         Value::Str(s) => Literal::Str(s),
         Value::Bool(b) => Literal::Str(if b { "true" } else { "false" }.into()),
+        Value::Embedding { .. } => Literal::Str(value.to_slt_string()),
         Value::Null => Literal::Null,
     }
 }
@@ -7135,37 +7368,6 @@ impl PendingRows {
         )
     }
 
-    pub(crate) fn read_row(
-        &self,
-        k: usize,
-        order: &[u64],
-        fill: &[Value],
-    ) -> Result<Option<Vec<Value>>> {
-        use crate::engine::pg_compat::materialization;
-        if k < self.len() && materialization::active() {
-            let raw_values = order.iter().enumerate().map(|(at, id)| {
-                self.columns
-                    .get(id)
-                    .and_then(|cells| cells.get(k))
-                    .or_else(|| fill.get(at))
-                    .unwrap_or(&Value::Null)
-            });
-            materialization::reserve_values(raw_values)?;
-            for id in order {
-                if let Some(vector) = self.vector_at(k, *id) {
-                    // Charge conservatively before rendering a typed vector.
-                    materialization::reserve(Self::vector_text_bytes(vector))?;
-                }
-            }
-        }
-        Ok(self.row(k, order, fill))
-    }
-
-    /// [`Self::row`] with `null` for a column this buffer does not hold.
-    pub(crate) fn row_or_null(&self, k: usize, order: &[u64]) -> Option<Vec<Value>> {
-        self.row(k, order, &[])
-    }
-
     /// [`Self::row`] for the **checkpoint encoder**: a typed cell stays
     /// `Value::Null` in the row and comes back as `(position, f32s)` beside
     /// it.
@@ -7609,6 +7811,7 @@ pub(crate) type TableRows = Vec<(usize, Vec<Value>)>;
 pub(crate) fn value_bytes(v: &Value) -> usize {
     match v {
         Value::Str(s) => s.len() + 24,
+        Value::Embedding { bytes, .. } => bytes.len() + 24,
         _ => 24,
     }
 }
@@ -9855,7 +10058,7 @@ fn float_value(value: &Value) -> Option<f64> {
         Value::Float(f) => Some(*f),
         Value::Int(i) => Some(*i as f64),
         Value::Str(text) => text.trim().parse().ok(),
-        Value::Bool(_) | Value::Null => None,
+        Value::Bool(_) | Value::Null | Value::Embedding { .. } => None,
     }
 }
 
@@ -10884,144 +11087,9 @@ pub(crate) fn decode_delimiter(v: &str) -> char {
     }
 }
 
-/// Shortest float rendering (`1.0` → `1`, `0.40` → `0.4`).
-/// C++ `std::format("{}", float)`: the shortest round-trip form, in scientific
-/// notation when the decimal exponent is below -4 or at least the digit count
-/// (`std::to_chars`'s general format). Rust's own `Display` never switches to an
-/// exponent, which made a small fvecs element read `0.000052582283` where the
-/// reference writes `5.2582283e-05`.
-pub(crate) fn fmt_f32_cpp(v: f32) -> String {
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
-    }
-    if !v.is_finite() {
-        return if v.is_nan() {
-            "nan"
-        } else if v > 0.0 {
-            "inf"
-        } else {
-            "-inf"
-        }
-        .to_string();
-    }
-    fmt_cpp_float(&shortest_sci_f32(v), v.is_sign_negative())
-}
-
-/// The same for a `double` cell or a half-precision element widened to `f64`.
-pub(crate) fn fmt_f64_cpp(v: f64) -> String {
-    if v == 0.0 {
-        return if v.is_sign_negative() { "-0" } else { "0" }.to_string();
-    }
-    if !v.is_finite() {
-        return if v.is_nan() {
-            "nan"
-        } else if v > 0.0 {
-            "inf"
-        } else {
-            "-inf"
-        }
-        .to_string();
-    }
-    fmt_cpp_float(&shortest_sci_f64(v), v.is_sign_negative())
-}
-
-/// Rewrites a shortest round-trip decimal (`0.47070312`, `5.2582283e-05`) as
-/// `d.ddde<exp>` so [`fmt_cpp_float`] can lay it out like `std::to_chars`.
-fn sci_from_decimal(text: &str) -> String {
-    let text = text.strip_prefix('-').unwrap_or(text);
-    let (mantissa, exponent) = match text.split_once(['e', 'E']) {
-        Some((m, e)) => (m, e.parse::<i32>().unwrap_or(0)),
-        None => (text, 0),
-    };
-    let (int_part, frac_part) = mantissa.split_once('.').unwrap_or((mantissa, ""));
-    let mut digits = String::with_capacity(int_part.len() + frac_part.len());
-    digits.push_str(int_part);
-    digits.push_str(frac_part);
-    let mut exponent = exponent + int_part.len() as i32 - 1;
-    let leading = digits.chars().take_while(|c| *c == '0').count();
-    if leading == digits.len() {
-        return "0e0".to_string();
-    }
-    digits.drain(..leading);
-    exponent -= leading as i32;
-    while digits.len() > 1 && digits.ends_with('0') {
-        digits.pop();
-    }
-    if digits.len() == 1 {
-        format!("{digits}e{exponent}")
-    } else {
-        format!("{}.{}e{}", &digits[..1], &digits[1..], exponent)
-    }
-}
-
-/// The shortest `f32` spelling as `d.ddde<exp>`.
-///
-/// Rust's own shortest form breaks a decimal tie upward (`0.470703125` →
-/// `0.47070313`); `std::to_chars` uses Ryu, which rounds half to even and
-/// writes `0.47070312`. The digits come from `ryu` so the two agree.
-fn shortest_sci_f32(v: f32) -> String {
-    let mut buffer = ryu::Buffer::new();
-    sci_from_decimal(buffer.format_finite(v))
-}
-
-/// The same for a `double` (and for halves widened to `f64`).
-fn shortest_sci_f64(v: f64) -> String {
-    let mut buffer = ryu::Buffer::new();
-    sci_from_decimal(buffer.format_finite(v))
-}
-
-/// Formats the shortest scientific spelling Rust produced (`1.5e-5`) the way
-/// `std::to_chars`'s general format does: fixed notation unless the exponent is
-/// below -4 or at least the number of significant digits.
-fn fmt_cpp_float(sci: &str, negative: bool) -> String {
-    let (mantissa, exponent) = sci.split_once('e').expect("exponent");
-    let exponent: i32 = exponent.parse().expect("exponent");
-    let digits: String = mantissa.chars().filter(char::is_ascii_digit).collect();
-    let count = digits.len() as i32;
-    let mut sci_out = String::new();
-    if negative {
-        sci_out.push('-');
-    }
-    sci_out.push_str(&digits[..1]);
-    if count > 1 {
-        sci_out.push('.');
-        sci_out.push_str(&digits[1..]);
-    }
-    sci_out.push('e');
-    sci_out.push(if exponent < 0 { '-' } else { '+' });
-    sci_out.push_str(&format!("{:02}", exponent.abs()));
-    if !(-4..16).contains(&exponent) {
-        return sci_out;
-    }
-    let mut out = String::new();
-    if negative {
-        out.push('-');
-    }
-    if exponent >= 0 {
-        let integer = (exponent + 1) as usize;
-        if digits.len() <= integer {
-            out.push_str(&digits);
-            for _ in digits.len()..integer {
-                out.push('0');
-            }
-        } else {
-            out.push_str(&digits[..integer]);
-            out.push('.');
-            out.push_str(&digits[integer..]);
-        }
-    } else {
-        out.push_str("0.");
-        for _ in 0..(-exponent - 1) as usize {
-            out.push('0');
-        }
-        out.push_str(&digits);
-    }
-    if out.len() <= sci_out.len() {
-        out
-    } else {
-        sci_out
-    }
-}
+/// Shared with `expression`'s lazy embedding rendering so the two crates cannot
+/// drift on C++-compatible float formatting.
+pub(crate) use common::{fmt_f32_cpp, fmt_f64_cpp};
 
 pub(crate) fn fmt_num(f: f64) -> String {
     if f.fract() == 0.0 && f.abs() < 1e15 {

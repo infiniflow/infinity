@@ -132,7 +132,7 @@ pub(crate) fn sort_key<'a>(
         ColumnData::Utf8 { text, valid } => Some(SortKey::Utf8 { text, valid }),
         // No type yet, so no key: the caller's row path decides (it will answer
         // "everything is NULL").
-        ColumnData::Empty { .. } => None,
+        ColumnData::Empty { .. } | ColumnData::Embedding { .. } => None,
     }
 }
 

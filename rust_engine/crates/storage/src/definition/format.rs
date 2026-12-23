@@ -1730,41 +1730,14 @@ pub fn read_embedding_element(bytes: &[u8], element_type: i32) -> Option<f64> {
         4 => f64::from(i32::from_le_bytes(bytes.try_into().ok()?)),
         5 => i64::from_le_bytes(bytes.try_into().ok()?) as f64,
         7 => f64::from_le_bytes(bytes.try_into().ok()?),
-        8 => f64::from(f16_bits_to_f32(u16::from_le_bytes(bytes.try_into().ok()?))),
-        9 => {
-            let hi = u16::from_le_bytes(bytes.try_into().ok()?) as u32;
-            f64::from(f32::from_bits(hi << 16))
-        }
+        8 => f64::from(::common::fp16::f16_bits_to_f32(u16::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
+        9 => f64::from(::common::fp16::bf16_bits_to_f32(u16::from_le_bytes(
+            bytes.try_into().ok()?,
+        ))),
         _ => f64::from(f32::from_le_bytes(bytes.try_into().ok()?)),
     })
-}
-
-fn f16_bits_to_f32(half: u16) -> f32 {
-    // Standard binary16 -> binary32 widening. Subnormals are renormalised by
-    // shifting the implicit one into bit 10, which lowers the target exponent
-    // by one per shift; treating them as `mant << 13` (the old form) left the
-    // value off by a factor of two.
-    let sign = u32::from(half & 0x8000) << 16;
-    let exp = u32::from((half >> 10) & 0x1f);
-    let mant = u32::from(half & 0x03ff);
-    let bits = if exp == 0 {
-        if mant == 0 {
-            sign
-        } else {
-            let mut e = 127 - 15 + 1;
-            let mut m = mant;
-            while m & 0x400 == 0 {
-                m <<= 1;
-                e -= 1;
-            }
-            sign | ((e as u32) << 23) | ((m & 0x3ff) << 13)
-        }
-    } else if exp == 0x1f {
-        sign | 0x7f80_0000 | (mant << 13)
-    } else {
-        sign | ((exp + 127 - 15) << 23) | (mant << 13)
-    };
-    f32::from_bits(bits)
 }
 
 /// Byte width of one embedding element (bit elements are handled by the caller,
@@ -2508,7 +2481,7 @@ mod tests {
 
     #[cfg(test)]
     mod f16_tests {
-        use super::f16_bits_to_f32;
+        use ::common::fp16::f16_bits_to_f32;
 
         /// Subnormals widen to the right value, and the ordinary cases still hold.
         ///

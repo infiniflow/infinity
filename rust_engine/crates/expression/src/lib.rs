@@ -17,6 +17,8 @@
 
 #![forbid(unsafe_code)]
 
+mod embedding;
+pub use embedding::embedding_element_text;
 pub mod fde;
 pub mod json;
 pub mod md5;
@@ -37,6 +39,14 @@ pub enum Value {
     Str(String),
     Bool(bool),
     Null,
+    /// A stored embedding cell kept as its raw typed bytes instead of rendered
+    /// decimal text. The wire/Thrift path packs these bytes straight like the
+    /// C++ `ColumnVector`; only display paths render it to text.
+    Embedding {
+        dimension: usize,
+        element_type: i32,
+        bytes: Vec<u8>,
+    },
 }
 
 impl Value {
@@ -63,6 +73,11 @@ impl Value {
             Value::Str(s) => s.clone(),
             Value::Bool(b) => b.to_string(),
             Value::Null => "null".to_string(),
+            Value::Embedding {
+                dimension,
+                element_type,
+                bytes,
+            } => embedding::render_embedding(*dimension, *element_type, bytes),
         }
     }
 
@@ -84,6 +99,16 @@ impl Value {
         }
     }
 
+    /// Text-facing view used by the string functions: a raw embedding renders
+    /// lazily to its old `[a,b,c]` form, while numbers/booleans stay `None`.
+    fn text_cow(&self) -> Option<std::borrow::Cow<'_, str>> {
+        match self {
+            Value::Str(s) => Some(std::borrow::Cow::Borrowed(s)),
+            Value::Embedding { .. } => Some(std::borrow::Cow::Owned(self.to_slt_string())),
+            _ => None,
+        }
+    }
+
     /// Total-ish comparison: numeric vs numeric, string vs string; else `None`.
     pub fn partial_cmp_value(&self, other: &Value) -> Option<Ordering> {
         match (self, other) {
@@ -96,6 +121,19 @@ impl Value {
                     // booleans compare against their textual form too
                     (Value::Bool(b), Value::Str(s2)) => Some(b.to_string().cmp(s2)),
                     (Value::Str(s2), Value::Bool(b)) => Some(s2.cmp(&b.to_string())),
+                    // Embeddings keep their old text-facing comparison
+                    // behaviour rather than becoming universally incomparable.
+                    (Value::Embedding { .. }, Value::Embedding { .. }) => {
+                        Some(self.to_slt_string().cmp(&other.to_slt_string()))
+                    }
+                    (Value::Embedding { .. }, Value::Str(b)) => Some(self.to_slt_string().cmp(b)),
+                    (Value::Str(a), Value::Embedding { .. }) => Some(a.cmp(&other.to_slt_string())),
+                    (Value::Embedding { .. }, Value::Bool(b)) => {
+                        Some(self.to_slt_string().cmp(&b.to_string()))
+                    }
+                    (Value::Bool(b), Value::Embedding { .. }) => {
+                        Some(b.to_string().cmp(&other.to_slt_string()))
+                    }
                     // implicit numeric coercion: number vs numeric string
                     (Value::Str(a), other2) => match (a.trim().parse::<f64>(), other2.as_f64()) {
                         (Ok(f), Some(g)) => f.partial_cmp(&g),
@@ -537,7 +575,7 @@ fn cast_value(v: &Value, ty: &str) -> Value {
                 .parse::<i64>()
                 .ok()
                 .or_else(|| leading_number(s).and_then(|p| p.parse::<i64>().ok())),
-            Value::Null => None,
+            Value::Null | Value::Embedding { .. } => None,
         }
     };
     // C++ casts a floating value to a 32/64-bit integer with `std::nearbyint`
@@ -558,7 +596,7 @@ fn cast_value(v: &Value, ty: &str) -> Value {
                 .parse::<f64>()
                 .ok()
                 .or_else(|| leading_number(s).and_then(|p| p.parse::<f64>().ok())),
-            Value::Null => None,
+            Value::Null | Value::Embedding { .. } => None,
         }
     };
     match ty {
@@ -1090,43 +1128,43 @@ fn eval_string_func(name: &str, args: &[Expr], row: &[Value]) -> Option<Value> {
     let a0 = || args.first().map(|e| e.eval(row)).unwrap_or(Value::Null);
     let a1 = || args.get(1).map(|e| e.eval(row)).unwrap_or(Value::Null);
     Some(match name {
-        "CHAR_POSITION" | "STRPOS" | "INSTR" => match (a0(), a1()) {
-            (Value::Str(hay), Value::Str(needle)) => match hay.find(&needle) {
+        "CHAR_POSITION" | "STRPOS" | "INSTR" => match (a0().text_cow(), a1().text_cow()) {
+            (Some(hay), Some(needle)) => match hay.find(needle.as_ref()) {
                 Some(i) => Value::Int(hay[..i].chars().count() as i64 + 1),
                 None => Value::Int(0),
             },
             _ => Value::Null,
         },
-        "UPPER" => match a0() {
-            Value::Str(s) => Value::Str(s.to_uppercase()),
-            _ => Value::Null,
+        "UPPER" => match a0().text_cow() {
+            Some(s) => Value::Str(s.to_uppercase()),
+            None => Value::Null,
         },
-        "LOWER" => match a0() {
-            Value::Str(s) => Value::Str(s.to_lowercase()),
-            _ => Value::Null,
+        "LOWER" => match a0().text_cow() {
+            Some(s) => Value::Str(s.to_lowercase()),
+            None => Value::Null,
         },
-        "LENGTH" | "CHAR_LENGTH" | "LEN" => match a0() {
-            Value::Str(s) => Value::Int(s.chars().count() as i64),
-            _ => Value::Null,
+        "LENGTH" | "CHAR_LENGTH" | "LEN" => match a0().text_cow() {
+            Some(s) => Value::Int(s.chars().count() as i64),
+            None => Value::Null,
         },
-        "REVERSE" => match a0() {
-            Value::Str(s) => Value::Str(s.chars().rev().collect()),
-            _ => Value::Null,
+        "REVERSE" => match a0().text_cow() {
+            Some(s) => Value::Str(s.chars().rev().collect()),
+            None => Value::Null,
         },
-        "TRIM" => match a0() {
-            Value::Str(s) => Value::Str(s.trim().to_string()),
-            _ => Value::Null,
+        "TRIM" => match a0().text_cow() {
+            Some(s) => Value::Str(s.trim().to_string()),
+            None => Value::Null,
         },
-        "LTRIM" => match a0() {
-            Value::Str(s) => Value::Str(s.trim_start().to_string()),
-            _ => Value::Null,
+        "LTRIM" => match a0().text_cow() {
+            Some(s) => Value::Str(s.trim_start().to_string()),
+            None => Value::Null,
         },
-        "RTRIM" => match a0() {
-            Value::Str(s) => Value::Str(s.trim_end().to_string()),
-            _ => Value::Null,
+        "RTRIM" => match a0().text_cow() {
+            Some(s) => Value::Str(s.trim_end().to_string()),
+            None => Value::Null,
         },
-        "SUBSTRING" | "SUBSTR" => match a0() {
-            Value::Str(s) => {
+        "SUBSTRING" | "SUBSTR" => match a0().text_cow() {
+            Some(s) => {
                 let chars: Vec<char> = s.chars().collect();
                 let start = match a1() {
                     Value::Int(i) if i >= 0 => i as usize,

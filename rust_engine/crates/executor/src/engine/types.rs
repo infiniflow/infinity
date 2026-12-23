@@ -217,28 +217,7 @@ pub(crate) fn f32_to_f16_bits(x: f32) -> u16 {
 ///
 /// Shared with the C++ block reader (`cpp_blocks`), which has to render a
 /// `FLOAT16` column the way the reference does.
-pub(crate) fn f16_bits_to_f32(h: u16) -> f32 {
-    let sign = ((h & 0x8000) as u32) << 16;
-    let exp = ((h >> 10) & 0x1f) as u32;
-    let mant = (h & 0x3ff) as u32;
-    if exp == 0 {
-        if mant == 0 {
-            return f32::from_bits(sign);
-        }
-        let mut e: i32 = -14;
-        let mut m = mant;
-        while m & 0x400 == 0 {
-            m <<= 1;
-            e -= 1;
-        }
-        m &= 0x3ff;
-        return f32::from_bits(sign | (((e + 127) as u32) << 23) | (m << 13));
-    }
-    if exp == 0x1f {
-        return f32::from_bits(sign | 0x7f80_0000 | (mant << 13));
-    }
-    f32::from_bits(sign | ((exp + 127 - 15) << 23) | (mant << 13))
-}
+pub(crate) use ::common::fp16::f16_bits_to_f32;
 
 /// Conversion of an `f32` to `bfloat16` by dropping the low 16 mantissa bits.
 /// The C++ `bfloat16_t` conversion used by the tensor scan truncates rather than

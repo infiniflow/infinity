@@ -140,14 +140,12 @@ impl BufferedVectorCell {
         match self {
             Self::Typed(vector) => Ok(Some(vector)),
             Self::Stored(Value::Null) => Ok(None),
-            Self::Stored(Value::Str(text)) if bit => Ok(Some(
-                crate::parse_bit_leaves(&text)
-                    .into_iter()
-                    .flatten()
-                    .map(|bit| bit as f32)
-                    .collect(),
-            )),
-            Self::Stored(Value::Str(text)) => Ok(Some(crate::parse_vec_f32(&text))),
+            Self::Stored(value @ Value::Embedding { .. }) => {
+                let _ = bit;
+                crate::blocks::embedding_value_f32(&value)
+                    .map(Some)
+                    .ok_or(())
+            }
             Self::Stored(_) => Err(()),
         }
     }
@@ -171,7 +169,18 @@ impl RowCells<'_> {
     fn cell_slot(&self, col: usize) -> Option<&[u8]> {
         match self {
             RowCells::Slots(slots) => slots.get(col).and_then(|s| s.as_deref()),
-            _ => None,
+            RowCells::Borrowed(values) => match values.get(col) {
+                Some(Value::Embedding { bytes, .. }) => Some(bytes.as_slice()),
+                _ => None,
+            },
+            RowCells::Owned(values) => match values.get(col) {
+                Some(Value::Embedding { bytes, .. }) => Some(bytes.as_slice()),
+                _ => None,
+            },
+            RowCells::BorrowedTyped { values, .. } => match values.get(col) {
+                Some(Value::Embedding { bytes, .. }) => Some(bytes.as_slice()),
+                _ => None,
+            },
         }
     }
 
@@ -2298,7 +2307,9 @@ impl Engine {
                     let Some(value) = row.get(*column) else {
                         continue;
                     };
-                    let vector = crate::engine::state::parse_vec_f32(&mirror_cell_text(value));
+                    let vector = embedding_value_f32(value).unwrap_or_else(|| {
+                        crate::engine::state::parse_vec_f32(&mirror_cell_text(value))
+                    });
                     if !vector.is_empty() && tail.insert(*seq as u64, &vector).is_ok() {
                         held += 1;
                     }
@@ -4317,13 +4328,12 @@ impl Engine {
                         // store). A `f32` narrowed by the decoder must not be
                         // re-widened into `EMBEDDING(DOUBLE, …)` or a
                         // `FLOAT16`/`BFLOAT16` variant.
-                        let columns: Vec<(u64, bool, bool, bool)> = frame_ids
+                        let columns: Vec<(u64, String, bool)> = frame_ids
                             .iter()
                             .enumerate()
                             .take(block.column_count())
                             .map(|(at_wal, id)| {
                                 let declared = declared_of(id);
-                                let is_json = crate::engine::types::is_json_type(declared.trim());
                                 let wal_float32 = matches!(
                                     wal_columns[at_wal].data_type.type_info,
                                     storage::wal::ddl_def::TypeInfo::Embedding {
@@ -4332,15 +4342,12 @@ impl Engine {
                                         ..
                                     }
                                 );
-                                (
-                                    *id,
-                                    crate::blocks::keeps_cell_text(&declared),
+                                let embedding_float32 =
                                     crate::blocks::value_shape::embedding_shape(&declared)
                                         .map(|(_, code)| code == 6)
                                         .unwrap_or(false)
-                                        && wal_float32,
-                                    is_json,
-                                )
+                                        && wal_float32;
+                                (*id, declared, embedding_float32)
                             })
                             .collect();
                         let mut row = 0usize;
@@ -4357,11 +4364,11 @@ impl Engine {
                                 }
                                 let mut placed: std::collections::BTreeMap<u64, Value> =
                                     Default::default();
-                                for (at, (id, keeps, float32, is_json)) in
+                                for (at, (id, declared, embedding_float32)) in
                                     columns.iter().enumerate()
                                 {
                                     let cell = block.get_value(at, at_row);
-                                    let embedding_fast = *float32
+                                    let embedding_fast = *embedding_float32
                                         && matches!(
                                             cell,
                                             Some(storage::data_block::BlockValue::Embedding(_))
@@ -4375,10 +4382,7 @@ impl Engine {
                                         }
                                         continue;
                                     }
-                                    placed.insert(
-                                        *id,
-                                        Self::replay_cell_value(cell, *keeps, *is_json),
-                                    );
+                                    placed.insert(*id, Self::replay_cell_value(cell, declared));
                                 }
                                 attributed.push((seq as usize, placed));
                             }
@@ -4509,12 +4513,10 @@ impl Engine {
                     }
                     let cell = block.get_value(col_index, row_index);
                     let declared_type = declared.get(col_index).map(String::as_str).unwrap_or("");
-                    let keeps = crate::blocks::keeps_cell_text(declared_type);
-                    let is_json = crate::engine::types::is_json_type(declared_type);
                     cells.push((
                         *row,
                         column_id,
-                        Self::replay_cell_value(cell, keeps, is_json),
+                        Self::replay_cell_value(cell, declared_type),
                     ));
                 }
             }
@@ -4537,15 +4539,47 @@ impl Engine {
     /// Every arm has to be **exactly** what the old render-to-text-and-split
     /// round trip produced: the buffer is what a query sees before the next
     /// checkpoint, and what the checkpoint encodes back into the block.
-    fn replay_cell_value(
-        value: Option<storage::data_block::BlockValue>,
-        keeps: bool,
-        is_json: bool,
-    ) -> Value {
+    fn replay_cell_value(value: Option<storage::data_block::BlockValue>, declared: &str) -> Value {
         use storage::data_block::BlockValue;
         let Some(value) = value else {
             return Value::Null;
         };
+        if let Some((dimension, element_type)) = embedding_shape(declared) {
+            let column_type = column_type_of(declared).unwrap_or(10);
+            let encode_text = |text: &str| match encode_value_with_shape(
+                declared,
+                Some((dimension, element_type)),
+                column_type,
+                text,
+            ) {
+                Ok(Some(bytes)) => Value::Embedding {
+                    dimension,
+                    element_type,
+                    bytes,
+                },
+                Ok(None) => Value::Null,
+                Err(_) => Value::Embedding {
+                    dimension,
+                    element_type,
+                    bytes: vec![
+                        0u8;
+                        storage::definition::format::embedding_size(element_type, dimension,)
+                    ],
+                },
+            };
+            return match &value {
+                BlockValue::Null => Value::Null,
+                BlockValue::Embedding(vector) => Value::Embedding {
+                    dimension,
+                    element_type,
+                    bytes: encode_embedding_f32(dimension, element_type, vector),
+                },
+                BlockValue::Str(text) => encode_text(text),
+                other => encode_text(&txn::cell_text(other)),
+            };
+        }
+        let keeps = keeps_cell_text(declared);
+        let is_json = crate::engine::types::is_json_type(declared);
         if is_json {
             return match value {
                 BlockValue::Null => Value::Null,
@@ -6306,13 +6340,64 @@ impl Engine {
                 // miss a patch that replaces non-null text with NULL).
                 if patched_cols.as_ref().is_some_and(|cols| cols[col]) {
                     if let Some(value) = patch.and_then(|p| p.get(seq as u64, column_id)) {
-                        if bounded {
-                            if let Value::Str(text) = value {
-                                let factor = if *column_type == 22 { 64 } else { 2 };
-                                materialization::reserve(text.len().saturating_mul(factor)).ok()?;
+                        let mut value = value.clone();
+                        if let Some((dim, elem)) = column.shape {
+                            match &value {
+                                Value::Null | Value::Embedding { .. } => {}
+                                other => {
+                                    let rendered;
+                                    let text = match other {
+                                        Value::Str(text) => text.as_str(),
+                                        _ => {
+                                            rendered = other.to_slt_string();
+                                            rendered.as_str()
+                                        }
+                                    };
+                                    match encode_value_with_shape(
+                                        &type_text[col],
+                                        Some((dim, elem)),
+                                        *column_type,
+                                        text,
+                                    ) {
+                                        Ok(Some(bytes)) => {
+                                            value = Value::Embedding {
+                                                dimension: dim,
+                                                element_type: elem,
+                                                bytes,
+                                            };
+                                        }
+                                        Ok(None) => value = Value::Null,
+                                        Err(_) => {
+                                            value = Value::Embedding {
+                                                dimension: dim,
+                                                element_type: elem,
+                                                bytes: vec![
+                                                    0u8;
+                                                    storage::definition::format::embedding_size(
+                                                        elem, dim,
+                                                    )
+                                                ],
+                                            };
+                                        }
+                                    }
+                                }
                             }
                         }
-                        cells.push(value.clone());
+                        if bounded {
+                            match &value {
+                                Value::Str(text) => {
+                                    let factor = if *column_type == 22 { 64 } else { 2 };
+                                    materialization::reserve(text.len().saturating_mul(factor))
+                                        .ok()?;
+                                }
+                                Value::Embedding { bytes, .. } => {
+                                    materialization::reserve(bytes.len().saturating_mul(64))
+                                        .ok()?;
+                                }
+                                _ => {}
+                            }
+                        }
+                        cells.push(value);
                         continue;
                     }
                 }
@@ -6341,6 +6426,22 @@ impl Engine {
                 let value =
                     if body_null.len() > row / 8 && body_null[row / 8] & (1 << (row % 8)) == 0 {
                         Value::Null
+                    } else if let Some((dim, elem)) = column.shape {
+                        // An embedding cell keeps its raw stored bytes all the
+                        // way to the Thrift writer, matching the C++ columnar
+                        // path. Rendering 1024 floats to decimal text here only
+                        // for the server to parse them back was the whole cost
+                        // of returning a vector column.
+                        let width = storage::definition::format::embedding_size(elem, dim);
+                        let at = row * width;
+                        match body_data.get(at..at + width) {
+                            Some(bytes) => Value::Embedding {
+                                dimension: dim,
+                                element_type: elem,
+                                bytes: bytes.to_vec(),
+                            },
+                            None => Value::Null,
+                        }
                     } else if column.kind == OutlineKind::None {
                         match column.layout {
                             ColumnLayout::CompactBit => {
@@ -6716,6 +6817,8 @@ impl Engine {
         let Some(&col_id) = order.get(idx) else {
             return Ok(Vec::new());
         };
+        let declared = self.column_types(table).unwrap_or_default();
+        let decl = declared.get(idx).map(String::as_str).unwrap_or("");
         let fill = self.fill_values(table, &order);
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
@@ -6737,7 +6840,9 @@ impl Engine {
                         .or_else(|| fill.get(idx).map(std::borrow::Cow::Borrowed))
                         .unwrap_or(std::borrow::Cow::Borrowed(&Value::Null));
                     materialization::reserve_values([value.as_ref()])?;
-                    BufferedVectorCell::Stored(value.into_owned())
+                    let value = Self::pending_embedding_value(decl, value.as_ref())
+                        .unwrap_or_else(|| value.into_owned());
+                    BufferedVectorCell::Stored(value)
                 }
             };
             cells.push((seq, value));
@@ -6766,26 +6871,103 @@ impl Engine {
         self.collect_pending_rows(table, materialization::active())
     }
 
+    /// Converts a buffered embedding cell to its raw typed bytes so a query
+    /// result never has to render it as text. `declared` comes from the live
+    /// schema, aligned with the row's column position.
+    fn pending_embedding_value(declared: &str, value: &Value) -> Option<Value> {
+        let (dimension, element_type) = embedding_shape(declared)?;
+        match value {
+            Value::Null | Value::Embedding { .. } => None,
+            other => {
+                let rendered;
+                let text = match other {
+                    Value::Str(text) => text.as_str(),
+                    _ => {
+                        rendered = other.to_slt_string();
+                        rendered.as_str()
+                    }
+                };
+                let column_type = column_type_of(declared).unwrap_or(10);
+                match encode_value_with_shape(
+                    declared,
+                    Some((dimension, element_type)),
+                    column_type,
+                    text,
+                ) {
+                    Ok(Some(bytes)) => Some(Value::Embedding {
+                        dimension,
+                        element_type,
+                        bytes,
+                    }),
+                    Ok(None) => Some(Value::Null),
+                    Err(_) => Some(Value::Embedding {
+                        dimension,
+                        element_type,
+                        bytes: vec![
+                            0u8;
+                            storage::definition::format::embedding_size(
+                                element_type,
+                                dimension,
+                            )
+                        ],
+                    }),
+                }
+            }
+        }
+    }
+
+    fn pending_typed_embedding(declared: &str, vector: &[f32]) -> Value {
+        let (dimension, element_type) = embedding_shape(declared).unwrap_or((vector.len(), 6));
+        Value::Embedding {
+            dimension,
+            element_type,
+            bytes: encode_embedding_f32(dimension, element_type, vector),
+        }
+    }
+
+    fn convert_pending_row_embeddings(
+        declared: &[String],
+        row: &mut [Value],
+        typed: &[(usize, Vec<f32>)],
+    ) {
+        for (at, vector) in typed {
+            let decl = declared.get(*at).map(String::as_str).unwrap_or("");
+            let value = Self::pending_typed_embedding(decl, vector);
+            if let Some(cell) = row.get_mut(*at) {
+                *cell = value;
+            }
+        }
+        for (at, cell) in row.iter_mut().enumerate() {
+            let Some(decl) = declared.get(at) else {
+                continue;
+            };
+            if let Some(value) = Self::pending_embedding_value(decl, cell) {
+                *cell = value;
+            }
+        }
+    }
+
     fn collect_pending_rows(&self, table: &str, bounded: bool) -> Result<DecodedRows> {
         let key = self.table_key(table);
         // A reader is positional against the table's **live** schema: that is
         // the `Vec<Value>` every caller of this method destructures by index.
         let order = self.table_schema_ids(table).unwrap_or_default();
         let fill = self.fill_values(table, &order);
+        let declared = self.column_types(table).unwrap_or_default();
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
             return Ok(Vec::new());
         };
         let mut rows = Vec::new();
         for k in 0..entry.pending_rows.len() {
-            let row = if bounded {
-                entry.pending_rows.read_row(k, &order, &fill)?
-            } else {
-                entry.pending_rows.row(k, &order, &fill)
+            let Some((mut row, typed)) = entry.pending_rows.row_typed(k, &order, &fill) else {
+                continue;
             };
-            if let Some(row) = row {
-                rows.push((entry.pending_rows.row_id(k), row));
+            Self::convert_pending_row_embeddings(&declared, &mut row, &typed);
+            if bounded {
+                materialization::reserve_values(row.iter())?;
             }
+            rows.push((entry.pending_rows.row_id(k), row));
         }
         Ok(rows)
     }
@@ -6821,6 +7003,11 @@ impl Engine {
         ids: &std::collections::HashSet<usize>,
     ) -> Result<std::collections::HashMap<usize, Vec<Value>>> {
         let key = self.table_key(table);
+        // The caller indexes the row by **position** against the live schema,
+        // so the cells are laid out in that order here - not the buffer's own.
+        let order = self.table_schema_ids(table).unwrap_or_default();
+        let fill = self.fill_values(table, &order);
+        let declared = self.column_types(table).unwrap_or_default();
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
             return Ok(Default::default());
@@ -6828,16 +7015,16 @@ impl Engine {
         if entry.pending_rows.is_empty() {
             return Ok(Default::default());
         }
-        // The caller indexes the row by **position** against the live schema,
-        // so the cells are laid out in that order here - not the buffer's own.
-        let order = self.table_schema_ids(table).unwrap_or_default();
-        let fill = self.fill_values(table, &order);
         let mut rows = std::collections::HashMap::new();
         for &seq in ids {
             let Some(k) = entry.pending_rows.index_of(seq) else {
                 continue;
             };
-            if let Some(values) = entry.pending_rows.read_row(k, &order, &fill)? {
+            if let Some((mut values, typed)) = entry.pending_rows.row_typed(k, &order, &fill) {
+                Self::convert_pending_row_embeddings(&declared, &mut values, &typed);
+                if materialization::active() {
+                    materialization::reserve_values(values.iter())?;
+                }
                 rows.insert(seq, values);
             }
         }
@@ -6941,6 +7128,7 @@ impl Engine {
         // live schema's column order.
         let order = self.table_schema_ids(&table).unwrap_or_default();
         let fill = self.fill_values(&table, &order);
+        let declared = self.column_types(&table).unwrap_or_default();
         let tables = self.tables.lock().unwrap();
         let Some(entry) = tables.get(&key) else {
             return Ok(None);
@@ -6962,9 +7150,13 @@ impl Engine {
                     continue;
                 }
             }
-            let Some(mut values) = entry.pending_rows.read_row(k, &order, &fill)? else {
+            let Some((mut values, typed)) = entry.pending_rows.row_typed(k, &order, &fill) else {
                 continue;
             };
+            Self::convert_pending_row_embeddings(&declared, &mut values, &typed);
+            if materialization::active() {
+                materialization::reserve_values(values.iter())?;
+            }
             if let Some(wanted) = wanted {
                 for (index, value) in values.iter_mut().enumerate() {
                     if !wanted.contains(&index) {
@@ -7279,6 +7471,7 @@ impl Engine {
         let view = self.append_view(&table, read_ts);
         let order = self.table_schema_ids(&table).unwrap_or_default();
         let fill = self.fill_values(&table, &order);
+        let declared = self.column_types(&table).unwrap_or_default();
         let buffered_empty = {
             let tables = self.tables.lock().unwrap();
             tables
@@ -7318,11 +7511,25 @@ impl Engine {
                             ))?;
                         }
                     }
-                    Some(
-                        col_id
-                            .and_then(|id| pending.cell(index, id))
-                            .or_else(|| fill.get(pos).map(std::borrow::Cow::Borrowed)),
-                    )
+                    let value = col_id
+                        .and_then(|id| {
+                            if let Some(vector) = pending.vector_at(index, id) {
+                                let decl = declared.get(pos).map(String::as_str).unwrap_or("");
+                                return Some(std::borrow::Cow::Owned(
+                                    Self::pending_typed_embedding(decl, vector),
+                                ));
+                            }
+                            let raw = pending.cell(index, id)?;
+                            let converted = declared
+                                .get(pos)
+                                .and_then(|d| Self::pending_embedding_value(d, raw.as_ref()));
+                            Some(match converted {
+                                Some(value) => std::borrow::Cow::Owned(value),
+                                None => raw,
+                            })
+                        })
+                        .or_else(|| fill.get(pos).map(std::borrow::Cow::Borrowed));
+                    Some(value)
                 };
                 if let Some((predicate, positions)) = predicate {
                     for &pos in positions {
@@ -7330,6 +7537,9 @@ impl Engine {
                         if let Some(limit) = limit.as_deref_mut() {
                             let bytes = match value.as_deref() {
                                 Some(Value::Str(value)) => value.len().saturating_mul(2),
+                                Some(Value::Embedding { bytes, .. }) => {
+                                    bytes.len().saturating_mul(2)
+                                }
                                 _ => 0,
                             };
                             limit.charge(32usize.saturating_add(bytes))?;
@@ -7355,6 +7565,7 @@ impl Engine {
                     if let Some(limit) = limit.as_deref_mut() {
                         let bytes = match value.as_deref() {
                             Some(Value::Str(value)) => value.len().saturating_mul(2),
+                            Some(Value::Embedding { bytes, .. }) => bytes.len().saturating_mul(2),
                             _ => 0,
                         };
                         limit.charge(32usize.saturating_add(bytes))?;
@@ -7430,15 +7641,13 @@ impl Engine {
                     (0..entry.pending_rows.len())
                         .filter_map(|k| {
                             let seq = entry.pending_rows.row_id(k);
-                            requested.contains(&seq).then(|| {
-                                (
-                                    seq,
-                                    entry
-                                        .pending_rows
-                                        .row_or_null(k, &meta.ids)
-                                        .unwrap_or_default(),
-                                )
-                            })
+                            if !requested.contains(&seq) {
+                                return None;
+                            }
+                            let (mut values, typed) =
+                                entry.pending_rows.row_typed(k, &meta.ids, &[])?;
+                            Self::convert_pending_row_embeddings(&meta.types, &mut values, &typed);
+                            Some((seq, values))
                         })
                         .collect()
                 }
@@ -7649,10 +7858,62 @@ impl Engine {
             // charges its payload exactly as a stored VARCHAR/JSON cell does.
             if let Some(p) = patch {
                 if let Some(value) = p.get(seq_base + row as u64, column_id) {
+                    let owned;
+                    let value = if let Some((dim, elem)) = shape {
+                        match value {
+                            Value::Null | Value::Embedding { .. } => value,
+                            other => {
+                                let rendered;
+                                let text = match other {
+                                    Value::Str(text) => text.as_str(),
+                                    _ => {
+                                        rendered = other.to_slt_string();
+                                        rendered.as_str()
+                                    }
+                                };
+                                match encode_value_with_shape(
+                                    &type_text[pos],
+                                    Some((dim, elem)),
+                                    *column_type,
+                                    text,
+                                ) {
+                                    Ok(Some(bytes)) => {
+                                        owned = Value::Embedding {
+                                            dimension: dim,
+                                            element_type: elem,
+                                            bytes,
+                                        };
+                                    }
+                                    Ok(None) => owned = Value::Null,
+                                    Err(_) => {
+                                        owned = Value::Embedding {
+                                            dimension: dim,
+                                            element_type: elem,
+                                            bytes: vec![
+                                                0u8;
+                                                storage::definition::format::embedding_size(
+                                                    elem, dim,
+                                                )
+                                            ],
+                                        };
+                                    }
+                                }
+                                &owned
+                            }
+                        }
+                    } else {
+                        value
+                    };
                     if let Some(limit) = limit.as_deref_mut() {
-                        if let Value::Str(text) = value {
-                            let factor = if *column_type == 22 { 64 } else { 2 };
-                            limit.charge(text.len().saturating_mul(factor))?;
+                        match value {
+                            Value::Str(text) => {
+                                let factor = if *column_type == 22 { 64 } else { 2 };
+                                limit.charge(text.len().saturating_mul(factor))?;
+                            }
+                            Value::Embedding { bytes, .. } => {
+                                limit.charge(bytes.len().saturating_mul(64))?;
+                            }
+                            _ => {}
                         }
                     }
                     out.push_value(value);
@@ -7684,6 +7945,15 @@ impl Engine {
                         limit.charge(width.saturating_mul(64))?;
                     }
                 }
+            }
+            if let Some((dim, elem)) = shape {
+                let width = storage::definition::format::embedding_size(elem, dim);
+                let at = row * width;
+                match data.get(at..at + width) {
+                    Some(bytes) => out.push_embedding(dim, elem, bytes),
+                    None => out.push_null(),
+                }
+                continue;
             }
             // A tensor / multivector / sparse / array cell is a slot into the
             // column's outline: the value exists only as text, and `Utf8` is the
@@ -8156,11 +8426,10 @@ impl Engine {
                     continue;
                 }
             }
-            if let Some(Value::Str(s)) = row.get(col_idx) {
-                out.push((
-                    seq as u32,
-                    crate::parse_vec_str(s).iter().map(|x| *x as f32).collect(),
-                ));
+            if let Some(cell) = row.get(col_idx) {
+                if let Some(vector) = embedding_value_f32(cell) {
+                    out.push((seq as u32, vector));
+                }
             }
         }
         Ok(out)
@@ -12867,28 +13136,12 @@ fn round_half_elements(text: &str, bf16: bool) -> String {
             let r = if bf16 {
                 f32::from_bits((v.to_bits() >> 16) << 16)
             } else {
-                f16_bits_to_f32(::common::fp16::f32_to_f16_bits(v))
+                ::common::fp16::f16_bits_to_f32(::common::fp16::f32_to_f16_bits(v))
             };
             format!("{r}")
         })
         .collect();
     format!("[{}]", parts.join(","))
-}
-
-/// IEEE half -> f32 (the inverse of `common::fp16::f32_to_f16_bits`).
-fn f16_bits_to_f32(bits: u16) -> f32 {
-    let sign = u32::from(bits >> 15) << 31;
-    let exp = u32::from((bits >> 10) & 0x1f);
-    let frac = u32::from(bits & 0x3ff);
-    if exp == 0 {
-        // Subnormal (or zero): value = frac * 2^-24
-        let v = frac as f32 * (2f32.powi(-24));
-        return if sign != 0 { -v } else { v };
-    }
-    if exp == 31 {
-        return f32::from_bits(sign | 0x7f80_0000 | (frac << 13));
-    }
-    f32::from_bits(sign | ((exp + 112) << 23) | (frac << 13))
 }
 
 /// What `coerce_row` does to one column, decided once per column.

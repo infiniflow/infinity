@@ -26,6 +26,7 @@ pub mod bitmask;
 pub mod cast;
 pub mod datetime;
 pub mod error;
+pub mod float_fmt;
 pub mod fp16;
 pub mod json;
 pub mod log;
@@ -41,6 +42,7 @@ pub use cast::{
     bind_integer_cast, integer_try_cast_to_fixlen, integer_try_cast_to_varlen, CastError,
 };
 pub use error::{Error, Result};
+pub use float_fmt::{fmt_f32_cpp, fmt_f64_cpp};
 pub use types::{
     DataType, DateT, DateTOld, DateTimeT, DecimalInfo, DecimalT, EmbeddingDataType, EmbeddingInfo,
     HugeIntT, IntervalT, LogicalType, MixedT, NullValue, RowID, TimeT, TimeUnit, TimestampT,

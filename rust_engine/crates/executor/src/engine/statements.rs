@@ -5211,11 +5211,32 @@ impl Engine {
         col: usize,
         cell: &str,
     ) -> Result<Value> {
-        if types
-            .get(col)
-            .map(|t| crate::blocks::keeps_cell_text(t))
-            .unwrap_or(false)
-        {
+        let declared = types.get(col).map(String::as_str).unwrap_or("");
+        if let Some((dimension, element_type)) = crate::blocks::embedding_shape(declared) {
+            if cell.eq_ignore_ascii_case("null") {
+                return Ok(Value::Null);
+            }
+            let column_type = crate::blocks::column_type_of(declared).unwrap_or(10);
+            return match crate::blocks::encode_value_with_shape(
+                declared,
+                Some((dimension, element_type)),
+                column_type,
+                cell,
+            ) {
+                Ok(Some(bytes)) => Ok(Value::Embedding {
+                    dimension,
+                    element_type,
+                    bytes,
+                }),
+                Ok(None) => Ok(Value::Null),
+                Err(_) => Ok(Value::Embedding {
+                    dimension,
+                    element_type,
+                    bytes: vec![0u8; crate::columnar::embedding_row_width(dimension, element_type)],
+                }),
+            };
+        }
+        if crate::blocks::keeps_cell_text(declared) {
             return Ok(decode_owned_cell(true, cell.to_string()));
         }
         Ok(parse_value(cell))

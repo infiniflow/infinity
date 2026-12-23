@@ -1989,11 +1989,10 @@ async fn dispatch_query(
                                 &qualify(&req.db_name, &req.table_name),
                                 &columns,
                             );
-                            // Scalar and text columns are packed from their own
-                            // buffers; an embedding / tensor / sparse column has
-                            // its own wire encoding, so that block takes the
-                            // `Value` writer.
-                            let mut resp = if batch_is_scalar(&columns, &types, &block) {
+                            // Scalar, text and embedding columns are packed
+                            // straight from their own column buffers; tensor /
+                            // sparse columns still take the `Value` writer.
+                            let mut resp = if batch_is_directly_packable(&columns, &types, &block) {
                                 select_response_from_batch(&columns, &types, &block)
                             } else {
                                 select_response_from_typed(&columns, &types, &block.rows())
@@ -3554,7 +3553,7 @@ fn cell_int(value: Option<&Value>) -> Option<i64> {
         Value::Float(f) => Some(*f as i64),
         Value::Bool(b) => Some(*b as i64),
         Value::Str(s) => s.trim().parse().ok(),
-        Value::Null => None,
+        Value::Embedding { .. } | Value::Null => None,
     }
 }
 
@@ -3564,7 +3563,7 @@ fn cell_float(value: Option<&Value>) -> Option<f64> {
         Value::Float(f) => Some(*f),
         Value::Bool(b) => Some(*b as i64 as f64),
         Value::Str(s) => s.trim().parse().ok(),
-        Value::Null => None,
+        Value::Embedding { .. } | Value::Null => None,
     }
 }
 
@@ -3594,6 +3593,11 @@ fn infer_column_type(rows: &[Vec<Value>], ci: usize) -> i32 {
         };
         any = true;
         match v {
+            Value::Embedding { .. } => {
+                int = false;
+                flt = false;
+                boolean = false;
+            }
             Value::Int(i) => {
                 boolean = false;
                 if i32::try_from(*i).is_err() {
@@ -3809,45 +3813,31 @@ pub fn rows_to_column_fields_typed(
         if let ColKind::Embedding(dim, elem) = kind {
             let mut chunk: Vec<u8> = Vec::new();
             let mut masks = Vec::with_capacity(rows.len());
+            let row_bytes = match elem {
+                0 => (dim as usize).div_ceil(8),
+                1 | 2 => dim as usize,
+                3 | 8 | 9 => dim as usize * 2,
+                4 | 6 => dim as usize * 4,
+                5 | 7 => dim as usize * 8,
+                _ => dim as usize * 4,
+            };
             for r in rows {
                 let value = r.get(ci).filter(|v| !matches!(v, Value::Null));
-                let text = value.map(cell_text);
-                let cell = text.as_deref();
-                masks.push(cell.is_some());
-                // A bit vector is packed `dim` bits into `ceil(dim/8)` bytes
-                // (LSB first), which is what the SDK unpacks.
-                if elem == 0 {
-                    let bits: Vec<u8> = cell
-                        .unwrap_or("")
-                        .chars()
-                        .filter(|c| *c == '0' || *c == '1')
-                        .map(|c| u8::from(c == '1'))
-                        .collect();
-                    let nbytes = (dim as usize).div_ceil(8);
-                    for b in 0..nbytes {
-                        let mut byte = 0u8;
-                        for k in 0..8 {
-                            let i = b * 8 + k;
-                            if i < bits.len() && bits[i] == 1 {
-                                byte |= 1 << k;
-                            }
-                        }
-                        chunk.push(byte);
+                match value {
+                    Some(Value::Embedding {
+                        element_type,
+                        bytes,
+                        ..
+                    }) if *element_type == elem => {
+                        masks.push(true);
+                        let copy = bytes.len().min(row_bytes);
+                        chunk.extend_from_slice(&bytes[..copy]);
+                        chunk.resize(chunk.len() + row_bytes - copy, 0);
                     }
-                    continue;
-                }
-                let vals: Vec<f64> = cell
-                    .map(|v| {
-                        v.trim()
-                            .trim_start_matches('[')
-                            .trim_end_matches(']')
-                            .split(',')
-                            .filter_map(|x| x.trim().parse::<f64>().ok())
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                for k in 0..dim as usize {
-                    push_element(&mut chunk, elem, vals.get(k).copied().unwrap_or(0.0));
+                    _ => {
+                        masks.push(false);
+                        chunk.resize(chunk.len() + row_bytes, 0);
+                    }
                 }
             }
             out.push(ColumnField {
@@ -6977,6 +6967,14 @@ fn column_def_of(columns: &[String], types: &[String], i: usize, kind: ColKind) 
 fn classify_batch_column(declared: &str, batch: &Batch, i: usize) -> ColKind {
     let kind = classify_column(declared, &[], i);
     if declared.trim().is_empty() {
+        if let Some(ColumnData::Embedding {
+            dimension,
+            element_type,
+            ..
+        }) = batch.data.get(i)
+        {
+            return ColKind::Embedding(*dimension as i32, *element_type);
+        }
         if let ColKind::Scalar(_) = kind {
             // An untyped column is announced the way `infer_column_type` does
             // on the rows: the narrowest width that holds its values. The
@@ -7000,7 +6998,10 @@ fn classify_batch_column(declared: &str, batch: &Batch, i: usize) -> ColKind {
                 }
                 Some(ColumnData::Float64 { .. }) => 6,
                 Some(ColumnData::Bool { .. }) => 0,
-                Some(ColumnData::Utf8 { .. }) | Some(ColumnData::Empty { .. }) | None => 9,
+                Some(ColumnData::Utf8 { .. })
+                | Some(ColumnData::Empty { .. })
+                | Some(ColumnData::Embedding { .. })
+                | None => 9,
             });
         }
     }
@@ -7017,6 +7018,26 @@ pub fn batch_is_scalar(columns: &[String], types: &[String], batch: &Batch) -> b
             classify_batch_column(types.get(i).map(String::as_str).unwrap_or(""), batch, i),
             ColKind::Scalar(_)
         )
+    })
+}
+
+/// Whether every column has a direct columnar wire packer: scalars/text plus
+/// the raw embedding buffer. Sparse/tensor columns still go through the
+/// `Value` encoder.
+pub fn batch_is_directly_packable(columns: &[String], types: &[String], batch: &Batch) -> bool {
+    columns.iter().enumerate().all(|(i, _)| {
+        match classify_batch_column(types.get(i).map(String::as_str).unwrap_or(""), batch, i) {
+            ColKind::Scalar(_) => true,
+            ColKind::Embedding(dim, elem) => matches!(
+                batch.data.get(i),
+                Some(ColumnData::Embedding {
+                    dimension,
+                    element_type,
+                    ..
+                }) if *dimension == dim as usize && *element_type == elem
+            ),
+            _ => false,
+        }
     })
 }
 
@@ -7053,6 +7074,7 @@ fn normalize_for_code(code: i32, column: &ColumnData) -> Option<ColumnData> {
                     Value::Int(i) => Value::Bool(i != 0),
                     Value::Float(f) => Value::Bool(f != 0.0),
                     Value::Str(s) => Value::Bool(matches!(s.trim(), "true" | "TRUE" | "1")),
+                    Value::Embedding { .. } => Value::Null,
                 };
                 column.push_value(&cell);
             }
@@ -7072,7 +7094,7 @@ fn normalize_for_code(code: i32, column: &ColumnData) -> Option<ColumnData> {
                     Value::Bool(b) => Value::Int(i64::from(b)),
                     Value::Float(f) => Value::Int(f as i64),
                     Value::Int(n) => Value::Int(n),
-                    Value::Str(_) => Value::Null,
+                    Value::Str(_) | Value::Embedding { .. } => Value::Null,
                 };
                 column.push_value(&cell);
             }
@@ -7093,7 +7115,7 @@ fn normalize_for_code(code: i32, column: &ColumnData) -> Option<ColumnData> {
                     Value::Bool(b) => Value::Float(if b { 1.0 } else { 0.0 }),
                     Value::Int(n) => Value::Float(n as f64),
                     Value::Float(f) => Value::Float(f),
-                    Value::Str(_) => Value::Null,
+                    Value::Str(_) | Value::Embedding { .. } => Value::Null,
                 };
                 column.push_value(&cell);
             }
@@ -7143,6 +7165,7 @@ pub fn column_fields_from_batch(
         let declared = types.get(i).map(String::as_str).unwrap_or("");
         let code = match classify_batch_column(declared, batch, i) {
             ColKind::Scalar(code) => code,
+            ColKind::Embedding(..) => 10,
             // The batch path only ever holds scalars and text.
             _ => 9,
         };
@@ -7218,6 +7241,9 @@ pub fn column_fields_from_batch(
                         }
                     }
                 }
+            }
+            Some(ColumnData::Embedding { data, .. }) => {
+                chunk.extend_from_slice(data);
             }
             Some(ColumnData::Empty { .. }) | None => {}
         }
@@ -9836,6 +9862,92 @@ mod tests {
             let (sid, strs) = read_string_request(ip).unwrap();
             assert_eq!((sid, strs.get(&1).map(String::as_str)), (13, Some("d")));
         });
+    }
+
+    #[test]
+    fn embedding_value_packs_raw_bytes_without_text() {
+        let cols = vec!["e".to_string()];
+        let types = vec!["EMBEDDING(FLOAT,3)".to_string()];
+        let row_bytes: Vec<u8> = [1.0f32, 2.0, 3.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let mut expected = row_bytes.clone();
+        expected.resize(row_bytes.len() * 2, 0);
+        let rows = vec![
+            vec![Value::Embedding {
+                dimension: 3,
+                element_type: 6,
+                bytes: row_bytes,
+            }],
+            vec![Value::Null],
+        ];
+
+        let fields = rows_to_column_fields_typed(&cols, &types, &rows);
+        assert_eq!(fields[0].column_type, 10);
+        assert_eq!(fields[0].column_vectors[0], expected);
+        assert_eq!(fields[0].bitmasks, vec![true, false]);
+
+        // The columnar writer packs the same bytes straight from the buffer.
+        let batch = Batch::from_rows(rows);
+        assert!(matches!(batch.data[0], ColumnData::Embedding { .. }));
+        assert!(batch_is_directly_packable(&cols, &types, &batch));
+        let resp = select_response_from_batch(&cols, &types, &batch);
+        assert_eq!(resp.column_fields[0].column_type, 10);
+        assert_eq!(resp.column_fields[0].column_vectors[0], expected);
+        assert_eq!(resp.column_fields[0].bitmasks, vec![true, false]);
+    }
+
+    #[test]
+    fn unsupported_embedding_values_are_marked_null() {
+        let cols = vec!["e".to_string()];
+        let types = vec!["EMBEDDING(FLOAT,3)".to_string()];
+        let expected: Vec<u8> = [1.0f32, 2.0, 3.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let rows = vec![
+            vec![Value::Str("[1,2,3]".into())],
+            vec![Value::Int(7)],
+            vec![Value::Embedding {
+                dimension: 3,
+                element_type: 4,
+                bytes: vec![9u8; 12],
+            }],
+            vec![Value::Embedding {
+                dimension: 3,
+                element_type: 6,
+                bytes: expected.clone(),
+            }],
+            vec![Value::Null],
+        ];
+        let fields = rows_to_column_fields_typed(&cols, &types, &rows);
+        assert_eq!(fields[0].column_type, 10);
+        assert_eq!(fields[0].bitmasks, vec![false, false, false, true, false]);
+        let mut want = vec![0u8; 36];
+        want.extend_from_slice(&expected);
+        want.extend_from_slice(&[0u8; 12]);
+        assert_eq!(fields[0].column_vectors[0], want);
+    }
+
+    #[test]
+    fn mismatched_embedding_batch_uses_the_value_fallback() {
+        let cols = vec!["e".to_string()];
+        let types = vec!["EMBEDDING(FLOAT,3)".to_string()];
+        let batch = Batch::from_rows(vec![vec![Value::Embedding {
+            dimension: 2,
+            element_type: 6,
+            bytes: [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        }]]);
+        assert!(!batch_is_directly_packable(&cols, &types, &batch));
+        let rows = batch.rows();
+        let fields = rows_to_column_fields_typed(&cols, &types, &rows);
+        assert_eq!(fields[0].column_type, 10);
+        let expected: Vec<u8> = [1.0f32, 2.0, 0.0]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        assert_eq!(fields[0].column_vectors[0], expected);
     }
 
     /// Date/Time/Datetime/Json columns are packed the way the SDK's

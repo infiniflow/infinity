@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 thiserror.workspace = true
+ryu = "1.0"
 # The allocator used to live here, because `#[global_allocator]` may be declared
 # once per program and `common` is the one crate everything depends on. It moved
 # to `alloc-mimalloc` / `alloc-jemalloc`: a cargo feature cannot be turned off by
