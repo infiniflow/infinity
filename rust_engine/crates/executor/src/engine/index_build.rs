@@ -995,8 +995,7 @@ impl Engine {
                     // never hold.
                     continue;
                 }
-                self.multivector_index_by_id(&table, &meta.column, meta.id, dims)
-                    .await?;
+                Box::pin(self.multivector_index_by_id(&table, &meta.column, meta.id, dims)).await?;
                 mounted += 1;
                 walked.entry(table.clone()).or_default().1 += 1;
                 let elapsed = index_started.elapsed().as_millis();
@@ -2991,7 +2990,7 @@ impl Engine {
             // one would only put the file writes behind a second thread.
             crate::engine::with_chunk_ts(
                 ts,
-                self.seal_index_tail(&seal_table, &seal_index, None, None),
+                self.seal_index_tail(&seal_table, &seal_index, None, None, true),
             )
             .await?;
             if let Some(meta) = self.storage.catalog.get_table_by_name(&table)? {
@@ -3193,7 +3192,7 @@ impl Engine {
             // transaction already holds it, and `seal_secondary_index` (the
             // locking form) would self-deadlock from here.
             return self
-                .seal_index_tail(table, &version.index, None, None)
+                .seal_index_tail(table, &version.index, None, None, false)
                 .await;
         }
         Err(Error::Invalid(format!(
@@ -3308,7 +3307,7 @@ impl Engine {
         segments: &[u32],
         ts: u64,
     ) -> Result<()> {
-        self.seal_index_tail(table, im, Some(segments), Some(ts))
+        self.seal_index_tail(table, im, Some(segments), Some(ts), false)
             .await
     }
 
@@ -3330,6 +3329,7 @@ impl Engine {
         meta: &IndexMeta,
         import_segments: Option<&[u32]>,
         chunk_ts: Option<u64>,
+        refresh_multivector_cache: bool,
     ) -> Result<()> {
         let table = self.qualified_table(table);
         if is_secondary_kind(&meta.index_type) {
@@ -3403,11 +3403,30 @@ impl Engine {
             // No raw-token file beside it, and none for any other multi-vector
             // kind either: the chunk *is* the index, and an uncoded column is
             // scored from its blocks.
+            let chunks_before = self.catalog_index_files(&table, meta.id).len();
             if let Some(ts) = chunk_ts {
                 crate::engine::with_chunk_ts(ts, self.write_plaid_index(&table, &meta.name))
                     .await?;
             } else {
                 self.write_plaid_index(&table, &meta.name).await?;
+            }
+            if refresh_multivector_cache
+                && self.catalog_index_files(&table, meta.id).len() != chunks_before
+            {
+                self.invalidate_multivector_index(&table, meta.id);
+                let Some(dims) = self
+                    .table_schema(&table)
+                    .ok()
+                    .and_then(|schema| schema.iter().position(|c| c == &meta.column))
+                    .and_then(|i| self.column_types(&table).ok()?.get(i).cloned())
+                    .and_then(|ty| crate::type_dim(&ty))
+                else {
+                    return Err(Error::Invalid(format!(
+                        "PLAID index '{}' has an undecodable column",
+                        meta.name
+                    )));
+                };
+                Box::pin(self.multivector_index_by_id(&table, &meta.column, meta.id, dims)).await?;
             }
         } else if meta.index_type.eq_ignore_ascii_case("SMVE")
             || meta.index_type.eq_ignore_ascii_case("EMVB")
@@ -3420,7 +3439,7 @@ impl Engine {
         // the periodic trigger only fires every checkpoint interval, so without
         // this the peak of a dump stays resident until then (and on macOS,
         // forever).
-        crate::engine::reclaim::trim_allocator_async().await;
+        storage::trim_allocator();
         // Re-derive the index's unsealed mark from the index itself rather than
         // tracking which arm released what: this is the one place every dump
         // passes through, and it already holds the locks the probe needs. A mark
@@ -3497,7 +3516,6 @@ impl Engine {
         }
     }
 
-    #[cfg(debug_assertions)]
     fn invalidate_multivector_index(&self, table: &str, index_id: u64) {
         let key = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();

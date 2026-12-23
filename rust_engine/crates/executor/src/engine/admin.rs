@@ -528,7 +528,7 @@ impl Engine {
                         let _ = self.sparse_index_by_id(table, &im.column, im.id, width);
                     }
                     let _ = self
-                        .seal_index_tail(table, im, None, Some(compact_ts))
+                        .seal_index_tail(table, im, None, Some(compact_ts), false)
                         .await;
                 } else if im.index_type.eq_ignore_ascii_case("HNSW") {
                     // `PopulateIndex(…, kCompact)` rebuilds the merged segment
@@ -555,7 +555,7 @@ impl Engine {
                     || im.index_type.eq_ignore_ascii_case("MULTIVECTOR")
                 {
                     let _ = self
-                        .seal_index_tail(table, im, None, Some(compact_ts))
+                        .seal_index_tail(table, im, None, Some(compact_ts), false)
                         .await;
                 }
             }
@@ -1311,7 +1311,10 @@ impl Engine {
                 // `write_plaid_index` from the rows below.
                 index.build_plaid();
             }
-            if let Err(e) = self.seal_index_tail(&im.table, &im, None, None).await {
+            if let Err(e) = self
+                .seal_index_tail(&im.table, &im, None, None, false)
+                .await
+            {
                 common::log_warn!("plaid publish {}: {e}", im.name);
             }
         }

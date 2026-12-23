@@ -7528,7 +7528,9 @@ impl Engine {
         // the fast path compares the chunk's document count with the rows it can
         // read and falls back to a rebuild when they disagree.
         if let Ok(Some(index_meta)) = self.storage.catalog.index_by_name(table, &index_name) {
-            let _ = self.seal_index_tail(table, &index_meta, None, None).await;
+            let _ = self
+                .seal_index_tail(table, &index_meta, None, None, false)
+                .await;
         }
         Ok(shared)
     }
