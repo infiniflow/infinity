@@ -1605,7 +1605,7 @@ impl Engine {
     ) -> Result<()> {
         let (build_epoch, build_read_ts, pending_at_build) =
             self.patch_build_snapshot_with_read_ts(table, read_ts_override);
-        let (mut build, spans) =
+        let (mut build, spans, readers_were_incomplete) =
             self.start_secondary_build(table, column, index_id, build_read_ts, only_segment)?;
         let mut built_target_range: Option<(u32, u64)> = None;
         for (segment, slots) in spans {
@@ -1666,16 +1666,19 @@ impl Engine {
                 index_id,
                 secondary_key_kind(&build.declared),
             );
-        } else {
-            // A restricted low-card build must re-open every catalog-listed
-            // chunk before clearing `incomplete`: an earlier failure in another
-            // segment is not repaired by installing only this segment's reader.
+        } else if readers_were_incomplete {
+            // A previous reload failed or coverage was unproven: re-open every
+            // catalog-listed chunk before clearing `incomplete`. A normal COPY
+            // whose existing readers were complete only installs this segment's
+            // reader, keeping the per-segment cost linear.
             self.reload_secondary_chunks(
                 table,
                 index_id,
                 secondary_key_kind(&build.declared),
                 true,
             );
+        } else {
+            self.install_secondary_build(build, only_segment);
         }
         // A build over every segment replaces the index from the rows (which
         // already carry the patched values), so its postings are exact again
@@ -1724,7 +1727,7 @@ impl Engine {
         let engine = self.clone_owned();
         let clear_table = table.clone();
         let (build_epoch, build_read_ts, pending_at_build) = self.patch_build_snapshot(&table);
-        let (mut build, spans) = scheduler
+        let (mut build, spans, _) = scheduler
             .spawn_blocking(move || {
                 engine.start_secondary_build(&table, &column, index_id, build_read_ts, None)
             })
@@ -1794,7 +1797,7 @@ impl Engine {
         index_id: u64,
         read_ts: u64,
         only_segment: Option<u32>,
-    ) -> Result<(SecondaryBuild, std::collections::BTreeMap<u32, u64>)> {
+    ) -> Result<(SecondaryBuild, std::collections::BTreeMap<u32, u64>, bool)> {
         // Every secondary column has a chunk form, so the build only reads the
         // indexed column (not the wide vectors in the same row): `index_lookup`
         // merges the chunks with the in-memory tail.
@@ -1847,9 +1850,12 @@ impl Engine {
             let slots = spans.entry((seq >> 32) as u32).or_default();
             *slots = (*slots).max(u64::from(seq as u32) + 1);
         }
+        let readers_were_incomplete;
         {
             let mut tables = self.tables.lock().unwrap();
             let entry = tables.entry(tkey).or_default();
+            readers_were_incomplete = entry.secondary.incomplete.contains(&index_id)
+                || entry.secondary.coverage_incomplete.contains(&index_id);
             entry.secondary.disk_backed.insert(index_id);
             entry.secondary.build_generation = entry.secondary.build_generation.wrapping_add(1);
             entry.secondary.incomplete.insert(index_id);
@@ -1904,7 +1910,7 @@ impl Engine {
             meta: Vec::new(),
             read_ts,
         };
-        Ok((build, spans))
+        Ok((build, spans, readers_were_incomplete))
     }
 
     fn build_secondary_segment(
@@ -4993,6 +4999,7 @@ impl Engine {
                 .push((chunk_id, path));
         }
         let mut merged = false;
+        let mut coverage_gap = false;
         for (segment, chunks) in by_segment {
             if chunks.len() < 2 {
                 continue;
@@ -5062,6 +5069,26 @@ impl Engine {
                         .collect()
                 };
                 let mut derived = derive();
+                let extent = self
+                    .segment_row_counts(table)
+                    .into_iter()
+                    .find(|(id, _)| *id == segment)
+                    .map(|(_, rows)| rows)
+                    .unwrap_or(0);
+                let covered_end = |chunks: &[catalog::layout::IndexChunk]| -> u64 {
+                    chunks
+                        .iter()
+                        .map(|chunk| {
+                            let span = if chunk.term_count == 0 {
+                                chunk.row_count
+                            } else {
+                                chunk.term_count
+                            };
+                            u64::from(chunk.base_row_id as u32).saturating_add(span)
+                        })
+                        .max()
+                        .unwrap_or(0)
+                };
                 if derived.is_empty() || !chunks_cover_prefix_from_zero(segment, &derived) {
                     // Every file of the segment is gone, or the survivors do not
                     // form a continuous prefix from the segment's start (a
@@ -5091,6 +5118,9 @@ impl Engine {
                         .build_index_of_segment(table, column, index_id, Some(segment))
                         .is_err()
                     {
+                        if covered_end(&derived) < extent {
+                            coverage_gap = true;
+                        }
                         continue;
                     }
                     // A rebuild that wrote no chunk (for example a segment whose
@@ -5101,12 +5131,18 @@ impl Engine {
                         .filter(|chunk| !old_ids.contains(&chunk.chunk_id))
                         .collect();
                     if rebuilt.is_empty() {
+                        if covered_end(&derived) < extent {
+                            coverage_gap = true;
+                        }
                         continue;
                     }
                     for path in &old_files {
                         let _ = storage::chunk_store::remove_file(path);
                     }
                     derived = rebuilt;
+                }
+                if covered_end(&derived) < extent {
+                    coverage_gap = true;
                 }
                 // Note: the rebuild is *not* run when the surviving chunk files
                 // form a continuous prefix from 0. `build_index_of_segment`
@@ -5184,6 +5220,17 @@ impl Engine {
                 let _ = storage::chunk_store::remove_file(old);
             }
             merged = true;
+        }
+        if coverage_gap {
+            // Removing an unreadable record only proves the surviving files
+            // load; it does not cover the rows past their prefix. Keep the
+            // index on scan fallback until a rebuild or recovery supplies the
+            // missing postings.
+            let key = self.table_key(table);
+            if let Some(entry) = self.tables.lock().unwrap().get_mut(&key) {
+                entry.secondary.coverage_incomplete.insert(index_id);
+                entry.secondary.incomplete.insert(index_id);
+            }
         }
         if merged {
             self.reload_secondary_chunks(table, index_id, kind, false);
@@ -8343,6 +8390,42 @@ mod secondary_review_tests {
                 1
             );
         }
+    }
+
+    #[tokio::test]
+    async fn optimize_retiring_a_missing_tail_chunk_keeps_incomplete() {
+        let (_dir, engine, id) = engine(false).await;
+        engine.seal_secondary_indexes_of("t", id);
+        engine.execute("INSERT INTO t VALUES (3);").await.unwrap();
+        engine.seal_secondary_indexes_of("t", id);
+        let files = engine.catalog_index_files("t", id);
+        assert!(files.len() >= 2, "expected multiple chunks: {files:?}");
+        let (_, _, missing) = files
+            .iter()
+            .max_by_key(|(_, chunk_id, _)| *chunk_id)
+            .unwrap();
+        std::fs::remove_file(missing).unwrap();
+        assert!(!engine.reload_secondary_chunks("t", id, secondary_key_kind("INT"), false));
+        let key = engine.table_key("t");
+        assert!(engine.tables.lock().unwrap()[&key]
+            .secondary
+            .incomplete
+            .contains(&id));
+
+        assert!(engine.merge_secondary_chunks_of("t", "id", id).unwrap());
+        assert!(engine.tables.lock().unwrap()[&key]
+            .secondary
+            .incomplete
+            .contains(&id));
+        assert!(engine.index_lookup("t", "id", &Literal::Int(3)).is_none());
+        let result = engine
+            .execute("SELECT id FROM t WHERE id=3;")
+            .await
+            .unwrap();
+        let [QueryResult::Rows { rows, .. }] = result.as_slice() else {
+            panic!("expected query rows");
+        };
+        assert_eq!(rows.len(), 1, "scan fallback must still find the row");
     }
 
     #[tokio::test]
