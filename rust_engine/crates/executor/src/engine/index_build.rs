@@ -2617,7 +2617,7 @@ impl Engine {
                 let tables = self.tables.lock().unwrap();
                 tables.get(&key).and_then(|e| e.mv.get(&meta.id).cloned())
             };
-            return match mv.as_ref().map(|m| m.read()) {
+            return match mv.as_ref().map(|m| m.try_read()) {
                 Some(Ok(g)) => TailState::of(!g.tail.is_empty()),
                 Some(Err(_)) => TailState::Unknown,
                 None => TailState::Empty,
