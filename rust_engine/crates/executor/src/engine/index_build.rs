@@ -3497,6 +3497,7 @@ impl Engine {
         }
     }
 
+    #[cfg(debug_assertions)]
     fn invalidate_multivector_index(&self, table: &str, index_id: u64) {
         let key = self.table_key(table);
         let mut tables = self.tables.lock().unwrap();
