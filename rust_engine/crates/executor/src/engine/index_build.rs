@@ -1661,10 +1661,15 @@ impl Engine {
             // authoritative catalog reload cannot resolve that name yet.
             self.install_secondary_build(build, None);
         } else if !build.low_card {
-            self.install_secondary_pgm_readers(
+            // Re-open the catalog's chunks with layout fallback so an older
+            // bitmap chunk in a mixed-format index stays published beside the
+            // new PGM chunk, and a chunk that cannot open still keeps the
+            // index incomplete for scan fallback.
+            self.reload_secondary_chunks(
                 table,
                 index_id,
                 secondary_key_kind(&build.declared),
+                false,
             );
         } else if readers_were_incomplete {
             // A previous reload failed or coverage was unproven: re-open every
@@ -5155,9 +5160,9 @@ impl Engine {
                 }
                 if covered_end(&derived) < extent {
                     // Publish the gap before this record is removed: a later
-                    // segment in the same OPTIMIZE pass may rebuild and call
-                    // `install_secondary_pgm_readers`, which must not clear
-                    // `incomplete` for the rows still missing here.
+                    // segment in the same OPTIMIZE pass may rebuild and reload
+                    // the readers, which must not clear `incomplete` for the
+                    // rows still missing here.
                     mark_gap();
                 }
                 // Note: the rebuild is *not* run when the surviving chunk files
@@ -8221,19 +8226,12 @@ mod secondary_review_tests {
                 .unwrap();
             let key = engine.table_key("t");
             FAIL_SECONDARY_IDENTITY.with(|flag| flag.set(true));
-            let identity_complete = if low {
-                engine.reload_secondary_chunks("t", id, secondary_key_kind("INT"), true)
-            } else {
-                engine.install_secondary_pgm_readers("t", id, secondary_key_kind("INT"))
-            };
+            let identity_complete =
+                engine.reload_secondary_chunks("t", id, secondary_key_kind("INT"), low);
             assert!(!identity_complete);
             assert!(engine.index_lookup("t", "id", &Literal::Int(1)).is_none());
             FAIL_SECONDARY_ENUMERATION.with(|flag| flag.set(true));
-            let complete = if low {
-                engine.reload_secondary_chunks("t", id, secondary_key_kind("INT"), true)
-            } else {
-                engine.install_secondary_pgm_readers("t", id, secondary_key_kind("INT"))
-            };
+            let complete = engine.reload_secondary_chunks("t", id, secondary_key_kind("INT"), low);
             assert!(!complete);
             assert!(engine.tables.lock().unwrap()[&key]
                 .secondary
@@ -8241,12 +8239,8 @@ mod secondary_review_tests {
                 .contains(&id));
             assert!(engine.index_lookup("t", "id", &Literal::Int(1)).is_none());
             // The next successful reload restores index use, including the
-            // low-cardinality reload shared with the optimize merge path.
-            let complete = if low {
-                engine.reload_secondary_chunks("t", id, secondary_key_kind("INT"), true)
-            } else {
-                engine.install_secondary_pgm_readers("t", id, secondary_key_kind("INT"))
-            };
+            // reload shared with the optimize merge path.
+            let complete = engine.reload_secondary_chunks("t", id, secondary_key_kind("INT"), low);
             assert!(complete);
             assert!(!engine.tables.lock().unwrap()[&key]
                 .secondary
@@ -8369,7 +8363,7 @@ mod secondary_review_tests {
                 assert_eq!(files_before.len(), 2);
                 assert!(engine.merge_secondary_chunks_of("t", "id", id).unwrap());
             } else {
-                assert!(engine.install_secondary_pgm_readers("t", id, secondary_key_kind("INT")));
+                assert!(engine.reload_secondary_chunks("t", id, secondary_key_kind("INT"), false));
             }
             assert!(engine.tables.lock().unwrap()[&key]
                 .secondary
@@ -8499,15 +8493,31 @@ mod secondary_review_tests {
 
         let rebuilt = std::rc::Rc::new(std::cell::Cell::new(false));
         let observed = std::rc::Rc::clone(&rebuilt);
+        let removed_tail = tail_missing.clone();
         set_secondary_merge_rebuild_hook(Box::new(move |engine| {
             observed.set(true);
             let key = engine.table_key("t");
+            {
+                let tables = engine.tables.lock().unwrap();
+                let secondary = &tables[&key].secondary;
+                assert!(
+                    secondary.coverage_incomplete.contains(&id),
+                    "segment 0's gap must be published before its record is removed"
+                );
+                assert!(
+                    secondary.incomplete.contains(&id),
+                    "rebuilding segment 1 must not certify segment 0's uncovered suffix"
+                );
+            }
+            let files = engine.catalog_index_files("t", id);
+            assert_eq!(
+                files.iter().filter(|(segment, _, _)| *segment == 0).count(),
+                1,
+                "segment 0's missing record must already be retired: {files:?}"
+            );
             assert!(
-                engine.tables.lock().unwrap()[&key]
-                    .secondary
-                    .incomplete
-                    .contains(&id),
-                "rebuilding segment 1 must not certify segment 0's uncovered suffix"
+                files.iter().all(|(_, _, path)| path != &removed_tail),
+                "segment 0's missing record must already be retired: {files:?}"
             );
             assert!(
                 engine.index_lookup("t", "id", &Literal::Int(3)).is_none(),
